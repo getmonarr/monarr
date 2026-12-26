@@ -4810,7 +4810,37 @@ impl IndexerHub {
         intent: IndexerSearchIntent,
         cancel: CancellationToken,
     ) -> FanoutSearchReport {
-        self.search_in_scope(query, intent, None, cancel).await
+        self.search_in_scope_excluding(query, intent, None, None, cancel)
+            .await
+    }
+
+    /// Intent-aware fan-out search excluding specific indexer IDs (e.g. text fallbacks
+    /// after an ID-authoritative or transiently deferred indexer already ran).
+    pub async fn search_with_intent_excluding(
+        &self,
+        query: &SearchQuery,
+        intent: IndexerSearchIntent,
+        exclude_ids: &HashSet<String>,
+    ) -> FanoutSearchReport {
+        self.search_in_scope_excluding(
+            query,
+            intent,
+            None,
+            Some(exclude_ids),
+            CancellationToken::new(),
+        )
+        .await
+    }
+
+    /// Returns IDs of enabled indexers whose ID lookup already performs authoritative
+    /// fallback (e.g. `BtnJsonRpc`), so callers skip redundant text-fallback queries.
+    pub async fn id_authoritative_indexer_ids(&self) -> HashSet<String> {
+        let guard = self.indexers.read().await;
+        guard
+            .iter()
+            .filter(|m| m.cfg.enabled && m.searchable && m.cfg.kind == IndexerKind::BtnJsonRpc)
+            .map(|m| m.cfg.id.clone())
+            .collect()
     }
 
     async fn search_in_scope(
@@ -4818,6 +4848,18 @@ impl IndexerHub {
         query: &SearchQuery,
         intent: IndexerSearchIntent,
         scope: Option<(u64, &search_pages::Clients)>,
+        cancel: CancellationToken,
+    ) -> FanoutSearchReport {
+        self.search_in_scope_excluding(query, intent, scope, None, cancel)
+            .await
+    }
+
+    async fn search_in_scope_excluding(
+        &self,
+        query: &SearchQuery,
+        intent: IndexerSearchIntent,
+        scope: Option<(u64, &search_pages::Clients)>,
+        exclude_ids: Option<&HashSet<String>>,
         cancel: CancellationToken,
     ) -> FanoutSearchReport {
         if query.kind.is_some_and(MediaKind::is_restricted)
@@ -4879,6 +4921,9 @@ impl IndexerHub {
             let mut out = Vec::new();
             for m in guard.iter() {
                 if !m.cfg.enabled || !m.searchable {
+                    continue;
+                }
+                if exclude_ids.is_some_and(|ex| ex.contains(&m.cfg.id)) {
                     continue;
                 }
                 if !m.cfg.categories.is_empty()
@@ -5262,7 +5307,9 @@ impl IndexerHub {
 
         // Leave room for a search and its torrent payload. If multiple slots
         // must expire, recheck the shared ledger at the next rolling expiry.
-        let mut wait = gate.bucket.ready_in(2);
+        let mut wait = gate
+            .bucket
+            .ready_in_for_intent(2, IndexerSearchIntent::BacklogHunt);
         if let Err(until) = gate.breaker.check_ready() {
             wait = wait.max((until - self.clock.now_utc()).to_std().unwrap_or_default());
         }
@@ -6090,7 +6137,8 @@ mod tests {
         let events = EventBus::default();
         let mut rx = events.subscribe();
         let db = Database::open_in_memory().unwrap();
-        let hub = IndexerHub::from_configs(&cfgs, db, events).unwrap();
+        let clock = Arc::new(ControllableIndexerClock::new(Utc::now()));
+        let hub = IndexerHub::from_configs_with_clock(&cfgs, db, events, clock).unwrap();
         for (kind, categories) in [(Some(MediaKind::Adult), vec![]), (None, vec![6060])] {
             let blocked = hub
                 .search(&SearchQuery {
@@ -9083,7 +9131,8 @@ mod tests {
         });
 
         let db = Database::open_in_memory().unwrap();
-        let hub = IndexerHub::from_configs(&[], db, EventBus::default()).unwrap();
+        let clock = Arc::new(ControllableIndexerClock::new(Utc::now()));
+        let hub = IndexerHub::from_configs_with_clock(&[], db, EventBus::default(), clock).unwrap();
 
         hub.upsert_runtime_indexer(IndexerConfig {
             id: "tz-auth".into(),

@@ -1,5 +1,68 @@
 use super::*;
+use crate::state::{ISearchTarget, TransferRemoveTarget, YouTubeTarget};
 use crate::views::pipeline::inspection::{valid_hash, Inspector, PeerRequests, Request};
+
+fn search_target_from_attention(row: &Value, display_title: &str) -> Option<ISearchTarget> {
+    let item_id = s_field(row, &["item_id"]).trim();
+    if item_id.is_empty() {
+        return None;
+    }
+    let kind = s_field(row, &["item_kind"]);
+    let node_id = row
+        .get("search_node_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let is_episode = s_field(row, &["search_node_kind"]) == "episode";
+    let title = if display_title.trim().is_empty() {
+        s_field(row, &["title"]).to_string()
+    } else {
+        display_title.to_string()
+    };
+    Some(ISearchTarget {
+        prefer_youtube: false,
+        youtube_target: YouTubeTarget::for_item(kind, is_episode),
+        special_episode: b_field(row, &["special_episode"]),
+        item_id: item_id.to_owned(),
+        title,
+        query: String::new(),
+        node_id,
+    })
+}
+
+fn remove_target_from_attention(row: &Value, display_title: &str) -> Option<TransferRemoveTarget> {
+    let hash = s_field(row, &["info_hash"]).trim().to_string();
+    if !valid_hash(&hash) || s_field(row, &["backend"]) == "usenet" {
+        return None;
+    }
+    let raw_name = s_field(row, &["name"]).trim();
+    let label = if !raw_name.is_empty() {
+        raw_name.to_string()
+    } else if !display_title.trim().is_empty() {
+        display_title.to_string()
+    } else {
+        hash.clone()
+    };
+    Some(TransferRemoveTarget {
+        hashes: vec![hash],
+        label,
+        is_private: b_field(row, &["is_private"]),
+        tracker: s_field(row, &["tracker_domain"]).to_string(),
+    })
+}
+
+fn titled_btn(
+    class: &'static str,
+    label: &'static str,
+    title: &'static str,
+    on_click: impl Fn() + 'static,
+) -> AnyView {
+    view! {
+        <button class=class type="button" title=title on:click=move |_| on_click()>{label}</button>
+    }
+    .into_any()
+}
 
 #[derive(Clone, Copy)]
 struct Guidance {
@@ -73,21 +136,46 @@ pub(super) fn card(
     let hash = s_field(row, &["info_hash"]).to_string();
     let state = s_field(row, &["state"]);
     let error = state == "Error";
+    let blocklisted = b_field(row, &["blocklisted"]);
     let guide = guidance(row);
-    let (hint, actions) = if can_request && guide.ask_tracker && valid_hash(&hash) {
-        peer_actions(app, requests, hash, guide)
-    } else {
-        let action = if hash.is_empty() {
-            btn("btn sm", "View queue", move || open_queue(app))
-        } else {
-            inspect(app, &hash, guide.label, guide.tab)
-        };
-        (div_t("field-hint", guide.hint.into()), action)
-    };
     let name = s_field(row, &["name"]);
     let (picture, title, state) = match poster {
         Some(fault) => (Some(fault.poster), fault.title, fault.state),
         None => (None, transfer_title(name), state.into()),
+    };
+    let can_search = app.auth.with(|auth| auth.is_admin);
+    let search_target = can_search
+        .then(|| search_target_from_attention(row, &title))
+        .flatten();
+    let remove_target = can_request
+        .then(|| remove_target_from_attention(row, &title))
+        .flatten();
+    let (hint, actions) = if can_request && guide.ask_tracker && valid_hash(&hash) {
+        peer_actions(app, requests, hash, guide, search_target, remove_target)
+    } else {
+        let mut buttons = Vec::new();
+        buttons.push(if hash.is_empty() {
+            btn("btn sm", "View queue", move || open_queue(app))
+        } else {
+            inspect(app, &hash, guide.label, guide.tab)
+        });
+        if let Some(target) = search_target {
+            buttons.push(titled_btn(
+                "btn sm",
+                "Find release",
+                "Search indexers for another release",
+                move || app.isearch_target.set(Some(target.clone())),
+            ));
+        }
+        if let Some(target) = remove_target {
+            buttons.push(titled_btn(
+                "btn sm",
+                "Remove",
+                "Review and remove this transfer",
+                move || app.transfer_remove_target.set(Some(target.clone())),
+            ));
+        }
+        (div_t("field-hint", guide.hint.into()), buttons.into_any())
     };
     let release = if name.is_empty() || title == name {
         strong_cls("sensitive-text", title)
@@ -106,13 +194,12 @@ pub(super) fn card(
             vec![div_t("sensitive-text mono", name.into())],
         )
     };
-    let reason = vec![
-        release,
-        el(
-            "transfer-status",
-            vec![span_t("transfer-state", state), hint],
-        ),
-    ];
+    let mut status_kids = vec![span_t("transfer-state", state)];
+    if blocklisted {
+        status_kids.push(status_badge("warn", "Blocklisted".into()));
+    }
+    status_kids.push(hint);
+    let reason = vec![release, el("transfer-status", status_kids)];
     match picture {
         Some(picture) => alert_card("transfer-alert pictured", picture, reason, actions),
         None => alert_row(error, reason, actions),
@@ -239,6 +326,8 @@ fn peer_actions(
     requests: PeerRequests,
     hash: String,
     guide: Guidance,
+    search_target: Option<ISearchTarget>,
+    remove_target: Option<TransferRemoveTarget>,
 ) -> (AnyView, AnyView) {
     let request = requests.status(hash.clone());
     let hint = el_role(
@@ -264,15 +353,62 @@ fn peer_actions(
         };
         let details = || inspect(app, &hash, guide.label, guide.tab);
         let trackers = || inspect(app, &hash, "View trackers", "trackers");
-        let buttons = match request.get() {
-            None => vec![send("btn sm primary", "Request peers"), details()],
-            Some(Request::Sending) => vec![
-                btn_dis("btn sm", "Requesting…".into(), true, || {}),
-                trackers(),
-            ],
-            Some(Request::Sent) => vec![inspect(app, &hash, "View peers", "peers"), trackers()],
-            Some(Request::Unconfirmed) => vec![send("btn sm", "Retry request"), trackers()],
+        let find_btn = |class: &'static str| {
+            search_target.clone().map(|target| {
+                titled_btn(
+                    class,
+                    "Find release",
+                    "Search indexers for another release",
+                    move || app.isearch_target.set(Some(target.clone())),
+                )
+            })
         };
+        let remove_btn = |class: &'static str| {
+            remove_target.clone().map(|target| {
+                titled_btn(
+                    class,
+                    "Remove",
+                    "Review and remove this transfer",
+                    move || app.transfer_remove_target.set(Some(target.clone())),
+                )
+            })
+        };
+        let mut buttons = Vec::new();
+        match request.get() {
+            None => {
+                buttons.push(send("btn sm primary", "Request peers"));
+                buttons.extend(find_btn("btn sm"));
+                buttons.extend(remove_btn("btn sm"));
+                buttons.push(details());
+            }
+            Some(Request::Sending) => {
+                buttons.push(btn_dis("btn sm", "Requesting…".into(), true, || {}));
+                buttons.extend(find_btn("btn sm"));
+                buttons.extend(remove_btn("btn sm"));
+                buttons.push(trackers());
+            }
+            Some(Request::Sent) => {
+                if let Some(find) = find_btn("btn sm primary") {
+                    buttons.push(find);
+                    buttons.extend(remove_btn("btn sm"));
+                    buttons.push(trackers());
+                    buttons.push(inspect(app, &hash, "View peers", "peers"));
+                } else if let Some(remove) = remove_btn("btn sm primary") {
+                    buttons.push(remove);
+                    buttons.push(trackers());
+                    buttons.push(inspect(app, &hash, "View peers", "peers"));
+                } else {
+                    buttons.push(inspect(app, &hash, "View peers", "peers"));
+                    buttons.push(trackers());
+                }
+            }
+            Some(Request::Unconfirmed) => {
+                buttons.push(send("btn sm", "Retry request"));
+                buttons.extend(find_btn("btn sm"));
+                buttons.extend(remove_btn("btn sm"));
+                buttons.push(trackers());
+            }
+        }
         buttons.into_any()
     });
     (hint, actions)
@@ -474,5 +610,44 @@ mod tests {
             vpn_check_aria_label(true, "seedbox-nl-01"),
             "Check VPN for masked client"
         );
+    }
+
+    #[test]
+    fn attention_cards_build_verified_search_and_remove_targets() {
+        let hash = "a".repeat(40);
+        let tv = json!({
+            "info_hash": hash, "name": "Glass.Harbor.S01.720p", "backend": "qbittorrent",
+            "item_id": "tv-1", "item_kind": "tv", "search_node_id": "tv-1:s1",
+            "search_node_kind": "season", "is_private": true, "tracker_domain": "tracker.example",
+        });
+        let st = search_target_from_attention(&tv, "Glass Harbor Season 1").unwrap();
+        assert_eq!(st.item_id, "tv-1");
+        assert_eq!(st.node_id.as_deref(), Some("tv-1:s1"));
+        assert_eq!(st.title, "Glass Harbor Season 1");
+        assert_eq!(st.youtube_target, YouTubeTarget::Series);
+
+        let movie = json!({"item_id": "m-1", "item_kind": "movie", "title": "Night Ferry"});
+        let ms = search_target_from_attention(&movie, "").unwrap();
+        assert_eq!(ms.item_id, "m-1");
+        assert!(ms.node_id.is_none());
+        assert_eq!(ms.title, "Night Ferry");
+        assert_eq!(ms.youtube_target, YouTubeTarget::Video);
+        assert!(search_target_from_attention(&json!({"title": "Unlinked"}), "Unlinked").is_none());
+
+        let rt = remove_target_from_attention(&tv, "Glass Harbor Season 1").unwrap();
+        assert_eq!(rt.hashes, vec![hash.clone()]);
+        assert_eq!(rt.label, "Glass.Harbor.S01.720p");
+        assert!(rt.is_private);
+        assert_eq!(rt.tracker, "tracker.example");
+        assert!(remove_target_from_attention(
+            &json!({"info_hash": hash, "backend": "usenet"}),
+            "NZB"
+        )
+        .is_none());
+        assert!(remove_target_from_attention(
+            &json!({"info_hash": "bad", "backend": "qbittorrent"}),
+            "Bad"
+        )
+        .is_none());
     }
 }

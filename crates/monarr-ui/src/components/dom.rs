@@ -38,6 +38,26 @@ pub fn sig_opt_str() -> RwSignal<Option<String>> {
 }
 
 #[inline(never)]
+pub fn sig_u64(v: u64) -> RwSignal<u64> {
+    RwSignal::new(v)
+}
+
+#[inline(never)]
+pub fn sig_usize(v: usize) -> RwSignal<usize> {
+    RwSignal::new(v)
+}
+
+#[inline(never)]
+pub fn sig_opt_val() -> RwSignal<Option<Value>> {
+    RwSignal::new(None)
+}
+
+#[inline(never)]
+pub fn sig_set_str() -> RwSignal<std::collections::BTreeSet<String>> {
+    RwSignal::new(std::collections::BTreeSet::new())
+}
+
+#[inline(never)]
 pub fn empty() -> AnyView {
     ().into_any()
 }
@@ -165,6 +185,31 @@ pub fn el(cls: &'static str, kids: Vec<AnyView>) -> AnyView {
     view! { <div class=cls>{kids}</div> }.into_any()
 }
 
+#[inline(never)]
+pub fn el0(cls: &'static str) -> AnyView {
+    el(cls, Vec::new())
+}
+
+#[inline(never)]
+pub fn el1(cls: &'static str, a: AnyView) -> AnyView {
+    el(cls, vec![a])
+}
+
+#[inline(never)]
+pub fn el2(cls: &'static str, a: AnyView, b: AnyView) -> AnyView {
+    el(cls, vec![a, b])
+}
+
+#[inline(never)]
+pub fn el3(cls: &'static str, a: AnyView, b: AnyView, c: AnyView) -> AnyView {
+    el(cls, vec![a, b, c])
+}
+
+#[inline(never)]
+pub fn el4(cls: &'static str, a: AnyView, b: AnyView, c: AnyView, d: AnyView) -> AnyView {
+    el(cls, vec![a, b, c, d])
+}
+
 pub fn el_cls_dyn(
     cls: impl Fn() -> &'static str + Send + Sync + 'static,
     kids: Vec<AnyView>,
@@ -216,6 +261,11 @@ pub fn div_t(cls: &'static str, text: String) -> AnyView {
 }
 
 #[inline(never)]
+pub fn div_s(cls: &'static str, text: &'static str) -> AnyView {
+    div_t(cls, text.to_string())
+}
+
+#[inline(never)]
 pub fn div_t_title(cls: &'static str, title: String, text: String) -> AnyView {
     let t = (!title.is_empty()).then_some(title);
     view! { <div class=cls title=t>{text}</div> }.into_any()
@@ -224,6 +274,11 @@ pub fn div_t_title(cls: &'static str, title: String, text: String) -> AnyView {
 #[inline(never)]
 pub fn span_t(cls: &'static str, text: String) -> AnyView {
     view! { <span class=cls>{text}</span> }.into_any()
+}
+
+#[inline(never)]
+pub fn span_s(cls: &'static str, text: &'static str) -> AnyView {
+    span_t(cls, text.to_string())
 }
 
 #[inline(never)]
@@ -254,13 +309,33 @@ pub fn p_t(cls: &'static str, text: String) -> AnyView {
 }
 
 #[inline(never)]
+pub fn p_s(cls: &'static str, text: &'static str) -> AnyView {
+    p_t(cls, text.to_string())
+}
+
+#[inline(never)]
 pub fn strong_t(text: String) -> AnyView {
     view! { <strong>{text}</strong> }.into_any()
 }
 
 #[inline(never)]
+pub fn strong_s(text: &'static str) -> AnyView {
+    strong_t(text.to_string())
+}
+
+#[inline(never)]
 pub fn strong_cls(cls: &'static str, text: String) -> AnyView {
     view! { <strong class=cls>{text}</strong> }.into_any()
+}
+
+#[inline(never)]
+pub fn strong_cls_s(cls: &'static str, text: &'static str) -> AnyView {
+    strong_cls(cls, text.to_string())
+}
+
+#[inline(never)]
+pub fn badge_s(tone: &'static str, label: &'static str) -> AnyView {
+    status_badge(tone, label.to_string())
 }
 
 #[inline(never)]
@@ -271,6 +346,11 @@ pub fn h2_cls(cls: &'static str, kids: Vec<AnyView>) -> AnyView {
 #[inline(never)]
 pub fn h3_t(cls: &'static str, text: String) -> AnyView {
     view! { <h3 class=cls>{text}</h3> }.into_any()
+}
+
+#[inline(never)]
+pub fn h3_s(cls: &'static str, text: &'static str) -> AnyView {
+    h3_t(cls, text.to_string())
 }
 
 #[inline(never)]
@@ -681,6 +761,45 @@ pub fn tab_btn(active: RwSignal<String>, key: &'static str, label: &'static str)
         Box::new(move || label.to_string()),
         Box::new(move || active.set(key.to_string())),
     )
+}
+
+#[inline(never)]
+pub fn btn_pressed_dyn(
+    cls: &'static str,
+    active_cls: &'static str,
+    pressed: Box<dyn Fn() -> bool + Send + Sync>,
+    label: String,
+    on_click: Box<dyn Fn()>,
+) -> AnyView {
+    let p = Arc::new(pressed);
+    let p1 = p.clone();
+    view! {
+        <button
+            type="button"
+            class=move || if !active_cls.is_empty() && p() { active_cls } else { cls }
+            aria-pressed=move || if p1() { "true" } else { "false" }
+            on:click=move |_| on_click()
+        >{label}</button>
+    }
+    .into_any()
+}
+
+#[inline(never)]
+pub fn btn_expanded_kids(
+    cls: &'static str,
+    expanded: Box<dyn Fn() -> bool + Send + Sync>,
+    on_click: Box<dyn Fn()>,
+    kids: Vec<AnyView>,
+) -> AnyView {
+    view! {
+        <button
+            type="button"
+            class=cls
+            aria-expanded=move || if expanded() { "true" } else { "false" }
+            on:click=move |_| on_click()
+        >{kids}</button>
+    }
+    .into_any()
 }
 
 #[inline(never)]

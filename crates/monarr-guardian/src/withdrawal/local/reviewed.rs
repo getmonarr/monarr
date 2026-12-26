@@ -20,6 +20,14 @@ use subtitles::Subtitles;
 const DELETED: &str = "library.storage.reviewed.v1.";
 const RELEASED: &str = "library.storage.released.v1.";
 
+/// Request for mixed reviewed cleanup (off-target and same-resolution pairs).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReviewedRequest {
+    pub old: String,
+    pub keep: String,
+    pub same_resolution: bool,
+}
+
 /// Evidence for the review screen. It authorizes nothing by itself.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ReviewedOriginal {
@@ -47,10 +55,11 @@ struct Verified {
     released: Option<Released>,
     subtitles: Subtitles,
     subtitle_files: Vec<FileIdentity>,
+    same_resolution: bool,
 }
 
 type Held = Cow<'static, str>;
-type Row = (LocalPair, Option<Released>, Subtitles);
+type Row = (LocalPair, Option<Released>, Subtitles, bool);
 type Rows = Result<Vec<std::result::Result<Row, Held>>>;
 
 const CHUNK: usize = 16;
@@ -97,11 +106,146 @@ fn hold_reason(c: &Connection, old: &str, new: &str) -> Result<Held> {
     })
 }
 
+fn hold_reason_same_resolution(c: &Connection, old: &str, new: &str) -> Result<Held> {
+    let [old_unhashed, new_unhashed, recovery, busy, same_size_diff_hash, same_torrent]: [bool; 6] =
+        c.prepare_cached(
+            "SELECT
+              NOT EXISTS(SELECT 1 FROM media_file_revisions WHERE media_file_id=?1 AND length(sha256)=32),
+              NOT EXISTS(SELECT 1 FROM media_file_revisions WHERE media_file_id=?2 AND length(sha256)=32),
+              EXISTS(SELECT 1 FROM kv_settings WHERE key IN ('library.duplicates.v1.'||?1,'library.duplicates.v1.'||?2)),
+              EXISTS(SELECT 1 FROM media_files f JOIN postprocess_jobs j ON j.catalog_item_id=f.catalog_item_id
+                WHERE f.id=?1 AND j.status IN ('queued','pending','running','retry_wait')),
+              EXISTS(SELECT 1 FROM media_files f JOIN media_files k ON k.id=?2
+                JOIN media_file_revisions r ON r.media_file_id=f.id
+                JOIN media_file_revisions s ON s.media_file_id=k.id
+                WHERE f.id=?1 AND f.size_bytes=k.size_bytes AND r.sha256<>s.sha256),
+              EXISTS(SELECT 1 FROM media_files f JOIN media_files k ON k.id=?2
+                WHERE f.id=?1 AND f.source_info_hash IS NOT NULL
+                  AND lower(f.source_info_hash)=lower(k.source_info_hash))",
+        )
+        .and_then(|mut q| {
+            q.query_row([old, new], |r| {
+                Ok([
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ])
+            })
+        })
+        .map_err(db_error)?;
+    if old_unhashed {
+        return Ok("No recorded checksum for this file yet.".into());
+    }
+    if new_unhashed {
+        return Ok("No recorded checksum for the smaller copy yet.".into());
+    }
+    if recovery {
+        return Ok("Already handled in the title's duplicate review.".into());
+    }
+    if busy {
+        return Ok("Work is still queued for this title.".into());
+    }
+    if same_size_diff_hash {
+        return Ok("Same size, but different checksums. Keep both copies.".into());
+    }
+    if same_torrent {
+        return Ok("Both copies belong to the same torrent.".into());
+    }
+    if let Some(reason) = unmatched_videos(c, old, new)?.first() {
+        let count = unmatched_videos(c, old, new)?.len();
+        return Ok(if count == 1 {
+            format!("This video has no episode in Monarr and could be the same one: {reason}")
+                .into()
+        } else {
+            format!(
+                "These videos have no episode in Monarr and could be the same one: {reason} and {} more",
+                count - 1
+            )
+            .into()
+        });
+    }
+    struct HoldMeta {
+        old_p: String,
+        new_p: String,
+        old_l: String,
+        new_l: String,
+        season: Option<i64>,
+        number: Option<i64>,
+        title: String,
+        series: String,
+    }
+    let meta: Option<HoldMeta> = c
+        .prepare_cached(
+            "SELECT f.path,k.path,d.languages_json,j.languages_json,n.index_number,n.secondary_index,n.title,c.title
+             FROM media_files f
+             JOIN catalog_items c ON c.id=f.catalog_item_id
+             JOIN media_files k ON k.id=?2
+             LEFT JOIN media_file_details d ON d.media_file_id=f.id
+             LEFT JOIN media_file_details j ON j.media_file_id=k.id
+             LEFT JOIN catalog_nodes n ON n.catalog_item_id=c.id AND n.id=json_extract(d.node_ids_json,'$[0]')
+             WHERE f.id=?1",
+        )
+        .and_then(|mut q| {
+            q.query_row([old, new], |r| {
+                Ok(HoldMeta {
+                    old_p: r.get(0)?,
+                    new_p: r.get(1)?,
+                    old_l: r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                    new_l: r.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                    season: r.get(4)?,
+                    number: r.get(5)?,
+                    title: r.get::<_, Option<String>>(6)?.unwrap_or_default(),
+                    series: r.get(7)?,
+                })
+            })
+            .optional()
+        })
+        .map_err(db_error)?;
+    if let Some(HoldMeta {
+        old_p,
+        new_p,
+        old_l,
+        new_l,
+        season: Some(season),
+        number: Some(number),
+        title,
+        series,
+    }) = meta
+    {
+        let ep = episode::Episode {
+            series,
+            season,
+            number,
+            title,
+        };
+        if !ep.can_retire(Path::new(&old_p), Path::new(&new_p)) {
+            return Ok("Episode labels in the filenames do not match clearly.".into());
+        }
+        match (languages(&old_l), languages(&new_l)) {
+            (None, _) | (_, None) => {
+                return Ok("Missing audio language details for one of the copies.".into());
+            }
+            (Some(old_set), Some(new_set)) if !old_set.is_subset(&new_set) => {
+                return Ok("The smaller copy lacks one of its audio languages.".into());
+            }
+            _ => {}
+        }
+    }
+    Ok(
+        "Monarr can’t confirm this same-resolution pair, its transfer holds, or its file safety."
+            .into(),
+    )
+}
+
 impl LocalPair {
     fn verified(
         self,
         released: Option<Released>,
         subtitles: Subtitles,
+        same_resolution: bool,
     ) -> std::result::Result<Verified, Held> {
         let files = self
             .inspect_videos(&self.original)
@@ -123,6 +267,7 @@ impl LocalPair {
             released: released.filter(|_| files[0].nlink == 2),
             pair: self,
             files,
+            same_resolution,
         })
     }
 }
@@ -132,9 +277,14 @@ impl Verified {
     // not void the review. Every deletion repeats the full pair query anyway.
     fn fingerprint(&self, old: &str, new: &str) -> String {
         let p = &self.pair;
+        let domain = if self.same_resolution {
+            "reviewed.same_res.v1"
+        } else {
+            "reviewed.v2"
+        };
         monarr_core::compute_policy_digest(
             &json!([
-                "reviewed.v2",
+                domain,
                 old,
                 new,
                 p.item,
@@ -163,7 +313,7 @@ pub(crate) struct PackGuard {
     policy: StoragePolicy,
     original: TransferInfo,
     decision: SafetyDecision,
-    files: Vec<(String, String, String)>,
+    files: Vec<(String, String, String, bool)>,
 }
 
 fn same_pack(a: &TransferInfo, b: &TransferInfo) -> bool {
@@ -223,7 +373,7 @@ impl PackGuard {
 impl GuardianEngine {
     async fn verified_originals(
         &self,
-        pairs: Vec<(String, String)>,
+        pairs: Vec<ReviewedRequest>,
     ) -> Result<Vec<std::result::Result<Verified, Held>>> {
         let target = StoragePolicy::load(&self.db).await?.target_resolution;
         // One connection serves the whole app. Give it back between chunks so a
@@ -234,27 +384,40 @@ impl GuardianEngine {
         }
         tokio::task::spawn_blocking(move || {
             rows.into_iter()
-                .map(|row| row.and_then(|(pair, released, subs)| pair.verified(released, subs)))
+                .map(|row| {
+                    row.and_then(|(pair, released, subs, same_resolution)| {
+                        pair.verified(released, subs, same_resolution)
+                    })
+                })
                 .collect()
         })
         .await
         .map_err(|e| MonarrError::Internal(e.to_string()))
     }
 
-    async fn pair_rows(&self, pairs: Vec<(String, String)>, target: StorageResolution) -> Rows {
+    async fn pair_rows(&self, pairs: Vec<ReviewedRequest>, target: StorageResolution) -> Rows {
         self.db
             .with_conn_background(move |c| {
                 pairs
                     .iter()
-                    .map(|(old, new)| {
-                        let Some(pair) = lookup_bound(c, old, new, Original::Reviewed)? else {
-                            return Ok(Err(hold_reason(c, old, new)?));
+                    .map(|req| {
+                        let (old, new) = (req.old.as_str(), req.keep.as_str());
+                        let pair = if req.same_resolution {
+                            let Some(pair) = lookup_same_resolution_bound(c, old, new)? else {
+                                return Ok(Err(hold_reason_same_resolution(c, old, new)?));
+                            };
+                            pair
+                        } else {
+                            let Some(pair) = lookup_bound(c, old, new, Original::Reviewed)? else {
+                                return Ok(Err(hold_reason(c, old, new)?));
+                            };
+                            if pair.identical || !pair.manual_match(target) {
+                                return Ok(Err(
+                                    "Your saved resolution no longer matches this pair.".into(),
+                                ));
+                            }
+                            pair
                         };
-                        if pair.identical || !pair.manual_match(target) {
-                            return Ok(Err(
-                                "Your saved resolution no longer matches this pair.".into()
-                            ));
-                        }
                         if monarr_db::video_reservations::ensure_catalog_acquisition_allowed(
                             c, &pair.item,
                         )
@@ -270,7 +433,12 @@ impl GuardianEngine {
                             })
                             .map_err(db_error)?
                             .and_then(|raw| serde_json::from_str(&raw).ok());
-                        Ok(Ok((pair, released, subtitles::load(c, old, new)?)))
+                        Ok(Ok((
+                            pair,
+                            released,
+                            subtitles::load(c, old, new)?,
+                            req.same_resolution,
+                        )))
                     })
                     .collect()
             })
@@ -283,13 +451,30 @@ impl GuardianEngine {
         &self,
         pairs: Vec<(String, String)>,
     ) -> Result<Vec<std::result::Result<ReviewedOriginal, Held>>> {
+        let requests = pairs
+            .into_iter()
+            .map(|(old, keep)| ReviewedRequest {
+                old,
+                keep,
+                same_resolution: false,
+            })
+            .collect();
+        self.reviewed_originals_mixed(requests).await
+    }
+
+    /// Same as `reviewed_originals`, supporting both off-target and
+    /// same-resolution TV duplicate requests in one batched lookup.
+    pub async fn reviewed_originals_mixed(
+        &self,
+        pairs: Vec<ReviewedRequest>,
+    ) -> Result<Vec<std::result::Result<ReviewedOriginal, Held>>> {
         let rows = self.verified_originals(pairs.clone()).await?;
         Ok(rows
             .into_iter()
             .zip(&pairs)
-            .map(|(row, (old, new))| {
+            .map(|(row, req)| {
                 row.map(|v| ReviewedOriginal {
-                    fingerprint: v.fingerprint(old, new),
+                    fingerprint: v.fingerprint(&req.old, &req.keep),
                     linked: v.files[0].nlink == 2,
                     released: v.released.is_some(),
                     subtitles: v.subtitles.own.into_iter().map(|s| s.path).collect(),
@@ -298,14 +483,25 @@ impl GuardianEngine {
             .collect())
     }
 
-    async fn reviewed_unchanged(&self, files: &[(String, String, String)]) -> Result<bool> {
-        let pairs = files.iter().map(|(a, b, _)| (a.clone(), b.clone()));
-        let rows = self.verified_originals(pairs.collect()).await?;
+    async fn reviewed_unchanged(&self, files: &[(String, String, String, bool)]) -> Result<bool> {
+        let pairs = files
+            .iter()
+            .map(|(old, keep, _, same_resolution)| ReviewedRequest {
+                old: old.clone(),
+                keep: keep.clone(),
+                same_resolution: *same_resolution,
+            })
+            .collect();
+        let rows = self.verified_originals(pairs).await?;
         Ok(!files.is_empty()
-            && rows.iter().zip(files).all(|(row, (old, new, expected))| {
-                row.as_ref()
-                    .is_ok_and(|v| v.fingerprint(old, new) == *expected)
-            }))
+            && rows
+                .iter()
+                .zip(files)
+                .all(|(row, (old, new, expected, same_res))| {
+                    row.as_ref().is_ok_and(|v| {
+                        v.same_resolution == *same_res && v.fingerprint(old, new) == *expected
+                    })
+                }))
     }
 
     // Written before the detach. Once the torrent is gone nothing else knows
@@ -314,7 +510,7 @@ impl GuardianEngine {
         &self,
         client: &dyn TransferBackend,
         t: &TransferInfo,
-        required: &[(String, String, String)],
+        required: &[(String, String, String, bool)],
     ) -> Result<()> {
         let mut paths = Vec::new();
         for f in &t.files {
@@ -423,6 +619,21 @@ impl GuardianEngine {
         hash: &str,
         files: &[(String, String, String)],
     ) -> Result<()> {
+        let mixed: Vec<_> = files
+            .iter()
+            .map(|(old, keep, fp)| (old.clone(), keep.clone(), fp.clone(), false))
+            .collect();
+        self.release_reviewed_mixed(policy, hash, &mixed).await
+    }
+
+    /// Stop one torrent holding off-target and/or same-resolution reviewed originals.
+    /// Each tuple is `(original, keeper, fingerprint, same_resolution)`.
+    pub async fn release_reviewed_mixed(
+        &self,
+        policy: &StoragePolicy,
+        hash: &str,
+        files: &[(String, String, String, bool)],
+    ) -> Result<()> {
         let _lock = self.audit_lock.lock().await;
         let client = self.resolve_unique_bt_owner(hash).await?;
         let gate = self.scheduled_write_gate().ok_or_else(held)?;
@@ -495,6 +706,21 @@ impl GuardianEngine {
         bin: &Path,
         expected: &str,
     ) -> Result<u64> {
+        self.delete_reviewed_mixed(policy, old, new, bin, expected, false)
+            .await
+    }
+
+    /// Same as `delete_reviewed`, supporting same-resolution TV duplicate pairs
+    /// (`same_resolution = true`) with atomic `episode_file_id` repointing.
+    pub async fn delete_reviewed_mixed(
+        &self,
+        policy: &StoragePolicy,
+        old: &str,
+        new: &str,
+        bin: &Path,
+        expected: &str,
+        same_resolution: bool,
+    ) -> Result<u64> {
         let _lock = self.audit_lock.lock().await;
         let gate = self.scheduled_write_gate().ok_or_else(held)?;
         let idle = || self.playback_hold().is_some_and(|playing| !playing());
@@ -504,13 +730,18 @@ impl GuardianEngine {
             released,
             subtitles,
             subtitle_files,
+            same_resolution: verified_same_res,
         } = self
-            .verified_originals(vec![(old.into(), new.into())])
+            .verified_originals(vec![ReviewedRequest {
+                old: old.into(),
+                keep: new.into(),
+                same_resolution,
+            }])
             .await?
             .pop()
             .ok_or_else(held)?
             .and_then(|v| {
-                (v.fingerprint(old, new) == expected)
+                (v.same_resolution == same_resolution && v.fingerprint(old, new) == expected)
                     .then_some(v)
                     .ok_or("The file or its copy changed after the review.".into())
             })
@@ -565,9 +796,27 @@ impl GuardianEngine {
                 "The file contents no longer match their recorded checksums.".into(),
             ));
         }
-        if !streams_match(bin, &a.path, &b.path, policy.target_resolution).await {
+        let streams_ok = if verified_same_res {
+            same_resolution_streams_match(
+                bin,
+                &a.path,
+                &b.path,
+                p.dimensions[0],
+                &p.languages.0,
+                &p.languages.1,
+            )
+            .await
+        } else {
+            streams_match(bin, &a.path, &b.path, policy.target_resolution).await
+        };
+        if !streams_ok {
             return Err(MonarrError::Policy(
-                "The two files no longer have the same length or expected resolution.".into(),
+                if verified_same_res {
+                    "The two files no longer match resolution, duration, or audio languages."
+                } else {
+                    "The two files no longer have the same length or expected resolution."
+                }
+                .into(),
             ));
         }
         let (pair, subs) = (p.clone(), subtitles.clone());
@@ -625,6 +874,9 @@ impl GuardianEngine {
             "download":released.as_ref().map(|r| &r.download),
             "hash":released.as_ref().map(|r| &r.info_hash),"subtitles":subtitles.own,
             "target_resolution":policy.target_resolution,"review":expected,"at":Utc::now()}));
+        if verified_same_res {
+            receipt["same_resolution"] = json!(true);
+        }
         // The intent is on disk before the first unlink. An interrupted attempt
         // stays pending and is never counted as freed space.
         self.db.set_kv(&key, &receipt).await?;
@@ -640,7 +892,12 @@ impl GuardianEngine {
                 let tx = conn
                     .transaction_with_behavior(TransactionBehavior::Immediate)
                     .map_err(db_error)?;
-                if lookup_bound(&tx, &old, &new, Original::Reviewed)?.as_ref() != Some(&p)
+                let pair_ok = if verified_same_res {
+                    lookup_same_resolution_bound(&tx, &old, &new)?.as_ref() == Some(&p)
+                } else {
+                    lookup_bound(&tx, &old, &new, Original::Reviewed)?.as_ref() == Some(&p)
+                };
+                if !pair_ok
                     || subtitles::load(&tx, &old, &new)? != subtitles
                     || tx
                         .execute(
@@ -651,6 +908,45 @@ impl GuardianEngine {
                         != 1
                 {
                     return Err(held());
+                }
+                if verified_same_res {
+                    if let Some(node_id) = &p.node_id {
+                        let now = Utc::now().to_rfc3339();
+                        let updated = tx
+                            .execute(
+                                "UPDATE catalog_nodes
+                                 SET domain_meta_json = json_set(
+                                         json_remove(
+                                             CASE WHEN json_valid(domain_meta_json) AND json_type(domain_meta_json)='object'
+                                                  THEN domain_meta_json ELSE '{}' END,
+                                             '$.dated_tv_file_id', '$.dated_tv_observation'
+                                         ),
+                                         '$.episode_file_id', ?2
+                                     ),
+                                     updated_at = ?3
+                                 WHERE id = ?1 AND catalog_item_id = ?4
+                                   AND (domain_meta_json IS NULL OR (
+                                       json_valid(domain_meta_json) AND json_type(domain_meta_json)='object'
+                                       AND (json_extract(domain_meta_json,'$.episode_file_id') IS NULL
+                                            OR json_extract(domain_meta_json,'$.episode_file_id') IN (?5,?2))
+                                       AND (json_extract(domain_meta_json,'$.dated_tv_file_id') IS NULL
+                                            OR json_extract(domain_meta_json,'$.dated_tv_file_id') IN (?5,?2))))",
+                                params![node_id, &new, &now, &p.item, &old],
+                            )
+                            .map_err(db_error)?;
+                        let pointed: Option<String> = tx
+                            .query_row(
+                                "SELECT json_extract(domain_meta_json,'$.episode_file_id') FROM catalog_nodes WHERE id=?1",
+                                [node_id],
+                                |r| r.get(0),
+                            )
+                            .optional()
+                            .map_err(db_error)?
+                            .flatten();
+                        if updated != 1 || pointed.as_deref() != Some(new.as_str()) {
+                            return Err(held());
+                        }
+                    }
                 }
                 Database::set_kv_tx(&tx, &key, &receipt)?;
                 tx.execute(

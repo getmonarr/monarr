@@ -76,6 +76,10 @@ pub struct ChannelTranscriptLine {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct NetworkTelemetry {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_id: Option<String>,
     pub connected: bool,
     pub tracker_preset: String,
     pub server: String,
@@ -290,6 +294,8 @@ pub trait IrcHost: Send + Sync + 'static {
         reason: Option<String>,
     );
     fn clear_network_kill_switch(&self, network: &str);
+    fn register_network(&self, _spec: &SupervisedNetworkSpec) {}
+    fn unregister_network(&self, _network_name: &str) {}
 }
 
 struct SupervisedTask {
@@ -377,6 +383,9 @@ impl RacerNetworkSupervisor {
                 };
                 if needs_stop {
                     if let Some(old) = guard.remove(&id) {
+                        if !wanted.contains_key(&id) {
+                            self.host.unregister_network(&old.spec.config.name);
+                        }
                         old.cancel.cancel();
                         to_await.push(old.handle);
                     }
@@ -399,6 +408,7 @@ impl RacerNetworkSupervisor {
                 break;
             }
             if let std::collections::hash_map::Entry::Vacant(e) = guard.entry(id) {
+                self.host.register_network(&spec);
                 let cancel = active_cancel.child_token();
                 let spec_hash = spec.spec_hash();
                 let host = Arc::clone(&self.host);
@@ -462,6 +472,7 @@ impl RacerNetworkSupervisor {
         };
 
         let cancel = active_cancel.child_token();
+        self.host.register_network(&spec);
         let host = Arc::clone(&self.host);
         let run_spec = spec.clone();
         let run_cancel = cancel.clone();
@@ -1082,6 +1093,7 @@ pub async fn run_irc_network(
     host: Arc<dyn IrcHost>,
     cancel: CancellationToken,
 ) {
+    host.register_network(&spec);
     let base_delay = spec.config.reconnect_delay_secs.max(1);
     let max_delay = spec.config.max_reconnect_delay_secs.max(base_delay);
     let mut current_delay = base_delay;

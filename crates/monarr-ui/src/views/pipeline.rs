@@ -228,18 +228,14 @@ mod pk {
 
     #[inline(never)]
     pub fn card_head_sub(title: &'static str, sub: String, right: AnyView) -> AnyView {
-        k::div(
+        crate::components::dom::el2(
             "card-head",
-            vec![
-                k::div(
-                    "",
-                    vec![
-                        k::div_text("card-title", title.to_string()),
-                        k::div_text("card-sub", sub),
-                    ],
-                ),
-                right,
-            ],
+            crate::components::dom::el2(
+                "",
+                k::div_text("card-title", title.to_string()),
+                k::div_text("card-sub", sub),
+            ),
+            right,
         )
     }
 
@@ -250,12 +246,10 @@ mod pk {
         val_style: &'static str,
         val: String,
     ) -> AnyView {
-        k::div(
+        crate::components::dom::el2(
             "",
-            vec![
-                k::span("kv-key", key.to_string()),
-                hk::span_ex(val_cls, val_style, String::new(), val),
-            ],
+            k::span("kv-key", key.to_string()),
+            hk::span_ex(val_cls, val_style, String::new(), val),
         )
     }
 }
@@ -477,23 +471,19 @@ pub(super) fn transfer_ep(hash: &str, suffix: &str) -> String {
 
 #[inline(never)]
 fn speed_pair_cell(dl: u64, ul: u64) -> AnyView {
-    k::div(
+    crate::components::dom::el2(
         "",
-        vec![
-            k::div_text("", crate::api::fmt_pre("↓ ", &(fmt_speed(dl)))),
-            k::div_text("field-hint", crate::api::fmt_pre("↑ ", &(fmt_speed(ul)))),
-        ],
+        k::div_text("", crate::api::fmt_pre("↓ ", &(fmt_speed(dl)))),
+        k::div_text("field-hint", crate::api::fmt_pre("↑ ", &(fmt_speed(ul)))),
     )
 }
 
 #[inline(never)]
 fn kv_item(key: &'static str, val_cls: &'static str, val: String) -> AnyView {
-    k::div(
+    crate::components::dom::el2(
         "kv-item",
-        vec![
-            k::div_text("kv-key", key.to_string()),
-            k::div_text(val_cls, val),
-        ],
+        k::div_text("kv-key", key.to_string()),
+        k::div_text(val_cls, val),
     )
 }
 
@@ -630,12 +620,10 @@ fn inline_action_bar(
 
 #[inline(never)]
 fn row_edit_rm_btns(on_edit: Box<dyn Fn()>, on_rm: Box<dyn Fn()>) -> AnyView {
-    d::el(
+    crate::components::dom::el2(
         "flex g-4 shrink-0",
-        vec![
-            k::btn("btn xs", "Edit", on_edit),
-            k::btn("btn xs danger", "Remove", on_rm),
-        ],
+        k::btn("btn xs", "Edit", on_edit),
+        k::btn("btn xs danger", "Remove", on_rm),
     )
 }
 
@@ -1052,30 +1040,26 @@ fn render_piece_states_bar(states: &[u8]) -> AnyView {
         };
         segs.push(d::el(cls, Vec::new()));
     }
-    d::el(
+    crate::components::dom::el2(
         "subbox stack g-6",
-        vec![
-            d::el(
-                "row",
-                vec![
-                    d::span_t("field-label", "Piece Availability Map".to_string()),
-                    d::span_t(
-                        "mono field-hint",
-                        crate::api::sbuf!(
-                            have_cnt,
-                            "/",
-                            total,
-                            " (",
-                            fmt_fixed1(pct),
-                            "%) · ",
-                            dl_cnt,
-                            " active"
-                        ),
-                    ),
-                ],
+        crate::components::dom::el2(
+            "row",
+            crate::components::dom::span_s("field-label", "Piece Availability Map"),
+            d::span_t(
+                "mono field-hint",
+                crate::api::sbuf!(
+                    have_cnt,
+                    "/",
+                    total,
+                    " (",
+                    fmt_fixed1(pct),
+                    "%) · ",
+                    dl_cnt,
+                    " active"
+                ),
             ),
-            d::el("piece-bar", segs),
-        ],
+        ),
+        d::el("piece-bar", segs),
     )
 }
 
@@ -1685,18 +1669,16 @@ fn swarm_host(app: AppState) -> AnyView {
 #[component]
 pub fn PipelineView(tab: Signal<PipelineTab>) -> impl IntoView {
     let app = expect_context::<AppState>();
-    k::div(
+    crate::components::dom::el2(
         "",
-        vec![
-            activity_nav(app),
-            k::dyn_v(Box::new(move || match tab.get() {
-                PipelineTab::Transfers => transfers_workspace(app),
-                PipelineTab::Wanted => wanted_workspace(app),
-                PipelineTab::CrossSeed => crossseed_workspace(app),
-                PipelineTab::History => history_workspace(app),
-                PipelineTab::Swarm => swarm_host(app),
-            })),
-        ],
+        activity_nav(app),
+        k::dyn_v(Box::new(move || match tab.get() {
+            PipelineTab::Transfers => transfers_workspace(app),
+            PipelineTab::Wanted => wanted_workspace(app),
+            PipelineTab::CrossSeed => crossseed_workspace(app),
+            PipelineTab::History => history_workspace(app),
+            PipelineTab::Swarm => swarm_host(app),
+        })),
     )
 }
 
@@ -1775,18 +1757,14 @@ fn transfer_clients(
 
 #[inline(never)]
 fn pipeline_heading(title: &'static str, text: &'static str, actions: AnyView) -> AnyView {
-    d::el(
+    crate::components::dom::el2(
         "workspace-heading",
-        vec![
-            d::el(
-                "",
-                vec![
-                    d::h2_cls("workspace-title", vec![d::text(title)]),
-                    d::p_t("workspace-description", text.to_string()),
-                ],
-            ),
-            actions,
-        ],
+        crate::components::dom::el2(
+            "",
+            d::h2_cls("workspace-title", vec![d::text(title)]),
+            d::p_t("workspace-description", text.to_string()),
+        ),
+        actions,
     )
 }
 
@@ -1797,22 +1775,20 @@ fn queue_notice(
     detail: &'static str,
     actions: Vec<AnyView>,
 ) -> AnyView {
-    d::el(
+    crate::components::dom::el3(
         "card queue-notice",
-        vec![
-            d::el("queue-symbol", vec![sk::icon(icon, 24)]),
-            d::el_role(
-                "queue-copy",
-                "status",
-                String::new(),
-                false,
-                vec![
-                    d::h3_t("", title.to_string()),
-                    d::p_t("", detail.to_string()),
-                ],
-            ),
-            d::el("queue-actions", actions),
-        ],
+        crate::components::dom::el1("queue-symbol", sk::icon(icon, 24)),
+        d::el_role(
+            "queue-copy",
+            "status",
+            String::new(),
+            false,
+            vec![
+                d::h3_t("", title.to_string()),
+                d::p_t("", detail.to_string()),
+            ],
+        ),
+        d::el("queue-actions", actions),
     )
 }
 
@@ -1844,7 +1820,7 @@ fn render_transfer_name_cell(r: &TransferRow, multi_inst: bool) -> AnyView {
             "Private tracker (BEP-27 locked)".to_string(),
             vec![
                 sk::icon(IconKind::Shield, 11),
-                k::span("", "Priv".to_string()),
+                crate::components::dom::span_s("", "Priv"),
             ],
         ));
     }
@@ -1867,12 +1843,10 @@ fn render_transfer_name_cell(r: &TransferRow, multi_inst: bool) -> AnyView {
     if !tracker_line.is_empty() {
         bot.push(k::span("field-hint sensitive-text trunc", tracker_line));
     }
-    k::div(
+    crate::components::dom::el2(
         "",
-        vec![
-            sk::el_s("flex", "gap:6px;min-width:0;", top),
-            k::div("flex wrap transfer-meta", bot),
-        ],
+        sk::el_s("flex", "gap:6px;min-width:0;", top),
+        k::div("flex wrap transfer-meta", bot),
     )
 }
 
@@ -1903,16 +1877,14 @@ fn render_transfer_progress_cell(r: &TransferRow) -> AnyView {
         _ if r.pct >= 100.0 => "progress-fill ok",
         _ => "progress-fill",
     };
-    k::div(
+    crate::components::dom::el2(
         "",
-        vec![
-            sk::div_ts(
-                "mono",
-                "font-size:12px;",
-                crate::api::sbuf!(fmt_fixed1(r.pct), "%", eta),
-            ),
-            d::progress_track(fill_cls, r.pct),
-        ],
+        sk::div_ts(
+            "mono",
+            "font-size:12px;",
+            crate::api::sbuf!(fmt_fixed1(r.pct), "%", eta),
+        ),
+        d::progress_track(fill_cls, r.pct),
     )
 }
 
@@ -1973,16 +1945,18 @@ fn render_add_transfer_modal(
                             "modal-card",
                             "Add transfer",
                             Rc::new(move || app.transfer_add_open.set(false)),
-                            d::h3_t("", "Adding transfers is unavailable".into()),
-                            vec![d::p_t(
+                            crate::components::dom::h3_s("", "Adding transfers is unavailable"),
+                            vec![crate::components::dom::p_s(
                                 "",
-                                "Check your download clients and write permissions in Setup."
-                                    .into(),
+                                "Check your download clients and write permissions in Setup.",
                             )],
                         )
                     }
                 };
-                let drop_head = vec![k::span("field-label", "Transfer file".to_string())];
+                let drop_head = vec![crate::components::dom::span_s(
+                    "field-label",
+                    "Transfer file",
+                )];
                 let mut body = Vec::new();
                 body.push(pk::drop_zone(
                     drag_over,
@@ -2010,9 +1984,9 @@ fn render_add_transfer_modal(
                                 );
                             }),
                         ),
-                        k::div(
+                        crate::components::dom::el1(
                             "field-hint",
-                            vec![k::dyn_v(Box::new(move || {
+                            k::dyn_v(Box::new(move || {
                                 let msg = if torrent_reading.get() {
                                     "Reading file...".to_string()
                                 } else if !torrent_filename.get().is_empty() {
@@ -2028,7 +2002,7 @@ fn render_add_transfer_modal(
                                     ""
                                 };
                                 k::span(cls, msg)
-                            }))],
+                            })),
                         ),
                         k::show_if(
                             Box::new(move || torrent_b64.get().is_some()),
@@ -2050,7 +2024,7 @@ fn render_add_transfer_modal(
                     || filename.to_ascii_lowercase().ends_with(".nzb");
                 let supported = if nzb { client.nzb } else { client.torrent };
                 if !supported {
-                    body.push(d::p_t("banner warn", "No writable client accepts this file type. Clear the file to choose another.".into()));
+                    body.push(crate::components::dom::p_s("banner warn", "No writable client accepts this file type. Clear the file to choose another."));
                 } else if nzb {
                     body.push(d::field_input(
                         "Usenet instance ID",
@@ -2111,16 +2085,14 @@ fn render_add_transfer_modal(
                             ),
                         ));
                     }
-                    body.push(d::el(
+                    body.push(crate::components::dom::el2(
                         "two-col",
-                        vec![
-                            d::field_input("Category (or Custom)", "e.g. tv-sonarr", cat_in),
-                            d::field_input(
-                                "Tags (comma-separated)",
-                                "e.g. cross-seed, permaseed",
-                                tags_in,
-                            ),
-                        ],
+                        d::field_input("Category (or Custom)", "e.g. tv-sonarr", cat_in),
+                        d::field_input(
+                            "Tags (comma-separated)",
+                            "e.g. cross-seed, permaseed",
+                            tags_in,
+                        ),
                     ));
                     body.push(d::field_input(
                         "Save Path (optional)",
@@ -2144,29 +2116,27 @@ fn render_add_transfer_modal(
                         vec![d::el(
                             "stack g-8 mt-10",
                             vec![
-                                d::el(
+                                crate::components::dom::el2(
                                     "two-col",
-                                    vec![
-                                        d::field_select(
-                                            "Content Layout",
-                                            layout_in,
-                                            &[
-                                                ("", "Client Default"),
-                                                ("Original", "Original"),
-                                                ("Subfolder", "Create Subfolder"),
-                                                ("NoSubfolder", "Don't Create Subfolder"),
-                                            ],
-                                        ),
-                                        d::field_select(
-                                            "Stop Condition",
-                                            stop_cond_in,
-                                            &[
-                                                ("", "None"),
-                                                ("MetadataReceived", "Metadata Received"),
-                                                ("FilesChecked", "Files Checked"),
-                                            ],
-                                        ),
-                                    ],
+                                    d::field_select(
+                                        "Content Layout",
+                                        layout_in,
+                                        &[
+                                            ("", "Client Default"),
+                                            ("Original", "Original"),
+                                            ("Subfolder", "Create Subfolder"),
+                                            ("NoSubfolder", "Don't Create Subfolder"),
+                                        ],
+                                    ),
+                                    d::field_select(
+                                        "Stop Condition",
+                                        stop_cond_in,
+                                        &[
+                                            ("", "None"),
+                                            ("MetadataReceived", "Metadata Received"),
+                                            ("FilesChecked", "Files Checked"),
+                                        ],
+                                    ),
                                 ),
                                 d::field_input("Rename Torrent (optional)", "", rename_in),
                                 k::check("Use Incomplete / Download Path", use_dl_path_in),
@@ -2344,7 +2314,7 @@ fn render_add_transfer_modal(
                     "modal-card",
                     "Add transfer",
                     Rc::new(move || app.transfer_add_open.set(false)),
-                    d::h3_t("", "Add transfer".into()),
+                    crate::components::dom::h3_s("", "Add transfer"),
                     body,
                 )
             }))
@@ -2420,7 +2390,7 @@ fn transfers_workspace(app: AppState) -> AnyView {
     });
     let search_raw = hk::sig_str("");
     let search_debounced = hk::sig_str("");
-    let search_seq = RwSignal::new(0u64);
+    let search_seq = crate::components::dom::sig_u64(0);
     let filters = filters::Filters::new();
     let instance_filter = hk::sig_str("all");
     let backend_filter = hk::sig_str("all");
@@ -2462,8 +2432,8 @@ fn transfers_workspace(app: AppState) -> AnyView {
     on_cleanup(move || resize.remove());
     let layout = columns::Layout::new(cards, app.density.get_untracked() == "compact");
     let scroll_top = RwSignal::new(0.0f64);
-    let selection = RwSignal::new(BTreeSet::<String>::new());
-    let focused_key = RwSignal::new(Option::<String>::None);
+    let selection = crate::components::dom::sig_set_str();
+    let focused_key = crate::components::dom::sig_opt_str();
     let batch_busy = hk::sig_bool(false);
 
     let inspector = inspection::Inspector::new(inspection::PeerRequests::new(app, None));
@@ -2482,7 +2452,7 @@ fn transfers_workspace(app: AppState) -> AnyView {
     let magnet_in = hk::sig_str("");
     let cat_in = hk::sig_str("");
     let paused_in = hk::sig_bool(false);
-    let torrent_b64 = RwSignal::new(Option::<String>::None);
+    let torrent_b64 = crate::components::dom::sig_opt_str();
     let torrent_filename = hk::sig_str("");
     let torrent_reading = hk::sig_bool(false);
     let drag_over = hk::sig_bool(false);
@@ -2607,7 +2577,7 @@ fn transfers_workspace(app: AppState) -> AnyView {
 
     // Visibility-gated polling: 2s fallback when WS disconnected, gentle 12s reconcile when WS live
     {
-        let poll_n = RwSignal::new(0u64);
+        let poll_n = crate::components::dom::sig_u64(0);
         let poll_cb = Closure::<dyn FnMut()>::new(move || {
             if !document_is_visible() {
                 return;
@@ -3029,37 +2999,33 @@ fn transfers_workspace(app: AppState) -> AnyView {
                 "",
                 d::text("Client tools"),
                 vec![
-                    d::el(
+                    crate::components::dom::el4(
                         "queue-actions",
-                        vec![
-                            d::show_if(
-                                move || clients.get().qbit,
-                                move || {
-                                    d::el(
-                                        "queue-actions",
-                                        vec![
-                                            sk::btn_icon(
-                                                "btn sm",
-                                                IconKind::Sliders,
-                                                15,
-                                                "qBittorrent settings",
-                                                move || app.qbit_drawer_open.set(true),
-                                            ),
-                                            d::btn("btn sm", "Categories and tags", move || {
-                                                app.qbit_cats_open.set(true)
-                                            }),
-                                        ],
-                                    )
-                                },
-                            ),
-                            d::btn("btn sm", "Create .torrent", move || {
-                                app.torrent_create_open.set(true)
-                            }),
-                            sk::btn_icon("btn sm", IconKind::Globe, 15, "Swarm globe", move || {
-                                app.navigate(Route::Globe)
-                            }),
-                            setup("btn sm"),
-                        ],
+                        d::show_if(
+                            move || clients.get().qbit,
+                            move || {
+                                crate::components::dom::el2(
+                                    "queue-actions",
+                                    sk::btn_icon(
+                                        "btn sm",
+                                        IconKind::Sliders,
+                                        15,
+                                        "qBittorrent settings",
+                                        move || app.qbit_drawer_open.set(true),
+                                    ),
+                                    d::btn("btn sm", "Categories and tags", move || {
+                                        app.qbit_cats_open.set(true)
+                                    }),
+                                )
+                            },
+                        ),
+                        d::btn("btn sm", "Create .torrent", move || {
+                            app.torrent_create_open.set(true)
+                        }),
+                        sk::btn_icon("btn sm", IconKind::Globe, 15, "Swarm globe", move || {
+                            app.navigate(Route::Globe)
+                        }),
+                        setup("btn sm"),
                     ),
                     render_qbit_fleet_strip(app, instance_filter, scroll_top),
                 ],
@@ -3068,31 +3034,27 @@ fn transfers_workspace(app: AppState) -> AnyView {
     );
 
     let freed = RwSignal::new(None);
-    let heading = d::el(
+    let heading = crate::components::dom::el2(
         "workspace-heading",
-        vec![
-            d::dyn_v(move || {
-                if populated.get() {
-                    boards.headline(freed)
-                } else {
-                    d::h2_cls("workspace-title headline", vec![d::text("Transfers")])
-                }
-            }),
-            d::el(
-                "queue-actions",
-                vec![
-                    d::show_if(move || populated.get(), move || boards::picker(arrange)),
-                    d::show_if(
-                        move || {
-                            let c = clients.get();
-                            populated.get() && (c.torrent || c.nzb)
-                        },
-                        add_transfer,
-                    ),
-                    tools,
-                ],
+        d::dyn_v(move || {
+            if populated.get() {
+                boards.headline(freed)
+            } else {
+                d::h2_cls("workspace-title headline", vec![d::text("Transfers")])
+            }
+        }),
+        crate::components::dom::el3(
+            "queue-actions",
+            d::show_if(move || populated.get(), move || boards::picker(arrange)),
+            d::show_if(
+                move || {
+                    let c = clients.get();
+                    populated.get() && (c.torrent || c.nzb)
+                },
+                add_transfer,
             ),
-        ],
+            tools,
+        ),
     );
 
     let fleet_summary = d::show_if(
@@ -3123,7 +3085,7 @@ fn transfers_workspace(app: AppState) -> AnyView {
                         d::span_t("", crate::api::sbuf!(fmt_bytes(size), " total")),
                         d::span_t("queue-down", crate::api::sbuf!("↓ ", fmt_speed(dl))),
                         d::span_t("queue-up", crate::api::sbuf!("↑ ", fmt_speed(ul))),
-                        d::span_t("queue-scroll-hint", "Scroll ↔".to_string()),
+                        crate::components::dom::span_s("queue-scroll-hint", "Scroll ↔"),
                     ],
                 )
             })
@@ -3165,32 +3127,30 @@ fn transfers_workspace(app: AppState) -> AnyView {
     let review_selection = d::show_if(
         move || populated.get() && hidden.get() > 0,
         move || {
-            d::el(
+            crate::components::dom::el4(
                 "batch-bar",
-                vec![
-                    d::dyn_v(move || {
-                        d::span_t(
-                            "queue-count",
-                            crate::api::sbuf!(
-                                selection.with(BTreeSet::len),
-                                " selected · ",
-                                hidden.get(),
-                                " hidden by filters"
-                            ),
-                        )
-                    }),
-                    d::btn("btn", "Show all", clear_filters),
-                    d::btn("btn", "Deselect hidden", move || {
-                        filtered_rows.with_untracked(|rows| {
-                            selection.update(|keys| {
-                                keys.retain(|key| focused_position(rows, key).is_some());
-                            })
-                        });
-                    }),
-                    d::btn("btn", "Clear selection", move || {
-                        selection.set(BTreeSet::new())
-                    }),
-                ],
+                d::dyn_v(move || {
+                    d::span_t(
+                        "queue-count",
+                        crate::api::sbuf!(
+                            selection.with(BTreeSet::len),
+                            " selected · ",
+                            hidden.get(),
+                            " hidden by filters"
+                        ),
+                    )
+                }),
+                d::btn("btn", "Show all", clear_filters),
+                d::btn("btn", "Deselect hidden", move || {
+                    filtered_rows.with_untracked(|rows| {
+                        selection.update(|keys| {
+                            keys.retain(|key| focused_position(rows, key).is_some());
+                        })
+                    });
+                }),
+                d::btn("btn", "Clear selection", move || {
+                    selection.set(BTreeSet::new())
+                }),
             )
         },
     );
@@ -3220,321 +3180,306 @@ fn transfers_workspace(app: AppState) -> AnyView {
                 "",
                 "toolbar",
                 "Batch Transfer Actions",
-                vec![d::el(
+                vec![crate::components::dom::el3(
                     "stack g-6 w-full",
-                    vec![
-                        d::el(
-                            "flex wrap g-6 ai-c",
-                            vec![
-                                k::dyn_v(Box::new(move || {
-                                    k::span(
-                                        "badge accent mono",
-                                        crate::api::fmt_suf(
-                                            &(selected_hashes.with(|s| s.len())),
-                                            " selected",
-                                        ),
-                                    )
-                                })),
-                                batch_btn(
-                                    "btn sm",
-                                    "Pause",
-                                    json!({ "action": "pause" }),
-                                    "Paused",
-                                ),
-                                batch_btn(
-                                    "btn sm primary",
-                                    "Resume",
-                                    json!({ "action": "resume" }),
-                                    "Resumed",
-                                ),
-                                batch_btn(
-                                    "btn sm",
-                                    "Recheck",
-                                    json!({ "action": "recheck" }),
-                                    "Recheck started",
-                                ),
-                                batch_btn(
-                                    "btn sm",
-                                    "Reannounce",
-                                    json!({ "action": "reannounce" }),
-                                    "Reannounce sent",
-                                ),
-                                batch_btn(
-                                    "btn xs",
-                                    "Top",
-                                    json!({ "action": "queue_priority", "op": "top" }),
-                                    "Moved to top",
-                                ),
-                                view! {
-                                    <button
-                                        type="button"
-                                        class="btn xs"
-                                        aria-label="Increase queue priority"
-                                        title="Increase queue priority"
-                                        disabled=move || batch_busy.get()
-                                        on:click=move |_| {
-                                            run_batch_action(
-                                                app,
-                                                selected_hashes,
-                                                batch_busy,
-                                                instance_filter,
-                                                json!({ "action": "queue_priority", "op": "increase" }),
-                                                "Priority raised",
-                                            );
-                                        }
-                                    >"▲"</button>
-                                }
-                                .into_any(),
-                                view! {
-                                    <button
-                                        type="button"
-                                        class="btn xs"
-                                        aria-label="Decrease queue priority"
-                                        title="Decrease queue priority"
-                                        disabled=move || batch_busy.get()
-                                        on:click=move |_| {
-                                            run_batch_action(
-                                                app,
-                                                selected_hashes,
-                                                batch_busy,
-                                                instance_filter,
-                                                json!({ "action": "queue_priority", "op": "decrease" }),
-                                                "Priority lowered",
-                                            );
-                                        }
-                                    >"▼"</button>
-                                }
-                                .into_any(),
-                                batch_btn(
-                                    "btn xs",
-                                    "Bot",
-                                    json!({ "action": "queue_priority", "op": "bottom" }),
-                                    "Moved to bottom",
-                                ),
-                                k::btn(
-                                    "btn sm",
-                                    "Limits",
-                                    Box::new(move || batch_lim_open.update(|v| *v = !*v)),
-                                ),
-                                k::btn_dis(
-                                    "btn sm danger",
-                                    "Remove",
-                                    Box::new(move || batch_busy.get()),
-                                    "",
-                                    Box::new(move || {
-                                        let hashes = selected_hashes.get_untracked();
-                                        if hashes.is_empty() {
-                                            return;
-                                        }
-                                        let keys = selection.get_untracked();
-                                        let map = row_by_key.get_untracked();
-                                        let any_priv = keys
-                                            .iter()
-                                            .any(|key| map.get(key).is_some_and(|r| r.is_private));
-                                        let single = keys.first().and_then(|key| map.get(key));
-                                        let label = if hashes.len() == 1 {
-                                            single
-                                                .map(|r| r.name.clone())
-                                                .unwrap_or_else(|| hashes[0].clone())
-                                        } else {
-                                            crate::api::fmt_suf(
-                                                &(hashes.len()),
-                                                " selected transfers",
-                                            )
-                                        };
-                                        let tracker = if hashes.len() == 1 {
-                                            single.map(|r| r.tracker.clone()).unwrap_or_default()
-                                        } else {
-                                            "Multiple trackers".to_string()
-                                        };
-                                        app.transfer_remove_target.set(Some(
-                                            TransferRemoveTarget {
-                                                hashes,
-                                                label,
-                                                is_private: any_priv,
-                                                tracker,
-                                            },
-                                        ));
-                                    }),
-                                ),
-                                k::btn(
-                                    "btn sm ghost",
-                                    "Clear",
-                                    Box::new(move || selection.set(BTreeSet::new())),
-                                ),
-                            ],
-                        ),
-                        d::el(
-                            "flex wrap g-6 ai-c",
-                            vec![
-                                d::select_ex(
-                                    "",
-                                    "input-sm",
-                                    "Batch category",
-                                    Box::new(move || batch_cat_in.get()),
-                                    Box::new(move |v| batch_cat_in.set(v)),
-                                    Box::new(move || {
-                                        cat_opts_from_values(
-                                            "Set Category...",
-                                            &qbit_categories.get(),
-                                        )
-                                    }),
-                                ),
-                                k::btn_dis(
-                                    "btn xs",
-                                    "Apply Cat",
-                                    Box::new(move || {
-                                        batch_busy.get() || batch_cat_in.with(String::is_empty)
-                                    }),
-                                    "",
-                                    Box::new(move || {
-                                        let cat = batch_cat_in.get_untracked();
+                    d::el(
+                        "flex wrap g-6 ai-c",
+                        vec![
+                            k::dyn_v(Box::new(move || {
+                                k::span(
+                                    "badge accent mono",
+                                    crate::api::fmt_suf(
+                                        &(selected_hashes.with(|s| s.len())),
+                                        " selected",
+                                    ),
+                                )
+                            })),
+                            batch_btn("btn sm", "Pause", json!({ "action": "pause" }), "Paused"),
+                            batch_btn(
+                                "btn sm primary",
+                                "Resume",
+                                json!({ "action": "resume" }),
+                                "Resumed",
+                            ),
+                            batch_btn(
+                                "btn sm",
+                                "Recheck",
+                                json!({ "action": "recheck" }),
+                                "Recheck started",
+                            ),
+                            batch_btn(
+                                "btn sm",
+                                "Reannounce",
+                                json!({ "action": "reannounce" }),
+                                "Reannounce sent",
+                            ),
+                            batch_btn(
+                                "btn xs",
+                                "Top",
+                                json!({ "action": "queue_priority", "op": "top" }),
+                                "Moved to top",
+                            ),
+                            view! {
+                                <button
+                                    type="button"
+                                    class="btn xs"
+                                    aria-label="Increase queue priority"
+                                    title="Increase queue priority"
+                                    disabled=move || batch_busy.get()
+                                    on:click=move |_| {
                                         run_batch_action(
                                             app,
                                             selected_hashes,
                                             batch_busy,
                                             instance_filter,
-                                            json!({ "action": "set_category", "category": cat }),
-                                            "Category updated",
+                                            json!({ "action": "queue_priority", "op": "increase" }),
+                                            "Priority raised",
                                         );
-                                    }),
-                                ),
-                                d::input_aria(
-                                    "text",
-                                    "input-sm sensitive-text",
-                                    "Tag(s) comma-sep",
-                                    "Batch tags",
+                                    }
+                                >"▲"</button>
+                            }
+                            .into_any(),
+                            view! {
+                                <button
+                                    type="button"
+                                    class="btn xs"
+                                    aria-label="Decrease queue priority"
+                                    title="Decrease queue priority"
+                                    disabled=move || batch_busy.get()
+                                    on:click=move |_| {
+                                        run_batch_action(
+                                            app,
+                                            selected_hashes,
+                                            batch_busy,
+                                            instance_filter,
+                                            json!({ "action": "queue_priority", "op": "decrease" }),
+                                            "Priority lowered",
+                                        );
+                                    }
+                                >"▼"</button>
+                            }
+                            .into_any(),
+                            batch_btn(
+                                "btn xs",
+                                "Bot",
+                                json!({ "action": "queue_priority", "op": "bottom" }),
+                                "Moved to bottom",
+                            ),
+                            k::btn(
+                                "btn sm",
+                                "Limits",
+                                Box::new(move || batch_lim_open.update(|v| *v = !*v)),
+                            ),
+                            k::btn_dis(
+                                "btn sm danger",
+                                "Remove",
+                                Box::new(move || batch_busy.get()),
+                                "",
+                                Box::new(move || {
+                                    let hashes = selected_hashes.get_untracked();
+                                    if hashes.is_empty() {
+                                        return;
+                                    }
+                                    let keys = selection.get_untracked();
+                                    let map = row_by_key.get_untracked();
+                                    let any_priv = keys
+                                        .iter()
+                                        .any(|key| map.get(key).is_some_and(|r| r.is_private));
+                                    let single = keys.first().and_then(|key| map.get(key));
+                                    let label = if hashes.len() == 1 {
+                                        single
+                                            .map(|r| r.name.clone())
+                                            .unwrap_or_else(|| hashes[0].clone())
+                                    } else {
+                                        crate::api::fmt_suf(&(hashes.len()), " selected transfers")
+                                    };
+                                    let tracker = if hashes.len() == 1 {
+                                        single.map(|r| r.tracker.clone()).unwrap_or_default()
+                                    } else {
+                                        "Multiple trackers".to_string()
+                                    };
+                                    app.transfer_remove_target.set(Some(TransferRemoveTarget {
+                                        hashes,
+                                        label,
+                                        is_private: any_priv,
+                                        tracker,
+                                    }));
+                                }),
+                            ),
+                            k::btn(
+                                "btn sm ghost",
+                                "Clear",
+                                Box::new(move || selection.set(BTreeSet::new())),
+                            ),
+                        ],
+                    ),
+                    d::el(
+                        "flex wrap g-6 ai-c",
+                        vec![
+                            d::select_ex(
+                                "",
+                                "input-sm",
+                                "Batch category",
+                                Box::new(move || batch_cat_in.get()),
+                                Box::new(move |v| batch_cat_in.set(v)),
+                                Box::new(move || {
+                                    cat_opts_from_values("Set Category...", &qbit_categories.get())
+                                }),
+                            ),
+                            k::btn_dis(
+                                "btn xs",
+                                "Apply Cat",
+                                Box::new(move || {
+                                    batch_busy.get() || batch_cat_in.with(String::is_empty)
+                                }),
+                                "",
+                                Box::new(move || {
+                                    let cat = batch_cat_in.get_untracked();
+                                    run_batch_action(
+                                        app,
+                                        selected_hashes,
+                                        batch_busy,
+                                        instance_filter,
+                                        json!({ "action": "set_category", "category": cat }),
+                                        "Category updated",
+                                    );
+                                }),
+                            ),
+                            d::input_aria(
+                                "text",
+                                "input-sm sensitive-text",
+                                "Tag(s) comma-sep",
+                                "Batch tags",
+                                batch_tag_in,
+                                None,
+                            ),
+                            batch_tag_btn(
+                                BatchTagCtx {
+                                    app,
                                     batch_tag_in,
-                                    None,
-                                ),
-                                batch_tag_btn(
-                                    BatchTagCtx {
-                                        app,
-                                        batch_tag_in,
-                                        selected_hashes,
-                                        batch_busy,
-                                        instance_filter,
-                                    },
-                                    "+Tag",
-                                    "add_tags",
-                                    "Tags added",
-                                ),
-                                batch_tag_btn(
-                                    BatchTagCtx {
-                                        app,
-                                        batch_tag_in,
-                                        selected_hashes,
-                                        batch_busy,
-                                        instance_filter,
-                                    },
-                                    "-Tag",
-                                    "remove_tags",
-                                    "Tags removed",
-                                ),
-                            ],
-                        ),
-                        d::show_if_boxed(
-                            Box::new(move || batch_lim_open.get()),
-                            Box::new(move || {
-                                d::el(
-                                    "flex wrap g-6 ai-c",
-                                    vec![
-                                        d::input_aria(
-                                            "number",
-                                            "input-sm mono",
-                                            "DL KiB/s",
-                                            "Batch download limit KiB/s",
-                                            batch_dl_kib,
-                                            None,
-                                        ),
-                                        d::input_aria(
-                                            "number",
-                                            "input-sm mono",
-                                            "UL KiB/s",
-                                            "Batch upload limit KiB/s",
-                                            batch_ul_kib,
-                                            None,
-                                        ),
-                                        k::btn_dis(
-                                            "btn xs primary",
-                                            "Apply Speed",
-                                            Box::new(move || batch_busy.get()),
-                                            "",
-                                            Box::new(move || {
-                                                let dl = parse_sig_i64(batch_dl_kib)
-                                                    .map(|v| v.max(0).saturating_mul(1024));
-                                                let ul = parse_sig_i64(batch_ul_kib)
-                                                    .map(|v| v.max(0).saturating_mul(1024));
-                                                run_batch_action(
-                                                    app,
-                                                    selected_hashes,
-                                                    batch_busy,
-                                                    instance_filter,
-                                                    json!({
-                                                        "action": "set_speed_limits",
-                                                        "download_limit_bps": dl,
-                                                        "upload_limit_bps": ul
-                                                    }),
-                                                    "Speed limits set",
-                                                );
-                                            }),
-                                        ),
-                                        d::input_aria(
-                                            "number",
-                                            "input-sm mono",
-                                            "Ratio",
-                                            "Batch ratio limit",
-                                            batch_ratio,
-                                            None,
-                                        ),
-                                        d::input_aria(
-                                            "number",
-                                            "input-sm mono",
-                                            "Seed mins",
-                                            "Batch seeding time limit minutes",
-                                            batch_seed_mins,
-                                            None,
-                                        ),
-                                        d::select_static(
-                                            "input-sm",
-                                            "Share limits mode",
-                                            batch_share_mode,
-                                            &[
-                                                ("", "Mode: Default"),
-                                                ("Default", "Default"),
-                                                ("MatchAny", "MatchAny"),
-                                                ("MatchAll", "MatchAll"),
-                                            ],
-                                        ),
-                                        k::btn_dis(
-                                            "btn xs primary",
-                                            "Apply Share",
-                                            Box::new(move || batch_busy.get()),
-                                            "",
-                                            Box::new(move || {
-                                                let r = parse_sig_f64(batch_ratio);
-                                                let m = parse_sig_i64(batch_seed_mins);
-                                                let mode = batch_share_mode.get_untracked();
-                                                run_batch_action(
-                                                    app,
-                                                    selected_hashes,
-                                                    batch_busy,
-                                                    instance_filter,
-                                                    json!({
-                                                        "action": "set_share_limits",
-                                                        "ratio_limit": r,
-                                                        "seeding_time_limit_mins": m,
-                                                        "share_limits_mode": if mode.is_empty() { None::<String> } else { Some(mode) },
-                                                    }),
-                                                    "Share limits set",
-                                                );
-                                            }),
-                                        ),
-                                    ],
-                                )
-                            }),
-                        ),
-                    ],
+                                    selected_hashes,
+                                    batch_busy,
+                                    instance_filter,
+                                },
+                                "+Tag",
+                                "add_tags",
+                                "Tags added",
+                            ),
+                            batch_tag_btn(
+                                BatchTagCtx {
+                                    app,
+                                    batch_tag_in,
+                                    selected_hashes,
+                                    batch_busy,
+                                    instance_filter,
+                                },
+                                "-Tag",
+                                "remove_tags",
+                                "Tags removed",
+                            ),
+                        ],
+                    ),
+                    d::show_if_boxed(
+                        Box::new(move || batch_lim_open.get()),
+                        Box::new(move || {
+                            d::el(
+                                "flex wrap g-6 ai-c",
+                                vec![
+                                    d::input_aria(
+                                        "number",
+                                        "input-sm mono",
+                                        "DL KiB/s",
+                                        "Batch download limit KiB/s",
+                                        batch_dl_kib,
+                                        None,
+                                    ),
+                                    d::input_aria(
+                                        "number",
+                                        "input-sm mono",
+                                        "UL KiB/s",
+                                        "Batch upload limit KiB/s",
+                                        batch_ul_kib,
+                                        None,
+                                    ),
+                                    k::btn_dis(
+                                        "btn xs primary",
+                                        "Apply Speed",
+                                        Box::new(move || batch_busy.get()),
+                                        "",
+                                        Box::new(move || {
+                                            let dl = parse_sig_i64(batch_dl_kib)
+                                                .map(|v| v.max(0).saturating_mul(1024));
+                                            let ul = parse_sig_i64(batch_ul_kib)
+                                                .map(|v| v.max(0).saturating_mul(1024));
+                                            run_batch_action(
+                                                app,
+                                                selected_hashes,
+                                                batch_busy,
+                                                instance_filter,
+                                                json!({
+                                                    "action": "set_speed_limits",
+                                                    "download_limit_bps": dl,
+                                                    "upload_limit_bps": ul
+                                                }),
+                                                "Speed limits set",
+                                            );
+                                        }),
+                                    ),
+                                    d::input_aria(
+                                        "number",
+                                        "input-sm mono",
+                                        "Ratio",
+                                        "Batch ratio limit",
+                                        batch_ratio,
+                                        None,
+                                    ),
+                                    d::input_aria(
+                                        "number",
+                                        "input-sm mono",
+                                        "Seed mins",
+                                        "Batch seeding time limit minutes",
+                                        batch_seed_mins,
+                                        None,
+                                    ),
+                                    d::select_static(
+                                        "input-sm",
+                                        "Share limits mode",
+                                        batch_share_mode,
+                                        &[
+                                            ("", "Mode: Default"),
+                                            ("Default", "Default"),
+                                            ("MatchAny", "MatchAny"),
+                                            ("MatchAll", "MatchAll"),
+                                        ],
+                                    ),
+                                    k::btn_dis(
+                                        "btn xs primary",
+                                        "Apply Share",
+                                        Box::new(move || batch_busy.get()),
+                                        "",
+                                        Box::new(move || {
+                                            let r = parse_sig_f64(batch_ratio);
+                                            let m = parse_sig_i64(batch_seed_mins);
+                                            let mode = batch_share_mode.get_untracked();
+                                            run_batch_action(
+                                                app,
+                                                selected_hashes,
+                                                batch_busy,
+                                                instance_filter,
+                                                json!({
+                                                    "action": "set_share_limits",
+                                                    "ratio_limit": r,
+                                                    "seeding_time_limit_mins": m,
+                                                    "share_limits_mode": if mode.is_empty() { None::<String> } else { Some(mode) },
+                                                }),
+                                                "Share limits set",
+                                            );
+                                        }),
+                                    ),
+                                ],
+                            )
+                        }),
+                    ),
                 )],
             )
         }),
@@ -3718,16 +3663,7 @@ fn transfers_workspace(app: AppState) -> AnyView {
                     {toolbar}
                     {review_selection}
                     {batch_bar}
-                    {d::el(
-                        "queue-workspace",
-                        vec![
-                            sidebar,
-                            d::el(
-                                "queue-main",
-                                vec![table_section, queue.details(), fleet_summary],
-                            ),
-                        ],
-                    )}
+                    {crate::components::dom::el2("queue-workspace", sidebar, crate::components::dom::el3("queue-main", table_section, queue.details(), fleet_summary))}
                 </div>
             }
             .into_any(),
@@ -3774,12 +3710,12 @@ fn transfer_inspector_drawer(
     refresh_inspector(hash.clone(), inspected_hash, inspect_data, inspect_diag);
     let selected_files = RwSignal::new(BTreeSet::<usize>::new());
     let batch_prio = hk::sig_str("1");
-    let file_policy_err = RwSignal::new(Option::<String>::None);
-    let armed_ban_peer = RwSignal::new(Option::<String>::None);
+    let file_policy_err = crate::components::dom::sig_opt_str();
+    let armed_ban_peer = crate::components::dom::sig_opt_str();
 
     let form_inited = hk::sig_bool(false);
     let last_form_hash = hk::sig_str("");
-    let sub_fetch_seq = RwSignal::new(0u64);
+    let sub_fetch_seq = crate::components::dom::sig_u64(0);
     let ratio_in = hk::sig_str("");
     let seed_mins_in = hk::sig_str("");
     let inactive_mins_in = hk::sig_str("");
@@ -3999,7 +3935,24 @@ fn transfer_inspector_drawer(
         )
     };
 
-    let diagnosis = connection::diagnosis(inspector, hash.clone());
+    let last_refresh = RwSignal::new(app.refresh_tick.get_untracked());
+    let h_refresh = hash.clone();
+    k::effect(Box::new(move || {
+        let tick = app.refresh_tick.get();
+        if tick != last_refresh.get_untracked() {
+            last_refresh.set(tick);
+            if inspected_hash.get_untracked().as_deref() == Some(h_refresh.as_str()) {
+                refresh_inspector(
+                    h_refresh.clone(),
+                    inspected_hash,
+                    inspect_data,
+                    inspect_diag,
+                );
+            }
+        }
+    }));
+
+    let diagnosis = connection::diagnosis(app, inspector, hash.clone());
     let action_row = k::div(
         "flex wrap",
         vec![
@@ -4060,61 +4013,45 @@ fn transfer_inspector_drawer(
     let priority_row = k::div(
         "flex wrap ai-c g-6",
         vec![
-            d::span_t("field-label", "Queue position".into()),
+            crate::components::dom::span_s("field-label", "Queue position"),
             prio_btn("Top", "top"),
             prio_btn("Move up", "increase"),
             prio_btn("Move down", "decrease"),
             prio_btn("Bottom", "bottom"),
         ],
     );
-    let danger_row = k::div(
+    let danger_row = crate::components::dom::el2(
         "flex wrap inspector-danger",
-        vec![
-            k::btn(
-                "btn sm danger",
-                "Remove",
-                Box::new(move || {
-                    let d = inspect_data.get_untracked();
-                    let inf = d.get("info");
-                    let name = inf
-                        .map(|i| s_field(i, &["name"]).to_string())
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or_else(|| h_rm.clone());
-                    let is_priv = inf.map(|i| b_field(i, &["is_private"])).unwrap_or(false);
-                    let tracker = inf
-                        .map(|i| s_field(i, &["tracker_domain", "tracker_host"]).to_string())
-                        .unwrap_or_default();
-                    app.transfer_remove_target.set(Some(TransferRemoveTarget {
-                        hashes: vec![h_rm.clone()],
-                        label: name,
-                        is_private: is_priv,
-                        tracker,
-                    }));
-                }),
-            ),
-            k::btn(
-                "btn sm danger",
-                "Blocklist",
-                Box::new(move || {
-                    app.danger_confirm.set(Some(crate::state::DangerConfirmReq {
-                        title: "Blocklist release".to_string(),
-                        subtitle: h_b.clone(),
-                        blast_summary:
-                            "Monarr will block future grabs of this release. The current transfer stays in the client and its files stay on disk."
-                                .to_string(),
-                        confirm_label: "Blocklist release".to_string(),
-                        ack_label: Some(
-                            "I understand that removing this transfer requires a separate review."
-                                .to_string(),
-                        ),
-                        endpoint: transfer_ep(&h_b, "/blocklist"),
-                        method: "POST".to_string(),
-                        payload: json!({ "reason": "manual_blocklist" }),
-                        on_done_msg: "Release blocklisted".to_string(),
-                    }));
-                }),
-            ),
-        ],
+        k::btn(
+            "btn sm danger",
+            "Remove",
+            Box::new(move || {
+                let d = inspect_data.get_untracked();
+                let inf = d.get("info");
+                let name = inf
+                    .map(|i| s_field(i, &["name"]).to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| h_rm.clone());
+                let is_priv = inf.map(|i| b_field(i, &["is_private"])).unwrap_or(false);
+                let tracker = inf
+                    .map(|i| s_field(i, &["tracker_domain", "tracker_host"]).to_string())
+                    .unwrap_or_default();
+                app.transfer_remove_target.set(Some(TransferRemoveTarget {
+                    hashes: vec![h_rm.clone()],
+                    label: name,
+                    is_private: is_priv,
+                    tracker,
+                }));
+            }),
+        ),
+        k::btn(
+            "btn sm danger",
+            "Blocklist",
+            Box::new(move || {
+                app.danger_confirm
+                    .set(Some(connection::blocklist_confirm(h_b.clone())));
+            }),
+        ),
     );
 
     let tab_bar = hk::div_role(
@@ -4166,7 +4103,7 @@ fn transfer_inspector_drawer(
     let tab_body = k::dyn_v(Box::new(move || {
         let d = tracker_data.get().unwrap_or_else(|| inspect_data.get());
         if d.is_null() {
-            return k::div_text("field-hint", "Loading transfer details...".to_string());
+            return crate::components::dom::div_s("field-hint", "Loading transfer details...");
         }
         if let Some(reason) = d.get("inspect_error").and_then(Value::as_str) {
             let h = h_body.clone();
@@ -4244,120 +4181,107 @@ fn transfer_inspector_drawer(
                         })
                         .unwrap_or_else(sk::empty)
                 })));
-                stack.push(k::div(
+                stack.push(crate::components::dom::el3(
                     "row",
-                    vec![
-                        k::span(
-                            "field-label",
-                            crate::api::sbuf!(
-                                files.len(),
-                                " file(s) · Total ",
-                                fmt_bytes(total_sz)
-                            ),
+                    k::span(
+                        "field-label",
+                        crate::api::sbuf!(files.len(), " file(s) · Total ", fmt_bytes(total_sz)),
+                    ),
+                    metrics::Verification::from_value(inf)
+                        .badge()
+                        .unwrap_or_else(sk::empty),
+                    crate::components::dom::el2(
+                        "flex wrap",
+                        hk::select_ex(
+                            "",
+                            "input-sm",
+                            "Batch file priority",
+                            Box::new(move || batch_prio.get()),
+                            Box::new(move |v| batch_prio.set(v)),
+                            Box::new(prio_options),
                         ),
-                        metrics::Verification::from_value(inf)
-                            .badge()
-                            .unwrap_or_else(sk::empty),
-                        k::div(
-                            "flex wrap",
-                            vec![
-                                hk::select_ex(
-                                    "",
-                                    "input-sm",
-                                    "Batch file priority",
-                                    Box::new(move || batch_prio.get()),
-                                    Box::new(move |v| batch_prio.set(v)),
-                                    Box::new(prio_options),
-                                ),
-                                k::btn_dis(
-                                    "btn sm primary",
-                                    "Apply to Selected",
-                                    Box::new(move || selected_files.with(|s| s.is_empty())),
-                                    "",
-                                    Box::new(move || {
-                                        let ids: Vec<usize> =
-                                            selected_files.get_untracked().into_iter().collect();
-                                        let prio: u8 =
-                                            batch_prio.get_untracked().parse().unwrap_or(1);
-                                        spawn_file_priority(
-                                            app,
-                                            h_batch.clone(),
-                                            ids,
-                                            prio,
-                                            "Updated file priorities",
-                                            Some(selected_files),
-                                            file_policy_err,
-                                            inspected_hash,
-                                            inspect_data,
-                                            inspect_diag,
-                                        );
-                                    }),
-                                ),
-                            ],
+                        k::btn_dis(
+                            "btn sm primary",
+                            "Apply to Selected",
+                            Box::new(move || selected_files.with(|s| s.is_empty())),
+                            "",
+                            Box::new(move || {
+                                let ids: Vec<usize> =
+                                    selected_files.get_untracked().into_iter().collect();
+                                let prio: u8 = batch_prio.get_untracked().parse().unwrap_or(1);
+                                spawn_file_priority(
+                                    app,
+                                    h_batch.clone(),
+                                    ids,
+                                    prio,
+                                    "Updated file priorities",
+                                    Some(selected_files),
+                                    file_policy_err,
+                                    inspected_hash,
+                                    inspect_data,
+                                    inspect_diag,
+                                );
+                            }),
                         ),
-                    ],
+                    ),
                 ));
                 let h_rf = h_tab.clone();
                 let h_rdir = h_tab.clone();
-                stack.push(d::el(
+                stack.push(crate::components::dom::el2(
                     "subbox stack g-6",
-                    vec![
-                        d::span_t(
-                            "field-label",
-                            "Rename File or Folder (qBittorrent)".to_string(),
+                    crate::components::dom::span_s(
+                        "field-label",
+                        "Rename File or Folder (qBittorrent)",
+                    ),
+                    crate::components::dom::el4(
+                        "flex wrap g-6",
+                        d::input_aria(
+                            "text",
+                            "input-sm sensitive-text f-1",
+                            "Old relative path",
+                            "Old relative path",
+                            rename_old_in,
+                            None,
                         ),
-                        d::el(
-                            "flex wrap g-6",
-                            vec![
-                                d::input_aria(
-                                    "text",
-                                    "input-sm sensitive-text f-1",
-                                    "Old relative path",
-                                    "Old relative path",
-                                    rename_old_in,
-                                    None,
-                                ),
-                                d::input_aria(
-                                    "text",
-                                    "input-sm sensitive-text f-1",
-                                    "New relative path",
-                                    "New relative path",
-                                    rename_new_in,
-                                    None,
-                                ),
-                                rename_path_btn(
-                                    app,
-                                    "btn xs primary",
-                                    "Rename File",
-                                    "Enter both old and new paths",
-                                    "/rename-file",
-                                    "File renamed",
-                                    "Rename file failed",
-                                    h_rf,
-                                    rename_old_in,
-                                    rename_new_in,
-                                    inspected_hash,
-                                    inspect_data,
-                                    inspect_diag,
-                                ),
-                                rename_path_btn(
-                                    app,
-                                    "btn xs",
-                                    "Rename Folder",
-                                    "Enter both old and new folder paths",
-                                    "/rename-folder",
-                                    "Folder renamed",
-                                    "Rename folder failed",
-                                    h_rdir,
-                                    rename_old_in,
-                                    rename_new_in,
-                                    inspected_hash,
-                                    inspect_data,
-                                    inspect_diag,
-                                ),
-                            ],
+                        d::input_aria(
+                            "text",
+                            "input-sm sensitive-text f-1",
+                            "New relative path",
+                            "New relative path",
+                            rename_new_in,
+                            None,
                         ),
-                    ],
+                        rename_path_btn(
+                            app,
+                            "btn xs primary",
+                            "Rename File",
+                            "Enter both old and new paths",
+                            "/rename-file",
+                            "File renamed",
+                            "Rename file failed",
+                            h_rf,
+                            rename_old_in,
+                            rename_new_in,
+                            inspected_hash,
+                            inspect_data,
+                            inspect_diag,
+                        ),
+                        rename_path_btn(
+                            app,
+                            "btn xs",
+                            "Rename Folder",
+                            "Enter both old and new folder paths",
+                            "/rename-folder",
+                            "Folder renamed",
+                            "Rename folder failed",
+                            h_rdir,
+                            rename_old_in,
+                            rename_new_in,
+                            inspected_hash,
+                            inspect_data,
+                            inspect_diag,
+                        ),
+                    ),
                 ));
                 let ths = vec![
                     d::th_cell(
@@ -4433,12 +4357,10 @@ fn transfer_inspector_drawer(
                             ),
                             sk::td_v(
                                 "",
-                                d::el(
+                                crate::components::dom::el2(
                                     "flex g-4",
-                                    vec![
-                                        verification::file_badge(&f),
-                                        d::span_t("sensitive-text brk-all", path),
-                                    ],
+                                    verification::file_badge(&f),
+                                    d::span_t("sensitive-text brk-all", path),
                                 ),
                             ),
                             sk::td_t("mono nowrap", fmt_bytes(sz)),
@@ -4531,9 +4453,10 @@ fn transfer_inspector_drawer(
                         Some(0) => "No connected peers",
                         _ => "Peer details unavailable",
                     };
-                    return k::div(
+                    return crate::components::dom::el2(
                         "stack g-8",
-                        vec![sk::empty_state(message, ""), add_peer_bar],
+                        sk::empty_state(message, ""),
+                        add_peer_bar,
                     );
                 }
                 let count_lbl = match peers.len() {
@@ -4588,13 +4511,13 @@ fn transfer_inspector_drawer(
                             .unwrap_or_else(|| "—".to_string());
                         let mut flag_kids = Vec::new();
                         if is_i2p {
-                            flag_kids.push(k::span("badge violet", "I2P".to_string()));
+                            flag_kids.push(crate::components::dom::span_s("badge violet", "I2P"));
                         }
                         if is_utp {
-                            flag_kids.push(k::span("badge accent", "uTP".to_string()));
+                            flag_kids.push(crate::components::dom::span_s("badge accent", "uTP"));
                         }
                         if is_mse {
-                            flag_kids.push(k::span("badge violet", "MSE".to_string()));
+                            flag_kids.push(crate::components::dom::span_s("badge violet", "MSE"));
                         }
                         if !flags.is_empty() {
                             flag_kids.push(d::span_t_title("badge mono", flags_desc, flags));
@@ -4618,32 +4541,20 @@ fn transfer_inspector_drawer(
                             sk::td_v("", sk::el_s("flex wrap", "gap:4px;", flag_kids)),
                             sk::td_v(
                                 "mono nowrap fs-12",
-                                k::div(
-                                    "",
-                                    vec![
-                                        k::div_text(
+                                crate::components::dom::el2("", k::div_text(
                                             "",
                                             crate::api::fmt_suf(&fmt_fixed1(prog_pct), "%"),
-                                        ),
-                                        k::div_text(
+                                        ), k::div_text(
                                             "field-hint",
                                             rel_opt
                                                 .map(|r| crate::api::fmt_pre("rel ", &r))
                                                 .unwrap_or_else(|| "—".to_string()),
-                                        ),
-                                    ],
-                                ),
+                                        )),
                             ),
                             sk::td_v("mono nowrap", speed_pair_cell(dl, ul)),
                             sk::td_v(
                                 "mono nowrap fs-12",
-                                k::div(
-                                    "",
-                                    vec![
-                                        k::div_text("", fmt_bytes(dl_tot)),
-                                        k::div_text("field-hint", fmt_bytes(ul_tot)),
-                                    ],
-                                ),
+                                crate::components::dom::el2("", k::div_text("", fmt_bytes(dl_tot)), k::div_text("field-hint", fmt_bytes(ul_tot))),
                             ),
                             sk::td_t("mono nowrap", rtt),
                             sk::td_v(
@@ -4709,27 +4620,25 @@ fn transfer_inspector_drawer(
                         ])
                     })
                     .collect();
-                k::div(
+                crate::components::dom::el3(
                     "stack fill-pane",
-                    vec![
-                        add_peer_bar,
-                        k::div_text("field-label", count_lbl),
-                        d::table_wrap(
-                            &[
-                                "Peer",
-                                "CC",
-                                "Client",
-                                "Proto / Flags",
-                                "Prog / Rel",
-                                "↓ / ↑",
-                                "DL / UL",
-                                "RTT",
-                                "Action",
-                            ],
-                            "fill-scroll",
-                            rows,
-                        ),
-                    ],
+                    add_peer_bar,
+                    k::div_text("field-label", count_lbl),
+                    d::table_wrap(
+                        &[
+                            "Peer",
+                            "CC",
+                            "Client",
+                            "Proto / Flags",
+                            "Prog / Rel",
+                            "↓ / ↑",
+                            "DL / UL",
+                            "RTT",
+                            "Action",
+                        ],
+                        "fill-scroll",
+                        rows,
+                    ),
                 )
             }
             "trackers" => {
@@ -4739,9 +4648,9 @@ fn transfer_inspector_drawer(
                 let writable = !is_private && requests.writable.get();
                 let mut stack = vec![connection::tracker_heading(inf, is_private)];
                 if trackers.is_empty() {
-                    stack.push(d::div_t(
+                    stack.push(crate::components::dom::div_s(
                         "tracker-empty",
-                        "The client returned no tracker reports.".into(),
+                        "The client returned no tracker reports.",
                     ));
                 }
                 let mut tools = Vec::new();
@@ -4786,7 +4695,7 @@ fn transfer_inspector_drawer(
                         d::el(
                             "subbox flex wrap g-6 ai-c",
                             vec![
-                                d::span_t("field-label", "Replace Tracker:".to_string()),
+                                crate::components::dom::span_s("field-label", "Replace Tracker:"),
                                 d::input_aria(
                                     "text",
                                     "input-sm sensitive-text f-1",
@@ -4889,20 +4798,19 @@ fn transfer_inspector_drawer(
             "limits" => {
                 let h_tune = h_tab.clone();
                 let h_loc = h_tab;
-                let mut swarm_head =
-                    vec![k::span("field-label", "Swarm Piece Policies".to_string())];
+                let mut swarm_head = vec![crate::components::dom::span_s(
+                    "field-label",
+                    "Swarm Piece Policies",
+                )];
                 if is_private {
-                    swarm_head.push(k::span(
+                    swarm_head.push(crate::components::dom::span_s(
                         "badge warn",
-                        "Disabled on Private Trackers".to_string(),
+                        "Disabled on Private Trackers",
                     ));
                 }
                 let mut swarm_kids = vec![k::div("row", swarm_head)];
                 if is_private {
-                    swarm_kids.push(k::div_text(
-                        "field-hint",
-                        "Sequential download, first/last piece priority, and super-seeding are disabled on private torrents to protect rarest-first swarm health and tracker rules.".to_string(),
-                    ));
+                    swarm_kids.push(crate::components::dom::div_s("field-hint", "Sequential download, first/last piece priority, and super-seeding are disabled on private torrents to protect rarest-first swarm health and tracker rules."));
                 }
                 for (lbl, sig) in [
                     ("Sequential download", seq_in),
@@ -4917,169 +4825,153 @@ fn transfer_inspector_drawer(
                     ));
                 }
 
-                k::div(
+                crate::components::dom::el2(
                     "stack",
-                    vec![
-                        k::div(
-                            "subbox stack",
-                            vec![
-                                k::div_text(
-                                    "field-label",
-                                    "Per-Torrent Rate & Share Limits".to_string(),
-                                ),
-                                k::div(
-                                    "two-col",
-                                    vec![
-                                        hk::num_field(
-                                            "Ratio Limit",
-                                            "",
-                                            "0.1",
-                                            "Default",
-                                            ratio_in,
-                                        ),
-                                        hk::num_field(
-                                            "Seeding Time Limit (mins)",
-                                            "",
-                                            "",
-                                            "Default",
-                                            seed_mins_in,
-                                        ),
-                                        hk::num_field(
-                                            "Inactive Seed Limit (mins)",
-                                            "",
-                                            "",
-                                            "Default",
-                                            inactive_mins_in,
-                                        ),
-                                        hk::num_field(
-                                            "Download Cap (KiB/s, 0 = Unlimited)",
-                                            "0",
-                                            "",
-                                            "",
-                                            dl_kib_in,
-                                        ),
-                                        hk::num_field(
-                                            "Upload Cap (KiB/s, 0 = Unlimited)",
-                                            "0",
-                                            "",
-                                            "",
-                                            ul_kib_in,
-                                        ),
-                                    ],
-                                ),
-                                k::check("Auto Torrent Management (auto_tmm)", auto_tmm_in),
-                                sk::el_s("subbox stack", "gap:6px;", swarm_kids),
-                                k::btn(
-                                    "btn sm primary",
-                                    "Save Tuning",
-                                    Box::new(move || {
-                                        let mut patch = crate::json_lite::Map::new();
-                                        if let Some(r) = parse_sig_f64(ratio_in) {
-                                            patch.insert("ratio_limit".into(), json!(r));
-                                        }
-                                        if let Some(m) = parse_sig_i64(seed_mins_in) {
-                                            patch
-                                                .insert("seeding_time_limit_mins".into(), json!(m));
-                                        }
-                                        if let Some(im) = parse_sig_i64(inactive_mins_in) {
-                                            patch.insert(
-                                                "inactive_seeding_time_limit_mins".into(),
-                                                json!(im),
-                                            );
-                                        }
-                                        if let Some(dl) = parse_sig_i64(dl_kib_in) {
-                                            patch.insert(
-                                                "download_limit_bps".into(),
-                                                json!(dl.max(0).saturating_mul(1024)),
-                                            );
-                                        }
-                                        if let Some(ul) = parse_sig_i64(ul_kib_in) {
-                                            patch.insert(
-                                                "upload_limit_bps".into(),
-                                                json!(ul.max(0).saturating_mul(1024)),
-                                            );
-                                        }
+                    k::div(
+                        "subbox stack",
+                        vec![
+                            crate::components::dom::div_s(
+                                "field-label",
+                                "Per-Torrent Rate & Share Limits",
+                            ),
+                            k::div(
+                                "two-col",
+                                vec![
+                                    hk::num_field("Ratio Limit", "", "0.1", "Default", ratio_in),
+                                    hk::num_field(
+                                        "Seeding Time Limit (mins)",
+                                        "",
+                                        "",
+                                        "Default",
+                                        seed_mins_in,
+                                    ),
+                                    hk::num_field(
+                                        "Inactive Seed Limit (mins)",
+                                        "",
+                                        "",
+                                        "Default",
+                                        inactive_mins_in,
+                                    ),
+                                    hk::num_field(
+                                        "Download Cap (KiB/s, 0 = Unlimited)",
+                                        "0",
+                                        "",
+                                        "",
+                                        dl_kib_in,
+                                    ),
+                                    hk::num_field(
+                                        "Upload Cap (KiB/s, 0 = Unlimited)",
+                                        "0",
+                                        "",
+                                        "",
+                                        ul_kib_in,
+                                    ),
+                                ],
+                            ),
+                            k::check("Auto Torrent Management (auto_tmm)", auto_tmm_in),
+                            sk::el_s("subbox stack", "gap:6px;", swarm_kids),
+                            k::btn(
+                                "btn sm primary",
+                                "Save Tuning",
+                                Box::new(move || {
+                                    let mut patch = crate::json_lite::Map::new();
+                                    if let Some(r) = parse_sig_f64(ratio_in) {
+                                        patch.insert("ratio_limit".into(), json!(r));
+                                    }
+                                    if let Some(m) = parse_sig_i64(seed_mins_in) {
+                                        patch.insert("seeding_time_limit_mins".into(), json!(m));
+                                    }
+                                    if let Some(im) = parse_sig_i64(inactive_mins_in) {
                                         patch.insert(
-                                            "auto_tmm".into(),
-                                            json!(auto_tmm_in.get_untracked()),
+                                            "inactive_seeding_time_limit_mins".into(),
+                                            json!(im),
                                         );
-                                        if !is_private {
-                                            patch.insert(
-                                                "sequential_download".into(),
-                                                json!(seq_in.get_untracked()),
-                                            );
-                                            patch.insert(
-                                                "first_last_piece_prio".into(),
-                                                json!(fl_prio_in.get_untracked()),
-                                            );
-                                            patch.insert(
-                                                "super_seeding".into(),
-                                                json!(super_seed_in.get_untracked()),
-                                            );
-                                        }
-                                        spawn_inspect_ep(
-                                            app,
-                                            true,
-                                            "/tune",
-                                            Value::Object(patch),
-                                            "Transfer tuning updated",
-                                            "Tune failed",
-                                            false,
-                                            h_tune.clone(),
-                                            inspected_hash,
-                                            inspect_data,
-                                            inspect_diag,
+                                    }
+                                    if let Some(dl) = parse_sig_i64(dl_kib_in) {
+                                        patch.insert(
+                                            "download_limit_bps".into(),
+                                            json!(dl.max(0).saturating_mul(1024)),
                                         );
-                                    }),
-                                ),
-                            ],
+                                    }
+                                    if let Some(ul) = parse_sig_i64(ul_kib_in) {
+                                        patch.insert(
+                                            "upload_limit_bps".into(),
+                                            json!(ul.max(0).saturating_mul(1024)),
+                                        );
+                                    }
+                                    patch.insert(
+                                        "auto_tmm".into(),
+                                        json!(auto_tmm_in.get_untracked()),
+                                    );
+                                    if !is_private {
+                                        patch.insert(
+                                            "sequential_download".into(),
+                                            json!(seq_in.get_untracked()),
+                                        );
+                                        patch.insert(
+                                            "first_last_piece_prio".into(),
+                                            json!(fl_prio_in.get_untracked()),
+                                        );
+                                        patch.insert(
+                                            "super_seeding".into(),
+                                            json!(super_seed_in.get_untracked()),
+                                        );
+                                    }
+                                    spawn_inspect_ep(
+                                        app,
+                                        true,
+                                        "/tune",
+                                        Value::Object(patch),
+                                        "Transfer tuning updated",
+                                        "Tune failed",
+                                        false,
+                                        h_tune.clone(),
+                                        inspected_hash,
+                                        inspect_data,
+                                        inspect_diag,
+                                    );
+                                }),
+                            ),
+                        ],
+                    ),
+                    crate::components::dom::el2(
+                        "subbox stack",
+                        crate::components::dom::div_s(
+                            "field-label",
+                            "Relocate Save Path (Hardlink-Safe)",
                         ),
-                        k::div(
-                            "subbox stack",
-                            vec![
-                                k::div_text(
-                                    "field-label",
-                                    "Relocate Save Path (Hardlink-Safe)".to_string(),
-                                ),
-                                k::div(
-                                    "flex",
-                                    vec![
-                                        d::input_aria(
-                                            "text",
-                                            "sensitive-text f-1",
-                                            "Target directory path",
-                                            "Relocate save path",
-                                            loc_in,
-                                            None,
-                                        ),
-                                        k::btn(
-                                            "btn sm primary",
-                                            "Relocate",
-                                            Box::new(move || {
-                                                let path =
-                                                    loc_in.get_untracked().trim().to_string();
-                                                if path.is_empty() {
-                                                    app.toast(
-                                                        "warn",
-                                                        "Enter a target directory path",
-                                                    );
-                                                    return;
-                                                }
-                                                if path.contains("..") || path.contains('\0') {
-                                                    app.toast(
-                                                        "danger",
-                                                        "Target path cannot contain '..' or NUL bytes.",
-                                                    );
-                                                    return;
-                                                }
-                                                let old_sp = inspect_data.with_untracked(|v| {
-                                                    v.get("info")
-                                                        .map(|inf| {
-                                                            s_field(inf, &["save_path"]).to_string()
-                                                        })
-                                                        .unwrap_or_default()
-                                                });
-                                                app.danger_confirm.set(Some(crate::state::DangerConfirmReq {
+                        crate::components::dom::el2(
+                            "flex",
+                            d::input_aria(
+                                "text",
+                                "sensitive-text f-1",
+                                "Target directory path",
+                                "Relocate save path",
+                                loc_in,
+                                None,
+                            ),
+                            k::btn(
+                                "btn sm primary",
+                                "Relocate",
+                                Box::new(move || {
+                                    let path = loc_in.get_untracked().trim().to_string();
+                                    if path.is_empty() {
+                                        app.toast("warn", "Enter a target directory path");
+                                        return;
+                                    }
+                                    if path.contains("..") || path.contains('\0') {
+                                        app.toast(
+                                            "danger",
+                                            "Target path cannot contain '..' or NUL bytes.",
+                                        );
+                                        return;
+                                    }
+                                    let old_sp = inspect_data.with_untracked(|v| {
+                                        v.get("info")
+                                            .map(|inf| s_field(inf, &["save_path"]).to_string())
+                                            .unwrap_or_default()
+                                    });
+                                    app.danger_confirm.set(Some(crate::state::DangerConfirmReq {
                                                     title: "Relocate Transfer Save Path?".to_string(),
                                                     subtitle: format!("{old_sp} → {path}"),
                                                     blast_summary: format!(
@@ -5092,13 +4984,10 @@ fn transfer_inspector_drawer(
                                                     payload: json!({ "location": path }),
                                                     on_done_msg: "Transfer relocated".to_string(),
                                                 }));
-                                            }),
-                                        ),
-                                    ],
-                                ),
-                            ],
+                                }),
+                            ),
                         ),
-                    ],
+                    ),
                 )
             }
             _ => {
@@ -5158,33 +5047,31 @@ fn transfer_inspector_drawer(
                         } else {
                             "danger"
                         };
-                        d::el(
+                        crate::components::dom::el2(
                             "flex wrap g-6 ai-c",
-                            vec![
-                                d::status_badge(
-                                    tone,
-                                    crate::api::sbuf!(
-                                        "Availability min ",
-                                        mn.max(0),
-                                        " · avg ",
-                                        fmt_fixed2(avg),
-                                        " · max ",
-                                        mx.max(0)
-                                    ),
+                            d::status_badge(
+                                tone,
+                                crate::api::sbuf!(
+                                    "Availability min ",
+                                    mn.max(0),
+                                    " · avg ",
+                                    fmt_fixed2(avg),
+                                    " · max ",
+                                    mx.max(0)
                                 ),
-                                d::span_t(
-                                    "field-hint mono fs-12",
-                                    crate::api::sbuf!(
-                                        present,
-                                        "/",
-                                        av.len(),
-                                        " pieces seeded in swarm"
-                                    ),
+                            ),
+                            d::span_t(
+                                "field-hint mono fs-12",
+                                crate::api::sbuf!(
+                                    present,
+                                    "/",
+                                    av.len(),
+                                    " pieces seeded in swarm"
                                 ),
-                            ],
+                            ),
                         )
                     });
-                    d::el("stack g-4", vec![bar, av_summary])
+                    crate::components::dom::el2("stack g-4", bar, av_summary)
                 })));
                 stack.push(inline_action_bar(
                     "subbox flex wrap g-6 ai-c",
@@ -5221,12 +5108,10 @@ fn transfer_inspector_drawer(
                     crate::api::sbuf!(backend, " (", inst_id, ")")
                 };
                 let kv_items = vec![
-                    k::div(
+                    crate::components::dom::el2(
                         "kv-item",
-                        vec![
-                            k::div_text("kv-key", "State".to_string()),
-                            hk::badge_icon(st_tone, st_lbl, st_icon),
-                        ],
+                        crate::components::dom::div_s("kv-key", "State"),
+                        hk::badge_icon(st_tone, st_lbl, st_icon),
                     ),
                     kv_item(
                         "Instance / Privacy",
@@ -5355,20 +5240,14 @@ fn transfer_inspector_drawer(
                     let ws = webseeds.get();
                     let h_ws_add = h_ws.clone();
                     let h_ws_ed = h_ws.clone();
-                    let mut kids = vec![d::el(
-                        "row",
-                        vec![
-                            d::span_t(
+                    let mut kids = vec![crate::components::dom::el2("row", d::span_t(
                                 "field-label",
                                 crate::api::fmt_wrap("WebSeeds (", &(ws.len()), ")"),
-                            ),
-                            if is_private {
-                                d::status_badge("violet", "Private Read-Only".to_string())
+                            ), if is_private {
+                                crate::components::dom::badge_s("violet", "Private Read-Only")
                             } else {
                                 d::empty()
-                            },
-                        ],
-                    )];
+                            })];
                     if !is_private {
                         kids.push(inline_action_bar(
                             "flex wrap g-6",
@@ -5405,19 +5284,14 @@ fn transfer_inspector_drawer(
                     }
                     let cur_orig = edit_webseed_orig.get();
                     if !cur_orig.is_empty() && !is_private {
-                        kids.push(d::el(
-                            "flex wrap g-6 ai-c",
-                            vec![
-                                d::span_t("field-hint", "Edit:".to_string()),
-                                d::input_aria(
+                        kids.push(crate::components::dom::el4("flex wrap g-6 ai-c", crate::components::dom::span_s("field-hint", "Edit:"), d::input_aria(
                                     "text",
                                     "input-sm sensitive-text f-1",
                                     "Replacement URL",
                                     "Replacement webseed URL",
                                     edit_webseed_new,
                                     None,
-                                ),
-                                k::btn(
+                                ), k::btn(
                                     "btn xs primary",
                                     "Save",
                                     Box::new(move || {
@@ -5444,20 +5318,14 @@ fn transfer_inspector_drawer(
                                             })),
                                         );
                                     }),
-                                ),
-                                k::btn(
+                                ), k::btn(
                                     "btn xs ghost",
                                     "Cancel",
                                     Box::new(move || edit_webseed_orig.set(String::new())),
-                                ),
-                            ],
-                        ));
+                                )));
                     }
                     if ws.is_empty() {
-                        kids.push(d::div_t(
-                            "field-hint fs-12",
-                            "No webseeds configured.".to_string(),
-                        ));
+                        kids.push(crate::components::dom::div_s("field-hint fs-12", "No webseeds configured."));
                     } else {
                         for u in ws {
                             let u_ed = u.clone();
@@ -5488,13 +5356,7 @@ fn transfer_inspector_drawer(
                                     }),
                                 )
                             };
-                            kids.push(d::el(
-                                "row",
-                                vec![
-                                    d::span_t("mono sensitive-text fs-12 brk-word f-1 mw-0", u),
-                                    acts,
-                                ],
-                            ));
+                            kids.push(crate::components::dom::el2("row", d::span_t("mono sensitive-text fs-12 brk-word f-1 mw-0", u), acts));
                         }
                     }
                     d::el("subbox stack g-6", kids)
@@ -5785,12 +5647,12 @@ fn wanted_workspace(app: AppState) -> AnyView {
     let yt_target = RwSignal::new(Option::<(String, Option<String>, String)>::None);
     let yt_query = hk::sig_str("");
     let search = WantedYouTubeSearch {
-        generation: RwSignal::new(0u64),
+        generation: crate::components::dom::sig_u64(0),
         loading: hk::sig_bool(false),
         error: RwSignal::new(None),
         results: hk::sig_vals(),
     };
-    let yt_grabbing_url = RwSignal::new(Option::<String>::None);
+    let yt_grabbing_url = crate::components::dom::sig_opt_str();
 
     let last_esc = RwSignal::new(app.escape_tick.get_untracked());
     k::effect(Box::new(move || {
@@ -5801,8 +5663,8 @@ fn wanted_workspace(app: AppState) -> AnyView {
         }
     }));
 
-    let wanted_seq = RwSignal::new(0u64);
-    let last_wanted = RwSignal::new(String::new());
+    let wanted_seq = crate::components::dom::sig_u64(0);
+    let last_wanted = crate::components::dom::sig_str("");
     k::effect(Box::new(move || {
         let _tick = app.refresh_tick.get();
         let cur = sub.get();
@@ -5894,40 +5756,36 @@ fn wanted_workspace(app: AppState) -> AnyView {
     })
     .collect();
 
-    let toolbar = k::div(
+    let toolbar = crate::components::dom::el2(
         "toolbar",
-        vec![
-            k::div("segmented", seg_btns),
-            k::show_if(
-                Box::new(move || app.is_module_compiled("media-subtitles")),
-                Box::new(move || {
-                    k::div(
-                        "toolbar-group",
-                        vec![
-                            hk::btn_busy_dis(
-                                "btn sm primary",
-                                "Download missing subtitles · Whole library",
-                                "Scanning...",
-                                Box::new(move || scan_busy.get()),
-                                Box::new(move || {
-                                    scan_busy.get() || !app.is_module_running("media-subtitles")
-                                }),
-                                Box::new(move || run_sub_scan(false)),
-                            ),
-                            k::btn_dis(
-                                "btn sm",
-                                "Preview subtitle scan",
-                                Box::new(move || {
-                                    scan_busy.get() || !app.is_module_running("media-subtitles")
-                                }),
-                                "",
-                                Box::new(move || run_sub_scan(true)),
-                            ),
-                        ],
-                    )
-                }),
-            ),
-        ],
+        k::div("segmented", seg_btns),
+        k::show_if(
+            Box::new(move || app.is_module_compiled("media-subtitles")),
+            Box::new(move || {
+                crate::components::dom::el2(
+                    "toolbar-group",
+                    hk::btn_busy_dis(
+                        "btn sm primary",
+                        "Download missing subtitles · Whole library",
+                        "Scanning...",
+                        Box::new(move || scan_busy.get()),
+                        Box::new(move || {
+                            scan_busy.get() || !app.is_module_running("media-subtitles")
+                        }),
+                        Box::new(move || run_sub_scan(false)),
+                    ),
+                    k::btn_dis(
+                        "btn sm",
+                        "Preview subtitle scan",
+                        Box::new(move || {
+                            scan_busy.get() || !app.is_module_running("media-subtitles")
+                        }),
+                        "",
+                        Box::new(move || run_sub_scan(true)),
+                    ),
+                )
+            }),
+        ),
     );
 
     let report_banner = k::dyn_v(Box::new(move || {
@@ -6028,28 +5886,26 @@ fn wanted_workspace(app: AppState) -> AnyView {
                 None,
             );
             if let Some(btn) = preview_btn {
-                kids.push(k::div("row", vec![bar, btn]));
+                kids.push(crate::components::dom::el2("row", bar, btn));
             } else {
                 kids.push(bar);
             }
         } else if let Some(btn) = preview_btn {
-            kids.push(k::div("flex wrap ai-c g-8", vec![btn]));
+            kids.push(crate::components::dom::el1("flex wrap ai-c g-8", btn));
         }
 
         let w_err = wanted_err.get();
         let table_view = if !w_err.is_empty() && list.is_empty() {
-            d::el(
+            crate::components::dom::el2(
                 "banner warn",
-                vec![
-                    d::div_t(
-                        "f-1 sensitive-text",
-                        format!("Failed to load queue: {w_err}"),
-                    ),
-                    d::btn("btn sm", "Retry", move || app.trigger_refresh()),
-                ],
+                d::div_t(
+                    "f-1 sensitive-text",
+                    format!("Failed to load queue: {w_err}"),
+                ),
+                d::btn("btn sm", "Retry", move || app.trigger_refresh()),
             )
         } else if wanted_loading.get() && list.is_empty() {
-            d::div_t("field-hint", "Loading queue…".into())
+            crate::components::dom::div_s("field-hint", "Loading queue…")
         } else if list.is_empty() {
             sk::empty_state("Queue is clear", "")
         } else {
@@ -6094,7 +5950,7 @@ fn wanted_workspace(app: AppState) -> AnyView {
                     };
                     let mut title_kids = vec![sk::sensitive(title.clone())];
                     if is_yt {
-                        title_kids.push(k::span("badge accent", "YouTube".to_string()));
+                        title_kids.push(crate::components::dom::span_s("badge accent", "YouTube"));
                     }
                     let mut act_kids = Vec::new();
                     if can_search && !id.is_empty() {
@@ -6358,17 +6214,7 @@ fn wanted_workspace(app: AppState) -> AnyView {
                     "modal-card",
                     "YouTube Search Picker",
                     Rc::new(move || yt_target.set(None)),
-                    k::div(
-                        "",
-                        vec![
-                            d::h3_t("sensitive-text", crate::api::fmt_pre("YouTube Search — ", &disp_title)),
-                            k::div_text(
-                                "card-sub",
-                                "Only videos from this title’s official channels appear here. Monarr checks the uploader again before downloading."
-                                    .to_string(),
-                            ),
-                        ],
-                    ),
+                    crate::components::dom::el2("", d::h3_t("sensitive-text", crate::api::fmt_pre("YouTube Search — ", &disp_title)), crate::components::dom::div_s("card-sub", "Only videos from this title’s official channels appear here. Monarr checks the uploader again before downloading.")),
                     vec![search_row, err_view, loading_skel, results_view],
                 )
             })
@@ -6394,13 +6240,13 @@ fn wanted_workspace(app: AppState) -> AnyView {
 fn render_subtitles_wanted_panel(app: AppState) -> AnyView {
     let mode = hk::sig_str("wanted");
     let rows = hk::sig_vals();
-    let sub_seq = RwSignal::new(0u64);
+    let sub_seq = crate::components::dom::sig_u64(0);
     let sub_loading = hk::sig_bool(false);
     let sub_err = hk::sig_str("");
     let providers = hk::sig_vals();
     let sub_filter = hk::sig_str("");
     let search_target = RwSignal::new(Option::<(String, String, Value)>::None);
-    let local_tick = RwSignal::new(0u64);
+    let local_tick = crate::components::dom::sig_u64(0);
 
     k::effect(Box::new(move || {
         let _t = app.refresh_tick.get();
@@ -6496,15 +6342,13 @@ fn render_subtitles_wanted_panel(app: AppState) -> AnyView {
             Box::new(move || app.navigate(Route::Settings(SettingsTab::Profiles))),
         );
         if active.is_empty() && !plist.is_empty() {
-            k::div(
+            crate::components::dom::el2(
                 "banner warn",
-                vec![
-                    k::span(
-                        "",
-                        "No active subtitle providers — automatic sweeps paused".to_string(),
-                    ),
-                    cfg_btn,
-                ],
+                crate::components::dom::span_s(
+                    "",
+                    "No active subtitle providers — automatic sweeps paused",
+                ),
+                cfg_btn,
             )
         } else {
             let lbl = if active.is_empty() {
@@ -6512,18 +6356,17 @@ fn render_subtitles_wanted_panel(app: AppState) -> AnyView {
             } else {
                 crate::api::sbuf!("Providers (", active.len(), "): ", active.join(", "))
             };
-            k::div(
+            crate::components::dom::el2(
                 "subbox row",
-                vec![
-                    k::div(
-                        "flex wrap",
-                        vec![
-                            sk::status_badge(if active.is_empty() { "info" } else { "ok" }, lbl),
-                            k::span("field-hint", "Auto-sweep: Every 6h + on import".to_string()),
-                        ],
+                crate::components::dom::el2(
+                    "flex wrap",
+                    sk::status_badge(if active.is_empty() { "info" } else { "ok" }, lbl),
+                    crate::components::dom::span_s(
+                        "field-hint",
+                        "Auto-sweep: Every 6h + on import",
                     ),
-                    cfg_btn,
-                ],
+                ),
+                cfg_btn,
             )
         }
     }));
@@ -6599,18 +6442,16 @@ fn render_subtitles_wanted_panel(app: AppState) -> AnyView {
                 let list = rows.get();
                 let s_err = sub_err.get();
                 if !s_err.is_empty() && list.is_empty() {
-                    return d::el(
+                    return crate::components::dom::el2(
                         "banner warn",
-                        vec![
-                            d::div_t("f-1 sensitive-text", s_err),
-                            d::btn("btn sm", "Retry", move || {
-                                local_tick.update(|n| *n += 1);
-                            }),
-                        ],
+                        d::div_t("f-1 sensitive-text", s_err),
+                        d::btn("btn sm", "Retry", move || {
+                            local_tick.update(|n| *n += 1);
+                        }),
                     );
                 }
                 if sub_loading.get() && list.is_empty() {
-                    return d::div_t("field-hint", "Loading subtitles…".into());
+                    return crate::components::dom::div_s("field-hint", "Loading subtitles…");
                 }
                 if list.is_empty() {
                     let empty = match m.as_str() {
@@ -6821,21 +6662,19 @@ fn render_subtitles_wanted_panel(app: AppState) -> AnyView {
                                         }),
                                     ));
                                 }
-                                let title_col = k::div(
+                                let title_col = crate::components::dom::el4(
                                     "",
-                                    vec![
-                                        sk::sensitive(display_title),
-                                        k::language_badges(&r),
-                                        if !file_name.is_empty() {
-                                            k::div_text(
-                                                "field-hint mono trunc sensitive-text",
-                                                file_name,
-                                            )
-                                        } else {
-                                            sk::empty()
-                                        },
-                                        verification::file_badge(&r),
-                                    ],
+                                    sk::sensitive(display_title),
+                                    k::language_badges(&r),
+                                    if !file_name.is_empty() {
+                                        k::div_text(
+                                            "field-hint mono trunc sensitive-text",
+                                            file_name,
+                                        )
+                                    } else {
+                                        sk::empty()
+                                    },
+                                    verification::file_badge(&r),
                                 );
                                 Some(vec![
                                     title_col,
@@ -6873,7 +6712,7 @@ fn format_token_label(raw: &str) -> String {
 fn time_cell_view(raw: &str) -> AnyView {
     let (rel, local, tip) = format_local_time_parts(raw);
     if (rel.is_empty() || rel == "—") && local.is_empty() {
-        return k::span("field-hint", "—".to_string());
+        return crate::components::dom::span_s("field-hint", "—");
     }
     let mut kids = Vec::with_capacity(2);
     if !rel.is_empty() {
@@ -6946,14 +6785,14 @@ fn crossseed_workspace(app: AppState) -> AnyView {
     let status = hk::sig_null();
     let diag = hk::sig_null();
     let matches = hk::sig_vals();
-    let cs_matches_seq = RwSignal::new(0u64);
+    let cs_matches_seq = crate::components::dom::sig_u64(0);
     let cs_matches_loading = hk::sig_bool(true);
     let cs_matches_err = hk::sig_str("");
     let cs_config = hk::sig_null();
     let search_busy = hk::sig_bool(false);
-    let search_report = RwSignal::new(Option::<Value>::None);
+    let search_report = crate::components::dom::sig_opt_val();
     let upload_busy = hk::sig_bool(false);
-    let upload_result = RwSignal::new(Option::<Value>::None);
+    let upload_result = crate::components::dom::sig_opt_val();
     let explainer_open = hk::sig_bool(false);
     crossseed::watch(app, status, cs_config, diag, search_busy);
 
@@ -6985,59 +6824,57 @@ fn crossseed_workspace(app: AppState) -> AnyView {
         );
     }));
 
-    let toolbar = k::div(
+    let toolbar = crate::components::dom::el2(
         "toolbar",
-        vec![
-            k::div(
-                "toolbar-group",
-                vec![
-                    d::btn_dyn(
-                        || "btn sm",
-                        move || crossseed::disabled(status, cs_config, search_busy, false),
-                        move || {
-                            if search_busy.get() {
-                                "Preview running…"
-                            } else {
-                                "Preview matches"
-                            }
-                            .into()
-                        },
-                        move || {
-                            if search_busy.get_untracked() {
-                                return;
-                            }
-                            spawn_req_cb(
-                                app,
-                                "POST",
-                                "/api/v1/crossseed/search".to_string(),
-                                Some(json!({ "dry_run": true })),
-                                Some(search_busy),
-                                "Cross-seed dry-run failed",
-                                Box::new(move |v| {
-                                    let searched = i_field(&v, &["targets_searched"]).max(0);
-                                    let matched = i_field(&v, &["matched_count"]).max(0);
-                                    let _ = search_report.try_set(Some(v));
-                                    app.toast(
-                                        "ok",
-                                        crate::api::sbuf!(
-                                            "Dry-run search complete: ",
-                                            searched,
-                                            " searched, ",
-                                            matched,
-                                            " matched"
-                                        ),
-                                    );
-                                    app.trigger_refresh();
-                                }),
+        crate::components::dom::el2(
+            "toolbar-group",
+            d::btn_dyn(
+                || "btn sm",
+                move || crossseed::disabled(status, cs_config, search_busy, false),
+                move || {
+                    if search_busy.get() {
+                        "Preview running…"
+                    } else {
+                        "Preview matches"
+                    }
+                    .into()
+                },
+                move || {
+                    if search_busy.get_untracked() {
+                        return;
+                    }
+                    spawn_req_cb(
+                        app,
+                        "POST",
+                        "/api/v1/crossseed/search".to_string(),
+                        Some(json!({ "dry_run": true })),
+                        Some(search_busy),
+                        "Cross-seed dry-run failed",
+                        Box::new(move |v| {
+                            let searched = i_field(&v, &["targets_searched"]).max(0);
+                            let matched = i_field(&v, &["matched_count"]).max(0);
+                            let _ = search_report.try_set(Some(v));
+                            app.toast(
+                                "ok",
+                                crate::api::sbuf!(
+                                    "Dry-run search complete: ",
+                                    searched,
+                                    " searched, ",
+                                    matched,
+                                    " matched"
+                                ),
                             );
-                        },
-                    ),
-                    d::btn_dyn(
-                        || "btn sm primary",
-                        move || crossseed::disabled(status, cs_config, search_busy, true),
-                        || "Search and add verified matches".into(),
-                        move || {
-                            app.danger_confirm.set(Some(crate::state::DangerConfirmReq {
+                            app.trigger_refresh();
+                        }),
+                    );
+                },
+            ),
+            d::btn_dyn(
+                || "btn sm primary",
+                move || crossseed::disabled(status, cs_config, search_busy, true),
+                || "Search and add verified matches".into(),
+                move || {
+                    app.danger_confirm.set(Some(crate::state::DangerConfirmReq {
                                 title: "Search and add verified matches".to_string(),
                                 subtitle: "Starts a new search and spends provider quota."
                                     .to_string(),
@@ -7054,29 +6891,27 @@ fn crossseed_workspace(app: AppState) -> AnyView {
                                 payload: json!({ "dry_run": false }),
                                 on_done_msg: "Search ended. Review the batch for additions, holds and errors.".to_string(),
                             }));
-                        },
-                    ),
-                ],
+                },
             ),
-            k::div(
-                "toolbar-group",
-                vec![pk::btn_ex(pk::BtnCfg {
-                    cls: Box::new(|| "btn sm"),
-                    disabled: Box::new(|| false),
-                    title: "",
-                    role: "",
-                    stop_prop: false,
-                    on_click: Box::new(move || explainer_open.update(|v| *v = !*v)),
-                    kids: vec![k::dyn_v(Box::new(move || {
-                        sk::text(if explainer_open.get() {
-                            "Hide Guide"
-                        } else {
-                            "How Cross-Seed Works"
-                        })
-                    }))],
-                })],
-            ),
-        ],
+        ),
+        crate::components::dom::el1(
+            "toolbar-group",
+            pk::btn_ex(pk::BtnCfg {
+                cls: Box::new(|| "btn sm"),
+                disabled: Box::new(|| false),
+                title: "",
+                role: "",
+                stop_prop: false,
+                on_click: Box::new(move || explainer_open.update(|v| *v = !*v)),
+                kids: vec![k::dyn_v(Box::new(move || {
+                    sk::text(if explainer_open.get() {
+                        "Hide Guide"
+                    } else {
+                        "How Cross-Seed Works"
+                    })
+                }))],
+            }),
+        ),
     );
 
     let explainer = k::show_if(
@@ -7098,37 +6933,29 @@ fn crossseed_workspace(app: AppState) -> AnyView {
             ]
             .into_iter()
             .map(|(t, h)| {
-                k::div(
-                    "subbox",
-                    vec![
-                        k::div_text("field-label", t.to_string()),
-                        k::div_text("field-hint", h.to_string()),
-                    ],
-                )
+                crate::components::dom::el2("subbox", k::div_text("field-label", t.to_string()), k::div_text("field-hint", h.to_string()))
             })
             .collect();
-            k::div(
+            crate::components::dom::el1(
                 "explainer-banner",
-                vec![sk::el_s(
+                sk::el_s(
                     "explainer-banner-body",
                     "gap:8px;",
                     vec![
-                        k::div(
+                        crate::components::dom::el2(
                             "row",
-                            vec![
-                                k::span(
-                                    "explainer-banner-title",
-                                    "How Cross-Seed Works".to_string(),
-                                ),
-                                k::span(
-                                    "explainer-banner-text",
-                                    "Reuse verified files for other trackers".to_string(),
-                                ),
-                            ],
+                            crate::components::dom::span_s(
+                                "explainer-banner-title",
+                                "How Cross-Seed Works",
+                            ),
+                            crate::components::dom::span_s(
+                                "explainer-banner-text",
+                                "Reuse verified files for other trackers",
+                            ),
                         ),
                         sk::el_s("three-col", "gap:8px;", steps),
                     ],
-                )],
+                ),
             )
         }),
     );
@@ -7219,11 +7046,7 @@ fn crossseed_workspace(app: AppState) -> AnyView {
             fmt_bytes(lib_saved),
             " deduped"
         );
-        k::div(
-            "kpi-grid",
-            vec![
-                sk::kpi_card("Cross-Seed Matches", total_matched.to_string(), matches_det),
-                sk::kpi_card(
+        crate::components::dom::el4("kpi-grid", sk::kpi_card("Cross-Seed Matches", total_matched.to_string(), matches_det), sk::kpi_card(
                     "Hardlink Safety",
                     if d.is_null() {
                         "Unavailable"
@@ -7234,16 +7057,7 @@ fn crossseed_workspace(app: AppState) -> AnyView {
                     }
                     .to_string(),
                     safe_det,
-                ),
-                sk::kpi_card("Saved targets",total_targets.to_string(),format!("{pending} pending · {} outside age window · {quota_deferred} live quota holds · {} preview holds",i_field(due,&["age_excluded"]),i_field(due,&["preview_deferred"]))),
-                k::div("kpi-card", vec![
-                    d::strong_t("Due by age and cooldown".into()),
-                    d::div_t("overview-detail",format!("Live · {} · {}",i_field(due,&["due_live"]),next("next_live"))),
-                    d::div_t("overview-detail",format!("Preview · {} · {}",i_field(due,&["due_preview"]),next("next_preview"))),
-                    hk::span_ex("field-hint","",last_q_tip,if last_searched_raw.is_empty(){"No saved live timestamp".into()}else{format!("Latest live check · {last_q_rel}")})
-                ]),
-            ],
-        )
+                ), sk::kpi_card("Saved targets",total_targets.to_string(),format!("{pending} pending · {} outside age window · {quota_deferred} live quota holds · {} preview holds",i_field(due,&["age_excluded"]),i_field(due,&["preview_deferred"]))), crate::components::dom::el4("kpi-card", crate::components::dom::strong_s("Due by age and cooldown"), d::div_t("overview-detail",format!("Live · {} · {}",i_field(due,&["due_live"]),next("next_live"))), d::div_t("overview-detail",format!("Preview · {} · {}",i_field(due,&["due_preview"]),next("next_preview"))), hk::span_ex("field-hint","",last_q_tip,if last_searched_raw.is_empty(){"No saved live timestamp".into()}else{format!("Latest live check · {last_q_rel}")})))
     }));
 
     let report_card = k::show_if(
@@ -7267,16 +7081,14 @@ fn crossseed_workspace(app: AppState) -> AnyView {
                     pk::card_head_sub(
                         "Dry-Run Search Report",
                         "Immediate summary from manual dry-run scan".to_string(),
-                        k::div(
+                        crate::components::dom::el2(
                             "flex",
-                            vec![
-                                sk::status_badge("info", "Dry-Run".to_string()),
-                                k::btn(
-                                    "btn xs",
-                                    "Dismiss",
-                                    Box::new(move || search_report.set(None)),
-                                ),
-                            ],
+                            crate::components::dom::badge_s("info", "Dry-Run"),
+                            k::btn(
+                                "btn xs",
+                                "Dismiss",
+                                Box::new(move || search_report.set(None)),
+                            ),
                         ),
                     ),
                     k::div(
@@ -7432,12 +7244,10 @@ fn crossseed_workspace(app: AppState) -> AnyView {
                     if mbytes > 0 {
                         left.push(k::span("badge mono", fmt_bytes(mbytes)));
                     }
-                    let mut box_kids = vec![k::div(
+                    let mut box_kids = vec![crate::components::dom::el2(
                         "row",
-                        vec![
-                            k::div("flex wrap", left),
-                            k::btn("btn xs", "Clear", Box::new(move || upload_result.set(None))),
-                        ],
+                        k::div("flex wrap", left),
+                        k::btn("btn xs", "Clear", Box::new(move || upload_result.set(None))),
                     )];
                     box_kids.push(d::div_t("overview-detail",format!("{mf}/{tf} files matched · {} skipped · {} missing · no files linked or torrents added",i_field(&res,&["skipped_files"]),fmt_bytes(i_field(&res,&["missing_bytes"]).max(0) as u64))));
                     if !reason.is_empty() {
@@ -7450,9 +7260,9 @@ fn crossseed_workspace(app: AppState) -> AnyView {
         );
 
         let rules = if cfg.get("dry_run").is_none() {
-            d::div_t(
+            crate::components::dom::div_s(
                 "banner warn",
-                "Automatic rules unavailable. Retry the settings load.".into(),
+                "Automatic rules unavailable. Retry the settings load.",
             )
         } else {
             let partial = if b_field(&cfg, &["allow_partial_match"]) {
@@ -7460,61 +7270,45 @@ fn crossseed_workspace(app: AppState) -> AnyView {
             } else {
                 "Partial matches are disabled.".into()
             };
-            d::el(
+            crate::components::dom::el3(
                 "card stack",
-                vec![
-                    sk::card_head(
-                        "How automatic matches are handled",
-                        if cfg_dry {
-                            "Preview only · no links or client changes"
+                sk::card_head(
+                    "How automatic matches are handled",
+                    if cfg_dry {
+                        "Preview only · no links or client changes"
+                    } else {
+                        "Live · eligible matches can be linked and added to the client"
+                    },
+                    vec![],
+                ),
+                d::div_t(
+                    "overview-detail",
+                    format!(
+                        "{} · {} · {}. {partial}",
+                        if verify {
+                            "Verify pieces during preview and live checks"
                         } else {
-                            "Live · eligible matches can be linked and added to the client"
+                            "Verify pieces before live addition"
                         },
-                        vec![],
+                        format_token_label(link_type),
+                        if paused {
+                            "Add paused"
+                        } else {
+                            "Client can resume after checks"
+                        }
                     ),
-                    d::div_t(
-                        "overview-detail",
-                        format!(
-                            "{} · {} · {}. {partial}",
-                            if verify {
-                                "Verify pieces during preview and live checks"
-                            } else {
-                                "Verify pieces before live addition"
-                            },
-                            format_token_label(link_type),
-                            if paused {
-                                "Add paused"
-                            } else {
-                                "Client can resume after checks"
-                            }
-                        ),
-                    ),
-                    k::div("chip-bar", policy_chips),
-                ],
+                ),
+                k::div("chip-bar", policy_chips),
             )
         };
-        d::el("stack",vec![rules,k::div(
-            "card",
-            vec![
-                sk::card_head("Check one .torrent against my files","Choosing a file immediately sends its metadata to Monarr. Maximum 2 MiB.",vec![]),
-                k::div(
-                    "file-drop-row",
-                    vec![
-                        sk::el_s(
+        crate::components::dom::el2("stack", rules, crate::components::dom::el3("card", sk::card_head("Check one .torrent against my files","Choosing a file immediately sends its metadata to Monarr. Maximum 2 MiB.",vec![]), crate::components::dom::el2("file-drop-row", sk::el_s(
                             "stack",
                             "gap:4px;flex:1;min-width:220px;",
                             vec![
                                 hk::label_for("", "Choose a .torrent to preview".to_string()),
-                                k::div_text(
-                                    "field-hint",
-                                    "This can save a test result. No indexer search, file links or additions to the torrent client.".to_string(),
-                                ),
+                                crate::components::dom::div_s("field-hint", "This can save a test result. No indexer search, file links or additions to the torrent client."),
                             ],
-                        ),
-                        k::div(
-                            "flex wrap",
-                            vec![
-                                d::file_input(
+                        ), crate::components::dom::el2("flex wrap", d::file_input(
                                     ".torrent,application/x-bittorrent",
                                     Box::new(move || upload_busy.get()),
                                     Box::new(move |input, file| {
@@ -7566,195 +7360,180 @@ fn crossseed_workspace(app: AppState) -> AnyView {
                                             let _ = upload_busy.try_set(false);
                                         });
                                     }),
-                                ),
-                                k::show_if(
+                                ), k::show_if(
                                     Box::new(move || upload_busy.get()),
-                                    Box::new(|| k::span("badge info", "Testing...".to_string())),
-                                ),
-                            ],
-                        ),
-                    ],
-                ),
-                upload_res_view,
-            ],
-        )])
+                                    Box::new(|| crate::components::dom::span_s("badge info", "Testing...")),
+                                ))), upload_res_view))
     }));
 
-    let recent_card = k::div(
+    let recent_card = crate::components::dom::el2(
         "card",
-        vec![
-            pk::card_head_sub(
-                "Recent Engine Decisions",
-                "Per-candidate evaluation outcomes across IRC, RSS, search, and manual tests"
-                    .to_string(),
-                k::dyn_v(Box::new(move || {
-                    let cnt = status
-                        .get()
-                        .get("runtime")
-                        .map(|r| arr_field(r, &["recent_outcomes"]).len())
-                        .unwrap_or(0);
-                    k::span("badge mono", crate::api::fmt_suf(&(cnt), " recent"))
-                })),
-            ),
+        pk::card_head_sub(
+            "Recent Engine Decisions",
+            "Per-candidate evaluation outcomes across IRC, RSS, search, and manual tests"
+                .to_string(),
             k::dyn_v(Box::new(move || {
-                let st = status.get();
-                let outcomes = st
+                let cnt = status
+                    .get()
                     .get("runtime")
-                    .map(|r| arr_field(r, &["recent_outcomes"]).to_vec())
-                    .unwrap_or_default();
-                if outcomes.is_empty() {
-                    return sk::empty_state(
+                    .map(|r| arr_field(r, &["recent_outcomes"]).len())
+                    .unwrap_or(0);
+                k::span("badge mono", crate::api::fmt_suf(&(cnt), " recent"))
+            })),
+        ),
+        k::dyn_v(Box::new(move || {
+            let st = status.get();
+            let outcomes = st
+                .get("runtime")
+                .map(|r| arr_field(r, &["recent_outcomes"]).to_vec())
+                .unwrap_or_default();
+            if outcomes.is_empty() {
+                return sk::empty_state(
                         "No recent engine decisions yet",
                         "Run a Dry-Run Search or test a .torrent file above to inspect candidate match and skip reasons.",
                     );
-                }
-                let rows: Vec<AnyView> = outcomes
-                    .into_iter()
-                    .map(|o| {
-                        let name =
-                            s_field(&o, &["name", "candidate_name", "release_title"]).to_string();
-                        let tracker = s_field(&o, &["tracker_domain", "tracker"]).to_string();
-                        let trig = s_field(&o, &["trigger_source"]).to_string();
-                        let (tone, lbl) = crossseed_outcome_badge(&o);
-                        let reason = s_field(&o, &["reason"]).to_string();
-                        let time_view = time_cell_view(s_field(&o, &["at", "created_at"]));
-                        let mut cand_kids = vec![sk::sensitive(str_or_dash(name))];
-                        if !trig.is_empty() {
-                            cand_kids.push(k::div(
-                                "",
-                                vec![k::span("badge", format_token_label(&trig))],
-                            ));
-                        }
-                        sk::tr_cells(vec![
-                            sk::td_v("", sk::el_s("stack", "gap:3px;", cand_kids)),
-                            sk::td_t("sensitive-text", str_or_dash(tracker)),
-                            sk::td_v("", sk::status_badge(tone, lbl)),
-                            sk::td_t("field-hint sensitive-text", str_or_dash(reason)),
-                            sk::td_v("", time_view),
-                        ])
-                    })
-                    .collect();
-                hk::table_raw(
-                    &["Candidate", "Tracker", "Outcome", "Reason", "Time"],
-                    "",
-                    rows,
-                )
-            })),
-        ],
+            }
+            let rows: Vec<AnyView> = outcomes
+                .into_iter()
+                .map(|o| {
+                    let name =
+                        s_field(&o, &["name", "candidate_name", "release_title"]).to_string();
+                    let tracker = s_field(&o, &["tracker_domain", "tracker"]).to_string();
+                    let trig = s_field(&o, &["trigger_source"]).to_string();
+                    let (tone, lbl) = crossseed_outcome_badge(&o);
+                    let reason = s_field(&o, &["reason"]).to_string();
+                    let time_view = time_cell_view(s_field(&o, &["at", "created_at"]));
+                    let mut cand_kids = vec![sk::sensitive(str_or_dash(name))];
+                    if !trig.is_empty() {
+                        cand_kids.push(crate::components::dom::el1(
+                            "",
+                            k::span("badge", format_token_label(&trig)),
+                        ));
+                    }
+                    sk::tr_cells(vec![
+                        sk::td_v("", sk::el_s("stack", "gap:3px;", cand_kids)),
+                        sk::td_t("sensitive-text", str_or_dash(tracker)),
+                        sk::td_v("", sk::status_badge(tone, lbl)),
+                        sk::td_t("field-hint sensitive-text", str_or_dash(reason)),
+                        sk::td_v("", time_view),
+                    ])
+                })
+                .collect();
+            hk::table_raw(
+                &["Candidate", "Tracker", "Outcome", "Reason", "Time"],
+                "",
+                rows,
+            )
+        })),
     );
 
-    let matches_card = k::div(
+    let matches_card = crate::components::dom::el2(
         "card",
-        vec![
-            pk::card_head_sub(
-                "Cross-Seed Matches",
-                "Verified and injected cross-seed records".to_string(),
-                k::dyn_v(Box::new(move || {
-                    k::span(
-                        "badge mono",
-                        crate::api::fmt_suf(&(matches.get().len()), " logged"),
-                    )
-                })),
-            ),
+        pk::card_head_sub(
+            "Cross-Seed Matches",
+            "Verified and injected cross-seed records".to_string(),
             k::dyn_v(Box::new(move || {
-                let list = matches.get();
-                let cs_err = cs_matches_err.get();
-                if !cs_err.is_empty() && list.is_empty() {
-                    return d::el(
-                        "banner warn",
-                        vec![
-                            d::div_t(
-                                "f-1 sensitive-text",
-                                format!("Failed to load cross-seed matches: {cs_err}"),
-                            ),
-                            d::btn("btn sm", "Retry", move || app.trigger_refresh()),
-                        ],
-                    );
-                }
-                if cs_matches_loading.get() && list.is_empty() {
-                    return d::div_t("field-hint", "Loading cross-seed matches…".into());
-                }
-                if list.is_empty() {
-                    return sk::empty_state(
-                        "No cross-seed matches logged yet",
-                        "Verified matches and injected cross-seed torrents are recorded here.",
-                    );
-                }
-                let rows: Vec<AnyView> = list
-                    .into_iter()
-                    .map(|m| {
-                        let title =
-                            s_field(&m, &["candidate_name", "release_title", "title", "name"])
-                                .to_string();
-                        let tracker =
-                            s_field(&m, &["tracker_domain", "tracker", "indexer"]).to_string();
-                        let mode = s_field(&m, &["match_mode", "mode"]).to_string();
-                        let link_t = s_field(&m, &["link_type"]).to_string();
-                        let matched_bytes = i_field(&m, &["matched_bytes"]).max(0) as u64;
-                        let mf = i_field(&m, &["matched_files"]).max(0);
-                        let tf = i_field(&m, &["total_files"]).max(0);
-                        let reason = s_field(&m, &["reason"]).to_string();
-                        let explicit_st = s_field(&m, &["status"]);
-                        let (st_tone, st_label) = if !explicit_st.is_empty() {
-                            let lc = explicit_st.to_ascii_lowercase();
-                            let t = if lc.contains("inj") || lc == "ok" {
-                                "ok"
-                            } else if lc.contains("ver") {
-                                "accent"
-                            } else if lc.contains("part") {
-                                "warn"
-                            } else {
-                                "info"
-                            };
-                            (t, format_token_label(explicit_st))
-                        } else if b_field(&m, &["injected"]) {
-                            ("ok", "Injected".to_string())
-                        } else if b_field(&m, &["verified"]) {
-                            ("accent", "Verified".to_string())
-                        } else if b_field(&m, &["partial_match"]) {
-                            ("warn", "Partial".to_string())
-                        } else {
-                            ("info", "Matched".to_string())
-                        };
-                        let time_view =
-                            time_cell_view(s_field(&m, &["created_at", "at", "matched_at"]));
-                        let mut rel_kids = vec![sk::sensitive(str_or_dash(title))];
-                        if tf > 0 || !reason.is_empty() {
-                            let sub_txt = if tf > 0 && !reason.is_empty() {
-                                crate::api::sbuf!(mf, "/", tf, " files · ", reason)
-                            } else if tf > 0 {
-                                crate::api::sbuf!(mf, "/", tf, " files")
-                            } else {
-                                reason
-                            };
-                            rel_kids.push(k::div_text("field-hint sensitive-text", sub_txt));
-                        }
-                        let mut mode_kids = Vec::new();
-                        if !mode.is_empty() {
-                            mode_kids.push(k::span("badge", format_token_label(&mode)));
-                        }
-                        if !link_t.is_empty() {
-                            mode_kids.push(k::span("badge info", format_token_label(&link_t)));
-                        }
-                        if matched_bytes > 0 {
-                            mode_kids.push(k::span("badge mono", fmt_bytes(matched_bytes)));
-                        }
-                        sk::tr_cells(vec![
-                            sk::td_v("", sk::el_s("stack", "gap:2px;", rel_kids)),
-                            sk::td_t("sensitive-text", str_or_dash(tracker)),
-                            sk::td_v("", sk::el_s("flex wrap", "gap:4px;", mode_kids)),
-                            sk::td_v("", sk::status_badge(st_tone, st_label)),
-                            sk::td_v("", time_view),
-                        ])
-                    })
-                    .collect();
-                hk::table_raw(
-                    &["Release", "Tracker", "Mode & Link", "Status", "Time"],
-                    "",
-                    rows,
+                k::span(
+                    "badge mono",
+                    crate::api::fmt_suf(&(matches.get().len()), " logged"),
                 )
             })),
-        ],
+        ),
+        k::dyn_v(Box::new(move || {
+            let list = matches.get();
+            let cs_err = cs_matches_err.get();
+            if !cs_err.is_empty() && list.is_empty() {
+                return crate::components::dom::el2(
+                    "banner warn",
+                    d::div_t(
+                        "f-1 sensitive-text",
+                        format!("Failed to load cross-seed matches: {cs_err}"),
+                    ),
+                    d::btn("btn sm", "Retry", move || app.trigger_refresh()),
+                );
+            }
+            if cs_matches_loading.get() && list.is_empty() {
+                return crate::components::dom::div_s("field-hint", "Loading cross-seed matches…");
+            }
+            if list.is_empty() {
+                return sk::empty_state(
+                    "No cross-seed matches logged yet",
+                    "Verified matches and injected cross-seed torrents are recorded here.",
+                );
+            }
+            let rows: Vec<AnyView> = list
+                .into_iter()
+                .map(|m| {
+                    let title = s_field(&m, &["candidate_name", "release_title", "title", "name"])
+                        .to_string();
+                    let tracker =
+                        s_field(&m, &["tracker_domain", "tracker", "indexer"]).to_string();
+                    let mode = s_field(&m, &["match_mode", "mode"]).to_string();
+                    let link_t = s_field(&m, &["link_type"]).to_string();
+                    let matched_bytes = i_field(&m, &["matched_bytes"]).max(0) as u64;
+                    let mf = i_field(&m, &["matched_files"]).max(0);
+                    let tf = i_field(&m, &["total_files"]).max(0);
+                    let reason = s_field(&m, &["reason"]).to_string();
+                    let explicit_st = s_field(&m, &["status"]);
+                    let (st_tone, st_label) = if !explicit_st.is_empty() {
+                        let lc = explicit_st.to_ascii_lowercase();
+                        let t = if lc.contains("inj") || lc == "ok" {
+                            "ok"
+                        } else if lc.contains("ver") {
+                            "accent"
+                        } else if lc.contains("part") {
+                            "warn"
+                        } else {
+                            "info"
+                        };
+                        (t, format_token_label(explicit_st))
+                    } else if b_field(&m, &["injected"]) {
+                        ("ok", "Injected".to_string())
+                    } else if b_field(&m, &["verified"]) {
+                        ("accent", "Verified".to_string())
+                    } else if b_field(&m, &["partial_match"]) {
+                        ("warn", "Partial".to_string())
+                    } else {
+                        ("info", "Matched".to_string())
+                    };
+                    let time_view =
+                        time_cell_view(s_field(&m, &["created_at", "at", "matched_at"]));
+                    let mut rel_kids = vec![sk::sensitive(str_or_dash(title))];
+                    if tf > 0 || !reason.is_empty() {
+                        let sub_txt = if tf > 0 && !reason.is_empty() {
+                            crate::api::sbuf!(mf, "/", tf, " files · ", reason)
+                        } else if tf > 0 {
+                            crate::api::sbuf!(mf, "/", tf, " files")
+                        } else {
+                            reason
+                        };
+                        rel_kids.push(k::div_text("field-hint sensitive-text", sub_txt));
+                    }
+                    let mut mode_kids = Vec::new();
+                    if !mode.is_empty() {
+                        mode_kids.push(k::span("badge", format_token_label(&mode)));
+                    }
+                    if !link_t.is_empty() {
+                        mode_kids.push(k::span("badge info", format_token_label(&link_t)));
+                    }
+                    if matched_bytes > 0 {
+                        mode_kids.push(k::span("badge mono", fmt_bytes(matched_bytes)));
+                    }
+                    sk::tr_cells(vec![
+                        sk::td_v("", sk::el_s("stack", "gap:2px;", rel_kids)),
+                        sk::td_t("sensitive-text", str_or_dash(tracker)),
+                        sk::td_v("", sk::el_s("flex wrap", "gap:4px;", mode_kids)),
+                        sk::td_v("", sk::status_badge(st_tone, st_label)),
+                        sk::td_v("", time_view),
+                    ])
+                })
+                .collect();
+            hk::table_raw(
+                &["Release", "Tracker", "Mode & Link", "Status", "Time"],
+                "",
+                rows,
+            )
+        })),
     );
 
     k::div(
@@ -7787,10 +7566,10 @@ fn history_workspace(app: AppState) -> AnyView {
     let indexer_filter = hk::sig_str("all");
 
     let page = d::sig_null();
-    let offset = RwSignal::new(0usize);
+    let offset = crate::components::dom::sig_usize(0);
     let sequence = RwSignal::new(0u32);
     let selected = d::sig_null();
-    let opened = RwSignal::new(false);
+    let opened = crate::components::dom::sig_bool(false);
     let scope = Memo::new(move |_| (mode.get(), search_q.get(), indexer_filter.get()));
     let previous = RwSignal::new(None);
     k::effect(Box::new(move || {
@@ -7837,95 +7616,87 @@ fn history_workspace(app: AppState) -> AnyView {
             .collect::<Vec<_>>()
     });
 
-    let toolbar = k::div(
+    let toolbar = crate::components::dom::el2(
         "toolbar",
-        vec![
-            d::segmented_cb(
-                vec![
-                    ("history", "Grab & Import History"),
-                    ("blocklist", "Blocklist"),
-                ],
-                mode,
-                move |val| {
-                    mode.set(val.to_string());
-                    indexer_filter.set("all".to_string());
-                },
+        d::segmented_cb(
+            vec![
+                ("history", "Grab & Import History"),
+                ("blocklist", "Blocklist"),
+            ],
+            mode,
+            move |val| {
+                mode.set(val.to_string());
+                indexer_filter.set("all".to_string());
+            },
+        ),
+        crate::components::dom::el4(
+            "toolbar-group",
+            d::input_aria(
+                "search",
+                "input-sm pipeline-history-search",
+                "Filter release, indexer, event, reason...",
+                "Filter history or blocklist entries",
+                search_q,
+                None,
             ),
-            k::div(
-                "toolbar-group",
-                vec![
-                    d::input_aria(
-                        "search",
-                        "input-sm pipeline-history-search",
-                        "Filter release, indexer, event, reason...",
-                        "Filter history or blocklist entries",
-                        search_q,
-                        None,
-                    ),
-                    d::select_ex(
-                        "",
-                        "input-sm",
-                        "Filter by indexer",
-                        Box::new(move || indexer_filter.get()),
-                        Box::new(move |v| indexer_filter.set(v)),
-                        Box::new(move || all_set_opts("All Indexers", indexer_options.get())),
-                    ),
-                    k::show_if(
-                        Box::new(move || {
-                            !search_q.get().is_empty() || indexer_filter.get() != "all"
-                        }),
-                        Box::new(move || {
-                            k::btn(
-                                "btn xs",
-                                "Clear",
-                                Box::new(move || {
-                                    search_q.set(String::new());
-                                    indexer_filter.set("all".to_string());
-                                }),
-                            )
-                        }),
-                    ),
-                    k::dyn_v(Box::new(move || {
-                        let value = page.get();
-                        let Some(count) = value.get("total").and_then(Value::as_u64) else {
-                            return sk::empty();
-                        };
-                        let start = i_field(&value, &["offset"]).max(0) as usize;
-                        let end = start + arr_field(&value, &["records"]).len();
-                        let label = if count == 0 {
-                            "0 records".into()
-                        } else {
-                            format!("{}–{end} of {count}", start + 1)
-                        };
-                        d::el(
-                            "flex wrap",
-                            vec![
-                                d::btn_boxed(
-                                    "btn xs",
-                                    "Previous".into(),
-                                    start == 0,
-                                    Box::new(move || offset.set(start.saturating_sub(50))),
-                                ),
-                                k::span("badge mono", label),
-                                d::btn_boxed(
-                                    "btn xs",
-                                    "Next".into(),
-                                    end >= count as usize,
-                                    Box::new(move || offset.set(end)),
-                                ),
-                            ],
-                        )
-                    })),
-                ],
+            d::select_ex(
+                "",
+                "input-sm",
+                "Filter by indexer",
+                Box::new(move || indexer_filter.get()),
+                Box::new(move |v| indexer_filter.set(v)),
+                Box::new(move || all_set_opts("All Indexers", indexer_options.get())),
             ),
-        ],
+            k::show_if(
+                Box::new(move || !search_q.get().is_empty() || indexer_filter.get() != "all"),
+                Box::new(move || {
+                    k::btn(
+                        "btn xs",
+                        "Clear",
+                        Box::new(move || {
+                            search_q.set(String::new());
+                            indexer_filter.set("all".to_string());
+                        }),
+                    )
+                }),
+            ),
+            k::dyn_v(Box::new(move || {
+                let value = page.get();
+                let Some(count) = value.get("total").and_then(Value::as_u64) else {
+                    return sk::empty();
+                };
+                let start = i_field(&value, &["offset"]).max(0) as usize;
+                let end = start + arr_field(&value, &["records"]).len();
+                let label = if count == 0 {
+                    "0 records".into()
+                } else {
+                    format!("{}–{end} of {count}", start + 1)
+                };
+                crate::components::dom::el3(
+                    "flex wrap",
+                    d::btn_boxed(
+                        "btn xs",
+                        "Previous".into(),
+                        start == 0,
+                        Box::new(move || offset.set(start.saturating_sub(50))),
+                    ),
+                    k::span("badge mono", label),
+                    d::btn_boxed(
+                        "btn xs",
+                        "Next".into(),
+                        end >= count as usize,
+                        Box::new(move || offset.set(end)),
+                    ),
+                )
+            })),
+        ),
     );
 
     let card_body = k::dyn_v(Box::new(move || {
         let is_blocklist = mode.get() == "blocklist";
         let loaded = page.get();
         if loaded.is_null() {
-            return d::div_t("field-hint", "Loading records…".into());
+            return crate::components::dom::div_s("field-hint", "Loading records…");
         }
         if loaded.get("total").is_none() {
             return d::btn("btn", "Could not load records · Retry", move || {
@@ -7960,7 +7731,7 @@ fn history_workspace(app: AppState) -> AnyView {
                 if !idx_chan.is_empty() {
                     idx_kids.push(k::span("badge", idx_chan));
                 }
-                let mut ev_kids = vec![k::div("", vec![sk::status_badge(ev_tone, ev_label)])];
+                let mut ev_kids = vec![crate::components::dom::el1("", sk::status_badge(ev_tone, ev_label))];
                 if !reason.is_empty() {
                     ev_kids.push(k::div_text("field-hint sensitive-text", reason));
                 }
@@ -8009,55 +7780,53 @@ fn history_workspace(app: AppState) -> AnyView {
         d::table_wrap(headers, "activity-table", rows)
     }));
 
-    k::div(
+    crate::components::dom::el4(
         "page-wrap",
-        vec![
-            pipeline_heading(
-                "History and blocklist",
-                "Review past downloads and releases excluded from future searches.",
-                d::empty(),
-            ),
-            toolbar,
-            k::div("card", vec![card_body]),
-            d::modal_narrow(opened, "Release details", move || {
-                let record = selected.get_untracked();
-                let field = |key| s_field(&record, &[key]).to_string();
-                let event = field("outcome");
-                let protocol = field("protocol");
-                let hash = field("info_hash");
-                let mut body = vec![
-                    sk::sensitive(field("release_title")),
-                    d::div_t("field-label", format!("{event} · {}", field("created_at"))),
-                    d::div_t(
-                        "field-hint sensitive-text",
-                        format!("Indexer · {}", str_or_dash(field("indexer_id"))),
-                    ),
-                    sk::sensitive(format!("Library · {}", str_or_dash(field("library_title")))),
-                    d::div_t(
-                        "field-hint sensitive-text",
-                        format!("Reason · {}", str_or_dash(field("reason"))),
-                    ),
-                ];
-                if event.eq_ignore_ascii_case("snatched") {
-                    body.push(d::div_t(
-                        "field-hint",
-                        "Selected for download. Import is not confirmed by this event.".into(),
-                    ));
+        pipeline_heading(
+            "History and blocklist",
+            "Review past downloads and releases excluded from future searches.",
+            d::empty(),
+        ),
+        toolbar,
+        crate::components::dom::el1("card", card_body),
+        d::modal_narrow(opened, "Release details", move || {
+            let record = selected.get_untracked();
+            let field = |key| s_field(&record, &[key]).to_string();
+            let event = field("outcome");
+            let protocol = field("protocol");
+            let hash = field("info_hash");
+            let mut body = vec![
+                sk::sensitive(field("release_title")),
+                d::div_t("field-label", format!("{event} · {}", field("created_at"))),
+                d::div_t(
+                    "field-hint sensitive-text",
+                    format!("Indexer · {}", str_or_dash(field("indexer_id"))),
+                ),
+                sk::sensitive(format!("Library · {}", str_or_dash(field("library_title")))),
+                d::div_t(
+                    "field-hint sensitive-text",
+                    format!("Reason · {}", str_or_dash(field("reason"))),
+                ),
+            ];
+            if event.eq_ignore_ascii_case("snatched") {
+                body.push(crate::components::dom::div_s(
+                    "field-hint",
+                    "Selected for download. Import is not confirmed by this event.",
+                ));
+            }
+            if protocol.is_empty() || protocol.eq_ignore_ascii_case("torrent") {
+                if !hash.is_empty() {
+                    body.push(sk::sensitive(hash.clone()));
                 }
-                if protocol.is_empty() || protocol.eq_ignore_ascii_case("torrent") {
-                    if !hash.is_empty() {
-                        body.push(sk::sensitive(hash.clone()));
-                    }
-                    body.push(inspection::transfer_preview(hash, None, None));
-                } else {
-                    body.push(d::div_t(
-                        "field-hint",
-                        format!("{protocol} · No torrent to inspect."),
-                    ));
-                }
-                d::el("stack release-detail", body)
-            }),
-        ],
+                body.push(inspection::transfer_preview(hash, None, None));
+            } else {
+                body.push(d::div_t(
+                    "field-hint",
+                    format!("{protocol} · No torrent to inspect."),
+                ));
+            }
+            d::el("stack release-detail", body)
+        }),
     )
 }
 

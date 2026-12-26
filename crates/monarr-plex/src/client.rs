@@ -140,6 +140,54 @@ pub struct PlexPlaylistInfo {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PlexMatchCandidate {
+    pub guid: String,
+    pub name: String,
+    pub year: Option<u16>,
+    pub score: Option<i64>,
+    pub summary: Option<String>,
+    pub thumb: Option<String>,
+    pub source: Option<String>,
+}
+
+pub(crate) fn validate_rating_key(raw: &str) -> Result<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 64
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(MonarrError::Parse("invalid plex rating_key".into()));
+    }
+    Ok(trimmed)
+}
+
+pub(crate) fn validate_match_guid(raw: &str) -> Result<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 256
+        || trimmed
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return Err(MonarrError::Parse("invalid plex match guid".into()));
+    }
+    Ok(trimmed)
+}
+
+pub(crate) fn validate_match_name(raw: &str) -> Result<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().count() > 256
+        || trimmed.bytes().any(|b| b.is_ascii_control())
+    {
+        return Err(MonarrError::Parse("invalid plex match name".into()));
+    }
+    Ok(trimmed)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PlexPosterInfo {
     pub key: String,
     pub rating_key: String,
@@ -451,7 +499,7 @@ impl PlexClient {
         size: usize,
     ) -> Result<PlexPage<PlexMediaItem>> {
         let encoded_sec = utf8_percent_encode(section_key, NON_ALPHANUMERIC).to_string();
-        let path = format!("/library/sections/{encoded_sec}/all?includeGuids=1");
+        let path = format!("/library/sections/{encoded_sec}/all?includeGuids=1&includeLocations=1");
         let resp = self
             .send_checked_heavy(
                 &path,
@@ -1677,6 +1725,243 @@ impl PlexClient {
         }
         Ok(reloaded)
     }
+
+    pub async fn fetch_item(&self, section_key: &str, rating_key: &str) -> Result<PlexMediaItem> {
+        let rk = validate_rating_key(rating_key)?;
+        let enc_rk = utf8_percent_encode(rk, NON_ALPHANUMERIC).to_string();
+        let path = format!("/library/metadata/{enc_rk}?includeGuids=1&includeLocations=1");
+        let resp = self.send_checked(&path, &[]).await?;
+        let val: Value = read_bounded_json(resp, PLEX_SMALL_RESPONSE_MAX_BYTES).await?;
+        let m = val
+            .pointer("/MediaContainer/Metadata/0")
+            .ok_or_else(|| MonarrError::NotFound(format!("plex metadata '{rk}' not found")))?;
+        let sec = if section_key.trim().is_empty() {
+            json_key_field(m, "librarySectionID").unwrap_or_default()
+        } else {
+            section_key.trim().to_string()
+        };
+        parse_metadata_item(m, &sec)
+            .ok_or_else(|| MonarrError::Parse(format!("failed to parse plex item '{rk}'")))
+    }
+
+    pub async fn search_matches(
+        &self,
+        rating_key: &str,
+        title: Option<&str>,
+        year: Option<u16>,
+        agent: Option<&str>,
+    ) -> Result<Vec<PlexMatchCandidate>> {
+        let rk = validate_rating_key(rating_key)?;
+        let enc_rk = utf8_percent_encode(rk, NON_ALPHANUMERIC).to_string();
+        let mut qs = vec!["manual=1".to_string()];
+        if let Some(t) = title.map(str::trim).filter(|s| !s.is_empty()) {
+            let clean = validate_match_name(t)?;
+            qs.push(format!(
+                "title={}",
+                utf8_percent_encode(clean, PLEX_QUERY_UNRESERVED)
+            ));
+        }
+        if let Some(y) = year.filter(|&y| y > 0) {
+            qs.push(format!("year={y}"));
+        }
+        if let Some(a) = agent.map(str::trim).filter(|s| !s.is_empty()) {
+            let clean = validate_match_guid(a)?;
+            qs.push(format!(
+                "agent={}",
+                utf8_percent_encode(clean, PLEX_QUERY_UNRESERVED)
+            ));
+        }
+        let path = format!("/library/metadata/{enc_rk}/matches?{}", qs.join("&"));
+        let resp = self.send_checked_heavy(&path, &[]).await?;
+        let text = read_bounded_text(resp, PLEX_SMALL_RESPONSE_MAX_BYTES).await?;
+        parse_match_candidates(&text)
+    }
+
+    pub async fn apply_match(
+        &self,
+        rating_key: &str,
+        guid: &str,
+        name: &str,
+        year: Option<u16>,
+    ) -> Result<()> {
+        let rk = validate_rating_key(rating_key)?;
+        let clean_guid = validate_match_guid(guid)?;
+        let clean_name = validate_match_name(name)?;
+        let enc_rk = utf8_percent_encode(rk, NON_ALPHANUMERIC).to_string();
+        let mut qs = vec![
+            format!(
+                "guid={}",
+                utf8_percent_encode(clean_guid, PLEX_QUERY_UNRESERVED)
+            ),
+            format!(
+                "name={}",
+                utf8_percent_encode(clean_name, PLEX_QUERY_UNRESERVED)
+            ),
+        ];
+        if let Some(y) = year.filter(|&y| y > 0) {
+            qs.push(format!("year={y}"));
+        }
+        let path = format!("/library/metadata/{enc_rk}/match?{}", qs.join("&"));
+        self.send_method_with_timeout(Method::PUT, &path, &[], None, PLEX_HEAVY_TIMEOUT)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn refresh_item_metadata(&self, rating_key: &str) -> Result<()> {
+        let rk = validate_rating_key(rating_key)?;
+        let enc_rk = utf8_percent_encode(rk, NON_ALPHANUMERIC).to_string();
+        let path = format!("/library/metadata/{enc_rk}/refresh");
+        self.send_method(Method::PUT, &path, &[], None).await?;
+        Ok(())
+    }
+
+    pub async fn empty_section_trash(&self, section_key: &str) -> Result<()> {
+        let sk = section_key.trim();
+        let parsed = sk
+            .parse::<u32>()
+            .ok()
+            .filter(|&k| k > 0 && k.to_string() == sk)
+            .ok_or_else(|| MonarrError::Parse("invalid plex section_key".into()))?;
+        let path = format!("/library/sections/{parsed}/emptyTrash");
+        self.send_method(Method::PUT, &path, &[], None).await?;
+        Ok(())
+    }
+}
+
+fn parse_match_candidates(body: &str) -> Result<Vec<PlexMatchCandidate>> {
+    const MAX_MATCH_CANDIDATES: usize = 50;
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+        let results = val
+            .pointer("/MediaContainer/SearchResult")
+            .or_else(|| val.get("SearchResult"))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let mut out = Vec::with_capacity(results.len().min(MAX_MATCH_CANDIDATES));
+        for r in results {
+            let Some(guid) = r
+                .get("guid")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let Some(name) = r
+                .get("name")
+                .or_else(|| r.get("title"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let year = r.get("year").and_then(|v| {
+                v.as_u64()
+                    .and_then(|y| u16::try_from(y).ok())
+                    .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u16>().ok()))
+            });
+            let score = r.get("score").and_then(|v| {
+                v.as_i64()
+                    .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+            });
+            let summary = r
+                .get("summary")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            let thumb = r
+                .get("thumb")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            let source = r
+                .get("type")
+                .or_else(|| r.get("source"))
+                .or_else(|| r.get("lifespanEnded"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            out.push(PlexMatchCandidate {
+                guid: guid.to_string(),
+                name: name.to_string(),
+                year,
+                score,
+                summary,
+                thumb,
+                source,
+            });
+            if out.len() >= MAX_MATCH_CANDIDATES {
+                break;
+            }
+        }
+        return Ok(out);
+    }
+
+    let mut reader = XmlReader::from_str(trimmed);
+    let mut out = Vec::new();
+    loop {
+        match reader.read_event() {
+            Ok(XmlEvent::Start(ref e)) | Ok(XmlEvent::Empty(ref e))
+                if e.name().as_ref().eq_ignore_ascii_case(b"SearchResult") =>
+            {
+                let mut guid = None;
+                let mut name = None;
+                let mut year = None;
+                let mut score = None;
+                let mut summary = None;
+                let mut thumb = None;
+                let mut source = None;
+                for attr in e.attributes().flatten() {
+                    let raw = attr
+                        .normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                        .map(|s| s.into_owned())
+                        .unwrap_or_else(|_| {
+                            String::from_utf8_lossy(attr.value.as_ref()).into_owned()
+                        });
+                    let val = raw.trim().to_string();
+                    if val.is_empty() {
+                        continue;
+                    }
+                    match attr.key.as_ref() {
+                        b"guid" => guid = Some(val),
+                        b"name" | b"title" if name.is_none() => name = Some(val),
+                        b"year" => year = val.parse::<u16>().ok(),
+                        b"score" => score = val.parse::<i64>().ok(),
+                        b"summary" => summary = Some(val),
+                        b"thumb" => thumb = Some(val),
+                        b"type" | b"source" if source.is_none() => source = Some(val),
+                        _ => {}
+                    }
+                }
+                if let (Some(guid), Some(name)) = (guid, name) {
+                    out.push(PlexMatchCandidate {
+                        guid,
+                        name,
+                        year,
+                        score,
+                        summary,
+                        thumb,
+                        source,
+                    });
+                    if out.len() >= MAX_MATCH_CANDIDATES {
+                        break;
+                    }
+                }
+            }
+            Ok(XmlEvent::Eof) => break,
+            Err(e) => return Err(MonarrError::Parse(format!("plex matches XML error: {e}"))),
+            _ => {}
+        }
+    }
+    Ok(out)
 }
 
 fn parse_plex_dvr_keys(body: &str) -> Result<Vec<String>> {
@@ -3066,5 +3351,196 @@ mod tests {
             "expected labels cleared, got {:?}",
             *labels_store.lock().unwrap()
         );
+    }
+
+    #[tokio::test]
+    async fn drift_remediation_client_endpoints_and_validators() {
+        use axum::{
+            extract::{Path as AxumPath, Query},
+            routing::{get, put},
+            Json, Router,
+        };
+        use std::sync::{Arc, Mutex};
+        use tokio::net::TcpListener;
+
+        let recorded = Arc::new(Mutex::new(Vec::<String>::new()));
+        let rec_match = Arc::clone(&recorded);
+        let rec_put_match = Arc::clone(&recorded);
+        let rec_refresh = Arc::clone(&recorded);
+        let rec_trash = Arc::clone(&recorded);
+        let xml_mode = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let xml_mode_srv = Arc::clone(&xml_mode);
+
+        let app = Router::new()
+            .route(
+                "/library/metadata/{rk}",
+                get(move |AxumPath(rk): AxumPath<String>| async move {
+                    Json(serde_json::json!({
+                        "MediaContainer": {
+                            "Metadata": [{
+                                "ratingKey": rk,
+                                "librarySectionID": "6",
+                                "type": "show",
+                                "title": "Blippi and Meekah",
+                                "year": 2022,
+                                "Guid": [{ "id": "tvdb://421234" }],
+                                "Location": [{ "path": "/data/Library/kids/tv/Blippi and Meekah" }]
+                            }]
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/library/metadata/{rk}/matches",
+                get(
+                    move |AxumPath(rk): AxumPath<String>,
+                          Query(q): Query<HashMap<String, String>>| {
+                        let rec_match = Arc::clone(&rec_match);
+                        let xml_mode_srv = Arc::clone(&xml_mode_srv);
+                        async move {
+                            let mut parts: Vec<String> =
+                                q.iter().map(|(k, v)| format!("{k}={v}")).collect();
+                            parts.sort();
+                            rec_match
+                                .lock()
+                                .unwrap()
+                                .push(format!("GET /matches/{rk}?{}", parts.join("&")));
+                            if xml_mode_srv.load(std::sync::atomic::Ordering::SeqCst) {
+                                return (
+                                    StatusCode::OK,
+                                    [(reqwest::header::CONTENT_TYPE, "application/xml")],
+                                    r#"<MediaContainer><SearchResult guid="plex://show/abc123" name="Blippi &amp; Meekah" year="2022" score="98" summary="Kids show" /></MediaContainer>"#
+                                        .to_string(),
+                                );
+                            }
+                            (
+                                StatusCode::OK,
+                                [(reqwest::header::CONTENT_TYPE, "application/json")],
+                                serde_json::json!({
+                                    "MediaContainer": {
+                                        "SearchResult": [{
+                                            "guid": "plex://show/abc123",
+                                            "name": "Blippi & Meekah",
+                                            "year": 2022,
+                                            "score": 98,
+                                            "summary": "Kids show",
+                                            "thumb": "https://metadata.provider/thumb.jpg"
+                                        }]
+                                    }
+                                })
+                                .to_string(),
+                            )
+                        }
+                    },
+                ),
+            )
+            .route(
+                "/library/metadata/{rk}/match",
+                put(
+                    move |AxumPath(rk): AxumPath<String>,
+                          Query(q): Query<HashMap<String, String>>| {
+                        let rec_put_match = Arc::clone(&rec_put_match);
+                        async move {
+                            let mut parts: Vec<String> =
+                                q.iter().map(|(k, v)| format!("{k}={v}")).collect();
+                            parts.sort();
+                            rec_put_match
+                                .lock()
+                                .unwrap()
+                                .push(format!("PUT /match/{rk}?{}", parts.join("&")));
+                            StatusCode::OK
+                        }
+                    },
+                ),
+            )
+            .route(
+                "/library/metadata/{rk}/refresh",
+                put(move |AxumPath(rk): AxumPath<String>| {
+                    let rec_refresh = Arc::clone(&rec_refresh);
+                    async move {
+                        rec_refresh.lock().unwrap().push(format!("PUT /refresh/{rk}"));
+                        StatusCode::OK
+                    }
+                }),
+            )
+            .route(
+                "/library/sections/{sec}/emptyTrash",
+                put(move |AxumPath(sec): AxumPath<String>| {
+                    let rec_trash = Arc::clone(&rec_trash);
+                    async move {
+                        rec_trash
+                            .lock()
+                            .unwrap()
+                            .push(format!("PUT /emptyTrash/{sec}"));
+                        StatusCode::OK
+                    }
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = PlexClient::new(
+            &format!("http://{addr}"),
+            SecretString::new("tok"),
+            "cid".into(),
+        )
+        .unwrap();
+
+        let fetched = client.fetch_item("", "42").await.unwrap();
+        assert_eq!(fetched.section_key, "6");
+        assert_eq!(fetched.guids, vec!["tvdb://421234"]);
+        assert_eq!(
+            fetched.file_paths,
+            vec!["/data/Library/kids/tv/Blippi and Meekah"]
+        );
+
+        let json_cands = client
+            .search_matches("42", Some("Blippi & Meekah"), Some(2022), None)
+            .await
+            .unwrap();
+        assert_eq!(json_cands.len(), 1);
+        assert_eq!(json_cands[0].guid, "plex://show/abc123");
+        assert_eq!(json_cands[0].score, Some(98));
+
+        xml_mode.store(true, std::sync::atomic::Ordering::SeqCst);
+        let xml_cands = client
+            .search_matches("42", Some("Blippi"), None, Some("tv.plex.agents.series"))
+            .await
+            .unwrap();
+        assert_eq!(xml_cands.len(), 1);
+        assert_eq!(xml_cands[0].name, "Blippi & Meekah");
+
+        client
+            .apply_match("42", "plex://show/abc123", "Blippi & Meekah", Some(2022))
+            .await
+            .unwrap();
+        client.refresh_item_metadata("42").await.unwrap();
+        client.empty_section_trash("6").await.unwrap();
+
+        let log = recorded.lock().unwrap().clone();
+        assert!(log
+            .iter()
+            .any(|l| l.starts_with("GET /matches/42?") && l.contains("manual=1")));
+        assert!(log.iter().any(|l| {
+            l == "PUT /match/42?guid=plex://show/abc123&name=Blippi & Meekah&year=2022"
+        }));
+        assert!(log.iter().any(|l| l == "PUT /refresh/42"));
+        assert!(log.iter().any(|l| l == "PUT /emptyTrash/6"));
+
+        assert!(client.fetch_item("1", "../escape").await.is_err());
+        assert!(client
+            .search_matches("bad/id", None, None, None)
+            .await
+            .is_err());
+        assert!(client
+            .apply_match("42", "bad guid", "Name", None)
+            .await
+            .is_err());
+        assert!(client.empty_section_trash("0").await.is_err());
+        assert!(client.empty_section_trash("06").await.is_err());
     }
 }

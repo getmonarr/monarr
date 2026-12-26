@@ -141,10 +141,7 @@ impl RuleForm {
         });
     }
     fn render(self, app: AppState, data: RwSignal<Value>) -> AnyView {
-        el("card stack",vec![
-            dyn_v(move || strong_t(if self.id.get().is_empty(){"Create a collection"}else{"Edit collection · saving disables the rule until reviewed"}.into())),
-            div_t("overview-detail","Choose a Plex library, name the shelf and decide which titles belong. New shelves only add matching titles.".into()),
-            el("collection-fields",vec![
+        crate::components::dom::el3("card stack", dyn_v(move || strong_t(if self.id.get().is_empty(){"Create a collection"}else{"Edit collection · saving disables the rule until reviewed"}.into())), crate::components::dom::div_s("overview-detail", "Choose a Plex library, name the shelf and decide which titles belong. New shelves only add matching titles."), el("collection-fields",vec![
                 select_ex("","","Library",Box::new(move||self.target.get()),Box::new(move|v|self.target.set(v)),Box::new(move||{
                     let mut opts=vec![("".into(),"Choose a library".into())];
                     for s in arr_field(&data.get(),&["sections"]){
@@ -156,13 +153,12 @@ impl RuleForm {
                 })),
                 input_aria("text","","Collection name","Collection name",self.name,None),
                 select_static("","Condition",self.condition,CONDITIONS),
-                dyn_v(move||if self.condition.get()=="all_items" {div_t("banner warn","Matches every title of this kind in the selected library.".into())}
+                dyn_v(move||if self.condition.get()=="all_items" {crate::components::dom::div_s("banner warn", "Matches every title of this kind in the selected library.")}
                     else{input_aria("text","",if self.condition.get().starts_with("year"){"2026"}else{"Condition value"},"Condition value",self.value,None)}),
                 select_static("","Schedule",self.schedule,&[("never","Manual updates only"),("all","Use the automatic collection schedule")]),
                 btn_busy_lbl("btn primary","Save disabled draft","Saving…",Box::new(move||self.saving.get()),Box::new(move||self.save(app))),
                 show_if(move||!self.id.get().is_empty(),move||btn("btn sm","Cancel edit",move||self.edit(&Value::Null))),
-            ])
-        ])
+            ]))
     }
 }
 
@@ -193,7 +189,7 @@ fn describe(r: &Value) -> String {
 fn rule_list(app: AppState, data: RwSignal<Value>, form: RuleForm, posters: bool) -> AnyView {
     let diff = sig_null();
     let busy = sig_bool(false);
-    let preview_seq = RwSignal::new(0u64);
+    let preview_seq = crate::components::dom::sig_u64(0);
     let selected = sig_null();
     Effect::new(move |_| {
         let _ = data.get();
@@ -314,22 +310,18 @@ fn rule_list(app: AppState, data: RwSignal<Value>, form: RuleForm, posters: bool
                     on_done_msg: "Rule deleted".into(),
                 }));
             }));
-            rows.push(el(
+            rows.push(crate::components::dom::el3(
                 "subbox stack",
-                vec![
-                    el(
-                        "flex wrap",
-                        vec![
-                            strong_cls("sensitive-text", name),
-                            status_badge(
-                                if enabled { "ok" } else { "info" },
-                                if enabled { "Enabled" } else { "Disabled" }.into(),
-                            ),
-                        ],
+                crate::components::dom::el2(
+                    "flex wrap",
+                    strong_cls("sensitive-text", name),
+                    status_badge(
+                        if enabled { "ok" } else { "info" },
+                        if enabled { "Enabled" } else { "Disabled" }.into(),
                     ),
-                    div_t("overview-detail sensitive-text", desc),
-                    el("flex wrap", actions),
-                ],
+                ),
+                div_t("overview-detail sensitive-text", desc),
+                el("flex wrap", actions),
             ));
         }
         if rows.is_empty() {
@@ -362,7 +354,7 @@ fn rule_list(app: AppState, data: RwSignal<Value>, form: RuleForm, posters: bool
                                 endpoint:"/api/v1/collections/sync".into(),method:"POST".into(),payload:payload.clone(),on_done_msg:"Collection sync finished".into()
                             }));
                         }));
-                    }else{body.push(div_t("field-hint","Only enabled rules without new download requests can sync here. Preview again after enabling.".into()));}
+                    }else{body.push(crate::components::dom::div_s("field-hint", "Only enabled rules without new download requests can sync here. Preview again after enabling."));}
                 }
                 el("card stack",body)
             }));
@@ -385,12 +377,10 @@ fn backup_list(
             } else {
                 format!("Backup status unavailable: {err}")
             };
-            return el(
+            return crate::components::dom::el2(
                 "banner warn",
-                vec![
-                    div_t("f-1", msg),
-                    btn("btn sm", "Retry", move || app.trigger_refresh()),
-                ],
+                div_t("f-1", msg),
+                btn("btn sm", "Retry", move || app.trigger_refresh()),
             );
         }
         let mut rows = vec![strong_t(format!(
@@ -406,11 +396,9 @@ fn backup_list(
             let cid = s_field(st, &["catalog_item_id"]).to_string();
             let verified = sig_bool(false);
             let verifying = sig_bool(false);
-            let verify_seq = RwSignal::new(0u64);
+            let verify_seq = crate::components::dom::sig_u64(0);
             let check = rk.clone();
-            rows.push(el("subbox flex wrap",vec![
-                span_t("sensitive-text",format!("Plex #{rk} · {cid}")),
-                btn_busy_lbl("btn sm","Verify backup","Verifying…",Box::new(move||verifying.get()),Box::new(move||{
+            rows.push(crate::components::dom::el3("subbox flex wrap", span_t("sensitive-text",format!("Plex #{rk} · {cid}")), btn_busy_lbl("btn sm","Verify backup","Verifying…",Box::new(move||verifying.get()),Box::new(move||{
                     if verifying.get_untracked() {
                         return;
                     }
@@ -431,8 +419,7 @@ fn backup_list(
                             _=>app.toast("warn","Backup missing or identity check failed.")
                         }
                     });
-                })),
-                show_if(move||verified.get(),move||{
+                })), show_if(move||verified.get(),move||{
                     let id=rk.clone();
                     btn("btn sm danger","Restore this poster",move||{
                         app.danger_confirm.set(Some(DangerConfirmReq{
@@ -440,8 +427,7 @@ fn backup_list(
                             confirm_label:"Restore poster".into(),ack_label:None,endpoint:"/api/v1/collections/overlays/reset".into(),method:"POST".into(),payload:json!({"item_id":id.clone()}),on_done_msg:"One poster restored".into()
                         }));
                     })
-                })
-            ]));
+                })));
         }
         details_box(
             "work-disclosure",
@@ -456,7 +442,7 @@ fn poster_editor(app: AppState) -> AnyView {
     let query = sig_str("");
     let choices = sig_vals();
     let selection = sig_str("");
-    let generation = RwSignal::new(0u64);
+    let generation = crate::components::dom::sig_u64(0);
     let result = sig_null();
     let preview = sig_null();
     let batch = sig_vals();
@@ -476,7 +462,7 @@ fn poster_editor(app: AppState) -> AnyView {
         json!({"show_resolution":res.get(),"show_hdr":hdr.get(),"show_audio":audio.get(),
         "show_ratings":ratings.get(),"show_status":status.get(),"show_audio_languages":languages.get(),"show_top_250":top.get()})
     };
-    let serial = RwSignal::new(0u64);
+    let serial = crate::components::dom::sig_u64(0);
 
     Effect::new(move |_| {
         let _ = (selection.get(), style(), bulk.get());
@@ -611,32 +597,24 @@ fn poster_editor(app: AppState) -> AnyView {
         });
     };
     el("card stack",vec![
-        strong_t("Choose a title and the badges to show".into()),
-        div_t("overview-detail","Preview a linked Plex poster. Applying changes the artwork people see and leaves the media file alone.".into()),
-        el("collection-fields",vec![
-            input_aria("search","","Search by title","Search titles for a poster",query,Some(Box::new(fetch))),
-            btn("btn sm","Find titles",fetch),
-            select_ex("","","Choose a title",Box::new(move ||selection.get()),Box::new(move|v|selection.set(v)),Box::new(move||{
+        crate::components::dom::strong_s("Choose a title and the badges to show"),
+        crate::components::dom::div_s("overview-detail", "Preview a linked Plex poster. Applying changes the artwork people see and leaves the media file alone."),
+        crate::components::dom::el3("collection-fields", input_aria("search","","Search by title","Search titles for a poster",query,Some(Box::new(fetch))), btn("btn sm","Find titles",fetch), select_ex("","","Choose a title",Box::new(move ||selection.get()),Box::new(move|v|selection.set(v)),Box::new(move||{
                 let mut opts=vec![("".to_owned(),"Choose a title".to_owned())];
                 opts.extend(choices.get().iter().filter(|it|!item_is_youtube(it)&&!item_is_podcast(it)).map(|it|(s_field(it,&["id"]).to_owned(),format_item_label(it))));
                 opts
-            }))
-        ]),
+            }))),
         show_if(move||load_error.get(),||text("Library unavailable. Use Find titles to retry.")),
         el("flex wrap",vec![
             checkbox_row("check-row","Resolution",res),checkbox_row("check-row","HDR",hdr),checkbox_row("check-row","Audio",audio),
             checkbox_row("check-row","Audio languages",languages),checkbox_row("check-row","Ratings",ratings),checkbox_row("check-row","Status",status),checkbox_row("check-row","Top 250",top)
         ]),
-        el("flex wrap",vec![
-            btn_dyn(||"btn primary",move||busy.get()||selection.get().is_empty(),||"Preview poster".into(),generate),
-            checkbox_row("check-row","Build a bulk selection",bulk)
-        ]),
-        dyn_v(move||if busy.get(){div_t("field-hint","Checking artwork…".into())}else if !error.get().is_empty(){div_t("banner warn sensitive-text",error.get())}else{empty()}),
+        crate::components::dom::el2("flex wrap", btn_dyn(||"btn primary",move||busy.get()||selection.get().is_empty(),||"Preview poster".into(),generate), checkbox_row("check-row","Build a bulk selection",bulk)),
+        dyn_v(move||if busy.get(){crate::components::dom::div_s("field-hint", "Checking artwork…")}else if !error.get().is_empty(){div_t("banner warn sensitive-text",error.get())}else{empty()}),
         dyn_v(move||{
             let v=preview.get();if v.is_null(){return empty()}
             let backup=if b_field(&v,&["backup_verified"]){"Original backup verified"}else{"No tracked backup yet. Monarr will back up the original before the first upload."};
-            el("stack",vec![div_t("field-hint",backup.into()),render_overlay_studio_body(v,Value::Null,choices.get()),
-                if bulk.get(){btn("btn","Add preview to selection",add)}else{empty()}])
+            crate::components::dom::el3("stack", div_t("field-hint",backup.into()), render_overlay_studio_body(v,Value::Null,choices.get()), if bulk.get(){btn("btn","Add preview to selection",add)}else{empty()})
         }),
         dyn_v(move||{
             let rows=reviewed();
@@ -646,14 +624,11 @@ fn poster_editor(app: AppState) -> AnyView {
             for (index,row) in rows.iter().enumerate(){
                 let badges=arr_field(row,&["badges"]).iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" · ");
                 let label=format!("{} · Plex #{} · {badges}",s_field(row,&["title"]),s_field(row,&["rating_key"]));
-                actions.push(el("flex wrap",vec![
-                    span_t("sensitive-text",label),
-                    if bulk.get(){btn("btn xs","Remove",move||{confirm.set(false);batch.update(|items|{if index<items.len(){items.remove(index);}});})}else{empty()}
-                ]));
+                actions.push(crate::components::dom::el2("flex wrap", span_t("sensitive-text",label), if bulk.get(){btn("btn xs","Remove",move||{confirm.set(false);batch.update(|items|{if index<items.len(){items.remove(index);}});})}else{empty()}));
             }
             if confirm.get(){
-                actions.push(div_t("banner warn","This changes only the listed artwork in Plex. If an upload fails, earlier uploads may remain. Restores require a verified backup and unchanged remote artwork.".into()));
-                actions.push(el("flex wrap",vec![btn("btn","Cancel",move||confirm.set(false)),btn_s("btn danger",format!("Confirm {count} {}",if count==1{"poster update"}else{"poster updates"}),apply)]));
+                actions.push(crate::components::dom::div_s("banner warn", "This changes only the listed artwork in Plex. If an upload fails, earlier uploads may remain. Restores require a verified backup and unchanged remote artwork."));
+                actions.push(crate::components::dom::el2("flex wrap", btn("btn","Cancel",move||confirm.set(false)), btn_s("btn danger",format!("Confirm {count} {}",if count==1{"poster update"}else{"poster updates"}),apply)));
             }else{
                 actions.push(btn_dyn(||"btn primary",move||busy.get(),move||if bulk.get(){"Review bulk update"}else{"Review this poster update"}.into(),move||confirm.set(true)));
             }
@@ -677,7 +652,7 @@ pub(super) fn workspace(app: AppState, yaml_open: RwSignal<bool>, yaml_modal: An
     let form = RuleForm::new();
     let posters = sig_bool(false);
     let loading = sig_bool(true);
-    let seq = RwSignal::new(0u64);
+    let seq = crate::components::dom::sig_u64(0);
     Effect::new(move |_| {
         let _ = app.refresh_tick.get();
         let n = seq.get_untracked().wrapping_add(1);
@@ -734,26 +709,24 @@ pub(super) fn workspace(app: AppState, yaml_open: RwSignal<bool>, yaml_modal: An
     el(
         "page-wrap collections-page",
         vec![
-            el(
+            crate::components::dom::el2(
                 "collection-paths",
-                vec![
-                    choice(
-                        false,
-                        "Organize titles",
-                        "Create a Plex shelf such as Movies from 2026.",
-                        IconKind::Library,
-                    ),
-                    choice(
-                        true,
-                        "Add poster badges",
-                        "Put a 4K or audio badge on selected artwork.",
-                        IconKind::Movie,
-                    ),
-                ],
+                choice(
+                    false,
+                    "Organize titles",
+                    "Create a Plex shelf such as Movies from 2026.",
+                    IconKind::Library,
+                ),
+                choice(
+                    true,
+                    "Add poster badges",
+                    "Put a 4K or audio badge on selected artwork.",
+                    IconKind::Movie,
+                ),
             ),
             dyn_v(move || {
                 if loading.get() {
-                    div_t("field-hint", "Checking saved rules…".into())
+                    crate::components::dom::div_s("field-hint", "Checking saved rules…")
                 } else if data.get().is_null() {
                     let err = rules_err.get();
                     let msg = if err.is_empty() {
@@ -761,12 +734,10 @@ pub(super) fn workspace(app: AppState, yaml_open: RwSignal<bool>, yaml_modal: An
                     } else {
                         format!("Rules unavailable: {err}")
                     };
-                    el(
+                    crate::components::dom::el2(
                         "banner warn",
-                        vec![
-                            div_t("f-1", msg),
-                            btn("btn sm", "Retry", move || app.trigger_refresh()),
-                        ],
+                        div_t("f-1", msg),
+                        btn("btn sm", "Retry", move || app.trigger_refresh()),
                     )
                 } else {
                     empty()
@@ -775,32 +746,31 @@ pub(super) fn workspace(app: AppState, yaml_open: RwSignal<bool>, yaml_modal: An
             show_if(
                 move || !posters.get(),
                 move || {
-                    el(
+                    crate::components::dom::el2(
                         "stack",
-                        vec![form.render(app, data), rule_list(app, data, form, false)],
+                        form.render(app, data),
+                        rule_list(app, data, form, false),
                     )
                 },
             ),
             show_if(
                 move || posters.get(),
                 move || {
-                    el(
+                    crate::components::dom::el3(
                         "stack",
-                        vec![
-                            poster_editor(app),
-                            backup_list(app, overlays, overlays_err),
-                            details_box(
-                                "work-disclosure",
-                                "",
-                                text("Automatic poster rules"),
-                                vec![
-                                    dyn_v(move || {
-                                        div_t("overview-detail",if b_field(&data.get(),&["poster_automation"]){"Poster automation configured. Only enabled matching rules can run."}else{"Automatic poster processing is off."}.into())
-                                    }),
-                                    rule_list(app, data, form, true),
-                                ],
-                            ),
-                        ],
+                        poster_editor(app),
+                        backup_list(app, overlays, overlays_err),
+                        details_box(
+                            "work-disclosure",
+                            "",
+                            text("Automatic poster rules"),
+                            vec![
+                                dyn_v(move || {
+                                    div_t("overview-detail",if b_field(&data.get(),&["poster_automation"]){"Poster automation configured. Only enabled matching rules can run."}else{"Automatic poster processing is off."}.into())
+                                }),
+                                rule_list(app, data, form, true),
+                            ],
+                        ),
                     )
                 },
             ),

@@ -623,3 +623,143 @@ async fn series_episode_can_be_queued_for_download() {
     assert_eq!(stored.vod_kind, "series");
     assert_eq!(stored.external_id, "9001");
 }
+
+#[tokio::test]
+async fn epg_channel_search_guide_enrichment_and_xmltv_pin_resolution() {
+    use monarr_db::livetv::{LiveTvEpgChannelRow, LiveTvEpgProgrammeRow, LiveTvEpgSourceRow};
+
+    let dir = tempdir().unwrap();
+    let engine = test_engine(LiveTvModuleConfig::default(), dir.path());
+    let now_iso = Utc::now().to_rfc3339();
+    let now_utc = Utc::now().timestamp();
+
+    engine
+        .db()
+        .upsert_livetv_epg_source(&LiveTvEpgSourceRow {
+            id: "epg-src-1".into(),
+            name: "Main XMLTV".into(),
+            kind: "xmltv_url".into(),
+            source_id: None,
+            vault_secret_key: Some("livetv.epg.epg-src-1".into()),
+            url_hint: Some("https://guide.example/xmltv.xml".into()),
+            priority: 100,
+            refresh_interval_secs: 3600,
+            retention_past_hours: 12,
+            retention_future_hours: 72,
+            ingest_matched_only: false,
+            allow_private_ip: false,
+            enabled: true,
+            etag: None,
+            last_modified: None,
+            last_sync_at: Some(now_iso.clone()),
+            last_channel_count: 3,
+            last_programme_count: 1,
+            last_error: None,
+            created_at: now_iso.clone(),
+            updated_at: now_iso.clone(),
+        })
+        .await
+        .unwrap();
+
+    let abc_id = crate::epg::xmltv::deterministic_epg_channel_id("epg-src-1", "abc.us");
+    let lit_id = crate::epg::xmltv::deterministic_epg_channel_id("epg-src-1", "100%_news.us");
+    let espn_id = crate::epg::xmltv::deterministic_epg_channel_id("epg-src-1", "espn.us");
+
+    engine
+        .db()
+        .upsert_livetv_epg_channels_batch(&[
+            LiveTvEpgChannelRow {
+                id: abc_id.clone(),
+                epg_source_id: "epg-src-1".into(),
+                xmltv_id: "abc.us".into(),
+                display_name: "ABC East HD".into(),
+                normalized_name: "abc".into(),
+                icon_url_hint: None,
+            },
+            LiveTvEpgChannelRow {
+                id: lit_id.clone(),
+                epg_source_id: "epg-src-1".into(),
+                xmltv_id: "100%_news.us".into(),
+                display_name: "100%_News".into(),
+                normalized_name: "100 news".into(),
+                icon_url_hint: None,
+            },
+            LiveTvEpgChannelRow {
+                id: espn_id.clone(),
+                epg_source_id: "epg-src-1".into(),
+                xmltv_id: "espn.us".into(),
+                display_name: "ESPN Sports".into(),
+                normalized_name: "espn sports".into(),
+                icon_url_hint: None,
+            },
+        ])
+        .await
+        .unwrap();
+
+    engine
+        .db()
+        .upsert_livetv_epg_programmes_chunked(&[LiveTvEpgProgrammeRow {
+            id: 0,
+            epg_channel_id: abc_id.clone(),
+            start_utc: now_utc - 600,
+            stop_utc: now_utc + 1800,
+            title: "Evening News".into(),
+            subtitle: None,
+            description: Some("Headlines".into()),
+            category: Some("News".into()),
+            icon_url_hint: None,
+            season_num: None,
+            episode_num: None,
+            catchup_id: None,
+            flags: 0,
+        }])
+        .await
+        .unwrap();
+
+    // Search matches display_name/xmltv_id, escapes LIKE wildcards, attaches source name, and leaks no secrets/hints.
+    let res = engine
+        .livetv_list_epg_channels(json!({ "q": "100%_News", "limit": 999 }))
+        .await
+        .unwrap();
+    assert_eq!(res["total_returned"], 1);
+    let item = &res["epg_channels"][0];
+    assert_eq!(item["id"], lit_id);
+    assert_eq!(item["epg_source_name"], "Main XMLTV");
+    assert_eq!(item["xmltv_id"], "100%_news.us");
+    assert!(item.get("url_hint").is_none());
+    assert!(item.get("vault_secret_key").is_none());
+
+    // Limit=0 clamps to 1.
+    let clamped = engine
+        .livetv_list_epg_channels(json!({ "limit": 0 }))
+        .await
+        .unwrap();
+    assert_eq!(clamped["total_returned"], 1);
+
+    // Pinning a channel using raw xmltv_id resolves to the deterministic ec-... ID.
+    let upserted = engine
+        .livetv_upsert_channel(json!({
+            "id": "ch-abc",
+            "name": "US: ABC East",
+            "epg_match_mode": "manual",
+            "epg_channel_id": "abc.us"
+        }))
+        .await
+        .unwrap();
+    assert_eq!(upserted["channel"]["epg_channel_id"], abc_id);
+
+    // Guide enriches linked channels with human-readable display name and xmltv_id.
+    let guide = engine
+        .livetv_epg_guide(json!({ "start": now_utc - 900, "hours": 3 }))
+        .await
+        .unwrap();
+    let ch = guide["channels"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == "ch-abc")
+        .unwrap();
+    assert_eq!(ch["epg_channel_display_name"], "ABC East HD");
+    assert_eq!(ch["epg_xmltv_id"], "abc.us");
+    assert_eq!(ch["programmes"].as_array().unwrap().len(), 1);
+}

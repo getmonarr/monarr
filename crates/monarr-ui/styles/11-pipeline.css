@@ -532,6 +532,7 @@
 .inspect-explanation { flex: 1 1 17rem; min-width: 0; }
 .inspect-explanation strong { display: block; font-size: var(--text-md); color: var(--ink-1); }
 .inspect-notice .btn:disabled { background: var(--bg-surface); color: var(--ink-2); opacity: 1; }
+.inspect-notice-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; flex-basis: 100%; }
 .inspect-navigation {
   display: flex;
   align-items: center;
@@ -608,7 +609,7 @@
   .inspect-metrics span + span { border-left: 0; padding: 0; }
   .inspect-notice { padding: .75rem; display: grid; grid-template-columns: auto minmax(0,1fr); gap: .5rem; }
   .inspect-notice .ic { margin-top: .125rem; align-self: start; }
-  .inspect-notice .btn, .inspect-feedback, .inspect-explanation:first-child { grid-column: 1/-1; }
+  .inspect-notice > .btn, .inspect-notice-actions, .inspect-feedback, .inspect-explanation:first-child { grid-column: 1/-1; }
   .inspect-tabs { flex-basis: 100%; gap: 0; justify-content: space-between; }
   .inspect-tabs .seg-btn { padding-inline: .25rem; font-size: var(--text-sm); }
   .inspect-actions { border-top: 1px solid var(--border-subtle); width: 100%; }

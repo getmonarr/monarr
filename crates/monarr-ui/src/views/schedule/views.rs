@@ -259,7 +259,7 @@ fn pill_tooltip(ev: &CalendarEvent) -> String {
 fn still(ev: &CalendarEvent) -> AnyView {
     let class = if ev.has_file { "still" } else { "still ghost" };
     let picture = ev.poster_url.clone().map(|url| {
-        let failed = RwSignal::new(false);
+        let failed = crate::components::dom::sig_bool(false);
         view! {
             <img src=url alt="" loading="lazy" decoding="async" hidden=move || failed.get()
                 on:error=move |_| failed.set(true) />
@@ -619,12 +619,10 @@ pub fn render_month_grid(
             aria_label,
             Box::new(move || select_cb(d)),
             vec![
-                el(
+                crate::components::dom::el2(
                     "cal-cell-head",
-                    vec![
-                        sk::span_kids(num_cls, vec![month_tag, span_t("", d.day.to_string())]),
-                        count_badge,
-                    ],
+                    sk::span_kids(num_cls, vec![month_tag, span_t("", d.day.to_string())]),
+                    count_badge,
                 ),
                 el("cal-cell-pills", pill_kids),
                 sv::div_aria("cal-cell-dots", "", String::new(), true, dots),
@@ -680,7 +678,10 @@ pub fn render_week_board(
             };
 
             let body_views: Vec<AnyView> = if day_events.is_empty() {
-                vec![div_t("cal-week-empty", "No releases".to_string())]
+                vec![crate::components::dom::div_s(
+                    "cal-week-empty",
+                    "No releases",
+                )]
             } else {
                 day_events
                     .iter()
@@ -751,24 +752,23 @@ pub fn render_week_board(
                             card_cls,
                             on_act,
                             vec![
-                                el(
+                                crate::components::dom::el2(
                                     "row g-4",
-                                    vec![
-                                        sk::span_kids(
-                                            "flex g-4 mw-0",
-                                            vec![sk::icon(ico, 12), time_view],
-                                        ),
-                                        render_premiere_tag(ev.premiere_tag),
-                                    ],
+                                    sk::span_kids(
+                                        "flex g-4 mw-0",
+                                        vec![sk::icon(ico, 12), time_view],
+                                    ),
+                                    render_premiere_tag(ev.premiere_tag),
                                 ),
                                 div_t(
                                     "cal-week-card-title sensitive-text",
                                     ev.display_title.clone(),
                                 ),
                                 meta_view,
-                                el(
+                                crate::components::dom::el2(
                                     "cal-week-card-foot",
-                                    vec![net_view, sv::span_dyn(badge_cls, false, status_text)],
+                                    net_view,
+                                    sv::span_dyn(badge_cls, false, status_text),
                                 ),
                             ],
                         )
@@ -783,18 +783,17 @@ pub fn render_week_board(
                 col_label,
                 Box::new(move || sel_col(d)),
                 vec![
-                    el(
+                    crate::components::dom::el2(
                         "cal-week-col-head",
-                        vec![
-                            div_t(
-                                "cal-week-col-dow",
-                                crate::api::sbuf!(d.weekday_short(), " · ", d.month_short()),
-                            ),
-                            el(
-                                "flex g-6",
-                                vec![span_t("cal-week-col-num", d.day.to_string()), count_view],
-                            ),
-                        ],
+                        div_t(
+                            "cal-week-col-dow",
+                            crate::api::sbuf!(d.weekday_short(), " · ", d.month_short()),
+                        ),
+                        crate::components::dom::el2(
+                            "flex g-6",
+                            span_t("cal-week-col-num", d.day.to_string()),
+                            count_view,
+                        ),
                     ),
                     el("cal-week-col-body", body_views),
                 ],
@@ -875,24 +874,22 @@ pub fn render_day_inspector(
                     next_d.day,
                     ") →"
                 );
-                el(
+                crate::components::dom::el1(
                     "mt-8",
-                    vec![sk::btn_s("btn sm primary", lbl, move || cb(next_d))],
+                    sk::btn_s("btn sm primary", lbl, move || cb(next_d)),
                 )
             }
             None => empty(),
         };
-        el(
+        crate::components::dom::el4(
             "empty-state p-24-14",
-            vec![
-                sk::icon(IconKind::Schedule, 20),
-                div_t("fw-600 fg-1", "No releases on this day".to_string()),
-                div_t(
-                    "field-hint",
-                    "Select another day in the calendar or adjust filters.".to_string(),
-                ),
-                jump_btn,
-            ],
+            sk::icon(IconKind::Schedule, 20),
+            crate::components::dom::div_s("fw-600 fg-1", "No releases on this day"),
+            crate::components::dom::div_s(
+                "field-hint",
+                "Select another day in the calendar or adjust filters.",
+            ),
+            jump_btn,
         )
     } else {
         let items: Vec<AnyView> = day_events
@@ -907,23 +904,21 @@ pub fn render_day_inspector(
                 let meta_line = event_meta_line(ev);
                 let actions = render_event_actions(app, ev, on_action_busy);
 
-                let mut kids = vec![el(
+                let mut kids = vec![crate::components::dom::el3(
                     "cal-insp-item-top",
-                    vec![
-                        thumb_view,
-                        el(
-                            "cal-insp-title",
-                            vec![sk::span_kids(
-                                "flex wrap g-5",
-                                vec![
-                                    sk::icon(ico, 14),
-                                    sensitive(ev.display_title.clone()),
-                                    render_premiere_tag(ev.premiere_tag),
-                                ],
-                            )],
+                    thumb_view,
+                    crate::components::dom::el1(
+                        "cal-insp-title",
+                        sk::span_kids(
+                            "flex wrap g-5",
+                            vec![
+                                sk::icon(ico, 14),
+                                sensitive(ev.display_title.clone()),
+                                render_premiere_tag(ev.premiere_tag),
+                            ],
                         ),
-                        status_badge(ev.status.badge_tone(), ev.status.label().to_string()),
-                    ],
+                    ),
+                    status_badge(ev.status.badge_tone(), ev.status.label().to_string()),
                 )];
                 if !meta_line.is_empty() {
                     kids.push(div_t("cal-insp-meta sensitive-text", meta_line));
@@ -947,13 +942,11 @@ pub fn render_day_inspector(
         "card cal-inspector",
         "Day Inspector",
         vec![
-            el(
+            crate::components::dom::el3(
                 "cal-insp-head",
-                vec![
-                    div_t("cal-insp-date", full_date),
-                    status_badge(rel_tone, rel_label),
-                    el("cal-insp-summary", summary_chips),
-                ],
+                div_t("cal-insp-date", full_date),
+                status_badge(rel_tone, rel_label),
+                el("cal-insp-summary", summary_chips),
             ),
             body_view,
         ],
@@ -987,12 +980,10 @@ fn render_agenda_day_block(
         None => empty(),
     };
 
-    let mut kids = vec![el(
+    let mut kids = vec![crate::components::dom::el2(
         "cal-agenda-day-head",
-        vec![
-            sk::span_kids("flex wrap g-8", vec![span_t("", header_title), rel_view]),
-            span_t("badge mono", count_lbl),
-        ],
+        sk::span_kids("flex wrap g-8", vec![span_t("", header_title), rel_view]),
+        span_t("badge mono", count_lbl),
     )];
 
     for ev in &items {
@@ -1017,23 +1008,20 @@ fn render_agenda_day_block(
             "cal-agenda-row",
             vec![
                 div_t("cal-agenda-time", time_str),
-                el(
+                crate::components::dom::el2(
                     "cal-agenda-kind",
-                    vec![sk::icon(ico, 14), span_t("", kind_lbl.to_string())],
+                    sk::icon(ico, 14),
+                    span_t("", kind_lbl.to_string()),
                 ),
-                el(
+                crate::components::dom::el2(
                     "cal-agenda-main",
-                    vec![
-                        el(
-                            "cal-agenda-title flex wrap g-6",
-                            vec![
-                                sensitive(ev.display_title.clone()),
-                                code_view,
-                                render_premiere_tag(ev.premiere_tag),
-                            ],
-                        ),
-                        sub_view,
-                    ],
+                    crate::components::dom::el3(
+                        "cal-agenda-title flex wrap g-6",
+                        sensitive(ev.display_title.clone()),
+                        code_view,
+                        render_premiere_tag(ev.premiere_tag),
+                    ),
+                    sub_view,
                 ),
                 status_badge(ev.status.badge_tone(), ev.status.label().to_string()),
                 el(
@@ -1151,7 +1139,7 @@ fn render_premiere_section(
             let ico = media_icon_kind(&ev.kind);
             let poster_view = match &ev.poster_url {
                 Some(url) => sv::img_lazy("cal-premiere-poster sensitive-text", url.clone()),
-                None => el("cal-premiere-poster", vec![sk::icon(ico, 20)]),
+                None => crate::components::dom::el1("cal-premiere-poster", sk::icon(ico, 20)),
             };
 
             let date_lbl = ev
@@ -1168,7 +1156,7 @@ fn render_premiere_section(
             if !ev.network.is_empty() {
                 meta.push(span_t("badge", ev.network.clone()));
             } else if ev.is_streaming {
-                meta.push(span_t("badge info", "Streaming".to_string()));
+                meta.push(crate::components::dom::span_s("badge info", "Streaming"));
             }
             if let Some(r) = ev.rating.filter(|&v| v > 0.0) {
                 meta.push(span_t(
@@ -1186,23 +1174,19 @@ fn render_premiere_section(
                 "cal-premiere-card",
                 vec![
                     poster_view,
-                    el(
+                    crate::components::dom::el4(
                         "cal-premiere-body",
-                        vec![
-                            el(
-                                "cal-premiere-title flex wrap g-6",
-                                vec![
-                                    sensitive(ev.display_title.clone()),
-                                    render_premiere_tag(ev.premiere_tag),
-                                ],
-                            ),
-                            el("cal-premiere-meta", meta),
-                            overview_view,
-                            el(
-                                "cal-premiere-actions",
-                                render_event_actions(app, ev, on_action_busy),
-                            ),
-                        ],
+                        crate::components::dom::el2(
+                            "cal-premiere-title flex wrap g-6",
+                            sensitive(ev.display_title.clone()),
+                            render_premiere_tag(ev.premiere_tag),
+                        ),
+                        el("cal-premiere-meta", meta),
+                        overview_view,
+                        el(
+                            "cal-premiere-actions",
+                            render_event_actions(app, ev, on_action_busy),
+                        ),
                     ),
                 ],
             )
@@ -1212,12 +1196,10 @@ fn render_premiere_section(
     sv::section(
         "cal-premieres-section",
         vec![
-            el(
+            crate::components::dom::el2(
                 "cal-premieres-head",
-                vec![
-                    sk::h3_t("m-0 fs-15", heading.to_string()),
-                    span_t("badge mono", count.to_string()),
-                ],
+                sk::h3_t("m-0 fs-15", heading.to_string()),
+                span_t("badge mono", count.to_string()),
             ),
             el("cal-premieres-grid", cards),
         ],
@@ -1316,27 +1298,21 @@ pub fn render_premieres_view(
     sv::premieres_wrap(
         card_size,
         vec![
-            el(
+            crate::components::dom::el2(
                 "row",
-                vec![
-                    el(
-                        "flex wrap g-8",
-                        vec![
-                            div_t("card-title", month_heading),
-                            span_t(
-                                "field-hint",
-                                "Horizon tracked premieres by category".to_string(),
-                            ),
-                        ],
+                crate::components::dom::el2(
+                    "flex wrap g-8",
+                    div_t("card-title", month_heading),
+                    crate::components::dom::span_s(
+                        "field-hint",
+                        "Horizon tracked premieres by category",
                     ),
-                    el(
-                        "flex g-6",
-                        vec![
-                            span_t("field-hint fw-600", "Card Size".to_string()),
-                            size_ctl,
-                        ],
-                    ),
-                ],
+                ),
+                crate::components::dom::el2(
+                    "flex g-6",
+                    crate::components::dom::span_s("field-hint fw-600", "Card Size"),
+                    size_ctl,
+                ),
             ),
             body,
         ],
@@ -1457,22 +1433,22 @@ fn render_radar_card(
     let ico = media_icon_kind(&ev.kind);
     let poster = match &ev.poster_url {
         Some(url) => sv::img_lazy("radar-card-poster sensitive-text", url.clone()),
-        None => el("radar-card-poster empty", vec![sk::icon(ico, 20)]),
+        None => crate::components::dom::el1("radar-card-poster empty", sk::icon(ico, 20)),
     };
 
     let type_badge = if ev.kind.eq_ignore_ascii_case("movie") {
-        span_t("badge info", "Movie".to_string())
+        crate::components::dom::span_s("badge info", "Movie")
     } else if ev.is_series_premiere() {
-        span_t("badge premiere-new", "Series Premiere".to_string())
+        crate::components::dom::span_s("badge premiere-new", "Series Premiere")
     } else if ev.is_season_premiere() {
-        span_t("badge premiere-ret", "Season Premiere".to_string())
+        crate::components::dom::span_s("badge premiere-ret", "Season Premiere")
     } else {
         empty()
     };
 
     let state = s_field(&it, &["curation_state", "status"]).to_string();
     let status_chip = if ev.in_library {
-        status_badge("ok", "In Library".to_string())
+        crate::components::dom::badge_s("ok", "In Library")
     } else if !state.is_empty() {
         status_badge("info", state)
     } else {
@@ -1498,7 +1474,7 @@ fn render_radar_card(
     if !ev.network.is_empty() {
         meta.push(span_t("badge", ev.network.clone()));
     } else if ev.is_streaming {
-        meta.push(span_t("badge info", "Streaming".to_string()));
+        meta.push(crate::components::dom::span_s("badge info", "Streaming"));
     }
     if !raw_date.is_empty() {
         meta.push(span_t("badge mono", raw_date));
@@ -1517,18 +1493,14 @@ fn render_radar_card(
         .collect();
     let actions = render_event_actions(app, &ev, drawer_busy);
 
-    let mut body_kids = vec![el(
+    let mut body_kids = vec![crate::components::dom::el2(
         "radar-card-head",
-        vec![
-            el(
-                "flex wrap g-6 mw-0",
-                vec![
-                    sk::strong_cls("sensitive-text", ev.display_title.clone()),
-                    type_badge,
-                ],
-            ),
-            status_chip,
-        ],
+        crate::components::dom::el2(
+            "flex wrap g-6 mw-0",
+            sk::strong_cls("sensitive-text", ev.display_title.clone()),
+            type_badge,
+        ),
+        status_chip,
     )];
     if !meta.is_empty() {
         body_kids.push(el("radar-card-meta", meta));
@@ -1549,9 +1521,10 @@ fn render_radar_card(
     sv::article(
         "card radar-card",
         vec![
-            el(
+            crate::components::dom::el2(
                 "radar-card-main",
-                vec![poster, el("radar-card-body", body_kids)],
+                poster,
+                el("radar-card-body", body_kids),
             ),
             sk::raw_json(it, "Inspect raw JSON"),
         ],
@@ -1567,7 +1540,7 @@ pub fn render_radar_drawer(
     recent: RwSignal<Vec<Value>>,
     curate_preview: RwSignal<Option<Value>>,
 ) -> AnyView {
-    let drawer_busy = RwSignal::new(Option::<String>::None);
+    let drawer_busy = crate::components::dom::sig_opt_str();
 
     sk::show_if_boxed(
         Box::new(move || open.get()),
@@ -1651,15 +1624,13 @@ pub fn render_radar_drawer(
                 if tab.get() == "conflicts" {
                     let list = conflicts.get();
                     if list.is_empty() {
-                        return el(
+                        return crate::components::dom::el2(
                             "stack",
-                            vec![
-                                preview_banner,
-                                empty_state(
-                                    "No open conflicts",
-                                    "Horizon reconciliation has no pending conflicts.",
-                                ),
-                            ],
+                            preview_banner,
+                            empty_state(
+                                "No open conflicts",
+                                "Horizon reconciliation has no pending conflicts.",
+                            ),
                         );
                     }
                     let mut stack = vec![preview_banner];
@@ -1719,40 +1690,34 @@ pub fn render_radar_drawer(
                             badges.push(status_badge("info", status));
                         }
 
-                        stack.push(el(
+                        stack.push(crate::components::dom::el3(
                             "card",
-                            vec![
-                                el(
-                                    "row",
-                                    vec![
-                                        sk::strong_cls(
-                                            "sensitive-text",
-                                            if summary.is_empty() {
-                                                "Horizon Conflict".to_string()
-                                            } else {
-                                                summary
-                                            },
-                                        ),
-                                        el("flex wrap g-6", badges),
-                                    ],
+                            crate::components::dom::el2(
+                                "row",
+                                sk::strong_cls(
+                                    "sensitive-text",
+                                    if summary.is_empty() {
+                                        "Horizon Conflict".to_string()
+                                    } else {
+                                        summary
+                                    },
                                 ),
-                                el(
-                                    "row",
-                                    vec![
-                                        span_t(
-                                            "field-hint",
-                                            crate::api::sbuf!(
-                                                obs_count,
-                                                " observation(s) · ",
-                                                cand_count,
-                                                " candidate title(s)"
-                                            ),
-                                        ),
-                                        dismiss_btn,
-                                    ],
+                                el("flex wrap g-6", badges),
+                            ),
+                            crate::components::dom::el2(
+                                "row",
+                                span_t(
+                                    "field-hint",
+                                    crate::api::sbuf!(
+                                        obs_count,
+                                        " observation(s) · ",
+                                        cand_count,
+                                        " candidate title(s)"
+                                    ),
                                 ),
-                                sk::raw_json(it, "Inspect raw JSON"),
-                            ],
+                                dismiss_btn,
+                            ),
+                            sk::raw_json(it, "Inspect raw JSON"),
                         ));
                     }
                     el("stack", stack)
@@ -1795,9 +1760,11 @@ pub fn render_radar_drawer(
                     } else {
                         el("stack", cards)
                     };
-                    el(
+                    crate::components::dom::el3(
                         "stack",
-                        vec![preview_banner, el("row", vec![filter_bar]), body],
+                        preview_banner,
+                        crate::components::dom::el1("row", filter_bar),
+                        body,
                     )
                 }
             }));

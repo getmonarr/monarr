@@ -24,6 +24,36 @@ mod removal;
 mod search_reasons;
 mod title_info;
 
+fn count_duplicate_groups(kind: &str, files: &[Value]) -> usize {
+    if !matches!(kind, "tv" | "movie") {
+        return 0;
+    }
+    let mut seen_inodes = std::collections::BTreeSet::<(i64, i64)>::new();
+    let mut tv_counts = std::collections::BTreeMap::<&str, usize>::new();
+    let mut movie_files = 0usize;
+    for f in files {
+        let (dev, ino) = (i_field(f, &["dev"]), i_field(f, &["ino"]));
+        if dev > 0 && ino > 0 && !seen_inodes.insert((dev, ino)) {
+            continue;
+        }
+        let nodes = arr_field(f, &["node_ids"]);
+        if kind == "tv" {
+            if let [only] = nodes {
+                if let Some(id) = only.as_str().filter(|s| !s.is_empty()) {
+                    *tv_counts.entry(id).or_default() += 1;
+                }
+            }
+        } else if nodes.is_empty() {
+            movie_files += 1;
+        }
+    }
+    if kind == "tv" {
+        tv_counts.values().filter(|&&n| n >= 2).count()
+    } else {
+        usize::from(movie_files >= 2)
+    }
+}
+
 #[inline(never)]
 pub fn global_modals() -> AnyView {
     let app = expect_context::<AppState>();
@@ -1161,6 +1191,22 @@ fn title_next_step(
     }
 }
 
+fn title_delete_action_spec(protected: bool) -> (&'static str, &'static str, &'static str) {
+    if protected {
+        (
+            "btn warning item-delete",
+            "Untrack…",
+            "File deletion is blocked; review library removal options",
+        )
+    } else {
+        (
+            "btn danger item-delete",
+            "Delete",
+            "Remove from library or delete files",
+        )
+    }
+}
+
 #[test]
 fn drawer_separates_episode_coverage_from_active_holds() {
     let data = json!({
@@ -1452,24 +1498,18 @@ fn detail_drawer(app: AppState) -> AnyView {
                     "Unmonitored"
                 };
                 let del_protected = summary.delete_action_disabled;
-                let del_label = if del_protected {
-                    "Untrack…"
-                } else {
-                    "Delete"
-                };
-                let del_cls = if del_protected {
-                    "btn sm warning"
-                } else {
-                    "btn sm danger"
-                };
+                let (del_cls, del_label, del_title) = title_delete_action_spec(del_protected);
 
                 let id_for_search = item_id.clone();
                 let title_for_search = display_title.clone();
+                let dup_groups = count_duplicate_groups(&kind, &raw_files);
+                let title_for_dups = display_title.clone();
                 let prefer_youtube = youtube_default(&item);
                 let youtube_target = YouTubeTarget::for_item(&kind, false);
                 let is_series = youtube_target == YouTubeTarget::Series;
                 let youtube_series = is_series && prefer_youtube;
-                let title_for_del = StoredValue::new(display_title.clone());
+                let id_for_del = item_id.clone();
+                let title_for_del = display_title.clone();
                 let id_for_art = StoredValue::new(item_id.clone());
                 let id_for_save = StoredValue::new(item_id.clone());
                 let ext_ids_sv = StoredValue::new(ext_ids.clone());
@@ -1516,6 +1556,24 @@ fn detail_drawer(app: AppState) -> AnyView {
                             .into_any(),
                         );
                     }
+                    if dup_groups > 0 {
+                        summary.push(dom::btn_kids(
+                            "btn sm",
+                            "Open duplicate cleanup".into(),
+                            "Open duplicate cleanup".into(),
+                            Box::new(move || {
+                                app.duplicates_search.set(title_for_dups.clone());
+                                app.detail_target.set(None);
+                                app.navigate(crate::state::Route::Library(
+                                    crate::state::LibraryTab::Duplicates,
+                                ));
+                            }),
+                            vec![
+                                dom::icon(IconKind::Layers, 16),
+                                dom::span_t("", format!("Duplicates ({dup_groups})")),
+                            ],
+                        ));
+                    }
                     identity.push(dom::el("item-availability", summary));
                 }
                 let head = k::div(
@@ -1535,32 +1593,52 @@ fn detail_drawer(app: AppState) -> AnyView {
                             )
                         },
                         dom::el("item-identity", identity),
-                        dom::btn_kids(
-                            "btn primary item-search",
-                            "Interactive Search".into(),
-                            "Interactive Search".into(),
-                            Box::new(move || {
-                                app.isearch_target.set(Some(ISearchTarget {
-                                    prefer_youtube,
-                                    youtube_target,
-                                    special_episode: false,
-                                    item_id: id_for_search.clone(),
-                                    title: title_for_search.clone(),
-                                    query: title_for_search.clone(),
-                                    node_id: None,
-                                }));
-                            }),
+                        dom::el(
+                            "item-actions",
                             vec![
-                                dom::icon(IconKind::Search, 17),
-                                dom::span_t("", "Interactive Search".into()),
+                                dom::btn_kids(
+                                    "btn primary item-search",
+                                    "Interactive Search".into(),
+                                    "Interactive Search".into(),
+                                    Box::new(move || {
+                                        app.isearch_target.set(Some(ISearchTarget {
+                                            prefer_youtube,
+                                            youtube_target,
+                                            special_episode: false,
+                                            item_id: id_for_search.clone(),
+                                            title: title_for_search.clone(),
+                                            query: title_for_search.clone(),
+                                            node_id: None,
+                                        }));
+                                    }),
+                                    vec![
+                                        dom::icon(IconKind::Search, 17),
+                                        dom::span_t("", "Interactive Search".into()),
+                                    ],
+                                ),
+                                dom::btn_kids(
+                                    del_cls,
+                                    del_title.into(),
+                                    del_label.into(),
+                                    Box::new(move || {
+                                        app.delete_target.set(Some(crate::state::DeleteTarget {
+                                            ids: vec![id_for_del.clone()],
+                                            label: title_for_del.clone(),
+                                        }));
+                                    }),
+                                    vec![
+                                        dom::icon(IconKind::Trash, 17),
+                                        dom::span_t("", del_label.into()),
+                                    ],
+                                ),
+                                dom::btn_kids(
+                                    "btn ghost item-close",
+                                    "Close".into(),
+                                    "Close".into(),
+                                    Box::new(move || app.detail_target.set(None)),
+                                    vec![dom::icon(IconKind::Close, 20)],
+                                ),
                             ],
-                        ),
-                        dom::btn_kids(
-                            "btn ghost item-close",
-                            "Close".into(),
-                            "Close".into(),
-                            Box::new(move || app.detail_target.set(None)),
-                            vec![dom::icon(IconKind::Close, 20)],
                         ),
                     ],
                 );
@@ -2219,19 +2297,6 @@ fn detail_drawer(app: AppState) -> AnyView {
                                     )],
                                 ),
                                 tags,
-                                dom::el("item-removal", vec![
-                                    dom::div_t("field-hint", if del_protected {
-                                        "Review untracking options. File deletion is blocked."
-                                    } else {
-                                        "Review the files and protection checks before removing this title."
-                                    }.into()),
-                                    dom::btn_icon(del_cls, IconKind::Trash, 15, del_label, move || {
-                                        app.delete_target.set(Some(crate::state::DeleteTarget {
-                                            ids: vec![id_for_save.get_value()],
-                                            label: title_for_del.get_value(),
-                                        }));
-                                    }),
-                                ]),
                             ],
                         )
                     }),
@@ -4609,10 +4674,35 @@ fn pr_merge_modal(app: AppState) -> AnyView {
     }))
 }
 
+fn mentions_seeding_policy(text: &str) -> bool {
+    let low = text.to_ascii_lowercase();
+    ["hnr", "bonus", "seeding", "protected tag"]
+        .iter()
+        .any(|needle| low.contains(needle))
+}
+
+fn can_pause_for_empty_review(
+    hashes: &[String],
+    is_private: bool,
+    delete_policy: &str,
+    audit_rows: &[Value],
+    dry_run_err: &str,
+) -> bool {
+    hashes.len() == 1
+        && is_private
+        && delete_policy == "torrent_only"
+        && audit_rows
+            .iter()
+            .any(|r| s_field(r, &["classification"]) == "active_downloading")
+        && dry_run_err.to_ascii_lowercase().contains("bonus-point")
+}
+
 fn transfer_remove_modal(app: AppState) -> AnyView {
     let delete_policy = dom::sig_str("torrent_only");
     let ack = dom::sig_bool(false);
     let busy = dom::sig_bool(false);
+    let pausing = dom::sig_bool(false);
+    let recheck_tick = RwSignal::new(0u64);
     let audit_loading = dom::sig_bool(false);
     let audit_err = dom::sig_str("");
     let audit_matches = dom::sig_vals();
@@ -4624,8 +4714,13 @@ fn transfer_remove_modal(app: AppState) -> AnyView {
     let remove_blocked = dom::sig_bool(true);
     let audit_epoch = RwSignal::new(0u64);
     let preview_epoch = RwSignal::new(0u64);
-    let unavailable =
-        move || busy.get() || audit_loading.get() || dry_run_busy.get() || remove_blocked.get();
+    let unavailable = move || {
+        busy.get()
+            || pausing.get()
+            || audit_loading.get()
+            || dry_run_busy.get()
+            || remove_blocked.get()
+    };
 
     k::effect(Box::new(move || {
         let rows = audit_matches.get();
@@ -4638,11 +4733,13 @@ fn transfer_remove_modal(app: AppState) -> AnyView {
     }));
 
     k::effect(Box::new(move || {
+        let _ = recheck_tick.get();
         audit_epoch.update(|n| *n = n.wrapping_add(1));
         let epoch = audit_epoch.get_untracked();
         if let Some(target) = app.transfer_remove_target.get() {
             delete_policy.set("torrent_only".to_string());
             ack.set(false);
+            pausing.set(false);
             audit_err.set(String::new());
             dry_run_err.set(String::new());
             review_digest.set(String::new());
@@ -4684,6 +4781,7 @@ fn transfer_remove_modal(app: AppState) -> AnyView {
 
     k::effect(Box::new(move || {
         // Consent belongs to a single completed preview, even for A → B → A.
+        let _ = recheck_tick.get();
         preview_epoch.update(|n| *n = n.wrapping_add(1));
         let epoch = preview_epoch.get_untracked();
         ack.set(false);
@@ -4774,6 +4872,7 @@ fn transfer_remove_modal(app: AppState) -> AnyView {
                 let tracker = target.tracker.clone();
                 let is_private = target.is_private;
                 let count = hashes.len();
+                let safety_hashes = hashes.clone();
 
                 let safety_ctx = k::dyn_v(Box::new(move || {
                     if audit_loading.get() || dry_run_busy.get() {
@@ -4802,6 +4901,93 @@ fn transfer_remove_modal(app: AppState) -> AnyView {
                                 sk::status_badge("danger", "Safety: Unknown".to_string()),
                                 k::span("sensitive-text", safety.unknown_reason.clone()),
                             ],
+                        ));
+                    }
+                    if safety.remove_blocked
+                        && can_pause_for_empty_review(
+                            &safety_hashes,
+                            is_private,
+                            &delete_policy.get(),
+                            &rows,
+                            &dr_err,
+                        )
+                    {
+                        let h_pause = safety_hashes[0].clone();
+                        let pause_path = crate::api::fmt_wrap(
+                            "/api/v1/transfers/",
+                            &url_encode(&h_pause),
+                            "/control",
+                        );
+                        kids.push(div_role(
+                            "banner warn",
+                            "status",
+                            vec![
+                                dom::el(
+                                    "f-1 mw-0",
+                                    vec![
+                                        k::strong("Pause first to verify 0% removal".into()),
+                                        k::div_text(
+                                            "field-hint",
+                                            "Private-tracker bonus-point protection requires an active 0% transfer to be paused before Monarr can verify no data was transferred and allow queue-only removal.".into(),
+                                        ),
+                                    ],
+                                ),
+                                dom::btn_busy_lbl(
+                                    "btn sm primary",
+                                    "Pause and recheck",
+                                    "Pausing…",
+                                    Box::new(move || pausing.get()),
+                                    Box::new(move || {
+                                        if pausing.get_untracked() {
+                                            return;
+                                        }
+                                        pausing.set(true);
+                                        spawn_req_res(
+                                            "POST",
+                                            pause_path.clone(),
+                                            Some(json!({ "action": "pause" })),
+                                            Box::new(move |res| match res {
+                                                Ok(_) => {
+                                                    set_timeout(
+                                                        move || {
+                                                            let _ = pausing.try_set(false);
+                                                            let _ = recheck_tick
+                                                                .try_update(|n| *n += 1);
+                                                            app.trigger_refresh();
+                                                        },
+                                                        std::time::Duration::from_millis(1000),
+                                                    );
+                                                }
+                                                Err(e) => {
+                                                    let _ = pausing.try_set(false);
+                                                    app.toast(
+                                                        "danger",
+                                                        format!("Pause failed: {e}"),
+                                                    );
+                                                }
+                                            }),
+                                        );
+                                    }),
+                                ),
+                            ],
+                        ));
+                    }
+                    if safety.remove_blocked
+                        && (hold_count > 0 || mentions_seeding_policy(&safety.unknown_reason))
+                    {
+                        kids.push(dom::el(
+                            "flex wrap",
+                            vec![k::btn(
+                                "btn sm",
+                                "Review seeding rules",
+                                Box::new(move || {
+                                    app.transfer_remove_target.set(None);
+                                    app.escape_tick.update(|n| *n += 1);
+                                    app.navigate(crate::state::Route::Ops(
+                                        crate::state::OpsTab::Guardian,
+                                    ));
+                                }),
+                            )],
                         ));
                     }
                     if hold_count > 0 {
@@ -5154,7 +5340,10 @@ fn transfer_remove_modal(app: AppState) -> AnyView {
 
 #[cfg(test)]
 mod detail_drawer_tests {
-    use super::{format_node_label, is_node_monitor_eligible, node_card_title, node_status_badge};
+    use super::{
+        format_node_label, is_node_monitor_eligible, node_card_title, node_status_badge,
+        title_delete_action_spec,
+    };
     use crate::json_lite::json;
 
     #[test]
@@ -5293,6 +5482,26 @@ mod detail_drawer_tests {
         );
         assert_eq!(node_card_title("music"), "Albums & Tracks");
         assert_eq!(node_card_title("tv"), "Seasons & Episodes");
+    }
+
+    #[test]
+    fn title_delete_action_spec_distinguishes_safe_and_protected() {
+        assert_eq!(
+            title_delete_action_spec(false),
+            (
+                "btn danger item-delete",
+                "Delete",
+                "Remove from library or delete files",
+            )
+        );
+        assert_eq!(
+            title_delete_action_spec(true),
+            (
+                "btn warning item-delete",
+                "Untrack…",
+                "File deletion is blocked; review library removal options",
+            )
+        );
     }
 }
 
@@ -5460,8 +5669,8 @@ mod interactive_search_tests {
 #[cfg(test)]
 mod provenance_verdict_tests {
     use super::{
-        parse_delete_preview, parse_provenance_summary, parse_transfer_remove_safety,
-        safety_badge_spec, SafetyVerdictKind,
+        count_duplicate_groups, parse_delete_preview, parse_provenance_summary,
+        parse_transfer_remove_safety, safety_badge_spec, SafetyVerdictKind,
     };
     use crate::json_lite::{json, Value};
 
@@ -5752,6 +5961,25 @@ mod provenance_verdict_tests {
     }
 
     #[test]
+    fn count_duplicate_groups_deduplicates_inodes_and_scopes_by_kind() {
+        let tv = [
+            json!({"dev":1,"ino":10,"node_ids":["ep1"]}),
+            json!({"dev":1,"ino":11,"node_ids":["ep1"]}),
+            json!({"dev":1,"ino":12,"node_ids":["ep2"]}),
+            json!({"dev":1,"ino":12,"node_ids":["ep2"]}),
+            json!({"dev":1,"ino":13,"node_ids":["ep1","ep2"]}),
+        ];
+        assert_eq!(count_duplicate_groups("tv", &tv), 1);
+        let movie = [
+            json!({"dev":1,"ino":20,"node_ids":[]}),
+            json!({"dev":1,"ino":21,"node_ids":[]}),
+        ];
+        assert_eq!(count_duplicate_groups("movie", &movie), 1);
+        assert_eq!(count_duplicate_groups("movie", &movie[..1]), 0);
+        assert_eq!(count_duplicate_groups("music", &movie), 0);
+    }
+
+    #[test]
     fn delete_preview_and_transfer_remove_fail_closed_and_capture_digest() {
         let ids = vec!["one".to_string(), "two".to_string()];
         let items = json!([
@@ -5827,5 +6055,54 @@ mod provenance_verdict_tests {
         assert!(!safe_dr.remove_blocked);
         assert_eq!(safe_dr.review_digest, "digest-tr-9");
         assert_eq!(safe_dr.policy_digest, "policy-tr-1");
+    }
+
+    #[test]
+    fn policy_recovery_helpers_match_only_seeding_holds_and_active_private_bonus_veto() {
+        use super::{can_pause_for_empty_review, mentions_seeding_policy};
+        assert!(mentions_seeding_policy("HnR obligation active"));
+        assert!(mentions_seeding_policy("bonus-point retention rule"));
+        assert!(mentions_seeding_policy("Keep seeding until met"));
+        assert!(mentions_seeding_policy("Protected tag blocks removal"));
+        assert!(!mentions_seeding_policy("timeout"));
+
+        let h = vec!["a".repeat(40)];
+        let active = vec![json!({"classification": "active_downloading"})];
+        let veto = "protocol/policy violation: Removal blocked by the tracker's bonus-point retention rule.";
+        assert!(can_pause_for_empty_review(
+            &h,
+            true,
+            "torrent_only",
+            &active,
+            veto
+        ));
+        assert!(!can_pause_for_empty_review(
+            &h,
+            false,
+            "torrent_only",
+            &active,
+            veto
+        ));
+        assert!(!can_pause_for_empty_review(
+            &h,
+            true,
+            "safe_hardlink",
+            &active,
+            veto
+        ));
+        assert!(!can_pause_for_empty_review(
+            &["a".repeat(40), "b".repeat(40)],
+            true,
+            "torrent_only",
+            &active,
+            veto
+        ));
+        assert!(!can_pause_for_empty_review(
+            &h,
+            true,
+            "torrent_only",
+            &[json!({"classification": "protected_hn_r"})],
+            veto
+        ));
     }
 }

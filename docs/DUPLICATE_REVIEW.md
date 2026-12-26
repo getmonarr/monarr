@@ -26,16 +26,18 @@ An older recovery entry without a record of the kept copy can be restored and re
 
 ## Delete replaced files across the library
 
-Open **Library → Storage & seeding**. The list at the top shows every larger file that has a copy of the same episode at your target resolution. This is separate from recovery: files deleted here cannot be restored.
+Open **Library → Duplicates** (`/library/duplicates`), or jump straight from **Library** (`All Media`, `Series`, `Movies`), the title detail drawer (**Duplicates (N)**), `⌘K`, or **Library → Storage & seeding**. This view loads independently of the full storage & seeding table and groups duplicates by show by default. Files deleted here cannot be restored.
 
-1. Search by title, episode or path. Sort by size, title or age. **Can be deleted** shows what is ready now. **Kept for now** shows everything else, with a count for each reason.
-2. Select files, or use **Select all** for everything that matches your search. Nothing starts selected.
+1. Use the resolution-pair chips (for example **1080p → 720p**, **720p + 720p**, or **1080p + 1080p**) to focus on one kind of duplicate. Search by title, episode or path, sort by largest first, most files, title or age, and toggle between **By show** and **Flat list**. **Can be deleted** shows what is ready now. **Kept for now** shows everything else, with a count for each reason.
+2. Select whole shows, individual files, or use **Select all** for everything that matches your filters. Nothing starts selected.
 3. Choose **Review deletion**. Monarr checks every file and torrent again and shows the number of files, their size, any subtitle files that go with them, each torrent that will stop seeding and any files that will be kept.
 4. Acknowledge the result and choose **Permanently delete**. The server works through the list, so you can leave the page. It pauses while something is playing. **Stop after this file** ends the run between two files.
 
+For same-resolution TV duplicates (such as a `720p WEB-DL` and a `720p BluRay` of the same episode), Monarr **always keeps the smaller file** and deletes the larger one only after Guardian, seeding, audio-language, duration, checksum and subtitle checks pass. If the larger file is still held by seeding rules or hit-and-run protections, it stays under **Kept for now**. When the larger file held the episode pointer, Monarr atomically repoints the episode to the smaller kept copy inside the same database transaction.
+
 A file is ready when all of these are true:
 
-* The smaller copy is verified: same episode, matching running time and at least the same audio languages. Monarr does this in the background when automatic replacement is on.
+* Off-target replacements: the smaller copy at your target resolution is verified (same episode, matching running time and at least the same audio languages). Same-resolution duplicates: both files match resolution, running time and checksums, and the smaller copy keeps every audio language.
 * The file has no torrent, or exactly one, and that torrent has met its seeding goals with enough other seeders. Protected tags, categories and hit-and-run rules still apply.
 * The smaller copy has a subtitle in every language that Monarr saved for the larger file, either as its own file or as a text track inside the video. Forced subtitles and subtitles for the hard of hearing only match their own kind.
 * No other file shares its name, and nothing else on disk shares its data except that torrent's download.

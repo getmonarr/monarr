@@ -1455,6 +1455,30 @@ pub trait ControlPlane: Send + Sync {
     async fn plex_scan(&self, _req: Value) -> Result<Value> {
         Err(MonarrError::ModuleNotCompiled(ModuleId::Plex))
     }
+    async fn plex_item_matches(
+        &self,
+        _rating_key: &str,
+        _title: Option<&str>,
+        _year: Option<u16>,
+        _agent: Option<&str>,
+    ) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Plex))
+    }
+    async fn plex_item_match_apply(&self, _rating_key: &str, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Plex))
+    }
+    async fn plex_item_refresh(&self, _rating_key: &str) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Plex))
+    }
+    async fn plex_drift_link(&self, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Plex))
+    }
+    async fn plex_drift_ignore(&self, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Plex))
+    }
+    async fn plex_section_empty_trash(&self, _section_key: &str) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Plex))
+    }
     async fn plex_test(&self, _req: Value) -> Result<Value> {
         Err(MonarrError::ModuleNotCompiled(ModuleId::Plex))
     }
@@ -2671,6 +2695,9 @@ pub trait ControlPlane: Send + Sync {
         Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
     }
     async fn livetv_sync_epg_source(&self, _id: &str) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
+    }
+    async fn livetv_list_epg_channels(&self, _query: Value) -> Result<Value> {
         Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
     }
     async fn livetv_epg_guide(&self, _query: Value) -> Result<Value> {

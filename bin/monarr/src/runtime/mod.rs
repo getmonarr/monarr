@@ -690,6 +690,8 @@ pub struct MonarrRuntime {
     ))]
     pub postprocess_worker: Arc<PostProcessWorker>,
     #[cfg(feature = "plex")]
+    pub(crate) stream_defer_flag: Arc<std::sync::atomic::AtomicBool>,
+    #[cfg(feature = "plex")]
     pub plex: PlexEngine,
     #[cfg(feature = "media-subtitles")]
     pub bazarr: SubtitleModule,

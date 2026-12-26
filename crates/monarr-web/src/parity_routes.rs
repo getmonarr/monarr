@@ -3818,6 +3818,7 @@ async fn api_guardian_rules_list(State(st): State<WebAppState>, headers: HeaderM
 
 async fn api_guardian_rules_upsert(
     State(st): State<WebAppState>,
+    cache: Option<Extension<Arc<WebReadCache>>>,
     headers: HeaderMap,
     AxumPath(kind): AxumPath<String>,
     Json(body): Json<Value>,
@@ -3826,11 +3827,20 @@ async fn api_guardian_rules_upsert(
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
     let norm = normalize_guardian_rule_kind(&kind);
-    json_control_result(st.control.guardian_upsert_rule(norm, body).await)
+    match st.control.guardian_upsert_rule(norm, body).await {
+        Ok(val) => {
+            if let Some(Extension(cache)) = cache {
+                cache.invalidate_guardian_and_transfers().await;
+            }
+            Json(val).into_response()
+        }
+        Err(e) => monarr_err_response(&e),
+    }
 }
 
 async fn api_guardian_rules_update(
     State(st): State<WebAppState>,
+    cache: Option<Extension<Arc<WebReadCache>>>,
     headers: HeaderMap,
     AxumPath((kind, id)): AxumPath<(String, String)>,
     Json(mut body): Json<Value>,
@@ -3842,11 +3852,20 @@ async fn api_guardian_rules_update(
         obj.insert("id".to_string(), json!(id));
     }
     let norm = normalize_guardian_rule_kind(&kind);
-    json_control_result(st.control.guardian_upsert_rule(norm, body).await)
+    match st.control.guardian_upsert_rule(norm, body).await {
+        Ok(val) => {
+            if let Some(Extension(cache)) = cache {
+                cache.invalidate_guardian_and_transfers().await;
+            }
+            Json(val).into_response()
+        }
+        Err(e) => monarr_err_response(&e),
+    }
 }
 
 async fn api_guardian_rules_delete(
     State(st): State<WebAppState>,
+    cache: Option<Extension<Arc<WebReadCache>>>,
     headers: HeaderMap,
     AxumPath((kind, id)): AxumPath<(String, String)>,
 ) -> Response {
@@ -3854,7 +3873,15 @@ async fn api_guardian_rules_delete(
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
     let norm = normalize_guardian_rule_kind(&kind);
-    json_control_result(st.control.guardian_delete_rule(norm, &id).await)
+    match st.control.guardian_delete_rule(norm, &id).await {
+        Ok(val) => {
+            if let Some(Extension(cache)) = cache {
+                cache.invalidate_guardian_and_transfers().await;
+            }
+            Json(val).into_response()
+        }
+        Err(e) => monarr_err_response(&e),
+    }
 }
 
 async fn api_guardian_automation_run(

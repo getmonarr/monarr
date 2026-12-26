@@ -228,11 +228,11 @@
 }
 
 /* Poster art and media previews can spell out the title even while captions are masked. */
-:root[data-incognito="true"] :is(.poster-card :is(.poster-art img,.poster-fallback,.poster-title),.req-detail-hero img,.req-detail-poster,.radar-card-poster,.cal-insp-thumb,.item-thumb,.thumb-sm,.thumb-sm-ph,.yt-search-thumb,.yt-channel-banner,.yt-channel-avatar,.pipeline-video-thumb,.overlay-thumb,.artwork-preview img,.cal-premiere-poster,.reader-dialog img,.player-dialog video) {
+:root[data-incognito="true"] :is(.poster-card :is(.poster-art img,.poster-fallback,.poster-title),.req-detail-hero img,.req-detail-poster,.radar-card-poster,.cal-insp-thumb,.item-thumb,.thumb-sm,.thumb-sm-ph,.yt-search-thumb,.yt-channel-banner,.yt-channel-avatar,.pipeline-video-thumb,.overlay-thumb,.artwork-preview img,.cal-premiere-poster,.reader-dialog img,.player-dialog video,.lt-logo img,.lt-vod-poster img,.vod-art img,.vod-hero-poster,.vod-thumb) {
   filter:blur(14px);
   transition:filter .15s ease;
 }
-:root[data-incognito="true"] :is(.poster-card :is(.poster-art img,.poster-fallback,.poster-title),.req-detail-hero img,.req-detail-poster,.radar-card-poster,.cal-insp-thumb,.item-thumb,.thumb-sm,.thumb-sm-ph,.yt-search-thumb,.yt-channel-banner,.yt-channel-avatar,.pipeline-video-thumb,.overlay-thumb,.artwork-preview img,.cal-premiere-poster,.reader-dialog img,.player-dialog video):hover {
+:root[data-incognito="true"] :is(.poster-card :is(.poster-art img,.poster-fallback,.poster-title),.req-detail-hero img,.req-detail-poster,.radar-card-poster,.cal-insp-thumb,.item-thumb,.thumb-sm,.thumb-sm-ph,.yt-search-thumb,.yt-channel-banner,.yt-channel-avatar,.pipeline-video-thumb,.overlay-thumb,.artwork-preview img,.cal-premiere-poster,.reader-dialog img,.player-dialog video,.lt-logo img,.lt-vod-poster img,.vod-art img,.vod-hero-poster,.vod-thumb):hover {
   filter:none;
   transition-delay:.2s;
 }

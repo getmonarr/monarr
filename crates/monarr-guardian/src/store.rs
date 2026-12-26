@@ -99,6 +99,7 @@ pub struct AutomationRuleRecord {
     pub matcher: AutomationMatcher,
     #[serde(default)]
     pub action: AutomationAction,
+    #[serde(default = "Utc::now")]
     pub updated_at: DateTime<Utc>,
 }
 
@@ -2215,5 +2216,21 @@ mod tests {
             matches!(err, MonarrError::Policy(_)) && err.to_string().contains("delete_hardlinked"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn automation_rule_record_deserializes_without_updated_at() {
+        let raw = serde_json::json!({
+            "id": "auto-nohl",
+            "name": "tag_nohardlinks",
+            "rule_kind": "no_hardlinks",
+            "enabled": true,
+            "priority": 10
+        });
+        let parsed: AutomationRuleRecord = serde_json::from_value(raw).unwrap();
+        assert_eq!(parsed.id, "auto-nohl");
+        assert_eq!(parsed.name, "tag_nohardlinks");
+        assert_eq!(parsed.rule_kind, "no_hardlinks");
+        assert!(parsed.enabled);
     }
 }

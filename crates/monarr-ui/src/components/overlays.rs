@@ -119,6 +119,32 @@ fn requires_digest_receipt(endpoint: &str) -> bool {
     )
 }
 
+fn prune_scope_badges(endpoint: &str, payload: &Value) -> Vec<(&'static str, String)> {
+    if endpoint != "/api/v1/guardian/prune" {
+        return Vec::new();
+    }
+    let mut badges = Vec::new();
+    if let Some(n) = payload
+        .get("info_hashes")
+        .and_then(Value::as_array)
+        .map(Vec::len)
+    {
+        badges.push((
+            "badge accent mono",
+            crate::api::fmt_wrap("Targets: ", &(n), " selected"),
+        ));
+    }
+    if let Some(p) = payload.get("delete_policy").and_then(Value::as_str) {
+        let (cls, label) = match p.trim().to_ascii_lowercase().as_str() {
+            "force_delete" => ("badge danger", "Removal policy: Force Delete"),
+            "torrent_only" => ("badge info", "Removal policy: Torrent Entry Only"),
+            _ => ("badge warn", "Removal policy: Safe Hardlink"),
+        };
+        badges.push((cls, label.to_string()));
+    }
+    badges
+}
+
 /// Why the first chosen item was held back, and how many more were. The server
 /// writes `item: reason`, and also lists every transfer nobody chose.
 fn held_reason(payload: &Value, reply: &Value) -> Option<(String, usize)> {
@@ -336,16 +362,6 @@ pub fn danger_confirm_modal() -> AnyView {
         let ack_label = req.ack_label.clone().unwrap_or_else(|| {
             "I have reviewed the impact above and want to execute this live action.".to_string()
         });
-        let payload_policy = req
-            .payload
-            .get("delete_policy")
-            .and_then(Value::as_str)
-            .map(ToString::to_string);
-        let payload_target_count = req
-            .payload
-            .get("info_hashes")
-            .and_then(Value::as_array)
-            .map(Vec::len);
 
         let req_exec = req.clone();
         let on_exec = move || {
@@ -431,25 +447,12 @@ pub fn danger_confirm_modal() -> AnyView {
                 dom::div_t("banner danger", msg)
             }
         }));
-        if payload_policy.is_some() || payload_target_count.is_some() {
-            let mut badges = Vec::<AnyView>::new();
-            if let Some(n) = payload_target_count {
-                badges.push(dom::span_t(
-                    "badge accent mono",
-                    crate::api::fmt_wrap("Targets: ", &(n), " selected"),
-                ));
-            }
-            if let Some(p) = payload_policy {
-                let cls = match p.as_str() {
-                    "force_delete" => "badge danger mono",
-                    "torrent_only" => "badge info mono",
-                    _ => "badge warn mono",
-                };
-                badges.push(dom::span_t(
-                    cls,
-                    crate::api::fmt_pre("DeletePolicy: ", &(p)),
-                ));
-            }
+        let scope_badges = prune_scope_badges(&req.endpoint, &req.payload);
+        if !scope_badges.is_empty() {
+            let badges = scope_badges
+                .into_iter()
+                .map(|(cls, text)| dom::span_t(cls, text))
+                .collect();
             body_kids.push(dom::el("flex wrap g-6", badges));
         }
         if needs_preview {
@@ -688,7 +691,7 @@ pub fn tv_nag_banner() -> AnyView {
 #[cfg(test)]
 mod danger_preview_tests {
     use super::{
-        parse_danger_preview, parse_danger_preview_ex, requires_digest_receipt,
+        parse_danger_preview, parse_danger_preview_ex, prune_scope_badges, requires_digest_receipt,
         requires_scoped_preview, run_result,
     };
     use crate::json_lite::{json, Value};
@@ -838,5 +841,54 @@ mod danger_preview_tests {
             run("/api/v1/config", live, Value::Null),
             ("ok", "Done".to_string())
         );
+    }
+
+    #[test]
+    fn prune_scope_badges_only_appear_for_prune_and_avoid_raw_jargon() {
+        assert!(prune_scope_badges(
+            "/api/v1/guardian/rules/tracker",
+            &json!({ "id": "r1", "min_seed_hours": 10, "delete_policy": "safe_hardlink", "enabled": true }),
+        )
+        .is_empty());
+        assert!(prune_scope_badges(
+            "/api/v1/guardian/rules/tracker",
+            &json!({ "id": "r1", "delete_policy": "safe_hardlink", "enabled": false }),
+        )
+        .is_empty());
+
+        let safe = prune_scope_badges(
+            "/api/v1/guardian/prune",
+            &json!({ "info_hashes": ["aa", "bb"], "delete_policy": "safe_hardlink" }),
+        );
+        assert_eq!(
+            safe,
+            vec![
+                ("badge accent mono", "Targets: 2 selected".to_string()),
+                ("badge warn", "Removal policy: Safe Hardlink".to_string()),
+            ]
+        );
+        let torrent_only = prune_scope_badges(
+            "/api/v1/guardian/prune",
+            &json!({ "delete_policy": "torrent_only" }),
+        );
+        assert_eq!(
+            torrent_only,
+            vec![(
+                "badge info",
+                "Removal policy: Torrent Entry Only".to_string()
+            )]
+        );
+        let force = prune_scope_badges(
+            "/api/v1/guardian/prune",
+            &json!({ "delete_policy": "force_delete" }),
+        );
+        assert_eq!(
+            force,
+            vec![("badge danger", "Removal policy: Force Delete".to_string())]
+        );
+        for (_, label) in safe.into_iter().chain(torrent_only).chain(force) {
+            assert!(!label.contains("DeletePolicy"));
+            assert!(!label.contains("safe_hardlink"));
+        }
     }
 }

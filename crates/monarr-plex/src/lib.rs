@@ -16,16 +16,16 @@ pub mod sync;
 pub use artwork::{ArtworkCache, PlexArtworkExt};
 pub use auth::{PlexAuthClient, PlexDiscoveredServer, PlexPin, PlexPinCheckResult};
 pub use client::{
-    PlexClient, PlexCollectionInfo, PlexIdentity, PlexMetadataDetail, PlexMetadataUpdate,
-    PlexPlaylistInfo, PlexPosterInfo, PlexSection, PlexSessionSummary,
+    PlexClient, PlexCollectionInfo, PlexIdentity, PlexMatchCandidate, PlexMetadataDetail,
+    PlexMetadataUpdate, PlexPlaylistInfo, PlexPosterInfo, PlexSection, PlexSessionSummary,
 };
-pub use drift::{audit_drift, PlexDriftReport};
+pub use drift::{audit_drift, PlexDriftIgnoreEntry, PlexDriftReport, PlexManualLinkEntry};
 pub use history::{sync_watch_history, PlexHistorySyncReport};
 pub use scanner::{
     resolve_sections_for_import, PathMapper, PathMappingPreview, PlexScanLogEntry, ScanCoalescer,
 };
 pub use sessions::{PlexHealth, PlexLiveState};
-pub use sync::{sync_library, PlexSyncReport};
+pub use sync::{sync_library, sync_single_item, PlexSyncReport};
 
 use async_trait::async_trait;
 use chrono::Utc;
@@ -644,11 +644,155 @@ impl PlexEngine {
         self.events.publish(MonarrEvent::PlexLibrarySynced {
             sections_synced: report.sections_synced,
             items_synced: report.items_synced,
-            matched_count: report.matched_exact_guid + report.matched_path + report.matched_fuzzy,
+            matched_count: report.matched_exact_guid
+                + report.matched_path
+                + report.matched_fuzzy
+                + report.matched_manual,
             at: chrono::Utc::now(),
         });
         *self.drift_cache.write().await = None;
         Ok(report)
+    }
+
+    pub async fn invalidate_drift_cache(&self) {
+        *self.drift_cache.write().await = None;
+    }
+
+    pub async fn search_item_matches(
+        &self,
+        rating_key: &str,
+        title: Option<&str>,
+        year: Option<u16>,
+        agent: Option<&str>,
+    ) -> Result<Value> {
+        let rk = client::validate_rating_key(rating_key)?;
+        let cfg = self.current_config();
+        if !cfg.enabled {
+            return Err(MonarrError::Policy("Plex integration is disabled".into()));
+        }
+        let item = self
+            .db
+            .get_plex_item_by_rating_key(rk)
+            .await?
+            .ok_or_else(|| MonarrError::NotFound(format!("plex item '{rk}' not found")))?;
+        let client = self.client_for(&cfg)?;
+        let candidates = client.search_matches(rk, title, year, agent).await?;
+        Ok(json!({
+            "rating_key": rk,
+            "section_key": item.section_key,
+            "title": item.title,
+            "year": item.year,
+            "candidates": candidates,
+        }))
+    }
+
+    pub async fn apply_item_match(
+        &self,
+        rating_key: &str,
+        guid: &str,
+        name: &str,
+        year: Option<u16>,
+    ) -> Result<Value> {
+        let rk = client::validate_rating_key(rating_key)?;
+        let cfg = self.current_config();
+        if !cfg.enabled {
+            return Err(MonarrError::Policy("Plex integration is disabled".into()));
+        }
+        let item = self
+            .db
+            .get_plex_item_by_rating_key(rk)
+            .await?
+            .ok_or_else(|| MonarrError::NotFound(format!("plex item '{rk}' not found")))?;
+        let client = self.client_for(&cfg)?;
+        client.apply_match(rk, guid, name, year).await?;
+        self.invalidate_history_sync();
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let mapper = PathMapper::new(cfg.path_mappings);
+        let synced_item = sync::sync_single_item(&client, &self.db, &mapper, &item.section_key, rk)
+            .await
+            .ok();
+        self.invalidate_drift_cache().await;
+        Ok(json!({
+            "ok": true,
+            "rating_key": rk,
+            "synced": synced_item.is_some(),
+            "item": synced_item,
+        }))
+    }
+
+    pub async fn refresh_item_metadata(&self, rating_key: &str) -> Result<Value> {
+        let rk = client::validate_rating_key(rating_key)?;
+        let cfg = self.current_config();
+        if !cfg.enabled {
+            return Err(MonarrError::Policy("Plex integration is disabled".into()));
+        }
+        let _ = self
+            .db
+            .get_plex_item_by_rating_key(rk)
+            .await?
+            .ok_or_else(|| MonarrError::NotFound(format!("plex item '{rk}' not found")))?;
+        let client = self.client_for(&cfg)?;
+        client.refresh_item_metadata(rk).await?;
+        self.invalidate_drift_cache().await;
+        Ok(json!({
+            "ok": true,
+            "rating_key": rk,
+        }))
+    }
+
+    pub async fn set_drift_link(
+        &self,
+        rating_key: &str,
+        catalog_item_id: Option<&str>,
+        accept_local_agent: bool,
+    ) -> Result<Value> {
+        let res = drift::set_manual_link(&self.db, rating_key, catalog_item_id, accept_local_agent)
+            .await?;
+        self.invalidate_drift_cache().await;
+        Ok(res)
+    }
+
+    pub async fn set_drift_ignore(
+        &self,
+        key: &str,
+        ignore: bool,
+        note: Option<&str>,
+    ) -> Result<Value> {
+        let res = drift::set_drift_ignore(&self.db, key, ignore, note).await?;
+        self.invalidate_drift_cache().await;
+        Ok(res)
+    }
+
+    pub async fn empty_section_trash(&self, section_key: &str) -> Result<Value> {
+        let cfg = self.current_config();
+        if !cfg.enabled {
+            return Err(MonarrError::Policy("Plex integration is disabled".into()));
+        }
+        let sk = section_key.trim();
+        let parsed = sk
+            .parse::<u32>()
+            .ok()
+            .filter(|&k| k > 0 && k.to_string() == sk)
+            .ok_or_else(|| MonarrError::Parse("invalid plex section_key".into()))?;
+        if !cfg.sections.is_empty() && !cfg.sections.contains(&parsed) {
+            return Err(MonarrError::Policy(
+                "Plex section is outside configured sections".into(),
+            ));
+        }
+        let sections = self.db.list_plex_sections().await?;
+        if !sections.iter().any(|s| s.section_key == sk) {
+            return Err(MonarrError::NotFound(format!(
+                "plex section '{sk}' not synced"
+            )));
+        }
+        let client = self.client_for(&cfg)?;
+        client.empty_section_trash(sk).await?;
+        self.invalidate_history_sync();
+        self.invalidate_drift_cache().await;
+        Ok(json!({
+            "ok": true,
+            "section_key": sk,
+        }))
     }
 
     pub async fn sync_item_labels(

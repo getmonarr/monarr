@@ -68,6 +68,7 @@ const ALLOWED_PHASES = new Set([
   'verify_api',
   'verify_reload',
   'toggle_remonitor',
+  'drawer_header_delete',
   'bulk_delete_review',
   'bulk_select',
   'bulk_incomplete',
@@ -1130,7 +1131,44 @@ async function runVerification() {
       await second.locator('.field', { hasText: 'Title *' }).getByRole('textbox').fill(other);
       await second.getByRole('button', { name: CREATE_ITEM_BTN_RE }).click();
       await drawer.getByRole('heading', { name: other }).waitFor();
+      setStage('drawer_header_delete');
+      const headerDelete = drawer.getByRole('button', { name: 'Delete', exact: true });
+      await headerDelete.waitFor({ state: 'visible' });
+      assert.equal(await headerDelete.count(), 1, 'drawer must expose a single Delete button in the header');
+      await page.setViewportSize({ width: 390, height: 844 });
+      await headerDelete.waitFor({ state: 'visible' });
+      const mobileBox = await headerDelete.boundingBox();
+      assert.ok(mobileBox && mobileBox.width >= 44 && mobileBox.height >= 44, `header Delete target too small: ${JSON.stringify(mobileBox)}`);
+      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), 'mobile drawer overflow');
+      await page.setViewportSize({ width: 1280, height: 800 });
+      await drawer.getByRole('button', { name: 'Close', exact: true }).click();
+      await drawer.waitFor({ state: 'hidden' });
+
+      const { addDialog: third } = await openFindAndAddManualTab({ page, base, setStage });
+      const singleTitle = 'SingleDel ' + Date.now();
+      await third.getByRole('combobox', { name: MEDIA_TYPE_SELECT_RE }).selectOption('music');
+      await third.locator('.field', { hasText: 'Title *' }).getByRole('textbox').fill(singleTitle);
+      await third.getByRole('button', { name: CREATE_ITEM_BTN_RE }).click();
+      await drawer.getByRole('heading', { name: singleTitle }).waitFor();
+      setStage('drawer_header_delete');
+      await drawer.getByRole('button', { name: 'Delete', exact: true }).click();
+      const singleDialog = page.getByRole('dialog', { name: 'Remove from library' });
+      await singleDialog.getByText(singleTitle, { exact: true }).waitFor();
+      const singleAck = singleDialog.getByRole('checkbox', { name: /files will stay on disk/ });
+      await singleAck.check();
+      const [singleResp] = await Promise.all([
+        page.waitForResponse(base + '/api/v1/library/bulk-delete'),
+        singleDialog.locator('.remove-submit').click(),
+      ]);
+      assert.equal((await singleResp.json()).deleted_count, 1);
+      await page.getByText('Removed from library. Files kept.', { exact: true }).waitFor();
+      await singleDialog.waitFor({ state: 'hidden' });
+      await drawer.waitFor({ state: 'hidden' });
+      await page.locator('.poster-card,.title-frame', { hasText: singleTitle }).waitFor({ state: 'detached' });
       await page.reload();
+      await page.locator('.poster-card,.title-frame', { hasText: singleTitle }).waitFor({ state: 'detached' });
+      await page.locator('.title-frame', { hasText: other }).waitFor({ state: 'visible' });
+      console.log('PASS drawer_header_delete desktop_mobile_single_delete');
       setStage('bulk_select');
       await page.getByRole('button', { name: 'Mass Edit' }).click();
       for (const title of [artistTitle, other]) {

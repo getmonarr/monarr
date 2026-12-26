@@ -156,6 +156,7 @@ pub enum Route {
 pub enum LibraryTab {
     Tv,
     Movies,
+    Duplicates,
     Storage,
     Youtube,
     All,
@@ -216,6 +217,7 @@ impl Route {
             Route::Library(t) => match t {
                 LibraryTab::Tv => "/library/tv",
                 LibraryTab::Movies => "/library/movies",
+                LibraryTab::Duplicates => "/library/duplicates",
                 LibraryTab::Storage => "/library/storage",
                 LibraryTab::Youtube => "/library/youtube",
                 LibraryTab::All => "/library/all",
@@ -272,6 +274,7 @@ impl Route {
             return match h {
                 "tv" => Route::Library(LibraryTab::Tv),
                 "movies" => Route::Library(LibraryTab::Movies),
+                "duplicates" => Route::Library(LibraryTab::Duplicates),
                 "youtube" => Route::Library(LibraryTab::Youtube),
                 "catalog" => Route::Library(LibraryTab::All),
                 "collections" => Route::Library(LibraryTab::Collections),
@@ -304,6 +307,8 @@ impl Route {
             Route::Library(LibraryTab::Tv)
         } else if p == "/library/movies" {
             Route::Library(LibraryTab::Movies)
+        } else if p == "/library/duplicates" {
+            Route::Library(LibraryTab::Duplicates)
         } else if p == "/library/storage" {
             Route::Library(LibraryTab::Storage)
         } else if p == "/library/youtube" {
@@ -376,6 +381,7 @@ impl Route {
             Route::Overview => "Home",
             Route::Library(LibraryTab::Tv) => "Library · TV Series",
             Route::Library(LibraryTab::Movies) => "Library · Movies",
+            Route::Library(LibraryTab::Duplicates) => "Library · Duplicates",
             Route::Library(LibraryTab::Storage) => "Library · Storage & seeding",
             Route::Library(LibraryTab::Youtube) => "Library · YouTube & Feeds",
             Route::Library(LibraryTab::All) => "Library · All Media",
@@ -394,13 +400,13 @@ impl Route {
             Route::Ops(OpsTab::Guardian) => "Manage · Seeding protection",
             Route::Ops(OpsTab::Automation) => "Manage · Automation & IRC",
             Route::Ops(OpsTab::Plex) => "Manage · Plex Server",
-            Route::Ops(OpsTab::LiveTv(LiveTvSubTab::Dashboard)) => "Manage · Live TV Dashboard",
-            Route::Ops(OpsTab::LiveTv(LiveTvSubTab::Studio)) => "Manage · Live TV Studio",
-            Route::Ops(OpsTab::LiveTv(LiveTvSubTab::Guide)) => "Manage · Live TV EPG Guide",
+            Route::Ops(OpsTab::LiveTv(LiveTvSubTab::Dashboard)) => "Manage · Live TV Now Playing",
+            Route::Ops(OpsTab::LiveTv(LiveTvSubTab::Studio)) => "Manage · Live TV Channels",
+            Route::Ops(OpsTab::LiveTv(LiveTvSubTab::Guide)) => "Manage · Live TV Guide",
             Route::Ops(OpsTab::LiveTv(LiveTvSubTab::Dvr)) => "Manage · Live TV DVR",
-            Route::Ops(OpsTab::LiveTv(LiveTvSubTab::Vod)) => "Manage · Live TV VOD & Series",
+            Route::Ops(OpsTab::LiveTv(LiveTvSubTab::Vod)) => "Manage · Live TV On Demand",
             Route::Ops(OpsTab::LiveTv(LiveTvSubTab::Endpoints)) => {
-                "Manage · Live TV Sources & Endpoints"
+                "Manage · Live TV Sources & Clients"
             }
             Route::Settings(SettingsTab::Indexers) => "Manage · Indexers & Scorer",
             Route::Settings(SettingsTab::Profiles) => "Manage · Media preferences",
@@ -765,6 +771,7 @@ pub struct AppState {
     pub livetv_event_tick: RwSignal<u64>,
     pub livetv_focus_channel: RwSignal<Option<String>>,
     pub vault_search: RwSignal<String>,
+    pub duplicates_search: RwSignal<String>,
     pub refresh_tick: RwSignal<u64>,
 }
 
@@ -855,6 +862,7 @@ impl AppState {
             livetv_event_tick: RwSignal::new(0),
             livetv_focus_channel: RwSignal::new(None),
             vault_search: RwSignal::new(String::new()),
+            duplicates_search: RwSignal::new(String::new()),
             refresh_tick: RwSignal::new(0),
         }
     }

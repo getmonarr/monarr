@@ -54,7 +54,7 @@ fn release(app: AppState, ev: &CalendarEvent) -> AnyView {
 
 pub fn week_shelf(app: AppState) -> AnyView {
     let events = RwSignal::new(None::<Result<Vec<CalendarEvent>, ()>>);
-    let generation = RwSignal::new(0u64);
+    let generation = crate::components::dom::sig_u64(0);
     Effect::new(move |_| {
         let _ = app.refresh_tick.get();
         let n = generation.get_untracked().wrapping_add(1);
@@ -87,14 +87,8 @@ pub fn week_shelf(app: AppState) -> AnyView {
     });
     let body = dyn_v(move || {
         events.with(|state| match state {
-            None => div_t("field-hint", "Loading…".into()),
-            Some(Err(())) => el(
-                "flex wrap",
-                vec![
-                    text("The calendar could not be read."),
-                    btn("btn sm", "Try again", move || app.trigger_refresh()),
-                ],
-            ),
+            None => crate::components::dom::div_s("field-hint", "Loading…"),
+            Some(Err(())) => crate::components::dom::el2("flex wrap", text("The calendar could not be read."), btn("btn sm", "Try again", move || app.trigger_refresh())),
             Some(Ok(events)) => {
                 let today = local_today();
                 let days = (0..DAYS as i64)
@@ -113,7 +107,7 @@ pub fn week_shelf(app: AppState) -> AnyView {
                             <li class=if n == 0 { "day today" } else { "day" }>
                                 <div class="day-name">{day_label(day, today)}</div>
                                 {if shown.is_empty() {
-                                    div_t("day-none", "Nothing due".into())
+                                    crate::components::dom::div_s("day-none", "Nothing due")
                                 } else {
                                     el("releases", shown)
                                 }}

@@ -25,15 +25,6 @@ pub(crate) mod set_kit {
         dom::badge_icon(tone, label, icon)
     }
 
-    pub fn kpi_tone(
-        label: &'static str,
-        value: String,
-        detail: String,
-        tone: &'static str,
-    ) -> AnyView {
-        dom::kpi_tone(label, value, detail, tone)
-    }
-
     pub fn div_role(
         cls: &'static str,
         _style: &'static str,
@@ -51,16 +42,6 @@ pub(crate) mod set_kit {
         text: String,
     ) -> AnyView {
         dom::span_t_title(cls, title, text)
-    }
-
-    pub fn progress_bar(
-        pct: f64,
-        track_cls: &'static str,
-        tone: &'static str,
-        now: i64,
-        max: i64,
-    ) -> AnyView {
-        dom::progress_bar(pct, track_cls, tone, now, max)
     }
 
     pub fn label_for(for_id: &'static str, text: String) -> AnyView {
@@ -120,15 +101,6 @@ pub(crate) mod set_kit {
 
     pub fn seg_btn(active: RwSignal<String>, val: &'static str, label: &'static str) -> AnyView {
         dom::seg_btn(active, val, label)
-    }
-
-    pub fn td_ex(
-        cls: &'static str,
-        _style: &'static str,
-        title: String,
-        kids: Vec<AnyView>,
-    ) -> AnyView {
-        dom::td_ex(cls, title, kids)
     }
 
     pub fn table_raw(
@@ -375,7 +347,7 @@ fn nav_btn(cls: &'static str, label: &'static str, app: AppState, route: Route) 
 }
 
 fn nav_footer(cls: &'static str, label: &'static str, app: AppState, route: Route) -> AnyView {
-    d::el("mt-a", vec![nav_btn(cls, label, app, route)])
+    crate::components::dom::el1("mt-a", nav_btn(cls, label, app, route))
 }
 
 struct ReadinessMeter {
@@ -390,19 +362,15 @@ struct ReadinessMeter {
 }
 
 fn readiness_meter_tile(m: ReadinessMeter) -> AnyView {
-    d::el(
+    crate::components::dom::el3(
         "subbox stack",
-        vec![
-            d::el(
-                "row",
-                vec![
-                    d::strong_t(m.title.to_string()),
-                    d::status_badge(m.badge_tone, m.badge_lbl),
-                ],
-            ),
-            d::progress_bar(m.pct, "progress-track", m.bar_tone, m.now, m.max),
-            d::div_t("field-hint", m.hint.to_string()),
-        ],
+        crate::components::dom::el2(
+            "row",
+            d::strong_t(m.title.to_string()),
+            d::status_badge(m.badge_tone, m.badge_lbl),
+        ),
+        d::progress_bar(m.pct, "progress-track", m.bar_tone, m.now, m.max),
+        d::div_t("field-hint", m.hint.to_string()),
     )
 }
 
@@ -413,7 +381,11 @@ fn readiness_tile(
     footer: AnyView,
 ) -> AnyView {
     let mut kids = Vec::with_capacity(body.len() + 2);
-    kids.push(d::el("row", vec![d::strong_t(title.to_string()), badge]));
+    kids.push(crate::components::dom::el2(
+        "row",
+        d::strong_t(title.to_string()),
+        badge,
+    ));
     kids.append(&mut body);
     kids.push(footer);
     d::el("subbox stack", kids)
@@ -456,7 +428,10 @@ fn render_module_row(m: &Value, include_err: bool, right_kids: Vec<AnyView>) -> 
         head_badges.push(d::span_t("badge warn", lbl.to_string()));
     }
     if restart_req {
-        head_badges.push(d::span_t("badge warn", "Restart Required".to_string()));
+        head_badges.push(crate::components::dom::span_s(
+            "badge warn",
+            "Restart Required",
+        ));
     }
 
     let mut left_kids = vec![d::el("flex wrap g-6", head_badges)];
@@ -494,9 +469,10 @@ fn render_module_row(m: &Value, include_err: bool, right_kids: Vec<AnyView>) -> 
             left_kids.push(d::div_t("field-hint fg-danger", last_err));
         }
     }
-    let row = d::el(
+    let row = crate::components::dom::el2(
         "subbox row",
-        vec![d::el("mw-0 f-1", left_kids), d::el("flex wrap", right_kids)],
+        d::el("mw-0 f-1", left_kids),
+        d::el("flex wrap", right_kids),
     );
     (id, row)
 }
@@ -643,7 +619,7 @@ pub(crate) fn module_actions(app: AppState, m: &Value, st: ModuleStatus) -> AnyV
     }
     kids.push(d::dyn_v(move || {
         if app.module_change.get().as_ref() == Some(&id) {
-            d::span_t("field-hint", "Checking…".into())
+            crate::components::dom::span_s("field-hint", "Checking…")
         } else if let Some((_, msg)) = app.module_feedback.get().filter(|(k, _)| k == &id) {
             d::div_t("field-hint fg-danger", msg)
         } else {
@@ -685,25 +661,21 @@ fn render_arr_app_card(a: Value, online: bool) -> AnyView {
         top.push(d::span_t("badge mono", version));
     }
     if configured {
-        top.push(d::span_t("badge accent", "Configured".to_string()));
+        top.push(crate::components::dom::span_s("badge accent", "Configured"));
     }
     let right = if online {
-        d::status_badge("ok", "Online".to_string())
+        crate::components::dom::badge_s("ok", "Online")
     } else {
-        d::span_t("badge", "Offline".to_string())
+        crate::components::dom::span_s("badge", "Offline")
     };
-    d::el(
+    crate::components::dom::el2(
         "subbox row",
-        vec![
-            d::el(
-                "mw-0 f-1",
-                vec![
-                    d::el("flex wrap g-6", top),
-                    d::div_t("field-hint mono trunc sensitive-text", endpoint),
-                ],
-            ),
-            right,
-        ],
+        crate::components::dom::el2(
+            "mw-0 f-1",
+            d::el("flex wrap g-6", top),
+            d::div_t("field-hint mono trunc sensitive-text", endpoint),
+        ),
+        right,
     )
 }
 
@@ -905,34 +877,32 @@ fn render_readiness_section(
     let core_ok = core_done >= core_total && core_total > 0;
     let opt_pct = pct_of(opt_done, opt_total);
 
-    let meters = d::el(
+    let meters = crate::components::dom::el2(
         "two-col",
-        vec![
-            readiness_meter_tile(ReadinessMeter {
-                title: "Core Stack Readiness",
-                badge_tone: if core_ok { "ok" } else { "warn" },
-                badge_lbl: crate::api::sbuf!(core_done, " / ", core_total, " ready"),
-                pct: core_pct,
-                bar_tone: if core_ok { "ok" } else { "accent" },
-                now: core_done,
-                max: core_total,
-                hint: "Vault, Storage & Media Roots, Download Clients, Indexers & Metadata",
-            }),
-            readiness_meter_tile(ReadinessMeter {
-                title: "Optional Capabilities",
-                badge_tone: if opt_done == opt_total { "ok" } else { "info" },
-                badge_lbl: crate::api::sbuf!(opt_done, " / ", opt_total, " active"),
-                pct: opt_pct,
-                bar_tone: if opt_done == opt_total { "ok" } else { "info" },
-                now: opt_done,
-                max: opt_total,
-                hint: "Plex Media Server, Email & Alerts, IRC Racer & AI Assistant",
-            }),
-        ],
+        readiness_meter_tile(ReadinessMeter {
+            title: "Core Stack Readiness",
+            badge_tone: if core_ok { "ok" } else { "warn" },
+            badge_lbl: crate::api::sbuf!(core_done, " / ", core_total, " ready"),
+            pct: core_pct,
+            bar_tone: if core_ok { "ok" } else { "accent" },
+            now: core_done,
+            max: core_total,
+            hint: "Vault, Storage & Media Roots, Download Clients, Indexers & Metadata",
+        }),
+        readiness_meter_tile(ReadinessMeter {
+            title: "Optional Capabilities",
+            badge_tone: if opt_done == opt_total { "ok" } else { "info" },
+            badge_lbl: crate::api::sbuf!(opt_done, " / ", opt_total, " active"),
+            pct: opt_pct,
+            bar_tone: if opt_done == opt_total { "ok" } else { "info" },
+            now: opt_done,
+            max: opt_total,
+            hint: "Plex Media Server, Email & Alerts, IRC Racer & AI Assistant",
+        }),
     );
 
     let blocked_view = if blocked_chans.is_empty() {
-        d::div_t("field-hint", "Blocked Outbound Channels: 0".to_string())
+        crate::components::dom::div_s("field-hint", "Blocked Outbound Channels: 0")
     } else {
         let cnt = blocked_chans.len();
         d::details_box(
@@ -953,77 +923,65 @@ fn render_readiness_section(
         )
     };
 
-    let safety_box = d::el(
+    let safety_box = crate::components::dom::el2(
         "subbox stack",
-        vec![
-            d::el(
-                "row",
-                vec![
-                    d::el(
-                        "flex",
-                        vec![
-                            d::icon(IconKind::Shield, 15),
-                            d::strong_cls("fs-13", "Safety Posture".to_string()),
-                        ],
-                    ),
-                    d::el(
-                        "flex wrap",
-                        vec![
-                            d::badge_icon(
-                                if lock_mut { "warn" } else { "ok" },
-                                if lock_mut {
-                                    "Runtime Mutations Locked"
-                                } else {
-                                    "Runtime Mutations Unlocked"
-                                }
-                                .to_string(),
-                                if lock_mut {
-                                    IconKind::Lock
-                                } else {
-                                    IconKind::Check
-                                },
-                            ),
-                            bool_badge(
-                                guardian_dry,
-                                "info",
-                                "warn",
-                                "Guardian Dry-Run",
-                                "Guardian Live",
-                            ),
-                            d::status_badge(
-                                if qbit_ro { "info" } else { "accent" },
-                                if qbit_ro {
-                                    "qBit Read-Only".to_string()
-                                } else if qbit_cats.is_empty() {
-                                    "qBit Live".to_string()
-                                } else {
-                                    crate::api::fmt_wrap(
-                                        "qBit Scoped (",
-                                        &(qbit_cats.len()),
-                                        " cats)",
-                                    )
-                                },
-                            ),
-                            bool_badge(
-                                racer_listen,
-                                "info",
-                                "warn",
-                                "Racer Listen-Only",
-                                "Racer Live",
-                            ),
-                        ],
-                    ),
-                ],
+        crate::components::dom::el2(
+            "row",
+            crate::components::dom::el2(
+                "flex",
+                d::icon(IconKind::Shield, 15),
+                crate::components::dom::strong_cls_s("fs-13", "Safety Posture"),
             ),
-            blocked_view,
-        ],
+            crate::components::dom::el4(
+                "flex wrap",
+                d::badge_icon(
+                    if lock_mut { "warn" } else { "ok" },
+                    if lock_mut {
+                        "Runtime Mutations Locked"
+                    } else {
+                        "Runtime Mutations Unlocked"
+                    }
+                    .to_string(),
+                    if lock_mut {
+                        IconKind::Lock
+                    } else {
+                        IconKind::Check
+                    },
+                ),
+                bool_badge(
+                    guardian_dry,
+                    "info",
+                    "warn",
+                    "Guardian Dry-Run",
+                    "Guardian Live",
+                ),
+                d::status_badge(
+                    if qbit_ro { "info" } else { "accent" },
+                    if qbit_ro {
+                        "qBit Read-Only".to_string()
+                    } else if qbit_cats.is_empty() {
+                        "qBit Live".to_string()
+                    } else {
+                        crate::api::fmt_wrap("qBit Scoped (", &(qbit_cats.len()), " cats)")
+                    },
+                ),
+                bool_badge(
+                    racer_listen,
+                    "info",
+                    "warn",
+                    "Racer Listen-Only",
+                    "Racer Live",
+                ),
+            ),
+        ),
+        blocked_view,
     );
 
     // An unused integration is not an incomplete setup step.
     let vault_badge = if !attention.is_empty() {
-        d::status_badge("warn", "Needs attention".into())
+        crate::components::dom::badge_s("warn", "Needs attention")
     } else if verified > 0 && verified == configured {
-        d::status_badge("ok", "Verified".into())
+        crate::components::dom::badge_s("ok", "Verified")
     } else {
         d::span_t(
             "badge",
@@ -1149,27 +1107,25 @@ fn render_readiness_section(
             },
         ),
         vec![
-            d::el(
+            crate::components::dom::el3(
                 "flex wrap",
-                vec![
-                    d::span_t(
-                        "badge mono",
-                        crate::api::sbuf!(
-                            "qBit: ",
-                            clients.qbit_reachable,
-                            "/",
-                            clients.qbit_configured
-                        ),
+                d::span_t(
+                    "badge mono",
+                    crate::api::sbuf!(
+                        "qBit: ",
+                        clients.qbit_reachable,
+                        "/",
+                        clients.qbit_configured
                     ),
-                    d::span_t(
-                        "badge mono",
-                        crate::api::fmt_pre("Usenet: ", &(clients.usenet_servers)),
-                    ),
-                    d::span_t(
-                        "badge mono",
-                        crate::api::fmt_pre("Transmission: ", &(clients.transmission_configured)),
-                    ),
-                ],
+                ),
+                d::span_t(
+                    "badge mono",
+                    crate::api::fmt_pre("Usenet: ", &(clients.usenet_servers)),
+                ),
+                d::span_t(
+                    "badge mono",
+                    crate::api::fmt_pre("Transmission: ", &(clients.transmission_configured)),
+                ),
             ),
             d::div_t(
                 "field-hint",
@@ -1188,20 +1144,18 @@ fn render_readiness_section(
         ),
     );
 
-    let mut idx_body = vec![d::el(
+    let mut idx_body = vec![crate::components::dom::el2(
         "flex wrap",
-        vec![
-            bool_badge(btn_native, "ok", "info", "BTN Native", "BTN Native: Off"),
-            bool_badge(ptp_native, "ok", "info", "PTP Native", "PTP Native: Off"),
-        ],
+        bool_badge(btn_native, "ok", "info", "BTN Native", "BTN Native: Off"),
+        bool_badge(ptp_native, "ok", "info", "PTP Native", "PTP Native: Off"),
     )];
     if dup_prowlarr {
-        idx_body.push(d::el(
+        idx_body.push(crate::components::dom::el1(
             "banner warn p-7-10 fs-12",
-            vec![d::span_t(
+            crate::components::dom::span_s(
                 "",
-                "Duplicate Prowlarr indexers detected alongside native sources.".to_string(),
-            )],
+                "Duplicate Prowlarr indexers detected alongside native sources.",
+            ),
         ));
     }
     let idx_tile = readiness_tile(
@@ -1230,12 +1184,10 @@ fn render_readiness_section(
     .into_iter()
     .flat_map(|(lbl, pct, tone)| {
         [
-            d::el(
+            crate::components::dom::el2(
                 "row fs-12",
-                vec![
-                    d::span_t("field-hint", lbl.to_string()),
-                    d::span_t("mono", crate::api::fmt_suf(&(fmt_fixed1(pct)), "%")),
-                ],
+                d::span_t("field-hint", lbl.to_string()),
+                d::span_t("mono", crate::api::fmt_suf(&(fmt_fixed1(pct)), "%")),
             ),
             crate::views::ops::progress_bar_aria(
                 pct,
@@ -1269,17 +1221,15 @@ fn render_readiness_section(
                 ),
             ),
         ],
-        d::el(
+        crate::components::dom::el2(
             "row mt-a",
-            vec![
-                d::span_t("badge", crate::api::fmt_pre("Sidecar: ", &(sidecar_lbl))),
-                nav_btn(
-                    "btn xs",
-                    "Open Library",
-                    app,
-                    Route::Library(LibraryTab::All),
-                ),
-            ],
+            d::span_t("badge", crate::api::fmt_pre("Sidecar: ", &(sidecar_lbl))),
+            nav_btn(
+                "btn xs",
+                "Open Library",
+                app,
+                Route::Library(LibraryTab::All),
+            ),
         ),
     );
 
@@ -1309,7 +1259,7 @@ fn render_readiness_section(
             .to_string(),
         ),
         vec![
-            d::el("mw-0 maxw-full", vec![plex_label]),
+            crate::components::dom::el1("mw-0 maxw-full", plex_label),
             d::div_t(
                 "field-hint mono",
                 crate::api::sbuf!(plex_sections, " libraries · ", plex_synced, " items synced"),
@@ -1365,13 +1315,11 @@ fn render_readiness_section(
             }
             .to_string(),
         ),
-        vec![d::el(
+        vec![crate::components::dom::el3(
             "flex wrap",
-            vec![
-                bool_badge(irc_mod, "ok", "info", "Module On", "Module Off"),
-                bool_badge(irc_conn, "ok", "info", "IRC Connected", "IRC Offline"),
-                bool_badge(bridge_ready, "ok", "info", "Bridge Ready", "Bridge Off"),
-            ],
+            bool_badge(irc_mod, "ok", "info", "Module On", "Module Off"),
+            bool_badge(irc_conn, "ok", "info", "IRC Connected", "IRC Offline"),
+            bool_badge(bridge_ready, "ok", "info", "Bridge Ready", "Bridge Off"),
         )],
         nav_footer("btn xs", "Open Racer", app, Route::Ops(OpsTab::Automation)),
     );
@@ -1398,27 +1346,25 @@ fn render_readiness_section(
         nav_footer("btn xs", "Configure", app, Route::Ops(OpsTab::Plex)),
     );
 
-    d::el(
+    crate::components::dom::el4(
         "stack",
-        vec![
-            meters,
-            safety_box,
-            d::el(
-                "auto-grid",
-                vec![
-                    vault_tile,
-                    roots_tile,
-                    clients_tile,
-                    idx_tile,
-                    meta_tile,
-                    plex_tile,
-                    email_tile,
-                    irc_tile,
-                    ai_tile,
-                ],
-            ),
-            d::raw_json(ob, "Inspect raw onboarding JSON"),
-        ],
+        meters,
+        safety_box,
+        d::el(
+            "auto-grid",
+            vec![
+                vault_tile,
+                roots_tile,
+                clients_tile,
+                idx_tile,
+                meta_tile,
+                plex_tile,
+                email_tile,
+                irc_tile,
+                ai_tile,
+            ],
+        ),
+        d::raw_json(ob, "Inspect raw onboarding JSON"),
     )
 }
 
@@ -1431,30 +1377,29 @@ fn render_port_summary(out: Value) -> AnyView {
     let idx_err = ptr_str(&out, "/indexers_sync/error");
     let lib_err = ptr_str(&out, "/library_discover/error");
 
-    let mut kids = vec![d::el(
+    let mut kids = vec![crate::components::dom::el2(
         "row",
-        vec![
-            d::strong_t("Last Shadow Port Summary".to_string()),
-            d::el(
-                "flex wrap",
-                vec![
-                    bool_badge(
-                        dry_run,
-                        "info",
-                        "ok",
-                        "Dry-Run Preview",
-                        "Read-Only Mirror Complete",
-                    ),
-                    d::span_t(
-                        "badge mono",
-                        crate::api::sbuf!(det, " detected · ", cfg, " configured"),
-                    ),
-                ],
+        crate::components::dom::strong_s("Last Shadow Port Summary"),
+        crate::components::dom::el2(
+            "flex wrap",
+            bool_badge(
+                dry_run,
+                "info",
+                "ok",
+                "Dry-Run Preview",
+                "Read-Only Mirror Complete",
             ),
-        ],
+            d::span_t(
+                "badge mono",
+                crate::api::sbuf!(det, " detected · ", cfg, " configured"),
+            ),
+        ),
     )];
     if !toggled.is_empty() {
-        let mut row_kids = vec![d::span_t("field-hint", "Modules enabled:".to_string())];
+        let mut row_kids = vec![crate::components::dom::span_s(
+            "field-hint",
+            "Modules enabled:",
+        )];
         row_kids.extend(
             toggled
                 .into_iter()
@@ -1776,7 +1721,7 @@ fn open_qbit_prefs(app: AppState, id: String) {
 fn render_qbit_fleet_card(app: AppState, live_cfg: RwSignal<Value>) -> AnyView {
     let cfg_loaded = d::sig_bool(false);
     let cfg_err = d::sig_opt_str();
-    let cfg_seq = RwSignal::new(0u64);
+    let cfg_seq = crate::components::dom::sig_u64(0);
     let form_open = d::sig_bool(false);
     let editing_orig_id = d::sig_opt_str();
     let form = QbitFormSignals::new();
@@ -1789,7 +1734,7 @@ fn render_qbit_fleet_card(app: AppState, live_cfg: RwSignal<Value>) -> AnyView {
     let diag_err = d::sig_opt_str();
     let verify_out = d::sig_null();
     let diag_inst = d::sig_str("");
-    let diag_seq = RwSignal::new(0u64);
+    let diag_seq = crate::components::dom::sig_u64(0);
     let last_esc = RwSignal::new(app.escape_tick.get_untracked());
 
     let reload_cfg = move || {
@@ -1989,7 +1934,7 @@ fn render_qbit_fleet_card(app: AppState, live_cfg: RwSignal<Value>) -> AnyView {
                     );
                 }
                 if !cfg_loaded.get() {
-                    return d::div_t("field-hint", "Loading live config before enabling fleet mutations...".to_string());
+                    return crate::components::dom::div_s("field-hint", "Loading live config before enabling fleet mutations...");
                 }
                 d::empty()
             })),
@@ -2047,7 +1992,7 @@ fn render_qbit_fleet_card(app: AppState, live_cfg: RwSignal<Value>) -> AnyView {
                             badges.extend(render_whitelist_badges(caps));
                         }
                         if ro {
-                            badges.push(d::status_badge("warn", "Read-Only".to_string()));
+                            badges.push(crate::components::dom::badge_s("warn", "Read-Only"));
                         }
 
                         let id_diag = id.clone();
@@ -2059,39 +2004,22 @@ fn render_qbit_fleet_card(app: AppState, live_cfg: RwSignal<Value>) -> AnyView {
                         let id_lbl_ed = format!("Edit {title}");
                         let id_lbl_del = format!("Remove {title}");
                         let title_del = title.clone();
-                        d::el(
-                            "subbox stack g-8",
-                            vec![
-                                d::el(
-                                    "row",
-                                    vec![
-                                        d::el(
-                                            "stack g-4 mw-0 f-1",
-                                            vec![
-                                                d::el(
+                        crate::components::dom::el1("subbox stack g-8", crate::components::dom::el2("row", crate::components::dom::el2("stack g-4 mw-0 f-1", d::el(
                                                     "flex wrap g-6 ai-c",
                                                     std::iter::once(d::strong_cls("sensitive-text", title))
                                                         .chain(badges)
                                                         .collect(),
-                                                ),
-                                                d::div_t(
+                                                ), d::div_t(
                                                     "field-hint mono sensitive-text trunc",
                                                     crate::api::sbuf!(url, " · ", t_cnt, " torrent(s) · ", m_cnt, " path map(s)"),
-                                                ),
-                                            ],
-                                        ),
-                                        d::el(
-                                            "flex wrap g-4",
-                                            vec![
-                                                d::btn_aria_boxed(
+                                                )), crate::components::dom::el4("flex wrap g-4", d::btn_aria_boxed(
                                                     "btn xs primary",
                                                     "Health & EXDEV".to_string(),
                                                     id_lbl_diag,
                                                     String::new(),
                                                     busy.get_untracked(),
                                                     Box::new(move || run_full_diag(id_diag.clone())),
-                                                ),
-                                                d::btn_aria_boxed(
+                                                ), d::btn_aria_boxed(
                                                     "btn xs",
                                                     "VPN & Prefs".to_string(),
                                                     id_lbl_pref,
@@ -2100,8 +2028,7 @@ fn render_qbit_fleet_card(app: AppState, live_cfg: RwSignal<Value>) -> AnyView {
                                                     Box::new(move || {
                                                         open_qbit_prefs(app, id_pref.clone());
                                                     }),
-                                                ),
-                                                d::btn_aria_boxed(
+                                                ), d::btn_aria_boxed(
                                                     "btn xs",
                                                     "Edit".to_string(),
                                                     id_lbl_ed,
@@ -2110,8 +2037,7 @@ fn render_qbit_fleet_card(app: AppState, live_cfg: RwSignal<Value>) -> AnyView {
                                                     Box::new(move || {
                                                         open_edit_for(id_ed.clone());
                                                     }),
-                                                ),
-                                                d::btn_aria_boxed(
+                                                ), d::btn_aria_boxed(
                                                     "btn xs danger",
                                                     "Remove".to_string(),
                                                     id_lbl_del,
@@ -2156,13 +2082,7 @@ fn render_qbit_fleet_card(app: AppState, live_cfg: RwSignal<Value>) -> AnyView {
                                                             on_done_msg: "qBittorrent instance removed".to_string(),
                                                         }));
                                                     }),
-                                                ),
-                                            ],
-                                        ),
-                                    ],
-                                ),
-                            ],
-                        )
+                                                ))))
                     }));
                 d::el("stack g-8", cards)
             })),
@@ -2179,16 +2099,10 @@ fn render_qbit_fleet_card(app: AppState, live_cfg: RwSignal<Value>) -> AnyView {
                     Box::new(move || fetch_qbit_ip_audit(app)),
                 );
                 if let Some(err) = audit_err {
-                    d::el(
-                        "stack g-6",
-                        vec![
-                            card,
-                            warn_banner_pre(
+                    crate::components::dom::el2("stack g-6", card, warn_banner_pre(
                                 "IP audit refresh failed (showing last known state): ",
                                 &err,
-                            ),
-                        ],
-                    )
+                            ))
                 } else {
                     card
                 }
@@ -2199,20 +2113,14 @@ fn render_qbit_fleet_card(app: AppState, live_cfg: RwSignal<Value>) -> AnyView {
                     d::el(
                         "subbox stack g-10",
                         vec![
-                            d::el(
-                                "row",
-                                vec![
-                                    d::strong_t(if editing_orig_id.get().is_some() {
+                            crate::components::dom::el2("row", d::strong_t(if editing_orig_id.get().is_some() {
                                         "Edit qBittorrent Instance".to_string()
                                     } else {
                                         "Add qBittorrent Instance".to_string()
-                                    }),
-                                    d::btn("btn xs ghost", "Close Form", move || {
+                                    }), d::btn("btn xs ghost", "Close Form", move || {
                                         form.clear_secrets();
                                         form_open.set(false);
-                                    }),
-                                ],
-                            ),
+                                    })),
                             d::el(
                                 "two-col sensitive-text",
                                 vec![
@@ -2264,65 +2172,39 @@ fn render_qbit_fleet_card(app: AppState, live_cfg: RwSignal<Value>) -> AnyView {
                                     ),
                                 ],
                             ),
-                            d::el(
-                                "flex wrap g-10",
-                                vec![
-                                    d::checkbox_row(
+                            crate::components::dom::el3("flex wrap g-10", d::checkbox_row(
                                         "check-row",
                                         "AutoRun HMAC Completion Hook (read-only helper)",
                                         form.hook_en,
-                                    ),
-                                    d::checkbox_row(
+                                    ), d::checkbox_row(
                                         "check-row",
                                         "Adaptive Speed Tuner (Discounted-UCB)",
                                         form.tuner_en,
-                                    ),
-                                    d::checkbox_row(
+                                    ), d::checkbox_row(
                                         "check-row",
                                         "Tuner Dry-Run Advisory Mode",
                                         form.tuner_dry,
-                                    ),
-                                ],
-                            ),
-                            d::el(
-                                "two-col",
-                                vec![
-                                    d::checkbox_row(
+                                    )),
+                            crate::components::dom::el2("two-col", d::checkbox_row(
                                         "check-row",
                                         "Read-Only Mode (block mutations unless allowlisted)",
                                         form.ro,
-                                    ),
-                                    d::field_input(
+                                    ), d::field_input(
                                         "Allowed Write Categories (comma-sep)",
                                         "tv-sonarr, movies-radarr",
                                         form.cats,
-                                    ),
-                                ],
-                            ),
-                            d::el(
-                                "subbox stack g-6",
-                                vec![
-                                    d::span_t(
-                                        "field-label",
-                                        "Remote-to-Local Path Mappings (qBit path → Monarr local path)"
-                                            .to_string(),
-                                    ),
-                                    d::el(
-                                        "flex wrap g-6",
-                                        vec![
-                                            d::input_sig(
+                                    )),
+                            crate::components::dom::el3("subbox stack g-6", crate::components::dom::span_s("field-label", "Remote-to-Local Path Mappings (qBit path → Monarr local path)"), crate::components::dom::el3("flex wrap g-6", d::input_sig(
                                                 "text",
                                                 "input-sm sensitive-text f-1",
                                                 "Remote prefix (e.g. /downloads)",
                                                 map_rem_in,
-                                            ),
-                                            d::input_sig(
+                                            ), d::input_sig(
                                                 "text",
                                                 "input-sm sensitive-text f-1",
                                                 "Local prefix (e.g. /mnt/nas/downloads)",
                                                 map_loc_in,
-                                            ),
-                                            d::btn("btn xs", "+ Add Mapping", move || {
+                                            ), d::btn("btn xs", "+ Add Mapping", move || {
                                                 let r = map_rem_in.get_untracked().trim().to_string();
                                                 let l = map_loc_in.get_untracked().trim().to_string();
                                                 if r.is_empty() || l.is_empty() {
@@ -2336,29 +2218,19 @@ fn render_qbit_fleet_card(app: AppState, live_cfg: RwSignal<Value>) -> AnyView {
                                                 form.maps.update(|v| v.push((r, l)));
                                                 map_rem_in.set(String::new());
                                                 map_loc_in.set(String::new());
-                                            }),
-                                        ],
-                                    ),
-                                    d::dyn_v_boxed(Box::new(move || {
+                                            })), d::dyn_v_boxed(Box::new(move || {
                                         let maps = form.maps.get();
                                         if maps.is_empty() {
-                                            return d::div_t(
-                                                "field-hint",
-                                                "No path mappings (required only when qBit runs in a container/remote host with different mount paths).".to_string(),
-                                            );
+                                            return crate::components::dom::div_s("field-hint", "No path mappings (required only when qBit runs in a container/remote host with different mount paths).");
                                         }
                                         let rows: Vec<AnyView> = maps
                                             .into_iter()
                                             .enumerate()
                                             .map(|(idx, (r, l))| {
-                                                d::el(
-                                                    "row",
-                                                    vec![
-                                                        d::span_t(
+                                                crate::components::dom::el2("row", d::span_t(
                                                             "mono sensitive-text fs-12",
                                                             crate::api::sbuf!(r, " → ", l),
-                                                        ),
-                                                        d::btn_aria_boxed(
+                                                        ), d::btn_aria_boxed(
                                                             "btn xs danger",
                                                             "×".to_string(),
                                                             "Remove path mapping".to_string(),
@@ -2371,19 +2243,12 @@ fn render_qbit_fleet_card(app: AppState, live_cfg: RwSignal<Value>) -> AnyView {
                                                                     }
                                                                 });
                                                             }),
-                                                        ),
-                                                    ],
-                                                )
+                                                        ))
                                             })
                                             .collect();
                                         d::el("stack g-4", rows)
-                                    })),
-                                ],
-                            ),
-                            d::el(
-                                "flex wrap g-6",
-                                vec![
-                                    d::btn_busy_lbl(
+                                    }))),
+                            crate::components::dom::el2("flex wrap g-6", d::btn_busy_lbl(
                                         "btn sm",
                                         "Test Connection",
                                         "Testing...",
@@ -2416,8 +2281,7 @@ fn render_qbit_fleet_card(app: AppState, live_cfg: RwSignal<Value>) -> AnyView {
                                                 }),
                                             );
                                         }),
-                                    ),
-                                    d::btn_busy_dis(
+                                    ), d::btn_busy_dis(
                                         "btn sm primary",
                                         "Save Instance",
                                         "Saving...",
@@ -2477,9 +2341,7 @@ fn render_qbit_fleet_card(app: AppState, live_cfg: RwSignal<Value>) -> AnyView {
                                                 }),
                                             );
                                         }),
-                                    ),
-                                ],
-                            ),
+                                    )),
                             d::dyn_v_boxed(Box::new(move || render_qbit_test_result(&test_out.get()))),
                         ],
                     )
@@ -2494,32 +2356,19 @@ fn render_qbit_fleet_card(app: AppState, live_cfg: RwSignal<Value>) -> AnyView {
                 }
                 let id_edit = diag_inst.get();
                 let id_prefs = id_edit.clone();
-                let mut kids = vec![d::el(
-                    "row",
-                    vec![
-                        d::strong_t(crate::api::fmt_pre("Diagnostic Results", &(if id_edit.is_empty() {
+                let mut kids = vec![crate::components::dom::el2("row", d::strong_t(crate::api::fmt_pre("Diagnostic Results", &(if id_edit.is_empty() {
                                 String::new()
                             } else {
                                 crate::api::fmt_pre(" · ", &(id_edit))
-                            }))),
-                        d::el(
-                            "flex wrap g-4",
-                            vec![
-                                d::btn("btn xs", "Edit Path Mappings", move || {
+                            }))), crate::components::dom::el3("flex wrap g-4", d::btn("btn xs", "Edit Path Mappings", move || {
                                     open_edit_for(id_edit.clone());
-                                }),
-                                d::btn("btn xs", "Open VPN & Prefs", move || {
+                                }), d::btn("btn xs", "Open VPN & Prefs", move || {
                                     open_qbit_prefs(app, id_prefs.clone());
-                                }),
-                                d::btn("btn xs ghost", "Dismiss", move || {
+                                }), d::btn("btn xs ghost", "Dismiss", move || {
                                     diag_err.set(None);
                                     diag_out.set(Value::Null);
                                     verify_out.set(Value::Null);
-                                }),
-                            ],
-                        ),
-                    ],
-                )];
+                                })))];
                 if let Some(err) = d_err {
                     kids.push(warn_banner_pre("Instance diagnose failed: ", &err));
                 }
@@ -2540,7 +2389,7 @@ pub fn setup_workspace() -> AnyView {
     let eco_err = d::sig_opt_str();
     let arr_apps = d::sig_vals();
     let arr_err = d::sig_opt_str();
-    let setup_seq = RwSignal::new(0u64);
+    let setup_seq = crate::components::dom::sig_u64(0);
     let port_out = d::sig_null();
     let port_busy = d::sig_bool(false);
     let mod_search = d::sig_str("");
@@ -2609,10 +2458,7 @@ pub fn setup_workspace() -> AnyView {
         );
     });
 
-    let onboarding_card = d::el(
-        "card",
-        vec![
-            d::card_head(
+    let onboarding_card = crate::components::dom::el2("card", d::card_head(
                 "Stack Onboarding & Readiness",
                 "Actionable readiness across Vault, Storage Roots, Download Clients, Indexers, Metadata & Optional Integrations",
                 vec![d::btn_icon(
@@ -2622,43 +2468,25 @@ pub fn setup_workspace() -> AnyView {
                     "Refresh",
                     Box::new(move || app.trigger_refresh()),
                 )],
-            ),
-            d::dyn_v_boxed(Box::new(move || {
+            ), d::dyn_v_boxed(Box::new(move || {
                 let ob = onboarding.get();
                 let cfg = live_cfg.get();
                 let qbit_snaps = app.qbit_instances.get();
                 if ob.is_null() {
                     if let Some(err) = onboarding_err.get() {
-                        return d::el(
-                            "banner warn",
-                            vec![
-                                d::span_t("", crate::api::fmt_pre("Could not load onboarding status: ", &(err))),
-                                d::btn_boxed(
+                        return crate::components::dom::el2("banner warn", d::span_t("", crate::api::fmt_pre("Could not load onboarding status: ", &(err))), d::btn_boxed(
                                     "btn xs",
                                     "Retry".to_string(),
                                     false,
                                     Box::new(move || app.trigger_refresh()),
-                                ),
-                            ],
-                        );
+                                ));
                     }
-                    return d::el(
-                        "stack",
-                        vec![
-                            d::el("skeleton w-60p", vec![]),
-                            d::el("skeleton w-full h-72", vec![]),
-                        ],
-                    );
+                    return crate::components::dom::el2("stack", crate::components::dom::el0("skeleton w-60p"), crate::components::dom::el0("skeleton w-full h-72"));
                 }
                 render_readiness_section(app, ob, &cfg, &qbit_snaps)
-            })),
-        ],
-    );
+            })));
 
-    let modules_card = d::el(
-        "card",
-        vec![
-            d::card_head(
+    let modules_card = crate::components::dom::el2("card", d::card_head(
                 "Runtime Modules Matrix",
                 "6 backend capability archetypes · compiled, enabled, healthy, qualified & restart status",
                 vec![
@@ -2683,8 +2511,7 @@ pub fn setup_workspace() -> AnyView {
                         mod_search,
                     ),
                 ],
-            ),
-            d::dyn_v_boxed(Box::new(move || {
+            ), d::dyn_v_boxed(Box::new(move || {
                 let eco_val = eco.get();
                 let live_mods = app.modules.get();
                 let q = mod_search.get();
@@ -2710,31 +2537,15 @@ pub fn setup_workspace() -> AnyView {
                         continue;
                     }
                     let shown = compiled_in_grp.len();
-                    let header = d::el(
-                        "row",
-                        vec![
-                            d::el(
-                                "stack g-2",
-                                vec![
-                                    d::span_t("field-label caps", grp.title),
-                                    if !grp.description.is_empty() {
+                    let header = crate::components::dom::el2("row", crate::components::dom::el2("stack g-2", d::span_t("field-label caps", grp.title), if !grp.description.is_empty() {
                                         d::div_t("field-hint", grp.description)
                                     } else {
                                         d::empty()
-                                    },
-                                ],
-                            ),
-                            d::span_t(
+                                    }), d::span_t(
                                 "badge mono",
                                 crate::api::sbuf!(shown, " / ", grp.total_count),
-                            ),
-                        ],
-                    );
-                    domain_sections.push(d::el(
-                        "stack g-8",
-                        vec![
-                            header,
-                            d::el(
+                            ));
+                    domain_sections.push(crate::components::dom::el2("stack g-8", header, d::el(
                                 "auto-grid",
                                 compiled_in_grp
                                     .into_iter()
@@ -2742,9 +2553,7 @@ pub fn setup_workspace() -> AnyView {
                                         render_module_card(app, m, st)
                                     })
                                     .collect(),
-                            ),
-                        ],
-                    ));
+                            )));
                 }
 
                 let mut wrap = vec![if domain_sections.is_empty() && uncompiled_mods.is_empty() {
@@ -2777,14 +2586,9 @@ pub fn setup_workspace() -> AnyView {
                 }
 
                 d::el("stack", wrap)
-            })),
-        ],
-    );
+            })));
 
-    let discover_card = d::el(
-        "card",
-        vec![
-            d::card_head(
+    let discover_card = crate::components::dom::el4("card", d::card_head(
                 "Local *arr Discovery & Read-Only Shadow Port",
                 "Probe companion services and mirror catalogs, profiles, CFs & indexers safely",
                 vec![
@@ -2829,27 +2633,19 @@ pub fn setup_workspace() -> AnyView {
                         Route::Settings(SettingsTab::Transition),
                     ),
                 ],
-            ),
-            d::el(
-                "explainer-banner",
-                vec![d::el(
-                    "explainer-banner-body",
-                    vec![d::span_kids(
+            ), crate::components::dom::el1("explainer-banner", crate::components::dom::el1("explainer-banner-body", d::span_kids(
                         "explainer-banner-text",
                         vec![
-                            d::strong_t("Shadow Port (Read-Only): ".to_string()),
+                            crate::components::dom::strong_s("Shadow Port (Read-Only): "),
                             d::text(
                                 "one-shot catalog & indexer mirror into Monarr with zero writes to legacy apps. ",
                             ),
-                            d::strong_t("Open Transition Studio ->: ".to_string()),
+                            crate::components::dom::strong_s("Open Transition Studio ->: "),
                             d::text(
                                 "guided 4-step migration with hardlink verification, parity scoring, and rollback.",
                             ),
                         ],
-                    )],
-                )],
-            ),
-            d::dyn_v_boxed(Box::new(move || {
+                    ))), d::dyn_v_boxed(Box::new(move || {
                 let mut stack_kids = Vec::new();
                 if let Some(err) = arr_err.get() {
                     stack_kids.push(d::el_role(
@@ -2902,24 +2698,19 @@ pub fn setup_workspace() -> AnyView {
                     ));
                 }
                 d::el("stack", stack_kids)
-            })),
-            d::show_if_boxed(
+            })), d::show_if_boxed(
                 Box::new(move || !port_out.get().is_null()),
                 Box::new(move || render_port_summary(port_out.get())),
-            ),
-        ],
-    );
+            ));
 
     let qbit_fleet_card = render_qbit_fleet_card(app, live_cfg);
 
-    d::el(
+    crate::components::dom::el4(
         "page-wrap",
-        vec![
-            onboarding_card,
-            qbit_fleet_card,
-            modules_card,
-            discover_card,
-        ],
+        onboarding_card,
+        qbit_fleet_card,
+        modules_card,
+        discover_card,
     )
 }
 

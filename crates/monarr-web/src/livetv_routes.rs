@@ -164,6 +164,10 @@ pub fn router() -> Router<WebAppState> {
             "/api/v1/livetv/epg/sources/{id}/sync",
             post(api_livetv_epg_sources_sync),
         )
+        .route(
+            "/api/v1/livetv/epg/channels",
+            get(api_livetv_epg_channels_list),
+        )
         .route("/api/v1/livetv/epg/guide", get(api_livetv_epg_guide))
         .route("/api/v1/livetv/epg/now", get(api_livetv_epg_now))
         .route(
@@ -298,7 +302,7 @@ fn query_map_to_typed_json(params: BTreeMap<String, String>) -> Value {
             "limit" | "offset" | "start" | "stop" | "start_utc" | "end_utc" | "stop_utc"
             | "now_utc" | "at_utc" | "hours" | "window_hours" | "duration_mins"
             | "pre_pad_mins" | "post_pad_mins" | "programme_id" | "season_num" | "episode_num"
-            | "keep_latest_n" => {
+            | "keep_latest_n" | "year_min" | "year_max" => {
                 if let Ok(n) = trimmed.parse::<i64>() {
                     Value::Number(n.into())
                 } else {
@@ -968,6 +972,18 @@ async fn api_livetv_epg_sources_sync(
     json_control_result(st.control.livetv_sync_epg_source(&id).await)
 }
 
+async fn api_livetv_epg_channels_list(
+    State(st): State<WebAppState>,
+    Query(params): Query<BTreeMap<String, String>>,
+    headers: HeaderMap,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let query_val = query_map_to_typed_json(params);
+    json_control_result(st.control.livetv_list_epg_channels(query_val).await)
+}
+
 async fn api_livetv_epg_guide(
     State(st): State<WebAppState>,
     Query(params): Query<BTreeMap<String, String>>,
@@ -1436,11 +1452,24 @@ async fn api_livetv_vod_categories(
     if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    json_control_result(
-        st.control
-            .livetv_vod_categories(query_map_to_typed_json(params))
-            .await,
-    )
+    let mut query_val = query_map_to_typed_json(params);
+    let include_adult = query_val
+        .get("include_adult")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if let Some(obj) = query_val.as_object_mut() {
+        obj.entry("include_adult".to_string())
+            .or_insert(Value::Bool(false));
+    }
+    match st.control.livetv_vod_categories(query_val).await {
+        Ok(mut val) => {
+            if !include_adult {
+                filter_adult_items(&mut val, &["category_name"]);
+            }
+            Json(val).into_response()
+        }
+        Err(e) => monarr_err_response(&e),
+    }
 }
 
 async fn api_livetv_vod_episodes(

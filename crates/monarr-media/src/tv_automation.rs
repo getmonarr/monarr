@@ -12569,6 +12569,12 @@ impl MediaManager {
                         &prep.ids,
                         &all_scene,
                     );
+                    let id_auth_ids = if queries.len() > 1 {
+                        self.indexers.id_authoritative_indexer_ids().await
+                    } else {
+                        HashSet::new()
+                    };
+                    let mut skip_on_fallback = HashSet::new();
                     let mut candidates = Vec::new();
                     let mut any_query_ran = queries.is_empty();
                     let mut last_deferred_msg: Option<String> = None;
@@ -12576,10 +12582,42 @@ impl MediaManager {
                         if let Some(windows) = recovery {
                             q.indexer_ids = windows.iter().map(|w| w.indexer_id.clone()).collect();
                         }
-                        let rep = self
-                            .indexers
-                            .search_with_intent(&q, IndexerSearchIntent::BacklogHunt)
-                            .await;
+                        let is_text_fallback = q.tvdb_id.is_none()
+                            && q.imdb_id.is_none()
+                            && q.tmdb_id.is_none()
+                            && q.text.is_some();
+                        let rep = if is_text_fallback && !skip_on_fallback.is_empty() {
+                            self.indexers
+                                .search_with_intent_excluding(
+                                    &q,
+                                    IndexerSearchIntent::BacklogHunt,
+                                    &skip_on_fallback,
+                                )
+                                .await
+                        } else {
+                            self.indexers
+                                .search_with_intent(&q, IndexerSearchIntent::BacklogHunt)
+                                .await
+                        };
+                        if !is_text_fallback {
+                            for (id, msg) in &rep.errors {
+                                if crate::sonarr_radarr::catalog_review::is_transient_indexer_deferral_msg(msg) {
+                                    skip_on_fallback.insert(id.clone());
+                                }
+                            }
+                            for id in &rep.queried_indexers {
+                                if id_auth_ids.contains(id) {
+                                    skip_on_fallback.insert(id.clone());
+                                }
+                            }
+                        }
+                        if is_text_fallback
+                            && !skip_on_fallback.is_empty()
+                            && rep.queried_indexers.is_empty()
+                            && rep.errors.is_empty()
+                        {
+                            continue;
+                        }
                         if recovery.is_some() {
                             for id in &q.indexer_ids {
                                 let outcome = match rep.errors.get(id) {

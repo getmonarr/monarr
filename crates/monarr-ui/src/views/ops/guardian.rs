@@ -1,7 +1,7 @@
 use crate::api::{
-    arr_field, b_field, cap_first_lower_rest_ascii, f_field, fmt_bytes, fmt_fixed0, fmt_fixed1,
-    fmt_fixed2, format_local_time_parts, i_field, s_field, short_iso_time, spawn_req_cb,
-    spawn_req_res, url_encode,
+    arr_field, b_field, cap_first_lower_rest_ascii, f_field, fmt_bytes, fmt_fixed1, fmt_fixed2,
+    format_local_time_parts, i_field, s_field, short_iso_time, spawn_req_cb, spawn_req_res,
+    url_encode,
 };
 use crate::components::dom::{self as d, IconKind};
 use crate::json_lite::{json, Value};
@@ -57,74 +57,57 @@ pub fn guardian_workspace() -> AnyView {
                 _ => ("Guardian is offline", "Check the module and its dependencies before reviewing transfers."),
             }
         };
-        d::el(
+        crate::components::dom::el3(
             "page-wrap guardian-page",
-            vec![
-                d::el(
-                    "workspace-heading",
-                    vec![d::h2_cls(
-                        "workspace-title",
-                        vec![d::text("Seeding protection")],
-                    )],
+            crate::components::dom::el1(
+                "workspace-heading",
+                d::h2_cls("workspace-title", vec![d::text("Seeding protection")]),
+            ),
+            d::section(
+                "card guard-off",
+                vec![
+                    d::icon(IconKind::Shield, 28),
+                    crate::components::dom::el3(
+                        "stack",
+                        d::h3_t("card-title", title.into()),
+                        d::p_t("workspace-description", message.into()),
+                        crate::components::dom::el2(
+                            "flex wrap",
+                            d::btn("btn primary", "Open module settings", move || {
+                                app.navigate(Route::Settings(SettingsTab::Setup))
+                            }),
+                            d::btn("btn", "Refresh", move || app.trigger_refresh()),
+                        ),
+                    ),
+                ],
+            ),
+            crate::components::dom::el3(
+                "guard-guide",
+                crate::components::dom::el2(
+                    "",
+                    crate::components::dom::strong_s("1 · Audit"),
+                    crate::components::dom::p_s(
+                        "workspace-description",
+                        "Check seeding rules and shared files.",
+                    ),
                 ),
-                d::section(
-                    "card guard-off",
-                    vec![
-                        d::icon(IconKind::Shield, 28),
-                        d::el(
-                            "stack",
-                            vec![
-                                d::h3_t("card-title", title.into()),
-                                d::p_t("workspace-description", message.into()),
-                                d::el(
-                                    "flex wrap",
-                                    vec![
-                                        d::btn("btn primary", "Open module settings", move || {
-                                            app.navigate(Route::Settings(SettingsTab::Setup))
-                                        }),
-                                        d::btn("btn", "Refresh", move || app.trigger_refresh()),
-                                    ],
-                                ),
-                            ],
-                        ),
-                    ],
+                crate::components::dom::el2(
+                    "",
+                    crate::components::dom::strong_s("2 · Preview"),
+                    crate::components::dom::p_s(
+                        "workspace-description",
+                        "See what each removal policy would change.",
+                    ),
                 ),
-                d::el(
-                    "guard-guide",
-                    vec![
-                        d::el(
-                            "",
-                            vec![
-                                d::strong_t("1 · Audit".into()),
-                                d::p_t(
-                                    "workspace-description",
-                                    "Check seeding rules and shared files.".into(),
-                                ),
-                            ],
-                        ),
-                        d::el(
-                            "",
-                            vec![
-                                d::strong_t("2 · Preview".into()),
-                                d::p_t(
-                                    "workspace-description",
-                                    "See what each removal policy would change.".into(),
-                                ),
-                            ],
-                        ),
-                        d::el(
-                            "",
-                            vec![
-                                d::strong_t("3 · Approve".into()),
-                                d::p_t(
-                                    "workspace-description",
-                                    "Review the selected transfers before confirming.".into(),
-                                ),
-                            ],
-                        ),
-                    ],
+                crate::components::dom::el2(
+                    "",
+                    crate::components::dom::strong_s("3 · Approve"),
+                    crate::components::dom::p_s(
+                        "workspace-description",
+                        "Review the selected transfers before confirming.",
+                    ),
                 ),
-            ],
+            ),
         )
     })
 }
@@ -148,7 +131,7 @@ fn active_guardian(app: AppState) -> AnyView {
     let orphans_val = d::sig_null();
     let btn_account = d::sig_null();
     let refreshing = d::sig_bool(false);
-    let fetch_seq = RwSignal::new(0u64);
+    let fetch_seq = crate::components::dom::sig_u64(0);
     let load_err = d::sig_opt_str();
 
     // Audit & Prune interactive state
@@ -156,16 +139,16 @@ fn active_guardian(app: AppState) -> AnyView {
     let cls_filter = d::sig_str("all");
     let show_all_ledger = d::sig_bool(false);
     let delete_policy = d::sig_str("safe_hardlink");
-    let selected_prunes = RwSignal::new(BTreeSet::<String>::new());
-    let dry_run_result = RwSignal::new(Option::<Value>::None);
+    let selected_prunes = crate::components::dom::sig_set_str();
+    let dry_run_result = crate::components::dom::sig_opt_val();
     let scanning = d::sig_bool(false);
     let inode_scanned = d::sig_bool(false);
     let dry_running = d::sig_bool(false);
 
     // Orphans interactive state
     let orphan_scanning = d::sig_bool(false);
-    let orphan_scan_report = RwSignal::new(Option::<Value>::None);
-    let orphan_dry_purge_out = RwSignal::new(Option::<Value>::None);
+    let orphan_scan_report = crate::components::dom::sig_opt_val();
+    let orphan_dry_purge_out = crate::components::dom::sig_opt_val();
 
     // BTN Sync & Intel interactive state
     let btn_sync_out = d::sig_null();
@@ -223,7 +206,7 @@ fn active_guardian(app: AppState) -> AnyView {
                         }
                         Err(e) => {
                             if let Ok(mut list) = eacc.lock() {
-                                list.push(format!("audit: {e}"));
+                                list.push(crate::api::fmt_pre("audit: ", &e));
                             }
                             let _ = audit.try_set(Value::Null);
                             let _ = dry_run_result.try_set(None);
@@ -253,7 +236,7 @@ fn active_guardian(app: AppState) -> AnyView {
                         }
                         Err(e) => {
                             if let Ok(mut list) = eacc.lock() {
-                                list.push(format!("history: {e}"));
+                                list.push(crate::api::fmt_pre("history: ", &e));
                             }
                         }
                     }
@@ -278,7 +261,7 @@ fn active_guardian(app: AppState) -> AnyView {
                         }
                         Err(e) => {
                             if let Ok(mut list) = eacc.lock() {
-                                list.push(format!("rules: {e}"));
+                                list.push(crate::api::fmt_pre("rules: ", &e));
                             }
                         }
                     }
@@ -303,7 +286,7 @@ fn active_guardian(app: AppState) -> AnyView {
                         }
                         Err(e) => {
                             if let Ok(mut list) = eacc.lock() {
-                                list.push(format!("orphans: {e}"));
+                                list.push(crate::api::fmt_pre("orphans: ", &e));
                             }
                         }
                     }
@@ -328,7 +311,7 @@ fn active_guardian(app: AppState) -> AnyView {
                         }
                         Err(e) => {
                             if let Ok(mut list) = eacc.lock() {
-                                list.push(format!("btn-account: {e}"));
+                                list.push(crate::api::fmt_pre("btn-account: ", &e));
                             }
                         }
                     }
@@ -423,13 +406,7 @@ fn active_guardian(app: AppState) -> AnyView {
     );
 
     let body = d::dyn_v_boxed(Box::new(move || match sub.get().as_str() {
-        "rules" => d::el(
-            "stack",
-            vec![
-                super::rule::chart(app, rules_val, audit),
-                rules_tab(app, rules_val),
-            ],
-        ),
+        "rules" => rules_tab(app, rules_val, audit, sub, search, cls_filter),
         "orphans" => orphans_tab(
             app,
             audit,
@@ -464,35 +441,240 @@ fn active_guardian(app: AppState) -> AnyView {
         }
     }));
 
+    let posture_strip = d::dyn_v(move || {
+        let a = audit.get();
+        let has_audit = !a.is_null();
+        let hnr_off = has_audit && a.get("hnr_enforced").and_then(Value::as_bool) == Some(false);
+        let auto_prune = a.get("auto_prune_enabled").and_then(Value::as_bool);
+        let dry_def = a.get("dry_run_default").and_then(Value::as_bool);
+        let total = i_field(&a, &["total_transfers"]).max(0);
+        let protected = i_field(&a, &["protected_hnr_count"]).max(0)
+            + i_field(&a, &["protected_bonus_count"]).max(0)
+            + i_field(&a, &["protected_tag_count"]).max(0)
+            + i_field(&a, &["protected_hardlink_count"]).max(0);
+        let ready = {
+            let elig = i_field(&a, &["eligible_prune_count"]).max(0);
+            let unreg = i_field(&a, &["unregistered_count"]).max(0);
+            if elig + unreg == 0 {
+                collect_proposals(&a).len() as i64
+            } else {
+                elig + unreg
+            }
+        };
+        let ov = orphans_val.get();
+        let ov_items = arr_field(&ov, &["items", "orphans"]);
+        let orphan_cnt = if ov_items.is_empty() {
+            arr_field(&a, &["orphan_files"]).len() as i64
+        } else {
+            ov_items
+                .iter()
+                .filter(|o| {
+                    let st = s_field(o, &["state"]).to_ascii_lowercase();
+                    st == "detected" || st == "staged" || st.is_empty()
+                })
+                .count() as i64
+        };
+
+        let mode_pills = crate::components::dom::el3(
+            "guard-posture-modes",
+            d::badge_icon(
+                if !has_audit {
+                    "info"
+                } else if hnr_off {
+                    "danger"
+                } else {
+                    "ok"
+                },
+                if !has_audit {
+                    "Checking HnR status".into()
+                } else if hnr_off {
+                    "HnR protection off".into()
+                } else {
+                    "HnR protection active".into()
+                },
+                if hnr_off {
+                    IconKind::Alert
+                } else {
+                    IconKind::Shield
+                },
+            ),
+            d::status_badge(
+                if auto_prune == Some(true) {
+                    "warn"
+                } else {
+                    "info"
+                },
+                match auto_prune {
+                    Some(true) => "Auto-prune enabled".into(),
+                    Some(false) => "Manual approval only".into(),
+                    None => "Prune mode unknown".into(),
+                },
+            ),
+            d::status_badge(
+                if dry_def == Some(false) {
+                    "warn"
+                } else {
+                    "info"
+                },
+                match dry_def {
+                    Some(true) => "Preview by default".into(),
+                    Some(false) => "Live mode".into(),
+                    None => "Execution mode unknown".into(),
+                },
+            ),
+        );
+
+        let stat_btn = |label: &'static str,
+                        val: String,
+                        attention: bool,
+                        on_click: Box<dyn Fn()>|
+         -> AnyView {
+            d::btn_kids(
+                if attention {
+                    "guard-stat attention"
+                } else {
+                    "guard-stat"
+                },
+                String::new(),
+                String::new(),
+                on_click,
+                vec![
+                    d::span_t("guard-stat-val num", val),
+                    d::span_t("guard-stat-lbl", label.into()),
+                ],
+            )
+        };
+
+        let val_or_dash = |n: i64| {
+            if has_audit {
+                fmt_grouped_int(n)
+            } else {
+                "—".into()
+            }
+        };
+
+        let stats_row = crate::components::dom::el4(
+            "guard-posture-metrics",
+            stat_btn(
+                "Audited",
+                val_or_dash(total),
+                false,
+                Box::new(move || {
+                    cls_filter.set("all".into());
+                    search.set(String::new());
+                    sub.set("audit".into());
+                }),
+            ),
+            stat_btn(
+                "Protected",
+                val_or_dash(protected),
+                false,
+                Box::new(move || {
+                    cls_filter.set("all".into());
+                    search.set(String::new());
+                    sub.set("audit".into());
+                }),
+            ),
+            stat_btn(
+                "Ready for review",
+                val_or_dash(ready),
+                has_audit && ready > 0,
+                Box::new(move || {
+                    cls_filter.set("eligible".into());
+                    search.set(String::new());
+                    sub.set("audit".into());
+                }),
+            ),
+            stat_btn(
+                "Orphans",
+                if !has_audit && ov_items.is_empty() {
+                    "—".into()
+                } else {
+                    fmt_grouped_int(orphan_cnt)
+                },
+                false,
+                Box::new(move || sub.set("orphans".into())),
+            ),
+        );
+
+        crate::components::dom::el2("guard-posture", mode_pills, stats_row)
+    });
+
+    let safety_alerts = d::dyn_v(move || {
+        let a = audit.get();
+        let mut alerts = Vec::new();
+        if !a.is_null() {
+            if a.get("hnr_enforced").and_then(Value::as_bool) == Some(false) {
+                alerts.push(d::el_role(
+                    "banner danger",
+                    "alert",
+                    String::new(),
+                    false,
+                    vec![
+                        crate::components::dom::span_s("", "Global HnR protection is turned off. No tracker rule is holding transfers until enforcement is re-enabled in config."),
+                        d::btn("btn xs", "Refresh", move || app.trigger_refresh()),
+                    ],
+                ));
+            }
+            let ip_exceeded = b_field(&a, &["fleet_ip_limit_exceeded"]);
+            let ip_warns: Vec<String> = arr_field(&a, &["fleet_ip_warnings"])
+                .iter()
+                .filter_map(Value::as_str)
+                .map(ToString::to_string)
+                .collect();
+            if ip_exceeded || !ip_warns.is_empty() {
+                let msg = if ip_warns.is_empty() {
+                    "Fleet egress IP limit exceeded for one or more private trackers.".into()
+                } else {
+                    crate::api::fmt_pre("Fleet IP warning: ", &ip_warns.join(" · "))
+                };
+                alerts.push(d::el_role(
+                    "banner warn",
+                    "alert",
+                    String::new(),
+                    false,
+                    vec![
+                        d::span_t("sensitive-text", msg),
+                        d::btn("btn xs", "Refresh", move || app.trigger_refresh()),
+                    ],
+                ));
+            }
+            if !complete_audit(&a) {
+                alerts.push(d::el_role(
+                    "banner warn",
+                    "alert",
+                    String::new(),
+                    false,
+                    vec![
+                        crate::components::dom::span_s("", "The last transfer audit was incomplete. Refresh the audit before changing thresholds or approving removals."),
+                        d::btn("btn xs", "Refresh", move || app.trigger_refresh()),
+                    ],
+                ));
+            }
+        }
+        if alerts.is_empty() {
+            d::empty()
+        } else {
+            d::el("stack g-6", alerts)
+        }
+    });
+
     d::el(
         "page-wrap guardian-page",
         vec![
-            d::el(
-                "workspace-heading",
-                vec![
-                    d::el(
-                        "flex wrap",
-                        vec![
-                            d::h2_cls("workspace-title", vec![d::text("Seeding protection")]),
-                            d::dyn_v(move || {
-                                let status = app.module_status("guardian");
-                                d::status_badge(status.badge_tone(), status.label().into())
-                            }),
-                        ],
-                    ),
-                    d::el("ops-action-bar", vec![last_audited, refresh_btn]),
-                ],
-            ),
-            d::el(
-                "ops-header-bar",
-                vec![d::el_role(
+            crate::components::dom::el2("workspace-heading", crate::components::dom::el2("stack g-4", crate::components::dom::el2("flex wrap", d::h2_cls("workspace-title", vec![d::text("Seeding protection")]), d::dyn_v(move || {
+                                        let status = app.module_status("guardian");
+                                        d::status_badge(status.badge_tone(), status.label().into())
+                                    })), crate::components::dom::p_s("workspace-description", "Protects private-tracker seeding obligations, bonus-point permaseeds, and shared library hardlinks before any transfer can be removed.")), crate::components::dom::el2("ops-action-bar", last_audited, refresh_btn)),
+            posture_strip,
+            crate::components::dom::el1("ops-header-bar", d::el_role(
                     "segmented",
                     "tablist",
                     "Guardian sections".to_string(),
                     false,
                     vec![tabs],
-                )],
-            ),
+                )),
+            safety_alerts,
             d::dyn_v_boxed(Box::new(move || {
                 if let Some(err) = load_err.get() {
                     d::el_role(
@@ -564,12 +746,10 @@ fn audit_prune_tab(app: AppState, st: AuditTabState) -> AnyView {
                 cls,
                 vec![
                     d::icon(IconKind::Shield, 24),
-                    d::el(
+                    crate::components::dom::el2(
                         "mw-0 f-1",
-                        vec![
-                            d::h3_t("card-title", title.into()),
-                            d::p_t("workspace-description", message.into()),
-                        ],
+                        d::h3_t("card-title", title.into()),
+                        d::p_t("workspace-description", message.into()),
                     ),
                 ],
             )
@@ -668,45 +848,38 @@ fn audit_prune_tab(app: AppState, st: AuditTabState) -> AnyView {
                     );
                 },
             );
-            d::el(
+            crate::components::dom::el2(
                 "guard-tools",
-                vec![
-                    d::el(
-                        "guard-mode",
-                        vec![
-                            d::dyn_v(move || {
-                                audit.with(|a| {
-                                    let automation = match a
-                                        .get("auto_prune_enabled")
-                                        .and_then(Value::as_bool)
-                                    {
-                                        Some(true) => "Automatic pruning enabled",
-                                        Some(false) => "Automatic pruning off",
-                                        None => "Automatic pruning status unknown",
-                                    };
-                                    let mode =
-                                        match a.get("dry_run_default").and_then(Value::as_bool) {
-                                            Some(true) => "Preview by default",
-                                            Some(false) => "Live mode by default",
-                                            None => "Default policy unknown",
-                                        };
-                                    d::strong_t(crate::api::sbuf!(automation, " · ", mode))
-                                })
-                            }),
-                            d::span_dyn(
-                                "field-hint",
-                                Box::new(move || {
-                                    if inode_scanned.get() {
-                                        "Disk links scanned. Previews leave files untouched.".into()
-                                    } else {
-                                        "Scan for shared files first. Previews leave files untouched.".into()
-                                    }
-                                }),
-                            ),
-                        ],
+                crate::components::dom::el2(
+                    "guard-mode",
+                    d::dyn_v(move || {
+                        audit.with(|a| {
+                            let automation =
+                                match a.get("auto_prune_enabled").and_then(Value::as_bool) {
+                                    Some(true) => "Automatic pruning enabled",
+                                    Some(false) => "Automatic pruning off",
+                                    None => "Automatic pruning status unknown",
+                                };
+                            let mode = match a.get("dry_run_default").and_then(Value::as_bool) {
+                                Some(true) => "Preview by default",
+                                Some(false) => "Live mode by default",
+                                None => "Default policy unknown",
+                            };
+                            d::strong_t(crate::api::sbuf!(automation, " · ", mode))
+                        })
+                    }),
+                    d::span_dyn(
+                        "field-hint",
+                        Box::new(move || {
+                            if inode_scanned.get() {
+                                "1. Disk links scanned → 2. Preview changes (read-only) → 3. Select & approve removals below.".into()
+                            } else {
+                                "1. Scan disk links → 2. Preview changes (read-only) → 3. Select & approve removals below.".into()
+                            }
+                        }),
                     ),
-                    d::el("guard-actions", vec![scan, policy, preview]),
-                ],
+                ),
+                crate::components::dom::el3("guard-actions", scan, policy, preview),
             )
         },
     );
@@ -774,35 +947,31 @@ fn audit_prune_tab(app: AppState, st: AuditTabState) -> AnyView {
             move || dry_run_result.set(None),
         ));
 
-        let head_row = d::el(
+        let head_row = crate::components::dom::el2(
             "row",
-            vec![
-                d::el(
-                    "flex wrap",
-                    vec![
-                        d::strong_t(if would_count > 0 {
-                            crate::api::fmt_wrap("Proposed removals (", &would_count, ")")
-                        } else {
-                            "Preview found no removal candidates".to_string()
-                        }),
-                        d::span_t("badge", crate::api::fmt_suf(&evaluated, " evaluated")),
-                        d::span_t(
-                            "badge",
-                            crate::api::fmt_suf(&skipped_list.len(), " skipped"),
-                        ),
-                        d::span_t("badge", policy_used.into()),
-                    ],
+            crate::components::dom::el4(
+                "flex wrap",
+                d::strong_t(if would_count > 0 {
+                    crate::api::fmt_wrap("Proposed removals (", &would_count, ")")
+                } else {
+                    "Preview found no removal candidates".to_string()
+                }),
+                d::span_t("badge", crate::api::fmt_suf(&evaluated, " evaluated")),
+                d::span_t(
+                    "badge",
+                    crate::api::fmt_suf(&skipped_list.len(), " skipped"),
                 ),
-                d::el("ops-action-bar", action_btns),
-            ],
+                d::span_t("badge", policy_used.into()),
+            ),
+            d::el("ops-action-bar", action_btns),
         );
 
         let items_view = if would_count == 0 {
             d::empty()
         } else if items.is_empty() {
-            d::div_t(
+            crate::components::dom::div_s(
                 "field-hint",
-                "No transfer details returned. Check the audit before proceeding.".to_string(),
+                "No transfer details returned. Check the audit before proceeding.",
             )
         } else {
             let rows: Vec<AnyView> = items
@@ -862,7 +1031,11 @@ fn audit_prune_tab(app: AppState, st: AuditTabState) -> AnyView {
             "region",
             "Dry-run prune preview".to_string(),
             false,
-            vec![d::el("stack f-100p mw-0 g-10", vec![head_row, items_view])],
+            vec![crate::components::dom::el2(
+                "stack f-100p mw-0 g-10",
+                head_row,
+                items_view,
+            )],
         )
     }));
 
@@ -872,7 +1045,15 @@ fn audit_prune_tab(app: AppState, st: AuditTabState) -> AnyView {
         }
         let proposals = audit.with(collect_proposals);
         if proposals.is_empty() {
-            return d::empty();
+            let total = audit.with(|a| i_field(a, &["total_transfers"]).max(0));
+            return crate::components::dom::el2("banner ok", d::icon(IconKind::Shield, 16), d::span_t(
+                        "",
+                        crate::api::fmt_wrap(
+                            "All ",
+                            &fmt_grouped_int(total),
+                            " audited transfers are currently protected — nothing is eligible for removal.",
+                        ),
+                    ));
         }
         let hl_cnt = audit.with(|a| i_field(a, &["protected_hardlink_count"]).max(0));
         let proposal_hashes: Vec<String> = proposals
@@ -1000,26 +1181,10 @@ fn audit_prune_tab(app: AppState, st: AuditTabState) -> AnyView {
         d::section(
             "card guard-candidates",
             vec![
-                d::el(
-                    "card-head",
-                    vec![
-                        d::el(
-                            "",
-                            vec![
-                                d::div_t(
+                crate::components::dom::el2("card-head", crate::components::dom::el2("", d::div_t(
                                     "card-title",
                                     crate::api::fmt_wrap("Review candidates (", &(prop_count), ")"),
-                                ),
-                                d::div_t(
-                                    "card-sub",
-                                    "Select transfers to review. Removal requires a fresh preview and your approval."
-                                        .to_string(),
-                                ),
-                            ],
-                        ),
-                        d::el("ops-action-bar", prop_actions),
-                    ],
-                ),
+                                ), crate::components::dom::div_s("card-sub", "Select transfers to review. Removal requires a fresh preview and your approval.")), d::el("ops-action-bar", prop_actions)),
                 prop_body,
             ],
         )
@@ -1042,69 +1207,67 @@ fn audit_prune_tab(app: AppState, st: AuditTabState) -> AnyView {
         });
 
         // Recent audit activity
-        d::el(
+        crate::components::dom::el2(
             "card guard-history",
-            vec![
-                d::card_head(
-                    "Pruning & Audit Activity Log",
-                    "",
-                    vec![d::span_dyn(
-                        "badge mono",
-                        Box::new(move || crate::api::fmt_suf(&(history.get().len()), " entries")),
-                    )],
-                ),
-                d::dyn_v_boxed(Box::new(move || {
-                    let rows = history.get();
-                    if rows.is_empty() {
-                        return d::empty_state(
-                            "No audit activity recorded yet",
-                            "Dry-run simulations and approved prunes appear here with full reasons.",
-                        );
-                    }
-                    let trs: Vec<AnyView> = rows
-                        .into_iter()
-                        .take(50)
-                        .map(|h| {
-                            let ts_raw = s_field(&h, &["timestamp", "created_at"]);
-                            let (act_tone, act_icon, act_lbl) =
-                                humanize_history_action(s_field(&h, &["action"]));
-                            let ih = s_field(&h, &["info_hash"]).trim().to_string();
-                            let rel_direct = s_field(&h, &["release", "name", "title"])
-                                .trim()
-                                .to_string();
-                            let resolved_name = if !rel_direct.is_empty() {
-                                Some(rel_direct)
-                            } else {
-                                name_by_hash.get(&ih.to_ascii_lowercase()).cloned()
-                            };
-                            let reason = s_field(&h, &["reason", "explanation"]).to_string();
+            d::card_head(
+                "Pruning & Audit Activity Log",
+                "",
+                vec![d::span_dyn(
+                    "badge mono",
+                    Box::new(move || crate::api::fmt_suf(&(history.get().len()), " entries")),
+                )],
+            ),
+            d::dyn_v_boxed(Box::new(move || {
+                let rows = history.get();
+                if rows.is_empty() {
+                    return d::empty_state(
+                        "No audit activity recorded yet",
+                        "Dry-run simulations and approved prunes appear here with full reasons.",
+                    );
+                }
+                let trs: Vec<AnyView> = rows
+                    .into_iter()
+                    .take(50)
+                    .map(|h| {
+                        let ts_raw = s_field(&h, &["timestamp", "created_at"]);
+                        let (act_tone, act_icon, act_lbl) =
+                            humanize_history_action(s_field(&h, &["action"]));
+                        let ih = s_field(&h, &["info_hash"]).trim().to_string();
+                        let rel_direct = s_field(&h, &["release", "name", "title"])
+                            .trim()
+                            .to_string();
+                        let resolved_name = if !rel_direct.is_empty() {
+                            Some(rel_direct)
+                        } else {
+                            name_by_hash.get(&ih.to_ascii_lowercase()).cloned()
+                        };
+                        let reason = s_field(&h, &["reason", "explanation"]).to_string();
 
-                            let rel_cell = match resolved_name {
-                                Some(nm) => super::span_safe_title(app, "sensitive-text", ih, nm),
-                                None => {
-                                    let short = short_hash_label(&ih);
-                                    super::span_safe_title(app, "mono sensitive-text", ih, short)
-                                }
-                            };
+                        let rel_cell = match resolved_name {
+                            Some(nm) => super::span_safe_title(app, "sensitive-text", ih, nm),
+                            None => {
+                                let short = short_hash_label(&ih);
+                                super::span_safe_title(app, "mono sensitive-text", ih, short)
+                            }
+                        };
 
-                            d::tr_cells(vec![
-                                d::td_v("", time_cell(ts_raw)),
-                                d::td_v("", d::badge_icon(act_tone, act_lbl, act_icon)),
-                                d::td_v("", rel_cell),
-                                d::td_t("field-hint sensitive-text", reason),
-                            ])
-                        })
-                        .collect();
-                    d::table_wrap(&["Time", "Action", "Release", "Reason"], "scroll-sm", trs)
-                })),
-            ],
+                        d::tr_cells(vec![
+                            d::td_v("", time_cell(ts_raw)),
+                            d::td_v("", d::badge_icon(act_tone, act_lbl, act_icon)),
+                            d::td_v("", rel_cell),
+                            d::td_t("field-hint sensitive-text", reason),
+                        ])
+                    })
+                    .collect();
+                d::table_wrap(&["Time", "Action", "Release", "Reason"], "scroll-sm", trs)
+            })),
         )
     });
 
     d::el(
         "stack guard-audit",
         vec![
-            d::el("card guard-overview", vec![summary, tools]),
+            crate::components::dom::el2("card guard-overview", summary, tools),
             dry_run_callout,
             proposals_card,
             ledger,
@@ -1134,12 +1297,10 @@ fn audit_summary(a: &Value) -> AnyView {
     };
     let orphans = arr_field(a, &["orphan_files"]).len() as i64;
     let metric = |icon, class, label, number, detail| {
-        d::el(
+        crate::components::dom::el2(
             "guard-metric",
-            vec![
-                d::span_kids(class, vec![d::icon(icon, 20)]),
-                d::kpi_card(label, fmt_grouped_int(number), detail),
-            ],
+            d::span_kids(class, vec![d::icon(icon, 20)]),
+            d::kpi_card(label, fmt_grouped_int(number), detail),
         )
     };
     d::section(
@@ -1218,14 +1379,13 @@ fn audit_ledger(st: AuditTabState) -> AnyView {
     ]
     .into_iter()
     .map(|(key, label)| {
-        view! {
-            <button type="button" class="chip"
-                aria-pressed=move || if cls_filter.get() == key { "true" } else { "false" }
-                on:click=move |_| cls_filter.set(key.into())>
-                {label}
-            </button>
-        }
-        .into_any()
+        d::btn_pressed_dyn(
+            "chip",
+            "",
+            Box::new(move || cls_filter.get() == key),
+            label.to_string(),
+            Box::new(move || cls_filter.set(key.into())),
+        )
     })
     .collect();
 
@@ -1293,32 +1453,28 @@ fn audit_ledger(st: AuditTabState) -> AnyView {
     d::section(
         "card guard-ledger",
         vec![
-            d::h3_t("card-title", "Transfer decisions".into()),
-            d::el(
+            crate::components::dom::h3_s("card-title", "Transfer decisions"),
+            crate::components::dom::el2(
                 "ops-filter-bar",
-                vec![
-                    d::el_role(
-                        "chip-bar",
-                        "group",
-                        "Filter transfers by classification".into(),
-                        false,
-                        filters,
+                d::el_role(
+                    "chip-bar",
+                    "group",
+                    "Filter transfers by classification".into(),
+                    false,
+                    filters,
+                ),
+                crate::components::dom::el2(
+                    "guard-search",
+                    d::icon(IconKind::Search, 16),
+                    d::input_aria(
+                        "search",
+                        "",
+                        "Release, tracker or reason",
+                        "Filter transfers",
+                        search,
+                        None,
                     ),
-                    d::el(
-                        "guard-search",
-                        vec![
-                            d::icon(IconKind::Search, 16),
-                            d::input_aria(
-                                "search",
-                                "",
-                                "Release, tracker or reason",
-                                "Filter transfers",
-                                search,
-                                None,
-                            ),
-                        ],
-                    ),
-                ],
+                ),
             ),
             results,
         ],
@@ -1415,107 +1571,1044 @@ fn audit_cells(entry: &Value) -> Vec<AnyView> {
     ]
 }
 
-fn rules_tab(app: AppState, rules_val: RwSignal<Value>) -> AnyView {
-    let add_open = d::sig_bool(false);
-    let busy = d::sig_bool(false);
-    let auto_dry_out = RwSignal::new(Option::<Value>::None);
-    let auto_running = d::sig_bool(false);
+fn rules_tab(
+    app: AppState,
+    rules_val: RwSignal<Value>,
+    audit: RwSignal<Value>,
+    sub: RwSignal<String>,
+    search: RwSignal<String>,
+    cls_filter: RwSignal<String>,
+) -> AnyView {
+    // Card 1: Tracker Protection Rules state
+    let add_tracker_open = d::sig_bool(false);
+    let editing_tracker_id = d::sig_opt_str();
 
-    // Inline Add Rule form state
-    let rule_kind = d::sig_str("tracker"); // tracker | share_limit
-    let f_domain = d::sig_str("");
-    let f_display_name = d::sig_str("");
-    let f_tag = d::sig_str("");
-    let f_min_seed_hrs = d::sig_str("24");
-    let f_min_ratio = d::sig_str("1.0");
-    let f_max_seed_days = d::sig_str("");
-    let f_max_ratio = d::sig_str("");
-    let f_max_inactive_days = d::sig_str("");
-    let f_delete_policy = d::sig_str("safe_hardlink");
-    let f_priority = d::sig_str("10");
-    let f_enforce_hnr = d::sig_bool(true);
-    let f_protect_bonus = d::sig_bool(true);
-    let f_enabled = d::sig_bool(true);
-
-    // Share-limit specific fields
+    // Card 2: Share Limit Rules state
+    let sl_form_open = d::sig_bool(false);
+    let sl_editing_id = d::sig_opt_str();
+    let sl_base = d::sig_null();
+    let sl_busy = d::sig_bool(false);
     let sl_name = d::sig_str("");
+    let sl_priority = d::sig_str("10");
     let sl_domains = d::sig_str("");
     let sl_inc_cats = d::sig_str("");
     let sl_exc_tags = d::sig_str("");
     let sl_min_seed_mins = d::sig_str("1440");
     let sl_max_seed_mins = d::sig_str("");
+    let sl_max_ratio = d::sig_str("");
     let sl_cleanup = d::sig_bool(false);
     let sl_resume = d::sig_bool(true);
+    let sl_enabled = d::sig_bool(true);
 
-    let reset_form = move || {
-        f_domain.set(String::new());
-        f_display_name.set(String::new());
-        f_tag.set(String::new());
-        f_min_seed_hrs.set("24".to_string());
-        f_min_ratio.set("1.0".to_string());
-        f_max_seed_days.set(String::new());
-        f_max_ratio.set(String::new());
-        f_max_inactive_days.set(String::new());
-        f_delete_policy.set("safe_hardlink".to_string());
-        f_priority.set("10".to_string());
-        f_enforce_hnr.set(true);
-        f_protect_bonus.set(true);
-        f_enabled.set(true);
+    let reset_sl_form = move || {
+        sl_editing_id.set(None);
+        sl_base.set(Value::Null);
         sl_name.set(String::new());
+        sl_priority.set("10".into());
         sl_domains.set(String::new());
         sl_inc_cats.set(String::new());
         sl_exc_tags.set(String::new());
-        sl_min_seed_mins.set("1440".to_string());
+        sl_min_seed_mins.set("1440".into());
         sl_max_seed_mins.set(String::new());
+        sl_max_ratio.set(String::new());
         sl_cleanup.set(false);
         sl_resume.set(true);
+        sl_enabled.set(true);
     };
 
-    let head = d::el(
+    let load_sl_edit = move |r: &Value| {
+        let id = {
+            let s = s_field(r, &["id"]).to_string();
+            if s.is_empty() {
+                s_field(r, &["name"]).to_string()
+            } else {
+                s
+            }
+        };
+        sl_editing_id.set(Some(id));
+        sl_base.set(r.clone());
+        sl_name.set(s_field(r, &["name"]).to_string());
+        sl_priority.set(i_field(r, &["priority"]).to_string());
+        sl_domains.set(join_str_arr(r, "tracker_domains"));
+        sl_inc_cats.set(join_str_arr(r, "include_categories"));
+        sl_exc_tags.set(join_str_arr(r, "exclude_tags"));
+        sl_min_seed_mins.set(i_field(r, &["min_seeding_time_mins"]).max(0).to_string());
+        sl_max_seed_mins.set(
+            r.get("max_seeding_time_mins")
+                .and_then(Value::as_i64)
+                .map(|v| v.to_string())
+                .unwrap_or_default(),
+        );
+        sl_max_ratio.set(
+            r.get("max_ratio")
+                .and_then(Value::as_f64)
+                .map(super::rule::trim_num)
+                .unwrap_or_default(),
+        );
+        sl_cleanup.set(b_field(r, &["cleanup"]));
+        sl_resume.set(b_field(r, &["resume_torrent_after_change"]));
+        sl_enabled.set(b_field(r, &["enabled"]));
+        sl_form_open.set(true);
+    };
+
+    // Card 3: Tag Automation Rules state
+    let auto_dry_out = crate::components::dom::sig_opt_val();
+    let auto_running = d::sig_bool(false);
+    let auto_form_open = d::sig_bool(false);
+    let auto_editing_id = d::sig_opt_str();
+    let auto_base = d::sig_null();
+    let auto_busy = d::sig_bool(false);
+    let au_name = d::sig_str("");
+    let au_kind = d::sig_str("no_hardlinks");
+    let au_priority = d::sig_str("10");
+    let au_inc_cats = d::sig_str("");
+    let au_exc_cats = d::sig_str("");
+    let au_exc_tags = d::sig_str("");
+    let au_tracker_pat = d::sig_str("");
+    let au_add_tag = d::sig_str("");
+    let au_set_cat = d::sig_str("");
+    let au_remove_unmatched = d::sig_bool(true);
+    let au_enabled = d::sig_bool(true);
+
+    let reset_auto_form = move || {
+        auto_editing_id.set(None);
+        auto_base.set(Value::Null);
+        au_name.set(String::new());
+        au_kind.set("no_hardlinks".into());
+        au_priority.set("10".into());
+        au_inc_cats.set(String::new());
+        au_exc_cats.set(String::new());
+        au_exc_tags.set(String::new());
+        au_tracker_pat.set(String::new());
+        au_add_tag.set(String::new());
+        au_set_cat.set(String::new());
+        au_remove_unmatched.set(true);
+        au_enabled.set(true);
+    };
+
+    let load_auto_edit = move |r: &Value| {
+        let id = {
+            let s = s_field(r, &["id"]).to_string();
+            if s.is_empty() {
+                s_field(r, &["name"]).to_string()
+            } else {
+                s
+            }
+        };
+        auto_editing_id.set(Some(id));
+        auto_base.set(r.clone());
+        au_name.set(s_field(r, &["name"]).to_string());
+        let rk = s_field(r, &["rule_kind", "kind"]);
+        au_kind.set(if rk.is_empty() {
+            "no_hardlinks".into()
+        } else {
+            rk.into()
+        });
+        au_priority.set(i_field(r, &["priority"]).to_string());
+        let m = r.get("matcher").cloned().unwrap_or(Value::Null);
+        au_inc_cats.set(join_str_arr(&m, "categories"));
+        au_exc_cats.set(join_str_arr(&m, "exclude_categories"));
+        au_exc_tags.set(join_str_arr(&m, "exclude_tags"));
+        au_tracker_pat.set(s_field(&m, &["tracker_pattern"]).to_string());
+        let act = r.get("action").cloned().unwrap_or(Value::Null);
+        au_add_tag.set(s_field(&act, &["add_tag"]).to_string());
+        au_set_cat.set(s_field(&act, &["set_category"]).to_string());
+        au_remove_unmatched.set(b_field(&act, &["remove_tag_when_unmatched"]));
+        au_enabled.set(b_field(r, &["enabled"]));
+        auto_form_open.set(true);
+    };
+
+    // -----------------------------------------------------------------------
+    // Card 1: Tracker Protection Rules
+    // -----------------------------------------------------------------------
+    let tracker_head = crate::components::dom::el2("card-head", crate::components::dom::el2("", crate::components::dom::el2("flex wrap", crate::components::dom::div_s("card-title", "Tracker Protection Rules"), d::span_dyn(
+                                "badge mono",
+                                Box::new(move || {
+                                    rules_val.with(|raw| {
+                                        split_rule_groups(raw).0.len().to_string()
+                                    })
+                                }),
+                            )), crate::components::dom::div_s("card-sub", "Minimum seed time and ratio requirements, Permaseed retention, and removal policy per tracker")), crate::components::dom::el1("ops-action-bar", super::btn_expanded_kids(
+                    Box::new(|| "btn sm primary"),
+                    Box::new(move || add_tracker_open.get()),
+                    Box::new(move || {
+                        let next = !add_tracker_open.get_untracked();
+                        if next {
+                            editing_tracker_id.set(None);
+                        }
+                        add_tracker_open.set(next);
+                    }),
+                    vec![
+                        d::dyn_v_boxed(Box::new(move || {
+                            d::icon(
+                                if add_tracker_open.get() {
+                                    IconKind::Close
+                                } else {
+                                    IconKind::Plus
+                                },
+                                14,
+                            )
+                        })),
+                        d::span_dyn(
+                            "",
+                            Box::new(move || {
+                                if add_tracker_open.get() {
+                                    "Close Form"
+                                } else {
+                                    "Add Tracker Rule"
+                                }
+                                .into()
+                            }),
+                        ),
+                    ],
+                )));
+
+    let tracker_create_form = d::show_if(
+        move || add_tracker_open.get(),
+        move || {
+            super::rule::tracker_rule_editor(
+                app,
+                rules_val,
+                audit,
+                json!({}),
+                true,
+                Callback::new(move |_| add_tracker_open.set(false)),
+            )
+        },
+    );
+
+    // Key the list solely by sorted rule IDs so background audit/rule refreshes
+    // never unmount an open inline tracker rule editor.
+    let tracker_keys = Memo::new(move |_| {
+        rules_val.with(|raw| {
+            let mut list = split_rule_groups(raw).0;
+            list.sort_by(|a, b| {
+                (!b_field(a, &["enabled"]), i_field(a, &["priority"]))
+                    .cmp(&(!b_field(b, &["enabled"]), i_field(b, &["priority"])))
+                    .then_with(|| {
+                        s_field(a, &["tracker_domain"])
+                            .to_ascii_lowercase()
+                            .cmp(&s_field(b, &["tracker_domain"]).to_ascii_lowercase())
+                    })
+            });
+            list.into_iter()
+                .map(|r| {
+                    let s = s_field(&r, &["id"]).to_string();
+                    if s.is_empty() {
+                        s_field(&r, &["tracker_domain"]).to_string()
+                    } else {
+                        s
+                    }
+                })
+                .collect::<Vec<_>>()
+        })
+    });
+
+    let tracker_list = d::dyn_v(move || {
+        let keys = tracker_keys.get();
+        if keys.is_empty() {
+            return crate::components::dom::el4(
+                "empty-state",
+                d::icon(IconKind::Shield, 22),
+                crate::components::dom::div_s("fw-600 fg-1", "No custom tracker rules configured"),
+                crate::components::dom::div_s(
+                    "field-hint",
+                    "Built-in private tracker defaults apply until you add a custom rule.",
+                ),
+                d::btn("btn sm primary", "Add Tracker Rule", move || {
+                    add_tracker_open.set(true);
+                }),
+            );
+        }
+
+        let cards: Vec<AnyView> = keys
+            .into_iter()
+            .map(|id_key| {
+                let id_edit_check = id_key.clone();
+                let id_edit_btn = id_key.clone();
+                let id_del = id_key.clone();
+                let id_editor = id_key.clone();
+                let id_find_head = id_key.clone();
+                let id_find_sum = id_key.clone();
+                let id_find_cov = id_key.clone();
+                let id_find_ed = id_key.clone();
+
+                let card_head = d::dyn_v(move || {
+                    let Some(r) = rules_val.with(|raw| {
+                        split_rule_groups(raw).0.into_iter().find(|r| {
+                            let s = s_field(r, &["id"]);
+                            if s.is_empty() {
+                                s_field(r, &["tracker_domain"]) == id_find_head
+                            } else {
+                                s == id_find_head
+                            }
+                        })
+                    }) else {
+                        return d::empty();
+                    };
+                    let domain = s_field(&r, &["tracker_domain"]).to_string();
+                    let disp = {
+                        let s = s_field(&r, &["display_name"]);
+                        if s.is_empty() {
+                            domain.clone()
+                        } else {
+                            s.to_string()
+                        }
+                    };
+                    let tag = s_field(&r, &["tracker_tag"]).to_string();
+                    let enabled = b_field(&r, &["enabled"]);
+                    let dom_stats = domain.clone();
+                    let dom_jump = domain.clone();
+                    let stats_total = audit.with(|a| {
+                        super::rule::TrackerAuditStats::from_audit(&dom_stats, a).total
+                    });
+
+                    let mut sub_row = vec![d::span_t("field-hint mono sensitive-text", domain)];
+                    if !tag.is_empty() {
+                        sub_row.push(d::span_t("badge mono sensitive-text", tag));
+                    }
+                    if stats_total > 0 {
+                        sub_row.push(d::span_t(
+                            "badge mono",
+                            crate::api::fmt_suf(&fmt_grouped_int(stats_total as i64), " transfers"),
+                        ));
+                    }
+
+                    let r_toggle = r.clone();
+                    let disp_pause = disp.clone();
+                    let disp_del = disp.clone();
+                    let id_edit_cmp = id_edit_check.clone();
+                    let id_edit_lbl = id_edit_check.clone();
+                    let id_edit_act = id_edit_btn.clone();
+                    let id_del_act = id_del.clone();
+
+                    let mut actions = vec![super::btn_expanded_kids(
+                        Box::new(|| "btn sm"),
+                        Box::new(move || editing_tracker_id.get().as_deref() == Some(id_edit_cmp.as_str())),
+                        Box::new(move || {
+                            let is_open = editing_tracker_id
+                                .get_untracked()
+                                .as_deref()
+                                == Some(id_edit_act.as_str());
+                            if is_open {
+                                editing_tracker_id.set(None);
+                            } else {
+                                add_tracker_open.set(false);
+                                editing_tracker_id.set(Some(id_edit_act.clone()));
+                            }
+                        }),
+                        vec![d::span_dyn(
+                            "",
+                            Box::new(move || {
+                                if editing_tracker_id.get().as_deref() == Some(id_edit_lbl.as_str()) {
+                                    "Close"
+                                } else {
+                                    "Edit"
+                                }
+                                .into()
+                            }),
+                        )],
+                    )];
+                    if stats_total > 0 {
+                        actions.push(d::btn(
+                            "btn sm ghost",
+                            "View transfers",
+                            Box::new(move || {
+                                cls_filter.set("all".into());
+                                search.set(dom_jump.clone());
+                                sub.set("audit".into());
+                            }),
+                        ));
+                    }
+                    actions.push(d::btn(
+                        "btn sm",
+                        if enabled { "Pause" } else { "Enable" },
+                        Box::new(move || {
+                            let mut updated = r_toggle.clone();
+                            if let Some(obj) = updated.as_object_mut() {
+                                obj.insert("enabled".into(), json!(!enabled));
+                                obj.remove("updated_at");
+                            }
+                            if enabled {
+                                app.danger_confirm.set(Some(DangerConfirmReq {
+                                    title: "Pause Tracker Rule?".into(),
+                                    subtitle: disp_pause.clone(),
+                                    blast_summary: "Disables active HnR and Permaseed protection for matching transfers until re-enabled.".into(),
+                                    confirm_label: "Pause Rule".into(),
+                                    ack_label: Some("I understand matching transfers will lose this rule's protection.".into()),
+                                    endpoint: super::rule::RULES_ENDPOINT.into(),
+                                    method: "POST".into(),
+                                    payload: updated,
+                                    on_done_msg: "Rule paused".into(),
+                                }));
+                                return;
+                            }
+                            let sent = updated.clone();
+                            spawn_req_cb(
+                                app,
+                                "POST",
+                                super::rule::RULES_ENDPOINT.into(),
+                                Some(updated),
+                                None,
+                                "Failed to enable rule",
+                                Box::new(move |_| {
+                                    let _ = rules_val.try_update(|all| super::rule::put(all, &sent));
+                                    app.toast("ok", "Rule enabled");
+                                    app.trigger_refresh();
+                                }),
+                            );
+                        }),
+                    ));
+                    actions.push(d::btn(
+                        "btn sm danger",
+                        "Delete",
+                        Box::new(move || {
+                            app.confirm_delete(
+                                "Delete Tracker Rule?",
+                                disp_del.clone(),
+                                "Deletes this tracker rule. Matching transfers will revert to lower-priority or built-in defaults.".into(),
+                                "Delete Rule",
+                                crate::api::fmt_pre(
+                                    "/api/v1/guardian/rules/tracker/",
+                                    &url_encode(&id_del_act),
+                                ),
+                                "Tracker rule deleted",
+                            );
+                        }),
+                    ));
+
+                    crate::components::dom::el2("guard-rule-head", crate::components::dom::el2("stack g-4 mw-0", crate::components::dom::el2("flex wrap", d::strong_cls("guard-rule-name sensitive-text", disp), d::badge_icon(
+                                                if enabled { "ok" } else { "info" },
+                                                if enabled { "Enabled".into() } else { "Paused".into() },
+                                                if enabled { IconKind::Check } else { IconKind::Pause },
+                                            )), d::el("flex wrap g-6", sub_row)), d::el("ops-action-bar", actions))
+                });
+
+                let summary_grid = d::dyn_v(move || {
+                    let Some(r) = rules_val.with(|raw| {
+                        split_rule_groups(raw).0.into_iter().find(|r| {
+                            let s = s_field(r, &["id"]);
+                            if s.is_empty() {
+                                s_field(r, &["tracker_domain"]) == id_find_sum
+                            } else {
+                                s == id_find_sum
+                            }
+                        })
+                    }) else {
+                        return d::empty();
+                    };
+                    let domain = s_field(&r, &["tracker_domain"]);
+                    let (min_main, min_sub) = super::rule::format_min_goal(
+                        domain,
+                        f_field(&r, &["min_seed_hours"]),
+                        f_field(&r, &["min_ratio"]),
+                        b_field(&r, &["enforce_hnr"]),
+                    );
+                    let (after_main, after_sub) = super::rule::format_after_min(
+                        b_field(&r, &["protect_bonus_points"]),
+                        r.get("max_seed_days").and_then(Value::as_f64),
+                        r.get("max_ratio").and_then(Value::as_f64),
+                        r.get("max_inactive_days").and_then(Value::as_f64),
+                    );
+                    let del_pol = humanize_delete_policy(s_field(&r, &["delete_policy"]));
+                    let del_sub = match s_field(&r, &["delete_policy"]).trim().to_ascii_lowercase().as_str() {
+                        "torrent_only" => "Keeps all disk files",
+                        _ => "Preserves shared library files",
+                    };
+                    let prio = i_field(&r, &["priority"]);
+                    crate::components::dom::el3("guard-rule-summary", crate::components::dom::el3("guard-rule-fact", crate::components::dom::span_s("field-label", "Minimum obligation"), d::strong_t(min_main), d::span_t("field-hint", min_sub)), crate::components::dom::el3("guard-rule-fact", crate::components::dom::span_s("field-label", "After minimum"), d::strong_t(after_main), d::span_t("field-hint", after_sub)), crate::components::dom::el3("guard-rule-fact", crate::components::dom::span_s("field-label", "Removal safety"), d::strong_t(del_pol.into()), d::span_t(
+                                        "field-hint",
+                                        crate::api::sbuf!(del_sub, " · Priority ", prio),
+                                    )))
+                });
+
+                let coverage = d::dyn_v(move || {
+                    let Some(r) = rules_val.with(|raw| {
+                        split_rule_groups(raw).0.into_iter().find(|r| {
+                            let s = s_field(r, &["id"]);
+                            if s.is_empty() {
+                                s_field(r, &["tracker_domain"]) == id_find_cov
+                            } else {
+                                s == id_find_cov
+                            }
+                        })
+                    }) else {
+                        return d::empty();
+                    };
+                    let domain = s_field(&r, &["tracker_domain"]);
+                    let stats = audit.with(|a| super::rule::TrackerAuditStats::from_audit(domain, a));
+                    if stats.total == 0 {
+                        return d::empty();
+                    }
+                    let enabled = b_field(&r, &["enabled"]);
+                    let enforce = b_field(&r, &["enforce_hnr"]);
+                    let permaseed = b_field(&r, &["protect_bonus_points"]);
+                    let owing = stats.owing_count(
+                        f_field(&r, &["min_seed_hours"]),
+                        f_field(&r, &["min_ratio"]),
+                    );
+                    let met = stats.total.saturating_sub(owing);
+                    let held_pct = (owing as f64 / stats.total as f64) * 100.0;
+                    let met_pct = 100.0 - held_pct;
+                    let legend = if !stats.hnr_enforced {
+                        "Global HnR protection is off".into()
+                    } else if !enabled {
+                        crate::api::fmt_wrap(
+                            "Rule is paused — ",
+                            &fmt_grouped_int(stats.total as i64),
+                            " transfers not protected by this rule",
+                        )
+                    } else if !enforce {
+                        crate::api::sbuf!(
+                            fmt_grouped_int(stats.total as i64),
+                            " audited transfers · HnR floor disabled",
+                            if permaseed { " (kept by Permaseed)" } else { "" }
+                        )
+                    } else {
+                        crate::api::sbuf!(
+                            fmt_grouped_int(owing as i64),
+                            " under minimum · ",
+                            fmt_grouped_int(met as i64),
+                            " met minimum (",
+                            if permaseed {
+                                "kept by Permaseed"
+                            } else {
+                                "eligible for review"
+                            },
+                            ")"
+                        )
+                    };
+                    let held_pct_css = crate::api::fmt_suf(&fmt_fixed2(held_pct), "%");
+                    let met_pct_css = crate::api::fmt_suf(&fmt_fixed2(met_pct), "%");
+                    view! {
+                        <div class="guard-coverage">
+                            <div class="guard-coverage-track" aria-hidden="true">
+                                <div class="guard-coverage-held" style:--pct=held_pct_css></div>
+                                <div class="guard-coverage-met" style:--pct=met_pct_css></div>
+                            </div>
+                            <div class="guard-coverage-legend num">{legend}</div>
+                        </div>
+                    }
+                    .into_any()
+                });
+
+                let editor_slot = d::show_if(
+                    move || editing_tracker_id.get().as_deref() == Some(id_editor.as_str()),
+                    move || {
+                        let initial = rules_val
+                            .with_untracked(|raw| {
+                                split_rule_groups(raw).0.into_iter().find(|r| {
+                                    let s = s_field(r, &["id"]);
+                                    if s.is_empty() {
+                                        s_field(r, &["tracker_domain"]) == id_find_ed
+                                    } else {
+                                        s == id_find_ed
+                                    }
+                                })
+                            })
+                            .unwrap_or(Value::Null);
+                        super::rule::tracker_rule_editor(
+                            app,
+                            rules_val,
+                            audit,
+                            initial,
+                            false,
+                            Callback::new(move |_| editing_tracker_id.set(None)),
+                        )
+                    },
+                );
+
+                crate::components::dom::el4("guard-rule-card", card_head, summary_grid, coverage, editor_slot)
+            })
+            .collect();
+
+        d::el("guard-rule-list", cards)
+    });
+
+    let tracker_card =
+        crate::components::dom::el3("card", tracker_head, tracker_create_form, tracker_list);
+
+    // -----------------------------------------------------------------------
+    // Card 2: Share Limit Rules
+    // -----------------------------------------------------------------------
+    let sl_head = crate::components::dom::el2(
         "card-head",
-        vec![
-            d::el(
-                "",
+        crate::components::dom::el2(
+            "",
+            crate::components::dom::el2(
+                "flex wrap",
+                crate::components::dom::div_s("card-title", "Share Limit Rules"),
+                d::span_dyn(
+                    "badge mono",
+                    Box::new(move || {
+                        rules_val.with(|raw| split_rule_groups(raw).1.len().to_string())
+                    }),
+                ),
+            ),
+            crate::components::dom::div_s(
+                "card-sub",
+                "Optional category, tag, or tracker caps that override default share limits.",
+            ),
+        ),
+        crate::components::dom::el1(
+            "ops-action-bar",
+            super::btn_expanded_kids(
+                Box::new(|| "btn sm primary"),
+                Box::new(move || sl_form_open.get()),
+                Box::new(move || {
+                    if sl_form_open.get_untracked() {
+                        reset_sl_form();
+                        sl_form_open.set(false);
+                    } else {
+                        reset_sl_form();
+                        sl_form_open.set(true);
+                    }
+                }),
                 vec![
-                    d::div_t("card-title", "All rules".to_string()),
-                    d::div_t(
-                        "card-sub",
-                        "How long each tracker's transfers stay, and when cleanup may remove them"
-                            .to_string(),
+                    d::dyn_v_boxed(Box::new(move || {
+                        d::icon(
+                            if sl_form_open.get() {
+                                IconKind::Close
+                            } else {
+                                IconKind::Plus
+                            },
+                            14,
+                        )
+                    })),
+                    d::span_dyn(
+                        "",
+                        Box::new(move || {
+                            if sl_form_open.get() {
+                                "Close Form"
+                            } else {
+                                "Add Share Limit Rule"
+                            }
+                            .into()
+                        }),
                     ),
                 ],
             ),
+        ),
+    );
+
+    let sl_form = d::show_if(
+        move || sl_form_open.get(),
+        move || {
+            let is_edit = sl_editing_id.get().is_some();
+            let name_field = if is_edit {
+                super::rule::locked_rule_field(
+                    "Rule Name",
+                    sl_name,
+                    "Locked because share limit rules are keyed by name.",
+                )
+            } else {
+                d::field_input_ty("Rule Name *", "text", "e.g. Public Trackers Cap", sl_name)
+            };
             d::el(
-                "ops-action-bar",
+                "guard-rule-editor stack",
                 vec![
-                    d::btn_busy_lbl(
+                    d::strong_cls(
+                        "fs-sm",
+                        if is_edit {
+                            "Edit Share Limit Rule"
+                        } else {
+                            "Add Share Limit Rule"
+                        }
+                        .into(),
+                    ),
+                    crate::components::dom::el2(
+                        "two-col",
+                        name_field,
+                        d::num_field("Priority (lower runs first)", "0", "1", "10", sl_priority),
+                    ),
+                    crate::components::dom::el3(
+                        "three-col",
+                        d::field_input_ty(
+                            "Tracker Domains (comma-separated)",
+                            "text",
+                            "e.g. tracker.example.org",
+                            sl_domains,
+                        ),
+                        d::field_input_ty(
+                            "Include Categories (comma-separated)",
+                            "text",
+                            "e.g. tv, movies",
+                            sl_inc_cats,
+                        ),
+                        d::field_input_ty(
+                            "Exclude Tags (comma-separated)",
+                            "text",
+                            "e.g. keep, permaseed",
+                            sl_exc_tags,
+                        ),
+                    ),
+                    crate::components::dom::el3(
+                        "three-col",
+                        d::num_field("Min Seed Minutes", "0", "1", "1440", sl_min_seed_mins),
+                        d::num_field(
+                            "Max Seed Minutes (optional)",
+                            "0",
+                            "1",
+                            "e.g. 20160",
+                            sl_max_seed_mins,
+                        ),
+                        d::num_field("Max Ratio (optional)", "0", "0.1", "e.g. 2.0", sl_max_ratio),
+                    ),
+                    crate::components::dom::el3(
+                        "flex wrap g-14",
+                        d::checkbox_row("check-row", "Eligible for Cleanup When Met", sl_cleanup),
+                        d::checkbox_row("check-row", "Resume Torrent After Change", sl_resume),
+                        d::checkbox_row("check-row", "Enabled", sl_enabled),
+                    ),
+                    crate::components::dom::el2(
+                        "guard-editor-foot",
+                        crate::components::dom::el0(""),
+                        crate::components::dom::el2(
+                            "ops-action-bar",
+                            d::btn_busy_lbl(
+                                "btn primary",
+                                if is_edit {
+                                    "Save Share Limit Rule"
+                                } else {
+                                    "Create Share Limit Rule"
+                                },
+                                "Saving…",
+                                Box::new(move || sl_busy.get()),
+                                Box::new(move || {
+                                    let name = sl_name.get_untracked().trim().to_string();
+                                    if name.is_empty() {
+                                        app.toast("warn", "Enter a share limit rule name");
+                                        return;
+                                    }
+                                    let prio = match super::parse_req_i64(
+                                        &sl_priority.get_untracked(),
+                                        "Priority",
+                                        Some(0),
+                                        Some(10_000),
+                                    ) {
+                                        Ok(v) => v as i32,
+                                        Err(msg) => {
+                                            app.toast("warn", msg);
+                                            return;
+                                        }
+                                    };
+                                    let min_mins = match super::parse_req_i64(
+                                        &sl_min_seed_mins.get_untracked(),
+                                        "Min Seed Minutes",
+                                        Some(0),
+                                        None,
+                                    ) {
+                                        Ok(v) => v,
+                                        Err(msg) => {
+                                            app.toast("warn", msg);
+                                            return;
+                                        }
+                                    };
+                                    let max_mins: Option<i64> = match super::parse_opt_u64(
+                                        &sl_max_seed_mins.get_untracked(),
+                                        "Max Seed Minutes",
+                                        true,
+                                    ) {
+                                        Ok(v) => v.map(|n| n as i64),
+                                        Err(msg) => {
+                                            app.toast("warn", msg);
+                                            return;
+                                        }
+                                    };
+                                    let max_r = match parse_opt_non_neg_f64(
+                                        &sl_max_ratio.get_untracked(),
+                                    ) {
+                                        Ok(v) => v,
+                                        Err(msg) => {
+                                            app.toast("warn", msg);
+                                            return;
+                                        }
+                                    };
+                                    let mut body = {
+                                        let b = sl_base.get_untracked();
+                                        if b.is_object() {
+                                            b
+                                        } else {
+                                            json!({})
+                                        }
+                                    };
+                                    if let Some(obj) = body.as_object_mut() {
+                                        obj.insert(
+                                            "id".into(),
+                                            json!(sl_editing_id
+                                                .get_untracked()
+                                                .unwrap_or_default()),
+                                        );
+                                        obj.insert("name".into(), json!(name));
+                                        obj.insert("priority".into(), json!(prio));
+                                        obj.insert(
+                                            "enabled".into(),
+                                            json!(sl_enabled.get_untracked()),
+                                        );
+                                        obj.insert(
+                                            "include_categories".into(),
+                                            json!(split_csv(&sl_inc_cats.get_untracked())),
+                                        );
+                                        obj.entry("exclude_categories".into())
+                                            .or_insert_with(|| json!([]));
+                                        obj.entry("include_all_tags".into())
+                                            .or_insert_with(|| json!([]));
+                                        obj.entry("include_any_tags".into())
+                                            .or_insert_with(|| json!([]));
+                                        obj.insert(
+                                            "exclude_tags".into(),
+                                            json!(split_csv(&sl_exc_tags.get_untracked())),
+                                        );
+                                        obj.insert(
+                                            "tracker_domains".into(),
+                                            json!(split_csv(&sl_domains.get_untracked())),
+                                        );
+                                        obj.insert("max_ratio".into(), json!(max_r));
+                                        obj.insert("max_seeding_time_mins".into(), json!(max_mins));
+                                        obj.entry("max_inactive_time_mins".into())
+                                            .or_insert(Value::Null);
+                                        obj.insert("min_seeding_time_mins".into(), json!(min_mins));
+                                        obj.entry("limit_upload_speed_kib".into())
+                                            .or_insert(Value::Null);
+                                        obj.insert(
+                                            "cleanup".into(),
+                                            json!(sl_cleanup.get_untracked()),
+                                        );
+                                        obj.insert("delete_hardlinked".into(), json!(false));
+                                        obj.insert(
+                                            "resume_torrent_after_change".into(),
+                                            json!(sl_resume.get_untracked()),
+                                        );
+                                        obj.entry("add_group_to_tag".into())
+                                            .or_insert_with(|| json!(false));
+                                        obj.remove("updated_at");
+                                    }
+                                    spawn_req_cb(
+                                        app,
+                                        "POST",
+                                        "/api/v1/guardian/rules/share_limit".into(),
+                                        Some(body),
+                                        Some(sl_busy),
+                                        "Failed to save share limit rule",
+                                        Box::new(move |_| {
+                                            reset_sl_form();
+                                            let _ = sl_form_open.try_set(false);
+                                            app.toast("ok", "Share limit rule saved");
+                                            app.trigger_refresh();
+                                        }),
+                                    );
+                                }),
+                            ),
+                            d::btn(
+                                "btn ghost",
+                                "Cancel",
+                                Box::new(move || {
+                                    reset_sl_form();
+                                    sl_form_open.set(false);
+                                }),
+                            ),
+                        ),
+                    ),
+                ],
+            )
+        },
+    );
+
+    let sl_table = d::dyn_v(move || {
+        let share_rules = rules_val.with(|raw| split_rule_groups(raw).1);
+        if share_rules.is_empty() {
+            return crate::components::dom::div_s(
+                "field-hint",
+                "No share limit rules configured. Tracker rules and defaults apply.",
+            );
+        }
+        let rows: Vec<AnyView> = share_rules
+            .into_iter()
+            .map(|r| {
+                let id = {
+                    let s = s_field(&r, &["id"]).to_string();
+                    if s.is_empty() {
+                        s_field(&r, &["name"]).to_string()
+                    } else {
+                        s
+                    }
+                };
+                let name = s_field(&r, &["name"]).to_string();
+                let doms = join_str_arr(&r, "tracker_domains");
+                let cats = join_str_arr(&r, "include_categories");
+                let scope = match (doms.is_empty(), cats.is_empty()) {
+                    (false, false) => crate::api::sbuf!(doms, " · ", cats),
+                    (false, true) => doms,
+                    (true, false) => crate::api::fmt_pre("Categories: ", &cats),
+                    (true, true) => "All transfers".into(),
+                };
+                let min_m = i_field(&r, &["min_seeding_time_mins"]).max(0) as f64 / 60.0;
+                let max_m = r.get("max_seeding_time_mins").and_then(Value::as_i64);
+                let max_r = r.get("max_ratio").and_then(Value::as_f64);
+                let lim_str = crate::api::sbuf!(
+                    format_seed_hours(min_m),
+                    " min",
+                    max_m
+                        .map(|m| crate::api::fmt_wrap(
+                            " / ",
+                            &format_seed_hours(m as f64 / 60.0),
+                            " max"
+                        ))
+                        .unwrap_or_default(),
+                    max_r
+                        .map(|mr| crate::api::fmt_pre(" / Ratio ", &fmt_fixed2(mr)))
+                        .unwrap_or_default()
+                );
+                let cleanup = b_field(&r, &["cleanup"]);
+                let enabled = b_field(&r, &["enabled"]);
+                let r_edit = r.clone();
+                let r_toggle = r.clone();
+                let name_del = name.clone();
+                let id_del = id;
+
+                d::tr_cells(vec![
+                    d::td_v("", d::strong_cls("sensitive-text", name)),
+                    d::td_t("field-hint sensitive-text", scope),
+                    d::td_t("mono", lim_str),
+                    d::td_v(
+                        "",
+                        d::status_badge(
+                            if cleanup { "warn" } else { "info" },
+                            if cleanup {
+                                "Cleanup Enabled".into()
+                            } else {
+                                "Tag / Limit Only".into()
+                            },
+                        ),
+                    ),
+                    d::td_v(
+                        "",
+                        d::status_badge(
+                            if enabled { "ok" } else { "info" },
+                            if enabled {
+                                "Enabled".into()
+                            } else {
+                                "Paused".into()
+                            },
+                        ),
+                    ),
+                    d::td_v(
+                        "",
+                        crate::components::dom::el3("flex wrap g-4", d::btn(
+                                    "btn xs",
+                                    "Edit",
+                                    Box::new(move || load_sl_edit(&r_edit)),
+                                ), d::btn(
+                                    "btn xs",
+                                    if enabled { "Pause" } else { "Enable" },
+                                    Box::new(move || {
+                                        let mut updated = r_toggle.clone();
+                                        if let Some(obj) = updated.as_object_mut() {
+                                            obj.insert("enabled".into(), json!(!enabled));
+                                            obj.remove("updated_at");
+                                        }
+                                        spawn_req_cb(
+                                            app,
+                                            "POST",
+                                            "/api/v1/guardian/rules/share_limit".into(),
+                                            Some(updated),
+                                            None,
+                                            "Failed to update share limit rule",
+                                            Box::new(move |_| {
+                                                app.toast(
+                                                    "ok",
+                                                    if enabled {
+                                                        "Share limit rule paused"
+                                                    } else {
+                                                        "Share limit rule enabled"
+                                                    },
+                                                );
+                                                app.trigger_refresh();
+                                            }),
+                                        );
+                                    }),
+                                ), d::btn(
+                                    "btn xs danger",
+                                    "Delete",
+                                    Box::new(move || {
+                                        app.confirm_delete(
+                                            "Delete Share Limit Rule?",
+                                            name_del.clone(),
+                                            "Deletes this share limit rule and stops enforcing its ratio and seed-time cleanup limits.".into(),
+                                            "Delete Rule",
+                                            crate::api::fmt_pre(
+                                                "/api/v1/guardian/rules/share_limit/",
+                                                &url_encode(&id_del),
+                                            ),
+                                            "Share limit rule deleted",
+                                        );
+                                    }),
+                                )),
+                    ),
+                ])
+            })
+            .collect();
+        d::table_wrap(
+            &[
+                "Rule",
+                "Scope",
+                "Seed / Ratio Limits",
+                "Cleanup",
+                "Status",
+                "Actions",
+            ],
+            "guard-simple-table",
+            rows,
+        )
+    });
+
+    let share_card = crate::components::dom::el3("card", sl_head, sl_form, sl_table);
+
+    // -----------------------------------------------------------------------
+    // Card 3: Tag Automation Rules
+    // -----------------------------------------------------------------------
+    let auto_head = crate::components::dom::el2("card-head", crate::components::dom::el2("", crate::components::dom::el2("flex wrap", crate::components::dom::div_s("card-title", "Tag Automation Rules"), d::span_dyn(
+                                "badge mono",
+                                Box::new(move || {
+                                    rules_val.with(|raw| {
+                                        split_rule_groups(raw).2.len().to_string()
+                                    })
+                                }),
+                            )), crate::components::dom::div_s("card-sub", "Automatically tag or categorize transfers — for example, marking unlinked files noHL.")), crate::components::dom::el2("ops-action-bar", d::btn_busy_lbl(
                         "btn sm",
                         "Preview Tag Automation",
-                        "Evaluating...",
+                        "Evaluating…",
                         Box::new(move || auto_running.get()),
                         Box::new(move || {
                             spawn_req_cb(
                                 app,
                                 "POST",
-                                "/api/v1/guardian/automation/run".to_string(),
+                                "/api/v1/guardian/automation/run".into(),
                                 Some(json!({ "dry_run": true })),
                                 Some(auto_running),
                                 "Automation dry-run failed",
                                 Box::new(move |v| {
                                     let _ = auto_dry_out.try_set(Some(v));
-                                    app.toast("ok", "Automation dry-run evaluation complete");
+                                    app.toast("ok", "Tag automation preview complete");
                                 }),
                             );
                         }),
-                    ),
-                    super::btn_expanded_kids(
+                    ), super::btn_expanded_kids(
                         Box::new(|| "btn sm primary"),
-                        Box::new(move || add_open.get()),
-                        Box::new(move || add_open.update(|v| *v = !*v)),
+                        Box::new(move || auto_form_open.get()),
+                        Box::new(move || {
+                            if auto_form_open.get_untracked() {
+                                reset_auto_form();
+                                auto_form_open.set(false);
+                            } else {
+                                reset_auto_form();
+                                auto_form_open.set(true);
+                            }
+                        }),
                         vec![
                             d::dyn_v_boxed(Box::new(move || {
                                 d::icon(
-                                    if add_open.get() {
+                                    if auto_form_open.get() {
                                         IconKind::Close
                                     } else {
                                         IconKind::Plus
@@ -1526,913 +2619,440 @@ fn rules_tab(app: AppState, rules_val: RwSignal<Value>) -> AnyView {
                             d::span_dyn(
                                 "",
                                 Box::new(move || {
-                                    if add_open.get() {
+                                    if auto_form_open.get() {
                                         "Close Form"
                                     } else {
-                                        "Add Rule"
+                                        "Add Tag Rule"
                                     }
-                                    .to_string()
+                                    .into()
                                 }),
                             ),
                         ],
-                    ),
-                ],
-            ),
-        ],
-    );
+                    )));
 
     let auto_dry_callout = d::dyn_v_boxed(Box::new(move || {
         let Some(rep) = auto_dry_out.get() else {
             return d::empty();
         };
         let evaluated = i_field(&rep, &["evaluated", "transfers_evaluated"]).max(0);
-        let diffs = arr_field(&rep, &["diffs", "changes", "updates"]).len();
-        d::el(
-            "ops-callout info",
-            vec![
-                d::el(
-                    "flex wrap",
-                    vec![
-                        d::strong_t("Tag Automation Dry-Run:".to_string()),
-                        d::span_t(
-                            "badge mono",
-                            crate::api::fmt_pre("Evaluated: ", &(evaluated)),
-                        ),
-                        d::span_t(
-                            "badge accent mono",
-                            crate::api::fmt_pre("Planned updates: ", &(diffs)),
-                        ),
-                    ],
-                ),
-                d::btn_icon("btn xs ghost", IconKind::Close, 13, "Dismiss", move || {
-                    auto_dry_out.set(None);
-                }),
-            ],
-        )
-    }));
+        let added = i_field(&rep, &["tags_added"]).max(0);
+        let removed = i_field(&rep, &["tags_removed"]).max(0);
+        let cats = i_field(&rep, &["categories_updated"]).max(0);
+        let diffs = arr_field(&rep, &["diffs", "changes", "updates"]).to_vec();
+        let diff_count = diffs.len();
 
-    let add_form = d::show_if_boxed(
-        Box::new(move || add_open.get()),
-        Box::new(move || {
-            let form_fields = d::dyn_v_boxed(Box::new(move || {
-                if rule_kind.get() == "tracker" {
-                    d::el(
-                        "stack",
-                        vec![
-                            d::el(
-                                "two-col",
-                                vec![
-                                    d::field_input_ty(
-                                        "Tracker Domain *",
-                                        "text",
-                                        "broadcasthe.net",
-                                        f_domain,
-                                    ),
-                                    d::field_input_ty(
-                                        "Display Name",
-                                        "text",
-                                        "BTN (defaults to domain)",
-                                        f_display_name,
-                                    ),
-                                ],
-                            ),
-                            d::el(
-                                "three-col",
-                                vec![
-                                    d::num_field("Min Seed Hours", "0", "0.5", "", f_min_seed_hrs),
-                                    d::num_field("Min Ratio", "0", "0.1", "", f_min_ratio),
-                                    d::field_select(
-                                        "Delete Policy",
-                                        f_delete_policy,
-                                        &[
-                                            (
-                                                "safe_hardlink",
-                                                "Safe Hardlink — preserve shared links",
-                                            ),
-                                            (
-                                                "torrent_only",
-                                                "Torrent Entry Only — keep disk files",
-                                            ),
-                                        ],
-                                    ),
-                                ],
-                            ),
-                            d::el(
-                                "three-col",
-                                vec![
-                                    d::num_field(
-                                        "Max Seed Days (optional)",
-                                        "0",
-                                        "0.5",
-                                        "e.g. 30",
-                                        f_max_seed_days,
-                                    ),
-                                    d::num_field(
-                                        "Max Ratio (optional)",
-                                        "0",
-                                        "0.1",
-                                        "e.g. 4.0",
-                                        f_max_ratio,
-                                    ),
-                                    d::num_field(
-                                        "Max Inactive Days (optional)",
-                                        "0",
-                                        "1",
-                                        "e.g. 14",
-                                        f_max_inactive_days,
-                                    ),
-                                ],
-                            ),
-                            d::el(
-                                "two-col",
-                                vec![
-                                    d::field_input_ty(
-                                        "Tracker Tag (optional)",
-                                        "text",
-                                        "e.g. btn",
-                                        f_tag,
-                                    ),
-                                    d::num_field(
-                                        "Priority (lower runs first)",
-                                        "",
-                                        "1",
-                                        "",
-                                        f_priority,
-                                    ),
-                                ],
-                            ),
-                            d::el(
-                                "flex wrap g-14",
-                                vec![
-                                    d::checkbox_row("check-row", "Enforce HnR", f_enforce_hnr),
-                                    d::checkbox_row(
-                                        "check-row",
-                                        "Protect Bonus Points (Permaseed)",
-                                        f_protect_bonus,
-                                    ),
-                                    d::checkbox_row("check-row", "Enabled", f_enabled),
-                                ],
-                            ),
-                            d::el(
-                                "ops-action-bar",
-                                vec![
-                                    d::btn_busy_lbl(
-                                        "btn sm primary",
-                                        "Save Tracker Rule",
-                                        "Saving...",
-                                        Box::new(move || busy.get()),
-                                        Box::new(move || {
-                                            let domain = f_domain
-                                                .get_untracked()
-                                                .trim()
-                                                .to_ascii_lowercase();
-                                            if domain.is_empty() {
-                                                app.toast(
-                                                    "warn",
-                                                    "Enter a tracker domain (e.g. broadcasthe.net)",
-                                                );
-                                                return;
-                                            }
-                                            let disp = {
-                                                let d = f_display_name
-                                                    .get_untracked()
-                                                    .trim()
-                                                    .to_string();
-                                                if d.is_empty() {
-                                                    domain.clone()
-                                                } else {
-                                                    d
-                                                }
-                                            };
-                                            let min_h = match parse_non_neg_f64(
-                                                &f_min_seed_hrs.get_untracked(),
-                                                24.0,
-                                            ) {
-                                                Ok(v) => v,
-                                                Err(msg) => {
-                                                    app.toast("warn", msg);
-                                                    return;
-                                                }
-                                            };
-                                            let min_r = match parse_non_neg_f64(
-                                                &f_min_ratio.get_untracked(),
-                                                1.0,
-                                            ) {
-                                                Ok(v) => v,
-                                                Err(msg) => {
-                                                    app.toast("warn", msg);
-                                                    return;
-                                                }
-                                            };
-                                            let max_sd = match parse_opt_non_neg_f64(
-                                                &f_max_seed_days.get_untracked(),
-                                            ) {
-                                                Ok(v) => v,
-                                                Err(msg) => {
-                                                    app.toast("warn", msg);
-                                                    return;
-                                                }
-                                            };
-                                            let max_r = match parse_opt_non_neg_f64(
-                                                &f_max_ratio.get_untracked(),
-                                            ) {
-                                                Ok(v) => v,
-                                                Err(msg) => {
-                                                    app.toast("warn", msg);
-                                                    return;
-                                                }
-                                            };
-                                            let max_inact = match parse_opt_non_neg_f64(
-                                                &f_max_inactive_days.get_untracked(),
-                                            ) {
-                                                Ok(v) => v,
-                                                Err(msg) => {
-                                                    app.toast("warn", msg);
-                                                    return;
-                                                }
-                                            };
-                                            let prio = match super::parse_req_i64(
-                                                &f_priority.get_untracked(),
-                                                "Priority",
-                                                Some(0),
-                                                Some(10000),
-                                            ) {
-                                                Ok(v) => v as i32,
-                                                Err(msg) => {
-                                                    app.toast("warn", msg);
-                                                    return;
-                                                }
-                                            };
-                                            let tag_opt = {
-                                                let t = f_tag.get_untracked().trim().to_string();
-                                                if t.is_empty() {
-                                                    Value::Null
-                                                } else {
-                                                    json!(t)
-                                                }
-                                            };
-                                            let body = json!({
-                                                "id": "",
-                                                "tracker_domain": domain,
-                                                "display_name": disp,
-                                                "tracker_tag": tag_opt,
-                                                "min_seed_hours": min_h,
-                                                "min_ratio": min_r,
-                                                "max_seed_days": max_sd,
-                                                "max_ratio": max_r,
-                                                "max_inactive_days": max_inact,
-                                                "enforce_hnr": f_enforce_hnr.get_untracked(),
-                                                "protect_bonus_points": f_protect_bonus.get_untracked(),
-                                                "delete_policy": f_delete_policy.get_untracked(),
-                                                "priority": prio,
-                                                "enabled": f_enabled.get_untracked(),
-                                            });
-                                            spawn_req_cb(
-                                                app,
-                                                "POST",
-                                                "/api/v1/guardian/rules/tracker".to_string(),
-                                                Some(body),
-                                                Some(busy),
-                                                "Failed to save rule",
-                                                Box::new(move |_| {
-                                                    reset_form();
-                                                    let _ = add_open.try_set(false);
-                                                    app.toast("ok", "Tracker rule saved");
-                                                    app.trigger_refresh();
-                                                }),
-                                            );
-                                        }),
-                                    ),
-                                    d::btn(
-                                        "btn sm",
-                                        "Cancel",
-                                        Box::new(move || add_open.set(false)),
-                                    ),
-                                ],
-                            ),
-                        ],
-                    )
-                } else {
-                    d::el(
-                        "stack",
-                        vec![
-                            d::el(
-                                "two-col",
-                                vec![
-                                    d::field_input_ty(
-                                        "Rule Name *",
-                                        "text",
-                                        "e.g. Public Trackers Cap",
-                                        sl_name,
-                                    ),
-                                    d::field_input_ty(
-                                        "Tracker Domains (comma-separated)",
-                                        "text",
-                                        "e.g. tracker.example.org",
-                                        sl_domains,
-                                    ),
-                                ],
-                            ),
-                            d::el(
-                                "two-col",
-                                vec![
-                                    d::field_input_ty(
-                                        "Include Categories (comma-separated)",
-                                        "text",
-                                        "e.g. tv, movies",
-                                        sl_inc_cats,
-                                    ),
-                                    d::field_input_ty(
-                                        "Exclude Tags (comma-separated)",
-                                        "text",
-                                        "e.g. keep, permaseed",
-                                        sl_exc_tags,
-                                    ),
-                                ],
-                            ),
-                            d::el(
-                                "three-col",
-                                vec![
-                                    d::num_field("Min Seed Minutes", "0", "", "", sl_min_seed_mins),
-                                    d::num_field(
-                                        "Max Seed Minutes (optional)",
-                                        "0",
-                                        "",
-                                        "e.g. 20160",
-                                        sl_max_seed_mins,
-                                    ),
-                                    d::num_field(
-                                        "Max Ratio (optional)",
-                                        "0",
-                                        "0.1",
-                                        "e.g. 2.0",
-                                        f_max_ratio,
-                                    ),
-                                ],
-                            ),
-                            d::el(
-                                "flex wrap g-14",
-                                vec![
-                                    d::checkbox_row(
-                                        "check-row",
-                                        "Eligible for Cleanup When Met",
-                                        sl_cleanup,
-                                    ),
-                                    d::checkbox_row(
-                                        "check-row",
-                                        "Resume Torrent After Change",
-                                        sl_resume,
-                                    ),
-                                    d::checkbox_row("check-row", "Enabled", f_enabled),
-                                ],
-                            ),
-                            d::el(
-                                "ops-action-bar",
-                                vec![
-                                    d::btn_busy_lbl(
-                                        "btn sm primary",
-                                        "Save Share Limit Rule",
-                                        "Saving...",
-                                        Box::new(move || busy.get()),
-                                        Box::new(move || {
-                                            let name = sl_name.get_untracked().trim().to_string();
-                                            if name.is_empty() {
-                                                app.toast("warn", "Enter a share limit rule name");
-                                                return;
-                                            }
-                                            let min_mins = match super::parse_req_i64(
-                                                &sl_min_seed_mins.get_untracked(),
-                                                "Min Seed Minutes",
-                                                Some(0),
-                                                None,
-                                            ) {
-                                                Ok(v) => v,
-                                                Err(msg) => {
-                                                    app.toast("warn", msg);
-                                                    return;
-                                                }
-                                            };
-                                            let max_mins: Option<i64> = match super::parse_opt_u64(
-                                                &sl_max_seed_mins.get_untracked(),
-                                                "Max Seed Minutes",
-                                                true,
-                                            ) {
-                                                Ok(v) => v.map(|n| n as i64),
-                                                Err(msg) => {
-                                                    app.toast("warn", msg);
-                                                    return;
-                                                }
-                                            };
-                                            let max_r = match parse_opt_non_neg_f64(
-                                                &f_max_ratio.get_untracked(),
-                                            ) {
-                                                Ok(v) => v,
-                                                Err(msg) => {
-                                                    app.toast("warn", msg);
-                                                    return;
-                                                }
-                                            };
-                                            let body = json!({
-                                                "id": "",
-                                                "name": name,
-                                                "priority": 10,
-                                                "enabled": f_enabled.get_untracked(),
-                                                "include_categories": split_csv(&sl_inc_cats.get_untracked()),
-                                                "exclude_categories": [],
-                                                "include_all_tags": [],
-                                                "include_any_tags": [],
-                                                "exclude_tags": split_csv(&sl_exc_tags.get_untracked()),
-                                                "tracker_domains": split_csv(&sl_domains.get_untracked()),
-                                                "max_ratio": max_r,
-                                                "max_seeding_time_mins": max_mins,
-                                                "max_inactive_time_mins": Value::Null,
-                                                "min_seeding_time_mins": min_mins,
-                                                "limit_upload_speed_kib": Value::Null,
-                                                "cleanup": sl_cleanup.get_untracked(),
-                                                "delete_hardlinked": false,
-                                                "resume_torrent_after_change": sl_resume.get_untracked(),
-                                                "add_group_to_tag": false,
-                                            });
-                                            spawn_req_cb(
-                                                app,
-                                                "POST",
-                                                "/api/v1/guardian/rules/share_limit".to_string(),
-                                                Some(body),
-                                                Some(busy),
-                                                "Failed to save rule",
-                                                Box::new(move |_| {
-                                                    reset_form();
-                                                    let _ = add_open.try_set(false);
-                                                    app.toast("ok", "Share limit rule saved");
-                                                    app.trigger_refresh();
-                                                }),
-                                            );
-                                        }),
-                                    ),
-                                    d::btn(
-                                        "btn sm",
-                                        "Cancel",
-                                        Box::new(move || add_open.set(false)),
-                                    ),
-                                ],
-                            ),
-                        ],
-                    )
-                }
-            }));
-
+        let head_row = crate::components::dom::el2(
+            "row",
             d::el(
-                "subbox stack",
+                "flex wrap g-6",
                 vec![
-                    d::el(
-                        "row",
-                        vec![
-                            d::strong_cls("fs-sm", "Create Guardian Rule".to_string()),
-                            d::segmented(
-                                vec![
-                                    ("tracker", "Tracker HnR & Ratio Rule"),
-                                    ("share_limit", "Share Limit Rule"),
-                                ],
-                                rule_kind,
-                            ),
-                        ],
+                    crate::components::dom::strong_s("Tag Automation Preview (read-only):"),
+                    d::span_t("badge mono", crate::api::fmt_pre("Evaluated: ", &evaluated)),
+                    d::span_t("badge mono", crate::api::fmt_pre("Tags added: ", &added)),
+                    d::span_t(
+                        "badge mono",
+                        crate::api::fmt_pre("Tags removed: ", &removed),
                     ),
-                    form_fields,
+                    d::span_t("badge mono", crate::api::fmt_pre("Categories: ", &cats)),
+                    d::span_t(
+                        "badge accent mono",
+                        crate::api::fmt_pre("Planned updates: ", &diff_count),
+                    ),
                 ],
-            )
-        }),
-    );
+            ),
+            d::btn_icon("btn xs ghost", IconKind::Close, 13, "Dismiss", move || {
+                auto_dry_out.set(None);
+            }),
+        );
 
-    // Rules Tables
-    let tables = d::dyn_v_boxed(Box::new(move || {
-        let raw = rules_val.get();
-        let (tracker_rules, share_rules, auto_rules) = split_rule_groups(&raw);
-
-        let tracker_view = if tracker_rules.is_empty() {
-            d::empty_state(
-                "No tracker rules configured",
-                "Built-in defaults apply until you add a custom tracker rule above.",
-            )
+        let diff_table = if diffs.is_empty() {
+            crate::components::dom::div_s("field-hint", "No tag or category changes would be made.")
         } else {
-            let rows: Vec<AnyView> = tracker_rules
+            let rows: Vec<AnyView> = diffs
                 .into_iter()
-                .map(|r| {
-                    let id = {
-                        let s = s_field(&r, &["id"]).to_string();
-                        if s.is_empty() {
-                            s_field(&r, &["tracker_domain"]).to_string()
-                        } else {
-                            s
-                        }
-                    };
-                    let disp = s_field(&r, &["display_name"]).to_string();
-                    let domain = s_field(&r, &["tracker_domain"]).to_string();
-                    let tag = s_field(&r, &["tracker_tag"]).to_string();
-                    let min_r = f_field(&r, &["min_ratio"]);
-                    let max_r = r.get("max_ratio").and_then(Value::as_f64);
-                    let min_h = f_field(&r, &["min_seed_hours"]);
-                    let max_d = r.get("max_seed_days").and_then(Value::as_f64);
-                    let max_inact = r.get("max_inactive_days").and_then(Value::as_f64);
-                    let enforce_hnr = b_field(&r, &["enforce_hnr"]);
-                    let prot_bonus = b_field(&r, &["protect_bonus_points"]);
-                    let del_pol = humanize_delete_policy(s_field(&r, &["delete_policy"]));
-                    let enabled = b_field(&r, &["enabled"]);
-
-                    let ratio_str = match max_r {
-                        Some(mr) => {
-                            crate::api::sbuf!("≥ ", fmt_fixed2(min_r), " / Max ", fmt_fixed2(mr))
-                        }
-                        None => crate::api::fmt_wrap("≥ ", &(fmt_fixed2(min_r)), " / No cap"),
-                    };
-                    let seed_str = match (max_d, max_inact) {
-                        (Some(md), Some(mi)) => {
-                            crate::api::sbuf!(
-                                format_seed_hours(min_h),
-                                " min / ",
-                                fmt_fixed1(md),
-                                "d max (",
-                                fmt_fixed0(mi),
-                                "d idle)"
-                            )
-                        }
-                        (Some(md), None) => {
-                            crate::api::sbuf!(
-                                format_seed_hours(min_h),
-                                " min / ",
-                                fmt_fixed1(md),
-                                "d max"
-                            )
-                        }
-                        (None, Some(mi)) => {
-                            crate::api::sbuf!(
-                                format_seed_hours(min_h),
-                                " min / ",
-                                fmt_fixed0(mi),
-                                "d idle max"
-                            )
-                        }
-                        (None, None) => {
-                            crate::api::fmt_suf(&(format_seed_hours(min_h)), " min / Permaseed")
-                        }
-                    };
-
-                    let r_toggle = r.clone();
-                    let id_del = id;
-                    let rule_lbl = if disp.is_empty() {
-                        domain.clone()
-                    } else {
-                        disp.clone()
-                    };
-                    let rule_lbl_pause = rule_lbl.clone();
-
-                    let mut sub_row =
-                        vec![d::span_t("field-hint mono sensitive-text", domain.clone())];
-                    if !tag.is_empty() {
-                        sub_row.push(d::span_t("badge mono sensitive-text", tag));
-                    }
-
-                    let mut prot_kids = Vec::new();
-                    if enforce_hnr {
-                        prot_kids.push(d::badge_icon("ok", "HnR".to_string(), IconKind::Shield));
-                    }
-                    if prot_bonus {
-                        prot_kids.push(d::badge_icon(
-                            "accent",
-                            "Bonus".to_string(),
-                            IconKind::Shield,
-                        ));
-                    }
-                    prot_kids.push(d::span_t("badge", del_pol.to_string()));
-
+                .take(30)
+                .map(|df| {
+                    let rel = s_field(&df, &["name", "info_hash"]).to_string();
+                    let add_t = join_str_arr(&df, "add_tags");
+                    let rem_t = join_str_arr(&df, "remove_tags");
+                    let cat_after = s_field(&df, &["category_after"]).to_string();
                     d::tr_cells(vec![
-                        d::td_v(
-                            "",
-                            d::el(
-                                "stack g-2",
-                                vec![
-                                    d::strong_cls(
-                                        "sensitive-text",
-                                        if disp.is_empty() { domain } else { disp },
-                                    ),
-                                    d::el("flex wrap g-4", sub_row),
-                                ],
-                            ),
+                        d::td_v("", d::sensitive(rel)),
+                        d::td_t(
+                            "mono sensitive-text",
+                            if add_t.is_empty() {
+                                "—".into()
+                            } else {
+                                add_t
+                            },
                         ),
-                        d::td_t("mono", ratio_str),
-                        d::td_t("mono", seed_str),
-                        d::td_v("", d::el("flex wrap g-4", prot_kids)),
-                        d::td_v(
-                            "",
-                            d::badge_icon(
-                                if enabled { "ok" } else { "info" },
-                                if enabled {
-                                    "Enabled".to_string()
-                                } else {
-                                    "Paused".to_string()
-                                },
-                                if enabled {
-                                    IconKind::Check
-                                } else {
-                                    IconKind::Pause
-                                },
-                            ),
+                        d::td_t(
+                            "mono sensitive-text",
+                            if rem_t.is_empty() {
+                                "—".into()
+                            } else {
+                                rem_t
+                            },
                         ),
-                        d::td_v(
-                            "",
-                            d::el(
-                                "flex wrap",
-                                vec![
-                                    d::btn(
-                                        "btn xs",
-                                        if enabled { "Pause" } else { "Enable" },
-                                        Box::new(move || {
-                                            let mut updated = r_toggle.clone();
-                                            if let Some(obj) = updated.as_object_mut() {
-                                                obj.insert("enabled".to_string(), json!(!enabled));
-                                                obj.remove("updated_at");
-                                            }
-                                            if enabled {
-                                                app.danger_confirm.set(Some(DangerConfirmReq {
-                                                    title: "Pause Tracker HnR Rule?".to_string(),
-                                                    subtitle: rule_lbl_pause.clone(),
-                                                    blast_summary: "Disables active HnR and ratio protection for matching transfers until re-enabled.".to_string(),
-                                                    confirm_label: "Pause Rule".to_string(),
-                                                    ack_label: Some("I understand matching transfers will lose this HnR rule protection.".to_string()),
-                                                    endpoint: "/api/v1/guardian/rules/tracker".to_string(),
-                                                    method: "POST".to_string(),
-                                                    payload: updated,
-                                                    on_done_msg: "Rule paused".to_string(),
-                                                }));
-                                                return;
-                                            }
-                                            spawn_req_cb(
-                                                app,
-                                                "POST",
-                                                "/api/v1/guardian/rules/tracker".to_string(),
-                                                Some(updated),
-                                                None,
-                                                "Update rule failed",
-                                                Box::new(move |_| {
-                                                    app.toast("ok", "Rule enabled");
-                                                    app.trigger_refresh();
-                                                }),
-                                            );
-                                        }),
-                                    ),
-                                    d::btn(
-                                        "btn xs danger",
-                                        "Delete",
-                                        Box::new(move || {
-                                            app.confirm_delete(
-                                                "Delete Tracker Rule?",
-                                                rule_lbl.clone(),
-                                                "Deletes this tracker HnR & ratio rule. Matching transfers will revert to lower-priority or built-in defaults.".to_string(),
-                                                "Delete Rule",
-                                                crate::api::fmt_pre(
-                                                    "/api/v1/guardian/rules/tracker/",
-                                                    &(url_encode(&id_del)),
-                                                ),
-                                                "Tracker rule deleted",
-                                            );
-                                        }),
-                                    ),
-                                ],
-                            ),
+                        d::td_t(
+                            "mono sensitive-text",
+                            if cat_after.is_empty() {
+                                "—".into()
+                            } else {
+                                cat_after
+                            },
                         ),
                     ])
                 })
                 .collect();
-            d::table_view(
-                &[
-                    "Rule Match",
-                    "Min / Max Ratio",
-                    "Min / Max Seed",
-                    "Protections & Policy",
-                    "Status",
-                    "Actions",
-                ],
+            d::table_wrap(
+                &["Release", "Add Tags", "Remove Tags", "Category"],
+                "scroll-sm",
                 rows,
             )
         };
 
-        let mut stack_kids = vec![tracker_view];
+        crate::components::dom::el1(
+            "ops-callout info",
+            crate::components::dom::el2("stack f-100p mw-0 g-8", head_row, diff_table),
+        )
+    }));
 
-        // Share Limit Rules (qbit_manage style)
-        if !share_rules.is_empty() {
-            let sl_len = share_rules.len();
-            let rows: Vec<AnyView> = share_rules
-                .into_iter()
-                .map(|r| {
-                    let id = {
-                        let s = s_field(&r, &["id"]).to_string();
-                        if s.is_empty() {
-                            s_field(&r, &["name"]).to_string()
-                        } else {
-                            s
-                        }
-                    };
-                    let name = s_field(&r, &["name"]).to_string();
-                    let doms = join_str_arr(&r, "tracker_domains");
-                    let cats = join_str_arr(&r, "include_categories");
-                    let scope = match (doms.is_empty(), cats.is_empty()) {
-                        (false, false) => crate::api::sbuf!(doms, " · ", cats),
-                        (false, true) => doms,
-                        (true, false) => crate::api::fmt_pre("Categories: ", &(cats)),
-                        (true, true) => "All transfers".to_string(),
-                    };
-                    let min_m = i_field(&r, &["min_seeding_time_mins"]).max(0) as f64 / 60.0;
-                    let max_m = r.get("max_seeding_time_mins").and_then(Value::as_i64);
-                    let max_r = r.get("max_ratio").and_then(Value::as_f64);
-                    let lim_str = crate::api::sbuf!(
-                        format_seed_hours(min_m),
-                        " min",
-                        max_m
-                            .map(|m| crate::api::fmt_wrap(
-                                " / ",
-                                &(format_seed_hours(m as f64 / 60.0)),
-                                " max"
-                            ))
-                            .unwrap_or_default(),
-                        max_r
-                            .map(|mr| crate::api::fmt_pre(" / Ratio ", &(fmt_fixed2(mr))))
-                            .unwrap_or_default()
-                    );
-                    let cleanup = b_field(&r, &["cleanup"]);
-                    let enabled = b_field(&r, &["enabled"]);
-                    let id_del = id;
-                    let name_del = name.clone();
-
-                    d::tr_cells(vec![
-                        d::td_v("", d::strong_cls("sensitive-text", name)),
-                        d::td_t("field-hint sensitive-text", scope),
-                        d::td_t("mono", lim_str),
-                        d::td_v(
-                            "",
-                            d::status_badge(
-                                if cleanup { "warn" } else { "info" },
-                                if cleanup {
-                                    "Cleanup Enabled".to_string()
-                                } else {
-                                    "Tag / Limit Only".to_string()
-                                },
-                            ),
-                        ),
-                        d::td_v(
-                            "",
-                            d::status_badge(
-                                if enabled { "ok" } else { "info" },
-                                if enabled {
-                                    "Enabled".to_string()
-                                } else {
-                                    "Paused".to_string()
-                                },
-                            ),
-                        ),
-                        d::td_v(
-                            "",
-                            d::btn(
-                                "btn xs danger",
-                                "Delete",
-                                Box::new(move || {
-                                    app.confirm_delete(
-                                        "Delete Share Limit Rule?",
-                                        name_del.clone(),
-                                        "Deletes this share limit rule and stops enforcing its ratio and seed-time cleanup limits.".to_string(),
-                                        "Delete Rule",
-                                        crate::api::fmt_pre(
-                                            "/api/v1/guardian/rules/share_limit/",
-                                            &(url_encode(&id_del)),
-                                        ),
-                                        "Share limit rule deleted",
-                                    );
-                                }),
-                            ),
-                        ),
-                    ])
-                })
-                .collect();
-            stack_kids.push(d::el(
-                "subbox stack",
-                vec![
-                    d::el(
-                        "row",
-                        vec![d::strong_cls(
-                            "fs-sm",
-                            crate::api::fmt_wrap("Share Limit Rules (", &(sl_len), ")"),
-                        )],
-                    ),
-                    d::table_view(
-                        &[
-                            "Rule",
-                            "Scope",
-                            "Seed / Ratio Limits",
-                            "Cleanup",
-                            "Status",
-                            "Actions",
-                        ],
-                        rows,
-                    ),
-                ],
-            ));
-        }
-
-        // Tagging Automation Rules
-        if !auto_rules.is_empty() {
-            let ar_len = auto_rules.len();
-            let rows: Vec<AnyView> = auto_rules
-                .into_iter()
-                .map(|r| {
-                    let id = {
-                        let s = s_field(&r, &["id"]).to_string();
-                        if s.is_empty() {
-                            s_field(&r, &["name"]).to_string()
-                        } else {
-                            s
-                        }
-                    };
-                    let name = s_field(&r, &["name"]).to_string();
-                    let kind = humanize_token(s_field(&r, &["rule_kind", "kind"]));
-                    let add_tag = r
-                        .get("action")
-                        .map(|a| s_field(a, &["add_tag"]))
-                        .unwrap_or("");
-                    let set_cat = r
-                        .get("action")
-                        .map(|a| s_field(a, &["set_category"]))
-                        .unwrap_or("");
-                    let act_desc = match (add_tag.is_empty(), set_cat.is_empty()) {
-                        (false, false) => {
-                            crate::api::sbuf!("Tag '", add_tag, "' · Category '", set_cat, "'")
-                        }
-                        (false, true) => crate::api::fmt_wrap("Add tag '", &(add_tag), "'"),
-                        (true, false) => crate::api::fmt_wrap("Set category '", &(set_cat), "'"),
-                        (true, true) => "Match only".to_string(),
-                    };
-                    let enabled = b_field(&r, &["enabled"]);
-                    let id_del = id;
-                    let name_del = name.clone();
-
-                    d::tr_cells(vec![
-                        d::td_v("", d::strong_cls("sensitive-text", name)),
-                        d::td_v("", d::span_t("badge", kind)),
-                        d::td_t("field-hint sensitive-text", act_desc),
-                        d::td_v(
-                            "",
-                            d::status_badge(
-                                if enabled { "ok" } else { "info" },
-                                if enabled {
-                                    "Enabled".to_string()
-                                } else {
-                                    "Paused".to_string()
-                                },
-                            ),
-                        ),
-                        d::td_v(
-                            "",
-                            d::btn(
-                                "btn xs danger",
-                                "Delete",
-                                Box::new(move || {
-                                    app.confirm_delete(
-                                        "Delete Tag Automation Rule?",
-                                        name_del.clone(),
-                                        "Deletes this tag automation rule. Existing tags and categories on transfers are kept.".to_string(),
-                                        "Delete Rule",
-                                        crate::api::fmt_pre(
-                                            "/api/v1/guardian/rules/automation/",
-                                            &(url_encode(&id_del)),
-                                        ),
-                                        "Automation rule deleted",
-                                    );
-                                }),
-                            ),
-                        ),
-                    ])
-                })
-                .collect();
-            stack_kids.push(d::el(
-                "subbox stack",
+    let auto_form = d::show_if(
+        move || auto_form_open.get(),
+        move || {
+            let is_edit = auto_editing_id.get().is_some();
+            let name_field = if is_edit {
+                super::rule::locked_rule_field(
+                    "Rule Name",
+                    au_name,
+                    "Locked because tag automation rules are keyed by name.",
+                )
+            } else {
+                d::field_input_ty("Rule Name *", "text", "e.g. tag_nohardlinks", au_name)
+            };
+            d::el(
+                "guard-rule-editor stack",
                 vec![
                     d::strong_cls(
                         "fs-sm",
-                        crate::api::fmt_wrap("Tag Automation Rules (", &(ar_len), ")"),
+                        if is_edit {
+                            "Edit Tag Automation Rule"
+                        } else {
+                            "Add Tag Automation Rule"
+                        }
+                        .into(),
                     ),
-                    d::table_view(&["Name", "Rule Type", "Action", "Status", "Actions"], rows),
+                    crate::components::dom::el3(
+                        "three-col",
+                        name_field,
+                        d::field_select(
+                            "Rule Type",
+                            au_kind,
+                            &[
+                                ("no_hardlinks", "No Hardlinks"),
+                                ("tracker_tag", "Tracker Tag"),
+                                ("category_map", "Category Map"),
+                                ("issue_tag", "Issue Tag"),
+                                ("paused_tag", "Paused Tag"),
+                                ("stalled_tag", "Stalled Tag"),
+                                ("cross_seed_tag", "Cross-Seed Tag"),
+                                ("superseded_pack", "Superseded Pack"),
+                            ],
+                        ),
+                        d::num_field("Priority (lower runs first)", "0", "1", "10", au_priority),
+                    ),
+                    crate::components::dom::el2(
+                        "two-col",
+                        d::field_input_ty(
+                            "Include Categories (comma-separated)",
+                            "text",
+                            "e.g. tv-sonarr",
+                            au_inc_cats,
+                        ),
+                        d::field_input_ty(
+                            "Exclude Categories (comma-separated)",
+                            "text",
+                            "e.g. keep",
+                            au_exc_cats,
+                        ),
+                    ),
+                    crate::components::dom::el2(
+                        "two-col",
+                        d::field_input_ty(
+                            "Exclude Tags (comma-separated)",
+                            "text",
+                            "e.g. cross-seed, keep",
+                            au_exc_tags,
+                        ),
+                        d::field_input_ty(
+                            "Tracker Pattern (optional)",
+                            "text",
+                            "e.g. landof.tv",
+                            au_tracker_pat,
+                        ),
+                    ),
+                    crate::components::dom::el2(
+                        "two-col",
+                        d::field_input_ty("Add Tag (optional)", "text", "e.g. noHL", au_add_tag),
+                        d::field_input_ty(
+                            "Set Category (optional)",
+                            "text",
+                            "e.g. archive",
+                            au_set_cat,
+                        ),
+                    ),
+                    crate::components::dom::el2(
+                        "flex wrap g-14",
+                        d::checkbox_row(
+                            "check-row",
+                            "Remove Tag When Unmatched",
+                            au_remove_unmatched,
+                        ),
+                        d::checkbox_row("check-row", "Enabled", au_enabled),
+                    ),
+                    crate::components::dom::el2(
+                        "guard-editor-foot",
+                        crate::components::dom::el0(""),
+                        crate::components::dom::el2(
+                            "ops-action-bar",
+                            d::btn_busy_lbl(
+                                "btn primary",
+                                if is_edit {
+                                    "Save Tag Rule"
+                                } else {
+                                    "Create Tag Rule"
+                                },
+                                "Saving…",
+                                Box::new(move || auto_busy.get()),
+                                Box::new(move || {
+                                    let name = au_name.get_untracked().trim().to_string();
+                                    if name.is_empty() {
+                                        app.toast("warn", "Enter a tag automation rule name");
+                                        return;
+                                    }
+                                    let prio = match super::parse_req_i64(
+                                        &au_priority.get_untracked(),
+                                        "Priority",
+                                        Some(0),
+                                        Some(10_000),
+                                    ) {
+                                        Ok(v) => v as i32,
+                                        Err(msg) => {
+                                            app.toast("warn", msg);
+                                            return;
+                                        }
+                                    };
+                                    let opt_str = |sig: RwSignal<String>| {
+                                        let s = sig.get_untracked().trim().to_string();
+                                        if s.is_empty() {
+                                            Value::Null
+                                        } else {
+                                            json!(s)
+                                        }
+                                    };
+                                    let mut body = {
+                                        let b = auto_base.get_untracked();
+                                        if b.is_object() {
+                                            b
+                                        } else {
+                                            json!({})
+                                        }
+                                    };
+                                    if let Some(obj) = body.as_object_mut() {
+                                        obj.insert(
+                                            "id".into(),
+                                            json!(auto_editing_id
+                                                .get_untracked()
+                                                .unwrap_or_default()),
+                                        );
+                                        obj.insert("name".into(), json!(name));
+                                        obj.insert(
+                                            "rule_kind".into(),
+                                            json!(au_kind.get_untracked()),
+                                        );
+                                        obj.insert(
+                                            "enabled".into(),
+                                            json!(au_enabled.get_untracked()),
+                                        );
+                                        obj.insert("priority".into(), json!(prio));
+                                        obj.insert(
+                                                    "matcher".into(),
+                                                    json!({
+                                                        "categories": split_csv(&au_inc_cats.get_untracked()),
+                                                        "exclude_categories": split_csv(&au_exc_cats.get_untracked()),
+                                                        "exclude_tags": split_csv(&au_exc_tags.get_untracked()),
+                                                        "tracker_pattern": opt_str(au_tracker_pat),
+                                                    }),
+                                                );
+                                        obj.insert(
+                                                    "action".into(),
+                                                    json!({
+                                                        "add_tag": opt_str(au_add_tag),
+                                                        "set_category": opt_str(au_set_cat),
+                                                        "remove_tag_when_unmatched": au_remove_unmatched.get_untracked(),
+                                                    }),
+                                                );
+                                        obj.remove("updated_at");
+                                    }
+                                    spawn_req_cb(
+                                        app,
+                                        "POST",
+                                        "/api/v1/guardian/rules/automation".into(),
+                                        Some(body),
+                                        Some(auto_busy),
+                                        "Failed to save tag rule",
+                                        Box::new(move |_| {
+                                            reset_auto_form();
+                                            let _ = auto_form_open.try_set(false);
+                                            app.toast("ok", "Tag automation rule saved");
+                                            app.trigger_refresh();
+                                        }),
+                                    );
+                                }),
+                            ),
+                            d::btn(
+                                "btn ghost",
+                                "Cancel",
+                                Box::new(move || {
+                                    reset_auto_form();
+                                    auto_form_open.set(false);
+                                }),
+                            ),
+                        ),
+                    ),
                 ],
-            ));
+            )
+        },
+    );
+
+    let auto_table = d::dyn_v(move || {
+        let auto_rules = rules_val.with(|raw| split_rule_groups(raw).2);
+        if auto_rules.is_empty() {
+            return crate::components::dom::div_s(
+                "field-hint",
+                "No tag automation rules configured.",
+            );
         }
+        let rows: Vec<AnyView> = auto_rules
+            .into_iter()
+            .map(|r| {
+                let id = {
+                    let s = s_field(&r, &["id"]).to_string();
+                    if s.is_empty() {
+                        s_field(&r, &["name"]).to_string()
+                    } else {
+                        s
+                    }
+                };
+                let name = s_field(&r, &["name"]).to_string();
+                let kind = humanize_token(s_field(&r, &["rule_kind", "kind"]));
+                let add_tag = r
+                    .get("action")
+                    .map(|a| s_field(a, &["add_tag"]))
+                    .unwrap_or("");
+                let set_cat = r
+                    .get("action")
+                    .map(|a| s_field(a, &["set_category"]))
+                    .unwrap_or("");
+                let act_desc = match (add_tag.is_empty(), set_cat.is_empty()) {
+                    (false, false) => {
+                        crate::api::sbuf!("Tag '", add_tag, "' · Category '", set_cat, "'")
+                    }
+                    (false, true) => crate::api::fmt_wrap("Add tag '", &add_tag, "'"),
+                    (true, false) => crate::api::fmt_wrap("Set category '", &set_cat, "'"),
+                    (true, true) => "Match only".into(),
+                };
+                let enabled = b_field(&r, &["enabled"]);
+                let r_edit = r.clone();
+                let r_toggle = r.clone();
+                let id_del = id;
+                let name_del = name.clone();
 
-        stack_kids.push(d::raw_json(raw, "Inspect raw rules JSON"));
-        d::el("stack", stack_kids)
-    }));
+                d::tr_cells(vec![
+                    d::td_v("", d::strong_cls("sensitive-text", name)),
+                    d::td_v("", d::span_t("badge", kind)),
+                    d::td_t("field-hint sensitive-text", act_desc),
+                    d::td_v(
+                        "",
+                        d::status_badge(
+                            if enabled { "ok" } else { "info" },
+                            if enabled {
+                                "Enabled".into()
+                            } else {
+                                "Paused".into()
+                            },
+                        ),
+                    ),
+                    d::td_v(
+                        "",
+                        crate::components::dom::el3("flex wrap g-4", d::btn(
+                                    "btn xs",
+                                    "Edit",
+                                    Box::new(move || load_auto_edit(&r_edit)),
+                                ), d::btn(
+                                    "btn xs",
+                                    if enabled { "Pause" } else { "Enable" },
+                                    Box::new(move || {
+                                        let mut updated = r_toggle.clone();
+                                        if let Some(obj) = updated.as_object_mut() {
+                                            obj.insert("enabled".into(), json!(!enabled));
+                                            obj.remove("updated_at");
+                                        }
+                                        spawn_req_cb(
+                                            app,
+                                            "POST",
+                                            "/api/v1/guardian/rules/automation".into(),
+                                            Some(updated),
+                                            None,
+                                            "Failed to update tag rule",
+                                            Box::new(move |_| {
+                                                app.toast(
+                                                    "ok",
+                                                    if enabled {
+                                                        "Tag rule paused"
+                                                    } else {
+                                                        "Tag rule enabled"
+                                                    },
+                                                );
+                                                app.trigger_refresh();
+                                            }),
+                                        );
+                                    }),
+                                ), d::btn(
+                                    "btn xs danger",
+                                    "Delete",
+                                    Box::new(move || {
+                                        app.confirm_delete(
+                                            "Delete Tag Automation Rule?",
+                                            name_del.clone(),
+                                            "Deletes this tag automation rule. Existing tags and categories on transfers are kept.".into(),
+                                            "Delete Rule",
+                                            crate::api::fmt_pre(
+                                                "/api/v1/guardian/rules/automation/",
+                                                &url_encode(&id_del),
+                                            ),
+                                            "Automation rule deleted",
+                                        );
+                                    }),
+                                )),
+                    ),
+                ])
+            })
+            .collect();
+        d::table_wrap(
+            &["Name", "Rule Type", "Action", "Status", "Actions"],
+            "guard-simple-table",
+            rows,
+        )
+    });
 
-    d::el(
-        "stack",
-        vec![d::el(
-            "card",
-            vec![head, auto_dry_callout, add_form, tables],
-        )],
-    )
+    let auto_card =
+        crate::components::dom::el4("card", auto_head, auto_dry_callout, auto_form, auto_table);
+
+    let raw_disclosure = d::dyn_v(move || d::raw_json(rules_val.get(), "Inspect raw rules JSON"));
+
+    crate::components::dom::el4("stack", tracker_card, share_card, auto_card, raw_disclosure)
 }
 
 fn orphans_tab(
@@ -2443,28 +3063,31 @@ fn orphans_tab(
     orphan_scan_report: RwSignal<Option<Value>>,
     orphan_dry_purge_out: RwSignal<Option<Value>>,
 ) -> AnyView {
-    let restoring_id = RwSignal::new(Option::<String>::None);
+    let restoring_id = crate::components::dom::sig_opt_str();
     let purging_dry = d::sig_bool(false);
     let show_history = d::sig_bool(false);
 
-    let head = d::el(
-        "card-head",
-        vec![
-            d::el(
-                "",
-                vec![
-                    d::div_t("card-title", "Orphans & .RecycleBin Staging".to_string()),
-                    d::div_t(
-                        "card-sub",
-                        "Review unlinked files before moving them to .RecycleBin. Permanent deletion is disabled."
-                            .to_string(),
-                    ),
-                ],
-            ),
-            d::el(
-                "ops-action-bar",
-                vec![
-                    d::btn_busy_lbl(
+    let reclaim_badge = d::dyn_v(move || {
+        let ov = orphans_val.get();
+        let total_bytes: u64 = arr_field(&ov, &["items", "orphans"])
+            .iter()
+            .filter(|o| {
+                let st = s_field(o, &["state"]).to_ascii_lowercase();
+                st == "detected" || st == "staged" || st.is_empty()
+            })
+            .map(|o| i_field(o, &["size_bytes", "size"]).max(0) as u64)
+            .sum();
+        if total_bytes == 0 {
+            d::empty()
+        } else {
+            d::span_t(
+                "badge mono",
+                crate::api::fmt_pre("Reclaimable: ", &fmt_bytes(total_bytes)),
+            )
+        }
+    });
+
+    let head = crate::components::dom::el2("card-head", crate::components::dom::el2("", crate::components::dom::el2("flex wrap", crate::components::dom::div_s("card-title", "Orphans & .RecycleBin Staging"), reclaim_badge), crate::components::dom::div_s("card-sub", "Review unlinked files before moving them to .RecycleBin. Permanent deletion is disabled.")), crate::components::dom::el2("ops-action-bar", d::btn_busy_lbl(
                         "btn sm primary",
                         "Scan Orphans",
                         "Scanning...",
@@ -2496,8 +3119,7 @@ fn orphans_tab(
                                 }),
                             );
                         }),
-                    ),
-                    d::btn_busy_lbl(
+                    ), d::btn_busy_lbl(
                         "btn sm",
                         "Check Expired Files",
                         "Checking...",
@@ -2515,11 +3137,7 @@ fn orphans_tab(
                                 }),
                             );
                         }),
-                    ),
-                ],
-            ),
-        ],
-    );
+                    )));
 
     // Scan Report Callout
     let scan_callout = d::dyn_v_boxed(Box::new(move || {
@@ -2557,27 +3175,23 @@ fn orphans_tab(
                 ],
             )
         };
-        d::el(
+        crate::components::dom::el2(
             cls,
-            vec![
-                d::el(
-                    "flex wrap",
-                    vec![
-                        d::strong_t(
-                            if aborted {
-                                "Orphan Scan Fail-Closed Guard:"
-                            } else {
-                                "Latest Orphan Scan:"
-                            }
-                            .to_string(),
-                        ),
-                        detail,
-                    ],
+            crate::components::dom::el2(
+                "flex wrap",
+                d::strong_t(
+                    if aborted {
+                        "Orphan Scan Fail-Closed Guard:"
+                    } else {
+                        "Latest Orphan Scan:"
+                    }
+                    .to_string(),
                 ),
-                d::btn_icon("btn xs ghost", IconKind::Close, 13, "Dismiss", move || {
-                    orphan_scan_report.set(None);
-                }),
-            ],
+                detail,
+            ),
+            d::btn_icon("btn xs ghost", IconKind::Close, 13, "Dismiss", move || {
+                orphan_scan_report.set(None);
+            }),
         )
     }));
 
@@ -2587,21 +3201,19 @@ fn orphans_tab(
             return d::empty();
         };
         let expired = arr_field(&rep, &["skipped"]).len();
-        d::el(
+        crate::components::dom::el2(
             "ops-callout info",
-            vec![
-                d::span_t(
-                    "f-260",
-                    crate::api::fmt_wrap(
-                        "Expired files kept for recovery (this check found ",
-                        &expired,
-                        ").",
-                    ),
+            d::span_t(
+                "f-260",
+                crate::api::fmt_wrap(
+                    "Expired files kept for recovery (this check found ",
+                    &expired,
+                    ").",
                 ),
-                d::btn_icon("btn xs ghost", IconKind::Close, 13, "Dismiss", move || {
-                    orphan_dry_purge_out.set(None);
-                }),
-            ],
+            ),
+            d::btn_icon("btn xs ghost", IconKind::Close, 13, "Dismiss", move || {
+                orphan_dry_purge_out.set(None);
+            }),
         )
     }));
 
@@ -2626,13 +3238,10 @@ fn orphans_tab(
         let det_len = detected.len();
         let detected_body = if detected.is_empty() {
             if !audit_orphan_paths.is_empty() {
-                d::el(
-                    "ops-callout info",
-                    vec![d::span_t(
+                crate::components::dom::el1("ops-callout info", d::span_t(
                         "",
                         crate::api::fmt_wrap("Audit noted ", &(audit_orphan_paths.len()), " unlinked file(s) in download roots. Click Scan Orphans above to inspect inodes and enable staging."),
-                    )],
-                )
+                    ))
             } else {
                 d::empty_state(
                     "No detected orphan files",
@@ -2697,25 +3306,20 @@ fn orphans_tab(
             )
         };
 
-        let detected_box = d::el(
+        let detected_box = crate::components::dom::el2(
             "subbox stack",
-            vec![
-                d::el(
-                    "row",
-                    vec![
-                        d::strong_cls(
-                            "fs-sm",
-                            crate::api::fmt_wrap("Detected Orphan Files (", &(det_len), ")"),
-                        ),
-                        d::span_t(
-                            "field-hint",
-                            "Files on disk unreferenced by transfers, library, or cross-seeds"
-                                .to_string(),
-                        ),
-                    ],
+            crate::components::dom::el2(
+                "row",
+                d::strong_cls(
+                    "fs-sm",
+                    crate::api::fmt_wrap("Detected Orphan Files (", &(det_len), ")"),
                 ),
-                detected_body,
-            ],
+                crate::components::dom::span_s(
+                    "field-hint",
+                    "Files on disk unreferenced by transfers, library, or cross-seeds",
+                ),
+            ),
+            detected_body,
         );
 
         // Staged .RecycleBin Table
@@ -2807,22 +3411,20 @@ fn orphans_tab(
             )
         };
 
-        let staged_box = d::el(
+        let staged_box = crate::components::dom::el2(
             "subbox stack",
-            vec![
-                d::el(
-                    "row",
-                    vec![
-                        d::strong_cls("fs-sm", crate::api::fmt_wrap(".RecycleBin Staged Files (", &(stg_len), ")")),
-                        d::span_t(
-                            "field-hint",
-                            "Reversible staging — click Restore to move a file back to its original path"
-                                .to_string(),
-                        ),
-                    ],
+            crate::components::dom::el2(
+                "row",
+                d::strong_cls(
+                    "fs-sm",
+                    crate::api::fmt_wrap(".RecycleBin Staged Files (", &(stg_len), ")"),
                 ),
-                staged_body,
-            ],
+                crate::components::dom::span_s(
+                    "field-hint",
+                    "Reversible staging — click Restore to move a file back to its original path",
+                ),
+            ),
+            staged_body,
         );
 
         let mut stack_kids = vec![detected_box, staged_box];
@@ -2831,65 +3433,60 @@ fn orphans_tab(
         if !past.is_empty() {
             let past_len = past.len();
             let past_sv = StoredValue::new(past);
-            stack_kids.push(d::el(
+            stack_kids.push(crate::components::dom::el2(
                 "subbox stack",
-                vec![
-                    d::el(
-                        "row",
-                        vec![
-                            d::span_t(
-                                "field-hint",
-                                crate::api::fmt_suf(
-                                    &(past_len),
-                                    " completed orphan record(s) (restored / purged)",
-                                ),
-                            ),
-                            d::btn_dyn(
-                                || "btn xs",
-                                || false,
-                                move || {
-                                    if show_history.get() {
-                                        "Hide History"
-                                    } else {
-                                        "Show History"
-                                    }
-                                    .to_string()
-                                },
-                                move || show_history.update(|v| *v = !*v),
-                            ),
-                        ],
+                crate::components::dom::el2(
+                    "row",
+                    d::span_t(
+                        "field-hint",
+                        crate::api::fmt_suf(
+                            &(past_len),
+                            " completed orphan record(s) (restored / purged)",
+                        ),
                     ),
-                    d::show_if_boxed(
-                        Box::new(move || show_history.get()),
-                        Box::new(move || {
-                            let rows: Vec<AnyView> = past_sv
-                                .get_value()
-                                .into_iter()
-                                .take(50)
-                                .map(|o| {
-                                    let path = s_field(&o, &["original_path"]).to_string();
-                                    let (st_tone, st_icon, st_lbl) =
-                                        humanize_orphan_state(s_field(&o, &["state"]));
-                                    let sz = fmt_bytes(
-                                        i_field(&o, &["size_bytes", "size"]).max(0) as u64
-                                    );
-                                    let upd = s_field(&o, &["updated_at"]).to_string();
-                                    d::tr_cells(vec![
-                                        d::td_v("mono", d::sensitive(path)),
-                                        d::td_v("", d::badge_icon(st_tone, st_lbl, st_icon)),
-                                        d::td_t("mono", sz),
-                                        d::td_v("", time_cell(&upd)),
-                                    ])
-                                })
-                                .collect();
-                            d::table_wrap(
-                                &["Original Path", "State", "Size", "Updated"],
-                                "scroll-sm",
-                                rows,
-                            )
-                        }),
+                    d::btn_dyn(
+                        || "btn xs",
+                        || false,
+                        move || {
+                            if show_history.get() {
+                                "Hide History"
+                            } else {
+                                "Show History"
+                            }
+                            .to_string()
+                        },
+                        move || show_history.update(|v| *v = !*v),
                     ),
-                ],
+                ),
+                d::show_if_boxed(
+                    Box::new(move || show_history.get()),
+                    Box::new(move || {
+                        let rows: Vec<AnyView> = past_sv
+                            .get_value()
+                            .into_iter()
+                            .take(50)
+                            .map(|o| {
+                                let path = s_field(&o, &["original_path"]).to_string();
+                                let (st_tone, st_icon, st_lbl) =
+                                    humanize_orphan_state(s_field(&o, &["state"]));
+                                let sz =
+                                    fmt_bytes(i_field(&o, &["size_bytes", "size"]).max(0) as u64);
+                                let upd = s_field(&o, &["updated_at"]).to_string();
+                                d::tr_cells(vec![
+                                    d::td_v("mono", d::sensitive(path)),
+                                    d::td_v("", d::badge_icon(st_tone, st_lbl, st_icon)),
+                                    d::td_t("mono", sz),
+                                    d::td_v("", time_cell(&upd)),
+                                ])
+                            })
+                            .collect();
+                        d::table_wrap(
+                            &["Original Path", "State", "Size", "Updated"],
+                            "scroll-sm",
+                            rows,
+                        )
+                    }),
+                ),
             ));
         }
 
@@ -2897,12 +3494,9 @@ fn orphans_tab(
         d::el("stack", stack_kids)
     }));
 
-    d::el(
+    crate::components::dom::el1(
         "stack",
-        vec![d::el(
-            "card",
-            vec![head, scan_callout, dry_purge_callout, body],
-        )],
+        crate::components::dom::el4("card", head, scan_callout, dry_purge_callout, body),
     )
 }
 
@@ -2919,83 +3513,76 @@ fn btn_sync_intel_tab(
     let xseed_scanning = d::sig_bool(false);
     let intel_feed_tab = d::sig_str("news"); // news | tv_news | blog | inbox
 
-    let sync_card_head = d::el(
+    let sync_card_head = crate::components::dom::el2(
         "card-head",
-        vec![
-            d::el(
-                "",
-                vec![
-                    d::div_t("card-title", "BTN Account & H&R Live Sync".to_string()),
-                    d::div_t(
-                        "card-sub",
-                        "Quota-guarded JSON-RPC sync (150/hr budget, zero HTML crawling)"
-                            .to_string(),
-                    ),
-                ],
+        crate::components::dom::el2(
+            "",
+            crate::components::dom::div_s("card-title", "BTN Account & H&R Live Sync"),
+            crate::components::dom::div_s(
+                "card-sub",
+                "Quota-guarded JSON-RPC sync (150/hr budget, zero HTML crawling)",
             ),
-            d::el(
-                "ops-action-bar",
-                vec![
-                    d::btn_busy_lbl(
-                        "btn sm primary",
-                        "Sync Account Now",
-                        "Syncing...",
-                        Box::new(move || syncing.get()),
-                        Box::new(move || {
-                            spawn_req_cb(
-                                app,
-                                "POST",
-                                "/api/v1/guardian/btn-sync".to_string(),
-                                Some(json!({})),
-                                Some(syncing),
-                                "BTN sync failed",
-                                Box::new(move |v| {
-                                    let _ = btn_sync_out.try_set(v);
-                                    spawn_req_cb(
-                                        app,
-                                        "GET",
-                                        "/api/v1/guardian/btn-account".to_string(),
-                                        None,
-                                        None,
-                                        "",
-                                        Box::new(move |acc| {
-                                            let _ = btn_account.try_set(acc);
-                                        }),
-                                    );
-                                    app.toast("ok", "BTN account & H&R synced");
-                                }),
-                            );
-                        }),
-                    ),
-                    d::btn_busy_lbl(
-                        "btn sm",
-                        "Load BTN Intel",
-                        "Loading Intel...",
-                        Box::new(move || intel_loading.get()),
-                        Box::new(move || {
+        ),
+        crate::components::dom::el2(
+            "ops-action-bar",
+            d::btn_busy_lbl(
+                "btn sm primary",
+                "Sync Account Now",
+                "Syncing...",
+                Box::new(move || syncing.get()),
+                Box::new(move || {
+                    spawn_req_cb(
+                        app,
+                        "POST",
+                        "/api/v1/guardian/btn-sync".to_string(),
+                        Some(json!({})),
+                        Some(syncing),
+                        "BTN sync failed",
+                        Box::new(move |v| {
+                            let _ = btn_sync_out.try_set(v);
                             spawn_req_cb(
                                 app,
                                 "GET",
-                                "/api/v1/guardian/btn-intel".to_string(),
+                                "/api/v1/guardian/btn-account".to_string(),
                                 None,
-                                Some(intel_loading),
-                                "BTN intel failed",
-                                Box::new(move |v| {
-                                    // Each feed can fail alone, and the reply is still a success.
-                                    let failed = v["errors"].as_object().map_or(0, |e| e.len());
-                                    let _ = btn_intel_out.try_set(v);
-                                    if failed > 0 {
-                                        app.toast("warn", "Some BTN feeds could not be loaded");
-                                    } else {
-                                        app.toast("ok", "BTN intel loaded");
-                                    }
+                                None,
+                                "",
+                                Box::new(move |acc| {
+                                    let _ = btn_account.try_set(acc);
                                 }),
                             );
+                            app.toast("ok", "BTN account & H&R synced");
                         }),
-                    ),
-                ],
+                    );
+                }),
             ),
-        ],
+            d::btn_busy_lbl(
+                "btn sm",
+                "Load BTN Intel",
+                "Loading Intel...",
+                Box::new(move || intel_loading.get()),
+                Box::new(move || {
+                    spawn_req_cb(
+                        app,
+                        "GET",
+                        "/api/v1/guardian/btn-intel".to_string(),
+                        None,
+                        Some(intel_loading),
+                        "BTN intel failed",
+                        Box::new(move |v| {
+                            // Each feed can fail alone, and the reply is still a success.
+                            let failed = v["errors"].as_object().map_or(0, |e| e.len());
+                            let _ = btn_intel_out.try_set(v);
+                            if failed > 0 {
+                                app.toast("warn", "Some BTN feeds could not be loaded");
+                            } else {
+                                app.toast("ok", "BTN intel loaded");
+                            }
+                        }),
+                    );
+                }),
+            ),
+        ),
     );
 
     let account_summary = d::dyn_v_boxed(Box::new(move || {
@@ -3097,14 +3684,7 @@ fn btn_sync_intel_tab(
         let mut kids = vec![d::el("flex wrap g-6", badge_row)];
 
         if !acc_resp.is_null() && !configured {
-            kids.push(d::el(
-                "ops-callout info",
-                vec![d::span_t(
-                    "",
-                    "Configure secret `btn.api_key` in Settings → Secrets Vault to enable quota-guarded BTN H&R monitoring and intel feeds."
-                        .to_string(),
-                )],
-            ));
+            kids.push(crate::components::dom::el1("ops-callout info", crate::components::dom::span_s("", "Configure secret `btn.api_key` in Settings → Secrets Vault to enable quota-guarded BTN H&R monitoring and intel feeds.")));
         }
 
         if !alerts.is_empty() {
@@ -3128,39 +3708,37 @@ fn btn_sync_intel_tab(
             ));
         }
 
-        kids.push(d::el(
+        kids.push(crate::components::dom::el4(
             "kpi-grid sensitive-text",
-            vec![
-                d::kpi_card("User Class", user_class, "broadcasthe.net".to_string()),
-                d::kpi_tone(
-                    "Active H&Rs",
-                    hnr_count.to_string(),
-                    if hnr_count == 0 {
-                        "Good standing".to_string()
-                    } else if hnr_count > 15 {
-                        "CRITICAL: >15 disables account".to_string()
-                    } else {
-                        "Halts BP earning until cleared".to_string()
-                    },
-                    if hnr_count > 15 {
-                        "danger"
-                    } else if hnr_count > 0 {
-                        "warn"
-                    } else {
-                        "ok"
-                    },
-                ),
-                d::kpi_card(
-                    "Bonus Points",
-                    fmt_grouped_int(bonus_points.round() as i64),
-                    crate::api::fmt_suf(&(fmt_grouped_int(lumens.round() as i64)), " lumens"),
-                ),
-                d::kpi_card(
-                    "Recent Snatches",
-                    snatches.to_string(),
-                    "Tracked in Monarr DB".to_string(),
-                ),
-            ],
+            d::kpi_card("User Class", user_class, "broadcasthe.net".to_string()),
+            d::kpi_tone(
+                "Active H&Rs",
+                hnr_count.to_string(),
+                if hnr_count == 0 {
+                    "Good standing".to_string()
+                } else if hnr_count > 15 {
+                    "CRITICAL: >15 disables account".to_string()
+                } else {
+                    "Halts BP earning until cleared".to_string()
+                },
+                if hnr_count > 15 {
+                    "danger"
+                } else if hnr_count > 0 {
+                    "warn"
+                } else {
+                    "ok"
+                },
+            ),
+            d::kpi_card(
+                "Bonus Points",
+                fmt_grouped_int(bonus_points.round() as i64),
+                crate::api::fmt_suf(&(fmt_grouped_int(lumens.round() as i64)), " lumens"),
+            ),
+            d::kpi_card(
+                "Recent Snatches",
+                snatches.to_string(),
+                "Tracked in Monarr DB".to_string(),
+            ),
         ));
 
         d::el("stack", kids)
@@ -3193,7 +3771,10 @@ fn btn_sync_intel_tab(
             _ => news.clone(),
         };
 
-        let mut head_left = vec![d::strong_cls("fs-sm", "BTN Site Intel".to_string())];
+        let mut head_left = vec![crate::components::dom::strong_cls_s(
+            "fs-sm",
+            "BTN Site Intel",
+        )];
         if !fetched_at.is_empty() {
             head_left.push(d::span_t(
                 "field-hint mono",
@@ -3215,53 +3796,43 @@ fn btn_sync_intel_tab(
         ]
         .into_iter()
         .map(|(key, lbl)| {
-            view! {
-                <button
-                    type="button"
-                    role="tab"
-                    aria-selected=move || if intel_feed_tab.get() == key { "true" } else { "false" }
-                    class=move || if intel_feed_tab.get() == key { "seg-btn active" } else { "seg-btn" }
-                    on:click=move |_| intel_feed_tab.set(key.to_string())
-                >{lbl}</button>
-            }
-            .into_any()
+            d::tab_btn_dyn(
+                Box::new(move || intel_feed_tab.get() == key),
+                Box::new(move || lbl.clone()),
+                Box::new(move || intel_feed_tab.set(key.to_string())),
+            )
         })
         .collect();
 
-        let mut box_kids = vec![d::el(
+        let mut box_kids = vec![crate::components::dom::el2(
             "row",
-            vec![
-                d::el("flex wrap", head_left),
-                d::el_role(
-                    "segmented",
-                    "tablist",
-                    "BTN intel feeds".to_string(),
-                    false,
-                    seg_btns,
-                ),
-            ],
+            d::el("flex wrap", head_left),
+            d::el_role(
+                "segmented",
+                "tablist",
+                "BTN intel feeds".to_string(),
+                false,
+                seg_btns,
+            ),
         )];
 
         if !errors_map.is_empty() {
-            let mut err_kids = vec![d::strong_t("Feed Warnings".to_string())];
+            let mut err_kids = vec![crate::components::dom::strong_s("Feed Warnings")];
             for (ek, ev) in errors_map {
                 err_kids.push(d::div_t(
                     "field-hint",
                     crate::api::sbuf!(humanize_token(&ek), ": ", ev.as_str().unwrap_or("")),
                 ));
             }
-            box_kids.push(d::el(
+            box_kids.push(crate::components::dom::el1(
                 "ops-callout warn",
-                vec![d::el("stack g-4", err_kids)],
+                d::el("stack g-4", err_kids),
             ));
         }
 
         let feed_body = if active_tab == "inbox" {
             if convs.is_empty() {
-                d::div_t(
-                    "field-hint",
-                    "No BTN inbox conversations returned.".to_string(),
-                )
+                crate::components::dom::div_s("field-hint", "No BTN inbox conversations returned.")
             } else {
                 let rows: Vec<AnyView> = convs
                     .into_iter()
@@ -3277,31 +3848,32 @@ fn btn_sync_intel_tab(
                             .unwrap_or_else(|| "—".to_string());
                         let mut tags = Vec::new();
                         if is_unread {
-                            tags.push(d::status_badge("warn", "Unread".to_string()));
+                            tags.push(crate::components::dom::badge_s("warn", "Unread"));
                         }
                         if is_sys {
-                            tags.push(d::span_t("badge info", "System Notice".to_string()));
+                            tags.push(crate::components::dom::span_s(
+                                "badge info",
+                                "System Notice",
+                            ));
                         }
                         if is_sticky {
-                            tags.push(d::span_t("badge", "Sticky".to_string()));
+                            tags.push(crate::components::dom::span_s("badge", "Sticky"));
                         }
                         tags.push(d::span_t("field-hint mono", dt));
-                        d::el(
+                        crate::components::dom::el1(
                             "ops-job-row",
-                            vec![d::el(
+                            crate::components::dom::el2(
                                 "row",
-                                vec![
-                                    d::strong_cls("sensitive-text", subj),
-                                    d::el("flex wrap", tags),
-                                ],
-                            )],
+                                d::strong_cls("sensitive-text", subj),
+                                d::el("flex wrap", tags),
+                            ),
                         )
                     })
                     .collect();
                 d::el("ops-scroll-list", rows)
             }
         } else if posts.is_empty() {
-            d::div_t("field-hint", "No posts returned for this feed.".to_string())
+            crate::components::dom::div_s("field-hint", "No posts returned for this feed.")
         } else {
             let rows: Vec<AnyView> = posts
                 .into_iter()
@@ -3321,12 +3893,10 @@ fn btn_sync_intel_tab(
                     if !ts.is_empty() {
                         meta.push(d::span_t("field-hint mono", ts));
                     }
-                    let mut row_kids = vec![d::el(
+                    let mut row_kids = vec![crate::components::dom::el2(
                         "row",
-                        vec![
-                            d::strong_cls("sensitive-text", title),
-                            d::el("flex wrap", meta),
-                        ],
+                        d::strong_cls("sensitive-text", title),
+                        d::el("flex wrap", meta),
                     )];
                     if !excerpt.is_empty() {
                         row_kids.push(d::div_t("field-hint sensitive-text", excerpt));
@@ -3339,7 +3909,10 @@ fn btn_sync_intel_tab(
         box_kids.push(feed_body);
 
         if !user_stats.is_empty() {
-            let mut stat_kids = vec![d::span_t("field-label", "Class Counts:".to_string())];
+            let mut stat_kids = vec![crate::components::dom::span_s(
+                "field-label",
+                "Class Counts:",
+            )];
             for us in user_stats {
                 let cls_name = s_field(&us, &["class"]).to_string();
                 let cnt = i_field(&us, &["count"]).max(0);
@@ -3356,38 +3929,14 @@ fn btn_sync_intel_tab(
     }));
 
     // Pre-2023 BTN Infohash Cross-Seed Scanner
-    let xseed_card = d::el(
-        "card",
-        vec![
-            d::el(
-                "card-head",
-                vec![d::el(
-                    "",
-                    vec![
-                        d::div_t(
-                            "card-title",
-                            "Pre-2023 BTN Infohash Cross-Seed Scanner".to_string(),
-                        ),
-                        d::div_t(
-                            "card-sub",
-                            "Checks SHA-1 hashes via BTN RPC and flags cross-tracker collisions that require an isolated client"
-                                .to_string(),
-                        ),
-                    ],
-                )],
-            ),
-            d::el(
-                "ops-filter-bar",
-                vec![
-                    d::input_aria(
+    let xseed_card = crate::components::dom::el3("card", crate::components::dom::el1("card-head", crate::components::dom::el2("", crate::components::dom::div_s("card-title", "Pre-2023 BTN Infohash Cross-Seed Scanner"), crate::components::dom::div_s("card-sub", "Checks SHA-1 hashes via BTN RPC and flags cross-tracker collisions that require an isolated client"))), crate::components::dom::el2("ops-filter-bar", d::input_aria(
                         "text",
                         "f-280 maxw-none",
                         "Optional 40-char SHA-1 hashes (comma-separated, leave blank to scan seeding transfers)...",
                         "Infohashes to scan on BTN",
                         btn_xseed_hashes,
                         None,
-                    ),
-                    d::btn_busy_lbl(
+                    ), d::btn_busy_lbl(
                         "btn sm primary",
                         "Scan Transfers",
                         "Scanning...",
@@ -3413,10 +3962,7 @@ fn btn_sync_intel_tab(
                                 }),
                             );
                         }),
-                    ),
-                ],
-            ),
-            d::dyn_v_boxed(Box::new(move || {
+                    )), d::dyn_v_boxed(Box::new(move || {
                 let out = btn_xseed_out.get();
                 if out.is_null() {
                     return d::empty_state(
@@ -3450,10 +3996,7 @@ fn btn_sync_intel_tab(
                 );
 
                 let hits_view = if hits.is_empty() {
-                    d::div_t(
-                        "field-hint",
-                        "No matching BTN releases found for the queried infohashes.".to_string(),
-                    )
+                    crate::components::dom::div_s("field-hint", "No matching BTN releases found for the queried infohashes.")
                 } else {
                     let rows: Vec<AnyView> = hits
                         .into_iter()
@@ -3511,24 +4054,13 @@ fn btn_sync_intel_tab(
                     )
                 };
 
-                d::el(
-                    "stack",
-                    vec![
-                        summary_badges,
-                        hits_view,
-                        d::raw_json(out, "Inspect raw cross-seed scan JSON"),
-                    ],
-                )
-            })),
-        ],
-    );
+                crate::components::dom::el3("stack", summary_badges, hits_view, d::raw_json(out, "Inspect raw cross-seed scan JSON"))
+            })));
 
-    d::el(
+    crate::components::dom::el2(
         "stack",
-        vec![
-            d::el("card", vec![sync_card_head, account_summary, intel_panel]),
-            xseed_card,
-        ],
+        crate::components::dom::el3("card", sync_card_head, account_summary, intel_panel),
+        xseed_card,
     )
 }
 
@@ -3836,7 +4368,7 @@ fn fmt_grouped_int(n: i64) -> String {
 fn time_cell(raw: &str) -> AnyView {
     let (rel, local, tip) = format_local_time_parts(raw);
     if (rel.is_empty() || rel == "—") && local.is_empty() {
-        return d::span_t("field-hint", "—".to_string());
+        return crate::components::dom::span_s("field-hint", "—");
     }
     let mut kids = Vec::new();
     if !rel.is_empty() {
@@ -3896,20 +4428,6 @@ fn split_csv(raw: &str) -> Vec<String> {
         .filter(|s| !s.is_empty())
         .map(ToString::to_string)
         .collect()
-}
-
-fn parse_non_neg_f64(raw: &str, default: f64) -> Result<f64, &'static str> {
-    let s = raw.trim();
-    if s.is_empty() {
-        return Ok(default);
-    }
-    let val = s
-        .parse::<f64>()
-        .map_err(|_| "Enter a valid non-negative number")?;
-    if !val.is_finite() || val < 0.0 {
-        return Err("Numeric thresholds must be >= 0");
-    }
-    Ok(val)
 }
 
 fn parse_opt_non_neg_f64(raw: &str) -> Result<Option<f64>, &'static str> {

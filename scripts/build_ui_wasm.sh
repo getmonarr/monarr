@@ -108,6 +108,14 @@ wasm-split --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-
   --primary-output="$DIST_DIR/primary.wasm" --secondary-output="$DIST_DIR/monarr_admin.wasm" \
   "$DIST_DIR/monarr_ui_bg.wasm"
 mv "$DIST_DIR/primary.wasm" "$DIST_DIR/monarr_ui_bg.wasm"
+wasm-opt -Oz -tnh --duplicate-function-elimination --merge-similar-functions \
+  --vacuum --dce --optimize-stack-ir --converge \
+  --strip-debug --strip-producers --strip-dwarf \
+  --enable-bulk-memory --enable-nontrapping-float-to-int \
+  --enable-sign-ext --enable-mutable-globals \
+  --enable-reference-types --enable-multivalue \
+  "$DIST_DIR/monarr_admin.wasm" -o "$DIST_DIR/monarr_admin.wasm.opt"
+mv "$DIST_DIR/monarr_admin.wasm.opt" "$DIST_DIR/monarr_admin.wasm"
 rm "$DIST_DIR/symbols" "$DIST_DIR/admin-functions"
 if command -v sha256sum >/dev/null; then
   ADMIN_HASH=$(sha256sum "$DIST_DIR/monarr_admin.wasm" | cut -c1-16)
@@ -133,6 +141,7 @@ echo "==> Concatenating & minifying CSS token stylesheets"
     "$UI_CRATE/styles/10-library-requests.css" \
     "$UI_CRATE/styles/11-pipeline.css" \
     "$UI_CRATE/styles/12-sheet.css" \
+    "$UI_CRATE/styles/13-livetv.css" \
     "$UI_CRATE/styles/07-responsive.css" \
     "$DIST_DIR/monarr_ui.css"
 )

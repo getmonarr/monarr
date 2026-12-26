@@ -77,7 +77,7 @@ impl LogView {
             kind,
         )];
         if peers {
-            out.push(d::div_t("field-hint","Historical events only. A past block does not identify the rule or prove a peer is still blocked. Review current rules in Settings.".into()));
+            out.push(crate::components::dom::div_s("field-hint", "Historical events only. A past block does not identify the rule or prove a peer is still blocked. Review current rules in Settings."));
             let summary = if rules.is_null() {
                 "Checking current rules…".into()
             } else if rules.get("load_error").is_some() {
@@ -142,13 +142,16 @@ impl LogView {
                 });
             }));
         }
-        actions.push(d::span_t(
+        actions.push(crate::components::dom::span_s(
             "field-hint",
-            "Only hides loaded entries in this dialog. History and rules stay intact.".into(),
+            "Only hides loaded entries in this dialog. History and rules stay intact.",
         ));
         out.push(d::el("flex wrap", actions));
         if visible.is_empty() {
-            out.push(d::div_t("field-hint", "No events to show.".into()));
+            out.push(crate::components::dom::div_s(
+                "field-hint",
+                "No events to show.",
+            ));
         } else if peers {
             let reasons: BTreeSet<_> = visible
                 .iter()
@@ -161,19 +164,17 @@ impl LogView {
                     .collect();
             let reason_sig = self.reason;
             let opts_for_sel = opts.clone();
-            out.push(d::el(
+            out.push(crate::components::dom::el2(
                 "flex wrap",
-                vec![
-                    d::select_ex(
-                        "",
-                        "input-sm",
-                        "Filter by reason",
-                        Box::new(move || reason_sig.get()),
-                        Box::new(move |v| reason_sig.set(v)),
-                        Box::new(move || opts_for_sel.clone()),
-                    ),
-                    d::checkbox_row("check-row", "Reveal addresses", self.reveal),
-                ],
+                d::select_ex(
+                    "",
+                    "input-sm",
+                    "Filter by reason",
+                    Box::new(move || reason_sig.get()),
+                    Box::new(move |v| reason_sig.set(v)),
+                    Box::new(move || opts_for_sel.clone()),
+                ),
+                d::checkbox_row("check-row", "Reveal addresses", self.reveal),
             ));
             let grouped = groups(&visible, &self.reason.get());
             let count = grouped

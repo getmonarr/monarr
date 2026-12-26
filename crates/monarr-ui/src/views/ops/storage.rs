@@ -5,7 +5,7 @@ use crate::api::{
 };
 use crate::components::dom::*;
 use crate::json_lite::{json, Value};
-use crate::state::{AppState, DangerConfirmReq, FetchSeq};
+use crate::state::{AppState, DangerConfirmReq, FetchSeq, LibraryTab, Route};
 use leptos::prelude::*;
 use std::collections::BTreeSet;
 
@@ -36,12 +36,9 @@ pub(in crate::views) fn workspace(app: AppState) -> AnyView {
             }),
         );
     });
-    el(
-        "page-wrap library-storage",
-        vec![
-            h2_cls("workspace-title", vec![text("Storage & seeding")]),
-            super::cleanup::panel(app),
-            dyn_v(move || {
+    crate::components::dom::el3("page-wrap library-storage", h2_cls("workspace-title", vec![text("Storage & seeding")]), crate::components::dom::el2("banner info flex wrap", crate::components::dom::span_s("field-hint", "Looking to delete duplicate 1080p or 720p files? Use the faster grouped cleanup view."), btn("btn sm", "Open Duplicates & cleanup", move || {
+                        app.navigate(Route::Library(LibraryTab::Duplicates))
+                    })), dyn_v(move || {
                 if !error.get().is_empty() {
                     return el_role(
                         "banner danger",
@@ -83,9 +80,7 @@ pub(in crate::views) fn workspace(app: AppState) -> AnyView {
                     ]
                     .into_any()
                 })
-            }),
-        ],
-    )
+            }))
 }
 
 pub(super) fn size(row: &Value, key: &str) -> String {
@@ -143,16 +138,14 @@ fn metrics(data: &Value, preview: bool) -> AnyView {
     let px = target_resolution(policy);
     let enabled = b_field(policy, &["enabled"]);
     let permanent = enabled && b_field(policy, &["permanent_delete"]);
-    let mut totals = vec![el(
+    let mut totals = vec![crate::components::dom::el2(
         "",
-        vec![
-            text_s(format!("Files outside {px}p")),
-            strong_t(
-                data["off_target_count"]
-                    .as_u64()
-                    .map_or_else(|| "—".into(), |n| n.to_string()),
-            ),
-        ],
+        text_s(format!("Files outside {px}p")),
+        strong_t(
+            data["off_target_count"]
+                .as_u64()
+                .map_or_else(|| "—".into(), |n| n.to_string()),
+        ),
     )];
     totals.extend(
         [
@@ -164,19 +157,19 @@ fn metrics(data: &Value, preview: bool) -> AnyView {
             ("awaiting_bytes", "Awaiting replacement"),
         ]
         .into_iter()
-        .map(|(key, label)| el("", vec![text(label), strong_t(size(data, key))])),
+        .map(|(key, label)| {
+            crate::components::dom::el2("", text(label), strong_t(size(data, key)))
+        }),
     );
     let mut body = vec![el("storage-totals", totals)];
-    body.push(div_t(
+    body.push(crate::components::dom::div_s(
         "field-hint",
-        "Totals show file sizes. Eligible originals still need final checks.".into(),
+        "Totals show file sizes. Eligible originals still need final checks.",
     ));
-    body.push(el(
+    body.push(crate::components::dom::el2(
         "banner info",
-        vec![
-            strong_t("Replacement history".into()),
-            div_t("", replacement_history(&data["replacement_space"])),
-        ],
+        crate::components::dom::strong_s("Replacement history"),
+        div_t("", replacement_history(&data["replacement_space"])),
     ));
     body.push(div_t("banner info", replacement_seeding(policy)));
     if preview {
@@ -244,19 +237,17 @@ impl Rule {
     fn row(self) -> AnyView {
         let domain = self.domain.get_untracked();
         let tracker = if domain.is_empty() {
-            el(
+            crate::components::dom::el2(
                 "field",
-                vec![
-                    span_t("field-label", "Add a tracker".into()),
-                    input_aria(
-                        "text",
-                        "sensitive-text",
-                        "seed.example",
-                        "Additional tracker domain",
-                        self.domain,
-                        None,
-                    ),
-                ],
+                crate::components::dom::span_s("field-label", "Add a tracker"),
+                input_aria(
+                    "text",
+                    "sensitive-text",
+                    "seed.example",
+                    "Additional tracker domain",
+                    self.domain,
+                    None,
+                ),
             )
         } else {
             strong_cls("sensitive-text", domain)
@@ -272,30 +263,28 @@ impl Rule {
                 ("ratio", "Ratio only"),
             ],
         );
-        el(
+        crate::components::dom::el3(
             "storage-rule",
-            vec![
-                tracker,
-                mode,
-                show_if(
-                    move || !self.mode.get().is_empty(),
-                    move || {
-                        vec![
-                            show_if(
-                                move || self.mode.get() != "ratio",
-                                move || rule_input("Seed hours", "72", self.hours),
-                            ),
-                            show_if(
-                                move || self.mode.get() != "time",
-                                move || rule_input("Seed ratio", "1.0", self.ratio),
-                            ),
-                            rule_input("Min. other seeders", "5", self.protect),
-                            rule_input("Solo bonus ×", "Optional", self.bonus),
-                        ]
-                        .into_any()
-                    },
-                ),
-            ],
+            tracker,
+            mode,
+            show_if(
+                move || !self.mode.get().is_empty(),
+                move || {
+                    vec![
+                        show_if(
+                            move || self.mode.get() != "ratio",
+                            move || rule_input("Seed hours", "72", self.hours),
+                        ),
+                        show_if(
+                            move || self.mode.get() != "time",
+                            move || rule_input("Seed ratio", "1.0", self.ratio),
+                        ),
+                        rule_input("Min. other seeders", "5", self.protect),
+                        rule_input("Solo bonus ×", "Optional", self.bonus),
+                    ]
+                    .into_any()
+                },
+            ),
         )
     }
 
@@ -485,7 +474,7 @@ fn policy_form(app: AppState, data: &Value, preview: RwSignal<Value>) -> AnyView
                         }
                     }),
                 )}
-                {show_if(move || permanent.get(), || div_t("banner danger", "Permanent deletion cannot be undone. This applies to current and future matches. Files already in recovery stay there.".into()))}
+                {show_if(move || permanent.get(), || crate::components::dom::div_s("banner danger", "Permanent deletion cannot be undone. This applies to current and future matches. Files already in recovery stay there."))}
                 {rule_input("Minimum other seeders for resolution replacements", "5", minimum)}
                 <div class="field-hint">"Enter 5 or more. Each tracker must meet this minimum or its own higher minimum. Your copy does not count."</div>
                 {check_ex(
@@ -507,10 +496,7 @@ fn policy_form(app: AppState, data: &Value, preview: RwSignal<Value>) -> AnyView
             } else {empty()}
         }),
         dyn_v(move || if show_preview() {
-            el("flex wrap", vec![
-                btn("btn", "Edit settings", move || preview.set(Value::Null)),
-                btn("btn primary", "Review & save", move || preview.with_untracked(|p| confirm(app, p))),
-            ])
+            crate::components::dom::el2("flex wrap", btn("btn", "Edit settings", move || preview.set(Value::Null)), btn("btn primary", "Review & save", move || preview.with_untracked(|p| confirm(app, p))))
         } else {
             btn_busy_lbl("btn primary", "Preview changes", "Checking…", Box::new(move || busy.get()), Box::new(dry_run.clone()))
         }),
@@ -608,7 +594,7 @@ fn inventory(report: Signal<RwSignal<Value>>) -> AnyView {
     let query = sig_str("");
     let scope = sig_str("");
     let sort = sig_str("");
-    let offset = RwSignal::new(0usize);
+    let offset = crate::components::dom::sig_usize(0);
     Effect::new(move |_| {
         report.get().with_untracked(|data| {
             if !s_field(data, &["review_digest"]).is_empty()
@@ -636,105 +622,102 @@ fn inventory(report: Signal<RwSignal<Value>>) -> AnyView {
         offset.set(0);
     });
     let seeds = move || tab.get() == "seeds";
-    el(
+    crate::components::dom::el3(
         "stack",
-        vec![
-            el(
-                "library-filters",
-                vec![
-                    segmented_cb(
-                        vec![("files", "Library files"), ("seeds", "Seeds & bonuses")],
-                        tab,
-                        move |key| {
-                            tab.set(key.to_string());
-                            scope.set(String::new());
-                            sort.set(String::new());
-                            query.set(String::new());
-                        },
-                    ),
-                    input_aria(
-                        "search",
-                        "sensitive-text",
-                        "Title, episode or tracker",
-                        "Search files or seeds",
-                        query,
-                        None,
-                    ),
-                    dyn_v(move || {
-                        if seeds() {
-                            vec![
-                                select_static(
-                                    "",
-                                    "Filter seeds",
-                                    scope,
-                                    &[
-                                        ("", "All torrents"),
-                                        ("sole_seeder", "Only seeder"),
-                                        ("rare", "Below seeder minimum"),
-                                        ("unknown", "Unknown seeder count"),
-                                        ("old", "At least a year old"),
-                                        ("bonus", "Bonus estimate"),
-                                        ("hold", "Protected"),
-                                    ],
-                                ),
-                                select_static(
-                                    "",
-                                    "Sort seeds",
-                                    sort,
-                                    &[
-                                        ("", "Fewest other seeders"),
-                                        ("age_days", "Oldest first"),
-                                        ("seed_hours", "Longest seeded"),
-                                        ("bonus_per_day", "Most points per day"),
-                                        ("bonus_multiplier", "Highest multiplier"),
-                                    ],
-                                ),
-                            ]
-                            .into_any()
-                        } else {
-                            vec![
-                                select_static(
-                                    "",
-                                    "Filter files",
-                                    scope,
-                                    &[
-                                        ("", "All files"),
-                                        ("off_target", "Outside target"),
-                                        ("duplicate", "Duplicates"),
-                                        ("cleanup_ready", "Eligible for local deletion"),
-                                        ("ready", "Eligible for resolution cleanup"),
-                                        ("waiting", "Waiting on seeds"),
-                                        ("awaiting", "Awaiting replacement"),
-                                        ("review", "Needs review"),
-                                        ("old", "Imported ≥ 1 year ago"),
-                                        ("keep", "Keep"),
-                                    ],
-                                ),
-                                select_static(
-                                    "",
-                                    "Sort files",
-                                    sort,
-                                    &[
-                                        ("", "Ready first"),
-                                        ("bytes", "Largest first"),
-                                        ("age_days", "Oldest first"),
-                                    ],
-                                ),
-                            ]
-                            .into_any()
-                        }
-                    }),
-                ],
+        crate::components::dom::el3(
+            "library-filters",
+            segmented_cb(
+                vec![("files", "Library files"), ("seeds", "Seeds & bonuses")],
+                tab,
+                move |key| {
+                    tab.set(key.to_string());
+                    scope.set(String::new());
+                    sort.set(String::new());
+                    query.set(String::new());
+                },
             ),
-            show_if(seeds, || {
-                div_t("field-hint", "Each row shows one tracker and transfer. The client reports the seeder count and time. Check your tracker for actual bonus credit.".into())
-            }),
+            input_aria(
+                "search",
+                "sensitive-text",
+                "Title, episode or tracker",
+                "Search files or seeds",
+                query,
+                None,
+            ),
             dyn_v(move || {
-                let key = tab.get();
-                let search = query.get().trim().to_ascii_lowercase();
-                let filter = scope.get();
-                let order = sort.get();
-                report.get().with(|data| {
+                if seeds() {
+                    vec![
+                        select_static(
+                            "",
+                            "Filter seeds",
+                            scope,
+                            &[
+                                ("", "All torrents"),
+                                ("sole_seeder", "Only seeder"),
+                                ("rare", "Below seeder minimum"),
+                                ("unknown", "Unknown seeder count"),
+                                ("old", "At least a year old"),
+                                ("bonus", "Bonus estimate"),
+                                ("hold", "Protected"),
+                            ],
+                        ),
+                        select_static(
+                            "",
+                            "Sort seeds",
+                            sort,
+                            &[
+                                ("", "Fewest other seeders"),
+                                ("age_days", "Oldest first"),
+                                ("seed_hours", "Longest seeded"),
+                                ("bonus_per_day", "Most points per day"),
+                                ("bonus_multiplier", "Highest multiplier"),
+                            ],
+                        ),
+                    ]
+                    .into_any()
+                } else {
+                    vec![
+                        select_static(
+                            "",
+                            "Filter files",
+                            scope,
+                            &[
+                                ("", "All files"),
+                                ("off_target", "Outside target"),
+                                ("duplicate", "Duplicates"),
+                                ("cleanup_ready", "Eligible for local deletion"),
+                                ("ready", "Eligible for resolution cleanup"),
+                                ("waiting", "Waiting on seeds"),
+                                ("awaiting", "Awaiting replacement"),
+                                ("review", "Needs review"),
+                                ("old", "Imported ≥ 1 year ago"),
+                                ("keep", "Keep"),
+                            ],
+                        ),
+                        select_static(
+                            "",
+                            "Sort files",
+                            sort,
+                            &[
+                                ("", "Ready first"),
+                                ("bytes", "Largest first"),
+                                ("age_days", "Oldest first"),
+                            ],
+                        ),
+                    ]
+                    .into_any()
+                }
+            }),
+        ),
+        show_if(seeds, || {
+            crate::components::dom::div_s("field-hint", "Each row shows one tracker and transfer. The client reports the seeder count and time. Check your tracker for actual bonus credit.")
+        }),
+        dyn_v(move || {
+            let key = tab.get();
+            let search = query.get().trim().to_ascii_lowercase();
+            let filter = scope.get();
+            let order = sort.get();
+            report.get().with(|data| {
                     let mut rows: Vec<_> = arr_field(data, &[&key])
                         .iter()
                         .filter(|r| matches_row(r, &filter, &search))
@@ -760,27 +743,15 @@ fn inventory(report: Signal<RwSignal<Value>>) -> AnyView {
                     let count = rows.len();
                     let start = offset.get().min((count - 1) / PAGE_SIZE * PAGE_SIZE);
                     let end = (start + PAGE_SIZE).min(count);
-                    let mut views = vec![el(
-                        "workspace-heading",
-                        vec![
-                            span_t("field-hint", format!("{}–{end} of {count}", start + 1)),
-                            if count > PAGE_SIZE {
-                                el(
-                                    "flex",
-                                    vec![
-                                        btn_dis("btn", "Previous".into(), start == 0, move || {
+                    let mut views = vec![crate::components::dom::el2("workspace-heading", span_t("field-hint", format!("{}–{end} of {count}", start + 1)), if count > PAGE_SIZE {
+                                crate::components::dom::el2("flex", btn_dis("btn", "Previous".into(), start == 0, move || {
                                             offset.set(start.saturating_sub(PAGE_SIZE))
-                                        }),
-                                        btn_dis("btn", "Next".into(), end == count, move || {
+                                        }), btn_dis("btn", "Next".into(), end == count, move || {
                                             offset.set(end)
-                                        }),
-                                    ],
-                                )
+                                        }))
                             } else {
                                 empty()
-                            },
-                        ],
-                    )];
+                            })];
                     views.extend(rows[start..end].iter().map(|row| {
                         if seeds() {
                             seed_row(row)
@@ -790,8 +761,7 @@ fn inventory(report: Signal<RwSignal<Value>>) -> AnyView {
                     }));
                     el("card storage-results", views)
                 })
-            }),
-        ],
+        }),
     )
 }
 
@@ -866,7 +836,7 @@ fn file_row(file: &Value) -> AnyView {
     };
     let mut tags = vec![span_t(cls, status.into())];
     if b_field(file, &["duplicate"]) {
-        tags.push(span_t("badge warn", "Duplicate".into()));
+        tags.push(crate::components::dom::span_s("badge warn", "Duplicate"));
     }
     let name = ["title", "episode", "edition"]
         .iter()
@@ -874,38 +844,30 @@ fn file_row(file: &Value) -> AnyView {
         .filter(|v| !v.is_empty())
         .collect::<Vec<_>>()
         .join(" · ");
-    let mut content = vec![el(
+    let mut content = vec![crate::components::dom::el3(
         "storage-line",
-        vec![
-            el(
-                "sensitive-text",
-                vec![
-                    strong_t(name),
-                    div_t("field-hint", s_field(file, &["path"]).to_string()),
-                ],
+        crate::components::dom::el2(
+            "sensitive-text",
+            strong_t(name),
+            div_t("field-hint", s_field(file, &["path"]).to_string()),
+        ),
+        crate::components::dom::el2(
+            "",
+            strong_t(format!(
+                "{} · {}",
+                s_field(file, &["resolution"]),
+                size(file, "bytes")
+            )),
+            div_t("field-hint", age(file)),
+        ),
+        crate::components::dom::el2(
+            "",
+            el("flex wrap", tags),
+            div_t(
+                "field-hint sensitive-text",
+                s_field(file, &["reason"]).into(),
             ),
-            el(
-                "",
-                vec![
-                    strong_t(format!(
-                        "{} · {}",
-                        s_field(file, &["resolution"]),
-                        size(file, "bytes")
-                    )),
-                    div_t("field-hint", age(file)),
-                ],
-            ),
-            el(
-                "",
-                vec![
-                    el("flex wrap", tags),
-                    div_t(
-                        "field-hint sensitive-text",
-                        s_field(file, &["reason"]).into(),
-                    ),
-                ],
-            ),
-        ],
+        ),
     )];
     for seed in arr_field(file, &["seed"]) {
         content.push(seed_details(seed));
@@ -935,7 +897,7 @@ fn seed_details(seed: &Value) -> AnyView {
     let domain = s_field(seed, &["tracker_domain"]);
     let mut tags = vec![];
     if b_field(seed, &["sole_seeder"]) {
-        tags.push(span_t("badge warn", "Only seeder".into()));
+        tags.push(crate::components::dom::span_s("badge warn", "Only seeder"));
     } else {
         let n = match seed["other_seeders"].as_u64() {
             Some(1) => "1 other seeder".into(),
@@ -976,62 +938,54 @@ fn seed_details(seed: &Value) -> AnyView {
     } else {
         "Inactive"
     };
-    el(
+    crate::components::dom::el3(
         "storage-line",
-        vec![
-            el(
-                "",
-                vec![
-                    strong_cls(
-                        "sensitive-text",
-                        if domain.is_empty() {
-                            "Unknown tracker"
-                        } else {
-                            domain
-                        }
-                        .into(),
-                    ),
-                    div_t("field-hint", format!("{active} · {}", age(seed))),
-                    el("flex wrap g-4", tags),
-                ],
+        crate::components::dom::el3(
+            "",
+            strong_cls(
+                "sensitive-text",
+                if domain.is_empty() {
+                    "Unknown tracker"
+                } else {
+                    domain
+                }
+                .into(),
             ),
-            el(
-                "",
-                vec![
-                    strong_t(format!(
-                        "{}h seeded · {} ratio",
-                        decimal(seed, "seed_hours"),
-                        decimal(seed, "ratio")
-                    )),
-                    div_t("field-hint", format!("Goal {goal}")),
-                    div_t(
-                        "field-hint",
-                        format!(
-                            "At least {} other seeders",
-                            seed["minimum_other_seeders"].as_u64().unwrap_or(5)
-                        ),
-                    ),
-                ],
+            div_t("field-hint", format!("{active} · {}", age(seed))),
+            el("flex wrap g-4", tags),
+        ),
+        crate::components::dom::el3(
+            "",
+            strong_t(format!(
+                "{}h seeded · {} ratio",
+                decimal(seed, "seed_hours"),
+                decimal(seed, "ratio")
+            )),
+            div_t("field-hint", format!("Goal {goal}")),
+            div_t(
+                "field-hint",
+                format!(
+                    "At least {} other seeders",
+                    seed["minimum_other_seeders"].as_u64().unwrap_or(5)
+                ),
             ),
-            el(
-                "",
-                vec![
-                    if b_field(seed, &["satisfied"]) {
-                        span_t("badge ok", "Seed requirements met".into())
-                    } else {
-                        span_t("badge warn", "Protected".into())
-                    },
-                    div_t(
-                        "field-hint",
-                        if b_field(seed, &["satisfied"]) {
-                            String::new()
-                        } else {
-                            s_field(seed, &["reason"]).to_string()
-                        },
-                    ),
-                ],
+        ),
+        crate::components::dom::el2(
+            "",
+            if b_field(seed, &["satisfied"]) {
+                crate::components::dom::span_s("badge ok", "Seed requirements met")
+            } else {
+                crate::components::dom::span_s("badge warn", "Protected")
+            },
+            div_t(
+                "field-hint",
+                if b_field(seed, &["satisfied"]) {
+                    String::new()
+                } else {
+                    s_field(seed, &["reason"]).to_string()
+                },
             ),
-        ],
+        ),
     )
 }
 

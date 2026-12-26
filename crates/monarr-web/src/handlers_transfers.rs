@@ -500,7 +500,11 @@ async fn add_frames(st: &WebAppState, summary: &mut Value, mut arriving: Vec<&Tr
         .transfer_titles(&hashes)
         .await
         .unwrap_or_default();
-    for row in faults.iter_mut().chain(&mut coming) {
+    for (is_fault, row) in faults
+        .iter_mut()
+        .map(|r| (true, r))
+        .chain(coming.iter_mut().map(|r| (false, r)))
+    {
         let Some(title) = row["info_hash"].as_str().and_then(|hash| titles.get(hash)) else {
             continue;
         };
@@ -508,6 +512,20 @@ async fn add_frames(st: &WebAppState, summary: &mut Value, mut arriving: Vec<&Tr
         for key in ["title", "poster_url"] {
             if let Some(value) = title.get(key) {
                 row[key] = value.clone();
+            }
+        }
+        if is_fault {
+            for key in [
+                "item_id",
+                "item_kind",
+                "search_node_id",
+                "search_node_kind",
+                "special_episode",
+                "blocklisted",
+            ] {
+                if let Some(value) = title.get(key) {
+                    row[key] = value.clone();
+                }
             }
         }
         if let Some(part) = part {
@@ -718,6 +736,17 @@ pub(crate) async fn api_transfers_list(
                         let mut row = attention_row(t, stalled);
                         if p.frames {
                             row["progress"] = json!(t.progress);
+                            if t.is_private {
+                                row["is_private"] = json!(true);
+                            }
+                            if let Some(dom) = t
+                                .tracker_domain
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                row["tracker_domain"] = json!(dom);
+                            }
                         }
                         attention.push(row);
                     }

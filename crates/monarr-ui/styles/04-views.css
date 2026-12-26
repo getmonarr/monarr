@@ -1532,14 +1532,7 @@
   gap: 10px;
 }
 
-/* Live TV Studio, Virtualized Lists, Failover Priority & EPG Grid */
-.livetv-studio-grid {
-  display: grid;
-  grid-template-columns: minmax(0, 1.25fr) minmax(320px, 1fr);
-  gap: var(--gap-section);
-  align-items: start;
-}
-
+/* Virtualized Lists, Failover Priority & Endpoint URLs */
 .vlist-viewport {
   height: clamp(360px, calc(100vh - 320px), 78vh);
   height: clamp(360px, calc(100dvh - 320px), 78dvh);
@@ -1596,109 +1589,6 @@
 .priority-row.drag-over {
   border-color: var(--accent);
   background: var(--accent-bg);
-}
-
-.epg-shell {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  min-width: 0;
-  max-width: 100%;
-}
-.epg-axis {
-  display: grid;
-  grid-template-columns: 185px minmax(0, 1fr);
-  gap: 8px;
-  padding: 6px 10px;
-  border-radius: var(--radius-sm);
-  background: var(--bg-elevated);
-  border: 1px solid var(--border-subtle);
-  align-items: center;
-  min-width: 0;
-  max-width: 100%;
-  overflow: hidden;
-}
-.epg-track-head {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 4px;
-  min-width: 0;
-  max-width: 100%;
-  overflow: hidden;
-}
-.epg-track-head > span {
-  flex-shrink: 0;
-  white-space: nowrap;
-}
-.epg-row {
-  display: grid;
-  grid-template-columns: 185px minmax(0, 1fr);
-  gap: 8px;
-  padding: 0 8px;
-  align-items: center;
-  border-bottom: 1px solid var(--border-subtle);
-  background: var(--bg-surface);
-  box-sizing: border-box;
-  min-width: 0;
-  max-width: 100%;
-}
-.epg-ch-col {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-}
-.epg-ch-btn {
-  border: none;
-  background: transparent;
-  color: var(--ink-1);
-  text-align: left;
-  padding: 4px 6px;
-  border-radius: var(--radius-sm);
-  font-size: var(--text-sm);
-  font-weight: 500;
-  width: 100%;
-  min-width: 0;
-  overflow: hidden;
-}
-.epg-ch-btn:hover { background: var(--bg-hover); }
-.epg-track {
-  position: relative;
-  height: 36px;
-  background: var(--bg-inset);
-  border-radius: var(--radius-sm);
-  overflow: hidden;
-  border: 1px solid var(--border-subtle);
-  min-width: 0;
-}
-.epg-now-line {
-  position: absolute;
-  top: 0;
-  bottom: 0;
-  width: 2px;
-  background: var(--danger);
-  z-index: 3;
-  pointer-events: none;
-}
-.epg-prog {
-  position: absolute;
-  top: 3px;
-  bottom: 3px;
-  padding: 0 7px;
-  border-radius: 4px;
-  border: 1px solid var(--accent-border);
-  background: var(--accent-bg);
-  color: var(--ink-1);
-  font-size: 12px;
-  text-align: left;
-  overflow: hidden;
-  display: flex;
-  align-items: center;
-}
-.epg-prog:hover {
-  background: var(--bg-active);
-  border-color: var(--accent);
 }
 
 .endpoint-url {
@@ -2198,10 +2088,10 @@
   border: 1px solid var(--border-subtle);
 }
 
-/* Credentials stay aligned across services. Long instance IDs wrap in full. */
+/* Credentials stay aligned across services. Long keys truncate cleanly with hover title. */
 .vault-page {
   --service-col: minmax(10rem, 18%);
-  --fields: minmax(0, 1fr) 10.5rem minmax(0, 1.1fr) 14.5rem;
+  --fields: minmax(0, 1fr) 10.5rem minmax(0, 1.1fr) 16rem;
   max-width: 1450px;
   padding-bottom: 3rem;
   container-type: inline-size;
@@ -2252,8 +2142,12 @@
 .vault-row + .vault-row { border-top: 1px solid var(--border-subtle); border-top-left-radius: 0; border-top-right-radius: 0; }
 .vault-row:hover, .vault-row:focus-within { background: var(--bg-hover); }
 .vault-field strong { font-weight: 550; font-size: 1rem; }
-.vault-key, .vault-date { margin-top: .2rem; color: var(--ink-3); font-size: var(--text-xs); overflow-wrap: anywhere; display: block; }
+.vault-key, .vault-date { margin-top: .2rem; color: var(--ink-3); font-size: var(--text-xs); display: block; }
+.vault-key { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
+.vault-date { overflow-wrap: anywhere; }
 .vault-detail { color: var(--ink-2); font-size: var(--text-sm); }
+.vault-hint { color: var(--ink-3); font-size: var(--text-xs); margin-top: .25rem; line-height: 1.4; overflow-wrap: break-word; }
+.vault-access .vault-hint { flex-basis: 100%; }
 .vault-access, .vault-plan { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem .6rem; }
 .vault-plan { width: 100%; color: var(--ink-2); font-size: var(--text-xs); }
 .vault-plan select { width: auto; min-width: 0; max-width: 100%; min-height: 2rem; font-size: var(--text-sm); }
@@ -2274,7 +2168,7 @@
   .vault-row > * { padding: 0; }
   .vault-state { text-align: right; }
   .vault-detail, .vault-actions { grid-column: 1 / -1; }
-  .vault-actions .btn { flex: 1; min-height: 44px; min-width: 44px; }
+  .vault-actions .btn { flex: 1 0 auto; white-space: nowrap; min-height: 44px; min-width: 44px; }
   .vault-search { flex-wrap: wrap; }
   .vault-search input[type=search] { flex-basis: 100%; }
   .vault-search svg { top: 1.35rem; }

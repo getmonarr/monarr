@@ -72,9 +72,9 @@ impl CatalogQuality {
     pub fn notice(self, app: AppState) -> AnyView {
         dyn_v(move || {
             if self.failed.get() {
-                div_t(
+                crate::components::dom::div_s(
                     "banner warn",
-                    "Resolution and duplicate details are unavailable. Refresh to retry.".into(),
+                    "Resolution and duplicate details are unavailable. Refresh to retry.",
                 )
             } else if self.copies.get() == "duplicates" {
                 matched(app, "Review duplicates on a title to compare copies of the same episode or movie. File counts include the copy you keep.")
@@ -84,11 +84,7 @@ impl CatalogQuality {
                     "Showing titles where a larger file has a copy at your target resolution.",
                 )
             } else if self.copies.get() == "recovery" {
-                div_t(
-                    "field-hint",
-                    "Open a title’s recovery list to restore a file or permanently delete reviewed copies to free space."
-                        .into(),
-                )
+                crate::components::dom::div_s("field-hint", "Open a title’s recovery list to restore a file or permanently delete reviewed copies to free space.")
             } else if self.resolution.get() == "off_target" && self.target.get() > 0 {
                 div_t(
                     "field-hint",
@@ -146,14 +142,12 @@ impl CatalogQuality {
 
 // One title at a time is slow for a whole library, so point at the list.
 fn matched(app: AppState, hint: &'static str) -> AnyView {
-    el(
+    crate::components::dom::el2(
         "flex wrap",
-        vec![
-            span_t("field-hint", hint.into()),
-            btn("btn sm", "Find and delete replaced files", move || {
-                app.navigate(Route::Library(LibraryTab::Storage))
-            }),
-        ],
+        span_t("field-hint", hint.into()),
+        btn("btn sm", "Open Duplicates & cleanup", move || {
+            app.navigate(Route::Library(LibraryTab::Duplicates))
+        }),
     )
 }
 

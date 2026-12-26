@@ -1324,11 +1324,16 @@ async fn transfer_titles_name_only_one_clear_visible_title_with_the_library_post
         titles[&hash('a')],
         json!({
             "title": "Title movie",
+            "item_id": "movie",
+            "item_kind": "movie",
             "poster_url": library["items"]["movie"]["signed_poster_url"],
         })
     );
     assert!(titles[&hash('a')]["poster_url"].is_string());
-    assert_eq!(titles[&hash('b')], json!({ "title": "Title bare" }));
+    assert_eq!(
+        titles[&hash('b')],
+        json!({ "title": "Title bare", "item_id": "bare", "item_kind": "movie" })
+    );
     // Two titles, a restricted title and an unknown transfer all stay unnamed.
     assert_eq!(titles.len(), 2);
 
@@ -1395,6 +1400,99 @@ async fn transfer_titles_name_only_one_clear_visible_title_with_the_library_post
     let old = rt.artwork_store.sign_url_with_exp("poster-sheet-old", exp);
     let sig = old.rsplit("sig=").next().unwrap().to_string();
     assert!(sheet("poster-sheet-old".into(), sig).await.is_err());
+
+    // Verify TV season-pack -> season node, single-episode -> episode node, and blocklisted flag.
+    let show = CatalogItem {
+        id: "tv-show".into(),
+        kind: MediaKind::Tv,
+        title: "Show One".into(),
+        year: None,
+        external_id: None,
+        monitored: true,
+        quality_profile: "HD".into(),
+        root_path: std::path::PathBuf::from("/tv"),
+        status: "wanted".into(),
+        metadata_json: json!({}),
+        created_at: now,
+        updated_at: now,
+    };
+    rt.db.upsert_catalog_item(&show).await.unwrap();
+    for (nid, parent, kind, idx) in [
+        ("tv-s1", None, monarr_core::CatalogNodeKind::Season, 1),
+        (
+            "tv-s1e1",
+            Some("tv-s1"),
+            monarr_core::CatalogNodeKind::Episode,
+            1,
+        ),
+        (
+            "tv-s1e2",
+            Some("tv-s1"),
+            monarr_core::CatalogNodeKind::Episode,
+            2,
+        ),
+    ] {
+        rt.db
+            .upsert_catalog_node(&monarr_core::CatalogNode {
+                id: nid.into(),
+                catalog_item_id: "tv-show".into(),
+                parent_node_id: parent.map(str::to_owned),
+                node_kind: kind,
+                index_number: Some(idx),
+                secondary_index: None,
+                title: nid.into(),
+                monitored: true,
+                air_or_release_at: None,
+                status: monarr_core::NodeStatus::Wanted,
+                cutoff_met: false,
+                domain_meta: json!({}),
+                created_at: now,
+                updated_at: now,
+            })
+            .await
+            .unwrap();
+    }
+    for (id, c, node_ids_json, blocklisted) in [
+        ("bind-ep", 'f', r#"["tv-s1e1"]"#, 0i64),
+        ("bind-pack", 'g', r#"["tv-s1e1","tv-s1e2"]"#, 1i64),
+    ] {
+        let h = hash(c);
+        let nids = node_ids_json.to_string();
+        rt.db
+            .with_conn(move |conn| {
+                conn.execute(
+                    "INSERT INTO transfer_bindings (id, info_hash, catalog_item_id, node_ids_json,
+                        release_title, grab_explanation_json, state, blocklisted, created_at, updated_at)
+                     VALUES (?1, ?2, 'tv-show', ?3, 'release', '{}', 'snatched', ?4, ?5, ?5)",
+                    monarr_db::rusqlite::params![id, h, nids, blocklisted, now.to_rfc3339()],
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))
+            })
+            .await
+            .unwrap();
+    }
+    let tv_titles = rt.transfer_titles(&['f', 'g'].map(hash)).await.unwrap();
+    assert_eq!(
+        tv_titles[&hash('f')],
+        json!({
+            "title": "Show One",
+            "item_id": "tv-show",
+            "item_kind": "tv",
+            "search_node_id": "tv-s1e1",
+            "search_node_kind": "episode",
+        })
+    );
+    assert_eq!(
+        tv_titles[&hash('g')],
+        json!({
+            "title": "Show One",
+            "item_id": "tv-show",
+            "item_kind": "tv",
+            "search_node_id": "tv-s1",
+            "search_node_kind": "season",
+            "blocklisted": true,
+        })
+    );
 }
 
 fn percent_encoding_decode(raw: &str) -> String {
@@ -11430,6 +11528,123 @@ async fn f015_indexer_upsert_and_test_block_monarr_own_web_listener_port() {
         rt.test_indexer_for_settings("local-mock").await,
         Err(MonarrError::Policy(_))
     ));
+
+    let _ = rt.shutdown(std::time::Duration::from_secs(5)).await;
+}
+
+#[tokio::test]
+async fn wire_btn_secret_preserves_native_db_rate_settings_and_upgrades_legacy_2_2_once() {
+    let tmp = TempDirGuard::new("monarr-btn-defaults");
+    let rt = build_test_runtime(&tmp.0).await;
+
+    // 1. Vault-only wire_btn_secret uses rpm=12, burst=10, max_queries_per_hour=150.
+    rt.secrets_set(
+        "btn.api_key",
+        json!({ "value": "btn-vault-only-key-012345", "verify": false }),
+    )
+    .await
+    .expect("set btn key");
+    let status = rt
+        .indexers
+        .list_status()
+        .await
+        .into_iter()
+        .find(|s| s.id == "btn-rpc")
+        .expect("btn-rpc registered");
+    assert_eq!(status.requests_per_minute, 12);
+    assert_eq!(status.burst, 10);
+    assert_eq!(status.max_queries_per_hour, Some(150));
+
+    // 2. Customized DB native_indexers row survives wire_btn_secret() & secrets_set()
+    //    while preserving Arc::ptr_eq between IndexerHub and MonarrRuntime.
+    let now = chrono::Utc::now();
+    let custom_row = monarr_db::NativeIndexerRow {
+        id: "btn-rpc".into(),
+        name: "BroadcastheNet (Custom)".into(),
+        preset_id: Some("btn".into()),
+        kind: "btn_json_rpc".into(),
+        url: "https://api.broadcasthe.net/".into(),
+        enabled: true,
+        priority: 3,
+        categories: vec![5000],
+        requests_per_minute: 20,
+        burst: 8,
+        max_queries_per_hour: Some(140),
+        interactive_reserve: Some(25),
+        hunt_enabled: true,
+        privacy: "private".into(),
+        api_key_slot: Some("btn.api_key".into()),
+        api_user_slot: None,
+        passkey_slot: None,
+        cookie_slot: None,
+        extra_params: Default::default(),
+        created_at: now,
+        updated_at: now,
+        seed_ratio: None,
+        seed_time_mins: None,
+        flaresolverr_enabled: false,
+    };
+    rt.db.upsert_native_indexer(&custom_row).await.unwrap();
+    rt.load_native_indexers_from_db().await.unwrap();
+    rt.wire_btn_secret().await.unwrap();
+    let after_wire = rt
+        .indexers
+        .list_status()
+        .await
+        .into_iter()
+        .find(|s| s.id == "btn-rpc")
+        .expect("btn-rpc after wire");
+    assert_eq!(after_wire.requests_per_minute, 20);
+    assert_eq!(after_wire.burst, 8);
+    assert_eq!(after_wire.max_queries_per_hour, Some(140));
+    assert_eq!(after_wire.interactive_reserve, Some(25));
+
+    rt.secrets_set(
+        "btn.api_key",
+        json!({ "value": "btn-rotated-key-0123456789", "verify": false }),
+    )
+    .await
+    .expect("rotate btn key");
+    let after_rotate = rt
+        .indexers
+        .list_status()
+        .await
+        .into_iter()
+        .find(|s| s.id == "btn-rpc")
+        .expect("btn-rpc after rotate");
+    assert_eq!(after_rotate.requests_per_minute, 20);
+    assert_eq!(after_rotate.burst, 8);
+    let hub_btn = rt.indexers.btn_rpc_client().expect("hub btn client");
+    let rt_btn = rt.btn_rpc.read().await.clone().expect("runtime btn client");
+    assert!(
+        Arc::ptr_eq(&hub_btn, &rt_btn),
+        "secrets_set must keep single shared BtnJsonRpcClient instance"
+    );
+
+    // 3. One-time upgrade transforms legacy untouched (2, 2) -> (12, 10), and a subsequent
+    //    explicit user choice of (2, 2) is NOT overwritten once the marker is set.
+    rt.db
+        .delete_kv("migration.btn_rate_defaults.v1")
+        .await
+        .unwrap();
+    let mut legacy = custom_row.clone();
+    legacy.requests_per_minute = 2;
+    legacy.burst = 2;
+    rt.db.upsert_native_indexer(&legacy).await.unwrap();
+    rt.load_native_indexers_from_db().await.unwrap();
+    let upgraded = rt.db.get_native_indexer("btn-rpc").await.unwrap().unwrap();
+    assert_eq!(upgraded.requests_per_minute, 12);
+    assert_eq!(upgraded.burst, 10);
+
+    // Now user explicitly sets (2, 2) again; marker prevents overwrite.
+    let mut user_chosen = upgraded;
+    user_chosen.requests_per_minute = 2;
+    user_chosen.burst = 2;
+    rt.db.upsert_native_indexer(&user_chosen).await.unwrap();
+    rt.load_native_indexers_from_db().await.unwrap();
+    let preserved = rt.db.get_native_indexer("btn-rpc").await.unwrap().unwrap();
+    assert_eq!(preserved.requests_per_minute, 2);
+    assert_eq!(preserved.burst, 2);
 
     let _ = rt.shutdown(std::time::Duration::from_secs(5)).await;
 }

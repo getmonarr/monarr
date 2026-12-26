@@ -1097,19 +1097,17 @@ fn render_indexer_card(
         badges.push(d::span_t("badge accent", source_app));
     }
     if !hunt_enabled {
-        badges.push(d::span_t("badge", "No Hunt".to_string()));
+        badges.push(crate::components::dom::span_s("badge", "No Hunt"));
     }
     if flaresolverr {
-        badges.push(d::span_t("badge warn", "FlareSolverr".to_string()));
+        badges.push(crate::components::dom::span_s("badge warn", "FlareSolverr"));
     }
 
     let mut card_kids = vec![
-        d::el(
+        crate::components::dom::el2(
             "flex ai-start jc-sb g-10",
-            vec![
-                d::el("mw-0 f-1", head_left),
-                d::el("shrink-0", vec![d::status_badge(status_tone, status_label)]),
-            ],
+            d::el("mw-0 f-1", head_left),
+            crate::components::dom::el1("shrink-0", d::status_badge(status_tone, status_label)),
         ),
         d::el("flex wrap g-6", badges),
         d::div_t(
@@ -1145,18 +1143,14 @@ fn render_indexer_card(
         if q_reset > 0 {
             detail.push_str(&crate::api::fmt_pre(" · resets ", &(fmt_duration(q_reset))));
         }
-        card_kids.push(d::el(
+        card_kids.push(crate::components::dom::el2(
             "stack g-4",
-            vec![
-                d::el(
-                    "row fs-xs",
-                    vec![
-                        d::span_t("field-label", "Hourly Quota".to_string()),
-                        d::span_t("mono field-hint", detail),
-                    ],
-                ),
-                d::progress_bar(pct, "progress-track sm", q_tone, q_used, q_cap),
-            ],
+            crate::components::dom::el2(
+                "row fs-xs",
+                crate::components::dom::span_s("field-label", "Hourly Quota"),
+                d::span_t("mono field-hint", detail),
+            ),
+            d::progress_bar(pct, "progress-track sm", q_tone, q_used, q_cap),
         ));
     }
 
@@ -1200,14 +1194,14 @@ fn render_indexer_card(
             ),
         )];
         if let Some(approval) = idx.get("btn_ip_approval").filter(|_| is_btn) {
-            deg_kids.push(d::div_t(
+            deg_kids.push(crate::components::dom::div_s(
                 "",
-                "BTN last rejected this server’s public IP (-32004).".into(),
+                "BTN last rejected this server’s public IP (-32004).",
             ));
             deg_kids.push(btn_approval_link(approval));
-            deg_kids.push(d::div_t(
+            deg_kids.push(crate::components::dom::div_s(
                 "",
-                "After approval, select Test connection.".into(),
+                "After approval, select Test connection.",
             ));
             deg_kids.push(d::details_box(
                 "",
@@ -1235,13 +1229,13 @@ fn render_indexer_card(
             {
                 d::empty()
             }
-            Some((fid, ok, msg)) if fid == id_fb => d::el(
+            Some((fid, ok, msg)) if fid == id_fb => crate::components::dom::el1(
                 if ok {
                     "banner ok p-7-10 fs-xs"
                 } else {
                     "banner danger p-7-10 fs-xs"
                 },
-                vec![d::span_t("sensitive-text", msg)],
+                d::span_t("sensitive-text", msg),
             ),
             _ => d::empty(),
         }
@@ -1378,9 +1372,9 @@ fn render_indexer_card(
             "",
             d::text("Manual override"),
             vec![
-                d::p_t(
+                crate::components::dom::p_s(
                     "field-hint",
-                    "Clear the pause without testing the connection.".into(),
+                    "Clear the pause without testing the connection.",
                 ),
                 reset,
             ],
@@ -1437,156 +1431,151 @@ fn render_preset_picker(
     presets: RwSignal<Vec<Value>>,
     preset_groups: RwSignal<Vec<Value>>,
 ) -> AnyView {
-    d::el(
+    crate::components::dom::el4(
         "subbox stack g-10",
-        vec![
-            d::el(
-                "row",
-                vec![
-                    d::span_t("field-label", "Select Tracker or Usenet Preset".to_string()),
-                    d::dyn_v_boxed(Box::new(move || {
-                        d::span_t(
-                            "badge mono",
-                            crate::api::fmt_suf(&(presets.get().len()), " presets"),
-                        )
-                    })),
-                ],
+        crate::components::dom::el2(
+            "row",
+            crate::components::dom::span_s("field-label", "Select Tracker or Usenet Preset"),
+            d::dyn_v_boxed(Box::new(move || {
+                d::span_t(
+                    "badge mono",
+                    crate::api::fmt_suf(&(presets.get().len()), " presets"),
+                )
+            })),
+        ),
+        crate::components::dom::el1(
+            "flex wrap g-8",
+            d::input_sig(
+                "search",
+                "f-220",
+                "Filter presets by name, kind, or protocol...",
+                form.preset_search,
             ),
-            d::el(
-                "flex wrap g-8",
-                vec![d::input_sig(
-                    "search",
-                    "f-220",
-                    "Filter presets by name, kind, or protocol...",
-                    form.preset_search,
-                )],
+        ),
+        crate::components::dom::el2(
+            "chip-bar",
+            d::chip_btn_dyn(
+                Box::new(move || form.preset_group.get() == "all"),
+                Box::new(move || crate::api::fmt_wrap("All (", &(presets.get().len()), ")")),
+                Box::new(move || form.preset_group.set("all".to_string())),
             ),
-            d::el(
-                "chip-bar",
-                vec![
-                    d::chip_btn_dyn(
-                        Box::new(move || form.preset_group.get() == "all"),
-                        Box::new(move || {
-                            crate::api::fmt_wrap("All (", &(presets.get().len()), ")")
-                        }),
-                        Box::new(move || form.preset_group.set("all".to_string())),
-                    ),
-                    d::dyn_v_boxed(Box::new(move || {
-                        let list = presets.get();
-                        let groups = preset_groups.get();
-                        let group_items: Vec<(String, String)> = if !groups.is_empty() {
-                            groups
-                                .into_iter()
-                                .map(|g| {
-                                    (
-                                        s_field(&g, &["id"]).to_string(),
-                                        s_field(&g, &["label"]).to_string(),
-                                    )
-                                })
-                                .filter(|(id, _)| !id.is_empty())
-                                .collect()
-                        } else {
-                            let mut seen = Vec::<(String, String)>::new();
-                            for p in &list {
-                                let gid = s_field(p, &["group"]).to_string();
-                                let glbl = s_field(p, &["group_label"]).to_string();
-                                if !gid.is_empty() && !seen.iter().any(|(x, _)| x == &gid) {
-                                    seen.push((
-                                        gid,
-                                        if glbl.is_empty() {
-                                            s_field(p, &["group"]).to_string()
-                                        } else {
-                                            glbl
-                                        },
-                                    ));
-                                }
-                            }
-                            seen
-                        };
-                        group_items
-                            .into_iter()
-                            .map(|(gid, glbl)| {
-                                let cnt = list
-                                    .iter()
-                                    .filter(|p| s_field(p, &["group"]) == gid)
-                                    .count();
-                                let g_cmp = gid.clone();
-                                let g_set = gid;
-                                let lbl = crate::api::sbuf!(glbl, " (", cnt, ")");
-                                d::chip_btn_dyn(
-                                    Box::new(move || form.preset_group.get() == g_cmp),
-                                    Box::new(move || lbl.clone()),
-                                    Box::new(move || form.preset_group.set(g_set.clone())),
-                                )
-                            })
-                            .collect::<Vec<AnyView>>()
-                            .into_any()
-                    })),
-                ],
-            ),
-            d::el(
-                "idx-grid-210",
-                vec![d::dyn_v_boxed(Box::new(move || {
-                    let q = form.preset_search.get().trim().to_ascii_lowercase();
-                    let grp = form.preset_group.get();
-                    let sel = form.preset_id.get();
-                    let filtered: Vec<Value> = presets
-                        .get()
+            d::dyn_v_boxed(Box::new(move || {
+                let list = presets.get();
+                let groups = preset_groups.get();
+                let group_items: Vec<(String, String)> = if !groups.is_empty() {
+                    groups
                         .into_iter()
-                        .filter(|p| {
-                            if grp != "all" && s_field(p, &["group"]) != grp {
-                                return false;
-                            }
-                            if q.is_empty() {
-                                return true;
-                            }
-                            [
-                                s_field(p, &["name"]),
-                                s_field(p, &["id"]),
-                                s_field(p, &["description"]),
-                                s_field(p, &["kind"]),
-                                s_field(p, &["protocol"]),
-                                s_field(p, &["group_label"]),
-                            ]
-                            .iter()
-                            .any(|s| s.to_ascii_lowercase().contains(&q))
-                        })
-                        .collect();
-                    if filtered.is_empty() {
-                        return d::div_t("field-hint", "No presets match that filter.".to_string());
-                    }
-                    filtered
-                        .into_iter()
-                        .map(|p| {
-                            let pid = s_field(&p, &["id"]).to_string();
-                            let pname = s_field(&p, &["name"]).to_string();
-                            let proto = s_field(&p, &["protocol"]).to_string();
-                            let priv_str = s_field(&p, &["privacy"]).to_string();
-                            let active = sel.eq_ignore_ascii_case(&pid);
-                            let p_click = p;
-                            d::btn_kids(
-                                if active {
-                                    "picker-option active card-surface"
-                                } else {
-                                    "picker-option card-surface"
-                                },
-                                String::new(),
-                                String::new(),
-                                Box::new(move || form.apply_preset(&p_click)),
-                                vec![
-                                    d::span_t("trunc fw-600", pname),
-                                    d::span_t(
-                                        "badge mono shrink-0",
-                                        crate::api::sbuf!(proto, "/", priv_str),
-                                    ),
-                                ],
+                        .map(|g| {
+                            (
+                                s_field(&g, &["id"]).to_string(),
+                                s_field(&g, &["label"]).to_string(),
                             )
                         })
-                        .collect::<Vec<AnyView>>()
-                        .into_any()
-                }))],
-            ),
-        ],
+                        .filter(|(id, _)| !id.is_empty())
+                        .collect()
+                } else {
+                    let mut seen = Vec::<(String, String)>::new();
+                    for p in &list {
+                        let gid = s_field(p, &["group"]).to_string();
+                        let glbl = s_field(p, &["group_label"]).to_string();
+                        if !gid.is_empty() && !seen.iter().any(|(x, _)| x == &gid) {
+                            seen.push((
+                                gid,
+                                if glbl.is_empty() {
+                                    s_field(p, &["group"]).to_string()
+                                } else {
+                                    glbl
+                                },
+                            ));
+                        }
+                    }
+                    seen
+                };
+                group_items
+                    .into_iter()
+                    .map(|(gid, glbl)| {
+                        let cnt = list
+                            .iter()
+                            .filter(|p| s_field(p, &["group"]) == gid)
+                            .count();
+                        let g_cmp = gid.clone();
+                        let g_set = gid;
+                        let lbl = crate::api::sbuf!(glbl, " (", cnt, ")");
+                        d::chip_btn_dyn(
+                            Box::new(move || form.preset_group.get() == g_cmp),
+                            Box::new(move || lbl.clone()),
+                            Box::new(move || form.preset_group.set(g_set.clone())),
+                        )
+                    })
+                    .collect::<Vec<AnyView>>()
+                    .into_any()
+            })),
+        ),
+        crate::components::dom::el1(
+            "idx-grid-210",
+            d::dyn_v_boxed(Box::new(move || {
+                let q = form.preset_search.get().trim().to_ascii_lowercase();
+                let grp = form.preset_group.get();
+                let sel = form.preset_id.get();
+                let filtered: Vec<Value> = presets
+                    .get()
+                    .into_iter()
+                    .filter(|p| {
+                        if grp != "all" && s_field(p, &["group"]) != grp {
+                            return false;
+                        }
+                        if q.is_empty() {
+                            return true;
+                        }
+                        [
+                            s_field(p, &["name"]),
+                            s_field(p, &["id"]),
+                            s_field(p, &["description"]),
+                            s_field(p, &["kind"]),
+                            s_field(p, &["protocol"]),
+                            s_field(p, &["group_label"]),
+                        ]
+                        .iter()
+                        .any(|s| s.to_ascii_lowercase().contains(&q))
+                    })
+                    .collect();
+                if filtered.is_empty() {
+                    return crate::components::dom::div_s(
+                        "field-hint",
+                        "No presets match that filter.",
+                    );
+                }
+                filtered
+                    .into_iter()
+                    .map(|p| {
+                        let pid = s_field(&p, &["id"]).to_string();
+                        let pname = s_field(&p, &["name"]).to_string();
+                        let proto = s_field(&p, &["protocol"]).to_string();
+                        let priv_str = s_field(&p, &["privacy"]).to_string();
+                        let active = sel.eq_ignore_ascii_case(&pid);
+                        let p_click = p;
+                        d::btn_kids(
+                            if active {
+                                "picker-option active card-surface"
+                            } else {
+                                "picker-option card-surface"
+                            },
+                            String::new(),
+                            String::new(),
+                            Box::new(move || form.apply_preset(&p_click)),
+                            vec![
+                                d::span_t("trunc fw-600", pname),
+                                d::span_t(
+                                    "badge mono shrink-0",
+                                    crate::api::sbuf!(proto, "/", priv_str),
+                                ),
+                            ],
+                        )
+                    })
+                    .collect::<Vec<AnyView>>()
+                    .into_any()
+            })),
+        ),
     )
 }
 
@@ -1631,92 +1620,85 @@ fn render_cred_field_row(
     let ctrl_id = crate::views::ops::next_ctrl_id("idx-cred");
     let ctrl_id_for = ctrl_id.clone();
     let label_aria = label_txt.clone();
-    d::el(
+    crate::components::dom::el2(
         "field",
-        vec![
-            d::el(
-                "row g-6",
-                vec![
-                    view! { <label class="field-label" for=ctrl_id_for>{label_txt}</label> }
-                        .into_any(),
-                    d::dyn_v_boxed(Box::new(move || {
-                        let (sealed, hint) = sealed_now();
-                        let badge_label = if sealed {
-                            if hint.is_empty() {
-                                "Sealed in Vault".to_string()
-                            } else {
-                                crate::api::fmt_wrap("Sealed in Vault (", &(hint), ")")
-                            }
-                        } else {
-                            "Not set".to_string()
-                        };
-                        let badge_tone = if sealed {
-                            "ok"
-                        } else if required {
-                            "warn"
-                        } else {
-                            "info"
-                        };
-                        d::el(
-                            "sensitive-text",
-                            vec![d::badge_icon(
-                                badge_tone,
-                                badge_label,
-                                if sealed {
-                                    IconKind::Lock
-                                } else {
-                                    IconKind::Info
-                                },
-                            )],
-                        )
-                    })),
-                ],
-            ),
-            d::el(
-                "flex g-6",
-                vec![
-                    view! {
-                        <input
-                            id=ctrl_id
-                            class="f-1"
-                            type=move || if show_sig.get() { "text" } else { "password" }
-                            aria-label=label_aria
-                            placeholder=move || {
-                                let (sealed, _) = sealed_for_ph();
-                                if is_edit && sealed {
-                                    crate::api::fmt_wrap(
-                                        "Leave blank to keep existing (",
-                                        &(placeholder_base),
-                                        ")",
-                                    )
-                                } else {
-                                    placeholder_base.clone()
-                                }
-                            }
-                            prop:value=move || val_sig.get()
-                            on:input=move |ev| val_sig.set(event_target_value(&ev))
-                        />
+        crate::components::dom::el2(
+            "row g-6",
+            view! { <label class="field-label" for=ctrl_id_for>{label_txt}</label> }.into_any(),
+            d::dyn_v_boxed(Box::new(move || {
+                let (sealed, hint) = sealed_now();
+                let badge_label = if sealed {
+                    if hint.is_empty() {
+                        "Sealed in Vault".to_string()
+                    } else {
+                        crate::api::fmt_wrap("Sealed in Vault (", &(hint), ")")
                     }
-                    .into_any(),
-                    d::btn_kids(
-                        "btn sm icon-btn",
-                        "Toggle visibility".to_string(),
-                        "Toggle visibility".to_string(),
-                        Box::new(move || show_sig.update(|v| *v = !*v)),
-                        vec![d::dyn_v_boxed(Box::new(move || {
-                            d::icon(
-                                if show_sig.get() {
-                                    IconKind::EyeOff
-                                } else {
-                                    IconKind::Eye
-                                },
-                                15,
-                            )
-                        }))],
+                } else {
+                    "Not set".to_string()
+                };
+                let badge_tone = if sealed {
+                    "ok"
+                } else if required {
+                    "warn"
+                } else {
+                    "info"
+                };
+                crate::components::dom::el1(
+                    "sensitive-text",
+                    d::badge_icon(
+                        badge_tone,
+                        badge_label,
+                        if sealed {
+                            IconKind::Lock
+                        } else {
+                            IconKind::Info
+                        },
                     ),
-                ],
+                )
+            })),
+        ),
+        crate::components::dom::el2(
+            "flex g-6",
+            view! {
+                <input
+                    id=ctrl_id
+                    class="f-1"
+                    type=move || if show_sig.get() { "text" } else { "password" }
+                    aria-label=label_aria
+                    placeholder=move || {
+                        let (sealed, _) = sealed_for_ph();
+                        if is_edit && sealed {
+                            crate::api::fmt_wrap(
+                                "Leave blank to keep existing (",
+                                &(placeholder_base),
+                                ")",
+                            )
+                        } else {
+                            placeholder_base.clone()
+                        }
+                    }
+                    prop:value=move || val_sig.get()
+                    on:input=move |ev| val_sig.set(event_target_value(&ev))
+                />
+            }
+            .into_any(),
+            d::btn_kids(
+                "btn sm icon-btn",
+                "Toggle visibility".to_string(),
+                "Toggle visibility".to_string(),
+                Box::new(move || show_sig.update(|v| *v = !*v)),
+                vec![d::dyn_v_boxed(Box::new(move || {
+                    d::icon(
+                        if show_sig.get() {
+                            IconKind::EyeOff
+                        } else {
+                            IconKind::Eye
+                        },
+                        15,
+                    )
+                }))],
             ),
-        ],
+        ),
     )
 }
 
@@ -1729,30 +1711,20 @@ fn render_indexer_modal(
 ) -> AnyView {
     let head_left = Box::new(move || {
         vec![
-            d::el(
-                "flex wrap",
-                vec![
-                    d::h3_dyn(Box::new(move || {
+            crate::components::dom::el2("flex wrap", d::h3_dyn(Box::new(move || {
                         if form.editing_id.get().is_some() {
                             "Edit Native Indexer"
                         } else {
                             "Add Native Indexer"
                         }
                         .to_string()
-                    })),
-                    d::dyn_v_boxed(Box::new(move || {
+                    })), d::dyn_v_boxed(Box::new(move || {
                         form.editing_id
                             .get()
                             .map(|id| d::span_t("badge mono sensitive-text", id))
                             .unwrap_or_else(d::empty)
-                    })),
-                ],
-            ),
-            d::div_t(
-                "card-sub",
-                "Credentials are sealed into the write-only AES-256-GCM Vault and never echoed back."
-                    .to_string(),
-            ),
+                    }))),
+            crate::components::dom::div_s("card-sub", "Credentials are sealed into the write-only AES-256-GCM Vault and never echoed back."),
         ]
     });
 
@@ -1792,203 +1764,174 @@ fn render_indexer_modal(
                 inner.push(d::div_t("explainer-banner-text", desc));
             }
             if !hint.is_empty() {
-                inner.push(d::el(
+                inner.push(crate::components::dom::el2(
                     "explainer-banner-text",
-                    vec![d::strong_t("Setup: ".to_string()), hint.into_any()],
+                    crate::components::dom::strong_s("Setup: "),
+                    hint.into_any(),
                 ));
             }
-            d::el(
+            crate::components::dom::el1(
                 "explainer-banner accent",
-                vec![d::el("explainer-banner-body", inner)],
+                d::el("explainer-banner-body", inner),
             )
         }));
 
-        let identity_section = d::el(
+        let identity_section = crate::components::dom::el4(
             "subbox stack g-10",
-            vec![
-                d::div_t("field-label", "Identity & Connection".to_string()),
-                d::el(
-                    "two-col sensitive-text",
-                    vec![
-                        d::field_input_ty(
-                            "Indexer Name",
-                            "text",
-                            "e.g. BroadcasTheNet (BTN)",
-                            form.name,
-                        ),
-                        d::el(
-                            "stack g-4",
-                            vec![
-                                d::field_input_ty(
-                                    "Base URL",
-                                    "url",
-                                    "https://tracker.example.org",
-                                    form.url,
-                                ),
-                                d::dyn_v_boxed(Box::new(move || {
-                                    if form.editing_id.get().is_some() && form.url_redacted.get() {
-                                        let pv = form.url_redacted_preview.get();
-                                        d::div_t(
+            crate::components::dom::div_s("field-label", "Identity & Connection"),
+            crate::components::dom::el2(
+                "two-col sensitive-text",
+                d::field_input_ty(
+                    "Indexer Name",
+                    "text",
+                    "e.g. BroadcasTheNet (BTN)",
+                    form.name,
+                ),
+                crate::components::dom::el2(
+                    "stack g-4",
+                    d::field_input_ty("Base URL", "url", "https://tracker.example.org", form.url),
+                    d::dyn_v_boxed(Box::new(move || {
+                        if form.editing_id.get().is_some() && form.url_redacted.get() {
+                            let pv = form.url_redacted_preview.get();
+                            d::div_t(
                                             "field-hint sensitive-text",
                                             format!("Stored URL contains redacted secret ({pv}). Leave blank to keep the stored URL unchanged, or enter a full replacement URL."),
                                         )
-                                    } else {
-                                        d::empty()
-                                    }
-                                })),
-                            ],
-                        ),
-                    ],
+                        } else {
+                            d::empty()
+                        }
+                    })),
                 ),
-                d::el(
-                    "three-col",
-                    vec![
-                        d::el(
-                            "field",
-                            vec![
-                                d::label_for("idx-adapter-kind", "Adapter Kind".to_string()),
-                                d::select_ex(
-                                    "idx-adapter-kind",
-                                    "",
-                                    "",
-                                    Box::new(move || form.kind.get()),
-                                    Box::new(move |raw| {
-                                        let next_k = normalize_kind_str(&raw);
-                                        form.kind.set(next_k.clone());
-                                        let cur_pid = form.preset_id.get_untracked();
-                                        if !cur_pid.is_empty() {
-                                            let matches_preset =
-                                                presets.get_untracked().iter().any(|p| {
-                                                    s_field(p, &["id"])
-                                                        .eq_ignore_ascii_case(&cur_pid)
-                                                        && normalize_kind_str(s_field(p, &["kind"]))
-                                                            == next_k
-                                                });
-                                            if !matches_preset {
-                                                form.preset_id.set(String::new());
-                                            }
-                                        }
-                                        if matches!(next_k.as_str(), "btn_json_rpc" | "ptp") {
-                                            form.flaresolverr_enabled.set(false);
-                                        }
-                                    }),
-                                    Box::new(move || {
-                                        let mut opts: Vec<(String, String)> = ADAPTER_KINDS
-                                            .iter()
-                                            .map(|&(v, lbl)| (v.to_string(), lbl.to_string()))
-                                            .collect();
-                                        if form.kind.get() == "cardigann" {
-                                            opts.push((
-                                                "cardigann".to_string(),
-                                                "Cardigann".to_string(),
-                                            ));
-                                        }
-                                        opts
-                                    }),
-                                ),
-                            ],
-                        ),
-                        d::field_select(
-                            "Privacy",
-                            form.privacy,
-                            &[
-                                ("private", "private"),
-                                ("semi-private", "semi-private"),
-                                ("public", "public"),
-                            ],
-                        ),
-                        d::num_field("Priority (1 = highest)", "", "", "", form.priority),
-                    ],
-                ),
-                d::checkbox_row(
-                    "check-row",
-                    "Enabled for automated search, RSS sync, and interactive search",
-                    form.enabled,
-                ),
-            ],
-        );
-
-        let creds_section = d::el(
-            "subbox stack g-10",
-            vec![
-                d::el(
-                    "row",
-                    vec![
-                        d::span_t(
-                            "field-label",
-                            "Authentication & Vault Credentials".to_string(),
-                        ),
-                        d::dyn_v_boxed(Box::new(move || {
-                            if form.editing_id.get().is_some() {
-                                d::span_t(
-                                    "field-hint",
-                                    "Leave blank to keep existing Vault secret".to_string(),
-                                )
-                            } else {
-                                d::empty()
+            ),
+            crate::components::dom::el3(
+                "three-col",
+                crate::components::dom::el2(
+                    "field",
+                    d::label_for("idx-adapter-kind", "Adapter Kind".to_string()),
+                    d::select_ex(
+                        "idx-adapter-kind",
+                        "",
+                        "",
+                        Box::new(move || form.kind.get()),
+                        Box::new(move |raw| {
+                            let next_k = normalize_kind_str(&raw);
+                            form.kind.set(next_k.clone());
+                            let cur_pid = form.preset_id.get_untracked();
+                            if !cur_pid.is_empty() {
+                                let matches_preset = presets.get_untracked().iter().any(|p| {
+                                    s_field(p, &["id"]).eq_ignore_ascii_case(&cur_pid)
+                                        && normalize_kind_str(s_field(p, &["kind"])) == next_k
+                                });
+                                if !matches_preset {
+                                    form.preset_id.set(String::new());
+                                }
                             }
-                        })),
+                            if matches!(next_k.as_str(), "btn_json_rpc" | "ptp") {
+                                form.flaresolverr_enabled.set(false);
+                            }
+                        }),
+                        Box::new(move || {
+                            let mut opts: Vec<(String, String)> = ADAPTER_KINDS
+                                .iter()
+                                .map(|&(v, lbl)| (v.to_string(), lbl.to_string()))
+                                .collect();
+                            if form.kind.get() == "cardigann" {
+                                opts.push(("cardigann".to_string(), "Cardigann".to_string()));
+                            }
+                            opts
+                        }),
+                    ),
+                ),
+                d::field_select(
+                    "Privacy",
+                    form.privacy,
+                    &[
+                        ("private", "private"),
+                        ("semi-private", "semi-private"),
+                        ("public", "public"),
                     ],
                 ),
-                d::dyn_v_boxed(Box::new(move || {
-                    let list = presets.get();
-                    let pid = form.preset_id.get();
-                    let eid_opt = form.editing_id.get();
-                    let is_edit = eid_opt.is_some();
-                    let eid = eid_opt.unwrap_or_default();
-                    let kind = form.kind.get();
-                    let url = form.url.get_untracked();
-                    let matched = resolve_preset(&list, &pid, &eid, &kind, &url, is_edit);
-                    let fields = cred_fields_for(matched, &kind);
-                    if fields.is_empty() {
-                        return d::div_t(
-                            "field-hint",
-                            "No API credentials required for this public feed.".to_string(),
-                        );
-                    }
-                    d::el(
-                        "two-col",
-                        fields
-                            .into_iter()
-                            .map(|f| render_cred_field_row(f, form, is_edit, secrets))
-                            .collect(),
-                    )
-                })),
-            ],
+                d::num_field("Priority (1 = highest)", "", "", "", form.priority),
+            ),
+            d::checkbox_row(
+                "check-row",
+                "Enabled for automated search, RSS sync, and interactive search",
+                form.enabled,
+            ),
         );
 
-        let cats_section = d::el(
-            "subbox stack g-8",
-            vec![
-                d::div_t("field-label", "Newznab / Torznab Categories".to_string()),
+        let creds_section = crate::components::dom::el2(
+            "subbox stack g-10",
+            crate::components::dom::el2(
+                "row",
+                crate::components::dom::span_s("field-label", "Authentication & Vault Credentials"),
+                d::dyn_v_boxed(Box::new(move || {
+                    if form.editing_id.get().is_some() {
+                        crate::components::dom::span_s(
+                            "field-hint",
+                            "Leave blank to keep existing Vault secret",
+                        )
+                    } else {
+                        d::empty()
+                    }
+                })),
+            ),
+            d::dyn_v_boxed(Box::new(move || {
+                let list = presets.get();
+                let pid = form.preset_id.get();
+                let eid_opt = form.editing_id.get();
+                let is_edit = eid_opt.is_some();
+                let eid = eid_opt.unwrap_or_default();
+                let kind = form.kind.get();
+                let url = form.url.get_untracked();
+                let matched = resolve_preset(&list, &pid, &eid, &kind, &url, is_edit);
+                let fields = cred_fields_for(matched, &kind);
+                if fields.is_empty() {
+                    return crate::components::dom::div_s(
+                        "field-hint",
+                        "No API credentials required for this public feed.",
+                    );
+                }
                 d::el(
-                    "chip-bar",
-                    STANDARD_CATEGORIES
-                        .iter()
-                        .map(|&(cat_id, label)| {
-                            d::chip_btn_dyn(
-                                Box::new(move || form.selected_cats.get().contains(&cat_id)),
-                                Box::new(move || label.to_string()),
-                                Box::new(move || {
-                                    form.selected_cats.update(|cats| {
-                                        if let Some(pos) = cats.iter().position(|&c| c == cat_id) {
-                                            cats.remove(pos);
-                                        } else {
-                                            cats.push(cat_id);
-                                        }
-                                    });
-                                }),
-                            )
-                        })
+                    "two-col",
+                    fields
+                        .into_iter()
+                        .map(|f| render_cred_field_row(f, form, is_edit, secrets))
                         .collect(),
-                ),
-                d::field_input_ty(
-                    "Custom Category IDs (CSV)",
-                    "text",
-                    "e.g. 2040, 2045, 5040",
-                    form.custom_cats_csv,
-                ),
-            ],
+                )
+            })),
+        );
+
+        let cats_section = crate::components::dom::el3(
+            "subbox stack g-8",
+            crate::components::dom::div_s("field-label", "Newznab / Torznab Categories"),
+            d::el(
+                "chip-bar",
+                STANDARD_CATEGORIES
+                    .iter()
+                    .map(|&(cat_id, label)| {
+                        d::chip_btn_dyn(
+                            Box::new(move || form.selected_cats.get().contains(&cat_id)),
+                            Box::new(move || label.to_string()),
+                            Box::new(move || {
+                                form.selected_cats.update(|cats| {
+                                    if let Some(pos) = cats.iter().position(|&c| c == cat_id) {
+                                        cats.remove(pos);
+                                    } else {
+                                        cats.push(cat_id);
+                                    }
+                                });
+                            }),
+                        )
+                    })
+                    .collect(),
+            ),
+            d::field_input_ty(
+                "Custom Category IDs (CSV)",
+                "text",
+                "e.g. 2040, 2045, 5040",
+                form.custom_cats_csv,
+            ),
         );
 
         let rate_section = d::details_box(
@@ -1998,50 +1941,44 @@ fn render_indexer_modal(
             vec![d::el(
                 "stack g-10 mt-10",
                 vec![
-                    d::el(
+                    crate::components::dom::el2(
                         "two-col",
-                        vec![
-                            d::num_field("Requests / Minute", "1", "", "", form.rpm),
-                            d::num_field("Burst", "1", "", "", form.burst),
-                        ],
+                        d::num_field("Requests / Minute", "1", "", "", form.rpm),
+                        d::num_field("Burst", "1", "", "", form.burst),
                     ),
-                    d::el(
+                    crate::components::dom::el2(
                         "two-col",
-                        vec![
-                            d::num_field(
-                                "Max Queries / Hour",
-                                "1",
-                                "",
-                                "Unlimited (e.g. 150 for BTN)",
-                                form.max_qph,
-                            ),
-                            d::num_field(
-                                "Interactive Reserve (calls/hr)",
-                                "0",
-                                "",
-                                "Optional reserve before BacklogHunt yields",
-                                form.interactive_reserve,
-                            ),
-                        ],
+                        d::num_field(
+                            "Max Queries / Hour",
+                            "1",
+                            "",
+                            "Unlimited (e.g. 150 for BTN)",
+                            form.max_qph,
+                        ),
+                        d::num_field(
+                            "Interactive Reserve (calls/hr)",
+                            "0",
+                            "",
+                            "Optional reserve before BacklogHunt yields",
+                            form.interactive_reserve,
+                        ),
                     ),
-                    d::el(
+                    crate::components::dom::el2(
                         "two-col",
-                        vec![
-                            d::num_field(
-                                "Seed Ratio Goal",
-                                "0",
-                                "0.1",
-                                "Optional (e.g. 1.0)",
-                                form.seed_ratio,
-                            ),
-                            d::num_field(
-                                "Min Seed Time (minutes)",
-                                "0",
-                                "",
-                                "Optional (e.g. 4320 for 72h)",
-                                form.seed_time_mins,
-                            ),
-                        ],
+                        d::num_field(
+                            "Seed Ratio Goal",
+                            "0",
+                            "0.1",
+                            "Optional (e.g. 1.0)",
+                            form.seed_ratio,
+                        ),
+                        d::num_field(
+                            "Min Seed Time (minutes)",
+                            "0",
+                            "",
+                            "Optional (e.g. 4320 for 72h)",
+                            form.seed_time_mins,
+                        ),
                     ),
                     d::checkbox_row(
                         "check-row",
@@ -2067,18 +2004,15 @@ fn render_indexer_modal(
                             }),
                         )];
                         if forbidden {
-                            fs_kids.push(d::el(
-                                "banner warn p-7-10 fs-xs",
-                                vec![d::span_kids(
+                            fs_kids.push(crate::components::dom::el1("banner warn p-7-10 fs-xs", d::span_kids(
                                     "",
                                     vec![
-                                        d::strong_t("Compliance Block: ".to_string()),
+                                        crate::components::dom::strong_s("Compliance Block: "),
                                         d::text(
                                             "FlareSolverr is strictly forbidden on BroadcasTheNet (BTN) and PassThePopcorn (PTP).",
                                         ),
                                     ],
-                                )],
-                            ));
+                                )));
                         }
                         d::el("stack g-4", fs_kids)
                     })),
@@ -2226,7 +2160,7 @@ fn render_scorer_lab(
     let lab_busy = d::sig_bool(false);
     let lab_out = d::sig_null();
 
-    let revision = RwSignal::new(0u64);
+    let revision = crate::components::dom::sig_u64(0);
     let submitted = RwSignal::new(None);
     let inputs = move || {
         (
@@ -2242,7 +2176,7 @@ fn render_scorer_lab(
         evaluate_scorer_lab(data, lab_busy, lab_out, revision);
     };
 
-    let mut sample_chips = vec![d::span_t("field-hint", "Samples:".to_string())];
+    let mut sample_chips = vec![crate::components::dom::span_s("field-hint", "Samples:")];
     for &(label, title) in SAMPLE_RELEASES {
         sample_chips.push(d::btn_boxed(
             "chip",
@@ -2255,95 +2189,97 @@ fn render_scorer_lab(
         ));
     }
 
-    d::el(
+    crate::components::dom::el4(
         "card",
-        vec![
-            d::card_head(
-                "Release simulation",
-                "See how a quality profile scores a release title without searching or downloading.",
-                vec![d::el_role(
-                    "segmented",
-                    "group",
-                    "Media Kind".to_string(),
-                    false,
-                    vec![
-                        d::seg_btn(lab_kind, "auto", "Auto"),
-                        d::seg_btn(lab_kind, "tv", "TV"),
-                        d::seg_btn(lab_kind, "movie", "Movie"),
-                    ],
-                )],
-            ),
-            d::el(
-                "flex wrap g-8",
+        d::card_head(
+            "Release simulation",
+            "See how a quality profile scores a release title without searching or downloading.",
+            vec![d::el_role(
+                "segmented",
+                "group",
+                "Media Kind".to_string(),
+                false,
                 vec![
-                    d::input_ex(d::InputCfg {
-                        id: "",
-                        cls: "f-2 mw-260",
-                        min: "",
-                        step: "",
-                        ty: Box::new(|| "text"),
-                        placeholder: Box::new(|| {
-                            "Dune.Part.Two.2024.2160p.UHD.BluRay.REMUX.DV.TrueHD.Atmos-FraMeSToR"
-                                .to_string()
-                        }),
-                        value: Box::new(move || lab_title.get()),
-                        on_input: Box::new(move |v| lab_title.set(v)),
-                        on_enter: Some(Box::new(run_eval)),
-                    }),
-                    d::select_ex(
-                        "scorer-lab-profile",
-                        "mw-190",
-                        "Scoring profile",
-                        Box::new(move || lab_profile.get()),
-                        Box::new(move |v| lab_profile.set(v)),
-                        Box::new(move || {
-                            let tvs = tv_profiles.get();
-                            let movies = movie_profiles.get();
-                            let mut seen = BTreeSet::<String>::new();
-                            let mut opts: Vec<(String, String)> = Vec::new();
-                            for (tag, rows) in [("TV", tvs), ("Movie", movies)] {
-                                for p in rows {
-                                    let name = s_field(&p, &["name"]).to_string();
-                                    let id = s_field(&p, &["id"]).to_string();
-                                    let val = if !id.is_empty() { id } else { name.clone() };
-                                    if !val.is_empty() && seen.insert(val.to_ascii_lowercase()) {
-                                        opts.push((val, crate::api::sbuf!("[", tag, "] ", name)));
-                                    }
-                                }
-                            }
-                            for &(val, label) in FALLBACK_PROFILES {
-                                if seen.insert(val.to_ascii_lowercase()) {
-                                    opts.push((val.to_string(), label.to_string()));
-                                }
-                            }
-                            opts
-                        }),
-                    ),
-                    view! {
-                        <input
-                            class="w-125"
-                            type="number"
-                            min="0"
-                            step="0.1"
-                            aria-label="Release size in GiB"
-                            placeholder="Size (GiB)"
-                            prop:value=move || lab_size_gb.get()
-                            on:input=move |ev| lab_size_gb.set(event_target_value(&ev))
-                        />
-                    }
-                    .into_any(),
-                    d::btn_busy_lbl(
-                        "btn primary",
-                        "Evaluate",
-                        "Evaluating...",
-                        Box::new(move || lab_busy.get()),
-                        Box::new(run_eval),
-                    ),
+                    d::seg_btn(lab_kind, "auto", "Auto"),
+                    d::seg_btn(lab_kind, "tv", "TV"),
+                    d::seg_btn(lab_kind, "movie", "Movie"),
                 ],
+            )],
+        ),
+        crate::components::dom::el4(
+            "flex wrap g-8",
+            d::input_ex(d::InputCfg {
+                id: "",
+                cls: "f-2 mw-260",
+                min: "",
+                step: "",
+                ty: Box::new(|| "text"),
+                placeholder: Box::new(|| {
+                    "Dune.Part.Two.2024.2160p.UHD.BluRay.REMUX.DV.TrueHD.Atmos-FraMeSToR"
+                        .to_string()
+                }),
+                value: Box::new(move || lab_title.get()),
+                on_input: Box::new(move |v| lab_title.set(v)),
+                on_enter: Some(Box::new(run_eval)),
+            }),
+            d::select_ex(
+                "scorer-lab-profile",
+                "mw-190",
+                "Scoring profile",
+                Box::new(move || lab_profile.get()),
+                Box::new(move |v| lab_profile.set(v)),
+                Box::new(move || {
+                    let tvs = tv_profiles.get();
+                    let movies = movie_profiles.get();
+                    let mut seen = BTreeSet::<String>::new();
+                    let mut opts: Vec<(String, String)> = Vec::new();
+                    for (tag, rows) in [("TV", tvs), ("Movie", movies)] {
+                        for p in rows {
+                            let name = s_field(&p, &["name"]).to_string();
+                            let id = s_field(&p, &["id"]).to_string();
+                            let val = if !id.is_empty() { id } else { name.clone() };
+                            if !val.is_empty() && seen.insert(val.to_ascii_lowercase()) {
+                                opts.push((val, crate::api::sbuf!("[", tag, "] ", name)));
+                            }
+                        }
+                    }
+                    for &(val, label) in FALLBACK_PROFILES {
+                        if seen.insert(val.to_ascii_lowercase()) {
+                            opts.push((val.to_string(), label.to_string()));
+                        }
+                    }
+                    opts
+                }),
             ),
-            d::el("chip-bar", sample_chips),
-            d::dyn_v_boxed(Box::new(move || if submitted.get()==Some(inputs()) {d::score_breakdown(lab_out.get())} else {d::empty()})),
-        ],
+            view! {
+                <input
+                    class="w-125"
+                    type="number"
+                    min="0"
+                    step="0.1"
+                    aria-label="Release size in GiB"
+                    placeholder="Size (GiB)"
+                    prop:value=move || lab_size_gb.get()
+                    on:input=move |ev| lab_size_gb.set(event_target_value(&ev))
+                />
+            }
+            .into_any(),
+            d::btn_busy_lbl(
+                "btn primary",
+                "Evaluate",
+                "Evaluating...",
+                Box::new(move || lab_busy.get()),
+                Box::new(run_eval),
+            ),
+        ),
+        d::el("chip-bar", sample_chips),
+        d::dyn_v_boxed(Box::new(move || {
+            if submitted.get() == Some(inputs()) {
+                d::score_breakdown(lab_out.get())
+            } else {
+                d::empty()
+            }
+        })),
     )
 }
 
@@ -2352,7 +2288,7 @@ pub fn indexers_workspace() -> AnyView {
     let active = Memo::new(move |_| app.module_active("indexers"));
     let indexers = RwSignal::new(None::<Vec<Value>>);
     let failed = d::sig_bool(false);
-    let generation = RwSignal::new(0u64);
+    let generation = crate::components::dom::sig_u64(0);
     let presets = d::sig_vals();
     let preset_groups = d::sig_vals();
     let secrets = d::sig_vals();
@@ -2360,16 +2296,16 @@ pub fn indexers_workspace() -> AnyView {
     let movie_profiles = d::sig_vals();
     let syncing_arr = d::sig_bool(false);
     let actions = CardActions {
-        testing_id: RwSignal::new(Option::<String>::None),
+        testing_id: crate::components::dom::sig_opt_str(),
         test_feedback: RwSignal::new(Option::<(String, bool, String)>::None),
-        toggling_id: RwSignal::new(Option::<String>::None),
-        resetting_id: RwSignal::new(Option::<String>::None),
-        confirm_delete_id: RwSignal::new(Option::<String>::None),
+        toggling_id: crate::components::dom::sig_opt_str(),
+        resetting_id: crate::components::dom::sig_opt_str(),
+        confirm_delete_id: crate::components::dom::sig_opt_str(),
     };
     let form = IndexerForm::new();
 
-    let aux_seq = RwSignal::new(0u64);
-    let prof_seq = RwSignal::new(0u64);
+    let aux_seq = crate::components::dom::sig_u64(0);
+    let prof_seq = crate::components::dom::sig_u64(0);
     let aux_err = d::sig_opt_str();
 
     crate::components::modals::ui_kit::effect(Box::new(move || {
@@ -2486,56 +2422,54 @@ pub fn indexers_workspace() -> AnyView {
     let toolbar = d::show_if_boxed(
         Box::new(move || active.get()),
         Box::new(move || {
-            d::el(
+            crate::components::dom::el4(
                 "flex wrap",
-                vec![
-                    d::btn_boxed(
-                        "btn primary",
-                        "Add indexer".to_string(),
-                        false,
-                        Box::new(move || form.open_add()),
-                    ),
-                    d::btn("btn", "Tracker seeding rules", move || {
-                        app.navigate(Route::Library(crate::state::LibraryTab::Storage))
+                d::btn_boxed(
+                    "btn primary",
+                    "Add indexer".to_string(),
+                    false,
+                    Box::new(move || form.open_add()),
+                ),
+                d::btn("btn", "Tracker seeding rules", move || {
+                    app.navigate(Route::Library(crate::state::LibraryTab::Storage))
+                }),
+                d::btn_busy_lbl(
+                    "btn",
+                    "Reload indexers",
+                    "Reloading...",
+                    Box::new(move || syncing_arr.get()),
+                    Box::new(move || {
+                        spawn_req_cb(
+                            app,
+                            "POST",
+                            "/api/v1/indexers/sync".to_string(),
+                            Some(json!({})),
+                            Some(syncing_arr),
+                            "Indexer reload failed",
+                            Box::new(move |v| {
+                                let cnt = i_field(&v, &["total_indexers"]);
+                                app.toast(
+                                    "ok",
+                                    crate::api::fmt_wrap("Reloaded ", &(cnt), " indexer(s)"),
+                                );
+                                app.trigger_refresh();
+                            }),
+                        );
                     }),
-                    d::btn_busy_lbl(
-                        "btn",
-                        "Reload indexers",
-                        "Reloading...",
-                        Box::new(move || syncing_arr.get()),
-                        Box::new(move || {
-                            spawn_req_cb(
-                                app,
-                                "POST",
-                                "/api/v1/indexers/sync".to_string(),
-                                Some(json!({})),
-                                Some(syncing_arr),
-                                "Indexer reload failed",
-                                Box::new(move |v| {
-                                    let cnt = i_field(&v, &["total_indexers"]);
-                                    app.toast(
-                                        "ok",
-                                        crate::api::fmt_wrap("Reloaded ", &(cnt), " indexer(s)"),
-                                    );
-                                    app.trigger_refresh();
-                                }),
-                            );
-                        }),
-                    ),
-                    d::btn_boxed(
-                        "btn",
-                        "Copy Torznab URL".to_string(),
-                        false,
-                        Box::new(move || {
-                            let origin = window().location().origin().unwrap_or_default();
-                            copy_to_clipboard(
-                                app,
-                                crate::api::fmt_suf(&(origin), "/torznab/all/api"),
-                                "Copied Torznab URL",
-                            );
-                        }),
-                    ),
-                ],
+                ),
+                d::btn_boxed(
+                    "btn",
+                    "Copy Torznab URL".to_string(),
+                    false,
+                    Box::new(move || {
+                        let origin = window().location().origin().unwrap_or_default();
+                        copy_to_clipboard(
+                            app,
+                            crate::api::fmt_suf(&(origin), "/torznab/all/api"),
+                            "Copied Torznab URL",
+                        );
+                    }),
+                ),
             )
         }),
     );
@@ -2565,14 +2499,12 @@ pub fn indexers_workspace() -> AnyView {
                 vec![
                     d::h3_t("card-title", title.into()),
                     d::p_t("workspace-description", detail.into()),
-                    d::el(
+                    crate::components::dom::el2(
                         "flex wrap",
-                        vec![
-                            d::btn("btn primary", "Open module settings", move || {
-                                app.navigate(Route::Settings(SettingsTab::Setup))
-                            }),
-                            d::btn("btn", "Refresh", move || app.trigger_refresh()),
-                        ],
+                        d::btn("btn primary", "Open module settings", move || {
+                            app.navigate(Route::Settings(SettingsTab::Setup))
+                        }),
+                        d::btn("btn", "Refresh", move || app.trigger_refresh()),
                     ),
                 ],
             );
@@ -2585,26 +2517,25 @@ pub fn indexers_workspace() -> AnyView {
                     String::new(),
                     false,
                     vec![
-                        d::strong_t("Couldn’t load configured indexers.".into()),
+                        crate::components::dom::strong_s("Couldn’t load configured indexers."),
                         d::btn("btn", "Retry", move || app.trigger_refresh()),
                     ],
                 );
             }
-            return d::p_t("workspace-description", "Loading your indexers…".into());
+            return crate::components::dom::p_s("workspace-description", "Loading your indexers…");
         };
         if list.is_empty() {
             return d::section(
                 "card",
                 vec![
-                    d::h3_t("card-title", "Connect your first indexer".into()),
-                    d::p_t(
+                    crate::components::dom::h3_s("card-title", "Connect your first indexer"),
+                    crate::components::dom::p_s(
                         "workspace-description",
-                        "Choose Add indexer for a preset or a custom Torznab or Newznab feed."
-                            .into(),
+                        "Choose Add indexer for a preset or a custom Torznab or Newznab feed.",
                     ),
-                    d::p_t(
+                    crate::components::dom::p_s(
                         "workspace-description",
-                        "Testing a connection contacts the provider and updates its status.".into(),
+                        "Testing a connection contacts the provider and updates its status.",
                     ),
                 ],
             );
@@ -2637,20 +2568,16 @@ pub fn indexers_workspace() -> AnyView {
         let mut cards = issues;
         cards.append(&mut enabled);
         cards.append(&mut disabled);
-        d::el(
+        crate::components::dom::el2(
             "stack",
-            vec![
-                d::el(
-                    "flex wrap",
-                    vec![
-                        d::strong_t(counts),
-                        d::btn_icon("btn sm", IconKind::Refresh, 14, "Refresh", move || {
-                            app.trigger_refresh()
-                        }),
-                    ],
-                ),
-                d::el("auto-grid indexer-list", cards),
-            ],
+            crate::components::dom::el2(
+                "flex wrap",
+                d::strong_t(counts),
+                d::btn_icon("btn sm", IconKind::Refresh, 14, "Refresh", move || {
+                    app.trigger_refresh()
+                }),
+            ),
+            d::el("auto-grid indexer-list", cards),
         )
     });
 
@@ -2660,43 +2587,37 @@ pub fn indexers_workspace() -> AnyView {
         d::text("Advanced settings · Check a release name"),
         vec![render_scorer_lab(tv_profiles, movie_profiles)],
     );
-    d::el(
+    crate::components::dom::el4(
         "page-wrap indexer-page",
-        vec![
-            d::el(
-                "workspace-heading",
-                vec![
-                    d::el(
-                        "",
-                        vec![
-                            d::h2_cls("workspace-title", vec![d::text("Search sources")]),
-                            d::p_t(
-                                "workspace-description",
-                                "Manage where Monarr looks for releases.".into(),
-                            ),
-                        ],
-                    ),
-                    toolbar,
-                ],
+        crate::components::dom::el2(
+            "workspace-heading",
+            crate::components::dom::el2(
+                "",
+                d::h2_cls("workspace-title", vec![d::text("Search sources")]),
+                crate::components::dom::p_s(
+                    "workspace-description",
+                    "Manage where Monarr looks for releases.",
+                ),
             ),
-            d::dyn_v_boxed(Box::new(move || {
-                if let Some(err) = aux_err.get() {
-                    d::el_role(
-                        "banner warn",
-                        "alert",
-                        String::new(),
-                        false,
-                        vec![
-                            d::span_t("sensitive-text", err),
-                            d::btn("btn xs", "Retry", move || app.trigger_refresh()),
-                        ],
-                    )
-                } else {
-                    d::empty()
-                }
-            })),
-            d::el("stack", vec![grid, advanced]),
-            render_indexer_modal(app, form, presets, preset_groups, secrets),
-        ],
+            toolbar,
+        ),
+        d::dyn_v_boxed(Box::new(move || {
+            if let Some(err) = aux_err.get() {
+                d::el_role(
+                    "banner warn",
+                    "alert",
+                    String::new(),
+                    false,
+                    vec![
+                        d::span_t("sensitive-text", err),
+                        d::btn("btn xs", "Retry", move || app.trigger_refresh()),
+                    ],
+                )
+            } else {
+                d::empty()
+            }
+        })),
+        crate::components::dom::el2("stack", grid, advanced),
+        render_indexer_modal(app, form, presets, preset_groups, secrets),
     )
 }

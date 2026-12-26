@@ -1711,17 +1711,6 @@ pub(super) fn qbit_vault_target(
         .find(|q| q.effective_instance_id().eq_ignore_ascii_case(id))
 }
 
-pub(super) fn prowlarr_vault_target(
-    cfg: &MonarrConfig,
-) -> Option<&monarr_core::config::ArrSourceConfig> {
-    let mut sources = cfg
-        .arr_sync
-        .iter()
-        .filter(|src| src.enabled && src.kind == ArrAppKind::Prowlarr);
-    let src = sources.next()?;
-    sources.next().is_none().then_some(src)
-}
-
 pub(super) fn runtime_secret_fallback(cfg: &MonarrConfig, key: &str) -> Option<String> {
     match key {
         "plex.token" => non_template_secret(cfg.effective_plex_config().token.as_ref()),
@@ -1730,7 +1719,6 @@ pub(super) fn runtime_secret_fallback(cfg: &MonarrConfig, key: &str) -> Option<S
         "media.opensubtitles_api_key" => {
             non_template_secret(cfg.media.opensubtitles_api_key.as_ref())
         }
-        "prowlarr.api_key" => non_template_secret(Some(&prowlarr_vault_target(cfg)?.api_key)),
         k if k.starts_with("clients.qbittorrent.") || k.starts_with("qbit.") => {
             let target = qbit_vault_target(cfg, k)?;
             if k.ends_with(".api_key") {

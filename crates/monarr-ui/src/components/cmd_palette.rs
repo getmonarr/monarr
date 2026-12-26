@@ -293,8 +293,13 @@ pub fn cmd_palette() -> AnyView {
                     Route::Library(LibraryTab::Movies),
                 ),
                 (
+                    "Library · Duplicates & cleanup",
+                    "Delete duplicate 1080p, 720p, and same-resolution files grouped by show",
+                    Route::Library(LibraryTab::Duplicates),
+                ),
+                (
                     "Library · Storage & seeding",
-                    "Delete 1080p files with a verified 720p copy, duplicates, cleanup, tracker rules, ratio, rare seeds and bonuses",
+                    "Replacement policy, tracker rules, ratio, rare seeds and bonuses",
                     Route::Library(LibraryTab::Storage),
                 ),
                 (
@@ -378,33 +383,33 @@ pub fn cmd_palette() -> AnyView {
                     Route::Ops(OpsTab::Plex),
                 ),
                 (
-                    "Manage · Live TV Dashboard",
-                    "g v · Active Channels, Viewers, Slots & Live Sessions",
+                    "Manage · Live TV Now Playing",
+                    "g v · Active broadcasts, viewers, and provider health",
                     Route::Ops(OpsTab::LiveTv(LiveTvSubTab::Dashboard)),
                 ),
                 (
-                    "Manage · Live TV Channel & Stream Studio",
-                    "Virtualized 10k+ Streams, Failover Priority & Curation Rules",
-                    Route::Ops(OpsTab::LiveTv(LiveTvSubTab::Studio)),
-                ),
-                (
-                    "Manage · Live TV EPG Guide & Matcher",
-                    "3h/6h/12h Grid, Confidence Auto-Match & Timeshift",
+                    "Manage · Live TV Guide",
+                    "Timeline guide, programme details, and auto-matching",
                     Route::Ops(OpsTab::LiveTv(LiveTvSubTab::Guide)),
                 ),
                 (
                     "Manage · Live TV DVR",
-                    "Scheduled Recordings, Rules & Live Preemption",
+                    "Quick record, scheduled shows, and recurring rules",
                     Route::Ops(OpsTab::LiveTv(LiveTvSubTab::Dvr)),
                 ),
                 (
-                    "Manage · Live TV VOD & Series",
-                    "On-Demand Movies, Series Episodes, Play & Download",
+                    "Manage · Live TV Channels",
+                    "Curated channels, backup stream order, and auto-rules",
+                    Route::Ops(OpsTab::LiveTv(LiveTvSubTab::Studio)),
+                ),
+                (
+                    "Manage · Live TV On Demand",
+                    "Movies, series episodes, streaming, and library queue",
                     Route::Ops(OpsTab::LiveTv(LiveTvSubTab::Vod)),
                 ),
                 (
-                    "Manage · Live TV Sources & Client Endpoints",
-                    "M3U/Xtream Vault, Profiles, Tokens & HDHR/XC Copy Cards",
+                    "Manage · Live TV Sources & Clients",
+                    "Provider setup wizard, profiles, tokens, and tuner URLs",
                     Route::Ops(OpsTab::LiveTv(LiveTvSubTab::Endpoints)),
                 ),
                 (

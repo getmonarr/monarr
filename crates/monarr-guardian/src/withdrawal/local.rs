@@ -2,7 +2,9 @@
 //! insufficient proof. Require unambiguous catalog ownership, a baseline
 //! digest for each copy, a single original link, and a complete client check.
 use super::*;
-use crate::withdrawal_proof::{duplicate_streams_match, no_sidecars, stream, streams_match};
+use crate::withdrawal_proof::{
+    duplicate_streams_match, no_sidecars, same_resolution_streams_match, stream, streams_match,
+};
 use monarr_core::MediaKind;
 use monarr_db::{
     rusqlite::{params, OptionalExtension},
@@ -17,13 +19,14 @@ mod recovery;
 mod reviewed;
 use recovery::{journal_key, Recovery};
 pub(super) use reviewed::PackGuard;
-pub use reviewed::ReviewedOriginal;
+pub use reviewed::{ReviewedOriginal, ReviewedRequest};
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize)]
 pub(super) struct LocalPair {
     pub(super) item: String,
     kind: MediaKind,
     pub(super) episode: Option<episode::Episode>,
+    pub(super) node_id: Option<String>,
     root: PathBuf,
     pub(super) original: PathBuf,
     pub(super) kept: PathBuf,
@@ -228,7 +231,7 @@ fn lookup_bound(
             c.title,n.index_number,n.secondary_index,n.title,
                d.mediainfo_json,d.quality_json,f.quality_label,j.mediainfo_json,j.quality_json,k.quality_label,
                f.dev,f.ino,f.size_bytes,k.dev,k.ino,k.size_bytes,r.sha256=s.sha256,
-               lower(hex(s.sha256)),k.source_info_hash,json_array(d.node_ids_json,n.index_number,n.secondary_index)
+               lower(hex(s.sha256)),k.source_info_hash,json_array(d.node_ids_json,n.index_number,n.secondary_index),n.id
          FROM media_files f JOIN catalog_items c ON c.id=f.catalog_item_id
          JOIN media_files k ON k.catalog_item_id=c.id AND k.id=?2
          JOIN media_file_revisions r ON r.media_file_id=f.id
@@ -321,6 +324,7 @@ fn lookup_bound(
             episode: if r.get::<_,String>(1)? == "tv" { Some(episode::Episode {
                 series:r.get(9)?, season:r.get(10)?, number:r.get(11)?, title:r.get(12)?,
             }) } else { None },
+            node_id:r.get(29)?,
             item:r.get(0)?,kind:if r.get::<_,String>(1)?=="movie" {MediaKind::Movie} else {MediaKind::Tv},
             root:PathBuf::from(r.get::<_,String>(2)?),original,kept,revision:r.get(5)?,languages:(r.get(6)?,r.get(7)?)
          })}).optional().map_err(|e| MonarrError::Database(e.to_string()))
@@ -331,6 +335,139 @@ fn lookup_bound(
               _=> e.can_retire(&item.original, &item.kept)
             })
             && languages(&item.languages.0).is_some_and(|old| Some(old)==languages(&item.languages.1))
+    }))
+}
+
+/// Reviewed same-resolution TV duplicate pair (always keep the smaller file,
+/// or identical-size matching-SHA-256 copy). Supports both legacy standalone
+/// (`source_info_hash IS NULL`) and native Monarr-imported files while keeping
+/// every Guardian, episode, unmatched-video, transfer, and hold fence intact.
+pub(super) fn lookup_same_resolution_bound(
+    c: &monarr_db::rusqlite::Connection,
+    old: &str,
+    new: &str,
+) -> Result<Option<LocalPair>> {
+    let owner = monarr_core::movie_owner::current()?;
+    if !unmatched_videos(c, old, new)?.is_empty() {
+        return Ok(None);
+    }
+    c.query_row("SELECT c.id,c.kind,c.root_path,f.path,k.path,
+            json_array(c.metadata_json,c.updated_at,c.quality_profile,n.updated_at,n.domain_meta_json,
+               f.imported_at,f.dev,f.ino,f.size_bytes,hex(r.sha256),d.updated_at,
+               k.imported_at,k.dev,k.ino,k.size_bytes,hex(s.sha256),j.updated_at,d.node_ids_json),
+            d.languages_json,j.languages_json,lower(hex(r.sha256)),
+            c.title,n.index_number,n.secondary_index,n.title,
+            d.mediainfo_json,d.quality_json,f.quality_label,j.mediainfo_json,j.quality_json,k.quality_label,
+            f.dev,f.ino,f.size_bytes,k.dev,k.ino,k.size_bytes,r.sha256=s.sha256,
+            lower(hex(s.sha256)),k.source_info_hash,json_array(d.node_ids_json,n.index_number,n.secondary_index),n.id
+         FROM media_files f
+         JOIN catalog_items c ON c.id=f.catalog_item_id
+         JOIN media_files k ON k.catalog_item_id=c.id AND k.id=?2
+         JOIN media_file_revisions r ON r.media_file_id=f.id
+         JOIN media_file_revisions s ON s.media_file_id=k.id
+         JOIN media_file_details d ON d.media_file_id=f.id
+         JOIN media_file_details j ON j.media_file_id=k.id AND j.node_ids_json=d.node_ids_json
+         JOIN catalog_nodes n ON n.catalog_item_id=c.id AND n.id=json_extract(d.node_ids_json,'$[0]')
+         WHERE f.id=?1 AND f.id<>k.id AND f.superseded=0 AND k.superseded=0
+           AND f.dev>0 AND f.ino>0 AND f.size_bytes>0
+           AND k.dev>0 AND k.ino>0 AND k.size_bytes>0
+           AND length(r.sha256)=32 AND length(s.sha256)=32
+           AND (f.size_bytes>k.size_bytes OR (f.size_bytes=k.size_bytes AND r.sha256=s.sha256))
+           AND NOT EXISTS(SELECT 1 FROM kv_settings
+               WHERE key IN ('library.duplicates.v1.'||f.id,'library.duplicates.v1.'||k.id))
+           AND c.monitored=1 AND c.status NOT IN ('retired','unmonitored')
+           AND c.kind='tv' AND NOT monarr_restricted_kind(c.kind)
+           AND n.node_kind='episode' AND d.node_ids_json=json_array(n.id)
+           AND n.monitored=1 AND n.index_number>0 AND n.secondary_index>0
+           AND n.status IN ('available','upgradeable')
+           AND (n.parent_node_id IS NULL OR EXISTS(SELECT 1 FROM catalog_nodes p
+               WHERE p.id=n.parent_node_id AND p.catalog_item_id=c.id AND p.monitored=1 AND p.node_kind='season'))
+           AND d.edition IS NULL AND j.edition IS NULL
+           AND json_type(c.metadata_json)='object'
+           AND NOT EXISTS(SELECT 1 FROM json_each(c.metadata_json)
+               WHERE key IN ('keep_original','keep_existing','keep_versions','allow_dual_version') AND type<>'false')
+           AND (n.domain_meta_json IS NULL OR (
+               json_valid(n.domain_meta_json) AND json_type(n.domain_meta_json)='object'
+               AND (json_extract(n.domain_meta_json,'$.episode_file_id') IS NULL
+                    OR json_extract(n.domain_meta_json,'$.episode_file_id') IN (f.id,k.id))
+               AND (json_extract(n.domain_meta_json,'$.dated_tv_file_id') IS NULL
+                    OR json_extract(n.domain_meta_json,'$.dated_tv_file_id') IN (f.id,k.id))
+               AND NOT EXISTS(SELECT 1 FROM json_each(n.domain_meta_json)
+                   WHERE key IN ('keep_original','keep_existing','keep_versions','allow_dual_version') AND type<>'false')))
+           AND NOT EXISTS(SELECT 1 FROM catalog_nodes z WHERE z.catalog_item_id=c.id AND z.id<>n.id
+               AND (json_extract(z.domain_meta_json,'$.episode_file_id')=f.id
+                    OR json_extract(z.domain_meta_json,'$.dated_tv_file_id')=f.id))
+           AND NOT EXISTS(SELECT 1 FROM media_files a LEFT JOIN media_file_details b ON b.media_file_id=a.id
+               WHERE (a.id<>f.id AND a.dev=f.dev AND a.ino=f.ino) OR
+                 (a.catalog_item_id=c.id AND a.id NOT IN (f.id,k.id) AND a.superseded<>1 AND
+                   (NOT json_valid(b.node_ids_json) OR EXISTS(SELECT 1 FROM json_each(b.node_ids_json) WHERE value=n.id))))
+           AND (f.source_info_hash IS NULL OR (
+               trim(f.source_info_hash)<>''
+               AND lower(f.source_info_hash) IS NOT lower(k.source_info_hash)
+               AND NOT EXISTS(SELECT 1 FROM transfer_bindings b
+                   WHERE b.info_hash=f.source_info_hash COLLATE NOCASE AND b.state='held')
+               AND NOT EXISTS(SELECT 1 FROM transfer_resolution_holds h
+                   WHERE (h.source='snapshot' AND h.row_key=f.source_info_hash COLLATE NOCASE)
+                      OR (h.source='slot' AND lower(h.row_key)>=lower(f.source_info_hash)||':' AND lower(h.row_key)<lower(f.source_info_hash)||';')
+                      OR (h.source IN ('binding','attempt') AND h.row_key IN (
+                          SELECT id FROM transfer_bindings WHERE info_hash=f.source_info_hash COLLATE NOCASE
+                          UNION SELECT attempt_id FROM transfer_bindings WHERE info_hash=f.source_info_hash COLLATE NOCASE AND trim(attempt_id)<>''
+                      )))
+               AND NOT EXISTS(SELECT 1 FROM release_reservations rr
+                   WHERE rr.ended_at IS NULL AND rr.info_hash=f.source_info_hash COLLATE NOCASE)))
+           AND NOT EXISTS(SELECT 1 FROM transfer_file_bindings tfb
+               WHERE (tfb.media_file_id=f.id OR tfb.relative_path=f.path OR (tfb.dev=f.dev AND tfb.ino=f.ino))
+                 AND (f.source_info_hash IS NULL OR tfb.info_hash<>f.source_info_hash COLLATE NOCASE))
+           AND NOT EXISTS(SELECT 1 FROM inode_index i
+               WHERE i.dev=f.dev AND i.ino=f.ino AND coalesce(i.source_transfer_hash,'')<>''
+                 AND (f.source_info_hash IS NULL OR i.source_transfer_hash<>f.source_info_hash COLLATE NOCASE))
+           AND NOT EXISTS(SELECT 1 FROM transfer_bindings b
+               WHERE b.catalog_item_id=c.id
+                 AND b.state NOT IN ('removed','deleted','failed')
+                 AND (k.source_info_hash IS NULL OR b.info_hash<>k.source_info_hash COLLATE NOCASE)
+                 AND (f.source_info_hash IS NULL OR b.info_hash<>f.source_info_hash COLLATE NOCASE)
+                 AND (NOT json_valid(b.node_ids_json) OR json_array_length(b.node_ids_json)=0
+                      OR EXISTS(SELECT 1 FROM json_each(b.node_ids_json) WHERE value=n.id)))
+           AND NOT EXISTS(SELECT 1 FROM crossseed_records x
+               WHERE x.link_path=f.path
+                  OR (f.source_info_hash IS NOT NULL AND (x.source_info_hash=f.source_info_hash COLLATE NOCASE
+                      OR x.candidate_info_hash=f.source_info_hash COLLATE NOCASE)))
+           AND NOT EXISTS(SELECT 1 FROM reader_deliveries WHERE media_file_id=f.id)
+           AND NOT EXISTS(SELECT 1 FROM retention_queue WHERE catalog_item_id=c.id AND status IN ('staging','restoring','queued'))
+           AND NOT EXISTS(SELECT 1 FROM postprocess_jobs WHERE catalog_item_id=c.id AND status IN ('queued','pending','running','retry_wait')
+               AND NOT (media_file_id IS NOT NULL AND media_file_id NOT IN (f.id,k.id) AND job_kind='subtitle_fetch'
+                    AND EXISTS(SELECT 1 FROM media_files x JOIN media_file_details y ON y.media_file_id=x.id
+                         WHERE x.id=postprocess_jobs.media_file_id AND x.catalog_item_id=c.id
+                           AND x.ino>0 AND x.dev>0 AND (x.dev,x.ino) NOT IN ((f.dev,f.ino),(k.dev,k.ino))
+                           AND json_array_length(y.node_ids_json)=1 AND y.node_ids_json->>0<>n.id)))
+           AND NOT EXISTS(SELECT 1 FROM import_effects WHERE catalog_item_id=c.id AND state NOT IN ('suppressed','done','preview'))
+           AND NOT EXISTS(SELECT 1 FROM kv_settings WHERE key IN ('publication.rename.v1.'||f.id,'publication.rename.v1.'||k.id))",
+         params![old, new], |r| {
+            let original = PathBuf::from(r.get::<_,String>(3)?);
+            let kept = PathBuf::from(r.get::<_,String>(4)?);
+            Ok(LocalPair {
+                dimensions:[dimensions(r,13,&original)?, dimensions(r,16,&kept)?],
+                mapping:[(r.get(19)?,r.get(20)?,r.get(21)?),(r.get(22)?,r.get(23)?,r.get(24)?)],
+                identical:r.get(25)?,kept_sha256:r.get(26)?,kept_source:r.get(27)?,nodes:r.get(28)?,
+                original_digest:r.get(8)?,
+                episode: Some(episode::Episode {
+                    series:r.get(9)?, season:r.get(10)?, number:r.get(11)?, title:r.get(12)?,
+                }),
+                node_id:r.get(29)?,
+                item:r.get(0)?,
+                kind:MediaKind::Tv,
+                root:PathBuf::from(r.get::<_,String>(2)?),
+                original,kept,revision:r.get(5)?,languages:(r.get(6)?,r.get(7)?)
+            })
+        }).optional().map_err(|e| MonarrError::Database(e.to_string()))
+    .map(|p| p.filter(|item| {
+        owner.is_none_or(|o|o.item_id!=item.item)
+            && item.dimensions[0] > 0
+            && item.dimensions[0] == item.dimensions[1]
+            && item.episode.as_ref().is_some_and(|e| e.can_retire(&item.original, &item.kept))
+            && languages(&item.languages.0)
+                .zip(languages(&item.languages.1))
+                .is_some_and(|(old_langs, kept_langs)| old_langs.is_subset(&kept_langs))
     }))
 }
 
