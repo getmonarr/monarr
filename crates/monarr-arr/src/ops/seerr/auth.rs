@@ -696,12 +696,16 @@ fn default_true() -> bool {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct UpdateUserInput {
+    #[serde(default, deserialize_with = "monarr_core::deserialize_double_option")]
     pub email: Option<Option<String>>,
+    #[serde(default, deserialize_with = "monarr_core::deserialize_double_option")]
     pub display_name: Option<Option<String>>,
     pub role: Option<UserRole>,
     pub permissions: Option<PermissionFlags>,
+    #[serde(default, deserialize_with = "monarr_core::deserialize_double_option")]
     pub movie_quota_limit: Option<Option<u32>>,
     pub movie_quota_days: Option<u32>,
+    #[serde(default, deserialize_with = "monarr_core::deserialize_double_option")]
     pub tv_quota_limit: Option<Option<u32>>,
     pub tv_quota_days: Option<u32>,
     pub auto_approve_movies: Option<bool>,
@@ -1197,6 +1201,14 @@ impl AuthService {
                 let tx = conn
                     .transaction_with_behavior(TransactionBehavior::Immediate)
                     .map_err(|e| MonarrError::Database(e.to_string()))?;
+                if (u_clone.role != UserRole::Admin || !u_clone.enabled)
+                    && is_enabled_admin_tx(&tx, &u_clone.id)?
+                    && count_other_enabled_admins_tx(&tx, &u_clone.id)? == 0
+                {
+                    return Err(MonarrError::Policy(
+                        "cannot demote or disable the last enabled admin".into(),
+                    ));
+                }
                 let notify_s = serde_json::to_string(&u_clone.notify_prefs_json)
                     .unwrap_or_else(|_| "{}".to_string());
                 tx.execute(
@@ -1334,14 +1346,18 @@ impl AuthService {
     }
 
     pub async fn delete_user(&self, user_id: &str) -> Result<bool> {
-        let vault_key = plex_token_vault_key(user_id);
-        let _ = self.db.delete_vault_secret(&vault_key).await;
         let id = user_id.to_string();
-        self.db
+        let deleted = self
+            .db
             .with_conn(move |conn| {
                 let tx = conn
                     .transaction_with_behavior(TransactionBehavior::Immediate)
                     .map_err(|e| MonarrError::Database(e.to_string()))?;
+                if is_enabled_admin_tx(&tx, &id)? && count_other_enabled_admins_tx(&tx, &id)? == 0 {
+                    return Err(MonarrError::Policy(
+                        "cannot delete the last enabled admin".into(),
+                    ));
+                }
                 external_identity::cleanup_user_external_state_tx(&tx, &id)?;
                 let n = tx
                     .execute("DELETE FROM users WHERE id = ?1", params![id])
@@ -1350,7 +1366,12 @@ impl AuthService {
                     .map_err(|e| MonarrError::Database(e.to_string()))?;
                 Ok(n > 0)
             })
-            .await
+            .await?;
+        if deleted {
+            let vault_key = plex_token_vault_key(user_id);
+            let _ = self.db.delete_vault_secret(&vault_key).await;
+        }
+        Ok(deleted)
     }
 
     /// Authenticate a user via local username/email + password and issue a session token.
@@ -2559,6 +2580,30 @@ fn parse_dt_col_opt(raw: &str) -> Option<DateTime<Utc>> {
 
 fn parse_dt_col(raw: &str) -> DateTime<Utc> {
     parse_dt_col_opt(raw).unwrap_or_else(Utc::now)
+}
+
+fn is_enabled_admin_tx(tx: &monarr_db::rusqlite::Transaction<'_>, user_id: &str) -> Result<bool> {
+    let row: Option<(String, i64)> = tx
+        .query_row(
+            "SELECT role, enabled FROM users WHERE id = ?1",
+            params![user_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| MonarrError::Database(e.to_string()))?;
+    Ok(matches!(row, Some((role, enabled)) if role.eq_ignore_ascii_case("admin") && enabled != 0))
+}
+
+fn count_other_enabled_admins_tx(
+    tx: &monarr_db::rusqlite::Transaction<'_>,
+    exclude_user_id: &str,
+) -> Result<i64> {
+    tx.query_row(
+        "SELECT COUNT(*) FROM users WHERE role = 'admin' AND enabled = 1 AND id != ?1",
+        params![exclude_user_id],
+        |r| r.get(0),
+    )
+    .map_err(|e| MonarrError::Database(e.to_string()))
 }
 
 const USER_SELECT_SQL: &str = "SELECT
@@ -4566,6 +4611,128 @@ mod tests {
             .await
             .unwrap()
             .is_none());
+    }
+
+    #[test]
+    fn update_user_input_distinguishes_omitted_null_and_value() {
+        let omitted: UpdateUserInput = serde_json::from_str("{}").unwrap();
+        assert_eq!(omitted.email, None);
+        assert_eq!(omitted.display_name, None);
+        assert_eq!(omitted.movie_quota_limit, None);
+        assert_eq!(omitted.tv_quota_limit, None);
+
+        let cleared: UpdateUserInput = serde_json::from_str(
+            r#"{"email":null,"display_name":null,"movie_quota_limit":null,"tv_quota_limit":null}"#,
+        )
+        .unwrap();
+        assert_eq!(cleared.email, Some(None));
+        assert_eq!(cleared.display_name, Some(None));
+        assert_eq!(cleared.movie_quota_limit, Some(None));
+        assert_eq!(cleared.tv_quota_limit, Some(None));
+
+        let set: UpdateUserInput = serde_json::from_str(
+            r#"{"email":"a@b.test","display_name":"Alice","movie_quota_limit":0,"tv_quota_limit":5}"#,
+        )
+        .unwrap();
+        assert_eq!(set.email, Some(Some("a@b.test".to_string())));
+        assert_eq!(set.display_name, Some(Some("Alice".to_string())));
+        assert_eq!(set.movie_quota_limit, Some(Some(0)));
+        assert_eq!(set.tv_quota_limit, Some(Some(5)));
+    }
+
+    #[tokio::test]
+    async fn last_enabled_admin_cannot_be_demoted_disabled_or_deleted() {
+        let db = Database::open_in_memory().unwrap();
+        let auth = test_auth(&db);
+        let admin1 = auth
+            .create_user(CreateUserInput {
+                username: "admin1".into(),
+                email: None,
+                display_name: None,
+                password: Some(SecretString::new("admin-pass-1")),
+                role: UserRole::Admin,
+                permissions: None,
+                movie_quota_limit: None,
+                movie_quota_days: None,
+                tv_quota_limit: None,
+                tv_quota_days: None,
+                auto_approve_movies: true,
+                auto_approve_tv: true,
+                auto_approve_4k: true,
+                allow_4k_requests: true,
+                enabled: true,
+            })
+            .await
+            .unwrap();
+
+        let err_demote = auth
+            .update_user(
+                &admin1.id,
+                UpdateUserInput {
+                    role: Some(UserRole::Manager),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err_demote, MonarrError::Policy(_)));
+
+        let err_disable = auth
+            .update_user(
+                &admin1.id,
+                UpdateUserInput {
+                    enabled: Some(false),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err_disable, MonarrError::Policy(_)));
+
+        let err_delete = auth.delete_user(&admin1.id).await.unwrap_err();
+        assert!(matches!(err_delete, MonarrError::Policy(_)));
+
+        // Adding a disabled admin must NOT unlock deleting/demoting the sole enabled admin.
+        let admin2 = auth
+            .create_user(CreateUserInput {
+                username: "admin2".into(),
+                email: None,
+                display_name: None,
+                password: Some(SecretString::new("admin-pass-2")),
+                role: UserRole::Admin,
+                permissions: None,
+                movie_quota_limit: None,
+                movie_quota_days: None,
+                tv_quota_limit: None,
+                tv_quota_days: None,
+                auto_approve_movies: true,
+                auto_approve_tv: true,
+                auto_approve_4k: true,
+                allow_4k_requests: true,
+                enabled: false,
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            auth.delete_user(&admin1.id).await,
+            Err(MonarrError::Policy(_))
+        ));
+
+        // Enabling admin2 allows demoting/deleting admin1, then admin2 becomes protected.
+        auth.update_user(
+            &admin2.id,
+            UpdateUserInput {
+                enabled: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(auth.delete_user(&admin1.id).await.unwrap());
+        assert!(matches!(
+            auth.delete_user(&admin2.id).await,
+            Err(MonarrError::Policy(_))
+        ));
     }
 }
 

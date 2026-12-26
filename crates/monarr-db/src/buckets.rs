@@ -38,7 +38,9 @@ pub struct LibraryBucketPatch {
     pub name: Option<String>,
     pub color: Option<String>,
     pub icon: Option<String>,
+    #[serde(default, deserialize_with = "monarr_core::deserialize_double_option")]
     pub default_root_path: Option<Option<String>>,
+    #[serde(default, deserialize_with = "monarr_core::deserialize_double_option")]
     pub default_quality_profile: Option<Option<String>>,
     pub sort_order: Option<i64>,
 }
@@ -656,5 +658,25 @@ mod tests {
             .await,
             Err(MonarrError::Parse(_))
         ));
+    }
+
+    #[test]
+    fn bucket_patch_distinguishes_omitted_null_and_value() {
+        let omitted: LibraryBucketPatch = serde_json::from_str("{}").unwrap();
+        assert_eq!(omitted.default_root_path, None);
+        assert_eq!(omitted.default_quality_profile, None);
+
+        let cleared: LibraryBucketPatch =
+            serde_json::from_str(r#"{"default_root_path":null,"default_quality_profile":null}"#)
+                .unwrap();
+        assert_eq!(cleared.default_root_path, Some(None));
+        assert_eq!(cleared.default_quality_profile, Some(None));
+
+        let set: LibraryBucketPatch = serde_json::from_str(
+            r#"{"default_root_path":"/data/tv","default_quality_profile":"hd"}"#,
+        )
+        .unwrap();
+        assert_eq!(set.default_root_path, Some(Some("/data/tv".to_string())));
+        assert_eq!(set.default_quality_profile, Some(Some("hd".to_string())));
     }
 }

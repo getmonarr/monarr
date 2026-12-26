@@ -1152,3 +1152,44 @@ dialog.duplicate-review {
   .modal-card.isearch .modal-body { overflow-y: auto; overscroll-behavior: contain; }
   .modal-card.isearch .modal-body > .isearch-scroll { flex: none; overflow: visible; }
 }
+
+/* Users & Quotas defaults strip, Invite max-uses label, and CapMail onboarding callout. */
+.user-defaults-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  padding: 8px 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-elevated);
+}
+.invite-uses-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.invite-uses-field label {
+  font-size: var(--text-sm);
+  color: var(--ink-2);
+  white-space: nowrap;
+}
+.provider-onboard {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--accent-border);
+  border-radius: var(--radius-md);
+  background: var(--accent-bg);
+}
+@media (max-width: 900px), (pointer: coarse) {
+  .user-defaults-strip .btn,
+  .provider-onboard .btn,
+  .invite-uses-field input {
+    min-height: 44px;
+  }
+}
