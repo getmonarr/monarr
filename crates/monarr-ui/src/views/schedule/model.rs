@@ -1,6 +1,7 @@
 use crate::api::{b_field, i_field, item_poster_url, s_field, schedule_date_str, strip_html_noise};
 use crate::components::media_kind::valid_imdb_id;
 use crate::json_lite::Value;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CalDate {
@@ -659,10 +660,35 @@ pub struct CalendarEvent {
     pub is_streaming: bool,
     pub source_count: i64,
     pub rating: Option<f64>,
+    pub language: String,
+    pub primary_source: String,
 }
 
 #[allow(dead_code)]
 impl CalendarEvent {
+    pub fn source_label(&self) -> &str {
+        let net = self.network.trim();
+        if !net.is_empty() {
+            net
+        } else if self.is_streaming {
+            "Streaming"
+        } else {
+            "Unspecified"
+        }
+    }
+
+    pub fn source_key(&self) -> String {
+        self.source_label().to_ascii_lowercase()
+    }
+
+    pub fn has_named_source(&self) -> bool {
+        !self.network.trim().is_empty() || self.is_streaming
+    }
+
+    pub fn is_english(&self) -> bool {
+        self.language.eq_ignore_ascii_case("English")
+    }
+
     pub fn is_series_premiere(&self) -> bool {
         self.kind.eq_ignore_ascii_case("tv")
             && (self.is_new_series
@@ -1008,6 +1034,10 @@ pub fn parse_calendar_event(v: &Value, today: CalDate, force_radar: bool) -> Cal
     let is_streaming = b_field(v, &["is_streaming"]);
     let source_count = i_field(v, &["source_count"]);
     let rating = v.get("rating").and_then(Value::as_f64);
+    let language = opt_str(v, &["language", "original_language"])
+        .map(|s| normalize_language(&s))
+        .unwrap_or_default();
+    let primary_source = opt_str(v, &["primary_source"]).unwrap_or_default();
 
     let premiere_kind = opt_str(v, &["premiere_kind"])
         .or_else(|| first_ms.and_then(|m| opt_str(m, &["premiere_kind"])))
@@ -1090,7 +1120,511 @@ pub fn parse_calendar_event(v: &Value, today: CalDate, force_radar: bool) -> Cal
         is_streaming,
         source_count,
         rating,
+        language,
+        primary_source,
     }
+}
+
+pub const MAX_MUTED_SOURCES: usize = 200;
+pub const MAX_MUTED_SOURCE_LEN: usize = 64;
+
+pub fn normalize_language(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let lower_full = trimmed.to_ascii_lowercase();
+    if matches!(lower_full.as_str(), "und" | "xx" | "unknown") {
+        return String::new();
+    }
+    let candidate = match trimmed.split_once(['-', '_']) {
+        Some((base, _))
+            if (2..=3).contains(&base.len()) && base.bytes().all(|b| b.is_ascii_alphabetic()) =>
+        {
+            base
+        }
+        _ => trimmed,
+    };
+    let code = candidate.to_ascii_lowercase();
+    #[cfg(not(target_arch = "wasm32"))]
+    let mapped = match code.as_str() {
+        "en" | "eng" | "english" => Some("English"),
+        "zh" | "zho" | "chi" | "cmn" | "yue" | "chinese" => Some("Chinese"),
+        "ja" | "jpn" | "japanese" => Some("Japanese"),
+        "ko" | "kor" | "korean" => Some("Korean"),
+        "es" | "spa" | "spanish" => Some("Spanish"),
+        "fr" | "fra" | "fre" | "french" => Some("French"),
+        "de" | "deu" | "ger" | "german" => Some("German"),
+        "it" | "ita" | "italian" => Some("Italian"),
+        "pt" | "por" | "portuguese" => Some("Portuguese"),
+        "hi" | "hin" | "hindi" => Some("Hindi"),
+        "ur" | "urd" | "urdu" => Some("Urdu"),
+        "ru" | "rus" | "russian" => Some("Russian"),
+        "ar" | "ara" | "arabic" => Some("Arabic"),
+        "tr" | "tur" | "turkish" => Some("Turkish"),
+        "th" | "tha" | "thai" => Some("Thai"),
+        "nl" | "nld" | "dut" | "dutch" => Some("Dutch"),
+        "sv" | "swe" | "swedish" => Some("Swedish"),
+        "pl" | "pol" | "polish" => Some("Polish"),
+        "no" | "nb" | "nn" | "nor" | "norwegian" => Some("Norwegian"),
+        "da" | "dan" | "danish" => Some("Danish"),
+        "fi" | "fin" | "finnish" => Some("Finnish"),
+        "id" | "ind" | "indonesian" => Some("Indonesian"),
+        "vi" | "vie" | "vietnamese" => Some("Vietnamese"),
+        "tl" | "fil" | "tagalog" | "filipino" => Some("Tagalog"),
+        "he" | "heb" | "hebrew" => Some("Hebrew"),
+        "uk" | "ukr" | "ukrainian" => Some("Ukrainian"),
+        "cs" | "ces" | "cze" | "czech" => Some("Czech"),
+        "el" | "ell" | "gre" | "greek" => Some("Greek"),
+        "hu" | "hun" | "hungarian" => Some("Hungarian"),
+        "ro" | "ron" | "rum" | "romanian" => Some("Romanian"),
+        "fa" | "fas" | "per" | "persian" => Some("Persian"),
+        "ta" | "tam" | "tamil" => Some("Tamil"),
+        "te" | "tel" | "telugu" => Some("Telugu"),
+        "ml" | "mal" | "malayalam" => Some("Malayalam"),
+        "bn" | "ben" | "bengali" => Some("Bengali"),
+        _ => None,
+    };
+    #[cfg(target_arch = "wasm32")]
+    let mapped = match code.as_str() {
+        "cmn" | "yue" => Some("Chinese"),
+        _ => None,
+    };
+    if let Some(name) = mapped {
+        return name.to_string();
+    }
+    let resolved = crate::components::dom::language_name(candidate);
+    if resolved.is_empty() {
+        return String::new();
+    }
+    if resolved.len() > 3 && resolved.is_ascii() {
+        resolved
+            .split_whitespace()
+            .map(crate::api::cap_first_lower_rest_ascii)
+            .collect::<Vec<_>>()
+            .join(" ")
+    } else {
+        resolved
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PremiereSort {
+    Date,
+    SourceGroup,
+    SourceAsc,
+    Heat,
+    Rating,
+    Title,
+}
+
+#[allow(dead_code)]
+impl PremiereSort {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Date => "date",
+            Self::SourceGroup => "source_group",
+            Self::SourceAsc => "source_asc",
+            Self::Heat => "heat",
+            Self::Rating => "rating",
+            Self::Title => "title",
+        }
+    }
+
+    #[allow(clippy::should_implement_trait)]
+    pub fn from_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "source_group" | "group" | "group_source" => Self::SourceGroup,
+            "source_asc" | "source" | "network" => Self::SourceAsc,
+            "heat" | "popularity" => Self::Heat,
+            "rating" => Self::Rating,
+            "title" => Self::Title,
+            _ => Self::Date,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PremiereCategory {
+    All,
+    NewTv,
+    Returning,
+    Movies,
+}
+
+#[allow(dead_code)]
+impl PremiereCategory {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::NewTv => "new_tv",
+            Self::Returning => "returning",
+            Self::Movies => "movies",
+        }
+    }
+
+    #[allow(clippy::should_implement_trait)]
+    pub fn from_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "new_tv" | "series_premiere" | "series_premieres" | "new_series" => Self::NewTv,
+            "returning" | "returning_tv" | "season_premiere" | "returning_season" => {
+                Self::Returning
+            }
+            "movies" | "movie" => Self::Movies,
+            _ => Self::All,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LanguageFilter {
+    All,
+    EnglishPlusUntagged,
+    EnglishOnly,
+    Untagged,
+    Specific(String),
+}
+
+impl LanguageFilter {
+    pub fn encode(&self) -> String {
+        match self {
+            Self::All => "all".to_string(),
+            Self::EnglishPlusUntagged => "en_or_unknown".to_string(),
+            Self::EnglishOnly => "en".to_string(),
+            Self::Untagged => "untagged".to_string(),
+            Self::Specific(name) => crate::api::fmt_pre("lang:", name),
+        }
+    }
+
+    #[allow(clippy::should_implement_trait)]
+    pub fn from_str(s: &str) -> Self {
+        let t = s.trim();
+        let lower = t.to_ascii_lowercase();
+        match lower.as_str() {
+            "" | "all" => Self::All,
+            "en_or_unknown" | "en+" | "english_or_untagged" => Self::EnglishPlusUntagged,
+            "en" | "english" => Self::EnglishOnly,
+            "untagged" | "unknown" => Self::Untagged,
+            _ => {
+                if let Some(rest) = t.strip_prefix("lang:").or_else(|| t.strip_prefix("LANG:")) {
+                    let norm = normalize_language(rest);
+                    if !norm.is_empty() {
+                        return Self::Specific(norm);
+                    }
+                }
+                Self::All
+            }
+        }
+    }
+
+    pub fn matches(&self, ev: &CalendarEvent) -> bool {
+        match self {
+            Self::All => true,
+            Self::EnglishPlusUntagged => ev.language.is_empty() || ev.is_english(),
+            Self::EnglishOnly => ev.is_english(),
+            Self::Untagged => ev.language.is_empty(),
+            Self::Specific(target) => ev.language.eq_ignore_ascii_case(target),
+        }
+    }
+
+    pub fn label(&self) -> String {
+        match self {
+            Self::All => "All languages".to_string(),
+            Self::EnglishPlusUntagged => "English (+ untagged)".to_string(),
+            Self::EnglishOnly => "English only".to_string(),
+            Self::Untagged => "Untagged only".to_string(),
+            Self::Specific(name) => name.clone(),
+        }
+    }
+}
+
+fn sanitize_source_label(raw: &str) -> String {
+    let cleaned: String = raw.chars().filter(|c| !c.is_control()).collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    trimmed.chars().take(MAX_MUTED_SOURCE_LEN).collect()
+}
+
+pub fn encode_muted_sources(sources: &BTreeSet<String>) -> String {
+    let mut seen = BTreeSet::new();
+    let mut entries: Vec<(String, String)> = Vec::new();
+    for raw in sources {
+        if entries.len() >= MAX_MUTED_SOURCES {
+            break;
+        }
+        let clean = sanitize_source_label(raw);
+        if clean.is_empty() {
+            continue;
+        }
+        let key = clean.to_ascii_lowercase();
+        if seen.insert(key.clone()) {
+            entries.push((key, clean));
+        }
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    entries
+        .into_iter()
+        .map(|(_, label)| label)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+pub fn decode_muted_sources(raw: &str) -> Vec<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let mut seen = BTreeSet::new();
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut push_one = |candidate: &str| {
+        if out.len() >= MAX_MUTED_SOURCES {
+            return;
+        }
+        let clean = sanitize_source_label(candidate);
+        if clean.is_empty() {
+            return;
+        }
+        let key = clean.to_ascii_lowercase();
+        if seen.insert(key.clone()) {
+            out.push((key, clean));
+        }
+    };
+    if trimmed.starts_with('[') {
+        if let Ok(Value::Array(arr)) = crate::json_lite::from_str(trimmed) {
+            for item in arr.iter().take(MAX_MUTED_SOURCES * 2) {
+                if let Some(s) = item.as_str() {
+                    push_one(s);
+                }
+            }
+        }
+    } else {
+        for line in trimmed.split('\n').take(MAX_MUTED_SOURCES * 2) {
+            push_one(line);
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out.into_iter().map(|(_, label)| label).collect()
+}
+
+pub fn muted_keys(list: &[String]) -> BTreeSet<String> {
+    list.iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SourceFacet {
+    pub label: String,
+    pub key: String,
+    pub total: usize,
+    pub languages: Vec<String>,
+    pub all_non_english: bool,
+    pub named: bool,
+}
+
+pub fn compute_source_facets(events: &[CalendarEvent]) -> Vec<SourceFacet> {
+    struct Acc {
+        label: String,
+        total: usize,
+        named: bool,
+        all_known_non_english: bool,
+        langs: BTreeMap<String, usize>,
+    }
+    let mut map: BTreeMap<String, Acc> = BTreeMap::new();
+    for ev in events {
+        let key = ev.source_key();
+        let entry = map.entry(key).or_insert_with(|| Acc {
+            label: ev.source_label().to_string(),
+            total: 0,
+            named: ev.has_named_source(),
+            all_known_non_english: true,
+            langs: BTreeMap::new(),
+        });
+        entry.total += 1;
+        if ev.has_named_source() {
+            entry.named = true;
+        }
+        if ev.language.is_empty() || ev.is_english() {
+            entry.all_known_non_english = false;
+        } else {
+            *entry.langs.entry(ev.language.clone()).or_insert(0) += 1;
+        }
+        if ev.is_english() {
+            *entry.langs.entry(ev.language.clone()).or_insert(0) += 1;
+        }
+    }
+    let mut facets: Vec<SourceFacet> = map
+        .into_iter()
+        .map(|(key, acc)| {
+            let mut langs: Vec<(String, usize)> = acc.langs.into_iter().collect();
+            langs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            SourceFacet {
+                label: acc.label,
+                key,
+                total: acc.total,
+                languages: langs.into_iter().map(|(l, _)| l).collect(),
+                all_non_english: acc.total > 0 && acc.all_known_non_english,
+                named: acc.named,
+            }
+        })
+        .collect();
+    facets.sort_by(|a, b| {
+        b.total
+            .cmp(&a.total)
+            .then_with(|| b.named.cmp(&a.named))
+            .then_with(|| a.key.cmp(&b.key))
+    });
+    facets
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LanguageSummary {
+    pub total: usize,
+    pub english: usize,
+    pub english_plus_untagged: usize,
+    pub untagged: usize,
+    pub by_lang: Vec<(String, usize)>,
+}
+
+pub fn compute_language_summary(events: &[CalendarEvent]) -> LanguageSummary {
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut english = 0usize;
+    let mut untagged = 0usize;
+    for ev in events {
+        if ev.language.is_empty() {
+            untagged += 1;
+        } else {
+            if ev.is_english() {
+                english += 1;
+            }
+            *counts.entry(ev.language.clone()).or_insert(0) += 1;
+        }
+    }
+    let mut by_lang: Vec<(String, usize)> = counts.into_iter().collect();
+    by_lang.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    LanguageSummary {
+        total: events.len(),
+        english,
+        english_plus_untagged: english + untagged,
+        untagged,
+        by_lang,
+    }
+}
+
+fn cmp_opt_rating_desc(a: Option<f64>, b: Option<f64>) -> std::cmp::Ordering {
+    let norm = |r: Option<f64>| r.filter(|v| v.is_finite() && *v > 0.0);
+    match (norm(a), norm(b)) {
+        (Some(x), Some(y)) => y.total_cmp(&x),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => std::cmp::Ordering::Equal,
+    }
+}
+
+fn cmp_date_asc(a: &CalendarEvent, b: &CalendarEvent) -> std::cmp::Ordering {
+    a.date
+        .is_none()
+        .cmp(&b.date.is_none())
+        .then_with(|| a.date.cmp(&b.date))
+}
+
+fn cmp_title_asc(a: &CalendarEvent, b: &CalendarEvent) -> std::cmp::Ordering {
+    a.display_title
+        .to_ascii_lowercase()
+        .cmp(&b.display_title.to_ascii_lowercase())
+}
+
+pub fn sort_premiere_events(events: &mut [CalendarEvent], sort: PremiereSort) {
+    crate::api::sort_slice_by(events, |a, b| match sort {
+        PremiereSort::Date => cmp_date_asc(a, b)
+            .then_with(|| b.heat_score.cmp(&a.heat_score))
+            .then_with(|| cmp_title_asc(a, b))
+            .then_with(|| a.key.cmp(&b.key)),
+        PremiereSort::SourceAsc | PremiereSort::SourceGroup => (!a.has_named_source())
+            .cmp(&!b.has_named_source())
+            .then_with(|| a.source_key().cmp(&b.source_key()))
+            .then_with(|| b.heat_score.cmp(&a.heat_score))
+            .then_with(|| cmp_date_asc(a, b))
+            .then_with(|| cmp_title_asc(a, b))
+            .then_with(|| a.key.cmp(&b.key)),
+        PremiereSort::Heat => b
+            .heat_score
+            .cmp(&a.heat_score)
+            .then_with(|| cmp_opt_rating_desc(a.rating, b.rating))
+            .then_with(|| cmp_date_asc(a, b))
+            .then_with(|| cmp_title_asc(a, b))
+            .then_with(|| a.key.cmp(&b.key)),
+        PremiereSort::Rating => cmp_opt_rating_desc(a.rating, b.rating)
+            .then_with(|| b.heat_score.cmp(&a.heat_score))
+            .then_with(|| cmp_title_asc(a, b))
+            .then_with(|| a.key.cmp(&b.key)),
+        PremiereSort::Title => cmp_title_asc(a, b)
+            .then_with(|| cmp_date_asc(a, b))
+            .then_with(|| a.key.cmp(&b.key)),
+    });
+}
+
+pub fn group_premieres_by_source(events: &[CalendarEvent]) -> Vec<(String, Vec<CalendarEvent>)> {
+    let mut map: BTreeMap<(bool, String), (String, Vec<CalendarEvent>)> = BTreeMap::new();
+    for ev in events {
+        let map_key = (!ev.has_named_source(), ev.source_key());
+        let entry = map
+            .entry(map_key)
+            .or_insert_with(|| (ev.source_label().to_string(), Vec::new()));
+        entry.1.push(ev.clone());
+    }
+    let mut out = Vec::with_capacity(map.len());
+    for (_, (label, mut items)) in map {
+        sort_premiere_events(&mut items, PremiereSort::Date);
+        out.push((label, items));
+    }
+    out
+}
+
+pub fn filter_premiere_list(
+    events: &[CalendarEvent],
+    lang: &LanguageFilter,
+    focused_source: &str,
+    muted_keys: &BTreeSet<String>,
+    query: &str,
+) -> Vec<CalendarEvent> {
+    let focused = focused_source.trim().to_ascii_lowercase();
+    let q = query.trim().to_ascii_lowercase();
+    events
+        .iter()
+        .filter(|ev| {
+            let sk = ev.source_key();
+            if !focused.is_empty() {
+                if sk != focused {
+                    return false;
+                }
+            } else if muted_keys.contains(&sk) {
+                return false;
+            }
+            if !lang.matches(ev) {
+                return false;
+            }
+            if q.is_empty() {
+                return true;
+            }
+            let date_iso = ev.date.map(CalDate::format_iso).unwrap_or_default();
+            ev.display_title.to_ascii_lowercase().contains(&q)
+                || sk.contains(&q)
+                || ev.language.to_ascii_lowercase().contains(&q)
+                || ev.genre.to_ascii_lowercase().contains(&q)
+                || ev.overview.to_ascii_lowercase().contains(&q)
+                || ev
+                    .episode_title
+                    .as_deref()
+                    .is_some_and(|t| t.to_ascii_lowercase().contains(&q))
+                || ev.primary_source.to_ascii_lowercase().contains(&q)
+                || date_iso.contains(&q)
+        })
+        .cloned()
+        .collect()
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -1143,6 +1677,22 @@ pub fn parse_premieres_response(v: &Value, today: CalDate) -> PremieresGroups {
     }
 
     groups
+}
+
+#[allow(dead_code)]
+pub fn filter_calendar_events(
+    events: &[CalendarEvent],
+    kind: KindFilter,
+    status: StatusFilter,
+    premiere: PremiereFilter,
+    query: &str,
+    lang: &LanguageFilter,
+    muted_keys: &BTreeSet<String>,
+) -> Vec<CalendarEvent> {
+    filter_events_with_premiere(events, kind, status, premiere, query)
+        .into_iter()
+        .filter(|ev| ev.in_library || (lang.matches(ev) && !muted_keys.contains(&ev.source_key())))
+        .collect()
 }
 
 #[allow(dead_code)]
@@ -1917,5 +2467,234 @@ mod tests {
             "",
         );
         assert!(filtered.is_empty());
+    }
+
+    #[test]
+    fn normalize_language_maps_codes_regions_and_unknowns() {
+        assert_eq!(normalize_language("en"), "English");
+        assert_eq!(normalize_language("en-US"), "English");
+        assert_eq!(normalize_language("eng"), "English");
+        assert_eq!(normalize_language("english"), "English");
+        assert_eq!(normalize_language("zh-CN"), "Chinese");
+        assert_eq!(normalize_language("cmn"), "Chinese");
+        assert_eq!(normalize_language("ja"), "Japanese");
+        assert_eq!(normalize_language("kor"), "Korean");
+        assert_eq!(normalize_language("und"), "");
+        assert_eq!(normalize_language("xx"), "");
+        assert_eq!(normalize_language("unknown"), "");
+        assert_eq!(normalize_language("  "), "");
+        assert_eq!(normalize_language("pt-BR"), "Portuguese");
+    }
+
+    #[test]
+    fn muted_sources_sanitize_dedup_and_bound() {
+        let hostile = "iQIYI\r\n  iqiyi  \n\x00\x07Tencent QQ\n\n".to_string()
+            + &"X".repeat(120)
+            + "\n"
+            + &(0..250)
+                .map(|i| format!("Src{i}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+        let decoded = decode_muted_sources(&hostile);
+        assert_eq!(decoded.len(), MAX_MUTED_SOURCES);
+        assert!(decoded.iter().any(|s| s == "iQIYI"));
+        assert!(decoded.iter().any(|s| s == "Tencent QQ"));
+        assert!(
+            decoded
+                .iter()
+                .all(|s| s.chars().count() <= MAX_MUTED_SOURCE_LEN
+                    && !s.chars().any(char::is_control))
+        );
+
+        let set: BTreeSet<String> = ["Netflix", "netflix", "  HBO\t", ""]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let encoded = encode_muted_sources(&set);
+        assert_eq!(encoded, "HBO\nNetflix");
+        assert_eq!(decode_muted_sources(&encoded), vec!["HBO", "Netflix"]);
+
+        // Also supports JSON array representation cleanly.
+        assert_eq!(
+            decode_muted_sources(r#"["Viki","viki","Mango TV"]"#),
+            vec!["Mango TV", "Viki"]
+        );
+    }
+
+    #[test]
+    fn source_sorting_grouping_facets_and_language_filtering() {
+        let today = CalDate::new(2026, 12, 6).unwrap();
+        let mk = |id: &str,
+                  title: &str,
+                  net: &str,
+                  lang: &str,
+                  heat: i64,
+                  rating: Option<f64>,
+                  date: &str,
+                  streaming: bool,
+                  in_lib: bool| {
+            let mut obj = json!({
+                "title_id": id,
+                "kind": "tv",
+                "title": title,
+                "network": net,
+                "language": lang,
+                "heat_score": heat,
+                "release_date": date,
+                "is_streaming": streaming,
+                "in_library": in_lib,
+                "source": "horizon"
+            });
+            if let Some(r) = rating {
+                if let Value::Object(ref mut m) = obj {
+                    m.insert(
+                        "rating".into(),
+                        Value::Number(crate::json_lite::Number::F64(r)),
+                    );
+                }
+            }
+            parse_calendar_event(&obj, today, !in_lib)
+        };
+        let events = vec![
+            mk(
+                "1",
+                "Zeta EN",
+                "Netflix",
+                "en",
+                80,
+                Some(7.5),
+                "2026-12-03",
+                true,
+                false,
+            ),
+            mk(
+                "2",
+                "Alpha IT",
+                "Netflix",
+                "it",
+                85,
+                Some(6.0),
+                "2026-12-02",
+                true,
+                false,
+            ),
+            mk(
+                "3",
+                "Drama ZH",
+                "iQIYI",
+                "zh",
+                92,
+                Some(9.2),
+                "2026-12-02",
+                true,
+                false,
+            ),
+            mk(
+                "4",
+                "Show KO",
+                "Viki",
+                "ko",
+                66,
+                Some(8.1),
+                "2026-12-05",
+                true,
+                false,
+            ),
+            mk(
+                "5",
+                "Mystery Show",
+                "",
+                "",
+                50,
+                None,
+                "2026-12-01",
+                false,
+                false,
+            ),
+            mk(
+                "6",
+                "My Library Show",
+                "iQIYI",
+                "zh",
+                40,
+                Some(7.0),
+                "2026-12-04",
+                true,
+                true,
+            ),
+        ];
+
+        let facets = compute_source_facets(&events);
+        let netflix = facets.iter().find(|f| f.key == "netflix").unwrap();
+        assert!(!netflix.all_non_english);
+        assert!(netflix.named);
+        assert_eq!(netflix.total, 2);
+        let iqiyi = facets.iter().find(|f| f.key == "iqiyi").unwrap();
+        assert!(iqiyi.all_non_english);
+        let unspec = facets.iter().find(|f| f.key == "unspecified").unwrap();
+        assert!(!unspec.named);
+        assert!(!unspec.all_non_english);
+
+        let lang_sum = compute_language_summary(&events);
+        assert_eq!(lang_sum.total, 6);
+        assert_eq!(lang_sum.english, 1);
+        assert_eq!(lang_sum.untagged, 1);
+        assert_eq!(lang_sum.english_plus_untagged, 2);
+
+        let mut by_src = events.clone();
+        sort_premiere_events(&mut by_src, PremiereSort::SourceAsc);
+        let src_labels: Vec<&str> = by_src.iter().map(|e| e.source_label()).collect();
+        assert_eq!(
+            src_labels,
+            vec![
+                "iQIYI",
+                "iQIYI",
+                "Netflix",
+                "Netflix",
+                "Viki",
+                "Unspecified"
+            ]
+        );
+
+        let grouped = group_premieres_by_source(&events);
+        let group_names: Vec<&str> = grouped.iter().map(|(l, _)| l.as_str()).collect();
+        assert_eq!(group_names, vec!["iQIYI", "Netflix", "Viki", "Unspecified"]);
+        assert_eq!(grouped[1].1[0].display_title, "Alpha IT");
+        assert_eq!(grouped[1].1[1].display_title, "Zeta EN");
+
+        let mut by_rating = events.clone();
+        sort_premiere_events(&mut by_rating, PremiereSort::Rating);
+        assert_eq!(by_rating[0].display_title, "Drama ZH");
+        assert_eq!(by_rating.last().unwrap().display_title, "Mystery Show");
+
+        let muted: BTreeSet<String> = ["iqiyi".to_string()].into_iter().collect();
+        let en_untagged = filter_premiere_list(
+            &events,
+            &LanguageFilter::EnglishPlusUntagged,
+            "",
+            &muted,
+            "",
+        );
+        assert_eq!(en_untagged.len(), 2);
+        let en_only = filter_premiere_list(&events, &LanguageFilter::EnglishOnly, "", &muted, "");
+        assert_eq!(en_only.len(), 1);
+        assert_eq!(en_only[0].display_title, "Zeta EN");
+
+        // Explicit focus overrides mute so [Only] works even on muted sources.
+        let focused = filter_premiere_list(&events, &LanguageFilter::All, "iQIYI", &muted, "");
+        assert_eq!(focused.len(), 2);
+
+        // Month/Week/Agenda preserves in_library items even if their source is muted / non-English.
+        let cal = filter_calendar_events(
+            &events,
+            KindFilter::All,
+            StatusFilter::All,
+            PremiereFilter::All,
+            "",
+            &LanguageFilter::EnglishOnly,
+            &muted,
+        );
+        let cal_titles: Vec<&str> = cal.iter().map(|e| e.display_title.as_str()).collect();
+        assert_eq!(cal_titles, vec!["Zeta EN", "My Library Show"]);
     }
 }

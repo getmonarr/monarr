@@ -5,14 +5,16 @@ mod week;
 pub use week::week_shelf;
 
 use self::model::{
-    build_ics_feed, current_local_hm, filter_events_with_premiere, local_today, month_grid_days,
-    normalize_card_size, parse_calendar_event, parse_premieres_response, week_days, CalDate,
-    CalViewMode, CalendarEvent, EventStatus, FetchState, HorizonOverlay, KindFilter,
-    PremiereFilter, PremieresGroups, StatusFilter, WeekStart,
+    build_ics_feed, current_local_hm, decode_muted_sources, encode_muted_sources,
+    filter_calendar_events, local_today, month_grid_days, muted_keys, normalize_card_size,
+    parse_calendar_event, parse_premieres_response, week_days, CalDate, CalViewMode, CalendarEvent,
+    EventStatus, FetchState, HorizonOverlay, KindFilter, LanguageFilter, PremiereCategory,
+    PremiereFilter, PremiereSort, PremieresGroups, StatusFilter, WeekStart,
 };
 use self::views::{
-    render_agenda_view, render_day_inspector, render_month_grid, render_premieres_view,
-    render_radar_drawer, render_week_board, shown_premieres, PremieresFilterOpts,
+    premiere_bucket_all, render_agenda_view, render_day_inspector, render_month_grid,
+    render_premieres_view, render_radar_drawer, render_week_board, visible_premieres,
+    PremieresViewState,
 };
 use crate::api::{
     api_get, api_post, arr_field, download_text_file, get_stored, set_stored, window,
@@ -24,6 +26,7 @@ use crate::components::dom::{
 use crate::json_lite::{json, Value};
 use crate::state::AppState;
 use leptos::prelude::*;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::JsCast;
@@ -181,7 +184,11 @@ impl CalendarPeriod {
     }
 }
 
-fn any_global_overlay_open(app: AppState, radar_drawer_open: RwSignal<bool>) -> bool {
+fn any_global_overlay_open(
+    app: AppState,
+    radar_drawer_open: RwSignal<bool>,
+    sources_pop_open: RwSignal<bool>,
+) -> bool {
     app.cmd_open.get_untracked()
         || app.shortcuts_open.get_untracked()
         || app.modules_popover_open.get_untracked()
@@ -201,6 +208,7 @@ fn any_global_overlay_open(app: AppState, radar_drawer_open: RwSignal<bool>) -> 
         || app.pr_merge_target.get_untracked().is_some()
         || app.more_open.get_untracked()
         || radar_drawer_open.get_untracked()
+        || sources_pop_open.get_untracked()
 }
 
 fn legend_filter_item(
@@ -332,13 +340,106 @@ fn tally<'a>(
     let parts: Vec<String> = [(due, "to come"), (here, "here"), (late, "out but not here")]
         .into_iter()
         .filter(|(n, _)| *n > 0)
-        .map(|(n, what)| format!("{} {what}", crate::views::overview::count(n)))
+        .map(|(n, what)| crate::api::sbuf!(crate::views::overview::count(n), " ", what))
         .collect();
     if parts.is_empty() {
         // An empty month and one that has not arrived yet look the same.
         return if loaded { " Nothing due." } else { "" }.into();
     }
-    format!(" {}.", parts.join(", "))
+    crate::api::fmt_wrap(" ", &parts.join(", "), ".")
+}
+
+fn premiere_summary(shown: usize, total: usize, source_count: usize, loaded: bool) -> String {
+    if !loaded {
+        return String::new();
+    }
+    if total == 0 {
+        return " No premieres tracked.".to_string();
+    }
+    if shown == total {
+        let p_word = if total == 1 {
+            " premiere"
+        } else {
+            " premieres"
+        };
+        let s_word = if source_count == 1 {
+            " source."
+        } else {
+            " sources."
+        };
+        crate::api::sbuf!(" ", total, p_word, " across ", source_count, s_word)
+    } else {
+        let hidden = total.saturating_sub(shown);
+        crate::api::sbuf!(
+            " ",
+            shown,
+            " of ",
+            total,
+            " premieres shown (",
+            hidden,
+            " hidden)."
+        )
+    }
+}
+
+#[inline(never)]
+fn render_horizon_actions(
+    app: AppState,
+    sync_busy: RwSignal<bool>,
+    on_sync: Arc<dyn Fn() + Send + Sync>,
+    conflict_count: RwSignal<i64>,
+    radar_drawer_open: RwSignal<bool>,
+    on_export: Arc<dyn Fn() + Send + Sync>,
+) -> AnyView {
+    let sync_cb = on_sync.clone();
+    let exp_cb = on_export.clone();
+    el(
+        "cal-filter-actions",
+        vec![
+            btn_dyn(
+                || "btn sm primary",
+                move || !app.module_active("horizon") || sync_busy.get(),
+                move || {
+                    if sync_busy.get() {
+                        "Syncing...".to_string()
+                    } else if app.module_active("horizon") {
+                        "Sync Horizon".to_string()
+                    } else {
+                        "Horizon Disabled".to_string()
+                    }
+                },
+                move || sync_cb(),
+            ),
+            btn_dyn(
+                || "btn sm",
+                move || !app.module_active("horizon"),
+                move || crate::api::fmt_wrap("Radar Ops (", &(conflict_count.get()), ")"),
+                move || radar_drawer_open.set(true),
+            ),
+            crate::components::dom::btn("btn sm", "Export .ics", move || exp_cb()),
+        ],
+    )
+}
+
+#[inline(never)]
+fn cal_layout_box(day_panel: RwSignal<bool>, main: AnyView, insp: AnyView) -> AnyView {
+    view! {
+        <div class="cal-layout" class:day-hidden=move || !day_panel.get()>
+            <div class="cal-main-panel">{main}</div>
+            {insp}
+        </div>
+    }
+    .into_any()
+}
+
+#[inline(never)]
+fn cal_skeleton(w1: &'static str, row_cls: &'static str) -> AnyView {
+    crate::components::dom::el3(
+        "card stack",
+        crate::components::dom::el0(w1),
+        crate::components::dom::el0(row_cls),
+        crate::components::dom::el0(row_cls),
+    )
 }
 
 pub fn schedule_view() -> AnyView {
@@ -367,6 +468,26 @@ pub fn schedule_view() -> AnyView {
         RwSignal::new(get_stored("monarr_cal_status").unwrap_or_else(|| "All".to_string()));
     let premiere_filter =
         RwSignal::new(get_stored("monarr_cal_premiere").unwrap_or_else(|| "all".to_string()));
+    let premiere_cat = RwSignal::new(
+        PremiereCategory::from_str(&get_stored("monarr_cal_prem_cat").unwrap_or_default())
+            .as_str()
+            .to_string(),
+    );
+    let premiere_sort = RwSignal::new(
+        PremiereSort::from_str(&get_stored("monarr_cal_sort").unwrap_or_default())
+            .as_str()
+            .to_string(),
+    );
+    let lang_filter = RwSignal::new(
+        LanguageFilter::from_str(&get_stored("monarr_cal_lang").unwrap_or_default()).encode(),
+    );
+    let muted_sources = RwSignal::new(decode_muted_sources(
+        &get_stored("monarr_cal_muted_sources").unwrap_or_default(),
+    ));
+    let focused_source = RwSignal::new(get_stored("monarr_cal_source").unwrap_or_default());
+    let sources_pop_open = crate::components::dom::sig_bool(false);
+    let source_pop_query = crate::components::dom::sig_str("");
+
     let premieres_card_size = RwSignal::new(initial_card_size);
     let legend_open = RwSignal::new(initial_legend_open);
     let include_unmonitored =
@@ -387,6 +508,16 @@ pub fn schedule_view() -> AnyView {
             false,
         );
         set_stored("monarr_cal_filter", &search.get(), false);
+        set_stored("monarr_cal_source", &focused_source.get(), false);
+        set_stored("monarr_cal_prem_cat", &premiere_cat.get(), true);
+        set_stored("monarr_cal_sort", &premiere_sort.get(), true);
+        set_stored("monarr_cal_lang", &lang_filter.get(), true);
+        let muted_set: BTreeSet<String> = muted_sources.get().into_iter().collect();
+        set_stored(
+            "monarr_cal_muted_sources",
+            &encode_muted_sources(&muted_set),
+            true,
+        );
     });
 
     let events = RwSignal::new(Vec::<CalendarEvent>::new());
@@ -410,12 +541,13 @@ pub fn schedule_view() -> AnyView {
     let sync_busy = crate::components::dom::sig_bool(false);
     let action_busy = crate::components::dom::sig_opt_str();
 
-    // Close Radar Ops drawer when global Escape fires.
+    // Close Radar Ops drawer and Sources popover when global Escape fires.
     let initial_esc = app.escape_tick.get_untracked();
     Effect::new(move |_| {
         let tick = app.escape_tick.get();
         if tick != initial_esc {
             radar_drawer_open.set(false);
+            sources_pop_open.set(false);
         }
     });
 
@@ -578,6 +710,9 @@ pub fn schedule_view() -> AnyView {
                 anchor.set(sel);
             }
         }
+        if next_mode != CalViewMode::Premieres {
+            sources_pop_open.set(false);
+        }
         view_mode.set(next_mode.as_str().to_string());
     };
 
@@ -588,7 +723,7 @@ pub fn schedule_view() -> AnyView {
                 if ev.meta_key() || ev.ctrl_key() || ev.alt_key() {
                     return;
                 }
-                if any_global_overlay_open(app, radar_drawer_open) {
+                if any_global_overlay_open(app, radar_drawer_open, sources_pop_open) {
                     return;
                 }
                 if let Some(target) = ev
@@ -658,18 +793,41 @@ pub fn schedule_view() -> AnyView {
         let sf = StatusFilter::from_str(&status_filter.get());
         let pf = PremiereFilter::from_str(&premiere_filter.get());
         let q = search.get();
-        filter_events_with_premiere(&list, kf, sf, pf, &q)
+        let lf = LanguageFilter::from_str(&lang_filter.get());
+        let muted = muted_sources.with(|v| muted_keys(v));
+        filter_calendar_events(&list, kf, sf, pf, &q, &lf, &muted)
     });
 
-    // Premieres come from their own list, so the headline and the export read it.
+    // Premieres share one canonical filter + sort pipeline for summary, view, and ICS export.
     let premieres_shown = move || {
-        let kf = KindFilter::from_str(&kind_filter.get());
-        let pf = PremiereFilter::from_str(&premiere_filter.get());
+        let cat = PremiereCategory::from_str(&premiere_cat.get());
+        let lf = LanguageFilter::from_str(&lang_filter.get());
+        let foc = focused_source.get();
+        let muted = muted_sources.with(|v| muted_keys(v));
         let q = search.get();
-        premieres.with(|all| shown_premieres(all, kf, pf, &q).concat())
+        let sort = PremiereSort::from_str(&premiere_sort.get());
+        premieres.with(|all| visible_premieres(all, cat, &lf, &foc, &muted, &q, sort))
     };
 
-    let export_ics = move || {
+    let on_sync: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        if sync_busy.get_untracked() || !app.module_active("horizon") {
+            return;
+        }
+        sync_busy.set(true);
+        spawn_local(async move {
+            let res = api_post("/api/v1/horizon/sync", json!({})).await;
+            let _ = sync_busy.try_set(false);
+            match res {
+                Ok(_) => {
+                    app.toast("ok", "Horizon sources synced");
+                    app.trigger_refresh();
+                }
+                Err(e) => app.toast("danger", e.to_string()),
+            }
+        });
+    });
+
+    let export_ics: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
         let mode = CalViewMode::from_str(&view_mode.get_untracked());
         let list = if mode == CalViewMode::Premieres {
             untrack(premieres_shown)
@@ -679,7 +837,7 @@ pub fn schedule_view() -> AnyView {
         let ics = build_ics_feed(&list);
         download_text_file("monarr-schedule.ics", "text/calendar;charset=utf-8", &ics);
         app.toast("ok", "Exported monarr-schedule.ics");
-    };
+    });
 
     let on_select_day: Arc<dyn Fn(CalDate) + Send + Sync> = Arc::new(move |d: CalDate| {
         selected_day.set(d);
@@ -702,10 +860,20 @@ pub fn schedule_view() -> AnyView {
     let period_title = move || period().title();
     let summary = Memo::new(move |_| {
         let (start, end) = period().dates();
-        let month = (view_mode.get() == "month").then(|| anchor.get().month);
+        let mode = view_mode.get();
+        let month = (mode == "month").then(|| anchor.get().month);
         let loaded = fetch_state.with(|s| matches!(s, FetchState::Loaded { .. }));
-        if view_mode.get() == "premieres" {
-            return tally(premieres_shown().iter(), local_today(), loaded);
+        if mode == "premieres" {
+            let (total, src_count) = premieres.with(|all| {
+                let items = premiere_bucket_all(all);
+                let mut srcs = BTreeSet::new();
+                for ev in &items {
+                    srcs.insert(ev.source_key());
+                }
+                (items.len(), srcs.len())
+            });
+            let shown = premieres_shown().len();
+            return premiere_summary(shown, total, src_count, loaded);
         }
         filtered_events.with(|list| {
             let shown = list.iter().filter(|e| {
@@ -765,7 +933,17 @@ pub fn schedule_view() -> AnyView {
                         FetchState::Loading => view! {
                             <span class="cal-fetch-pill loading" role="status">"Loading..."</span>
                         }.into_any(),
-                        FetchState::Loaded { .. } => empty(),
+                        FetchState::Loaded { synced_hm } => {
+                            if synced_hm.is_empty() {
+                                empty()
+                            } else {
+                                view! {
+                                    <span class="cal-fetch-pill" role="status">
+                                        {crate::api::fmt_pre("Synced ", &synced_hm)}
+                                    </span>
+                                }.into_any()
+                            }
+                        }
                         FetchState::Error(_) => view! {
                             <span class="cal-fetch-pill error">"Sync error"</span>
                         }.into_any(),
@@ -787,14 +965,27 @@ pub fn schedule_view() -> AnyView {
             <button type="button" class="btn sm" hidden=move || !matches!(view_mode.get().as_str(),"month"|"week") aria-expanded=move || day_panel.get().to_string() on:click=move |_| day_panel.update(|v| *v = !*v)>
                 {move || if day_panel.get() {"Hide day agenda"} else {"Show day agenda"}}
             </button>
-            <details class="work-disclosure">
+            <div class="cal-views-actions" hidden=move || view_mode.get() != "premieres">
+                {render_horizon_actions(
+                    app,
+                    sync_busy,
+                    on_sync.clone(),
+                    conflict_count,
+                    radar_drawer_open,
+                    export_ics.clone(),
+                )}
+            </div>
+            <details class="work-disclosure" hidden=move || view_mode.get() == "premieres">
                 <summary>{move || {
                     let mut parts=vec!["Filters and actions".to_owned()];
                     if kind_filter.get()!="all" {parts.push(kind_filter.get());}
                     if status_filter.get()!="All" {parts.push(status_filter.get());}
                     if premiere_filter.get()!="all" {parts.push(premiere_filter.get());}
                     if include_unmonitored.get() {parts.push("Including unmonitored".into());}
-                    if horizon_mode.get()!="off" {parts.push(format!("Discovery · {}",horizon_mode.get()));}
+                    if horizon_mode.get()!="off" {parts.push(crate::api::fmt_pre("Discovery · ",&horizon_mode.get()));}
+                    if lang_filter.get()!="all" {parts.push(LanguageFilter::from_str(&lang_filter.get()).label());}
+                    let mc = muted_sources.with(Vec::len);
+                    if mc > 0 {parts.push(crate::api::fmt_suf(&mc, " muted"));}
                     if !search.get().is_empty() {parts.push("Title filter active".into());}
                     parts.join(" · ")
                 }}</summary>
@@ -835,51 +1026,19 @@ pub fn schedule_view() -> AnyView {
                     "Filter title, episode, network...",
                     search,
                 )}
-                <div class="cal-filter-actions">
-                    {btn_dyn(
-                        || "btn sm primary",
-                        move || !app.module_active("horizon") || sync_busy.get(),
-                        move || {
-                            if sync_busy.get() {
-                                "Syncing...".to_string()
-                            } else if app.module_active("horizon") {
-                                "Sync Horizon".to_string()
-                            } else {
-                                "Horizon Disabled".to_string()
-                            }
-                        },
-                        move || {
-                            if sync_busy.get_untracked() {
-                                return;
-                            }
-                            sync_busy.set(true);
-                            spawn_local(async move {
-                                let res = api_post("/api/v1/horizon/sync", json!({})).await;
-                                let _ = sync_busy.try_set(false);
-                                match res {
-                                    Ok(_) => {
-                                        app.toast("ok", "Horizon sources synced");
-                                        app.trigger_refresh();
-                                    }
-                                    Err(e) => app.toast("danger", e.to_string()),
-                                }
-                            });
-                        },
-                    )}
-                    {btn_dyn(
-                        || "btn sm",
-                        move || !app.module_active("horizon"),
-                        move || crate::api::fmt_wrap("Radar Ops (", &(conflict_count.get()), ")"),
-                        move || radar_drawer_open.set(true),
-                    )}
-                    <button type="button" class="btn sm" on:click=move |_| export_ics()>
-                        "Export .ics"
-                    </button>
-                </div>
+                {render_horizon_actions(
+                    app,
+                    sync_busy,
+                    on_sync.clone(),
+                    conflict_count,
+                    radar_drawer_open,
+                    export_ics.clone(),
+                )}
             </div>
 
                     <button
                         type="button"
+                        hidden=move || view_mode.get() == "agenda"
                         class=move || {
                             if week_start.get() == WeekStart::Monday {
                                 "cal-weekstart-toggle active"
@@ -944,34 +1103,38 @@ pub fn schedule_view() -> AnyView {
     };
 
     let error_banner = move || match fetch_state.get() {
-        FetchState::Error(msg) => view! {
-            <div class="banner danger" role="alert">
-                <span class="flex g-8">
-                    {kit::icon(IconKind::Alert, 16)}
-                    <span>{crate::api::fmt_pre("Failed to load schedule: ", &(msg))}</span>
-                </span>
-                <button
-                    type="button"
-                    class="btn sm"
-                    on:click=move |_| retry_tick.update(|n| *n += 1)
-                >
-                    "Retry"
-                </button>
-            </div>
-        }
-        .into_any(),
+        FetchState::Error(msg) => crate::components::dom::el_role(
+            "banner danger",
+            "alert",
+            String::new(),
+            false,
+            vec![
+                crate::components::dom::el2(
+                    "flex g-8",
+                    kit::icon(IconKind::Alert, 16),
+                    crate::components::dom::span_t(
+                        "",
+                        crate::api::fmt_pre("Failed to load schedule: ", &(msg)),
+                    ),
+                ),
+                crate::components::dom::btn("btn sm", "Retry", move || {
+                    retry_tick.update(|n| *n += 1)
+                }),
+            ],
+        ),
         _ => empty(),
     };
 
     let main_body = move || {
-        let f_state = fetch_state.get();
         let mode = CalViewMode::from_str(&view_mode.get());
+        let is_err = fetch_state.with(|s| matches!(s, FetchState::Error(_)));
+        let is_loading = fetch_state.with(|s| matches!(s, FetchState::Loading));
         let loaded = if mode == CalViewMode::Premieres {
             premieres_loaded.get()
         } else {
             calendar_loaded.get()
         };
-        if matches!(f_state, FetchState::Error(_)) && !loaded {
+        if is_err && !loaded {
             return empty();
         }
         let today = local_today();
@@ -1012,13 +1175,7 @@ pub fn schedule_view() -> AnyView {
                     on_jump_day.clone(),
                     action_busy,
                 );
-                view! {
-                    <div class="cal-layout" class:day-hidden=move || !day_panel.get()>
-                        <div class="cal-main-panel">{grid}</div>
-                        {insp}
-                    </div>
-                }
-                .into_any()
+                cal_layout_box(day_panel, grid, insp)
             }
             CalViewMode::Week => {
                 let list = filtered_events.get();
@@ -1051,24 +1208,11 @@ pub fn schedule_view() -> AnyView {
                     on_jump_day.clone(),
                     action_busy,
                 );
-                view! {
-                    <div class="cal-layout" class:day-hidden=move || !day_panel.get()>
-                        <div class="cal-main-panel">{board}</div>
-                        {insp}
-                    </div>
-                }
-                .into_any()
+                cal_layout_box(day_panel, board, insp)
             }
             CalViewMode::Agenda => {
-                if matches!(f_state, FetchState::Loading) && !loaded {
-                    return view! {
-                        <div class="card stack">
-                            <div class="skeleton w-40p"></div>
-                            <div class="skeleton w-full h-42"></div>
-                            <div class="skeleton w-full h-42"></div>
-                        </div>
-                    }
-                    .into_any();
+                if is_loading && !loaded {
+                    return cal_skeleton("skeleton w-40p", "skeleton w-full h-42");
                 }
                 let list = filtered_events.get();
                 render_agenda_view(app, today, &list, action_busy)
@@ -1080,29 +1224,25 @@ pub fn schedule_view() -> AnyView {
                         "Enable [modules] horizon in Settings → Setup & Modules to track upcoming premieres.",
                     );
                 }
-                if matches!(f_state, FetchState::Loading) && !loaded {
-                    return view! {
-                        <div class="card stack">
-                            <div class="skeleton w-35p"></div>
-                            <div class="skeleton w-full h-72"></div>
-                            <div class="skeleton w-full h-72"></div>
-                        </div>
-                    }
-                    .into_any();
+                if is_loading && !loaded {
+                    return cal_skeleton("skeleton w-35p", "skeleton w-full h-72");
                 }
-                let pg = premieres.get();
-                let kf = KindFilter::from_str(&kind_filter.get());
-                let pf = PremiereFilter::from_str(&premiere_filter.get());
-                let q = search.get();
                 render_premieres_view(
                     app,
                     cur_anchor,
-                    &pg,
-                    PremieresFilterOpts {
-                        kind: kf,
-                        premiere_filter: pf,
+                    premieres,
+                    PremieresViewState {
+                        cat: premiere_cat,
+                        sort: premiere_sort,
+                        lang: lang_filter,
+                        focused_source,
+                        muted_sources,
+                        sources_pop_open,
+                        source_pop_query,
                         card_size: premieres_card_size,
-                        query: &q,
+                        query: search,
+                        sync_busy,
+                        on_sync: on_sync.clone(),
                     },
                     action_busy,
                 )
@@ -1120,15 +1260,13 @@ pub fn schedule_view() -> AnyView {
         curate_preview,
     );
 
-    view! {
-        <div class="page-wrap calendar-page">
-            {toolbar}
-            {error_banner}
-            {main_body}
-            {radar_drawer}
-        </div>
-    }
-    .into_any()
+    crate::components::dom::el4(
+        "page-wrap calendar-page",
+        toolbar.into_any(),
+        crate::components::dom::dyn_v(error_banner),
+        crate::components::dom::dyn_v(main_body),
+        radar_drawer,
+    )
 }
 
 #[cfg(test)]

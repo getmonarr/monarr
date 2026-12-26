@@ -210,6 +210,7 @@ pub struct HorizonTmdbEnrichment {
     pub rating: Option<f64>,
     pub genre: Option<String>,
     pub year: Option<u16>,
+    pub language: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -220,6 +221,7 @@ pub struct HorizonPremieresQuery {
     pub milestone: Option<String>,
     pub network: Option<String>,
     pub genre: Option<String>,
+    pub language: Option<String>,
     pub hide_in_library: bool,
     pub sort: Option<String>, // "date" | "popularity"
     pub q: Option<String>,
@@ -236,6 +238,8 @@ pub struct HorizonMonthlyPremieresView {
     pub movies: Vec<HorizonCardView>,
     pub available_networks: Vec<String>,
     pub available_genres: Vec<String>,
+    #[serde(default)]
+    pub available_languages: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2366,6 +2370,16 @@ impl Database {
                 ));
             }
         }
+        if let Some(ref language) = q.language {
+            let lang = language.trim().to_ascii_lowercase();
+            if !lang.is_empty() {
+                sql_params.push(rusqlite::types::Value::Text(lang));
+                clauses.push(format!(
+                    "LOWER(COALESCE(t.language, '')) = ?{}",
+                    sql_params.len()
+                ));
+            }
+        }
         if q.hide_in_library {
             clauses.push("t.catalog_item_id IS NULL".to_string());
         }
@@ -2393,7 +2407,7 @@ impl Database {
              JOIN horizon_titles t ON t.id = e.title_id
              WHERE {where_sql}
              ORDER BY e.release_time_utc ASC, t.heat_score DESC, t.popularity_users DESC, t.title ASC
-             LIMIT 600"
+             LIMIT 1200"
         );
 
         struct RawJoinedRow {
@@ -2577,6 +2591,7 @@ impl Database {
 
                 let mut networks = BTreeSet::new();
                 let mut genres = BTreeSet::new();
+                let mut languages = BTreeSet::new();
                 let mut new_tv_map: HashMap<String, HorizonCardView> = HashMap::new();
                 let mut ret_tv_map: HashMap<String, HorizonCardView> = HashMap::new();
                 let mut movie_map: HashMap<String, HorizonCardView> = HashMap::new();
@@ -2596,6 +2611,12 @@ impl Database {
                             if !p.is_empty() {
                                 genres.insert(p.to_string());
                             }
+                        }
+                    }
+                    if let Some(ref lang) = r.language {
+                        let l = lang.trim();
+                        if !l.is_empty() {
+                            languages.insert(l.to_string());
                         }
                     }
 
@@ -2776,6 +2797,7 @@ impl Database {
                     movies,
                     available_networks: networks.into_iter().collect(),
                     available_genres: genres.into_iter().collect(),
+                    available_languages: languages.into_iter().collect(),
                 })
             },
         )
@@ -3332,7 +3354,8 @@ impl Database {
                      rating = COALESCE(rating, ?7),
                      genre = COALESCE(NULLIF(genre, ''), ?8),
                      year = COALESCE(year, ?9),
-                     updated_at = ?10
+                     language = COALESCE(NULLIF(language, ''), ?10),
+                     updated_at = ?11
                  WHERE id = ?1",
                 params![
                     patch.title_id,
@@ -3344,6 +3367,7 @@ impl Database {
                     patch.rating,
                     patch.genre,
                     patch.year.map(|y| y as i64),
+                    patch.language,
                     now_s,
                 ],
             )
@@ -3586,5 +3610,163 @@ mod tests {
             .await
             .unwrap();
         assert!(rows.is_empty());
+    }
+
+    #[tokio::test]
+    async fn horizon_tmdb_language_backfill_and_premieres_language_filter() {
+        let db = Database::open_in_memory().unwrap();
+        let now = Utc.with_ymd_and_hms(2026, 12, 10, 12, 0, 0).unwrap();
+        let mk_title = |id: &str, title: &str, lang: Option<&str>| HorizonTitleRow {
+            id: id.into(),
+            kind: "tv".into(),
+            title: title.into(),
+            normalized_title: normalize_title_key(title),
+            year: Some(2026),
+            imdb_id: None,
+            tmdb_id: None,
+            tvdb_id: None,
+            tvmaze_id: None,
+            network: Some("Netflix".into()),
+            genre: Some("Drama".into()),
+            overview: None,
+            poster_url: None,
+            backdrop_url: None,
+            popularity_users: 0,
+            heat_score: 50,
+            heat_signals: serde_json::json!({}),
+            show_type: None,
+            language: lang.map(str::to_string),
+            rating: None,
+            series_status: None,
+            is_streaming: true,
+            air_schedule: None,
+            is_new_series: true,
+            first_seen_at: now,
+            source_added_at: None,
+            status: "upcoming".into(),
+            curation_state: "active".into(),
+            catalog_item_id: None,
+            updated_at: now,
+        };
+        let mk_ev = |id: &str, tid: &str| HorizonEventRow {
+            id: id.into(),
+            title_id: tid.into(),
+            kind: "tv".into(),
+            milestone: "episode_air".into(),
+            premiere_kind: Some("new_series".into()),
+            season: Some(1),
+            episode: Some(1),
+            episode_title: None,
+            release_time_utc: now,
+            has_exact_time: false,
+            overview: None,
+            episode_flags: vec![],
+            primary_source: "tvmaze".into(),
+            source_count: 1,
+            confidence: 0.9,
+            pinned_observation_id: None,
+            updated_at: now,
+        };
+
+        db.horizon_upsert_title(&mk_title("tv:untagged", "Untagged Show", None))
+            .await
+            .unwrap();
+        db.horizon_upsert_title(&mk_title("tv:ja", "Tokyo Show", Some("ja")))
+            .await
+            .unwrap();
+        db.horizon_upsert_event(&mk_ev("ev:1", "tv:untagged"))
+            .await
+            .unwrap();
+        db.horizon_upsert_event(&mk_ev("ev:2", "tv:ja"))
+            .await
+            .unwrap();
+
+        // Backfills missing language without overwriting existing language.
+        db.horizon_apply_tmdb_enrichment(HorizonTmdbEnrichment {
+            title_id: "tv:untagged".into(),
+            language: Some("en".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        db.horizon_apply_tmdb_enrichment(HorizonTmdbEnrichment {
+            title_id: "tv:ja".into(),
+            language: Some("en".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            db.horizon_get_title("tv:untagged")
+                .await
+                .unwrap()
+                .unwrap()
+                .language
+                .as_deref(),
+            Some("en")
+        );
+        assert_eq!(
+            db.horizon_get_title("tv:ja")
+                .await
+                .unwrap()
+                .unwrap()
+                .language
+                .as_deref(),
+            Some("ja")
+        );
+
+        let all = db
+            .horizon_list_monthly_premieres(HorizonPremieresQuery {
+                year: 2026,
+                month: 12,
+                kind: None,
+                milestone: None,
+                network: None,
+                genre: None,
+                language: None,
+                hide_in_library: false,
+                sort: None,
+                q: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(all.available_languages, vec!["en", "ja"]);
+        assert_eq!(all.new_tv.len(), 2);
+
+        let only_en = db
+            .horizon_list_monthly_premieres(HorizonPremieresQuery {
+                year: 2026,
+                month: 12,
+                kind: None,
+                milestone: None,
+                network: None,
+                genre: None,
+                language: Some("EN".into()),
+                hide_in_library: false,
+                sort: None,
+                q: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(only_en.new_tv.len(), 1);
+        assert_eq!(only_en.new_tv[0].title_id, "tv:untagged");
+
+        // SQL metacharacters are bound as text parameters and return empty cleanly.
+        let sqli = db
+            .horizon_list_monthly_premieres(HorizonPremieresQuery {
+                year: 2026,
+                month: 12,
+                kind: None,
+                milestone: None,
+                network: None,
+                genre: None,
+                language: Some("' OR '1'='1".into()),
+                hide_in_library: false,
+                sort: None,
+                q: None,
+            })
+            .await
+            .unwrap();
+        assert!(sqli.new_tv.is_empty());
     }
 }

@@ -1171,6 +1171,11 @@ impl MonarrRuntime {
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string),
+            language: query
+                .get("language")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
             hide_in_library: query
                 .get("hide_in_library")
                 .and_then(Value::as_bool)

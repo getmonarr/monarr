@@ -1442,6 +1442,7 @@ fn extract_tmdb_patch(
                 .filter(|&r| r > 0.0)
         });
     let year = tmdb_year_from_val(primary).or_else(|| fallback.and_then(tmdb_year_from_val));
+    let language = pick_str("original_language");
 
     HorizonTmdbEnrichment {
         title_id: title_id.to_string(),
@@ -1453,6 +1454,7 @@ fn extract_tmdb_patch(
         rating,
         genre,
         year,
+        language,
     }
 }
 
@@ -2489,6 +2491,7 @@ mod tests {
                 milestone: None,
                 network: None,
                 genre: None,
+                language: None,
                 hide_in_library: false,
                 sort: None,
                 q: None,
@@ -3575,5 +3578,20 @@ mod tests {
             .unwrap();
         assert_eq!(dry_report.applied, 0);
         assert_eq!(dry_report.would_apply, 1);
+    }
+
+    #[test]
+    fn extract_tmdb_patch_captures_original_language() {
+        let primary = json!({
+            "original_language": "ja",
+            "vote_average": 7.8,
+            "first_air_date": "2026-12-04"
+        });
+        let patch = extract_tmdb_patch("tv:123", 123, &primary, None);
+        assert_eq!(patch.language.as_deref(), Some("ja"));
+
+        let fallback = json!({ "original_language": "en" });
+        let patch_fb = extract_tmdb_patch("tv:456", 456, &json!({}), Some(&fallback));
+        assert_eq!(patch_fb.language.as_deref(), Some("en"));
     }
 }

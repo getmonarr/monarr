@@ -215,6 +215,8 @@ def run_catalog_ui_fixture(binary, assets_dir=None, *, race=None, screen=None):
             node_env["MONARR_CATALOG_RACE"] = race
             if os.environ.get("MONARR_CATALOG_SHOTS"):
                 node_env["MONARR_CATALOG_SHOTS"] = str(Path(os.environ["MONARR_CATALOG_SHOTS"]).resolve(strict=True))
+        if screen and os.environ.get("MONARR_SHOT_DIR"):
+            node_env["MONARR_SHOT_DIR"] = str(Path(os.environ["MONARR_SHOT_DIR"]).resolve(strict=True))
         res = sp.run(
             [node_bin, str(helper)],
             stdin=sp.DEVNULL,

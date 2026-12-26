@@ -264,6 +264,208 @@ runWithBrowserSession(async ({ page, base, errors }) => {
   assert.deepEqual(errors, []);
   console.log('PASS Calendar posters, headline and views');
 
+  // Premieres triage rebuild: source sorting, muting, language filtering, persistence, and HFE layout.
+  await mock('modules', () => ({ modules: ['horizon', 'guardian', 'media-tv', 'media-movies', 'bt-external']
+    .map(id => ({ id, compiled: true, enabled: true, state: 'running' })) }));
+  const premMonth = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+  const premDate = d => `${premMonth}-${String(Math.min(28, d)).padStart(2, '0')}T12:00:00Z`;
+  const mkPrem = (id, title, kind, net, lang, heat, rating, dayNum, extra = {}) => ({
+    title_id: id,
+    kind,
+    title,
+    network: net,
+    language: lang,
+    genre: extra.genre || 'Drama',
+    overview: extra.overview || 'Sample synopsis for premiere triage verification.',
+    poster_url: extra.poster_url === null ? null : '/assets/test-poster.svg',
+    heat_score: heat,
+    rating,
+    is_streaming: extra.is_streaming ?? true,
+    is_new_series: kind === 'tv' && !extra.returning,
+    in_library: extra.in_library || false,
+    catalog_item_id: extra.catalog_item_id || null,
+    premiere_kind: kind === 'movie' ? 'digital_release' : (extra.returning ? 'returning_season' : 'new_series'),
+    season: extra.returning ? 2 : 1,
+    episode: 1,
+    release_time_utc: premDate(dayNum),
+    has_exact_time: false,
+    milestone: kind === 'movie' ? 'digital_release' : 'episode_air',
+    primary_source: 'tvmaze',
+    source_count: 2,
+    milestones: [],
+  });
+  await page.route(base + '/api/v1/horizon/premieres?*', route => route.fulfill({ json: {
+    month: premMonth,
+    month_label: 'Premieres Month',
+    prev_month: premMonth,
+    next_month: premMonth,
+    new_tv: [
+      mkPrem('p1', 'Trinity', 'tv', 'Netflix', 'en', 87, 5.7, 1, { genre: 'Thriller, Sci-Fi' }),
+      mkPrem('p2', 'Il Capo Perfetto', 'tv', 'Netflix', 'it', 87, 5.9, 2),
+      mkPrem('p3', 'O Saathi Re', 'tv', 'Netflix', 'hi', 57, 6.2, 4),
+      mkPrem('p4', 'My Favorite Murder', 'tv', 'HBO', 'en', 86, 5.5, 3, { genre: 'Documentary' }),
+      mkPrem('p5', 'Quiz from God', 'tv', 'Prime Video', 'ja', 79, 7.0, 4),
+      mkPrem('p6', 'Harbor Watch', 'tv', 'Prime Video', 'en', 72, 7.8, 5),
+      mkPrem('p7', 'Buy my boss', 'tv', 'iQIYI', 'zh', 92, 10.0, 2),
+      mkPrem('p8', 'Forged in Fury', 'tv', 'iQIYI', 'zh', 48, 6.4, 3),
+      mkPrem('p9', "Hello, I'm a Police Officer", 'tv', 'Mango TV', 'zh', 53, 6.1, 2),
+      mkPrem('p10', 'Gao Bai Qian Gui Ze', 'tv', 'Tencent QQ', 'zh', 3, 5.0, 2),
+      mkPrem('p11', 'Live in this Moment', 'tv', 'CCTV-8', 'zh', 58, 6.7, 3),
+      mkPrem('p12', 'Our first love', 'tv', 'Viki', 'ko', 66, 8.2, 5, { poster_url: null }),
+    ],
+    returning_tv: [
+      mkPrem('p13', 'Glass Harbor', 'tv', 'Netflix', 'en', 80, 8.4, 6, { returning: true, in_library: true, catalog_item_id: 'a' }),
+    ],
+    movies: [
+      mkPrem('p14', 'Winter Movie', 'movie', '', '', 61, 7.1, 7, { is_streaming: false, poster_url: null }),
+    ],
+    available_networks: ['CCTV-8', 'HBO', 'iQIYI', 'Mango TV', 'Netflix', 'Prime Video', 'Tencent QQ', 'Viki'],
+    available_genres: ['Drama', 'Documentary', 'Thriller'],
+    available_languages: ['en', 'hi', 'it', 'ja', 'ko', 'zh'],
+  } }));
+  await page.evaluate(() => {
+    for (const k of ['monarr_cal_sort', 'monarr_cal_lang', 'monarr_cal_muted_sources', 'monarr_cal_prem_cat', 'monarr_cal_source', 'monarr_cal_filter']) {
+      localStorage.removeItem(k);
+      sessionStorage.removeItem(k);
+    }
+    sessionStorage.setItem('monarr_cal_mode', 'premieres');
+  });
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto(base + '/library/schedule');
+  await page.locator('.cal-premiere-card').first().waitFor();
+  assert.equal(await page.locator('.cal-premiere-card').count(), 14);
+  await page.getByRole('heading', { name: /14 premieres across 9 sources\.$/ }).waitFor();
+  assert.equal(await page.getByRole('heading', { name: /out but not here/ }).count(), 0);
+  assert.equal(await page.locator('.cal-views > .work-disclosure').isVisible(), false);
+  assert.equal(await page.locator('.cal-views-actions').isVisible(), true);
+  assert.equal(await page.locator('.cal-premiere-card .cal-pill-tag', { hasText: 'NEW' }).count(), 0);
+
+  const shotDir = process.env.MONARR_SHOT_DIR || '';
+  const saveShot = async name => {
+    if (!shotDir) return;
+    await page.waitForTimeout(220);
+    await page.screenshot({ path: require('node:path').join(shotDir, name), fullPage: false });
+  };
+  await page.evaluate(() => { document.documentElement.dataset.theme = 'light'; });
+  await saveShot('premieres-desktop-light.png');
+
+  // Sort: Source (A–Z) puts CCTV-8 first and Unspecified last within New TV.
+  const sortSel = page.getByLabel('Sort premieres');
+  await sortSel.selectOption('source_asc');
+  const sortedSrcs = await page.locator('.cal-premieres-section').first().locator('.prem-src-chip').allTextContents();
+  assert.equal(sortedSrcs[0], 'CCTV-8');
+  assert.equal(sortedSrcs[sortedSrcs.length - 1], 'Viki');
+
+  // Sort: Group by Source creates source sections and shows category tags.
+  await sortSel.selectOption('source_group');
+  const groupHeads = await page.locator('.prem-source-group .prem-source-head h3').allTextContents();
+  assert.deepEqual(groupHeads, ['CCTV-8', 'HBO', 'iQIYI', 'Mango TV', 'Netflix', 'Prime Video', 'Tencent QQ', 'Viki', 'Unspecified']);
+  assert.ok(await page.locator('.prem-cat-tag').count() >= 14);
+  await saveShot('premieres-grouped-light.png');
+
+  // Language filtering: English + untagged vs English only.
+  const langSel = page.getByLabel('Filter by language');
+  await langSel.selectOption('en_or_unknown');
+  assert.equal(await page.locator('.cal-premiere-card').count(), 5);
+  await langSel.selectOption('en');
+  assert.equal(await page.locator('.cal-premiere-card').count(), 4);
+  await langSel.selectOption('all');
+  assert.equal(await page.locator('.cal-premiere-card').count(), 14);
+
+  // Sources popover bulk mute targets only the 5 100%-non-English named sources.
+  await page.locator('.prem-src-trigger').click();
+  const pop = page.getByRole('dialog', { name: 'Sources filter' });
+  await pop.waitFor();
+  await saveShot('premieres-sources-pop-light.png');
+  await pop.getByRole('button', { name: 'Mute 5 non-English sources' }).click();
+  await page.getByRole('button', { name: 'Close' }).click();
+  assert.equal(await page.locator('.cal-premiere-card').count(), 8);
+  await page.locator('.prem-src-trigger', { hasText: '5 muted' }).waitFor();
+
+  // Hide source directly from card header/footer on HBO.
+  await page.getByRole('button', { name: 'Hide source HBO' }).first().click();
+  assert.equal(await page.locator('.cal-premiere-card').count(), 7);
+
+  // Reload persistence check for sort, language, and muted sources.
+  await langSel.selectOption('en_or_unknown');
+  await page.reload();
+  await page.locator('.cal-premiere-card').first().waitFor();
+  assert.equal(await sortSel.inputValue(), 'source_group');
+  assert.equal(await langSel.inputValue(), 'en_or_unknown');
+  await page.locator('.prem-src-trigger', { hasText: '6 muted' }).waitFor();
+  assert.equal(await page.locator('.cal-premiere-card').count(), 4);
+
+  // Unhide HBO chip restores it; focus ribbon narrows & clears.
+  await langSel.selectOption('all');
+  await page.getByRole('button', { name: 'Hidden: HBO ×' }).click();
+  assert.equal(await page.locator('.cal-premiere-card').count(), 8);
+  await page.locator('.prem-src-ribbon .chip', { hasText: 'Netflix' }).click();
+  assert.equal(await page.locator('.cal-premiere-card').count(), 4);
+  await page.locator('.prem-src-ribbon .chip', { hasText: 'All sources' }).click();
+  assert.equal(await page.locator('.cal-premiere-card').count(), 8);
+
+  // Actionable empty state recovery.
+  const premSearchBox = page.getByLabel('Search premieres');
+  await premSearchBox.fill('zzzz-nonexistent');
+  await page.getByText('No premieres match your filters').waitFor();
+  await page.locator('.empty-state').getByRole('button', { name: 'Reset filters' }).click();
+  assert.equal(await page.locator('.cal-premiere-card').count(), 8);
+
+  // Check Dark/Light desktop + 390px/375px mobile containment, touch targets, broken images, NaN text.
+  for (const theme of ['dark', 'light']) {
+    await page.evaluate(t => { document.documentElement.dataset.theme = t; }, theme);
+    await page.setViewportSize({ width: 1440, height: 900 });
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `premieres desktop overflow in ${theme}`);
+    if (theme === 'dark') await saveShot('premieres-desktop-dark.png');
+    const domAudit = await page.evaluate(() => {
+      const imgs = [...document.querySelectorAll('.cal-premieres-wrap img')];
+      const broken = imgs.filter(img => img.complete && img.naturalWidth === 0).length;
+      const bodyText = document.querySelector('.cal-premieres-wrap')?.innerText || '';
+      const badText = /\b(NaN|undefined|\[object Object\])\b/.test(bodyText);
+      return { broken, badText };
+    });
+    assert.equal(domAudit.broken, 0, `broken premiere posters in ${theme}`);
+    assert.equal(domAudit.badText, false, `bad placeholder text in ${theme}`);
+
+    for (const width of [390, 375]) {
+      await page.setViewportSize({ width, height: 844 });
+      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `premieres mobile ${width}px overflow in ${theme}`);
+      if (width === 390 && theme === 'light') await saveShot('premieres-mobile-light.png');
+      const selectBox = await page.getByLabel('Sort premieres').boundingBox();
+      assert.ok(selectBox && selectBox.height >= 44, `mobile sort target ${width}px ${theme}: ${JSON.stringify(selectBox)}`);
+      const trigBox = await page.locator('.prem-src-trigger').boundingBox();
+      assert.ok(trigBox && trigBox.height >= 44, `mobile sources trigger ${width}px ${theme}: ${JSON.stringify(trigBox)}`);
+      const srcChipBox = await page.locator('.prem-src-chip').first().boundingBox();
+      assert.ok(srcChipBox && srcChipBox.height >= 44, `mobile source chip ${width}px ${theme}: ${JSON.stringify(srcChipBox)}`);
+    }
+  }
+
+  // Month view preserves in_library muted/foreign shows while hiding muted Radar discovery items.
+  await page.route(base + '/api/v1/calendar?*', route => route.fulfill({ json: { items: [
+    { id: 'lib1', catalog_item_id: 'a', title: 'Library Foreign Show', kind: 'tv', network: 'iQIYI',
+      language: 'zh', has_file: true, monitored: true, in_library: true, source: 'library', date: day(0),
+      poster_url: '/assets/test-poster.svg' },
+    { id: 'rad1', title_id: 'h1', title: 'Hidden Radar Show', kind: 'tv', network: 'iQIYI',
+      language: 'zh', has_file: false, monitored: false, in_library: false, source: 'horizon', date: day(0) },
+    { id: 'rad2', title_id: 'h2', title: 'Visible Radar EN', kind: 'tv', network: 'HBO',
+      language: 'en', has_file: false, monitored: false, in_library: false, source: 'horizon', date: day(0) },
+  ] } }));
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await langSel.selectOption('en');
+  await page.getByRole('button', { name: 'Month', exact: true }).click();
+  await page.locator('.cal-pill', { hasText: 'Library Foreign Show' }).waitFor();
+  await page.locator('.cal-pill', { hasText: 'Visible Radar EN' }).waitFor();
+  assert.equal(await page.locator('.cal-pill', { hasText: 'Hidden Radar Show' }).count(), 0);
+  await page.evaluate(() => {
+    document.documentElement.dataset.theme = 'dark';
+    for (const k of ['monarr_cal_sort', 'monarr_cal_lang', 'monarr_cal_muted_sources', 'monarr_cal_prem_cat', 'monarr_cal_source', 'monarr_cal_filter', 'monarr_cal_mode']) {
+      localStorage.removeItem(k);
+      sessionStorage.removeItem(k);
+    }
+  });
+  assert.deepEqual(errors, []);
+  console.log('PASS Premieres source sorting, muting, language filter, persistence, Month safety and mobile HFE');
+
   // Plex active playback explains automatic deferral and toggles it without losing safety copy.
   let deferMaintenance = true;
   const configPatches = [];

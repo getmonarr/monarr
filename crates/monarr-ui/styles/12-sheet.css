@@ -294,8 +294,78 @@
 .calendar-page .cal-toolbar { padding: 0; border: 0; background: none; box-shadow: none; gap: 14px; }
 .calendar-page .cal-toolbar > .row { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 12px 20px; }
 .cal-views { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px; width: 100%; }
-.cal-views > .work-disclosure { margin-inline-start: auto; }
+.cal-views > .work-disclosure, .cal-views > .cal-views-actions { margin-inline-start: auto; }
 .cal-views > .work-disclosure[open] { flex: 1 1 100%; margin: 0; }
+.cal-views [hidden] { display: none !important; }
+.cal-views-actions > .cal-filter-actions { margin-left: 0; }
+
+/* Premieres triage console (Contact Sheet) */
+.prem-controls { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; min-width: 0; }
+.prem-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
+.prem-bar .seg-btn { padding-inline: 9px; font-size: var(--text-xs); }
+.prem-search { position: relative; flex: 1 1 10.5rem; min-width: 0; max-width: 17rem; display: flex; align-items: center; }
+.prem-search > input { width: 100%; padding-right: 30px; background: var(--bg-surface); }
+.prem-search-clr { position: absolute; right: 4px; display: inline-flex; align-items: center; justify-content: center; min-width: 26px; min-height: 26px; padding: 0; border: 0; border-radius: 6px; background: none; color: var(--ink-3); font-size: 1rem; line-height: 1; }
+.prem-search-clr:hover { background: var(--bg-hover); color: var(--ink-1); }
+.prem-select { min-width: 0; max-width: 100%; background: var(--bg-surface); color: var(--ink-1); }
+.prem-size-ctl { display: inline-flex; align-items: center; gap: 6px; margin-inline-start: auto; }
+.prem-src-wrap { position: relative; }
+.prem-pop-backdrop { position: fixed; inset: 0; z-index: calc(var(--z-popover) - 1); background: transparent; }
+.prem-src-pop { position: absolute; right: 0; top: calc(100% + 6px); z-index: var(--z-popover); width: min(410px, calc(100vw - 24px)); max-height: min(74vh, 560px); overflow-y: auto; display: grid; gap: 8px; padding: 12px; border: 1px solid var(--border-strong); border-radius: var(--radius-md); background: var(--bg-surface); box-shadow: var(--shadow-lg); }
+.prem-src-list { display: grid; gap: 3px; max-height: 320px; overflow-y: auto; }
+.prem-src-list.muted { max-height: 150px; }
+.prem-src-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 4px 6px; border-radius: var(--radius-sm); min-width: 0; }
+.prem-src-row:hover { background: var(--bg-elevated); }
+.prem-src-row.muted { opacity: 0.85; }
+.prem-src-row-info { display: flex; align-items: center; gap: 6px; min-width: 0; flex: 1; }
+.prem-src-name { font-size: var(--text-sm); color: var(--ink-1); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 11.5rem; }
+.prem-src-muted { display: grid; gap: 6px; padding-top: 8px; border-top: 1px solid var(--border-subtle); }
+.prem-src-ribbon { display: flex; align-items: center; gap: 6px; overflow-x: auto; scrollbar-width: none; padding-bottom: 2px; max-width: 100%; }
+.prem-src-ribbon::-webkit-scrollbar { display: none; }
+.prem-src-ribbon .chip { flex: none; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.prem-more-chip { border-style: dashed; color: var(--ink-2); }
+.prem-active-strip { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; padding: 8px 10px; border: 1px solid var(--border-subtle); border-radius: var(--radius-sm); background: var(--bg-surface); min-width: 0; }
+.prem-active-chips { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
+.prem-rm-chip { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.prem-muted-chip { color: var(--ink-2); border-style: dashed; }
+.prem-source-group { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.prem-source-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; padding-bottom: 6px; border-bottom: 1px solid var(--border-subtle); }
+.cal-premieres-wrap .cal-premiere-card { border-radius: 4px; box-shadow: none; align-items: stretch; }
+.cal-premiere-poster-slot { display: flex; flex: none; }
+.cal-premieres-wrap .cal-premiere-poster { border-radius: 2px; }
+.cal-premieres-wrap .cal-premiere-body { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.prem-kicker { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; font-size: var(--text-xs); color: var(--ink-3); font-variant-numeric: tabular-nums; }
+.prem-src-chip { padding: 1px 6px; border: 1px solid var(--border); border-radius: 4px; background: var(--bg-elevated); color: var(--ink-2); font: 600 var(--text-xs)/1.3 var(--font-sans); max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.prem-src-chip:hover { border-color: var(--accent-border); color: var(--accent-fg); }
+.prem-src-chip.active { background: var(--accent-bg); border-color: var(--accent-border); color: var(--accent-fg); }
+.prem-lang-tag { color: var(--ink-2); font-weight: 500; }
+.prem-date { margin-inline-start: auto; color: var(--ink-3); white-space: nowrap; }
+.prem-cat-tag { padding: 0 5px; font-size: 0.6875rem; }
+.prem-metrics { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 10px; font-size: var(--text-xs); color: var(--ink-3); font-variant-numeric: tabular-nums; min-width: 0; }
+.prem-metric { white-space: nowrap; }
+.prem-metric.trunc { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
+.prem-heat-hi { color: var(--accent-fg); font-weight: 600; }
+.cal-premieres-wrap .cal-premiere-actions { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-top: auto; padding-top: 6px; }
+.prem-card-act-left { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.prem-card-mute { margin-inline-start: auto; color: var(--ink-3); }
+.prem-card-mute:hover { color: var(--ink-1); }
+.prem-source-group .prem-card-mute { display: none; }
+@media (max-width: 640px) {
+  .prem-search { flex: 1 1 100%; max-width: 100%; }
+  .prem-bar > .segmented { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); width: 100%; }
+  .prem-bar > .prem-select { flex: 1 1 calc(50% - 4px); }
+  .prem-size-ctl { margin-inline-start: 0; }
+  .cal-views > .cal-views-actions { margin-inline-start: 0; width: 100%; }
+  .prem-pop-backdrop { background: var(--bg-backdrop); }
+  .prem-src-pop { position: fixed; left: 12px; right: 12px; top: auto; bottom: max(12px, env(safe-area-inset-bottom)); width: auto; max-height: 75dvh; }
+}
+@media (max-width: 900px), (pointer: coarse) {
+  .prem-controls :is(.btn, .chip, .seg-btn, .prem-select, input[type="search"], .prem-search-clr),
+  .prem-source-head .btn,
+  .prem-src-chip { min-height: 44px; }
+  .prem-search-clr { min-width: 44px; }
+  .prem-controls input[type="search"] { font-size: 1rem; }
+}
 .calendar-page .cal-grid { border: 0; border-radius: 0; background: none; column-gap: 8px; }
 .calendar-page .cal-dow { padding: 6px 0 8px; border: 0; background: none; color: var(--ink-2); font-size: var(--text-sm); font-weight: 600; letter-spacing: 0; text-align: start; text-transform: none; }
 .calendar-page .cal-cell { padding: 8px 4px 14px 0; border: 0; border-top: 1px solid var(--border); background: none; }
