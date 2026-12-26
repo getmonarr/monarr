@@ -366,7 +366,7 @@
 }
 @media (max-width: 760px), (pointer: coarse) {
   .qp-modal-tabs .seg-btn, .qp-qrow-actions .btn, .qp-disabled-row .btn,
-  .qp-cf-controls .btn, .qp-cf-input, .qp-switch-track, .qp-sel-group,
+  .qp-cf-controls .btn, .qp-cf-input, .qp-switch-row, .qp-sel-group,
   .rules-item-actions .btn, .qd-action-bar .btn, .cf-col-actions .btn,
   .cf-usage-badge, .qp-disabled-summary, .qd-legacy-summary {
     min-height:44px;

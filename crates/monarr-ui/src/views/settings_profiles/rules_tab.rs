@@ -361,7 +361,10 @@ fn save_quality_definitions(ctx: ProfilesCtx) {
         let Ok(max_sz) = parse_qd(r.max_size, "Max") else {
             return;
         };
-        if min_sz < 0.0
+        if !min_sz.is_finite()
+            || !pref_sz.is_finite()
+            || !max_sz.is_finite()
+            || min_sz < 0.0
             || pref_sz < 0.0
             || max_sz < 0.0
             || pref_sz < min_sz

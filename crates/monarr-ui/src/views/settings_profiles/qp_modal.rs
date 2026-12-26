@@ -403,6 +403,7 @@ fn render_qualities_tab(f: QpForm, ui: QpModalUi) -> AnyView {
             let item_cut_btn = item.clone();
             let kind_cut_btn = kind_s.clone();
             let item_allow = item.clone();
+            let kind_allow = kind_s.clone();
             let item_sel = item.clone();
 
             let allow_cb = check_cb(
@@ -410,7 +411,7 @@ fn render_qualities_tab(f: QpForm, ui: QpModalUi) -> AnyView {
                 Box::new(move || item_allow.allowed.get()),
                 Box::new(move |b| {
                     item_allow.allowed.set(b);
-                    if !b && f.cutoff_id.get_untracked() == item_id {
+                    if !b && item_allow.matches_cutoff(&kind_allow, f.cutoff_id.get_untracked()) {
                         if let Some(next_ok) = f
                             .items
                             .get_untracked()
