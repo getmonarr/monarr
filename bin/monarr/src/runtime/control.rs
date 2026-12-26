@@ -3337,22 +3337,51 @@ impl ControlPlane for MonarrRuntime {
         if let Some(cfg) = self.db.get_naming_config(kind).await? {
             return Ok(cfg);
         }
-        #[cfg(any(feature = "media-tv", feature = "media-movies"))]
-        {
-            return match kind {
-                monarr_core::MediaKind::Tv => {
-                    serde_json::to_value(self.media.load_sonarr_naming().await)
-                        .map_err(|e| MonarrError::Internal(e.to_string()))
-                }
-                monarr_core::MediaKind::Movie => {
-                    serde_json::to_value(self.media.load_radarr_naming().await)
-                        .map_err(|e| MonarrError::Internal(e.to_string()))
-                }
-                _ => Ok(serde_json::json!({})),
-            };
+        match kind {
+            #[cfg(any(feature = "media-tv", feature = "media-movies"))]
+            monarr_core::MediaKind::Tv => serde_json::to_value(self.media.load_sonarr_naming().await)
+                .map_err(|e| MonarrError::Internal(e.to_string())),
+            #[cfg(not(any(feature = "media-tv", feature = "media-movies")))]
+            monarr_core::MediaKind::Tv => {
+                serde_json::to_value(monarr_scoring::SonarrNamingConfig::default())
+                    .map_err(|e| MonarrError::Internal(e.to_string()))
+            }
+            #[cfg(any(feature = "media-tv", feature = "media-movies"))]
+            monarr_core::MediaKind::Movie => {
+                serde_json::to_value(self.media.load_radarr_naming().await)
+                    .map_err(|e| MonarrError::Internal(e.to_string()))
+            }
+            #[cfg(not(any(feature = "media-tv", feature = "media-movies")))]
+            monarr_core::MediaKind::Movie => {
+                serde_json::to_value(monarr_scoring::RadarrNamingConfig::default())
+                    .map_err(|e| MonarrError::Internal(e.to_string()))
+            }
+            monarr_core::MediaKind::Music => {
+                serde_json::to_value(monarr_scoring::MusicNamingConfig::default())
+                    .map_err(|e| MonarrError::Internal(e.to_string()))
+            }
+            monarr_core::MediaKind::Book => {
+                serde_json::to_value(monarr_scoring::BookNamingConfig::default())
+                    .map_err(|e| MonarrError::Internal(e.to_string()))
+            }
+            monarr_core::MediaKind::Audiobook => {
+                serde_json::to_value(monarr_scoring::AudiobookNamingConfig::default())
+                    .map_err(|e| MonarrError::Internal(e.to_string()))
+            }
+            monarr_core::MediaKind::Comic => {
+                serde_json::to_value(monarr_scoring::IllustratedNamingConfig::default_comic())
+                    .map_err(|e| MonarrError::Internal(e.to_string()))
+            }
+            monarr_core::MediaKind::Manga => {
+                serde_json::to_value(monarr_scoring::IllustratedNamingConfig::default_manga())
+                    .map_err(|e| MonarrError::Internal(e.to_string()))
+            }
+            monarr_core::MediaKind::ChannelFeed => {
+                serde_json::to_value(monarr_scoring::FeedNamingConfig::default())
+                    .map_err(|e| MonarrError::Internal(e.to_string()))
+            }
+            _ => Ok(serde_json::json!({})),
         }
-        #[cfg(not(any(feature = "media-tv", feature = "media-movies")))]
-        Ok(serde_json::json!({}))
     }
 
     async fn naming_config_set(&self, kind: monarr_core::MediaKind, req: Value) -> Result<Value> {
@@ -3367,6 +3396,36 @@ impl ControlPlane for MonarrRuntime {
             }
             monarr_core::MediaKind::Movie => {
                 let cfg = monarr_scoring::RadarrNamingConfig::from_canonical_or_arr_json(&req)
+                    .map_err(MonarrError::Parse)?;
+                serde_json::to_value(&cfg).map_err(|e| MonarrError::Internal(e.to_string()))?
+            }
+            monarr_core::MediaKind::Music => {
+                let cfg = monarr_scoring::MusicNamingConfig::from_json_lossy(&req)
+                    .map_err(MonarrError::Parse)?;
+                serde_json::to_value(&cfg).map_err(|e| MonarrError::Internal(e.to_string()))?
+            }
+            monarr_core::MediaKind::Book => {
+                let cfg = monarr_scoring::BookNamingConfig::from_json_lossy(&req)
+                    .map_err(MonarrError::Parse)?;
+                serde_json::to_value(&cfg).map_err(|e| MonarrError::Internal(e.to_string()))?
+            }
+            monarr_core::MediaKind::Audiobook => {
+                let cfg = monarr_scoring::AudiobookNamingConfig::from_json_lossy(&req)
+                    .map_err(MonarrError::Parse)?;
+                serde_json::to_value(&cfg).map_err(|e| MonarrError::Internal(e.to_string()))?
+            }
+            monarr_core::MediaKind::Comic => {
+                let cfg = monarr_scoring::IllustratedNamingConfig::from_json_lossy(&req, false)
+                    .map_err(MonarrError::Parse)?;
+                serde_json::to_value(&cfg).map_err(|e| MonarrError::Internal(e.to_string()))?
+            }
+            monarr_core::MediaKind::Manga => {
+                let cfg = monarr_scoring::IllustratedNamingConfig::from_json_lossy(&req, true)
+                    .map_err(MonarrError::Parse)?;
+                serde_json::to_value(&cfg).map_err(|e| MonarrError::Internal(e.to_string()))?
+            }
+            monarr_core::MediaKind::ChannelFeed => {
+                let cfg = monarr_scoring::FeedNamingConfig::from_json_lossy(&req)
                     .map_err(MonarrError::Parse)?;
                 serde_json::to_value(&cfg).map_err(|e| MonarrError::Internal(e.to_string()))?
             }

@@ -81,10 +81,15 @@ impl QualityState {
     }
 
     fn name_for(self, target: usize) -> String {
-        let kind = if self.kind.get_untracked() == "movie" {
-            "Movies"
-        } else {
-            "TV"
+        let kind = match self.kind.get_untracked().as_str() {
+            "movie" => "Movies",
+            "music" => "Music",
+            "book" => "Books",
+            "audiobook" => "Audiobooks",
+            "comic" => "Comics",
+            "manga" => "Manga",
+            "channel_feed" => "Feeds",
+            _ => "TV",
         };
         crate::api::sbuf!(kind, " ", OPTIONS[target].0)
     }
@@ -143,6 +148,33 @@ pub(super) fn pending(ctx: ProfilesCtx) -> Option<AnyView> {
         .then(|| crate::components::dom::p_s("workspace-description", "Loading quality profiles…"))
 }
 
+const MEDIA_KIND_ITEMS: &[(&str, &str, &str)] = &[
+    ("tv", "media-tv", "TV series"),
+    ("movie", "media-movies", "Movies"),
+    ("music", "media-music", "Music"),
+    ("book", "media-books", "Books"),
+    ("audiobook", "media-books", "Audiobooks"),
+    ("comic", "media-illustrated", "Comics"),
+    ("manga", "media-illustrated", "Manga"),
+    ("channel_feed", "media-feeds", "Channels & Feeds"),
+];
+
+fn visible_media_kinds(app: AppState) -> (Vec<(&'static str, &'static str)>, bool) {
+    let mut shown = Vec::new();
+    let mut any_missing = false;
+    for &(kind, module_id, label) in MEDIA_KIND_ITEMS {
+        if app.is_module_compiled(module_id) {
+            shown.push((kind, label));
+        } else {
+            any_missing = true;
+        }
+    }
+    if shown.is_empty() {
+        shown = MEDIA_KIND_ITEMS.iter().map(|&(k, _, l)| (k, l)).collect();
+    }
+    (shown, any_missing)
+}
+
 pub(super) fn header(ctx: ProfilesCtx) -> AnyView {
     let tabs = [
         ("quality", "Quality profiles"),
@@ -152,13 +184,18 @@ pub(super) fn header(ctx: ProfilesCtx) -> AnyView {
         ("cf", "Custom formats"),
         ("lists", "Import lists"),
     ];
-    let buttons = tabs.into_iter().filter(|(id,_)| *id != "subtitles" || ctx.app.is_module_compiled("media-subtitles"))
-        .map(|(id,label)| view! {
-            <button type="button" class="subnav-tab" class:active=move || ctx.sub_tab.get() == id
-                aria-pressed=move || (ctx.sub_tab.get() == id).to_string()
-                disabled=move || ctx.quality.saving.get()
-                on:click=move |_| ctx.sub_tab.set(id.into())>{label}</button>
-        }).collect_view();
+    let buttons = tabs
+        .into_iter()
+        .filter(|(id, _)| *id != "subtitles" || ctx.app.is_module_compiled("media-subtitles"))
+        .map(|(id, label)| {
+            view! {
+                <button type="button" class="subnav-tab" class:active=move || ctx.sub_tab.get() == id
+                    aria-pressed=move || (ctx.sub_tab.get() == id).to_string()
+                    disabled=move || ctx.quality.saving.get()
+                    on:click=move |_| ctx.sub_tab.set(id.into())>{label}</button>
+            }
+        })
+        .collect_view();
     let imports = sk::show_if(
         move || ctx.sub_tab.get() != "subtitles",
         move || {
@@ -185,35 +222,42 @@ pub(super) fn header(ctx: ProfilesCtx) -> AnyView {
         move || ctx.sub_tab.get() != "subtitles",
         move || {
             let saving = ctx.quality.saving;
-            view! {
-                <div class="segmented" role="tablist" aria-label="Media kind">
-                    <button
-                        type="button"
-                        role="tab"
-                        aria-selected=move || if ctx.kind.get() == "tv" { "true" } else { "false" }
-                        class=move || if ctx.kind.get() == "tv" { "seg-btn active" } else { "seg-btn" }
-                        disabled=move || saving.get()
-                        on:click=move |_| {
-                            if !saving.get_untracked() {
-                                ctx.kind.set("tv".to_string());
-                            }
+            sk::dyn_v(move || {
+                let (kinds, any_missing) = visible_media_kinds(ctx.app);
+                let btns = kinds
+                    .into_iter()
+                    .map(|(k, label)| {
+                        view! {
+                            <button
+                                type="button"
+                                role="tab"
+                                aria-selected=move || if ctx.kind.get() == k { "true" } else { "false" }
+                                class=move || if ctx.kind.get() == k { "seg-btn active" } else { "seg-btn" }
+                                disabled=move || saving.get()
+                                on:click=move |_| {
+                                    if !saving.get_untracked() {
+                                        ctx.kind.set(k.to_string());
+                                    }
+                                }
+                            >{label}</button>
                         }
-                    >"TV series"</button>
-                    <button
-                        type="button"
-                        role="tab"
-                        aria-selected=move || if ctx.kind.get() == "movie" { "true" } else { "false" }
-                        class=move || if ctx.kind.get() == "movie" { "seg-btn active" } else { "seg-btn" }
-                        disabled=move || saving.get()
-                        on:click=move |_| {
-                            if !saving.get_untracked() {
-                                ctx.kind.set("movie".to_string());
-                            }
-                        }
-                    >"Movies"</button>
-                </div>
-            }
-            .into_any()
+                    })
+                    .collect_view();
+                let setup_link = if any_missing {
+                    sk::btn("btn xs ghost", "Setup & modules", move || {
+                        ctx.app.navigate(Route::Settings(SettingsTab::Setup));
+                    })
+                } else {
+                    sk::empty()
+                };
+                view! {
+                    <div class="flex wrap g-6">
+                        <div class="segmented flex wrap" role="tablist" aria-label="Media kind">{btns}</div>
+                        {setup_link}
+                    </div>
+                }
+                .into_any()
+            })
         },
     );
     view! {
@@ -229,10 +273,15 @@ pub(super) fn header(ctx: ProfilesCtx) -> AnyView {
 
 pub(super) fn starter(ctx: ProfilesCtx, existing: bool) -> AnyView {
     let q = ctx.quality;
-    let title = if ctx.kind.get() == "movie" {
-        "Create a movie profile"
-    } else {
-        "Create a TV profile"
+    let title = match ctx.kind.get().as_str() {
+        "movie" => "Create a movie profile",
+        "music" => "Create a music profile",
+        "book" => "Create a book profile",
+        "audiobook" => "Create an audiobook profile",
+        "comic" => "Create a comic profile",
+        "manga" => "Create a manga profile",
+        "channel_feed" => "Create a feed profile",
+        _ => "Create a TV profile",
     };
     let cards = OPTIONS.iter().enumerate().map(|(idx,&(label,res,_))| view! {
         <label class="quality-choice">

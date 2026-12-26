@@ -189,6 +189,10 @@ pub fn router() -> Router<WebAppState> {
                 .delete(api_import_lists_delete),
         )
         .route(
+            "/api/v1/import-lists/preview",
+            post(api_import_lists_preview),
+        )
+        .route(
             "/api/v1/import-lists/{id}/sync",
             post(api_import_lists_sync),
         )
@@ -1808,6 +1812,734 @@ async fn api_import_lists_sync(
     }
 }
 
+fn extract_imdb_ls_id(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while i + 2 < bytes.len() {
+        if (bytes[i] == b'l' || bytes[i] == b'L')
+            && (bytes[i + 1] == b's' || bytes[i + 1] == b'S')
+            && bytes[i + 2].is_ascii_digit()
+        {
+            let mut end = i + 2;
+            while end < bytes.len() && bytes[end].is_ascii_digit() {
+                end += 1;
+            }
+            if end - (i + 2) >= 4 {
+                return Some(format!("ls{}", &raw[i + 2..end]));
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn extract_imdb_tt_id_preview(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while i + 2 < bytes.len() {
+        if (bytes[i] == b't' || bytes[i] == b'T')
+            && (bytes[i + 1] == b't' || bytes[i + 1] == b'T')
+            && bytes[i + 2].is_ascii_digit()
+        {
+            let mut end = i + 2;
+            while end < bytes.len() && bytes[end].is_ascii_digit() {
+                end += 1;
+            }
+            if end - (i + 2) >= 5 {
+                return Some(format!("tt{}", &raw[i + 2..end]));
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn extract_xml_tag_preview(block: &str, tag: &str) -> Option<String> {
+    let open = format!("<{tag}");
+    let start = block.find(&open)?;
+    let after_open = &block[start + open.len()..];
+    let gt = after_open.find('>')?;
+    let rest = &after_open[gt + 1..];
+    let close = format!("</{tag}>");
+    let end = rest.find(&close)?;
+    let mut val = rest[..end].trim();
+    if let Some(s) = val.strip_prefix("<![CDATA[").and_then(|s| s.strip_suffix("]]>")) {
+        val = s.trim();
+    }
+    (!val.is_empty()).then(|| val.to_string())
+}
+
+fn numeric_id_str(v: Option<&Value>) -> Option<String> {
+    match v? {
+        Value::Number(n) => n.as_u64().map(|x| x.to_string()),
+        Value::String(s) => {
+            let t = s.trim();
+            (!t.is_empty() && t.bytes().all(|b| b.is_ascii_digit())).then(|| t.to_string())
+        }
+        _ => None,
+    }
+}
+
+fn parse_import_preview_candidates(
+    provider: &str,
+    default_kind: MediaKind,
+    bytes: &[u8],
+) -> std::result::Result<Vec<(String, String, MediaKind, String, Option<u16>)>, String> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let push = |out: &mut Vec<(String, String, MediaKind, String, Option<u16>)>,
+                seen: &mut std::collections::HashSet<(String, String)>,
+                scheme: &str,
+                ext: String,
+                kind: MediaKind,
+                title: String,
+                year: Option<u16>| {
+        if out.len() >= 100 || ext.trim().is_empty() {
+            return;
+        }
+        if seen.insert((scheme.to_string(), ext.to_ascii_lowercase())) {
+            out.push((scheme.to_string(), ext, kind, title, year));
+        }
+    };
+
+    if matches!(provider, "rss" | "imdb") && bytes.contains(&b'<') {
+        let text = String::from_utf8_lossy(bytes);
+        let mut rest: &str = text.as_ref();
+        while let Some(pos) = rest.find("<item").or_else(|| rest.find("<entry")) {
+            let after = &rest[pos..];
+            let end_pos = after
+                .find("</item>")
+                .or_else(|| after.find("</entry>"))
+                .unwrap_or(after.len());
+            let block = &after[..end_pos];
+            let title = extract_xml_tag_preview(block, "title").unwrap_or_else(|| "Untitled".into());
+            let link = extract_xml_tag_preview(block, "link")
+                .or_else(|| extract_xml_tag_preview(block, "guid"))
+                .unwrap_or_default();
+            if let Some(tt) = extract_imdb_tt_id_preview(&link)
+                .or_else(|| extract_imdb_tt_id_preview(block))
+            {
+                push(&mut out, &mut seen, "imdb", tt, default_kind, title, None);
+            } else if !title.is_empty() && title != "Untitled" {
+                push(&mut out, &mut seen, "rss", title.clone(), default_kind, title, None);
+            }
+            rest = &after[end_pos.min(after.len())..];
+            if rest.is_empty() || out.len() >= 100 {
+                break;
+            }
+        }
+        return Ok(out);
+    }
+
+    if provider == "imdb"
+        && !bytes.trim_ascii_start().starts_with(b"{")
+        && !bytes.trim_ascii_start().starts_with(b"[")
+    {
+        let text = String::from_utf8_lossy(bytes);
+        for (idx, line) in text.lines().enumerate() {
+            if idx == 0 && line.to_ascii_lowercase().contains("const") {
+                continue;
+            }
+            if let Some(tt) = extract_imdb_tt_id_preview(line) {
+                let cols: Vec<&str> = line.split(',').collect();
+                let title = cols
+                    .get(5)
+                    .or_else(|| cols.get(1))
+                    .map(|s| s.trim_matches('"').trim())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&tt)
+                    .to_string();
+                let year = cols
+                    .get(10)
+                    .and_then(|s| s.trim_matches('"').trim().parse::<u16>().ok())
+                    .filter(|y| (1880..=2100).contains(y));
+                push(&mut out, &mut seen, "imdb", tt, default_kind, title, year);
+            }
+        }
+        return Ok(out);
+    }
+
+    let val: Value = serde_json::from_slice(bytes)
+        .map_err(|e| format!("Upstream returned invalid {provider} JSON: {e}"))?;
+    let rows: Vec<&Value> = match provider {
+        "tmdb" => val
+            .get("results")
+            .or_else(|| val.get("items"))
+            .and_then(Value::as_array)
+            .map(|a| a.iter().collect())
+            .unwrap_or_default(),
+        _ => val
+            .as_array()
+            .or_else(|| val.get("items").and_then(Value::as_array))
+            .map(|a| a.iter().collect())
+            .unwrap_or_default(),
+    };
+    for row in rows {
+        match provider {
+            "trakt" => {
+                let (kind, obj) = if let Some(s) = row.get("show") {
+                    (MediaKind::Tv, s)
+                } else if let Some(m) = row.get("movie") {
+                    (MediaKind::Movie, m)
+                } else {
+                    (default_kind, row)
+                };
+                let title = obj
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Untitled")
+                    .to_string();
+                let year = obj.get("year").and_then(Value::as_u64).map(|y| y as u16);
+                let ids = obj.get("ids");
+                let pair = if kind == MediaKind::Tv {
+                    numeric_id_str(ids.and_then(|i| i.get("tvdb")))
+                        .map(|id| ("tvdb", id))
+                        .or_else(|| {
+                            numeric_id_str(ids.and_then(|i| i.get("tmdb"))).map(|id| ("tmdb", id))
+                        })
+                        .or_else(|| {
+                            ids.and_then(|i| i.get("imdb"))
+                                .and_then(Value::as_str)
+                                .map(|id| ("imdb", id.to_string()))
+                        })
+                } else {
+                    numeric_id_str(ids.and_then(|i| i.get("tmdb")))
+                        .map(|id| ("tmdb", id))
+                        .or_else(|| {
+                            ids.and_then(|i| i.get("imdb"))
+                                .and_then(Value::as_str)
+                                .map(|id| ("imdb", id.to_string()))
+                        })
+                };
+                if let Some((scheme, ext)) = pair {
+                    push(&mut out, &mut seen, scheme, ext, kind, title, year);
+                }
+            }
+            "tmdb" => {
+                let kind = match row.get("media_type").and_then(Value::as_str).unwrap_or("") {
+                    "tv" => MediaKind::Tv,
+                    "movie" => MediaKind::Movie,
+                    _ => default_kind,
+                };
+                if let Some(ext) = numeric_id_str(row.get("id")) {
+                    let title = row
+                        .get("title")
+                        .or_else(|| row.get("name"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("Untitled")
+                        .to_string();
+                    let year = row
+                        .get("release_date")
+                        .or_else(|| row.get("first_air_date"))
+                        .and_then(Value::as_str)
+                        .and_then(|s| s.get(..4))
+                        .and_then(|y| y.parse::<u16>().ok());
+                    push(&mut out, &mut seen, "tmdb", ext, kind, title, year);
+                }
+            }
+            "mdblist" => {
+                let kind = match row.get("mediatype").and_then(Value::as_str).unwrap_or("") {
+                    "show" | "tv" => MediaKind::Tv,
+                    "movie" => MediaKind::Movie,
+                    _ => default_kind,
+                };
+                let title = row
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Untitled")
+                    .to_string();
+                let year = row
+                    .get("release_year")
+                    .or_else(|| row.get("year"))
+                    .and_then(Value::as_u64)
+                    .map(|y| y as u16);
+                let pair = numeric_id_str(row.get("tmdbid").or_else(|| row.get("tmdb_id")))
+                    .map(|id| ("tmdb", id))
+                    .or_else(|| {
+                        numeric_id_str(row.get("tvdbid").or_else(|| row.get("tvdb_id")))
+                            .map(|id| ("tvdb", id))
+                    })
+                    .or_else(|| {
+                        row.get("imdb_id")
+                            .and_then(Value::as_str)
+                            .map(|id| ("imdb", id.to_string()))
+                    });
+                if let Some((scheme, ext)) = pair {
+                    push(&mut out, &mut seen, scheme, ext, kind, title, year);
+                }
+            }
+            _ => {
+                let title = row
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Untitled")
+                    .to_string();
+                let year = row.get("year").and_then(Value::as_u64).map(|y| y as u16);
+                let pair = numeric_id_str(row.get("tmdb_id"))
+                    .map(|id| ("tmdb", id))
+                    .or_else(|| {
+                        row.get("imdb_id")
+                            .or_else(|| row.get("id"))
+                            .and_then(Value::as_str)
+                            .map(|id| ("imdb", id.to_string()))
+                    });
+                if let Some((scheme, ext)) = pair {
+                    push(&mut out, &mut seen, scheme, ext, default_kind, title, year);
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn is_safe_url_segment(s: &str) -> bool {
+    let t = s.trim();
+    !t.is_empty()
+        && t != "."
+        && t != ".."
+        && !t.contains(['/', '\\', '?', '#', '@', ' ', '\r', '\n', '\0'])
+}
+
+fn sanitize_preview_err(err: &dyn std::fmt::Display, temp_key: Option<&str>) -> String {
+    let mut s = monarr_kernel::redact_error(err);
+    if let Some(k) = temp_key.map(str::trim).filter(|k| !k.is_empty()) {
+        s = s.replace(k, "[REDACTED]");
+    }
+    s
+}
+
+fn secret_is_configured(secrets: &Value, keys: &[&str]) -> bool {
+    secrets
+        .get("secrets")
+        .and_then(Value::as_array)
+        .is_some_and(|rows| {
+            rows.iter().any(|r| {
+                r.get("configured").and_then(Value::as_bool) == Some(true)
+                    && r.get("key")
+                        .and_then(Value::as_str)
+                        .is_some_and(|k| keys.contains(&k))
+            })
+        })
+}
+
+async fn api_import_lists_preview(
+    State(st): State<WebAppState>,
+    eff_cfg_ext: Option<Extension<crate::EffectiveWebConfig>>,
+    maybe_principal: Option<Extension<Option<crate::auth::AuthPrincipal>>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if let Err(resp) = require_parity_admin(
+        &st,
+        eff_cfg_ext.as_ref(),
+        maybe_principal.as_ref(),
+        &headers,
+        None,
+    ) {
+        return resp;
+    }
+    let provider = body
+        .get("provider")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    if !matches!(
+        provider.as_str(),
+        "trakt" | "tmdb" | "imdb" | "mdblist" | "plex_watchlist" | "rss" | "stevenlu"
+    ) {
+        return json_err_no_store(
+            StatusCode::BAD_REQUEST,
+            format!("unsupported import list provider '{provider}'"),
+        );
+    }
+    let kind_raw = body.get("kind").and_then(Value::as_str).unwrap_or("tv");
+    let default_kind = if kind_raw.eq_ignore_ascii_case("any") {
+        MediaKind::Movie
+    } else {
+        match MediaKind::parse(kind_raw).filter(|k| !k.is_restricted()) {
+            Some(k) => k,
+            None => {
+                return json_err_no_store(
+                    StatusCode::BAD_REQUEST,
+                    format!("invalid kind '{kind_raw}'"),
+                );
+            }
+        }
+    };
+    let cfg = body.get("config_json").unwrap_or(&Value::Null);
+    let url_override = cfg
+        .get("url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let temp_key = body
+        .get("preview_api_key")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let url = match provider.as_str() {
+        "stevenlu" => url_override
+            .unwrap_or("https://s3.amazonaws.com/popular-movies/movies.json")
+            .to_string(),
+        "rss" => match url_override {
+            Some(u) => u.to_string(),
+            None => {
+                return json_err_no_store(
+                    StatusCode::BAD_REQUEST,
+                    "Enter a feed or JSON URL to preview.",
+                );
+            }
+        },
+        "imdb" => {
+            if let Some(u) = url_override {
+                if let Some(ls) = extract_imdb_ls_id(u) {
+                    format!("https://www.imdb.com/list/{ls}/export")
+                } else {
+                    u.to_string()
+                }
+            } else if let Some(ls) = cfg
+                .get("list_id")
+                .and_then(Value::as_str)
+                .and_then(extract_imdb_ls_id)
+            {
+                format!("https://www.imdb.com/list/{ls}/export")
+            } else {
+                return json_err_no_store(
+                    StatusCode::BAD_REQUEST,
+                    "Paste an IMDb list URL or ls-prefixed list ID (e.g. ls012345678).",
+                );
+            }
+        }
+        "mdblist" => {
+            let mut u = if let Some(ov) = url_override {
+                ov.to_string()
+            } else if let (Some(user), Some(slug)) = (
+                cfg.get("user")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty()),
+                cfg.get("slug")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty()),
+            ) {
+                if !is_safe_url_segment(user) || !is_safe_url_segment(slug) {
+                    return json_err_no_store(
+                        StatusCode::BAD_REQUEST,
+                        "MDBList username and slug must not contain path separators or spaces.",
+                    );
+                }
+                let mut parsed = url::Url::parse("https://mdblist.com").unwrap();
+                if let Ok(mut segs) = parsed.path_segments_mut() {
+                    segs.extend(["lists", user, slug, "json"]);
+                }
+                parsed.to_string()
+            } else if let Some(lid) = cfg
+                .get("list_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if !is_safe_url_segment(lid) {
+                    return json_err_no_store(
+                        StatusCode::BAD_REQUEST,
+                        "MDBList ID must not contain path separators or spaces.",
+                    );
+                }
+                let mut parsed = url::Url::parse("https://mdblist.com").unwrap();
+                if let Ok(mut segs) = parsed.path_segments_mut() {
+                    segs.extend(["lists", lid, "json"]);
+                }
+                parsed.to_string()
+            } else {
+                return json_err_no_store(
+                    StatusCode::BAD_REQUEST,
+                    "Enter an MDBList URL or both username and list slug.",
+                );
+            };
+            if url_override.is_none() {
+                if let Some(key) = temp_key {
+                    if let Ok(mut parsed) = url::Url::parse(&u) {
+                        parsed.query_pairs_mut().append_pair("apikey", key);
+                        u = parsed.to_string();
+                    }
+                }
+            }
+            u
+        }
+        "trakt" => {
+            let client_id = cfg
+                .get("client_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or(temp_key);
+            if url_override.is_none() && client_id.is_none() {
+                return json_err_no_store(
+                    StatusCode::BAD_REQUEST,
+                    "Enter a Trakt Client ID to preview this list.",
+                );
+            }
+            if let Some(ov) = url_override {
+                ov.to_string()
+            } else {
+                let endpoint = cfg
+                    .get("endpoint")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(if default_kind == MediaKind::Movie {
+                        "movies/trending"
+                    } else {
+                        "shows/trending"
+                    });
+                let mut parsed = url::Url::parse("https://api.trakt.tv").unwrap();
+                let Ok(mut segs) = parsed.path_segments_mut() else {
+                    return json_err_no_store(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "invalid Trakt base URL",
+                    );
+                };
+                for seg in endpoint
+                    .trim_start_matches('/')
+                    .split('?')
+                    .next()
+                    .unwrap_or("")
+                    .split('/')
+                {
+                    if seg.is_empty() {
+                        continue;
+                    }
+                    if !is_safe_url_segment(seg) {
+                        return json_err_no_store(
+                            StatusCode::BAD_REQUEST,
+                            "Invalid Trakt endpoint segment.",
+                        );
+                    }
+                    segs.push(seg);
+                }
+                drop(segs);
+                parsed.to_string()
+            }
+        }
+        "tmdb" => {
+            let Some(api_key) = temp_key else {
+                let configured = st
+                    .control
+                    .secrets_list()
+                    .await
+                    .ok()
+                    .is_some_and(|s| secret_is_configured(&s, &["media.tmdb_api_key"]));
+                let msg = if configured {
+                    "TMDB API key is stored securely in the Vault. Save this list and run Sync Now to fetch using your Vault key, or paste a TMDB key below for a one-off dry-run preview."
+                } else {
+                    "TMDB API key is not configured yet. Add one in Secrets Vault or paste a key temporarily to preview."
+                };
+                return json_err_no_store(StatusCode::BAD_REQUEST, msg);
+            };
+            let endpoint = cfg
+                .get("endpoint")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(if default_kind == MediaKind::Movie {
+                    "movie/popular"
+                } else {
+                    "tv/popular"
+                });
+            let mut parsed = match url::Url::parse("https://api.themoviedb.org/3") {
+                Ok(u) => u,
+                Err(_) => {
+                    return json_err_no_store(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "invalid TMDB base URL",
+                    );
+                }
+            };
+            {
+                let Ok(mut segs) = parsed.path_segments_mut() else {
+                    return json_err_no_store(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "invalid TMDB base URL",
+                    );
+                };
+                for seg in endpoint
+                    .trim_start_matches('/')
+                    .split('?')
+                    .next()
+                    .unwrap_or("")
+                    .split('/')
+                {
+                    if seg.is_empty() {
+                        continue;
+                    }
+                    if !is_safe_url_segment(seg) {
+                        return json_err_no_store(
+                            StatusCode::BAD_REQUEST,
+                            "Invalid TMDB endpoint segment.",
+                        );
+                    }
+                    segs.push(seg);
+                }
+            }
+            if let Some((_, qs)) = endpoint.split_once('?') {
+                for (k, v) in url::form_urlencoded::parse(qs.as_bytes()) {
+                    if k.eq_ignore_ascii_case("api_key") {
+                        continue;
+                    }
+                    parsed.query_pairs_mut().append_pair(&k, &v);
+                }
+            }
+            parsed.query_pairs_mut().append_pair("api_key", api_key);
+            parsed.to_string()
+        }
+        "plex_watchlist" => {
+            let linked = st
+                .control
+                .secrets_list()
+                .await
+                .ok()
+                .is_some_and(|s| secret_is_configured(&s, &["plex.token", "media.plex_token"]));
+            let msg = if linked {
+                "Plex account is linked via the write-only Vault. Save this list and click Sync Now to fetch your Plex Watchlist without exposing your Plex token."
+            } else {
+                "Plex account is not linked yet. Add your Plex token in Settings -> System or Secrets Vault first."
+            };
+            return json_err_no_store(StatusCode::BAD_REQUEST, msg);
+        }
+        _ => unreachable!(),
+    };
+
+    if let Err(e) = monarr_kernel::validate_http_url_with_policy(&url, IpScopePolicy::PublicOnly) {
+        return json_err_no_store(
+            StatusCode::BAD_REQUEST,
+            format!("Blocked unsafe URL: {}", sanitize_preview_err(&e, temp_key)),
+        );
+    }
+
+    let has_override = url_override.is_some();
+    let trakt_cid = if provider == "trakt" && !has_override {
+        cfg.get("client_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or(temp_key)
+            .map(ToOwned::to_owned)
+    } else {
+        None
+    };
+
+    let resp = match monarr_kernel::send_with_ssrf_redirects_with_policy(
+        monarr_kernel::HttpClientPool::shared(),
+        reqwest::Method::GET,
+        &url,
+        IpScopePolicy::PublicOnly,
+        false,
+        monarr_kernel::MAX_SSRF_REDIRECT_HOPS,
+        |mut req, is_same_origin| {
+            req = req.timeout(std::time::Duration::from_secs(12));
+            if is_same_origin {
+                if let Some(ref cid) = trakt_cid {
+                    req = req
+                        .header("trakt-api-version", "2")
+                        .header("trakt-api-key", cid);
+                }
+            }
+            req
+        },
+    )
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            return json_err_no_store(
+                StatusCode::BAD_GATEWAY,
+                format!(
+                    "Could not reach {provider}: {}",
+                    sanitize_preview_err(&e, temp_key)
+                ),
+            );
+        }
+    };
+    if !resp.status().is_success() {
+        return json_err_no_store(
+            StatusCode::BAD_GATEWAY,
+            format!("Upstream {provider} returned HTTP {}", resp.status()),
+        );
+    }
+    let bytes = match monarr_kernel::read_bounded_bytes(resp, 2 * 1024 * 1024).await {
+        Ok(b) => b,
+        Err(e) => {
+            return json_err_no_store(
+                StatusCode::BAD_GATEWAY,
+                format!(
+                    "Failed reading {provider} response: {}",
+                    sanitize_preview_err(&e, temp_key)
+                ),
+            );
+        }
+    };
+    let candidates = match parse_import_preview_candidates(&provider, default_kind, &bytes) {
+        Ok(c) => c,
+        Err(msg) => return json_err_no_store(StatusCode::BAD_GATEWAY, msg),
+    };
+
+    let existing_ext: std::collections::HashSet<(MediaKind, String)> = st
+        .control
+        .list_library(None)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .flat_map(|it| {
+            let mut keys = Vec::new();
+            if let Some(ref ext) = it.external_id {
+                keys.push((it.kind, ext.to_ascii_lowercase()));
+                if let Some((_, val)) = ext.split_once(':') {
+                    keys.push((it.kind, val.to_ascii_lowercase()));
+                }
+            }
+            for k in ["tvdb_id", "tmdb_id", "imdb_id"] {
+                if let Some(v) = it.metadata_json.get(k) {
+                    if let Some(n) = v.as_u64() {
+                        keys.push((it.kind, n.to_string()));
+                    } else if let Some(s) = v.as_str() {
+                        keys.push((it.kind, s.to_ascii_lowercase()));
+                    }
+                }
+            }
+            keys
+        })
+        .collect();
+
+    let total_fetched = candidates.len();
+    let items: Vec<Value> = candidates
+        .into_iter()
+        .take(10)
+        .map(|(scheme, external_id, kind, title, year)| {
+            let id_low = external_id.to_ascii_lowercase();
+            let full_low = format!("{scheme}:{id_low}");
+            let already = existing_ext.contains(&(kind, id_low))
+                || existing_ext.contains(&(kind, full_low));
+            json!({
+                "title": title,
+                "year": year,
+                "scheme": scheme,
+                "external_id": external_id,
+                "kind": kind.as_str(),
+                "already_in_library": already,
+            })
+        })
+        .collect();
+    json_ok_no_store(json!({
+        "ok": true,
+        "provider": provider,
+        "kind": default_kind.as_str(),
+        "total_fetched": total_fetched,
+        "items": items,
+    }))
+}
+
 async fn api_import_exclusions_list(
     State(st): State<WebAppState>,
     headers: HeaderMap,
@@ -2044,7 +2776,38 @@ async fn api_naming_preview(
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    json_control_result(st.control.preview_naming(kind, patch).await)
+    if matches!(kind, MediaKind::Tv | MediaKind::Movie) {
+        return json_control_result(st.control.preview_naming(kind, patch).await);
+    }
+    let mut base = match st.control.naming_config_get(kind).await {
+        Ok(v) if v.is_object() => v,
+        Ok(_) => json!({}),
+        Err(e) => return monarr_err_response(&e),
+    };
+    if let (Some(base_obj), Some(patch_obj)) = (base.as_object_mut(), patch.as_object()) {
+        for (k, v) in patch_obj {
+            base_obj.insert(k.clone(), v.clone());
+        }
+    }
+    let preview = match kind {
+        MediaKind::Music => monarr_scoring::MusicNamingConfig::from_json_lossy(&base)
+            .map(|c| c.preview_sample()),
+        MediaKind::Book => monarr_scoring::BookNamingConfig::from_json_lossy(&base)
+            .map(|c| c.preview_sample()),
+        MediaKind::Audiobook => monarr_scoring::AudiobookNamingConfig::from_json_lossy(&base)
+            .map(|c| c.preview_sample()),
+        MediaKind::Comic => monarr_scoring::IllustratedNamingConfig::from_json_lossy(&base, false)
+            .map(|c| c.preview_sample(false)),
+        MediaKind::Manga => monarr_scoring::IllustratedNamingConfig::from_json_lossy(&base, true)
+            .map(|c| c.preview_sample(true)),
+        MediaKind::ChannelFeed => monarr_scoring::FeedNamingConfig::from_json_lossy(&base)
+            .map(|c| c.preview_sample()),
+        _ => Err(format!("naming preview unsupported for kind '{}'", kind.as_str())),
+    };
+    match preview {
+        Ok(v) => Json(v).into_response(),
+        Err(msg) => json_err(StatusCode::BAD_REQUEST, msg),
+    }
 }
 
 async fn api_policy_configs_list(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
@@ -9372,6 +10135,66 @@ mod tests {
         assert_eq!(apply_json["applied"], json!(true));
         assert_eq!(apply_json["pruned_count"], json!(2));
         assert_eq!(ctrl.calls.lock().unwrap().as_slice(), &[false, true]);
+    }
+
+    #[test]
+    fn import_list_preview_helpers_extract_ids_parse_formats_and_block_bad_segments() {
+        assert_eq!(
+            extract_imdb_ls_id("https://www.imdb.com/list/ls012345678/?view=grid"),
+            Some("ls012345678".to_string())
+        );
+        assert_eq!(extract_imdb_ls_id("ls12"), None);
+        assert!(is_safe_url_segment("top-movies"));
+        assert!(!is_safe_url_segment("../admin"));
+        assert!(!is_safe_url_segment("a/b"));
+        assert!(!is_safe_url_segment("a?apikey=x"));
+        assert!(secret_is_configured(
+            &json!({"secrets": [{"key": "media.tmdb_api_key", "configured": true}]}),
+            &["media.tmdb_api_key"]
+        ));
+        assert!(!secret_is_configured(
+            &json!({"secrets": [{"key": "media.tmdb_api_key", "configured": false}]}),
+            &["media.tmdb_api_key"]
+        ));
+
+        let trakt = br#"[{"show":{"title":"Severance","year":2022,"ids":{"tvdb":371980,"tmdb":95396}}}]"#;
+        let parsed = parse_import_preview_candidates("trakt", MediaKind::Tv, trakt).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].0, "tvdb");
+        assert_eq!(parsed[0].1, "371980");
+        assert_eq!(parsed[0].3, "Severance");
+
+        let tmdb = br#"{"results":[{"id":693134,"title":"Dune: Part Two","release_date":"2024-03-01"}]}"#;
+        let parsed = parse_import_preview_candidates("tmdb", MediaKind::Movie, tmdb).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].0, "tmdb");
+        assert_eq!(parsed[0].1, "693134");
+        assert_eq!(parsed[0].4, Some(2024));
+
+        let mdblist = br#"[{"title":"Arrival","year":2016,"tmdbid":329865,"mediatype":"movie"}]"#;
+        let parsed = parse_import_preview_candidates("mdblist", MediaKind::Movie, mdblist).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].1, "329865");
+
+        let rss = br#"<rss><channel><item><title>Sample</title><link>https://www.imdb.com/title/tt1234567/</link></item></channel></rss>"#;
+        let parsed = parse_import_preview_candidates("rss", MediaKind::Movie, rss).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].0, "imdb");
+        assert_eq!(parsed[0].1, "tt1234567");
+
+        let fake_key = "tmdb_super_secret_98765";
+        let err_url = format!("error sending request for url (https://api.themoviedb.org/3/movie/popular?api_key={fake_key})");
+        let redacted = sanitize_preview_err(&err_url, Some(fake_key));
+        assert!(
+            !redacted.contains(fake_key),
+            "secret leaked in redacted error: {redacted}"
+        );
+        let err_echo = format!("upstream rejected token {fake_key}");
+        let redacted_echo = sanitize_preview_err(&err_echo, Some(fake_key));
+        assert!(
+            !redacted_echo.contains(fake_key),
+            "literal temp_key leaked in redacted error: {redacted_echo}"
+        );
     }
 }
 
