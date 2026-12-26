@@ -56,6 +56,7 @@ struct BundleMetrics {
     startup: Sizes,
     lazy_globe: Sizes,
     admin_wasm: usize,
+    settings_wasm: usize,
     lazy_js: Sizes,
 }
 
@@ -74,6 +75,10 @@ fn sizes(ui: &Path, dist: &Path) -> Result<BundleMetrics> {
         fs::read(dist.join("monarr_admin.wasm")).context("reading monarr_admin.wasm")?;
     ensure!(!admin_raw.is_empty(), "empty asset monarr_admin.wasm");
     let admin_wasm = compress_gzip(&admin_raw).len();
+    let settings_raw =
+        fs::read(dist.join("monarr_settings.wasm")).context("reading monarr_settings.wasm")?;
+    ensure!(!settings_raw.is_empty(), "empty asset monarr_settings.wasm");
+    let settings_wasm = compress_gzip(&settings_raw).len();
     let ui_js_raw =
         fs::read_to_string(dist.join("monarr_ui.js")).context("reading monarr_ui.js")?;
     ensure!(!ui_js_raw.is_empty(), "empty asset monarr_ui.js");
@@ -139,6 +144,7 @@ fn sizes(ui: &Path, dist: &Path) -> Result<BundleMetrics> {
         startup,
         lazy_globe,
         admin_wasm,
+        settings_wasm,
         lazy_js,
     })
 }
@@ -165,8 +171,10 @@ fn check_budgets(metrics: &BundleMetrics) -> Result<(usize, usize, usize, usize,
             },
             "admin_on_demand": {
                 "monarr_admin.wasm": metrics.admin_wasm,
+                "monarr_settings.wasm": metrics.settings_wasm,
                 "limit": ADMIN_WASM_LIMIT_BYTES,
                 "headroom_bytes": ADMIN_WASM_LIMIT_BYTES.saturating_sub(metrics.admin_wasm),
+                "settings_headroom_bytes": ADMIN_WASM_LIMIT_BYTES.saturating_sub(metrics.settings_wasm),
             },
             "lazy_js_on_demand": {
                 "gzip_bytes": metrics.lazy_js,
@@ -193,6 +201,11 @@ fn check_budgets(metrics: &BundleMetrics) -> Result<(usize, usize, usize, usize,
         metrics.admin_wasm <= ADMIN_WASM_LIMIT_BYTES,
         "gzipped monarr_admin.wasm ({} B) exceeds 512 KiB ({ADMIN_WASM_LIMIT_BYTES} B)",
         metrics.admin_wasm
+    );
+    ensure!(
+        metrics.settings_wasm <= ADMIN_WASM_LIMIT_BYTES,
+        "gzipped monarr_settings.wasm ({} B) exceeds 512 KiB ({ADMIN_WASM_LIMIT_BYTES} B)",
+        metrics.settings_wasm
     );
     for (module, &bytes) in &metrics.lazy_js {
         ensure!(
@@ -734,6 +747,7 @@ mod tests {
         let dist = ui.join("dist");
         fs::write(dist.join("monarr_ui_bg.wasm"), b"\0asm\x01\0\0\0").unwrap();
         fs::write(dist.join("monarr_admin.wasm"), b"\0asm\x01\0\0\0a").unwrap();
+        fs::write(dist.join("monarr_settings.wasm"), b"\0asm\x01\0\0\0s").unwrap();
         fs::write(
             dist.join("monarr_ui.js"),
             "export default function init(){}",
@@ -891,6 +905,7 @@ mod tests {
             startup,
             lazy_globe,
             admin_wasm: ADMIN_WASM_LIMIT_BYTES,
+            settings_wasm: ADMIN_WASM_LIMIT_BYTES,
             lazy_js,
         };
         let (_, _, served, admin, js_sum) =
@@ -908,6 +923,11 @@ mod tests {
         let err = check_budgets(&metrics).expect_err("524289 B admin wasm must fail");
         assert!(err.to_string().contains("monarr_admin.wasm"), "{err}");
         metrics.admin_wasm = ADMIN_WASM_LIMIT_BYTES;
+
+        metrics.settings_wasm = ADMIN_WASM_LIMIT_BYTES + 1;
+        let err = check_budgets(&metrics).expect_err("524289 B settings wasm must fail");
+        assert!(err.to_string().contains("monarr_settings.wasm"), "{err}");
+        metrics.settings_wasm = ADMIN_WASM_LIMIT_BYTES;
 
         metrics
             .lazy_js

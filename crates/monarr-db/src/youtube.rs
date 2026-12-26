@@ -243,28 +243,51 @@ fn default_channel_source_kind() -> String {
 #[serde(default)]
 pub struct YouTubeChannelPatch {
     pub download_enabled: Option<bool>,
+    #[serde(default, deserialize_with = "monarr_core::deserialize_double_option")]
     pub quality_override: Option<Option<String>>,
+    #[serde(default, deserialize_with = "monarr_core::deserialize_double_option")]
     pub container_override: Option<Option<String>>,
+    #[serde(default, deserialize_with = "monarr_core::deserialize_double_option")]
     pub root_path_override: Option<Option<String>>,
+    #[serde(default, deserialize_with = "monarr_core::deserialize_double_option")]
     pub skip_shorts: Option<Option<bool>>,
+    #[serde(default, deserialize_with = "monarr_core::deserialize_double_option")]
     pub min_duration_secs: Option<Option<u32>>,
+    #[serde(default, deserialize_with = "monarr_core::deserialize_double_option")]
     pub max_duration_secs: Option<Option<u32>>,
+    #[serde(default, deserialize_with = "monarr_core::deserialize_double_option")]
     pub title_include_regex: Option<Option<String>>,
+    #[serde(default, deserialize_with = "monarr_core::deserialize_double_option")]
     pub title_exclude_regex: Option<Option<String>>,
+    #[serde(default, deserialize_with = "monarr_core::deserialize_double_option")]
     pub retention_days: Option<Option<u32>>,
+    #[serde(default, deserialize_with = "monarr_core::deserialize_double_option")]
     pub max_videos_keep: Option<Option<u32>>,
+    #[serde(default, deserialize_with = "monarr_core::deserialize_double_option")]
     pub download_after: Option<Option<DateTime<Utc>>>,
+    #[serde(default, deserialize_with = "monarr_core::deserialize_double_option")]
     pub preset_id: Option<Option<String>>,
+    #[serde(default, deserialize_with = "monarr_core::deserialize_double_option")]
     pub video_codec_override: Option<Option<String>>,
+    #[serde(default, deserialize_with = "monarr_core::deserialize_double_option")]
     pub audio_format_override: Option<Option<String>>,
+    #[serde(default, deserialize_with = "monarr_core::deserialize_double_option")]
     pub folder_template_override: Option<Option<String>>,
+    #[serde(default, deserialize_with = "monarr_core::deserialize_double_option")]
     pub season_folder_template_override: Option<Option<String>>,
+    #[serde(default, deserialize_with = "monarr_core::deserialize_double_option")]
     pub filename_template_override: Option<Option<String>>,
+    #[serde(default, deserialize_with = "monarr_core::deserialize_double_option")]
     pub episode_numbering_mode: Option<Option<String>>,
+    #[serde(default, deserialize_with = "monarr_core::deserialize_double_option")]
     pub download_artwork: Option<Option<bool>>,
+    #[serde(default, deserialize_with = "monarr_core::deserialize_double_option")]
     pub fanart_url: Option<Option<String>>,
+    #[serde(default, deserialize_with = "monarr_core::deserialize_double_option")]
     pub plex_section_key: Option<Option<String>>,
+    #[serde(default, deserialize_with = "monarr_core::deserialize_double_option")]
     pub custom_format_selector: Option<Option<String>>,
+    #[serde(default, deserialize_with = "monarr_core::deserialize_double_option")]
     pub bucket_id: Option<Option<String>>,
 }
 
@@ -433,14 +456,22 @@ pub struct NewRssFeedInput {
 pub struct RssFeedPatch {
     pub title: Option<String>,
     pub enabled: Option<bool>,
+    #[serde(default, deserialize_with = "monarr_core::deserialize_double_option")]
     pub preset_id: Option<Option<String>>,
+    #[serde(default, deserialize_with = "monarr_core::deserialize_double_option")]
     pub output_root: Option<Option<String>>,
+    #[serde(default, deserialize_with = "monarr_core::deserialize_double_option")]
     pub folder_template: Option<Option<String>>,
+    #[serde(default, deserialize_with = "monarr_core::deserialize_double_option")]
     pub filename_template: Option<Option<String>>,
+    #[serde(default, deserialize_with = "monarr_core::deserialize_double_option")]
     pub retention_days: Option<Option<u32>>,
+    #[serde(default, deserialize_with = "monarr_core::deserialize_double_option")]
     pub max_items_keep: Option<Option<u32>>,
+    #[serde(default, deserialize_with = "monarr_core::deserialize_double_option")]
     pub download_after: Option<Option<DateTime<Utc>>>,
     pub poll_interval_secs: Option<u64>,
+    #[serde(default, deserialize_with = "monarr_core::deserialize_double_option")]
     pub bucket_id: Option<Option<String>>,
 }
 
@@ -5938,5 +5969,39 @@ mod tests {
         let long_id = "a".repeat(120);
         let key = youtube_oauth_vault_key(&long_id);
         assert!(key.len() <= 96, "key too long: {}", key.len());
+    }
+
+    #[test]
+    fn youtube_and_rss_patches_distinguish_omitted_null_and_value() {
+        let yt_omitted: YouTubeChannelPatch = serde_json::from_str("{}").unwrap();
+        assert_eq!(yt_omitted.quality_override, None);
+        assert_eq!(yt_omitted.skip_shorts, None);
+        assert_eq!(yt_omitted.bucket_id, None);
+
+        let yt_cleared: YouTubeChannelPatch = serde_json::from_str(
+            r#"{"quality_override":null,"skip_shorts":null,"retention_days":null,"bucket_id":null}"#,
+        )
+        .unwrap();
+        assert_eq!(yt_cleared.quality_override, Some(None));
+        assert_eq!(yt_cleared.skip_shorts, Some(None));
+        assert_eq!(yt_cleared.retention_days, Some(None));
+        assert_eq!(yt_cleared.bucket_id, Some(None));
+
+        let yt_set: YouTubeChannelPatch = serde_json::from_str(
+            r#"{"quality_override":"1080p","skip_shorts":true,"retention_days":30,"bucket_id":"kids"}"#,
+        )
+        .unwrap();
+        assert_eq!(yt_set.quality_override, Some(Some("1080p".to_string())));
+        assert_eq!(yt_set.skip_shorts, Some(Some(true)));
+        assert_eq!(yt_set.retention_days, Some(Some(30)));
+        assert_eq!(yt_set.bucket_id, Some(Some("kids".to_string())));
+
+        let rss_omitted: RssFeedPatch = serde_json::from_str("{}").unwrap();
+        assert_eq!(rss_omitted.output_root, None);
+        assert_eq!(rss_omitted.bucket_id, None);
+        let rss_cleared: RssFeedPatch =
+            serde_json::from_str(r#"{"output_root":null,"bucket_id":null}"#).unwrap();
+        assert_eq!(rss_cleared.output_root, Some(None));
+        assert_eq!(rss_cleared.bucket_id, Some(None));
     }
 }

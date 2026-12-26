@@ -2679,6 +2679,9 @@ async fn api_users_update(
     if let Err(r) = refuse_own_password_without_current(principal.as_ref(), &id, &body) {
         return r;
     }
+    if let Err(r) = refuse_self_demote_or_disable(principal.as_ref(), &id, &body) {
+        return r;
+    }
     json_control_result(st.control.seerr_update_user(&id, body).await)
 }
 
@@ -2690,6 +2693,12 @@ async fn api_users_delete(
 ) -> Response {
     if let Err(r) = require_admin(&st, &headers, principal.as_ref()) {
         return r;
+    }
+    if is_own_account(principal.as_ref(), &id) {
+        return json_err(
+            StatusCode::FORBIDDEN,
+            "cannot delete or demote your own admin account",
+        );
     }
     json_control_result(st.control.seerr_delete_user(&id).await)
 }
@@ -4873,6 +4882,28 @@ pub(crate) fn refuse_own_password_without_current(
         return Err(json_err(
             StatusCode::FORBIDDEN,
             "forbidden: change your own password through the password settings, with currentPassword",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn refuse_self_demote_or_disable(
+    principal: Option<&AuthPrincipal>,
+    target_user_id: &str,
+    body: &Value,
+) -> std::result::Result<(), Response> {
+    if !is_own_account(principal, target_user_id) {
+        return Ok(());
+    }
+    let disables = body.get("enabled").and_then(Value::as_bool) == Some(false);
+    let demotes = body
+        .get("role")
+        .and_then(Value::as_str)
+        .is_some_and(|r| !r.trim().eq_ignore_ascii_case("admin"));
+    if disables || demotes {
+        return Err(json_err(
+            StatusCode::FORBIDDEN,
+            "cannot delete or demote your own admin account",
         ));
     }
     Ok(())
@@ -8964,5 +8995,124 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn self_delete_demote_and_disable_return_403() {
+        use crate::auth::{
+            api_users_delete, api_users_update, refuse_self_demote_or_disable, AuthPrincipal,
+        };
+        use axum::body::Body;
+        use axum::extract::Extension;
+        use axum::http::{header, Request, StatusCode};
+        use axum::routing::patch;
+        use axum::Router;
+        use tower::ServiceExt;
+
+        struct NoopControl;
+        #[async_trait::async_trait]
+        impl monarr_kernel::ControlPlane for NoopControl {
+            async fn status_json(&self) -> Result<Value> {
+                Ok(json!({ "ok": true }))
+            }
+            async fn list_modules(&self) -> Vec<monarr_core::ModuleDescriptor> {
+                Vec::new()
+            }
+            async fn toggle_module(
+                &self,
+                id: monarr_core::ModuleId,
+                _enabled: bool,
+            ) -> Result<monarr_core::ModuleDescriptor> {
+                Err(MonarrError::ModuleNotCompiled(id))
+            }
+            async fn get_redacted_config(&self) -> Result<Value> {
+                Ok(json!({ "redacted": true }))
+            }
+            async fn patch_config(&self, _patch: Value) -> Result<Value> {
+                Ok(json!({}))
+            }
+        }
+
+        let state = WebAppState {
+            cfg: crate::WebConfig {
+                auth_token: None,
+                auth_bypass_local_lan: false,
+                ..Default::default()
+            },
+            control: Arc::new(NoopControl),
+            mcp: None,
+            events: crate::EventBus::default(),
+        };
+        let self_admin = AuthPrincipal {
+            kind: "session".into(),
+            user_id: Some("u-self".into()),
+            username: "boss".into(),
+            role: "admin".into(),
+            is_admin: true,
+            movie_quota_limit: None,
+            tv_quota_limit: None,
+            raw_user: Some(json!({ "id": "u-self", "role": "admin", "enabled": true })),
+        };
+        let router = Router::new()
+            .route(
+                "/api/v1/auth/users/{id}",
+                patch(api_users_update).delete(api_users_delete),
+            )
+            .layer(Extension(Some(self_admin.clone())))
+            .with_state(state);
+
+        let del_resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/api/v1/auth/users/u-self")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_resp.status(), StatusCode::FORBIDDEN);
+        let del_body = axum::body::to_bytes(del_resp.into_body(), 4096)
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&del_body)
+            .contains("cannot delete or demote your own admin account"));
+
+        for payload in [
+            json!({ "role": "manager" }),
+            json!({ "role": "requester" }),
+            json!({ "enabled": false }),
+        ] {
+            let resp = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("PATCH")
+                        .uri("/api/v1/auth/users/u-self")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(payload.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+            let bytes = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+            assert!(String::from_utf8_lossy(&bytes)
+                .contains("cannot delete or demote your own admin account"));
+        }
+
+        assert!(refuse_self_demote_or_disable(
+            Some(&self_admin),
+            "u-self",
+            &json!({ "role": "admin", "display_name": "Boss" }),
+        )
+        .is_ok());
+        assert!(refuse_self_demote_or_disable(
+            Some(&self_admin),
+            "u-other",
+            &json!({ "role": "requester", "enabled": false }),
+        )
+        .is_ok());
     }
 }

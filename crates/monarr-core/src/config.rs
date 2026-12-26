@@ -2414,9 +2414,20 @@ impl Default for GuardianConfig {
 }
 
 impl GuardianConfig {
+    /// Background/automated general cleanup lock.
+    /// Opting into verified withdrawals never grants general cleanup permission.
+    pub fn background_cleanup_locked(&self) -> bool {
+        self.lock_dry_run || self.auto_replace_unregistered
+    }
+
+    /// Explicit 2-phase manual reviewed action lock (decoupled from `auto_replace_unregistered`).
+    pub fn manual_reviewed_cleanup_locked(&self) -> bool {
+        self.lock_dry_run
+    }
+
     /// Opting into verified withdrawals never grants general cleanup permission.
     pub fn general_cleanup_locked(&self) -> bool {
-        self.lock_dry_run || self.auto_replace_unregistered
+        self.background_cleanup_locked()
     }
 
     /// Returns true only when scheduled background auto-pruning is explicitly opted in and unlocked.
@@ -3660,20 +3671,25 @@ impl Default for HorizonCuratorConfig {
 }
 
 /// First-class outbound notification & mailbox configuration supporting
-/// MuddleMail self-provisioning (via MCP) as well as standard IMAP/POP3 + SMTP credentials.
+/// CapMail-compatible self-provisioning (via capability-scoped MCP; muddlEmail recommended)
+/// as well as standard IMAP/POP3 + SMTP credentials.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct EmailConfig {
     pub enabled: bool,
-    /// Integration mode: `"muddlemail"` | `"imap_pop"`
+    /// Integration mode: `"capmail"` (canonical; `"muddlemail"` alias accepted) | `"imap_pop"`
     pub mode: String,
     pub address: Option<String>,
     pub display_name: Option<String>,
     pub notify_to: Vec<String>,
     pub notify_on_events: bool,
+    #[serde(alias = "capmail_url")]
     pub muddlemail_url: Option<String>,
+    #[serde(alias = "capmail_mcp_url")]
     pub muddlemail_mcp_url: Option<String>,
+    #[serde(alias = "capmail_domain")]
     pub muddlemail_domain: Option<String>,
+    #[serde(alias = "capmail_provision_token")]
     pub muddlemail_provision_token: Option<SecretString>,
     /// Incoming mailbox protocol for test/polling: `"imap"` | `"pop3"`
     pub incoming_protocol: String,
@@ -3690,11 +3706,39 @@ pub struct EmailConfig {
     pub password: Option<SecretString>,
 }
 
+impl EmailConfig {
+    /// Canonical email integration mode (`"capmail"` or `"imap_pop"`).
+    pub fn canonical_mode(&self) -> &'static str {
+        if self.mode.trim().eq_ignore_ascii_case("imap_pop") {
+            "imap_pop"
+        } else {
+            "capmail"
+        }
+    }
+
+    /// True when using a CapMail-compatible provider (`"capmail"` or legacy `"muddlemail"`).
+    pub fn is_capmail_mode(&self) -> bool {
+        matches!(
+            self.mode.trim().to_ascii_lowercase().as_str(),
+            "capmail" | "muddlemail"
+        )
+    }
+
+    /// Derive default mail host from the configured CapMail server/MCP URL.
+    pub fn default_capmail_host(&self) -> Option<String> {
+        self.muddlemail_url
+            .as_deref()
+            .or(self.muddlemail_mcp_url.as_deref())
+            .and_then(|raw| url::Url::parse(raw.trim()).ok())
+            .and_then(|u| u.host_str().map(ToOwned::to_owned))
+    }
+}
+
 impl Default for EmailConfig {
     fn default() -> Self {
         Self {
             enabled: false,
-            mode: "muddlemail".to_string(),
+            mode: "capmail".to_string(),
             address: None,
             display_name: Some("Monarr".to_string()),
             notify_to: Vec::new(),
@@ -3716,6 +3760,52 @@ impl Default for EmailConfig {
             username: None,
             password: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod email_config_capmail_tests {
+    use super::*;
+
+    #[test]
+    fn capmail_aliases_normalize_and_derive_host() {
+        let cfg: EmailConfig = serde_json::from_value(serde_json::json!({
+            "mode": "muddlemail",
+            "capmail_url": "https://mail.custom.example:8443",
+            "capmail_mcp_url": "https://mail.custom.example:8443/mcp",
+            "capmail_domain": "custom.example",
+            "capmail_provision_token": "cap_tok_secret"
+        }))
+        .unwrap();
+        assert_eq!(cfg.canonical_mode(), "capmail");
+        assert!(cfg.is_capmail_mode());
+        assert_eq!(
+            cfg.muddlemail_url.as_deref(),
+            Some("https://mail.custom.example:8443")
+        );
+        assert_eq!(
+            cfg.muddlemail_mcp_url.as_deref(),
+            Some("https://mail.custom.example:8443/mcp")
+        );
+        assert_eq!(cfg.muddlemail_domain.as_deref(), Some("custom.example"));
+        assert_eq!(
+            cfg.muddlemail_provision_token
+                .as_ref()
+                .map(SecretString::expose_secret),
+            Some("cap_tok_secret")
+        );
+        assert_eq!(
+            cfg.default_capmail_host().as_deref(),
+            Some("mail.custom.example")
+        );
+        assert_eq!(EmailConfig::default().mode, "capmail");
+        let mut val = serde_json::json!({
+            "capmail_provision_token": "cap_tok_secret",
+            "muddlemail_provision_token": "mm_tok_secret"
+        });
+        crate::secret::redact_json_secrets(&mut val);
+        assert_eq!(val["capmail_provision_token"], "[REDACTED]");
+        assert_eq!(val["muddlemail_provision_token"], "[REDACTED]");
     }
 }
 

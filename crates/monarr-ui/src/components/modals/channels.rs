@@ -29,10 +29,10 @@ pub(super) fn sort_matches(rows: &mut [Value], order: &str) {
             continue;
         }
         match order {
-            "subscribers" => {
-                group.sort_by_key(|row| std::cmp::Reverse(row["subscriber_count"].as_u64()))
-            }
-            "language" => group.sort_by_key(|row| {
+            "subscribers" => crate::api::sort_slice_by_key(group, |row| {
+                std::cmp::Reverse(row["subscriber_count"].as_u64())
+            }),
+            "language" => crate::api::sort_slice_by_key(group, |row| {
                 let name = language(row).to_ascii_lowercase();
                 (name.is_empty(), name)
             }),

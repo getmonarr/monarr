@@ -1532,8 +1532,8 @@ fn rename_path_btn(
                 return;
             }
             app.danger_confirm.set(Some(crate::state::DangerConfirmReq {
-                title: format!("{label}?"),
-                subtitle: format!("{old_p} → {new_p}"),
+                title: crate::api::fmt_suf(label, "?"),
+                subtitle: crate::api::sbuf!(old_p, " → ", new_p),
                 blast_summary: format!(
                     "Renames path inside live transfer {hash}. Verify downstream hardlinks and media paths before confirming."
                 ),
@@ -2591,7 +2591,7 @@ fn transfers_workspace(app: AppState) -> AnyView {
                 .collect()
         });
 
-        out.sort_by(|a, b| {
+        crate::api::sort_slice_by(&mut out, |a, b| {
             let ord = metrics::compare(a, b, &col);
             if asc {
                 ord
@@ -4264,7 +4264,7 @@ fn transfer_inspector_drawer(
                             sk::td_v(
                                 "",
                                 d::checkbox_aria(
-                                    format!("Select file {fidx}"),
+                                    crate::api::fmt_pre("Select file ", &fidx),
                                     Box::new(move || selected_files.with(|s| s.contains(&fidx))),
                                     Box::new(move |chk| {
                                         selected_files.update(|s| {
@@ -4383,7 +4383,7 @@ fn transfer_inspector_drawer(
                 }
                 let count_lbl = match peers.len() {
                     1 => "1 connected peer".to_string(),
-                    n => format!("{n} connected peers"),
+                    n => crate::api::fmt_suf(&n, " connected peers"),
                 };
                 let rows: Vec<AnyView> = peers
                     .into_iter()
@@ -5299,7 +5299,7 @@ fn transfer_inspector_drawer(
             }),
             d::div_t(
                 "mono sensitive-text transfer-hash",
-                format!("Info hash · {hash}"),
+                crate::api::fmt_pre("Info hash · ", &hash),
             ),
             d::dyn_v(move || {
                 inspect_diag.with(|v| d::div_t("sensitive-text", s_field(v, &["summary"]).into()))
@@ -5822,7 +5822,7 @@ fn wanted_workspace(app: AppState) -> AnyView {
                 "banner warn",
                 d::div_t(
                     "f-1 sensitive-text",
-                    format!("Failed to load queue: {w_err}"),
+                    crate::api::fmt_pre("Failed to load queue: ", &w_err),
                 ),
                 d::btn("btn sm", "Retry", move || app.trigger_refresh()),
             )
@@ -5878,7 +5878,7 @@ fn wanted_workspace(app: AppState) -> AnyView {
                     if can_search && !id.is_empty() {
                         let id_s = id.clone();
                         let t_s = if nid.is_some() && !det_base.is_empty() {
-                            format!("{title} › {det_base}")
+                            crate::api::sbuf!(title, " › ", det_base)
                         } else {
                             title.clone()
                         };
@@ -6946,7 +6946,7 @@ fn crossseed_workspace(app: AppState) -> AnyView {
             if t.is_empty() {
                 "none cooling down".into()
             } else {
-                format!("next cooldown ends {}", format_local_time_parts(t).1)
+                crate::api::fmt_pre("next cooldown ends ", &format_local_time_parts(t).1)
             }
         };
         let last_searched_raw = cursor
@@ -7369,7 +7369,7 @@ fn crossseed_workspace(app: AppState) -> AnyView {
                     "banner warn",
                     d::div_t(
                         "f-1 sensitive-text",
-                        format!("Failed to load cross-seed matches: {cs_err}"),
+                        crate::api::fmt_pre("Failed to load cross-seed matches: ", &cs_err),
                     ),
                     d::btn("btn sm", "Retry", move || app.trigger_refresh()),
                 );
@@ -7592,7 +7592,7 @@ fn history_workspace(app: AppState) -> AnyView {
                 let label = if count == 0 {
                     "0 records".into()
                 } else {
-                    format!("{}–{end} of {count}", start + 1)
+                    crate::api::sbuf!(start + 1, "–", end, " of ", count)
                 };
                 crate::components::dom::el3(
                     "flex wrap",
@@ -7719,15 +7719,21 @@ fn history_workspace(app: AppState) -> AnyView {
             let hash = field("info_hash");
             let mut body = vec![
                 sk::sensitive(field("release_title")),
-                d::div_t("field-label", format!("{event} · {}", field("created_at"))),
                 d::div_t(
-                    "field-hint sensitive-text",
-                    format!("Indexer · {}", str_or_dash(field("indexer_id"))),
+                    "field-label",
+                    crate::api::sbuf!(event, " · ", field("created_at")),
                 ),
-                sk::sensitive(format!("Library · {}", str_or_dash(field("library_title")))),
                 d::div_t(
                     "field-hint sensitive-text",
-                    format!("Reason · {}", str_or_dash(field("reason"))),
+                    crate::api::fmt_pre("Indexer · ", &str_or_dash(field("indexer_id"))),
+                ),
+                sk::sensitive(crate::api::fmt_pre(
+                    "Library · ",
+                    &str_or_dash(field("library_title")),
+                )),
+                d::div_t(
+                    "field-hint sensitive-text",
+                    crate::api::fmt_pre("Reason · ", &str_or_dash(field("reason"))),
                 ),
             ];
             if event.eq_ignore_ascii_case("snatched") {
@@ -7744,7 +7750,7 @@ fn history_workspace(app: AppState) -> AnyView {
             } else {
                 body.push(d::div_t(
                     "field-hint",
-                    format!("{protocol} · No torrent to inspect."),
+                    crate::api::fmt_suf(&protocol, " · No torrent to inspect."),
                 ));
             }
             d::el("stack release-detail", body)

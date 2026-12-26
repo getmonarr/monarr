@@ -807,9 +807,9 @@ pub(super) fn entries(list: List, covered: &[String]) -> AnyView {
             ungrouped.push(entry);
         }
         for group in groups.values_mut() {
-            group
-                .episodes
-                .sort_by_key(|ep| i_field(&nodes[ep.row], &["secondary_index"]));
+            crate::api::sort_slice_by_key(&mut group.episodes, |ep| {
+                i_field(&nodes[ep.row], &["secondary_index"])
+            });
         }
         stats
     });

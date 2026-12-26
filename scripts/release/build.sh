@@ -203,11 +203,13 @@ for cand in "${CARGO_TARGET_DIR}/${TARGET}/release/build"/monarr-web-*/out; do
   [ -d "$cand" ] || continue
   [ -f "$cand/monarr_ui_bg.wasm.gz" ] || continue
   [ -f "$cand/monarr_admin.wasm.gz" ] || continue
+  [ -f "$cand/monarr_settings.wasm.gz" ] || continue
   [ -f "$cand/monarr_ui.css.gz" ] || continue
   [ -f "$cand/monarr_ui.js.gz" ] || continue
   [ -f "$cand/monarr_boot.js.gz" ] || continue
   if gzip -dc "$cand/monarr_ui_bg.wasm.gz" | cmp -s - "${REPO_ROOT}/crates/monarr-web/src/ui/dist/monarr_ui_bg.wasm" \
     && gzip -dc "$cand/monarr_admin.wasm.gz" | cmp -s - "${REPO_ROOT}/crates/monarr-web/src/ui/dist/monarr_admin.wasm" \
+    && gzip -dc "$cand/monarr_settings.wasm.gz" | cmp -s - "${REPO_ROOT}/crates/monarr-web/src/ui/dist/monarr_settings.wasm" \
     && gzip -dc "$cand/monarr_ui.css.gz" | cmp -s - "${REPO_ROOT}/crates/monarr-web/src/ui/dist/monarr_ui.css" \
     && gzip -dc "$cand/monarr_ui.js.gz" | cmp -s - "${REPO_ROOT}/crates/monarr-web/src/ui/dist/monarr_ui.js"; then
     MATCHED_OUT="$cand"
@@ -224,6 +226,7 @@ rm -f "$OUT_DIR/assets"/*
 for asset_gz in \
   monarr_ui_bg.wasm.gz \
   monarr_admin.wasm.gz \
+  monarr_settings.wasm.gz \
   monarr_boot.js.gz \
   monarr_ui.css.gz \
   monarr_ui.js.gz \
@@ -270,6 +273,7 @@ bin_size = os.path.getsize(stage_bin)
 asset_route_map = {
     "/assets/monarr-ui.wasm": "monarr_ui_bg.wasm.gz",
     "/assets/monarr-admin.wasm": "monarr_admin.wasm.gz",
+    "/assets/monarr-settings.wasm": "monarr_settings.wasm.gz",
     "/assets/monarr-boot.js": "monarr_boot.js.gz",
     "/assets/monarr-ui.css": "monarr_ui.css.gz",
     "/assets/monarr-ui.js": "monarr_ui.js.gz",

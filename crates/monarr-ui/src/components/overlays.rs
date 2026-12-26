@@ -103,6 +103,7 @@ fn requires_scoped_preview(endpoint: &str) -> bool {
         endpoint,
         "/api/v1/guardian/prune"
             | "/api/v1/guardian/orphans/stage"
+            | "/api/v1/guardian/orphans/purge"
             | "/api/v1/retention/queue/execute"
             | "/api/v1/hygiene/execute"
             | "/api/v1/transcode/execute"
@@ -115,6 +116,7 @@ fn requires_digest_receipt(endpoint: &str) -> bool {
         endpoint,
         "/api/v1/guardian/prune"
             | "/api/v1/guardian/orphans/stage"
+            | "/api/v1/guardian/orphans/purge"
             | "/api/v1/retention/queue/execute"
     )
 }
@@ -170,6 +172,16 @@ fn run_result(
     let (done, asked, verb) = match endpoint {
         "/api/v1/guardian/prune" => (len(reply, "pruned"), len(payload, "info_hashes"), "removed"),
         "/api/v1/guardian/orphans/stage" => (len(reply, "staged"), len(payload, "ids"), "moved"),
+        "/api/v1/guardian/orphans/purge" => {
+            let purged = len(reply, "purged");
+            let req_n = len(payload, "ids");
+            let asked = if req_n > 0 {
+                req_n
+            } else {
+                purged + len(reply, "skipped")
+            };
+            (purged, asked, "deleted")
+        }
         "/api/v1/retention/queue/execute" => (num("pruned"), num("evaluated"), "removed"),
         "/api/v1/hygiene/execute" => (
             num("removed_count") + num("quarantined_count"),
@@ -225,17 +237,25 @@ fn parse_danger_preview_ex(
     }
     let err = preview_err.trim();
     if !err.is_empty() || preview.is_null() {
+        let prefix = if !err.is_empty()
+            && crate::api::classify_preview_error(err)
+                == crate::api::PreviewErrorKind::PolicyProtected
+        {
+            "Safety: Protected — "
+        } else {
+            "Safety: Unknown — "
+        };
         return (
             true,
             String::new(),
             String::new(),
             crate::api::fmt_pre(
-                "Safety Unknown: ",
-                &(if err.is_empty() {
+                prefix,
+                if err.is_empty() {
                     "preview unavailable"
                 } else {
                     err
-                }),
+                },
             ),
         );
     }
@@ -700,13 +720,24 @@ mod danger_preview_tests {
     fn danger_confirm_enforces_scoped_receipts_for_guardian_and_retention() {
         assert!(requires_scoped_preview("/api/v1/guardian/prune"));
         assert!(requires_scoped_preview("/api/v1/guardian/orphans/stage"));
+        assert!(requires_scoped_preview("/api/v1/guardian/orphans/purge"));
         assert!(requires_scoped_preview("/api/v1/retention/queue/execute"));
         assert!(requires_scoped_preview("/api/v1/hygiene/execute"));
         assert!(requires_scoped_preview("/api/v1/transcode/execute"));
         assert!(requires_digest_receipt("/api/v1/guardian/prune"));
+        assert!(requires_digest_receipt("/api/v1/guardian/orphans/purge"));
         assert!(!requires_digest_receipt("/api/v1/hygiene/execute"));
         assert!(!requires_digest_receipt("/api/v1/transcode/execute"));
         assert!(!requires_scoped_preview("/api/v1/transfers/abc/blocklist"));
+
+        let (blk_pol, _, _, msg_pol) = parse_danger_preview(
+            &Value::Null,
+            "orphan purge is locked by lock_dry_run",
+            false,
+            true,
+        );
+        assert!(blk_pol);
+        assert!(msg_pol.starts_with("Safety: Protected"));
 
         let (ht_err, _, _, _) =
             parse_danger_preview_ex(&Value::Null, &Value::Null, "offline", false, true, false);

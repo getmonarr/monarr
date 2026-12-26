@@ -907,6 +907,7 @@ pub(super) fn is_secret_config_key(key: &str) -> bool {
             | "passkey"
             | "api_user"
             | "muddlemail_provision_token"
+            | "capmail_provision_token"
             | "secret"
             | "server_password"
     )
@@ -1731,7 +1732,7 @@ pub(super) fn runtime_secret_fallback(cfg: &MonarrConfig, key: &str) -> Option<S
             .iter()
             .find_map(|n| non_template_secret(n.nickserv_password.as_ref())),
         "email.password" => non_template_secret(cfg.email.password.as_ref()),
-        "email.muddlemail_provision_token" => {
+        "email.capmail_provision_token" | "email.muddlemail_provision_token" => {
             non_template_secret(cfg.email.muddlemail_provision_token.as_ref())
         }
         "racer.irc_bridge.password" => non_template_secret(cfg.racer.irc_bridge.password.as_ref()),

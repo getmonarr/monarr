@@ -414,11 +414,67 @@ pub fn details_box(
     summary: AnyView,
     body: Vec<AnyView>,
 ) -> AnyView {
+    details_box_open(cls, sum_cls, false, summary, body)
+}
+
+#[inline(never)]
+pub fn details_box_open(
+    cls: &'static str,
+    sum_cls: &'static str,
+    open: bool,
+    summary: AnyView,
+    body: Vec<AnyView>,
+) -> AnyView {
     view! {
-        <details class=cls>
+        <details class=cls open=open>
             <summary class=sum_cls>{summary}</summary>
             {body}
         </details>
+    }
+    .into_any()
+}
+
+#[inline(never)]
+pub fn fieldset_dis(
+    cls: &'static str,
+    disabled: Box<dyn Fn() -> bool + Send + Sync>,
+    body: Vec<AnyView>,
+) -> AnyView {
+    view! {
+        <fieldset class=cls disabled=disabled>{body}</fieldset>
+    }
+    .into_any()
+}
+
+#[inline(never)]
+pub fn label_for_dyn(for_id: String, text: String) -> AnyView {
+    view! { <label class="field-label" for=for_id>{text}</label> }.into_any()
+}
+
+#[inline(never)]
+pub fn input_num_aria(
+    cls: Box<dyn Fn() -> &'static str + Send + Sync>,
+    step: &'static str,
+    min: &'static str,
+    ph: &'static str,
+    aria: String,
+    value: Box<dyn Fn() -> String + Send + Sync>,
+    on_input: Box<dyn Fn(String)>,
+) -> AnyView {
+    let min_opt = (!min.is_empty()).then_some(min);
+    let step_opt = (!step.is_empty()).then_some(step);
+    let ph_opt = (!ph.is_empty()).then_some(ph);
+    view! {
+        <input
+            type="number"
+            class=cls
+            min=min_opt
+            step=step_opt
+            placeholder=ph_opt
+            aria-label=aria
+            prop:value=value
+            on:input=move |ev| on_input(event_target_value(&ev))
+        />
     }
     .into_any()
 }

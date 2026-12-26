@@ -517,10 +517,19 @@ tbody tr:last-child td { border-bottom: none; }
   font-size: var(--text-sm);
   text-align: left;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 4px 8px;
   min-width: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.picker-option > :first-child {
+  flex: 1 1 8rem;
+  min-width: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 .picker-dropdown > button:hover,
 .picker-option:hover {
@@ -1231,7 +1240,185 @@ button.live-rate-pill.alt-on {
 .card-surface { border: 1px solid var(--border); background: var(--bg-surface); }
 .tx-banner-card { border-color: var(--accent-border); display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap; }
 .tx-grid-220 { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr)); gap: 8px; width: 100%; }
-.idx-grid-210 { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 6px; max-height: var(--scroll-sm); overflow-y: auto; padding-right: 2px; }
+.provider-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(260px, 100%), 1fr));
+  gap: 10px;
+  max-height: var(--scroll-sm);
+  overflow-y: auto;
+  padding-right: 2px;
+}
+.provider-grid-unclipped {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(320px, 100%), 1fr));
+  gap: 10px;
+}
+.provider-card {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+  padding: 12px;
+  min-width: 0;
+  width: 100%;
+  text-align: left;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  color: var(--ink-1);
+  cursor: pointer;
+  transition: border-color .15s ease, background .15s ease;
+}
+.provider-card:hover {
+  background: var(--bg-hover);
+  border-color: var(--border-strong);
+}
+.provider-card.active {
+  background: var(--bg-active);
+  border-color: var(--accent-border);
+  color: var(--accent-fg);
+}
+.provider-card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+.provider-card-title {
+  font-weight: 600;
+  font-size: var(--text-sm);
+  line-height: 1.3;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.provider-card-desc {
+  font-size: var(--text-xs);
+  color: var(--ink-2);
+  line-height: 1.35;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.provider-card-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: auto;
+}
+.provider-onboard {
+  display: block;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--accent-border);
+  background: var(--accent-bg);
+  min-width: 0;
+  overflow: hidden;
+}
+.provider-onboard > * + * {
+  margin-top: 8px;
+}
+.provider-onboard > .stack {
+  min-width: 0;
+}
+.provider-onboard .badge,
+.provider-onboard .btn {
+  white-space: normal;
+  max-width: 100%;
+  text-align: left;
+}
+.provider-onboard input,
+.provider-onboard select {
+  min-width: 0;
+  width: 100%;
+}
+.provider-onboard > summary {
+  cursor: pointer;
+  font-weight: 600;
+  font-size: var(--text-sm);
+  color: var(--ink-1);
+}
+.provider-onboard-steps {
+  margin: 0;
+  padding-left: 18px;
+  font-size: var(--text-xs);
+  color: var(--ink-2);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.vault-head-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.vault-service .vault-service-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.vault-service .vault-service-link {
+  font-size: var(--text-xs);
+  white-space: nowrap;
+  padding-inline: 8px;
+}
+.vault-row .vault-key,
+.vault-field .vault-key,
+.vault-modal-key {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  overflow-wrap: normal;
+  max-width: 100%;
+}
+.vault-inspect {
+  margin-top: 6px;
+  font-size: var(--text-xs);
+  color: var(--ink-2);
+}
+.vault-inspect > summary {
+  cursor: pointer;
+  font-weight: 600;
+  color: var(--accent-fg);
+  user-select: none;
+  display: inline-flex;
+  align-items: center;
+  min-height: 28px;
+}
+.vault-inspect-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 6px 10px;
+  margin-top: 6px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-inset);
+}
+.vault-inspect-k {
+  font-size: 0.6875rem;
+  font-weight: 600;
+  color: var(--ink-3);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+.vault-inspect-v {
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  color: var(--ink-1);
+  overflow-wrap: anywhere;
+}
+@media (max-width: 900px), (pointer: coarse) {
+  .vault-service .vault-service-link,
+  .vault-inspect > summary,
+  .provider-card {
+    min-height: 44px;
+  }
+}
 
 
 /* A separate scroll area keeps transient messages clear of all active controls. */

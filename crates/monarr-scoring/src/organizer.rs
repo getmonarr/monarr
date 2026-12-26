@@ -1485,6 +1485,964 @@ pub fn build_radarr_movie_path_with_mediainfo(
     ensure_contained_path(library_root, parent.join(&leaf), &leaf)
 }
 
+// -----------------------------------------------------------------------------
+// Non-video typed naming schemas & shared MediaKind capability registry
+// -----------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MediaKindCapability {
+    pub kind: &'static str,
+    pub module_id: &'static str,
+    pub label: &'static str,
+    pub naming_heading: &'static str,
+    pub supported_tabs: &'static [&'static str],
+}
+
+const VIDEO_TABS: &[&str] = &["quality", "subtitles", "naming", "rules", "cf", "lists"];
+const NON_VIDEO_TABS: &[&str] = &["quality", "naming"];
+
+/// Canonical capability registry for all 8 public Monarr library media kinds.
+pub const MEDIA_KIND_CAPABILITIES: &[MediaKindCapability] = &[
+    MediaKindCapability {
+        kind: "tv",
+        module_id: "media-tv",
+        label: "TV series",
+        naming_heading: "TV Series File Naming",
+        supported_tabs: VIDEO_TABS,
+    },
+    MediaKindCapability {
+        kind: "movie",
+        module_id: "media-movies",
+        label: "Movies",
+        naming_heading: "Movie File Naming",
+        supported_tabs: VIDEO_TABS,
+    },
+    MediaKindCapability {
+        kind: "music",
+        module_id: "media-music",
+        label: "Music",
+        naming_heading: "Music File Naming",
+        supported_tabs: NON_VIDEO_TABS,
+    },
+    MediaKindCapability {
+        kind: "book",
+        module_id: "media-books",
+        label: "Books",
+        naming_heading: "Book File Naming",
+        supported_tabs: NON_VIDEO_TABS,
+    },
+    MediaKindCapability {
+        kind: "audiobook",
+        module_id: "media-books",
+        label: "Audiobooks",
+        naming_heading: "Audiobook File Naming",
+        supported_tabs: NON_VIDEO_TABS,
+    },
+    MediaKindCapability {
+        kind: "comic",
+        module_id: "media-illustrated",
+        label: "Comics",
+        naming_heading: "Comic File Naming",
+        supported_tabs: NON_VIDEO_TABS,
+    },
+    MediaKindCapability {
+        kind: "manga",
+        module_id: "media-illustrated",
+        label: "Manga",
+        naming_heading: "Manga File Naming",
+        supported_tabs: NON_VIDEO_TABS,
+    },
+    MediaKindCapability {
+        kind: "channel_feed",
+        module_id: "media-feeds",
+        label: "Channels & Feeds",
+        naming_heading: "Channel & Feed Naming",
+        supported_tabs: NON_VIDEO_TABS,
+    },
+];
+
+pub fn media_kind_capability(kind: &str) -> Option<&'static MediaKindCapability> {
+    let norm = kind.trim().to_ascii_lowercase();
+    MEDIA_KIND_CAPABILITIES.iter().find(|c| c.kind == norm)
+}
+
+fn json_bool_any(obj: &serde_json::Map<String, Value>, keys: &[&str], default: bool) -> bool {
+    keys.iter()
+        .find_map(|k| obj.get(*k).and_then(Value::as_bool))
+        .unwrap_or(default)
+}
+
+fn json_str_nonempty(obj: &serde_json::Map<String, Value>, keys: &[&str], default: &str) -> String {
+    keys.iter()
+        .find_map(|k| obj.get(*k).and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(default)
+        .to_string()
+}
+
+fn json_str_allow_empty(
+    obj: &serde_json::Map<String, Value>,
+    keys: &[&str],
+    default: &str,
+) -> String {
+    keys.iter()
+        .find_map(|k| obj.get(*k).and_then(Value::as_str))
+        .unwrap_or(default)
+        .to_string()
+}
+
+fn json_colon_mode(
+    obj: &serde_json::Map<String, Value>,
+    default: ColonReplacementFormat,
+) -> ColonReplacementFormat {
+    obj.get("colon_replacement_format")
+        .or_else(|| obj.get("colonReplacementFormat"))
+        .map(ColonReplacementFormat::parse_arr)
+        .unwrap_or(default)
+}
+
+struct ContainedMediaPathInput<'a> {
+    library_root: &'a Path,
+    folder_templates: &'a [&'a str],
+    file_template: &'a str,
+    rename: bool,
+    replace_illegal: bool,
+    colon_mode: ColonReplacementFormat,
+    custom_colon: &'a str,
+    tokens: &'a HashMap<&'a str, String>,
+    original_filename: &'a str,
+    ext: &'a str,
+    default_ext: &'a str,
+}
+
+fn build_contained_media_path(input: ContainedMediaPathInput<'_>) -> PathBuf {
+    let ContainedMediaPathInput {
+        library_root,
+        folder_templates,
+        file_template,
+        rename,
+        replace_illegal,
+        colon_mode,
+        custom_colon,
+        tokens,
+        original_filename,
+        ext,
+        default_ext,
+    } = input;
+    let mut dir = library_root.to_path_buf();
+    for tmpl in folder_templates {
+        if tmpl.trim().is_empty() {
+            continue;
+        }
+        let seg = clean_filename_segment(
+            &render_template(tmpl, tokens),
+            replace_illegal,
+            colon_mode,
+            custom_colon,
+        );
+        if !seg.is_empty() {
+            dir = dir.join(seg);
+        }
+    }
+    let fallback_stem = clean_filename_segment(
+        &original_filename_stem(original_filename, ext),
+        replace_illegal,
+        colon_mode,
+        custom_colon,
+    );
+    let rendered = if !rename && !fallback_stem.is_empty() {
+        fallback_stem.clone()
+    } else {
+        clean_filename_segment(
+            &render_template(file_template, tokens),
+            replace_illegal,
+            colon_mode,
+            custom_colon,
+        )
+    };
+    let safe_stem = if !rendered.is_empty() {
+        rendered.as_str()
+    } else if !fallback_stem.is_empty() {
+        fallback_stem.as_str()
+    } else {
+        "Unknown"
+    };
+    let safe_ext = sanitize_extension(ext, default_ext);
+    let leaf = format!("{safe_stem}.{safe_ext}");
+    ensure_contained_path(library_root, dir.join(&leaf), &leaf)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MusicNamingConfig {
+    pub rename_tracks: bool,
+    pub replace_illegal_characters: bool,
+    pub colon_replacement_format: ColonReplacementFormat,
+    #[serde(default)]
+    pub custom_colon_replacement_format: String,
+    pub artist_folder_format: String,
+    pub album_folder_format: String,
+    pub track_format: String,
+    pub multi_disc_track_format: String,
+}
+
+impl Default for MusicNamingConfig {
+    fn default() -> Self {
+        Self {
+            rename_tracks: true,
+            replace_illegal_characters: true,
+            colon_replacement_format: ColonReplacementFormat::Smart,
+            custom_colon_replacement_format: String::new(),
+            artist_folder_format: "{Artist Name}".into(),
+            album_folder_format: "{Album Title} ({Release Year})".into(),
+            track_format: "{track:00} - {Track Title}".into(),
+            multi_disc_track_format: "{medium:00}-{track:00} - {Track Title}".into(),
+        }
+    }
+}
+
+impl MusicNamingConfig {
+    pub const TOKENS: &'static [&'static str] = &[
+        "{Artist Name}",
+        "{Artist CleanName}",
+        "{Album Title}",
+        "{Release Year}",
+        "{medium:00}",
+        "{track:00}",
+        "{Track Title}",
+        "{Quality Title}",
+    ];
+
+    pub fn from_json_lossy(val: &Value) -> Result<Self, String> {
+        let obj = val
+            .as_object()
+            .ok_or_else(|| "music naming config JSON must be an object".to_string())?;
+        let def = Self::default();
+        Ok(Self {
+            rename_tracks: json_bool_any(
+                obj,
+                &["rename_tracks", "renameTracks"],
+                def.rename_tracks,
+            ),
+            replace_illegal_characters: json_bool_any(
+                obj,
+                &["replace_illegal_characters", "replaceIllegalCharacters"],
+                def.replace_illegal_characters,
+            ),
+            colon_replacement_format: json_colon_mode(obj, def.colon_replacement_format),
+            custom_colon_replacement_format: json_str_allow_empty(
+                obj,
+                &[
+                    "custom_colon_replacement_format",
+                    "customColonReplacementFormat",
+                ],
+                &def.custom_colon_replacement_format,
+            ),
+            artist_folder_format: json_str_nonempty(
+                obj,
+                &["artist_folder_format", "artistFolderFormat"],
+                &def.artist_folder_format,
+            ),
+            album_folder_format: json_str_nonempty(
+                obj,
+                &["album_folder_format", "albumFolderFormat"],
+                &def.album_folder_format,
+            ),
+            track_format: json_str_nonempty(
+                obj,
+                &["track_format", "trackFormat"],
+                &def.track_format,
+            ),
+            multi_disc_track_format: json_str_nonempty(
+                obj,
+                &["multi_disc_track_format", "multiDiscTrackFormat"],
+                &def.multi_disc_track_format,
+            ),
+        })
+    }
+
+    pub fn preview_sample(&self) -> Value {
+        let root = Path::new("/media/music");
+        let single = build_music_track_path(
+            root,
+            self,
+            &MusicRenameContext {
+                artist_name: "Radiohead".into(),
+                album_title: "OK Computer".into(),
+                release_year: Some(1997),
+                medium_number: 1,
+                medium_count: 1,
+                track_number: 2,
+                track_title: "Paranoid Android".into(),
+                quality_title: "FLAC 24bit".into(),
+                original_filename: "02.Paranoid.Android.flac".into(),
+            },
+            "flac",
+        );
+        let multi = build_music_track_path(
+            root,
+            self,
+            &MusicRenameContext {
+                artist_name: "Pink Floyd".into(),
+                album_title: "The Wall".into(),
+                release_year: Some(1979),
+                medium_number: 2,
+                medium_count: 2,
+                track_number: 1,
+                track_title: "Hey You".into(),
+                quality_title: "FLAC".into(),
+                original_filename: "2-01.Hey.You.flac".into(),
+            },
+            "flac",
+        );
+        json!({
+            "kind": "music",
+            "track": single.to_string_lossy(),
+            "multi_disc_track": multi.to_string_lossy(),
+        })
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct MusicRenameContext {
+    pub artist_name: String,
+    pub album_title: String,
+    pub release_year: Option<u16>,
+    pub medium_number: i32,
+    pub medium_count: i32,
+    pub track_number: i32,
+    pub track_title: String,
+    pub quality_title: String,
+    pub original_filename: String,
+}
+
+pub fn build_music_track_path(
+    library_root: &Path,
+    cfg: &MusicNamingConfig,
+    ctx: &MusicRenameContext,
+    ext: &str,
+) -> PathBuf {
+    let mut tokens = HashMap::new();
+    tokens.insert("Artist Name", ctx.artist_name.clone());
+    tokens.insert("Artist CleanName", clean_alpha(&ctx.artist_name));
+    tokens.insert("Album Title", ctx.album_title.clone());
+    tokens.insert(
+        "Release Year",
+        ctx.release_year.map(|y| y.to_string()).unwrap_or_default(),
+    );
+    tokens.insert("medium", ctx.medium_number.max(1).to_string());
+    tokens.insert("track", ctx.track_number.max(1).to_string());
+    tokens.insert("Track Title", ctx.track_title.clone());
+    tokens.insert("Quality Title", ctx.quality_title.clone());
+    let file_tmpl = if ctx.medium_count > 1 {
+        &cfg.multi_disc_track_format
+    } else {
+        &cfg.track_format
+    };
+    build_contained_media_path(ContainedMediaPathInput {
+        library_root,
+        folder_templates: &[&cfg.artist_folder_format, &cfg.album_folder_format],
+        file_template: file_tmpl,
+        rename: cfg.rename_tracks,
+        replace_illegal: cfg.replace_illegal_characters,
+        colon_mode: cfg.colon_replacement_format,
+        custom_colon: &cfg.custom_colon_replacement_format,
+        tokens: &tokens,
+        original_filename: &ctx.original_filename,
+        ext,
+        default_ext: "flac",
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BookNamingConfig {
+    pub rename_books: bool,
+    pub replace_illegal_characters: bool,
+    pub colon_replacement_format: ColonReplacementFormat,
+    #[serde(default)]
+    pub custom_colon_replacement_format: String,
+    pub author_folder_format: String,
+    pub book_folder_format: String,
+    pub file_format: String,
+}
+
+impl Default for BookNamingConfig {
+    fn default() -> Self {
+        Self {
+            rename_books: true,
+            replace_illegal_characters: true,
+            colon_replacement_format: ColonReplacementFormat::Smart,
+            custom_colon_replacement_format: String::new(),
+            author_folder_format: "{Author Name}".into(),
+            book_folder_format: "{Book Series} - {Book Title} ({Release Year})".into(),
+            file_format: "{Book Title} - {Author Name}".into(),
+        }
+    }
+}
+
+impl BookNamingConfig {
+    pub const TOKENS: &'static [&'static str] = &[
+        "{Author Name}",
+        "{Book Series}",
+        "{Book Title}",
+        "{Release Year}",
+        "{ISBN}",
+        "{Format}",
+    ];
+
+    pub fn from_json_lossy(val: &Value) -> Result<Self, String> {
+        let obj = val
+            .as_object()
+            .ok_or_else(|| "book naming config JSON must be an object".to_string())?;
+        let def = Self::default();
+        Ok(Self {
+            rename_books: json_bool_any(obj, &["rename_books", "renameBooks"], def.rename_books),
+            replace_illegal_characters: json_bool_any(
+                obj,
+                &["replace_illegal_characters", "replaceIllegalCharacters"],
+                def.replace_illegal_characters,
+            ),
+            colon_replacement_format: json_colon_mode(obj, def.colon_replacement_format),
+            custom_colon_replacement_format: json_str_allow_empty(
+                obj,
+                &[
+                    "custom_colon_replacement_format",
+                    "customColonReplacementFormat",
+                ],
+                &def.custom_colon_replacement_format,
+            ),
+            author_folder_format: json_str_nonempty(
+                obj,
+                &["author_folder_format", "authorFolderFormat"],
+                &def.author_folder_format,
+            ),
+            book_folder_format: json_str_nonempty(
+                obj,
+                &["book_folder_format", "bookFolderFormat"],
+                &def.book_folder_format,
+            ),
+            file_format: json_str_nonempty(obj, &["file_format", "fileFormat"], &def.file_format),
+        })
+    }
+
+    pub fn preview_sample(&self) -> Value {
+        let path = build_book_path(
+            Path::new("/media/books"),
+            self,
+            &BookRenameContext {
+                author_name: "Frank Herbert".into(),
+                book_series: Some("Dune Chronicles".into()),
+                book_title: "Dune: Messiah".into(),
+                release_year: Some(1969),
+                isbn: Some("9780441172696".into()),
+                format: "EPUB".into(),
+                original_filename: "Dune.Messiah.epub".into(),
+            },
+            "epub",
+        );
+        json!({ "kind": "book", "book": path.to_string_lossy() })
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct BookRenameContext {
+    pub author_name: String,
+    pub book_series: Option<String>,
+    pub book_title: String,
+    pub release_year: Option<u16>,
+    pub isbn: Option<String>,
+    pub format: String,
+    pub original_filename: String,
+}
+
+pub fn build_book_path(
+    library_root: &Path,
+    cfg: &BookNamingConfig,
+    ctx: &BookRenameContext,
+    ext: &str,
+) -> PathBuf {
+    let mut tokens = HashMap::new();
+    tokens.insert("Author Name", ctx.author_name.clone());
+    tokens.insert("Book Series", ctx.book_series.clone().unwrap_or_default());
+    tokens.insert("Book Title", ctx.book_title.clone());
+    tokens.insert(
+        "Release Year",
+        ctx.release_year.map(|y| y.to_string()).unwrap_or_default(),
+    );
+    tokens.insert("ISBN", ctx.isbn.clone().unwrap_or_default());
+    tokens.insert("Format", ctx.format.clone());
+    build_contained_media_path(ContainedMediaPathInput {
+        library_root,
+        folder_templates: &[&cfg.author_folder_format, &cfg.book_folder_format],
+        file_template: &cfg.file_format,
+        rename: cfg.rename_books,
+        replace_illegal: cfg.replace_illegal_characters,
+        colon_mode: cfg.colon_replacement_format,
+        custom_colon: &cfg.custom_colon_replacement_format,
+        tokens: &tokens,
+        original_filename: &ctx.original_filename,
+        ext,
+        default_ext: "epub",
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudiobookNamingConfig {
+    pub rename_audiobooks: bool,
+    pub replace_illegal_characters: bool,
+    pub colon_replacement_format: ColonReplacementFormat,
+    #[serde(default)]
+    pub custom_colon_replacement_format: String,
+    pub author_folder_format: String,
+    pub book_folder_format: String,
+    pub file_format: String,
+}
+
+impl Default for AudiobookNamingConfig {
+    fn default() -> Self {
+        Self {
+            rename_audiobooks: true,
+            replace_illegal_characters: true,
+            colon_replacement_format: ColonReplacementFormat::Smart,
+            custom_colon_replacement_format: String::new(),
+            author_folder_format: "{Author Name}".into(),
+            book_folder_format: "{Book Title} ({Release Year}) {Narrator}".into(),
+            file_format: "{Book Title} ({Release Year}) - {Narrator} - Part {part:00}".into(),
+        }
+    }
+}
+
+impl AudiobookNamingConfig {
+    pub const TOKENS: &'static [&'static str] = &[
+        "{Author Name}",
+        "{Book Series}",
+        "{Book Title}",
+        "{Release Year}",
+        "{Narrator}",
+        "{part:00}",
+        "{Format}",
+    ];
+
+    pub fn from_json_lossy(val: &Value) -> Result<Self, String> {
+        let obj = val
+            .as_object()
+            .ok_or_else(|| "audiobook naming config JSON must be an object".to_string())?;
+        let def = Self::default();
+        Ok(Self {
+            rename_audiobooks: json_bool_any(
+                obj,
+                &["rename_audiobooks", "renameAudiobooks"],
+                def.rename_audiobooks,
+            ),
+            replace_illegal_characters: json_bool_any(
+                obj,
+                &["replace_illegal_characters", "replaceIllegalCharacters"],
+                def.replace_illegal_characters,
+            ),
+            colon_replacement_format: json_colon_mode(obj, def.colon_replacement_format),
+            custom_colon_replacement_format: json_str_allow_empty(
+                obj,
+                &[
+                    "custom_colon_replacement_format",
+                    "customColonReplacementFormat",
+                ],
+                &def.custom_colon_replacement_format,
+            ),
+            author_folder_format: json_str_nonempty(
+                obj,
+                &["author_folder_format", "authorFolderFormat"],
+                &def.author_folder_format,
+            ),
+            book_folder_format: json_str_nonempty(
+                obj,
+                &["book_folder_format", "bookFolderFormat"],
+                &def.book_folder_format,
+            ),
+            file_format: json_str_nonempty(obj, &["file_format", "fileFormat"], &def.file_format),
+        })
+    }
+
+    pub fn preview_sample(&self) -> Value {
+        let path = build_audiobook_path(
+            Path::new("/media/audiobooks"),
+            self,
+            &AudiobookRenameContext {
+                author_name: "Andy Weir".into(),
+                book_series: None,
+                book_title: "Project Hail Mary".into(),
+                release_year: Some(2021),
+                narrator: Some("Ray Porter".into()),
+                part_number: 1,
+                format: "M4B".into(),
+                original_filename: "Project.Hail.Mary.m4b".into(),
+            },
+            "m4b",
+        );
+        json!({ "kind": "audiobook", "audiobook": path.to_string_lossy() })
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AudiobookRenameContext {
+    pub author_name: String,
+    pub book_series: Option<String>,
+    pub book_title: String,
+    pub release_year: Option<u16>,
+    pub narrator: Option<String>,
+    pub part_number: i32,
+    pub format: String,
+    pub original_filename: String,
+}
+
+pub fn build_audiobook_path(
+    library_root: &Path,
+    cfg: &AudiobookNamingConfig,
+    ctx: &AudiobookRenameContext,
+    ext: &str,
+) -> PathBuf {
+    let mut tokens = HashMap::new();
+    tokens.insert("Author Name", ctx.author_name.clone());
+    tokens.insert("Book Series", ctx.book_series.clone().unwrap_or_default());
+    tokens.insert("Book Title", ctx.book_title.clone());
+    tokens.insert(
+        "Release Year",
+        ctx.release_year.map(|y| y.to_string()).unwrap_or_default(),
+    );
+    tokens.insert("Narrator", ctx.narrator.clone().unwrap_or_default());
+    tokens.insert("part", ctx.part_number.max(1).to_string());
+    tokens.insert("Format", ctx.format.clone());
+    build_contained_media_path(ContainedMediaPathInput {
+        library_root,
+        folder_templates: &[&cfg.author_folder_format, &cfg.book_folder_format],
+        file_template: &cfg.file_format,
+        rename: cfg.rename_audiobooks,
+        replace_illegal: cfg.replace_illegal_characters,
+        colon_mode: cfg.colon_replacement_format,
+        custom_colon: &cfg.custom_colon_replacement_format,
+        tokens: &tokens,
+        original_filename: &ctx.original_filename,
+        ext,
+        default_ext: "m4b",
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IllustratedNamingConfig {
+    pub rename_issues: bool,
+    pub replace_illegal_characters: bool,
+    pub colon_replacement_format: ColonReplacementFormat,
+    #[serde(default)]
+    pub custom_colon_replacement_format: String,
+    pub series_folder_format: String,
+    pub volume_folder_format: String,
+    pub issue_format: String,
+}
+
+impl Default for IllustratedNamingConfig {
+    fn default() -> Self {
+        Self::default_comic()
+    }
+}
+
+impl IllustratedNamingConfig {
+    pub const COMIC_TOKENS: &'static [&'static str] = &[
+        "{Series Title}",
+        "{Series Year}",
+        "{volume:00}",
+        "{issue:000}",
+        "{Issue Title}",
+        "{Release Year}",
+    ];
+    pub const MANGA_TOKENS: &'static [&'static str] = &[
+        "{Series Title}",
+        "{Series Year}",
+        "{volume:00}",
+        "{chapter:000}",
+        "{Chapter Title}",
+        "{Release Year}",
+    ];
+
+    pub fn default_comic() -> Self {
+        Self {
+            rename_issues: true,
+            replace_illegal_characters: true,
+            colon_replacement_format: ColonReplacementFormat::Smart,
+            custom_colon_replacement_format: String::new(),
+            series_folder_format: "{Series Title} ({Series Year})".into(),
+            volume_folder_format: "Volume {volume:00}".into(),
+            issue_format: "{Series Title} #{issue:000} ({Release Year})".into(),
+        }
+    }
+
+    pub fn default_manga() -> Self {
+        Self {
+            rename_issues: true,
+            replace_illegal_characters: true,
+            colon_replacement_format: ColonReplacementFormat::Smart,
+            custom_colon_replacement_format: String::new(),
+            series_folder_format: "{Series Title}".into(),
+            volume_folder_format: "Volume {volume:00}".into(),
+            issue_format: "{Series Title} v{volume:00} c{chapter:000}".into(),
+        }
+    }
+
+    pub fn from_json_lossy(val: &Value, is_manga: bool) -> Result<Self, String> {
+        let obj = val
+            .as_object()
+            .ok_or_else(|| "illustrated naming config JSON must be an object".to_string())?;
+        let def = if is_manga {
+            Self::default_manga()
+        } else {
+            Self::default_comic()
+        };
+        Ok(Self {
+            rename_issues: json_bool_any(
+                obj,
+                &["rename_issues", "renameIssues"],
+                def.rename_issues,
+            ),
+            replace_illegal_characters: json_bool_any(
+                obj,
+                &["replace_illegal_characters", "replaceIllegalCharacters"],
+                def.replace_illegal_characters,
+            ),
+            colon_replacement_format: json_colon_mode(obj, def.colon_replacement_format),
+            custom_colon_replacement_format: json_str_allow_empty(
+                obj,
+                &[
+                    "custom_colon_replacement_format",
+                    "customColonReplacementFormat",
+                ],
+                &def.custom_colon_replacement_format,
+            ),
+            series_folder_format: json_str_nonempty(
+                obj,
+                &["series_folder_format", "seriesFolderFormat"],
+                &def.series_folder_format,
+            ),
+            volume_folder_format: json_str_allow_empty(
+                obj,
+                &["volume_folder_format", "volumeFolderFormat"],
+                &def.volume_folder_format,
+            ),
+            issue_format: json_str_nonempty(
+                obj,
+                &["issue_format", "issueFormat", "chapter_format"],
+                &def.issue_format,
+            ),
+        })
+    }
+
+    pub fn preview_sample(&self, is_manga: bool) -> Value {
+        if is_manga {
+            let path = build_illustrated_path(
+                Path::new("/media/manga"),
+                self,
+                &IllustratedRenameContext {
+                    series_title: "Dungeon Meshi".into(),
+                    series_year: Some(2014),
+                    volume_number: 1,
+                    issue_number: 1,
+                    title: Some("Hot Pot".into()),
+                    release_year: Some(2014),
+                    original_filename: "Dungeon.Meshi.v01.c001.cbz".into(),
+                },
+                "cbz",
+            );
+            json!({ "kind": "manga", "chapter": path.to_string_lossy() })
+        } else {
+            let path = build_illustrated_path(
+                Path::new("/media/comics"),
+                self,
+                &IllustratedRenameContext {
+                    series_title: "Saga".into(),
+                    series_year: Some(2012),
+                    volume_number: 1,
+                    issue_number: 1,
+                    title: Some("Chapter One".into()),
+                    release_year: Some(2012),
+                    original_filename: "Saga.001.2012.cbz".into(),
+                },
+                "cbz",
+            );
+            json!({ "kind": "comic", "issue": path.to_string_lossy() })
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct IllustratedRenameContext {
+    pub series_title: String,
+    pub series_year: Option<u16>,
+    pub volume_number: i32,
+    pub issue_number: i32,
+    pub title: Option<String>,
+    pub release_year: Option<u16>,
+    pub original_filename: String,
+}
+
+pub fn build_illustrated_path(
+    library_root: &Path,
+    cfg: &IllustratedNamingConfig,
+    ctx: &IllustratedRenameContext,
+    ext: &str,
+) -> PathBuf {
+    let mut tokens = HashMap::new();
+    tokens.insert("Series Title", ctx.series_title.clone());
+    tokens.insert(
+        "Series Year",
+        ctx.series_year.map(|y| y.to_string()).unwrap_or_default(),
+    );
+    tokens.insert("volume", ctx.volume_number.max(0).to_string());
+    tokens.insert("issue", ctx.issue_number.max(0).to_string());
+    tokens.insert("chapter", ctx.issue_number.max(0).to_string());
+    tokens.insert("Issue Title", ctx.title.clone().unwrap_or_default());
+    tokens.insert("Chapter Title", ctx.title.clone().unwrap_or_default());
+    tokens.insert(
+        "Release Year",
+        ctx.release_year.map(|y| y.to_string()).unwrap_or_default(),
+    );
+    build_contained_media_path(ContainedMediaPathInput {
+        library_root,
+        folder_templates: &[&cfg.series_folder_format, &cfg.volume_folder_format],
+        file_template: &cfg.issue_format,
+        rename: cfg.rename_issues,
+        replace_illegal: cfg.replace_illegal_characters,
+        colon_mode: cfg.colon_replacement_format,
+        custom_colon: &cfg.custom_colon_replacement_format,
+        tokens: &tokens,
+        original_filename: &ctx.original_filename,
+        ext,
+        default_ext: "cbz",
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FeedNamingConfig {
+    pub rename_entries: bool,
+    pub replace_illegal_characters: bool,
+    pub colon_replacement_format: ColonReplacementFormat,
+    #[serde(default)]
+    pub custom_colon_replacement_format: String,
+    pub channel_folder_format: String,
+    pub entry_format: String,
+}
+
+impl Default for FeedNamingConfig {
+    fn default() -> Self {
+        Self {
+            rename_entries: true,
+            replace_illegal_characters: true,
+            colon_replacement_format: ColonReplacementFormat::Smart,
+            custom_colon_replacement_format: String::new(),
+            channel_folder_format: "{Channel Name}".into(),
+            entry_format: "{Upload Date} - {Entry Title} [{Entry Id}]".into(),
+        }
+    }
+}
+
+impl FeedNamingConfig {
+    pub const TOKENS: &'static [&'static str] = &[
+        "{Channel Name}",
+        "{Upload Date}",
+        "{Entry Title}",
+        "{Entry Id}",
+        "{Quality Title}",
+    ];
+
+    pub fn from_json_lossy(val: &Value) -> Result<Self, String> {
+        let obj = val
+            .as_object()
+            .ok_or_else(|| "feed naming config JSON must be an object".to_string())?;
+        let def = Self::default();
+        Ok(Self {
+            rename_entries: json_bool_any(
+                obj,
+                &["rename_entries", "renameEntries"],
+                def.rename_entries,
+            ),
+            replace_illegal_characters: json_bool_any(
+                obj,
+                &["replace_illegal_characters", "replaceIllegalCharacters"],
+                def.replace_illegal_characters,
+            ),
+            colon_replacement_format: json_colon_mode(obj, def.colon_replacement_format),
+            custom_colon_replacement_format: json_str_allow_empty(
+                obj,
+                &[
+                    "custom_colon_replacement_format",
+                    "customColonReplacementFormat",
+                ],
+                &def.custom_colon_replacement_format,
+            ),
+            channel_folder_format: json_str_nonempty(
+                obj,
+                &["channel_folder_format", "channelFolderFormat"],
+                &def.channel_folder_format,
+            ),
+            entry_format: json_str_nonempty(
+                obj,
+                &["entry_format", "entryFormat"],
+                &def.entry_format,
+            ),
+        })
+    }
+
+    pub fn preview_sample(&self) -> Value {
+        let path = build_feed_entry_path(
+            Path::new("/media/feeds"),
+            self,
+            &FeedRenameContext {
+                channel_name: "Veritasium".into(),
+                upload_date: "2026-04-12".into(),
+                entry_title: "How Quantum Error Correction Works".into(),
+                entry_id: "abc123XYZ".into(),
+                quality_title: "1080p".into(),
+                original_filename: "abc123XYZ.mkv".into(),
+            },
+            "mkv",
+        );
+        json!({ "kind": "channel_feed", "entry": path.to_string_lossy() })
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct FeedRenameContext {
+    pub channel_name: String,
+    pub upload_date: String,
+    pub entry_title: String,
+    pub entry_id: String,
+    pub quality_title: String,
+    pub original_filename: String,
+}
+
+pub fn build_feed_entry_path(
+    library_root: &Path,
+    cfg: &FeedNamingConfig,
+    ctx: &FeedRenameContext,
+    ext: &str,
+) -> PathBuf {
+    let mut tokens = HashMap::new();
+    tokens.insert("Channel Name", ctx.channel_name.clone());
+    tokens.insert("Upload Date", ctx.upload_date.clone());
+    tokens.insert("Entry Title", ctx.entry_title.clone());
+    tokens.insert("Entry Id", ctx.entry_id.clone());
+    tokens.insert("Quality Title", ctx.quality_title.clone());
+    build_contained_media_path(ContainedMediaPathInput {
+        library_root,
+        folder_templates: &[&cfg.channel_folder_format],
+        file_template: &cfg.entry_format,
+        rename: cfg.rename_entries,
+        replace_illegal: cfg.replace_illegal_characters,
+        colon_mode: cfg.colon_replacement_format,
+        custom_colon: &cfg.custom_colon_replacement_format,
+        tokens: &tokens,
+        original_filename: &ctx.original_filename,
+        ext,
+        default_ext: "mkv",
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1801,5 +2759,131 @@ mod tests {
         assert!(!sp
             .components()
             .any(|c| matches!(c, std::path::Component::ParentDir)));
+    }
+
+    #[test]
+    fn all_eight_media_kinds_have_capabilities_defaults_roundtrip_and_no_arr_brand_leak() {
+        let expected_kinds = [
+            "tv",
+            "movie",
+            "music",
+            "book",
+            "audiobook",
+            "comic",
+            "manga",
+            "channel_feed",
+        ];
+        assert_eq!(MEDIA_KIND_CAPABILITIES.len(), 8);
+        for k in expected_kinds {
+            let cap = media_kind_capability(k).expect("capability present");
+            assert_eq!(cap.kind, k);
+            assert!(!cap.label.to_ascii_lowercase().contains("radarr"));
+            assert!(!cap.label.to_ascii_lowercase().contains("sonarr"));
+            assert!(!cap.naming_heading.to_ascii_lowercase().contains("radarr"));
+            assert!(!cap.naming_heading.to_ascii_lowercase().contains("sonarr"));
+            assert!(cap.supported_tabs.contains(&"naming"));
+        }
+
+        // Round-trip & sample preview for TV + Movie + all 6 non-video kinds
+        let tv_prev = SonarrNamingConfig::default().preview_sample();
+        assert!(tv_prev["standard"].as_str().unwrap().contains("Severance"));
+
+        let mv_prev = RadarrNamingConfig::default().preview_sample();
+        assert!(mv_prev["movie"].as_str().unwrap().contains("Dune"));
+
+        let music_def = MusicNamingConfig::default();
+        let music_rt =
+            MusicNamingConfig::from_json_lossy(&serde_json::to_value(&music_def).unwrap()).unwrap();
+        assert_eq!(music_rt, music_def);
+        let music_prev = music_rt.preview_sample();
+        assert!(music_prev["track"]
+            .as_str()
+            .unwrap()
+            .contains("Radiohead/OK Computer (1997)/02 - Paranoid Android.flac"));
+        assert!(music_prev["multi_disc_track"]
+            .as_str()
+            .unwrap()
+            .contains("02-01 - Hey You.flac"));
+
+        let book_def = BookNamingConfig::default();
+        let book_rt =
+            BookNamingConfig::from_json_lossy(&serde_json::to_value(&book_def).unwrap()).unwrap();
+        assert_eq!(book_rt, book_def);
+        assert!(book_rt.preview_sample()["book"]
+            .as_str()
+            .unwrap()
+            .ends_with(".epub"));
+
+        let ab_def = AudiobookNamingConfig::default();
+        let ab_rt = AudiobookNamingConfig::from_json_lossy(&serde_json::to_value(&ab_def).unwrap())
+            .unwrap();
+        assert_eq!(ab_rt, ab_def);
+        let ab_prev = ab_rt.preview_sample();
+        assert!(ab_prev["audiobook"]
+            .as_str()
+            .unwrap()
+            .contains("Ray Porter"));
+        assert!(ab_prev["audiobook"].as_str().unwrap().ends_with(".m4b"));
+
+        let comic_def = IllustratedNamingConfig::default_comic();
+        let comic_rt = IllustratedNamingConfig::from_json_lossy(
+            &serde_json::to_value(&comic_def).unwrap(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(comic_rt, comic_def);
+        assert!(comic_rt.preview_sample(false)["issue"]
+            .as_str()
+            .unwrap()
+            .contains("Saga #001 (2012).cbz"));
+
+        let manga_def = IllustratedNamingConfig::default_manga();
+        let manga_rt = IllustratedNamingConfig::from_json_lossy(
+            &serde_json::to_value(&manga_def).unwrap(),
+            true,
+        )
+        .unwrap();
+        assert_eq!(manga_rt, manga_def);
+        assert!(manga_rt.preview_sample(true)["chapter"]
+            .as_str()
+            .unwrap()
+            .contains("Dungeon Meshi v01 c001.cbz"));
+
+        let feed_def = FeedNamingConfig::default();
+        let feed_rt =
+            FeedNamingConfig::from_json_lossy(&serde_json::to_value(&feed_def).unwrap()).unwrap();
+        assert_eq!(feed_rt, feed_def);
+        assert!(feed_rt.preview_sample()["entry"]
+            .as_str()
+            .unwrap()
+            .contains(
+                "Veritasium/2026-04-12 - How Quantum Error Correction Works [abc123XYZ].mkv"
+            ));
+
+        // Lossy parser rejects non-objects and replaces blank format strings with defaults
+        assert!(MusicNamingConfig::from_json_lossy(&json!("bad")).is_err());
+        let music_empty =
+            MusicNamingConfig::from_json_lossy(&json!({ "trackFormat": "  " })).unwrap();
+        assert_eq!(music_empty.track_format, music_def.track_format);
+
+        // Traversal defense holds for non-video kinds even with replace_illegal_characters = false
+        let evil_book = build_book_path(
+            Path::new("/media/books"),
+            &BookNamingConfig {
+                replace_illegal_characters: false,
+                ..Default::default()
+            },
+            &BookRenameContext {
+                author_name: "../../etc".into(),
+                book_title: "a\0b/passwd".into(),
+                ..Default::default()
+            },
+            "../../sh",
+        );
+        assert!(evil_book.starts_with(Path::new("/media/books")));
+        assert!(!evil_book
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir)));
+        assert!(!evil_book.to_string_lossy().chars().any(char::is_control));
     }
 }

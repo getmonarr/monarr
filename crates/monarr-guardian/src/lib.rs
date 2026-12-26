@@ -21,7 +21,7 @@ pub use cleanuperr::{
 pub use monarr_core::TransferSafetyAssessment;
 pub use orphans::{
     scan_orphans_with_context, OrphanCandidate, OrphanCleanReport, OrphanManager,
-    OrphanPurgeReport, OrphanScanReport, MAX_ORPHAN_REPORT_ROWS,
+    OrphanPurgeFileEntry, OrphanPurgeReport, OrphanScanReport, MAX_ORPHAN_REPORT_ROWS,
 };
 pub use share_limits::{
     compute_safety_verdict, evaluate_share_limit_for_transfer,
@@ -35,7 +35,7 @@ pub use store::nas_tv_nohl_cleanup_preset;
 pub use store::{
     builtin_tracker_presets, AutomationAction, AutomationMatcher, AutomationRuleRecord,
     CleanuperrAuditRecord, GuardianRuleSet, GuardianStore, OrphanRecycleRecord,
-    ProtectedInodeContext, ShareLimitRuleRecord, TrackerRuleRecord,
+    ProtectedInodeContext, ShareLimitRuleRecord, TrackerRuleRecord, ORPHAN_IGNORED_PATHS_KEY,
 };
 pub use tagging::{
     is_transfer_linked, plan_transfer_tags_and_category, remove_transfer_with_verified_cleanup,
@@ -168,6 +168,7 @@ pub struct GuardianEngine {
     active_reader_check: Arc<StdRwLock<Option<ActiveReaderCheck>>>,
     scheduled_write_gate: Arc<StdRwLock<Option<Arc<dyn monarr_core::ScheduledWriteGate>>>>,
     review_store: monarr_core::ReviewReceiptStore,
+    purge_review_store: monarr_core::ReviewReceiptStore,
     hydrate_timeout: Duration,
 }
 
@@ -206,6 +207,7 @@ impl GuardianEngine {
             active_reader_check: Arc::new(StdRwLock::new(None)),
             scheduled_write_gate: Arc::new(StdRwLock::new(None)),
             review_store: monarr_core::ReviewReceiptStore::default(),
+            purge_review_store: monarr_core::ReviewReceiptStore::default(),
             hydrate_timeout: Duration::from_secs(30),
         }
     }
@@ -2354,6 +2356,42 @@ impl GuardianEngine {
         self.orphan_manager()
             .purge_expired_recycle(&cfg, &policy, dry_run_override)
             .await
+    }
+
+    pub async fn purge_staged_orphans_reviewed(
+        &self,
+        ids: Option<&[String]>,
+        dry_run: bool,
+        principal: &str,
+        review_digest: Option<&str>,
+        policy_digest: Option<&str>,
+    ) -> Result<OrphanPurgeReport> {
+        let cfg = self.config();
+        let policy = self.mutation_policy();
+        self.orphan_manager()
+            .with_purge_review_scope(self.purge_review_store.clone(), principal)
+            .purge_staged_orphans_reviewed(
+                &cfg,
+                &policy,
+                ids,
+                dry_run,
+                principal,
+                review_digest,
+                policy_digest,
+            )
+            .await
+    }
+
+    pub async fn list_ignored_orphan_paths(&self) -> Result<Vec<String>> {
+        self.orphan_manager().list_ignored_paths().await
+    }
+
+    pub async fn ignore_orphan_path(&self, raw: &str) -> Result<Vec<String>> {
+        self.orphan_manager().ignore_orphan_path(raw).await
+    }
+
+    pub async fn unignore_orphan_path(&self, raw: &str) -> Result<Vec<String>> {
+        self.orphan_manager().unignore_orphan_path(raw).await
     }
 
     pub async fn restore_orphan(&self, id: &str) -> Result<OrphanRecycleRecord> {

@@ -501,6 +501,8 @@ impl MonarrRuntime {
         let mut attempts = std::collections::HashMap::new();
         #[cfg(feature = "guardian")]
         let mut empty_detach = None;
+        #[cfg(feature = "guardian")]
+        let mut incomplete_paused_hashes = std::collections::HashSet::new();
         let mut legacy_hnr_hashes = std::collections::HashSet::new();
         let mut mixed_binding_hashes = std::collections::HashSet::new();
         for raw in hashes {
@@ -696,6 +698,18 @@ impl MonarrRuntime {
                     .await
                     .ok_or_else(|| MonarrError::Policy("transfer owner unavailable".into()))?;
                 #[cfg(feature = "guardian")]
+                if matches!(
+                    policy,
+                    DeletePolicy::TorrentOnly | DeletePolicy::SafeHardlink
+                ) && !tr.instance_id.trim().is_empty()
+                    && !mixed_binding_hashes.contains(&key)
+                    && tr.state == monarr_core::TransferState::Paused
+                    && monarr_guardian::share_limits::is_never_completed_download(&tr)
+                    && monarr_guardian::is_hnr_satisfied_with_rules(&tr, &g_cfg, &g_rules, now)
+                {
+                    incomplete_paused_hashes.insert(key.clone());
+                }
+                #[cfg(feature = "guardian")]
                 if policy == DeletePolicy::TorrentOnly
                     && hashes.len() == 1
                     && !tr.instance_id.trim().is_empty()
@@ -728,6 +742,7 @@ impl MonarrRuntime {
                         .and_then(|a| i64::try_from(a.generation).ok());
                     ctx.delete_policy = Some(policy);
                     ctx.confirmed_never_started = empty_detach.as_ref() == Some(&key);
+                    ctx.confirmed_incomplete_paused = incomplete_paused_hashes.contains(&key);
                     ctx.legacy_hnr_protected = legacy_hnr_hashes.contains(&key);
                     ctx.guardian_enabled = guardian_enabled();
                     ctx.guardian_healthy = guardian_healthy;

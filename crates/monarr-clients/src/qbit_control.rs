@@ -964,7 +964,7 @@ impl QbittorrentBackend {
             && matches!(hash.len(), 40 | 64)
             && hash.bytes().all(|b| b.is_ascii_hexdigit())
             && row.state == TransferState::Paused
-            && row.client_state.as_deref() == Some("stoppedDL")
+            && matches!(row.client_state.as_deref(), Some("stoppedDL" | "pausedDL"))
             && row.force_start == Some(false)
             && row.has_metadata == Some(true)
             && row.is_private
@@ -5172,8 +5172,15 @@ mod tests {
         *responses.lock().unwrap() = waited;
         assert!(qb.confirmed_never_started(&expected).await.unwrap());
 
+        // qBit v4 reports "pausedDL" and qBit v5 reports "stoppedDL"; both must be accepted.
+        let mut paused_v4 = fixture.clone();
+        *paused_v4.pointer_mut("/info/0/state").unwrap() = json!("pausedDL");
+        *responses.lock().unwrap() = paused_v4;
+        let expected_v4 = qb.current_tag_inventory(HASH).await.unwrap();
+        assert!(qb.confirmed_never_started(&expected_v4).await.unwrap());
+        *responses.lock().unwrap() = fixture.clone();
+
         for (field, change) in [
-            ("/info/0/state", json!("pausedDL")),
             ("/info/0/state", json!("stalledDL")),
             ("/info/0/force_start", json!(true)),
             ("/info/0/added_on", json!(1001)),

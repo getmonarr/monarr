@@ -266,6 +266,46 @@ pub(crate) fn extract_api_error_message(status: u16, parsed: &Value, raw_text: &
     collapsed.chars().take(200).collect()
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PreviewErrorKind {
+    PolicyProtected,
+    TransportUnknown,
+}
+
+/// Classifies preview errors into deterministic policy/protection blocks versus
+/// unknown transport or backend failures.
+#[inline(never)]
+pub fn classify_preview_error(err: &str) -> PreviewErrorKind {
+    let low = err.trim().to_ascii_lowercase();
+    if low.is_empty() {
+        return PreviewErrorKind::TransportUnknown;
+    }
+    const PATTERNS: &[&str] = &[
+        "http 403",
+        "policy violation",
+        "hnr obligation",
+        "hit-and-run",
+        "bonus-point",
+        "bonus point",
+        "pause this incomplete transfer",
+        "protected tag",
+        "protected category",
+        "lock_dry_run",
+        "lock_runtime_mutations",
+        "dry_run is locked",
+        "mutations are locked",
+        "delete policy",
+        "destructive delete disallowed",
+        "staging is locked",
+        "purge is locked",
+    ];
+    if PATTERNS.iter().any(|p| low.contains(p)) {
+        PreviewErrorKind::PolicyProtected
+    } else {
+        PreviewErrorKind::TransportUnknown
+    }
+}
+
 #[inline]
 fn is_state_changing_method(method: &str) -> bool {
     method.eq_ignore_ascii_case("POST")
@@ -560,6 +600,91 @@ pub async fn api_patch(path: &str, body: Value) -> Result<Value, ApiError> {
 
 pub async fn api_put(path: &str, body: Value) -> Result<Value, ApiError> {
     api_req("PUT", path, Some(body)).await
+}
+
+#[inline(never)]
+pub fn sort_order_idx(
+    len: usize,
+    cmp: &mut dyn FnMut(usize, usize) -> std::cmp::Ordering,
+) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..len).collect();
+    if len < 2 {
+        return order;
+    }
+    let mut buf = vec![0usize; len];
+    let mut width = 1usize;
+    while width < len {
+        let mut lo = 0;
+        while lo < len {
+            let mid = (lo + width).min(len);
+            let hi = (mid + width).min(len);
+            let (mut i, mut j, mut k) = (lo, mid, lo);
+            while i < mid && j < hi {
+                if cmp(order[i], order[j]) != std::cmp::Ordering::Greater {
+                    buf[k] = order[i];
+                    i += 1;
+                } else {
+                    buf[k] = order[j];
+                    j += 1;
+                }
+                k += 1;
+            }
+            while i < mid {
+                buf[k] = order[i];
+                i += 1;
+                k += 1;
+            }
+            while j < hi {
+                buf[k] = order[j];
+                j += 1;
+                k += 1;
+            }
+            lo = hi;
+        }
+        std::mem::swap(&mut order, &mut buf);
+        width *= 2;
+    }
+    order
+}
+
+#[inline(never)]
+pub fn apply_order_swaps(order: &[usize], swap: &mut dyn FnMut(usize, usize)) {
+    let len = order.len();
+    if len < 2 {
+        return;
+    }
+    let mut at: Vec<usize> = (0..len).collect();
+    let mut loc: Vec<usize> = (0..len).collect();
+    for (dst, &want) in order.iter().enumerate() {
+        let cur = loc[want];
+        if cur != dst {
+            swap(dst, cur);
+            let displaced = at[dst];
+            at[dst] = want;
+            loc[want] = dst;
+            at[cur] = displaced;
+            loc[displaced] = cur;
+        }
+    }
+}
+
+#[inline]
+pub fn sort_slice<T: Ord>(s: &mut [T]) {
+    let order = sort_order_idx(s.len(), &mut |a, b| s[a].cmp(&s[b]));
+    apply_order_swaps(&order, &mut |a, b| s.swap(a, b));
+}
+
+#[inline]
+pub fn sort_slice_by<T>(s: &mut [T], mut cmp: impl FnMut(&T, &T) -> std::cmp::Ordering) {
+    let order = sort_order_idx(s.len(), &mut |a, b| cmp(&s[a], &s[b]));
+    apply_order_swaps(&order, &mut |a, b| s.swap(a, b));
+}
+
+#[inline]
+pub fn sort_slice_by_key<T, K: Ord>(s: &mut [T], mut key: impl FnMut(&T) -> K) {
+    let keys: Vec<K> = s.iter().map(&mut key).collect();
+    let order = sort_order_idx(s.len(), &mut |a, b| keys[a].cmp(&keys[b]));
+    apply_order_swaps(&order, &mut |a, b| s.swap(a, b));
 }
 
 #[inline(never)]
@@ -3072,5 +3197,61 @@ mod api_ws_tests {
             opaque_json,
         );
         assert_eq!(json_msg, "Request failed (HTTP 500)");
+    }
+
+    #[test]
+    fn classify_preview_error_distinguishes_policy_from_transport() {
+        use super::{classify_preview_error, PreviewErrorKind};
+        for msg in [
+            "HTTP 403: forbidden",
+            "protocol/policy violation: HnR obligation active",
+            "Removal blocked by the tracker's bonus-point retention rule.",
+            "Pause this incomplete transfer before removing it so Monarr can verify partial files safely.",
+            "Removal blocked by a protected tag or category.",
+            "orphan staging is locked by lock_dry_run",
+            "orphan purge is locked by lock_runtime_mutations",
+            "destructive delete disallowed for media kind Movie",
+        ] {
+            assert_eq!(
+                classify_preview_error(msg),
+                PreviewErrorKind::PolicyProtected,
+                "{msg}"
+            );
+        }
+        for msg in [
+            "",
+            "HTTP 502: Bad Gateway",
+            "network error: Failed to fetch",
+            "timeout waiting for backend",
+            "offline",
+        ] {
+            assert_eq!(
+                classify_preview_error(msg),
+                PreviewErrorKind::TransportUnknown,
+                "{msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn sort_slice_helpers_are_stable_and_match_std() {
+        let mut empty: Vec<i32> = vec![];
+        super::sort_slice(&mut empty);
+        assert!(empty.is_empty());
+
+        let mut single = vec![42];
+        super::sort_slice(&mut single);
+        assert_eq!(single, vec![42]);
+
+        let mut pairs = vec![(2, 'a'), (1, 'b'), (2, 'c'), (0, 'd'), (1, 'e'), (2, 'f')];
+        super::sort_slice_by_key(&mut pairs, |&(k, _)| k);
+        assert_eq!(
+            pairs,
+            vec![(0, 'd'), (1, 'b'), (1, 'e'), (2, 'a'), (2, 'c'), (2, 'f')]
+        );
+
+        let mut nums = vec![5, 3, 8, 1, 4, 2, 7, 6];
+        super::sort_slice_by(&mut nums, |a, b| b.cmp(a));
+        assert_eq!(nums, vec![8, 7, 6, 5, 4, 3, 2, 1]);
     }
 }

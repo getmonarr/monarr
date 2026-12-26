@@ -39,6 +39,8 @@ pub(crate) const MONARR_UI_WASM_GZ: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/monarr_ui_bg.wasm.gz"));
 pub(crate) const MONARR_ADMIN_WASM_GZ: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/monarr_admin.wasm.gz"));
+pub(crate) const MONARR_SETTINGS_WASM_GZ: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/monarr_settings.wasm.gz"));
 pub(crate) const MONARR_BOOT_JS_GZ: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/monarr_boot.js.gz"));
 const PLAYER_JS_GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/player.js.gz"));

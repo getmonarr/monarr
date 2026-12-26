@@ -117,7 +117,10 @@ fn view_path(symbol: &str) -> Option<String> {
 /// the name of an identical admin closure. Splitting those leaves null table
 /// entries on cold links. Only defer substantial view bodies. Use the final
 /// binary lengths, as the optimizer can fold a large source view into a shim.
-pub(super) fn admin_functions<'a>(bytes: &[u8], symbols: &'a str) -> Result<Vec<&'a str>> {
+pub(super) fn admin_and_settings_functions<'a>(
+    bytes: &[u8],
+    symbols: &'a str,
+) -> Result<(Vec<&'a str>, Vec<&'a str>)> {
     let mut module = Reader(bytes);
     if module.take(8)? != b"\0asm\x01\0\0\0" {
         return Err("invalid WebAssembly module");
@@ -140,7 +143,8 @@ pub(super) fn admin_functions<'a>(bytes: &[u8], symbols: &'a str) -> Result<Vec<
                 payload.take(size)?;
                 sizes.push(size);
             }
-            let mut names = Vec::new();
+            let mut admin_names = Vec::new();
+            let mut settings_names = Vec::new();
             for line in symbols.lines() {
                 let (index, name) = line.split_once(':').ok_or("invalid symbol map")?;
                 let index: usize = index.parse().map_err(|_| "invalid function index")?;
@@ -156,21 +160,26 @@ pub(super) fn admin_functions<'a>(bytes: &[u8], symbols: &'a str) -> Result<Vec<
                 let mut parts = view.split("::");
                 let module = parts.next();
                 let item = parts.next();
-                // Tier 2: allow non-closure helpers >= 512 B in strictly admin-private
-                // modules gated by main.rs (wasm-split shims direct calls cleanly).
-                let is_admin_module = matches!(
+                let is_settings_module = matches!(
                     module,
                     Some(
-                        "ops"
-                            | "library"
-                            | "schedule"
-                            | "livetv"
-                            | "settings_profiles"
+                        "settings_profiles"
                             | "settings_indexers"
                             | "settings_system"
                             | "transition"
                     )
                 );
+                let is_settings_closure = is_closure
+                    && (module == Some("settings")
+                        || (module == Some("settings_setup") && item == Some("setup_workspace")));
+                if is_settings_module || is_settings_closure {
+                    settings_names.push(name);
+                    continue;
+                }
+                // Tier 2: allow non-closure helpers >= 512 B in strictly admin-private
+                // modules gated by main.rs (wasm-split shims direct calls cleanly).
+                let is_admin_module =
+                    matches!(module, Some("ops" | "library" | "schedule" | "livetv"));
                 // Pipeline waits for the admin module. Defer queue and admin
                 // subviews with it, keeping activity_nav, inspection::*, and
                 // its small preview helpers available to requester and library
@@ -180,18 +189,15 @@ pub(super) fn admin_functions<'a>(bytes: &[u8], symbols: &'a str) -> Result<Vec<
                         item,
                         Some("activity_nav" | "inspection" | "transfer_ep" | "norm_pct")
                     );
-                // Tier 1: qbit_drawers (only used by pipeline/settings_setup),
-                // settings, and settings_setup::setup_workspace are already
-                // gated by main.rs; keep settings_setup shell helpers primary.
-                let is_tier1_closure = is_closure
-                    && (matches!(module, Some("qbit_drawers" | "settings"))
-                        || (module == Some("settings_setup") && item == Some("setup_workspace")));
-                if is_admin_module || is_pipeline_admin || is_tier1_closure {
-                    names.push(name);
+                // Tier 1: qbit_drawers (only used by pipeline/settings_setup)
+                // is already gated by main.rs; keep shell helpers primary.
+                let is_admin_closure = is_closure && module == Some("qbit_drawers");
+                if is_admin_module || is_pipeline_admin || is_admin_closure {
+                    admin_names.push(name);
                 }
             }
-            return (!names.is_empty())
-                .then_some(names)
+            return (!admin_names.is_empty() && !settings_names.is_empty())
+                .then_some((admin_names, settings_names))
                 .ok_or("no on-demand views found");
         }
     }
@@ -796,8 +802,18 @@ mod tests {
             for i in 0..small {
                 map += &format!("{}:{}\n", i + 1, symbol(i));
             }
+            let (admin, settings) = admin_and_settings_functions(&module, &map).unwrap();
+            let mut combined = admin.clone();
+            combined.extend(&settings);
             let expected: Vec<_> = (0..small).filter(|&i| views[i].2).map(symbol).collect();
-            assert_eq!(admin_functions(&module, &map).unwrap(), expected);
+            for name in &expected {
+                assert!(combined.contains(name), "missing deferred symbol {name}");
+            }
+            assert_eq!(combined.len(), expected.len());
+            assert!(settings.contains(&symbol(0)));
+            assert!(settings.contains(&symbol(1)));
+            assert!(admin.contains(&symbol(2)));
+            assert!(admin.contains(&symbol(3)));
         }
     }
 

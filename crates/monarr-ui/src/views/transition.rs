@@ -158,9 +158,10 @@ fn refresh_tx_state(ctx: TxCtx, app: Option<AppState>) {
             match res {
                 Ok(v) => apply_status_snapshot(ctx, v),
                 Err(e) => {
-                    let _ = ctx
-                        .action_err
-                        .try_set(Some(format!("Failed to load transition status: {e}")));
+                    let _ = ctx.action_err.try_set(Some(crate::api::fmt_pre(
+                        "Failed to load transition status: ",
+                        &e,
+                    )));
                 }
             }
         }),
@@ -178,9 +179,10 @@ fn refresh_tx_state(ctx: TxCtx, app: Option<AppState>) {
                     let _ = ctx.live_cfg.try_set(cfg);
                 }
                 Err(e) => {
-                    let _ = ctx
-                        .action_err
-                        .try_set(Some(format!("Failed to load live config: {e}")));
+                    let _ = ctx.action_err.try_set(Some(crate::api::fmt_pre(
+                        "Failed to load live config: ",
+                        &e,
+                    )));
                 }
             }
         }),
@@ -1766,7 +1768,7 @@ fn step_topology_shadow(ctx: TxCtx, app: AppState) -> AnyView {
                             btn_aria_boxed(
                                 if on { "chip active" } else { "chip" },
                                 lbl,
-                                format!("{} module {id}", if on { "Disable" } else { "Enable" }),
+                                crate::api::sbuf!(if on { "Disable" } else { "Enable" }, " module ", id),
                                 tip,
                                 dis,
                                 Box::new(move || {
@@ -1778,18 +1780,18 @@ fn step_topology_shadow(ctx: TxCtx, app: AppState) -> AnyView {
                                         let blast = if deps.is_empty() {
                                             "No running dependent modules reported; disabling stops this module immediately.".to_string()
                                         } else {
-                                            format!("Dependent modules that may be interrupted: {}.", deps.join(", "))
+                                            crate::api::fmt_wrap("Dependent modules that may be interrupted: ", &deps.join(", "), ".")
                                         };
                                         app.danger_confirm.set(Some(crate::state::DangerConfirmReq {
-                                            title: format!("Disable module {m}?"),
-                                            subtitle: format!("Runtime module: {m}"),
+                                            title: crate::api::fmt_wrap("Disable module ", &m, "?"),
+                                            subtitle: crate::api::fmt_pre("Runtime module: ", &m),
                                             blast_summary: blast,
                                             confirm_label: "Disable Module".to_string(),
                                             ack_label: Some("I understand disabling stops this live module.".to_string()),
                                             endpoint: crate::api::fmt_wrap("/api/v1/modules/", &(url_encode(&m)), "/toggle"),
                                             method: "POST".to_string(),
                                             payload: json!({ "enabled": false }),
-                                            on_done_msg: format!("Module {m} disabled"),
+                                            on_done_msg: crate::api::fmt_wrap("Module ", &m, " disabled"),
                                         }));
                                         return;
                                     }
@@ -1806,7 +1808,7 @@ fn step_topology_shadow(ctx: TxCtx, app: AppState) -> AnyView {
                                                     app.toast("ok", crate::api::fmt_wrap("Module ", &(m), " updated"));
                                                 }
                                                 Err(e) => {
-                                                    app.toast("danger", format!("Toggle module failed: {e}"));
+                                                    app.toast("danger", crate::api::fmt_pre("Toggle module failed: ", &e));
                                                 }
                                             }
                                         }),
@@ -2062,7 +2064,10 @@ fn step_secrets_parity(ctx: TxCtx, app: AppState) -> AnyView {
                         Box::new(move |parity_res| {
                             let _ = ctx.busy.try_set(false);
                             if let Err(e) = parity_res {
-                                let msg = format!("Secrets sealed, but parity refresh failed: {e}");
+                                let msg = crate::api::fmt_pre(
+                                    "Secrets sealed, but parity refresh failed: ",
+                                    &e,
+                                );
                                 let _ = ctx.action_err.try_set(Some(msg.clone()));
                                 app.toast("warn", msg);
                             }

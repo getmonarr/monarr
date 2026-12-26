@@ -1087,8 +1087,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let wasm = dist.join("monarr_ui_bg.wasm");
     if globe == "--split-functions" {
         let symbols = fs::read_to_string(dist.join("symbols"))?;
-        let names = monarr_wasm::admin_functions(&fs::read(wasm)?, &symbols)?;
-        fs::write(dist.join("admin-functions"), names.join("\n") + "\n")?;
+        let (admin_names, settings_names) =
+            monarr_wasm::admin_and_settings_functions(&fs::read(wasm)?, &symbols)?;
+        fs::write(dist.join("admin-functions"), admin_names.join("\n") + "\n")?;
+        fs::write(
+            dist.join("settings-functions"),
+            settings_names.join("\n") + "\n",
+        )?;
         return Ok(());
     }
     let globe = mangle_globe(&parse(&fs::read_to_string(globe)?, true)?)?;

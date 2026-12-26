@@ -1782,7 +1782,7 @@ fn rules_tab(
     let tracker_keys = Memo::new(move |_| {
         rules_val.with(|raw| {
             let mut list = split_rule_groups(raw).0;
-            list.sort_by(|a, b| {
+            crate::api::sort_slice_by(&mut list, |a, b| {
                 (!b_field(a, &["enabled"]), i_field(a, &["priority"]))
                     .cmp(&(!b_field(b, &["enabled"]), i_field(b, &["priority"])))
                     .then_with(|| {
@@ -3055,6 +3055,62 @@ fn rules_tab(
     crate::components::dom::el4("stack", tracker_card, share_card, auto_card, raw_disclosure)
 }
 
+fn is_monarr_internal_orphan_path(path: &str) -> bool {
+    path.contains(".monarr-recovery-") || path.contains(".reseed-protected-")
+}
+
+struct OrphanPathSpec {
+    ep: &'static str,
+    lbl: &'static str,
+    busy_lbl: &'static str,
+    ok_msg: &'static str,
+    err_pre: &'static str,
+}
+
+#[inline(never)]
+fn orphan_path_btn(
+    app: AppState,
+    busy_path: RwSignal<Option<String>>,
+    selected_orphans: Option<RwSignal<BTreeSet<String>>>,
+    oid: String,
+    path: String,
+    spec: OrphanPathSpec,
+) -> AnyView {
+    let p_cmp = path.clone();
+    d::btn_busy_lbl(
+        "btn xs",
+        spec.lbl,
+        spec.busy_lbl,
+        Box::new(move || busy_path.get().as_deref() == Some(p_cmp.as_str())),
+        Box::new(move || {
+            let p = path.clone();
+            let id_rm = oid.clone();
+            busy_path.set(Some(p.clone()));
+            spawn_req_res(
+                "POST",
+                spec.ep.into(),
+                Some(json!({ "path": p })),
+                Box::new(move |res| {
+                    let _ = busy_path.try_set(None);
+                    match res {
+                        Ok(_) => {
+                            if let Some(sel) = selected_orphans {
+                                let _ = sel.try_update(|s| {
+                                    s.remove(&id_rm);
+                                });
+                            }
+                            app.toast("ok", spec.ok_msg);
+                            app.trigger_refresh();
+                        }
+                        Err(e) => app.toast("danger", crate::api::fmt_pre(spec.err_pre, &e)),
+                    }
+                }),
+            );
+        }),
+    )
+}
+
+#[inline(never)]
 fn orphans_tab(
     app: AppState,
     audit: RwSignal<Value>,
@@ -3064,6 +3120,8 @@ fn orphans_tab(
     orphan_dry_purge_out: RwSignal<Option<Value>>,
 ) -> AnyView {
     let restoring_id = crate::components::dom::sig_opt_str();
+    let selected_orphans = crate::components::dom::sig_set_str();
+    let busy_path = crate::components::dom::sig_opt_str();
     let purging_dry = d::sig_bool(false);
     let show_history = d::sig_bool(false);
 
@@ -3087,57 +3145,98 @@ fn orphans_tab(
         }
     });
 
-    let head = crate::components::dom::el2("card-head", crate::components::dom::el2("", crate::components::dom::el2("flex wrap", crate::components::dom::div_s("card-title", "Orphans & .RecycleBin Staging"), reclaim_badge), crate::components::dom::div_s("card-sub", "Review unlinked files before moving them to .RecycleBin. Permanent deletion is disabled.")), crate::components::dom::el2("ops-action-bar", d::btn_busy_lbl(
-                        "btn sm primary",
-                        "Scan Orphans",
-                        "Scanning...",
-                        Box::new(move || orphan_scanning.get()),
-                        Box::new(move || {
-                            spawn_req_cb(
-                                app,
-                                "POST",
-                                "/api/v1/guardian/orphans/scan".to_string(),
-                                Some(json!({})),
-                                Some(orphan_scanning),
-                                "Orphan scan failed",
-                                Box::new(move |v| {
-                                    let aborted = b_field(&v, &["aborted"]);
-                                    let found = i_field(&v, &["total_candidates", "found"]).max(0);
-                                    let _ = orphan_scan_report.try_set(Some(v));
-                                    if aborted {
-                                        app.toast(
-                                            "warn",
-                                            "Orphan scan aborted safely (fail-closed guard)",
-                                        );
-                                    } else {
-                                        app.toast(
-                                            "ok",
-                                            crate::api::fmt_wrap("Orphan scan complete: ", &(found), " candidate(s)"),
-                                        );
-                                    }
-                                    app.trigger_refresh();
-                                }),
-                            );
+    let head = crate::components::dom::el2(
+        "card-head",
+        crate::components::dom::el2(
+            "",
+            crate::components::dom::el2(
+                "flex wrap",
+                crate::components::dom::div_s("card-title", "Orphans & .RecycleBin Staging"),
+                reclaim_badge,
+            ),
+            crate::components::dom::div_s(
+                "card-sub",
+                "Review unlinked files to ignore, move to .RecycleBin, or permanently delete staged copies via 2-phase confirmation.",
+            ),
+        ),
+        crate::components::dom::el2(
+            "ops-action-bar",
+            d::btn_busy_lbl(
+                "btn sm primary",
+                "Scan Orphans",
+                "Scanning...",
+                Box::new(move || orphan_scanning.get()),
+                Box::new(move || {
+                    spawn_req_cb(
+                        app,
+                        "POST",
+                        "/api/v1/guardian/orphans/scan".to_string(),
+                        Some(json!({})),
+                        Some(orphan_scanning),
+                        "Orphan scan failed",
+                        Box::new(move |v| {
+                            let aborted = b_field(&v, &["aborted"]);
+                            let found = i_field(&v, &["total_candidates", "found"]).max(0);
+                            let _ = orphan_scan_report.try_set(Some(v));
+                            if aborted {
+                                app.toast(
+                                    "warn",
+                                    "Orphan scan aborted safely (fail-closed guard)",
+                                );
+                            } else {
+                                app.toast(
+                                    "ok",
+                                    crate::api::fmt_wrap(
+                                        "Orphan scan complete: ",
+                                        &(found),
+                                        " candidate(s)",
+                                    ),
+                                );
+                            }
+                            app.trigger_refresh();
                         }),
-                    ), d::btn_busy_lbl(
-                        "btn sm",
-                        "Check Expired Files",
-                        "Checking...",
-                        Box::new(move || purging_dry.get()),
-                        Box::new(move || {
-                            spawn_req_cb(
-                                app,
-                                "POST",
-                                "/api/v1/guardian/orphans/purge".to_string(),
-                                Some(json!({ "dry_run": true })),
-                                Some(purging_dry),
-                                "Could not check expired files",
-                                Box::new(move |v| {
-                                    let _ = orphan_dry_purge_out.try_set(Some(v));
-                                }),
-                            );
+                    );
+                }),
+            ),
+            d::btn_busy_lbl(
+                "btn sm",
+                "Check Expired Files",
+                "Checking...",
+                Box::new(move || purging_dry.get()),
+                Box::new(move || {
+                    spawn_req_cb(
+                        app,
+                        "POST",
+                        "/api/v1/guardian/orphans/purge".to_string(),
+                        Some(json!({ "dry_run": true })),
+                        Some(purging_dry),
+                        "Could not check expired files",
+                        Box::new(move |v| {
+                            let _ = orphan_dry_purge_out.try_set(Some(v));
                         }),
-                    )));
+                    );
+                }),
+            ),
+        ),
+    );
+
+    let lock_banner = d::dyn_v_boxed(Box::new(move || {
+        let raw = orphans_val.get();
+        let reason = s_field(&raw, &["manual_lock_reason"]);
+        if reason.is_empty() {
+            return d::empty();
+        }
+        d::el_role(
+            "banner warn",
+            "status",
+            String::new(),
+            false,
+            vec![d::span_t(
+                "",
+                crate::api::fmt_pre("Staging and permanent deletion locked by: ", reason),
+            )],
+        )
+    }));
 
     // Scan Report Callout
     let scan_callout = d::dyn_v_boxed(Box::new(move || {
@@ -3200,15 +3299,21 @@ fn orphans_tab(
         let Some(rep) = orphan_dry_purge_out.get() else {
             return d::empty();
         };
-        let expired = arr_field(&rep, &["skipped"]).len();
+        let ready = arr_field(&rep, &["files"]).len();
+        let skipped = arr_field(&rep, &["skipped"]).len();
+        let bytes = i_field(&rep, &["total_bytes"]).max(0) as u64;
         crate::components::dom::el2(
             "ops-callout info",
             d::span_t(
                 "f-260",
-                crate::api::fmt_wrap(
-                    "Expired files kept for recovery (this check found ",
-                    &expired,
-                    ").",
+                crate::api::sbuf!(
+                    "Preview: ",
+                    ready,
+                    " staged file(s) (",
+                    fmt_bytes(bytes),
+                    ") eligible · ",
+                    skipped,
+                    " skipped."
                 ),
             ),
             d::btn_icon("btn xs ghost", IconKind::Close, 13, "Dismiss", move || {
@@ -3220,6 +3325,11 @@ fn orphans_tab(
     let body = d::dyn_v_boxed(Box::new(move || {
         let raw = orphans_val.get();
         let items = arr_field(&raw, &["items", "orphans"]).to_vec();
+        let ignored_paths: Vec<String> = arr_field(&raw, &["ignored_paths"])
+            .iter()
+            .filter_map(Value::as_str)
+            .map(ToString::to_string)
+            .collect();
         let audit_snap = audit.get();
         let audit_orphan_paths = arr_field(&audit_snap, &["orphan_files"]).to_vec();
 
@@ -3234,14 +3344,63 @@ fn orphans_tab(
             }
         }
 
-        // Detected Orphans Table
+        // Detected Orphans Table with checkboxes + batch stage + Ignore
         let det_len = detected.len();
+        let det_ids: Vec<String> = detected
+            .iter()
+            .map(|o| s_field(o, &["id"]).to_string())
+            .filter(|id| !id.is_empty())
+            .collect();
+        let det_ids_set: BTreeSet<String> = det_ids.iter().cloned().collect();
+        let det_ids_chk = det_ids.clone();
+        let det_ids_tgl = det_ids.clone();
+        let det_ids_stage = det_ids_set.clone();
+
+        let stage_sel_btn = d::btn_dyn(
+            || "btn sm primary",
+            move || selected_orphans.with(|s| s.iter().all(|id| !det_ids_set.contains(id))),
+            move || {
+                let n = selected_orphans
+                    .with(|s| s.iter().filter(|id| det_ids_stage.contains(*id)).count());
+                crate::api::fmt_wrap("Stage Selected (", &n, ")")
+            },
+            move || {
+                let ids: Vec<String> = selected_orphans
+                    .get_untracked()
+                    .into_iter()
+                    .filter(|id| det_ids.contains(id))
+                    .collect();
+                if ids.is_empty() {
+                    return;
+                }
+                let n = ids.len();
+                app.danger_confirm.set(Some(DangerConfirmReq {
+                    title: crate::api::fmt_wrap("Move ", &n, " orphan file(s) to .RecycleBin?"),
+                    subtitle: crate::api::fmt_suf(&n, " selected file(s)"),
+                    blast_summary: "Guardian will verify each selected file before moving it. You can restore staged files from .RecycleBin.".into(),
+                    confirm_label: "Stage selected".into(),
+                    ack_label: None,
+                    endpoint: "/api/v1/guardian/orphans/stage".into(),
+                    method: "POST".into(),
+                    payload: json!({ "ids": ids, "dry_run": false }),
+                    on_done_msg: "Selected files staged in .RecycleBin".into(),
+                }));
+            },
+        );
+
         let detected_body = if detected.is_empty() {
             if !audit_orphan_paths.is_empty() {
-                crate::components::dom::el1("ops-callout info", d::span_t(
+                crate::components::dom::el1(
+                    "ops-callout info",
+                    d::span_t(
                         "",
-                        crate::api::fmt_wrap("Audit noted ", &(audit_orphan_paths.len()), " unlinked file(s) in download roots. Click Scan Orphans above to inspect inodes and enable staging."),
-                    ))
+                        crate::api::fmt_wrap(
+                            "Audit noted ",
+                            &(audit_orphan_paths.len()),
+                            " unlinked file(s) in download roots. Click Scan Orphans above to inspect inodes and enable staging.",
+                        ),
+                    ),
+                )
             } else {
                 d::empty_state(
                     "No detected orphan files",
@@ -3249,16 +3408,64 @@ fn orphans_tab(
                 )
             }
         } else {
+            let select_all_chk = d::checkbox_aria(
+                "Select all detected orphans".to_string(),
+                Box::new(move || {
+                    !det_ids_chk.is_empty()
+                        && selected_orphans.with(|s| det_ids_chk.iter().all(|id| s.contains(id)))
+                }),
+                Box::new(move |on| {
+                    let list = det_ids_tgl.clone();
+                    selected_orphans.update(|s| {
+                        for id in list {
+                            if on {
+                                s.insert(id);
+                            } else {
+                                s.remove(&id);
+                            }
+                        }
+                    });
+                }),
+            );
             let rows: Vec<AnyView> = detected
                 .into_iter()
                 .map(|o| {
                     let id = s_field(&o, &["id"]).to_string();
+                    let id_chk = id.clone();
+                    let id_set = id.clone();
+                    let id_ign = id.clone();
+                    let id_stage = id.clone();
                     let path = s_field(&o, &["original_path", "path"]).to_string();
+                    let path_ign = path.clone();
+                    let internal = is_monarr_internal_orphan_path(&path);
                     let sz = fmt_bytes(i_field(&o, &["size_bytes", "size"]).max(0) as u64);
                     let nlink = i_field(&o, &["nlink_at_scan", "nlink"]).max(1);
                     let seen = s_field(&o, &["first_seen_at", "modified_at", "updated_at"]);
+                    let row_chk = d::checkbox_aria(
+                        crate::api::fmt_pre("Select ", &path),
+                        Box::new(move || selected_orphans.with(|s| s.contains(&id_chk))),
+                        Box::new(move |on| {
+                            selected_orphans.update(|s| {
+                                if on {
+                                    s.insert(id_set.clone());
+                                } else {
+                                    s.remove(&id_set);
+                                }
+                            });
+                        }),
+                    );
+                    let path_cell = if internal {
+                        d::el2(
+                            "flex wrap g-4",
+                            d::span_kids("mono", vec![d::sensitive(path)]),
+                            d::status_badge("info", "Monarr internal".into()),
+                        )
+                    } else {
+                        d::span_kids("mono", vec![d::sensitive(path)])
+                    };
                     d::tr_cells(vec![
-                        d::td_v("mono", d::sensitive(path)),
+                        d::td_v("guard-pick", row_chk),
+                        d::td_v("", path_cell),
                         d::td_t("mono", sz),
                         d::td_t(
                             "mono",
@@ -3272,34 +3479,52 @@ fn orphans_tab(
                         d::td_v("", time_cell(seen)),
                         d::td_v(
                             "",
-                            d::btn(
-                                "btn xs warning",
-                                "Review staging",
-                                Box::new(move || {
-                                    app.danger_confirm.set(Some(DangerConfirmReq {
-                                        title: "Move this file to .RecycleBin?".into(),
-                                        subtitle: crate::api::fmt_pre("Orphan ID ", &id),
-                                        blast_summary: "Guardian will check this file again before moving it. You can restore it from .RecycleBin.".into(),
-                                        confirm_label: "Stage file".into(),
-                                        ack_label: None,
-                                        endpoint: "/api/v1/guardian/orphans/stage".into(),
-                                        method: "POST".into(),
-                                        payload: json!({ "ids": [id.clone()], "dry_run": false }),
-                                        on_done_msg: "File staged in .RecycleBin".into(),
-                                    }));
-                                }),
+                            d::el2(
+                                "flex wrap g-4",
+                                d::btn(
+                                    "btn xs warning",
+                                    "Review staging",
+                                    Box::new(move || {
+                                        app.danger_confirm.set(Some(DangerConfirmReq {
+                                            title: "Move this file to .RecycleBin?".into(),
+                                            subtitle: crate::api::fmt_pre("Orphan ID ", &id_stage),
+                                            blast_summary: "Guardian will check this file again before moving it. You can restore it from .RecycleBin.".into(),
+                                            confirm_label: "Stage file".into(),
+                                            ack_label: None,
+                                            endpoint: "/api/v1/guardian/orphans/stage".into(),
+                                            method: "POST".into(),
+                                            payload: json!({ "ids": [id_stage.clone()], "dry_run": false }),
+                                            on_done_msg: "File staged in .RecycleBin".into(),
+                                        }));
+                                    }),
+                                ),
+                                orphan_path_btn(
+                                    app,
+                                    busy_path,
+                                    Some(selected_orphans),
+                                    id_ign,
+                                    path_ign,
+                                    OrphanPathSpec {
+                                        ep: "/api/v1/guardian/orphans/ignore",
+                                        lbl: "Ignore",
+                                        busy_lbl: "Ignoring...",
+                                        ok_msg: "Orphan path ignored",
+                                        err_pre: "Ignore failed: ",
+                                    },
+                                ),
                             ),
                         ),
                     ])
                 })
                 .collect();
-            d::table_wrap(
-                &[
-                    "Original Path",
-                    "Size",
-                    "Disk Links",
-                    "First Seen",
-                    "Action",
+            d::table_custom(
+                vec![
+                    d::th_cell("guard-pick", "", select_all_chk),
+                    d::th_cell("", "", d::text("Original Path")),
+                    d::th_cell("", "", d::text("Size")),
+                    d::th_cell("", "", d::text("Disk Links")),
+                    d::th_cell("", "", d::text("First Seen")),
+                    d::th_cell("", "", d::text("Action")),
                 ],
                 "scroll-md",
                 rows,
@@ -3310,24 +3535,90 @@ fn orphans_tab(
             "subbox stack",
             crate::components::dom::el2(
                 "row",
-                d::strong_cls(
-                    "fs-sm",
-                    crate::api::fmt_wrap("Detected Orphan Files (", &(det_len), ")"),
+                d::el2(
+                    "stack g-2 mw-0 f-1",
+                    d::strong_cls(
+                        "fs-sm",
+                        crate::api::fmt_wrap("Detected Orphan Files (", &(det_len), ")"),
+                    ),
+                    crate::components::dom::span_s(
+                        "field-hint",
+                        "Files on disk unreferenced by transfers, library, or cross-seeds",
+                    ),
                 ),
-                crate::components::dom::span_s(
-                    "field-hint",
-                    "Files on disk unreferenced by transfers, library, or cross-seeds",
-                ),
+                stage_sel_btn,
             ),
             detected_body,
         );
 
-        // Staged .RecycleBin Table
+        // Collapsible Ignored paths drawer
+        let ign_len = ignored_paths.len();
+        let ignored_body = if ignored_paths.is_empty() {
+            d::span_t("field-hint", "No ignored paths.".into())
+        } else {
+            let rows: Vec<AnyView> = ignored_paths
+                .into_iter()
+                .map(|p| {
+                    let p_un = p.clone();
+                    d::tr_cells(vec![
+                        d::td_v("mono", d::sensitive(p)),
+                        d::td_v(
+                            "",
+                            orphan_path_btn(
+                                app,
+                                busy_path,
+                                None,
+                                String::new(),
+                                p_un,
+                                OrphanPathSpec {
+                                    ep: "/api/v1/guardian/orphans/unignore",
+                                    lbl: "Unignore",
+                                    busy_lbl: "Removing...",
+                                    ok_msg: "Path removed from ignore list",
+                                    err_pre: "Unignore failed: ",
+                                },
+                            ),
+                        ),
+                    ])
+                })
+                .collect();
+            d::table_wrap(&["Ignored Path", "Action"], "scroll-sm", rows)
+        };
+        let ignored_drawer = d::details_box(
+            "work-disclosure",
+            "",
+            d::text_s(crate::api::fmt_wrap("Ignored paths (", &ign_len, ")")),
+            vec![ignored_body],
+        );
+
+        // Staged .RecycleBin Table with per-row Delete Permanently + Empty .RecycleBin (N)
         let stg_len = staged.len();
+        let empty_bin_btn = d::btn_dyn(
+            || "btn sm danger",
+            move || stg_len == 0,
+            move || crate::api::fmt_wrap("Empty .RecycleBin (", &stg_len, ")"),
+            move || {
+                if stg_len == 0 {
+                    return;
+                }
+                app.danger_confirm.set(Some(DangerConfirmReq {
+                    title: crate::api::fmt_wrap("Empty .RecycleBin (", &stg_len, " file(s))?"),
+                    subtitle: "Permanent deletion of all staged orphan copies".into(),
+                    blast_summary: "Each staged file and its receipt will be re-verified and permanently deleted. This cannot be undone.".into(),
+                    confirm_label: "Delete all permanently".into(),
+                    ack_label: Some("I understand this permanently deletes all staged .RecycleBin files and cannot be undone.".into()),
+                    endpoint: "/api/v1/guardian/orphans/purge".into(),
+                    method: "POST".into(),
+                    payload: json!({ "dry_run": false }),
+                    on_done_msg: ".RecycleBin emptied".into(),
+                }));
+            },
+        );
+
         let staged_body = if staged.is_empty() {
             d::empty_state(
                 "No files staged in .RecycleBin",
-                "Staged files remain available for restoration after their retention period.",
+                "Staged files remain available until restored or permanently deleted.",
             )
         } else {
             let rows: Vec<AnyView> = staged
@@ -3335,7 +3626,8 @@ fn orphans_tab(
                 .map(|o| {
                     let id = s_field(&o, &["id"]).to_string();
                     let id_act = id.clone();
-                    let id_cmp = id;
+                    let id_cmp = id.clone();
+                    let id_del = id;
                     let orig = s_field(&o, &["original_path"]).to_string();
                     let stg = s_field(&o, &["staged_path"]).to_string();
                     let sz = fmt_bytes(i_field(&o, &["size_bytes", "size"]).max(0) as u64);
@@ -3356,42 +3648,62 @@ fn orphans_tab(
                         d::td_v("", time_cell(purge_after)),
                         d::td_v(
                             "",
-                            d::btn_busy_lbl(
-                                "btn xs primary",
-                                "Restore",
-                                "Restoring...",
-                                Box::new(move || {
-                                    restoring_id.get().as_deref() == Some(id_cmp.as_str())
-                                }),
-                                Box::new(move || {
-                                    let oid = id_act.clone();
-                                    restoring_id.set(Some(oid.clone()));
-                                    spawn_req_res(
-                                        "POST",
-                                        crate::api::fmt_wrap(
-                                            "/api/v1/guardian/orphans/",
-                                            &(url_encode(&oid)),
-                                            "/restore",
-                                        ),
-                                        Some(json!({})),
-                                        Box::new(move |res| {
-                                            let _ = restoring_id.try_set(None);
-                                            match res {
-                                                Ok(_) => {
-                                                    app.toast(
-                                                        "ok",
-                                                        "Orphan restored to original path",
-                                                    );
-                                                    app.trigger_refresh();
+                            d::el2(
+                                "flex wrap g-4",
+                                d::btn_busy_lbl(
+                                    "btn xs primary",
+                                    "Restore",
+                                    "Restoring...",
+                                    Box::new(move || {
+                                        restoring_id.get().as_deref() == Some(id_cmp.as_str())
+                                    }),
+                                    Box::new(move || {
+                                        let oid = id_act.clone();
+                                        restoring_id.set(Some(oid.clone()));
+                                        spawn_req_res(
+                                            "POST",
+                                            crate::api::fmt_wrap(
+                                                "/api/v1/guardian/orphans/",
+                                                &(url_encode(&oid)),
+                                                "/restore",
+                                            ),
+                                            Some(json!({})),
+                                            Box::new(move |res| {
+                                                let _ = restoring_id.try_set(None);
+                                                match res {
+                                                    Ok(_) => {
+                                                        app.toast(
+                                                            "ok",
+                                                            "Orphan restored to original path",
+                                                        );
+                                                        app.trigger_refresh();
+                                                    }
+                                                    Err(e) => app.toast(
+                                                        "danger",
+                                                        crate::api::fmt_pre("Restore failed: ", &(e)),
+                                                    ),
                                                 }
-                                                Err(e) => app.toast(
-                                                    "danger",
-                                                    crate::api::fmt_pre("Restore failed: ", &(e)),
-                                                ),
-                                            }
-                                        }),
-                                    );
-                                }),
+                                            }),
+                                        );
+                                    }),
+                                ),
+                                d::btn(
+                                    "btn xs danger",
+                                    "Delete Permanently",
+                                    Box::new(move || {
+                                        app.danger_confirm.set(Some(DangerConfirmReq {
+                                            title: "Delete staged file permanently?".into(),
+                                            subtitle: crate::api::fmt_pre("Orphan ID ", &id_del),
+                                            blast_summary: "Guardian will verify the staged file inside .RecycleBin before unlinking it and its receipt. This cannot be undone.".into(),
+                                            confirm_label: "Delete permanently".into(),
+                                            ack_label: Some("I understand this permanently deletes this staged file and cannot be undone.".into()),
+                                            endpoint: "/api/v1/guardian/orphans/purge".into(),
+                                            method: "POST".into(),
+                                            payload: json!({ "ids": [id_del.clone()], "dry_run": false }),
+                                            on_done_msg: "Staged file deleted permanently".into(),
+                                        }));
+                                    }),
+                                ),
                             ),
                         ),
                     ])
@@ -3415,19 +3727,23 @@ fn orphans_tab(
             "subbox stack",
             crate::components::dom::el2(
                 "row",
-                d::strong_cls(
-                    "fs-sm",
-                    crate::api::fmt_wrap(".RecycleBin Staged Files (", &(stg_len), ")"),
+                d::el2(
+                    "",
+                    d::strong_cls(
+                        "fs-sm",
+                        crate::api::fmt_wrap(".RecycleBin Staged Files (", &(stg_len), ")"),
+                    ),
+                    crate::components::dom::span_s(
+                        "field-hint",
+                        "Files stay here until you restore them or permanently delete them. Background expiry purge is disabled.",
+                    ),
                 ),
-                crate::components::dom::span_s(
-                    "field-hint",
-                    "Reversible staging — click Restore to move a file back to its original path",
-                ),
+                empty_bin_btn,
             ),
             staged_body,
         );
 
-        let mut stack_kids = vec![detected_box, staged_box];
+        let mut stack_kids = vec![detected_box, ignored_drawer, staged_box];
 
         // Optional History of Restored/Purged Records
         if !past.is_empty() {
@@ -3496,7 +3812,10 @@ fn orphans_tab(
 
     crate::components::dom::el1(
         "stack",
-        crate::components::dom::el4("card", head, scan_callout, dry_purge_callout, body),
+        d::el(
+            "card",
+            vec![head, lock_banner, scan_callout, dry_purge_callout, body],
+        ),
     )
 }
 

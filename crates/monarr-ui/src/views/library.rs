@@ -321,7 +321,10 @@ fn bucket_select_inline(app: AppState, current_bucket: String, patch_ep: String)
                     let _ = saving.try_set(false);
                     if let Err(e) = result {
                         let _ = cur.try_set(previous);
-                        app.toast("danger", format!("Could not update the bucket. {e}"));
+                        app.toast(
+                            "danger",
+                            crate::api::fmt_pre("Could not update the bucket. ", &e),
+                        );
                         return;
                     }
                     app.toast("ok", "Bucket updated");
@@ -559,7 +562,7 @@ fn library_bucket(app: AppState, item: &Value) -> AnyView {
         vec![bucket_select_inline(
             app,
             bucket,
-            format!("/api/v1/library/{}", url_encode(id)),
+            crate::api::fmt_pre("/api/v1/library/", &url_encode(id)),
         )],
     )
 }
@@ -634,7 +637,7 @@ fn poster_card_view(
     } else if pct >= 100.0 || s_field(&it, &["status"]) == "available" {
         "Available".to_string()
     } else if pct > 0.0 {
-        format!("{}% available", fmt_fixed0(pct))
+        crate::api::fmt_suf(&fmt_fixed0(pct), "% available")
     } else {
         match s_field(&it, &["status"]) {
             "partial" | "partially_available" => "Partially available",
@@ -645,7 +648,7 @@ fn poster_card_view(
         .to_string()
     };
     let sub_txt = if yr > 0 {
-        format!("{yr} · {available}")
+        crate::api::sbuf!(yr, " · ", available)
     } else {
         available
     };
@@ -987,12 +990,15 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
             for ep in eps {
                 match api_post(ep, json!({})).await {
                     Ok(_) => ok_n += 1,
-                    Err(e) => errs.push(format!("{ep}: {e}")),
+                    Err(e) => errs.push(crate::api::sbuf!(ep, ": ", e)),
                 }
             }
             let _ = busy.try_set(false);
             if errs.is_empty() {
-                app.toast("ok", format!("{label} completed ({ok_n} module(s))"));
+                app.toast(
+                    "ok",
+                    crate::api::sbuf!(label, " completed (", ok_n, " module(s))"),
+                );
             } else if ok_n > 0 {
                 app.toast(
                     "warn",
@@ -1003,7 +1009,10 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
                     ),
                 );
             } else {
-                app.toast("danger", format!("{label} failed: {}", errs.join("; ")));
+                app.toast(
+                    "danger",
+                    crate::api::sbuf!(label, " failed: ", errs.join("; ")),
+                );
             }
             if !is_rss && ok_n > 0 {
                 app.trigger_refresh();
@@ -1195,7 +1204,7 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
                     options.extend(
                         initials
                             .into_iter()
-                            .map(|c| (c.to_string(), format!("Only {c}"))),
+                            .map(|c| (c.to_string(), crate::api::fmt_pre("Only ", &c))),
                     );
                     options
                 }),
@@ -1328,7 +1337,7 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
                 "flex wrap",
                 btn_s(
                     "btn sm",
-                    format!("{dup_titles} {noun} with duplicates · Clean up"),
+                    crate::api::sbuf!(dup_titles, " ", noun, " with duplicates · Clean up"),
                     move || app.navigate(Route::Library(LibraryTab::Duplicates)),
                 ),
             )
@@ -1362,7 +1371,7 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
             }
             let mut list = filtered(true);
             let sort = quality.sort.get();
-            list.sort_by_cached_key(|it| {
+            crate::api::sort_slice_by_key(&mut list, |it| {
                 let title = s_field(it, &["title"]).trim();
                 (
                     quality::rank(it, &sort),
@@ -1523,7 +1532,7 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
                 let label = ch.to_string();
                 alpha_btns.push(
                     view! {<button type="button" class="alpha-btn" data-jump=label.clone()
-                    aria-label=format!("Jump to {label}")>{label.clone()}</button>}
+                    aria-label=crate::api::fmt_pre("Jump to ", &label)>{label.clone()}</button>}
                     .into_any(),
                 );
             }
@@ -1996,7 +2005,7 @@ fn active_youtube_workspace(app: AppState) -> AnyView {
                     let _ = prev_cookies_cfg.try_set(has_cookies);
                     let _ = yt_status.try_set(v);
                 }
-                Err(e) => errs.push(format!("status: {e}")),
+                Err(e) => errs.push(crate::api::fmt_pre("status: ", &e)),
             }
             let mut all = Vec::new();
             loop {
@@ -2017,7 +2026,7 @@ fn active_youtube_workspace(app: AppState) -> AnyView {
                         }
                     }
                     Err(e) => {
-                        errs.push(format!("channels: {e}"));
+                        errs.push(crate::api::fmt_pre("channels: ", &e));
                         break;
                     }
                 }
@@ -2034,7 +2043,7 @@ fn active_youtube_workspace(app: AppState) -> AnyView {
                         let _ = videos.try_set(arr_field(&v, &["videos", "items"]).to_vec());
                     }
                 }
-                Err(e) => errs.push(format!("videos: {e}")),
+                Err(e) => errs.push(crate::api::fmt_pre("videos: ", &e)),
             }
             match api_get("/api/v1/youtube/playlists").await {
                 Ok(v) => {
@@ -2042,7 +2051,7 @@ fn active_youtube_workspace(app: AppState) -> AnyView {
                         let _ = playlists.try_set(arr_field(&v, &["playlists", "items"]).to_vec());
                     }
                 }
-                Err(e) => errs.push(format!("playlists: {e}")),
+                Err(e) => errs.push(crate::api::fmt_pre("playlists: ", &e)),
             }
             match api_get("/api/v1/youtube/presets").await {
                 Ok(v) => {
@@ -2050,7 +2059,7 @@ fn active_youtube_workspace(app: AppState) -> AnyView {
                         let _ = presets.try_set(arr_field(&v, &["presets", "items"]).to_vec());
                     }
                 }
-                Err(e) => errs.push(format!("presets: {e}")),
+                Err(e) => errs.push(crate::api::fmt_pre("presets: ", &e)),
             }
             match api_get("/api/v1/feeds/rss").await {
                 Ok(v) => {
@@ -2058,7 +2067,7 @@ fn active_youtube_workspace(app: AppState) -> AnyView {
                         let _ = rss_feeds.try_set(arr_field(&v, &["feeds", "items"]).to_vec());
                     }
                 }
-                Err(e) => errs.push(format!("rss: {e}")),
+                Err(e) => errs.push(crate::api::fmt_pre("rss: ", &e)),
             }
             if yt_seq.try_get_untracked() == Some(my_seq) {
                 let _ = yt_err.try_set(errs.join(" · "));
@@ -2083,7 +2092,7 @@ fn active_youtube_workspace(app: AppState) -> AnyView {
                 }
                 Err(e) => {
                     if rss_seq.try_get_untracked() == Some(my_seq) {
-                        let _ = yt_err.try_set(format!("rss items: {e}"));
+                        let _ = yt_err.try_set(crate::api::fmt_pre("rss items: ", &e));
                     }
                 }
             }
@@ -2890,7 +2899,7 @@ fn active_youtube_workspace(app: AppState) -> AnyView {
                                         let sub = if handle_del.is_empty() {
                                             label_del.clone()
                                         } else {
-                                            format!("{label_del} ({handle_del})")
+                                            crate::api::sbuf!(label_del, " (", handle_del, ")")
                                         };
                                         app.danger_confirm.set(Some(DangerConfirmReq {
                                             title: "Disconnect Google / YouTube Account?".into(),
@@ -4207,7 +4216,7 @@ Plex TV Show by Date:
                 "banner warn",
                 div_t(
                     "f-1 sensitive-text",
-                    format!("YouTube & Feeds load error: {e}"),
+                    crate::api::fmt_pre("YouTube & Feeds load error: ", &e),
                 ),
                 btn("btn sm", "Retry", move || app.trigger_refresh()),
             )
@@ -4446,7 +4455,7 @@ fn render_overlay_studio_body(prev: Value, diff: Value, lib_items: Vec<Value>) -
                             .get(id)
                             .and_then(Value::as_str)
                             .unwrap_or("Title unavailable");
-                        div_t("sensitive-text", format!("{label} · {id}"))
+                        div_t("sensitive-text", crate::api::sbuf!(label, " · ", id))
                     })
                     .collect::<Vec<_>>();
                 if !titles.is_empty() {

@@ -1261,7 +1261,7 @@ fn reload_cats_tags(id: &str, st: CatsLoadState) {
                 }
                 let _ = st.cats.try_set(arr_field(&v, &["categories"]).to_vec());
             }
-            Err(e) => errs.push(format!("categories: {e}")),
+            Err(e) => errs.push(crate::api::fmt_pre("categories: ", &e)),
         }
         match crate::api::api_get(&tags_ep).await {
             Ok(v) => {
@@ -1270,7 +1270,7 @@ fn reload_cats_tags(id: &str, st: CatsLoadState) {
                 }
                 let _ = st.tags.try_set(arr_field(&v, &["tags"]).to_vec());
             }
-            Err(e) => errs.push(format!("tags: {e}")),
+            Err(e) => errs.push(crate::api::fmt_pre("tags: ", &e)),
         }
         if st.gen.try_get_untracked() == Some(my_gen) {
             let _ = st.err.try_set(errs.join(" · "));
@@ -1375,7 +1375,10 @@ pub fn render_qbit_cats_drawer(app: AppState, cats_cache: RwSignal<Vec<Value>>) 
                 if !err.is_empty() {
                     crate::components::dom::el2(
                         "banner warn",
-                        d::div_t("f-1 sensitive-text", format!("Load failed: {err}")),
+                        d::div_t(
+                            "f-1 sensitive-text",
+                            crate::api::fmt_pre("Load failed: ", &err),
+                        ),
                         d::btn("btn sm", "Retry", move || {
                             reload_cats_tags(&inst_id.get_untracked(), cats_load);
                         }),
@@ -1504,7 +1507,7 @@ pub fn render_qbit_cats_drawer(app: AppState, cats_cache: RwSignal<Vec<Value>>) 
                 let cur_id = inst_id.get();
                 let incog = app.incognito.get();
                 let mut sorted_cats = cats_cache.get();
-                sorted_cats.sort_by(|a, b| {
+                crate::api::sort_slice_by(&mut sorted_cats, |a, b| {
                     s_field(a, &["name"])
                         .to_ascii_lowercase()
                         .cmp(&s_field(b, &["name"]).to_ascii_lowercase())
@@ -1618,7 +1621,7 @@ pub fn render_qbit_cats_drawer(app: AppState, cats_cache: RwSignal<Vec<Value>>) 
                                             if armed_del_cat.get().as_deref() == Some(nm_c.as_str())
                                             {
                                                 if t_cnt > 0 {
-                                                    format!("Confirm ({t_cnt})")
+                                                    crate::api::fmt_wrap("Confirm (", &t_cnt, ")")
                                                 } else {
                                                     "Confirm Del".to_string()
                                                 }
@@ -2244,7 +2247,7 @@ fn render_qbit_ops_tab(app: AppState, id: String, sigs: OpsSignals) -> Vec<AnyVi
                 return;
             }
             app.danger_confirm.set(Some(DangerConfirmReq {
-                title: format!("Run Managed Action ({action})?"),
+                title: crate::api::fmt_wrap("Run Managed Action (", action, ")?"),
                 subtitle: id_c.clone(),
                 blast_summary: "Modifies the local qBittorrent installation or starts the client (may write files or begin transfers).".to_string(),
                 confirm_label: "Confirm & Execute".to_string(),
@@ -2791,7 +2794,10 @@ fn load_tab_data(app: AppState, id: &str, cur_tab: &str, lk: &str, sigs: FleetLo
         "ops" => load_ops_data(app, id, ops),
         "logs" => {
             fetch_scoped(
-                qbit_inst_ep(id, &format!("/logs?kind={lk}&last_known_id=-1&limit=200")),
+                qbit_inst_ep(
+                    id,
+                    &crate::api::fmt_wrap("/logs?kind=", lk, "&last_known_id=-1&limit=200"),
+                ),
                 sigs.logs,
                 ops,
             );
@@ -3373,7 +3379,7 @@ fn console_badges(snap: &Value) -> Vec<(&'static str, String)> {
         _ => None,
     };
     let mut badges: Vec<_> = vpn.map(|(t, l)| (t, l.to_string())).into_iter().collect();
-    badges.push((tone, format!("Responding · {synced}")));
+    badges.push((tone, crate::api::fmt_pre("Responding · ", &synced)));
     badges
 }
 
@@ -3523,7 +3529,10 @@ pub fn render_qbit_fleet_drawer(app: AppState) -> AnyView {
                         .unwrap_or(Value::Null)
                 });
                 let name = s_field(&snap, &["display_name", "instance_id"]);
-                let mut bits = vec![d::strong_t(format!("qBittorrent · {}", or_dash(name)))];
+                let mut bits = vec![d::strong_t(crate::api::fmt_pre(
+                    "qBittorrent · ",
+                    &or_dash(name),
+                ))];
                 for (tone, label) in console_badges(&snap) {
                     bits.push(d::status_badge(tone, label));
                 }

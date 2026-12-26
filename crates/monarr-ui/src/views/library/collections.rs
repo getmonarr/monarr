@@ -45,7 +45,7 @@ impl RuleForm {
         self.target.set(if kind.is_empty() {
             String::new()
         } else {
-            format!("{kind}:{section}")
+            crate::api::sbuf!(kind, ":", section)
         });
         let cfg = rule.get("builder_config_json").unwrap_or(&Value::Null);
         let filter = cfg.pointer("/smart_filter/args").unwrap_or(&Value::Null);
@@ -121,7 +121,7 @@ impl RuleForm {
                 api_post("/api/v1/collections/rules", payload).await
             } else {
                 api_put(
-                    &format!("/api/v1/collections/rules/{}", url_encode(&id)),
+                    &crate::api::fmt_pre("/api/v1/collections/rules/", &url_encode(&id)),
                     payload,
                 )
                 .await
@@ -146,7 +146,7 @@ impl RuleForm {
                     let mut opts=vec![("".into(),"Choose a library".into())];
                     for s in arr_field(&data.get(),&["sections"]){
                         let kind=if s_field(s,&["kind"])=="show"{"tv"}else{"movie"};
-                        opts.push((format!("{kind}:{}",s_field(s,&["key"])),format!("{} · {kind}",s_field(s,&["title"]))));
+                        opts.push((crate::api::sbuf!(kind, ":", s_field(s,&["key"])), crate::api::sbuf!(s_field(s,&["title"]), " · ", kind)));
                     }
                     opts.extend([("movie:".to_owned(),"All movie libraries".to_owned()),("tv:".to_owned(),"All series libraries".to_owned())]);
                     opts
@@ -175,7 +175,7 @@ fn describe(r: &Value) -> String {
             } else {
                 s_field(p, &["value"]).into()
             };
-            return format!("{label} {v}");
+            return crate::api::sbuf!(label, " ", v);
         }
         return "Advanced filter".into();
     }
@@ -211,7 +211,7 @@ fn rule_list(app: AppState, data: RwSignal<Value>, form: RuleForm, posters: bool
         {
             let name = s_field(rule, &["name"]).to_owned();
             let id = s_field(rule, &["id"]).to_owned();
-            let ep = format!("/api/v1/collections/rules/{}", url_encode(&id));
+            let ep = crate::api::fmt_pre("/api/v1/collections/rules/", &url_encode(&id));
             let del = ep.clone();
             let enabled = b_field(rule, &["enabled"]);
             let criteria = describe(rule);
@@ -222,12 +222,12 @@ fn rule_list(app: AppState, data: RwSignal<Value>, form: RuleForm, posters: bool
                     if schedule.is_empty() {
                         "Automatic schedule unavailable".to_string()
                     } else {
-                        format!("Automatic · {schedule} UTC · {schedule_mode}")
+                        crate::api::sbuf!("Automatic · ", schedule, " UTC · ", schedule_mode)
                     }
                 }
-                s => format!("{s} · {schedule_mode}"),
+                s => crate::api::sbuf!(s, " · ", schedule_mode),
             };
-            let desc = format!("{kind} · {criteria} · {mode}");
+            let desc = crate::api::sbuf!(kind, " · ", criteria, " · ", mode);
             let del_name = name.clone();
             let mut actions = vec![];
             if !posters {
@@ -349,7 +349,7 @@ fn rule_list(app: AppState, data: RwSignal<Value>, form: RuleForm, posters: bool
                         body.push(btn("btn primary","Review Plex sync",move||{
                             app.danger_confirm.set(Some(DangerConfirmReq{
                                 title:"Sync this rule to Plex?".into(),subtitle:name.clone(),
-                                blast_summary:format!("{n} additions · {m} removals. Applies the listed changes, including any collection creation or deletion and configured presentation. No poster badges."),
+                                blast_summary:crate::api::sbuf!(n, " additions · ", m, " removals. Applies the listed changes, including any collection creation or deletion and configured presentation. No poster badges."),
                                 confirm_label:"Sync this rule".into(),ack_label:Some("I reviewed all affected libraries and titles.".into()),
                                 endpoint:"/api/v1/collections/sync".into(),method:"POST".into(),payload:payload.clone(),on_done_msg:"Collection sync finished".into()
                             }));
@@ -375,7 +375,7 @@ fn backup_list(
             let msg = if err.is_empty() {
                 "Backup status unavailable. Refresh to retry.".to_string()
             } else {
-                format!("Backup status unavailable: {err}")
+                crate::api::fmt_pre("Backup status unavailable: ", &err)
             };
             return crate::components::dom::el2(
                 "banner warn",
@@ -398,7 +398,7 @@ fn backup_list(
             let verifying = sig_bool(false);
             let verify_seq = crate::components::dom::sig_u64(0);
             let check = rk.clone();
-            rows.push(crate::components::dom::el3("subbox flex wrap", span_t("sensitive-text",format!("Plex #{rk} · {cid}")), btn_busy_lbl("btn sm","Verify backup","Verifying…",Box::new(move||verifying.get()),Box::new(move||{
+            rows.push(crate::components::dom::el3("subbox flex wrap", span_t("sensitive-text",crate::api::sbuf!("Plex #", rk, " · ", cid)), btn_busy_lbl("btn sm","Verify backup","Verifying…",Box::new(move||verifying.get()),Box::new(move||{
                     if verifying.get_untracked() {
                         return;
                     }
@@ -408,14 +408,14 @@ fn backup_list(
                     let id=check.clone();
                     verified.set(false);
                     spawn_local(async move{
-                        let res=api_post(&format!("/api/v1/collections/overlays/preview/{}",url_encode(&id)),json!({"__fetch_original":true})).await;
+                        let res=api_post(&crate::api::fmt_pre("/api/v1/collections/overlays/preview/",&url_encode(&id)),json!({"__fetch_original":true})).await;
                         let _ = verifying.try_set(false);
                         if verify_seq.try_get_untracked() != Some(seq) {
                             return;
                         }
                         match res {
                             Ok(v) if s_field(&v,&["rating_key"])==id=>{let _=verified.try_set(true);},
-                            Err(e)=>app.toast("danger",format!("Backup verification failed: {e}")),
+                            Err(e)=>app.toast("danger",crate::api::fmt_pre("Backup verification failed: ", &e)),
                             _=>app.toast("warn","Backup missing or identity check failed.")
                         }
                     });
@@ -423,7 +423,7 @@ fn backup_list(
                     let id=rk.clone();
                     btn("btn sm danger","Restore this poster",move||{
                         app.danger_confirm.set(Some(DangerConfirmReq{
-                            title:"Restore one poster?".into(),subtitle:format!("Plex #{id}"),blast_summary:"Checks the verified original and remote edits again before restoring only this artwork.".into(),
+                            title:"Restore one poster?".into(),subtitle:crate::api::fmt_pre("Plex #", &id),blast_summary:"Checks the verified original and remote edits again before restoring only this artwork.".into(),
                             confirm_label:"Restore poster".into(),ack_label:None,endpoint:"/api/v1/collections/overlays/reset".into(),method:"POST".into(),payload:json!({"item_id":id.clone()}),on_done_msg:"One poster restored".into()
                         }));
                     })
@@ -515,7 +515,7 @@ fn poster_editor(app: AppState) -> AnyView {
         error.set(String::new());
         spawn_local(async move {
             let resp = api_post(
-                &format!("/api/v1/collections/overlays/preview/{}", url_encode(&id)),
+                &crate::api::fmt_pre("/api/v1/collections/overlays/preview/", &url_encode(&id)),
                 json!({"style":snapshot}),
             )
             .await;
@@ -592,7 +592,10 @@ fn poster_editor(app: AppState) -> AnyView {
 
                     app.trigger_refresh();
                 }
-                Err(e) => error.set(format!("Check the affected artwork before retrying. {e}")),
+                Err(e) => error.set(crate::api::fmt_pre(
+                    "Check the affected artwork before retrying. ",
+                    &e,
+                )),
             }
         });
     };
@@ -620,15 +623,15 @@ fn poster_editor(app: AppState) -> AnyView {
             let rows=reviewed();
             if rows.is_empty(){return empty()}
             let count=rows.len();
-            let mut actions=vec![strong_t(format!("{count} {} selected",if count==1 {"poster"}else{"posters"}))];
+            let mut actions=vec![strong_t(crate::api::sbuf!(count, " ", if count==1 {"poster"}else{"posters"}, " selected"))];
             for (index,row) in rows.iter().enumerate(){
                 let badges=arr_field(row,&["badges"]).iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" · ");
-                let label=format!("{} · Plex #{} · {badges}",s_field(row,&["title"]),s_field(row,&["rating_key"]));
+                let label=crate::api::sbuf!(s_field(row,&["title"]), " · Plex #", s_field(row,&["rating_key"]), " · ", badges);
                 actions.push(crate::components::dom::el2("flex wrap", span_t("sensitive-text",label), if bulk.get(){btn("btn xs","Remove",move||{confirm.set(false);batch.update(|items|{if index<items.len(){items.remove(index);}});})}else{empty()}));
             }
             if confirm.get(){
                 actions.push(crate::components::dom::div_s("banner warn", "This changes only the listed artwork in Plex. If an upload fails, earlier uploads may remain. Restores require a verified backup and unchanged remote artwork."));
-                actions.push(crate::components::dom::el2("flex wrap", btn("btn","Cancel",move||confirm.set(false)), btn_s("btn danger",format!("Confirm {count} {}",if count==1{"poster update"}else{"poster updates"}),apply)));
+                actions.push(crate::components::dom::el2("flex wrap", btn("btn","Cancel",move||confirm.set(false)), btn_s("btn danger",crate::api::sbuf!("Confirm ", count, " ", if count==1{"poster update"}else{"poster updates"}),apply)));
             }else{
                 actions.push(btn_dyn(||"btn primary",move||busy.get(),move||if bulk.get(){"Review bulk update"}else{"Review this poster update"}.into(),move||confirm.set(true)));
             }
@@ -637,8 +640,8 @@ fn poster_editor(app: AppState) -> AnyView {
         dyn_v(move||{
             let v=result.get();if v.is_null(){return empty()}
             let failures=arr_field(&v,&["failures"]);
-            let mut out=vec![strong_t(format!("Update {} · {} uploaded · {} unchanged · {} failed",s_field(&v,&["outcome"]),i_field(&v,&["applied"]),i_field(&v,&["skipped"]),failures.len()))];
-            for row in failures {out.push(div_t("banner warn sensitive-text",format!("Plex #{} · {}",s_field(row,&["rating_key"]),s_field(row,&["error"]))));}
+            let mut out=vec![strong_t(crate::api::sbuf!("Update ", s_field(&v,&["outcome"]), " · ", i_field(&v,&["applied"]), " uploaded · ", i_field(&v,&["skipped"]), " unchanged · ", failures.len(), " failed"))];
+            for row in failures {out.push(div_t("banner warn sensitive-text",crate::api::sbuf!("Plex #", s_field(row,&["rating_key"]), " · ", s_field(row,&["error"]))));}
             el("stack",out)
         }),
     ])
@@ -673,7 +676,7 @@ pub(super) fn workspace(app: AppState, yaml_open: RwSignal<bool>, yaml_modal: An
                 Err(e) => {
                     data.set(Value::Null);
                     rules_err.set(if e.status > 0 {
-                        format!("HTTP {}: {}", e.status, e.message)
+                        crate::api::sbuf!("HTTP ", e.status, ": ", e.message)
                     } else {
                         e.to_string()
                     });
@@ -690,7 +693,7 @@ pub(super) fn workspace(app: AppState, yaml_open: RwSignal<bool>, yaml_modal: An
                     Err(e) => {
                         overlays.set(Value::Null);
                         overlays_err.set(if e.status > 0 {
-                            format!("HTTP {}: {}", e.status, e.message)
+                            crate::api::sbuf!("HTTP ", e.status, ": ", e.message)
                         } else {
                             e.to_string()
                         });
@@ -732,7 +735,7 @@ pub(super) fn workspace(app: AppState, yaml_open: RwSignal<bool>, yaml_modal: An
                     let msg = if err.is_empty() {
                         "Rules unavailable.".to_string()
                     } else {
-                        format!("Rules unavailable: {err}")
+                        crate::api::fmt_pre("Rules unavailable: ", &err)
                     };
                     crate::components::dom::el2(
                         "banner warn",
