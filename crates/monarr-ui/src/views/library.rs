@@ -1053,31 +1053,18 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
         sheet,
         profiles,
     };
-    let mut subfilter_items = vec![
-        select_static(
-            "",
-            "Monitoring",
-            mon_filter,
-            &[
-                ("all", "All monitoring"),
-                ("monitored", "Monitored"),
-                ("unmonitored", "Unmonitored"),
-            ],
-        ),
-        select_static(
-            "",
-            "How much is here",
-            progress,
-            &[
-                ("", "Here or not"),
-                ("all_here", "All here"),
-                ("filling", "Filling in"),
-                ("nothing", "Not here"),
-            ],
-        ),
-    ];
+    let mut more_filter_items = vec![select_static(
+        "input-sm",
+        "Monitoring",
+        mon_filter,
+        &[
+            ("all", "All monitoring"),
+            ("monitored", "Monitored"),
+            ("unmonitored", "Unmonitored"),
+        ],
+    )];
     if kind == "tv" {
-        subfilter_items.push(select_static(
+        more_filter_items.push(select_static(
             "input-sm",
             "Filter by series status",
             status_filter,
@@ -1090,7 +1077,7 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
         ));
     }
     if matches!(kind, "tv" | "movie") {
-        subfilter_items.push(select_ex(
+        more_filter_items.push(select_ex(
             "",
             "input-sm",
             "Filter by quality profile",
@@ -1099,8 +1086,8 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
             Box::new(move || series_views::profile_options(profiles, items, kind, "All profiles")),
         ));
     }
-    subfilter_items.push(quality.controls());
-    subfilter_items.push(select_ex(
+    more_filter_items.push(quality.copies_control());
+    more_filter_items.push(select_ex(
         "",
         "input-sm",
         "Filter by tag",
@@ -1108,11 +1095,46 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
         Box::new(move |name| tag_filter.set(name)),
         Box::new(move || tag_index.options(kind, &tag_filter.get())),
     ));
-    subfilter_items.push(show_if(
-        move || !mass_edit.get() && view_mode.with(|v| v == "wall"),
-        move || sheet.slider(),
-    ));
-    subfilter_items.push(tools);
+    let more_filters = details_box(
+        "library-more-filters",
+        "",
+        span_dyn(
+            "",
+            Box::new(move || {
+                let n = usize::from(mon_filter.get() != "all")
+                    + usize::from(!status_filter.get().is_empty())
+                    + usize::from(!profile_filter.get().is_empty())
+                    + usize::from(!quality.copies.get().is_empty())
+                    + usize::from(!tag_filter.get().is_empty());
+                if n > 0 {
+                    crate::api::fmt_wrap("More filters (", &n, ")")
+                } else {
+                    "More filters".into()
+                }
+            }),
+        ),
+        vec![el("more-filters-row", more_filter_items)],
+    );
+    let subfilter_items = vec![
+        select_static(
+            "input-sm",
+            "How much is here",
+            progress,
+            &[
+                ("", "Here or not"),
+                ("all_here", "All here"),
+                ("filling", "Filling in"),
+                ("nothing", "Not here"),
+            ],
+        ),
+        quality.resolution_control(),
+        show_if(
+            move || !mass_edit.get() && view_mode.with(|v| v == "wall"),
+            move || sheet.slider(),
+        ),
+        more_filters,
+        tools,
+    ];
 
     let mut filters = vec![
         el(

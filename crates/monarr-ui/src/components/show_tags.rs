@@ -54,17 +54,22 @@ impl TagIndexes {
         }
     }
 
-    pub fn row_editor(self, app: AppState, row: &Value) -> AnyView {
+    pub fn row_badges(self, row: &Value) -> Vec<AnyView> {
         let Some(movie) = is_movie(row) else {
-            return empty();
+            return Vec::new();
         };
-        editor(
-            app,
-            s_field(row, &["id"]).to_owned(),
-            movie,
-            row.get(field(movie)),
-            self.index(movie),
-        )
+        let id = s_field(row, &["id"]);
+        let tags = self.index(movie).with(|data| {
+            labels(
+                data.get("modified")
+                    .and_then(|v| v.get(id))
+                    .or_else(|| row.get(field(movie))),
+            )
+            .unwrap_or_default()
+        });
+        tags.into_iter()
+            .map(|tag| span_t("badge tag-chip", tag))
+            .collect()
     }
 
     pub fn options(self, kind: &str, selected: &str) -> Vec<(String, String)> {

@@ -117,35 +117,35 @@ impl CatalogQuality {
         )
     }
 
-    pub fn controls(self) -> AnyView {
-        vec![
-            select_static(
-                "input-sm",
-                "Filter by resolution",
-                self.resolution,
-                &[
-                    ("", "All resolutions"),
-                    ("off_target", "Outside target"),
-                    ("720p", "Includes 720p"),
-                    ("1080p", "Includes 1080p"),
-                    ("2160p", "Includes 2160p"),
-                    ("mixed", "Mixed"),
-                    ("unknown", "Unknown"),
-                ],
-            ),
-            select_static(
-                "input-sm",
-                "Filter by duplicate or matched files",
-                self.copies,
-                &[
-                    ("", "All copies"),
-                    ("duplicates", "Duplicates"),
-                    ("recovery", "In recovery"),
-                    ("savings", "Originals with matches"),
-                ],
-            ),
-        ]
-        .into_any()
+    pub fn resolution_control(self) -> AnyView {
+        select_static(
+            "input-sm",
+            "Filter by resolution",
+            self.resolution,
+            &[
+                ("", "All resolutions"),
+                ("off_target", "Outside target"),
+                ("720p", "Includes 720p"),
+                ("1080p", "Includes 1080p"),
+                ("2160p", "Includes 2160p"),
+                ("mixed", "Mixed"),
+                ("unknown", "Unknown"),
+            ],
+        )
+    }
+
+    pub fn copies_control(self) -> AnyView {
+        select_static(
+            "input-sm",
+            "Filter by duplicate or matched files",
+            self.copies,
+            &[
+                ("", "All copies"),
+                ("duplicates", "Duplicates"),
+                ("recovery", "In recovery"),
+                ("savings", "Originals with matches"),
+            ],
+        )
     }
 }
 
@@ -254,63 +254,104 @@ pub(super) fn rank(item: &Value, sort: &str) -> i64 {
     }
 }
 
-pub(super) fn badges(item: &Value) -> AnyView {
+pub(super) fn badges(item: &Value, compact: bool) -> AnyView {
     let q = &item["video_quality"];
     if q.is_null() && !is_video(item) {
         return empty();
     }
-    let (class, resolution) = match s_field(q, &["resolution"]) {
+    let res_raw = s_field(q, &["resolution"]);
+    let (class, resolution) = match res_raw {
         px @ ("720p" | "1080p" | "2160p") if q["off_target_count"].as_u64() == Some(0) => {
             ("badge ok", px)
         }
         px @ ("720p" | "1080p") => ("badge info", px),
         "2160p" => ("badge violet", "2160p"),
         "mixed" => ("badge", "Mixed"),
-        "unknown" | "" => ("badge", "Unknown"),
+        "unknown" | "" => ("field-hint", "—"),
         other => ("badge", other),
     };
-    let mut labels = vec![span_t(class, resolution.to_string())];
+    let mut labels = Vec::new();
     if resolution == "Mixed" {
-        labels.push(span_t(
-            "field-hint",
-            crate::api::str_list(q, "resolutions").join(" / "),
-        ));
+        let mix = crate::api::str_list(q, "resolutions").join(" / ");
+        labels.push(span_t_title(class, mix.clone(), resolution.to_string()));
+        if !compact && !mix.is_empty() {
+            labels.push(span_t("field-hint qual-sub", mix));
+        }
+    } else {
+        labels.push(span_t(class, resolution.to_string()));
     }
     let copies = i_field(q, &["duplicate_count"]);
     let recycled = i_field(q, &["recycled_count"]);
-    if copies > 0 {
-        let groups = i_field(q, &["duplicate_groups"]);
-        let label = if groups > 0 && canonical_item_kind(item) == "tv" {
-            crate::api::sbuf!(
-                groups,
-                " episode",
-                if groups == 1 { "" } else { "s" },
-                " · ",
-                copies,
-                " files"
-            )
-        } else {
-            crate::api::fmt_wrap("Duplicates · ", &copies, " files")
-        };
-        labels.push(span_t("badge", label));
-    }
+    let groups = i_field(q, &["duplicate_groups"]);
     let potential = i_field(q, &["potential_bytes"]);
-    if potential > 0 {
-        labels.push(span_t(
-            "field-hint",
-            crate::api::fmt_suf(&fmt_bytes(potential as u64), " in matched originals"),
-        ));
+    if copies > 0 || recycled > 0 {
+        let is_tv = canonical_item_kind(item) == "tv";
+        let (label, mut tip) = if copies > 0 {
+            let lbl = if groups > 0 && is_tv {
+                if compact {
+                    crate::api::fmt_suf(&groups, " dups")
+                } else {
+                    crate::api::sbuf!(groups, " dup eps · ", copies, " files")
+                }
+            } else {
+                crate::api::fmt_suf(&copies, " dups")
+            };
+            let t = if groups > 0 && is_tv {
+                crate::api::sbuf!(
+                    groups,
+                    " episode",
+                    if groups == 1 { "" } else { "s" },
+                    " · ",
+                    copies,
+                    " files"
+                )
+            } else {
+                crate::api::fmt_wrap("Duplicates · ", &copies, " files")
+            };
+            (lbl, t)
+        } else {
+            (
+                crate::api::fmt_suf(&recycled, " recovery"),
+                crate::api::fmt_suf(&recycled, " in recovery"),
+            )
+        };
+        if potential > 0 {
+            tip = crate::api::sbuf!(
+                tip,
+                " · ",
+                fmt_bytes(potential as u64),
+                " in matched originals"
+            );
+        }
+        let action_hint = if copies > 0 {
+            " — Review duplicates"
+        } else {
+            " — View recovery"
+        };
+        let full_tip = crate::api::fmt_suf(&tip, action_hint);
+        if !b_field(q, &["review_disabled"]) {
+            labels.push(expect_context::<duplicates::Review>().compact_button(
+                item,
+                copies > 0,
+                label,
+                full_tip,
+            ));
+        } else {
+            labels.push(span_t_title(
+                if copies > 0 { "badge" } else { "badge info" },
+                tip,
+                label,
+            ));
+        }
     }
-    if recycled > 0 {
-        labels.push(span_t(
-            "badge info",
-            crate::api::fmt_suf(&recycled, " in recovery"),
-        ));
-    }
-    if (copies > 0 || recycled > 0) && !b_field(q, &["review_disabled"]) {
-        labels.push(expect_context::<duplicates::Review>().button(item, copies > 0));
-    }
-    el("flex wrap g-4 library-quality", labels)
+    el(
+        if compact {
+            "qual-cell compact"
+        } else {
+            "qual-cell"
+        },
+        labels,
+    )
 }
 
 #[cfg(test)]

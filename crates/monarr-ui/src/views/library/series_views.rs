@@ -160,13 +160,14 @@ pub(super) fn select_range(
     visible_ids[a.min(b)..=a.max(b)].to_vec()
 }
 
-fn availability_text(item: &Value) -> (String, i64) {
+fn availability_text(item: &Value, compact: bool) -> (String, i64) {
     if let Some((have, total)) = episode_counts(item) {
         let miss = (total - have).max(0);
-        let txt = if miss > 0 {
-            crate::api::sbuf!(have, " / ", total, " eps · ", miss, " missing")
-        } else {
-            crate::api::sbuf!(have, " / ", total, " eps")
+        let txt = match (miss > 0, compact) {
+            (true, true) => crate::api::sbuf!(have, " / ", total, " · ", miss, " miss"),
+            (true, false) => crate::api::sbuf!(have, " / ", total, " eps · ", miss, " missing"),
+            (false, true) => crate::api::sbuf!(have, " / ", total),
+            (false, false) => crate::api::sbuf!(have, " / ", total, " eps"),
         };
         return (txt, (have.saturating_mul(100) / total.max(1)).clamp(0, 100));
     }
@@ -277,9 +278,9 @@ struct RowInfo {
 }
 
 #[inline(never)]
-fn row_info(it: &Value, actions: CatalogActions) -> RowInfo {
+fn row_info(it: &Value, actions: CatalogActions, compact_ep: bool) -> RowInfo {
     let id = s_field(it, &["id"]).to_string();
-    let (avail_txt, pct) = availability_text(it);
+    let (avail_txt, pct) = availability_text(it, compact_ep);
     let (k_cls, k_lbl) = kind_badge_spec(it);
     RowInfo {
         is_sel: actions.selected.with(|s| s.contains(&id)),
@@ -453,10 +454,7 @@ impl CatalogActions {
     }
 
     fn item_tags_and_bucket(self, item: &Value) -> AnyView {
-        let mut extras: Vec<AnyView> = Vec::new();
-        if !self.mass_edit.get() {
-            extras.push(self.tag_index.row_editor(self.app, item));
-        }
+        let mut extras: Vec<AnyView> = self.tag_index.row_badges(item);
         extras.extend(bucket_badge_view(self.app, s_field(item, &["bucket_id"])));
         if extras.is_empty() {
             empty()
@@ -697,7 +695,7 @@ pub(super) fn overview_list(
     let rows = list
         .into_iter()
         .map(|it| {
-            let r = row_info(&it, actions);
+            let r = row_info(&it, actions, false);
             let type_k = series_type_key(&it);
             let seasons_n = season_count(&it);
             let mut head_bits = vec![library_title(
@@ -759,7 +757,7 @@ pub(super) fn overview_list(
                 el("series-meta-bar", meta_bits),
                 el2(
                     "series-foot",
-                    quality::badges(&it),
+                    quality::badges(&it, false),
                     actions.item_tags_and_bucket(&it),
                 ),
             ));
@@ -812,43 +810,48 @@ fn selected_summary(actions: CatalogActions, vis_count: Option<usize>) -> String
     }
 }
 
+fn sort_th_btn(
+    label: &'static str,
+    asc_key: &'static str,
+    desc_key: &'static str,
+    sort: RwSignal<String>,
+) -> AnyView {
+    btn_dyn(
+        || "th-sort",
+        || false,
+        move || {
+            let cur = sort.get();
+            let arrow = if cur == asc_key {
+                " ↑"
+            } else if (!desc_key.is_empty() && cur == desc_key)
+                || (asc_key.is_empty() && cur == "title_desc")
+            {
+                " ↓"
+            } else {
+                ""
+            };
+            crate::api::fmt_pre(label, arrow)
+        },
+        move || {
+            let cur = sort.get_untracked();
+            if asc_key.is_empty() {
+                sort.set(if cur.is_empty() { "title_desc" } else { "" }.into());
+            } else if cur == asc_key {
+                sort.set(desc_key.into());
+            } else {
+                sort.set(asc_key.into());
+            }
+        },
+    )
+}
+
 fn sort_th(
     label: &'static str,
     asc_key: &'static str,
     desc_key: &'static str,
     sort: RwSignal<String>,
 ) -> AnyView {
-    th_cell(
-        "",
-        "",
-        btn_dyn(
-            || "th-sort",
-            || false,
-            move || {
-                let cur = sort.get();
-                let arrow = if cur == asc_key {
-                    " ↑"
-                } else if (!desc_key.is_empty() && cur == desc_key)
-                    || (asc_key.is_empty() && cur == "title_desc")
-                {
-                    " ↓"
-                } else {
-                    ""
-                };
-                crate::api::fmt_pre(label, arrow)
-            },
-            move || {
-                let cur = sort.get_untracked();
-                if asc_key.is_empty() {
-                    sort.set(if cur.is_empty() { "title_desc" } else { "" }.into());
-                } else if cur == asc_key {
-                    sort.set(desc_key.into());
-                } else {
-                    sort.set(asc_key.into());
-                }
-            },
-        ),
-    )
+    th_cell("", "", sort_th_btn(label, asc_key, desc_key, sort))
 }
 
 #[inline(never)]
@@ -899,15 +902,19 @@ pub(super) fn power_table(
     }
     head_cells.push(sort_th("Episodes", "missing", "completion_asc", sort));
     head_cells.push(sort_th("Quality", "resolution", "duplicate_count", sort));
-    head_cells.push(sort_th("Size", "size_desc", "", sort));
+    head_cells.push(th_cell(
+        "col-size",
+        "",
+        sort_th_btn("Size", "size_desc", "", sort),
+    ));
     head_cells.push(th_cell("", "", text("Profile")));
-    head_cells.push(th_cell("", "", text("Monitored")));
+    head_cells.push(th_cell("col-mon", "Monitored", text("Mon")));
     head_cells.push(th_cell("col-act", "", text("Actions")));
 
     let rows: Vec<AnyView> = list
         .into_iter()
         .map(|it| {
-            let r = row_info(&it, actions);
+            let r = row_info(&it, actions, true);
             let sub_meta = match (r.yr > 0, r.network.is_empty()) {
                 (true, false) => crate::api::sbuf!(r.yr, " · ", r.network),
                 (true, true) => r.yr.to_string(),
@@ -945,7 +952,7 @@ pub(super) fn power_table(
             }
             if is_tv {
                 cells.push(td_v(
-                    "",
+                    "col-status",
                     if r.status_k.is_empty() {
                         span_s("field-hint", "—")
                     } else {
@@ -961,19 +968,26 @@ pub(super) fn power_table(
                     actions.fault_view(&r.id, r.avail_txt, "table-ep-txt"),
                 ),
             ));
-            cells.push(td_v("", quality::badges(&it)));
+            cells.push(td_v("col-qual", quality::badges(&it, true)));
             cells.push(td_t(
-                "mono",
+                "col-size mono",
                 if r.bytes > 0 {
                     fmt_bytes(r.bytes)
                 } else {
                     "—".into()
                 },
             ));
-            cells.push(td_t("", if r.qp.is_empty() { "—".into() } else { r.qp }));
-            cells.push(td_v("", actions.monitor_btn(&it, false)));
+            cells.push(td_v(
+                "col-prof",
+                if r.qp.is_empty() {
+                    span_s("field-hint", "—")
+                } else {
+                    span_t_title("prof-trunc", r.qp.clone(), r.qp)
+                },
+            ));
+            cells.push(td_v("col-mon", actions.monitor_btn(&it, true)));
             cells.push(td_stop(el2(
-                "flex g-4 ai-c col-act",
+                "flex g-4 ai-c jc-end col-act",
                 actions.search_btn(&it, true),
                 play_button(actions.app, &it),
             )));
@@ -1001,8 +1015,7 @@ pub(super) fn details_grid(
     let cards = list
         .into_iter()
         .map(|it| {
-            let r = row_info(&it, actions);
-            let mon = b_field(&it, &["monitored"]);
+            let r = row_info(&it, actions, true);
             let mut right_corner = Vec::new();
             if show_kind_badge {
                 right_corner.push(span_t(r.k_cls, r.k_lbl.to_string()));
@@ -1012,13 +1025,12 @@ pub(super) fn details_grid(
             } else {
                 right_corner.push(play_button(actions.app, &it));
             }
-            let corner = vec![
-                span_s(
-                    if mon { "badge ok" } else { "badge" },
-                    if mon { "Monitored" } else { "Off" },
-                ),
-                el("flex g-4 ai-c", right_corner),
-            ];
+            let left_corner = if !r.status_k.is_empty() {
+                span_t("badge", series_status_label(r.status_k).to_string())
+            } else {
+                empty()
+            };
+            let corner = vec![left_corner, el("flex g-4 ai-c", right_corner)];
             let sub_txt = if r.yr > 0 {
                 crate::api::sbuf!(r.yr, " · ", r.avail_txt)
             } else {
@@ -1036,15 +1048,19 @@ pub(super) fn details_grid(
                 actions.fault_view(&r.id, sub_txt, "poster-sub"),
             ];
             if !stat.is_empty() {
-                meta.push(div_t("poster-sub mono", stat));
+                meta.push(div_t_title(
+                    "poster-sub mono poster-stat-trunc",
+                    stat.clone(),
+                    stat,
+                ));
             }
-            meta.push(quality::badges(&it));
+            meta.push(quality::badges(&it, true));
             meta.push(actions.item_tags_and_bucket(&it));
             meta.extend(verification::item_badge(verification::flag(&it), false));
             if !r.mass {
                 meta.push(el2(
                     "poster-quick-actions",
-                    actions.monitor_btn(&it, true),
+                    actions.monitor_btn(&it, false),
                     actions.search_btn(&it, true),
                 ));
             }

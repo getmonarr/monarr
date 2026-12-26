@@ -132,7 +132,13 @@ impl Review {
         }
     }
 
-    pub fn button(self, item: &Value, duplicates: bool) -> AnyView {
+    pub fn compact_button(
+        self,
+        item: &Value,
+        duplicates: bool,
+        label: String,
+        tip: String,
+    ) -> AnyView {
         if self.mass_edit.get() {
             return empty();
         }
@@ -148,7 +154,8 @@ impl Review {
             crate::api::sbuf!(action, " for ", s_field(item, &["title"]))
         };
         view! {
-            <button type="button" class="btn sm duplicate-open" aria-label=aria
+            <button type="button" class="btn xs duplicate-open qual-dup-btn"
+                title=tip aria-label=aria
                 on:click=move |ev|{
                     ev.stop_propagation();
                     if let Some(d)=self.target.get_untracked() {
@@ -158,7 +165,7 @@ impl Review {
                             self.load();
                         }
                     }
-                }>{action}</button>
+                }>{label}</button>
         }
         .into_any()
     }
