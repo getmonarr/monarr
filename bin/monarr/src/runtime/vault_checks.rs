@@ -1271,119 +1271,53 @@ impl MonarrRuntime {
         }
     }
 
-    // INTEGRATION HOOK (Stream B): replace direct MCP list_domains call with
-    // `crate::email::probe_capmail_mcp(&email_cfg)` once Stream B is merged.
     async fn probe_capmail_token(&self, key: &str) -> Result<Value> {
         let Some(token) = self.load_secret_for_probe(key).await? else {
             return Ok(json!({"ok":false,"error":"Save a CapMail provisioning token first."}));
         };
         let cfg = self.config.read().await.clone();
-        let db_cfg = crate::email::load_email_config_from_db_with_vault(&self.db, &self.vault)
-            .await
-            .ok()
-            .flatten();
-        let effective = db_cfg.as_ref().unwrap_or(&cfg.email);
-        let raw_url = effective
-            .muddlemail_mcp_url
-            .as_deref()
-            .or(effective.muddlemail_url.as_deref())
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let Some(raw_url) = raw_url else {
-            return Ok(json!({
-                "ok": false,
-                "error": "CapMail MCP URL is not configured.",
-                "recovery_hint": "Set the CapMail server URL in Settings → Notifications."
-            }));
-        };
-        let candidate = {
-            let trimmed = raw_url.trim_end_matches('/');
-            if trimmed.ends_with("/mcp") {
-                trimmed.to_string()
-            } else {
-                format!("{trimmed}/mcp")
-            }
-        };
-        let validated = match validate_probe_url(&candidate, true) {
-            Ok(u) => u,
-            Err(_) => {
-                return Ok(json!({
-                    "ok": false,
-                    "error": "CapMail MCP URL failed safety validation.",
-                    "recovery_hint": "Use an http(s) URL without embedded credentials or metadata addresses."
-                }))
-            }
-        };
-        let endpoint = sanitize_endpoint_preview(validated.as_str());
-        let http = self.http_pool.no_redirect_lan_safe();
-        let body = json!({
-            "jsonrpc": "2.0",
-            "id": uuid::Uuid::new_v4().to_string(),
-            "method": "tools/call",
-            "params": { "name": "list_domains", "arguments": {} }
+        let mut probe_cfg =
+            crate::email::load_email_config_from_db_with_vault(&self.db, &self.vault)
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| cfg.email.clone());
+        probe_cfg.muddlemail_provision_token = Some(token);
+        let res = crate::email::probe_capmail_mcp(&probe_cfg).await?;
+        let ok = res["ok"].as_bool().unwrap_or(false);
+        let mut out = json!({
+            "ok": ok,
+            "endpoint_preview": res["endpoint"].as_str().unwrap_or_default(),
+            "latency_ms": res["latency_ms"],
         });
-        let resp = match http
-            .post(validated)
-            .bearer_auth(token.expose_secret())
-            .header("Accept", "application/json, text/event-stream")
-            .json(&body)
-            .timeout(Duration::from_secs(12))
-            .send()
-            .await
-        {
-            Ok(r) => r,
-            Err(_) => {
-                return Ok(json!({
-                    "ok": false,
-                    "endpoint_preview": endpoint,
-                    "error": "Could not reach CapMail MCP endpoint. Check URL and connectivity."
-                }))
-            }
-        };
-        let status_code = resp.status().as_u16();
-        if !resp.status().is_success() {
-            let err = match status_code {
-                401 | 403 => "CapMail rejected the provisioning token.",
-                404 => "CapMail MCP endpoint returned 404. Verify the /mcp URL.",
-                429 => "CapMail rate-limited this check. Retry later.",
-                _ => "CapMail MCP returned an unexpected error status.",
-            };
-            return Ok(json!({
-                "ok": false,
-                "status_code": status_code,
-                "endpoint_preview": endpoint,
-                "error": err
-            }));
+        if let Some(code) = res["http_status"].as_u64() {
+            out["status_code"] = json!(code);
         }
-        let raw_text = monarr_kernel::read_bounded_bytes(resp, 256 * 1024)
-            .await
-            .ok()
-            .and_then(|b| String::from_utf8(b).ok())
-            .unwrap_or_default();
-        match crate::email::parse_mcp_tool_response(&raw_text) {
-            Ok(val) => {
-                let domains = val
-                    .get("domains")
-                    .and_then(Value::as_array)
-                    .map_or(0, Vec::len);
-                Ok(json!({
-                    "ok": true,
-                    "status_code": status_code,
-                    "endpoint_preview": endpoint,
-                    "message": format!("CapMail MCP list_domains OK ({domains} domain(s)).")
-                }))
+        if ok {
+            let msg = res["message"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("CapMail MCP list_domains OK.");
+            out["message"] = json!(msg);
+        } else {
+            let err = res["message"]
+                .as_str()
+                .or_else(|| res["error"].as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("CapMail MCP probe failed.");
+            out["error"] = json!(err);
+            if res["error"].as_str() == Some("capmail_url is not configured") {
+                out["recovery_hint"] =
+                    json!("Set the CapMail server URL in Settings → Notifications.");
+            } else if res["http_status"].as_u64() == Some(404) {
+                out["recovery_hint"] = json!(
+                    "Verify the CapMail server URL (including /mcp path) in Settings → Notifications."
+                );
             }
-            Err(_) => Ok(json!({
-                "ok": false,
-                "status_code": status_code,
-                "endpoint_preview": endpoint,
-                "error": "CapMail MCP returned an invalid list_domains response."
-            })),
         }
+        Ok(out)
     }
 
-    // INTEGRATION HOOK (Stream B): switch to `crate::email::test_email_connection_live(&probe_cfg)`
-    // if Stream B exports a dedicated live probe wrapper.
     async fn probe_email_password(&self) -> Result<Value> {
         let Some(password) = self.load_secret_for_probe("email.password").await? else {
             return Ok(json!({"ok":false,"error":"Save an email mailbox password first."}));
@@ -1396,55 +1330,30 @@ impl MonarrRuntime {
                 .flatten()
                 .unwrap_or_else(|| cfg.email.clone());
         probe_cfg.password = Some(password);
-        let has_smtp = probe_cfg
-            .smtp_host
-            .as_deref()
-            .is_some_and(|s| !s.trim().is_empty());
-        let has_incoming = if probe_cfg.incoming_protocol.eq_ignore_ascii_case("pop3") {
-            probe_cfg
-                .pop3_host
-                .as_deref()
-                .is_some_and(|s| !s.trim().is_empty())
+        let res = crate::email::test_email_connection_live(&probe_cfg).await?;
+        let ok = res["ok"].as_bool().unwrap_or(false);
+        let mut out = json!({
+            "ok": ok,
+            "endpoint_preview": res["endpoint"].as_str().unwrap_or_default(),
+            "latency_ms": res["latency_ms"],
+        });
+        if ok {
+            let msg = res["message"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("SMTP/IMAP authentication confirmed.");
+            out["message"] = json!(msg);
         } else {
-            probe_cfg
-                .imap_host
-                .as_deref()
-                .is_some_and(|s| !s.trim().is_empty())
-        };
-        if !has_smtp && !has_incoming {
-            return Ok(json!({
-                "ok": false,
-                "error": "No SMTP or IMAP/POP3 host configured for email probing."
-            }));
+            let err = res["error"]
+                .as_str()
+                .or_else(|| res["message"].as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(
+                    "Could not verify email mailbox credentials. Check host, port, and TLS settings.",
+                );
+            out["error"] = json!(err);
         }
-        // Probe mailbox auth directly via imap_pop mode so password failures are never masked.
-        probe_cfg.mode = "imap_pop".to_string();
-        match crate::email::test_email_connection(&probe_cfg).await {
-            Ok(diag) => {
-                let ok = diag["ok"].as_bool().unwrap_or(false);
-                let summary = diag["summary"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(if ok {
-                        "SMTP/IMAP authentication confirmed."
-                    } else {
-                        "Email authentication failed."
-                    });
-                if ok {
-                    Ok(json!({ "ok": true, "message": summary }))
-                } else {
-                    let err = diag["error"]
-                        .as_str()
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or(summary);
-                    Ok(json!({ "ok": false, "error": err }))
-                }
-            }
-            Err(_) => Ok(json!({
-                "ok": false,
-                "error": "Could not verify email mailbox credentials. Check host, port, and TLS settings."
-            })),
-        }
+        Ok(out)
     }
 
     async fn probe_irc_bridge_password(&self) -> Result<Value> {
@@ -1834,7 +1743,8 @@ impl MonarrRuntime {
             row["test_kind"] = desc.legacy_test_kind.into();
             // Honor KNOWN_SECRETS `verifies_live` for additive API compatibility while
             // `check_kind` is the canonical live-probe classification used by the UI.
-            row["verifies_live"] = (desc.check_kind == "live" && (!e.known || e.verifies_live)).into();
+            row["verifies_live"] =
+                (desc.check_kind == "live" && (!e.known || e.verifies_live)).into();
             row["settings_route"] = desc.settings_route.into();
             row["auth_scheme"] = desc.auth_scheme.into();
             row["endpoint_preview"] = endpoint_preview_for(cfg, key).into();
