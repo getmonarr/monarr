@@ -13,22 +13,21 @@ mod suggestions;
 // Local Non-Generic AnyView & Async Helpers (Zero Generic Monomorphization)
 // ---------------------------------------------------------------------------
 
-fn num_input_ex(
+#[inline(never)]
+fn num_input_id(
+    id: &'static str,
     cls: &'static str,
     min: &'static str,
     max: &'static str,
-    title: &'static str,
-    aria: &'static str,
     sig: RwSignal<String>,
 ) -> AnyView {
     view! {
         <input
+            id=id
             type="number"
             class=cls
             min=min
             max=max
-            title=title
-            aria-label=aria
             prop:value=move || sig.get()
             on:input=move |ev| sig.set(event_target_value(&ev))
         />
@@ -397,7 +396,6 @@ struct ReqState {
     issue_submitting: RwSignal<bool>,
     issue_busy_id: RwSignal<Option<String>>,
     import_plex_busy: RwSignal<bool>,
-    user_busy_id: RwSignal<Option<String>>,
     inv_role: RwSignal<String>,
     inv_max_uses: RwSignal<String>,
     inv_creating: RwSignal<bool>,
@@ -438,7 +436,6 @@ impl ReqState {
             issue_submitting: d::sig_bool(false),
             issue_busy_id: d::sig_opt_str(),
             import_plex_busy: d::sig_bool(false),
-            user_busy_id: d::sig_opt_str(),
             inv_role: d::sig_str("requester"),
             inv_max_uses: d::sig_str("5"),
             inv_creating: d::sig_bool(false),
@@ -1753,6 +1750,20 @@ fn quota_label(u: &Value, effective: &str, raw: &str, days: &str) -> String {
     }
 }
 
+fn quota_row_label(
+    u: &Value,
+    used_key: &str,
+    eff_key: &str,
+    raw_key: &str,
+    days_key: &str,
+) -> String {
+    let base = quota_label(u, eff_key, raw_key, days_key);
+    match u.get(used_key).and_then(Value::as_u64) {
+        Some(used) => crate::api::sbuf!(used, " used · ", base),
+        None => base,
+    }
+}
+
 fn invite_uses(raw: &str) -> Option<u32> {
     raw.trim()
         .parse::<u32>()
@@ -1760,7 +1771,593 @@ fn invite_uses(raw: &str) -> Option<u32> {
         .filter(|n| (1..=100).contains(n))
 }
 
+fn parse_quota_num(raw: &str, min: u32, max: u32) -> Option<u32> {
+    raw.trim()
+        .parse::<u32>()
+        .ok()
+        .filter(|n| *n >= min && *n <= max)
+}
+
+#[derive(Clone, Copy)]
+struct UserAdminUi {
+    modal_open: RwSignal<bool>,
+    editing_id: RwSignal<Option<String>>,
+    editing_self: RwSignal<bool>,
+    saving: RwSignal<bool>,
+    err: RwSignal<String>,
+    usage_hint: RwSignal<String>,
+    username: RwSignal<String>,
+    display_name: RwSignal<String>,
+    email: RwSignal<String>,
+    role: RwSignal<String>,
+    enabled: RwSignal<bool>,
+    password: RwSignal<String>,
+    mv_mode: RwSignal<String>,
+    mv_limit: RwSignal<String>,
+    mv_days: RwSignal<String>,
+    tv_mode: RwSignal<String>,
+    tv_limit: RwSignal<String>,
+    tv_days: RwSignal<String>,
+    aa_mv: RwSignal<bool>,
+    aa_tv: RwSignal<bool>,
+    allow_4k: RwSignal<bool>,
+    aa_4k: RwSignal<bool>,
+    def_loaded: RwSignal<bool>,
+    def_editing: RwSignal<bool>,
+    def_saving: RwSignal<bool>,
+    def_movie: RwSignal<String>,
+    def_tv: RwSignal<String>,
+}
+
+impl UserAdminUi {
+    #[inline(never)]
+    fn new() -> Self {
+        Self {
+            modal_open: d::sig_bool(false),
+            editing_id: d::sig_opt_str(),
+            editing_self: d::sig_bool(false),
+            saving: d::sig_bool(false),
+            err: d::sig_str(""),
+            usage_hint: d::sig_str(""),
+            username: d::sig_str(""),
+            display_name: d::sig_str(""),
+            email: d::sig_str(""),
+            role: d::sig_str("requester"),
+            enabled: d::sig_bool(true),
+            password: d::sig_str(""),
+            mv_mode: d::sig_str("default"),
+            mv_limit: d::sig_str("5"),
+            mv_days: d::sig_str("7"),
+            tv_mode: d::sig_str("default"),
+            tv_limit: d::sig_str("5"),
+            tv_days: d::sig_str("7"),
+            aa_mv: d::sig_bool(false),
+            aa_tv: d::sig_bool(false),
+            allow_4k: d::sig_bool(false),
+            aa_4k: d::sig_bool(false),
+            def_loaded: d::sig_bool(false),
+            def_editing: d::sig_bool(false),
+            def_saving: d::sig_bool(false),
+            def_movie: d::sig_str("5"),
+            def_tv: d::sig_str("5"),
+        }
+    }
+
+    #[inline(never)]
+    fn open_create(self) {
+        self.editing_id.set(None);
+        self.editing_self.set(false);
+        self.err.set(String::new());
+        self.usage_hint.set(String::new());
+        self.username.set(String::new());
+        self.display_name.set(String::new());
+        self.email.set(String::new());
+        self.role.set("requester".into());
+        self.enabled.set(true);
+        self.password.set(String::new());
+        self.mv_mode.set("default".into());
+        self.mv_limit.set(self.def_movie.get_untracked());
+        self.mv_days.set("7".into());
+        self.tv_mode.set("default".into());
+        self.tv_limit.set(self.def_tv.get_untracked());
+        self.tv_days.set("7".into());
+        self.aa_mv.set(false);
+        self.aa_tv.set(false);
+        self.allow_4k.set(false);
+        self.aa_4k.set(false);
+        self.modal_open.set(true);
+    }
+
+    #[inline(never)]
+    fn open_edit(self, u: &Value, is_self: bool) {
+        let id = s_field(u, &["id"]).to_string();
+        self.editing_id.set(Some(id.clone()));
+        self.editing_self.set(is_self);
+        self.err.set(String::new());
+        self.usage_hint.set(String::new());
+        self.username.set(s_field(u, &["username"]).to_string());
+        self.display_name
+            .set(s_field(u, &["display_name"]).to_string());
+        self.email.set(s_field(u, &["email"]).to_string());
+        let r = s_field(u, &["role"]).to_ascii_lowercase();
+        self.role
+            .set(if r.is_empty() { "requester".into() } else { r });
+        self.enabled
+            .set(u.get("enabled").and_then(Value::as_bool).unwrap_or(true));
+        self.password.set(String::new());
+        match u.get("movie_quota_limit").and_then(Value::as_u64) {
+            Some(lim) => {
+                self.mv_mode.set("custom".into());
+                self.mv_limit.set(lim.to_string());
+            }
+            None => {
+                self.mv_mode.set("default".into());
+                self.mv_limit.set(self.def_movie.get_untracked());
+            }
+        }
+        self.mv_days
+            .set(i_field(u, &["movie_quota_days"]).max(1).to_string());
+        match u.get("tv_quota_limit").and_then(Value::as_u64) {
+            Some(lim) => {
+                self.tv_mode.set("custom".into());
+                self.tv_limit.set(lim.to_string());
+            }
+            None => {
+                self.tv_mode.set("default".into());
+                self.tv_limit.set(self.def_tv.get_untracked());
+            }
+        }
+        self.tv_days
+            .set(i_field(u, &["tv_quota_days"]).max(1).to_string());
+        self.aa_mv.set(b_field(u, &["auto_approve_movies"]));
+        self.aa_tv.set(b_field(u, &["auto_approve_tv"]));
+        self.allow_4k.set(b_field(u, &["allow_4k_requests"]));
+        self.aa_4k.set(b_field(u, &["auto_approve_4k"]));
+        self.modal_open.set(true);
+        let hint_sig = self.usage_hint;
+        let edit_sig = self.editing_id;
+        let id_cmp = id.clone();
+        fetch_json(
+            crate::api::sbuf!("/api/v1/users/", url_encode(&id), "/quota"),
+            Box::new(move |v| {
+                if edit_sig.try_get_untracked().flatten().as_deref() == Some(id_cmp.as_str()) {
+                    let mu = i_field(&v, &["movie_used"]);
+                    let tu = i_field(&v, &["tv_used"]);
+                    let _ = hint_sig.try_set(crate::api::sbuf!(
+                        "Current usage — Movies: ",
+                        mu,
+                        " · TV: ",
+                        tu
+                    ));
+                }
+            }),
+            None,
+            None,
+        );
+    }
+
+    #[inline(never)]
+    fn submit(self, app: AppState) {
+        let is_edit = self.editing_id.get_untracked().is_some();
+        let is_self = self.editing_self.get_untracked();
+        let uname = self.username.get_untracked().trim().to_string();
+        if !is_edit && uname.is_empty() {
+            self.err.set("Username is required.".into());
+            return;
+        }
+        let pw = self.password.get_untracked();
+        if !pw.is_empty() && pw.chars().count() < 8 {
+            self.err
+                .set("Password must be at least 8 characters.".into());
+            return;
+        }
+        let role = self.role.get_untracked();
+        let mv_lim = if self.mv_mode.get_untracked() == "custom" {
+            let Some(n) = parse_quota_num(&self.mv_limit.get_untracked(), 0, 10_000) else {
+                self.err
+                    .set("Movie quota limit must be a whole number (0–10000).".into());
+                return;
+            };
+            Some(n)
+        } else {
+            None
+        };
+        let Some(mv_days) = parse_quota_num(&self.mv_days.get_untracked(), 1, 365) else {
+            self.err
+                .set("Movie quota window must be 1–365 days.".into());
+            return;
+        };
+        let tv_lim = if self.tv_mode.get_untracked() == "custom" {
+            let Some(n) = parse_quota_num(&self.tv_limit.get_untracked(), 0, 10_000) else {
+                self.err
+                    .set("TV quota limit must be a whole number (0–10000).".into());
+                return;
+            };
+            Some(n)
+        } else {
+            None
+        };
+        let Some(tv_days) = parse_quota_num(&self.tv_days.get_untracked(), 1, 365) else {
+            self.err.set("TV quota window must be 1–365 days.".into());
+            return;
+        };
+        let dn = self.display_name.get_untracked().trim().to_string();
+        let em = self.email.get_untracked().trim().to_string();
+        let mut body = json!({
+            "display_name": if dn.is_empty() { Value::Null } else { json!(dn) },
+            "email": if em.is_empty() { Value::Null } else { json!(em) },
+            "movie_quota_limit": mv_lim.map_or(Value::Null, |n| json!(n)),
+            "movie_quota_days": mv_days,
+            "tv_quota_limit": tv_lim.map_or(Value::Null, |n| json!(n)),
+            "tv_quota_days": tv_days,
+            "auto_approve_movies": self.aa_mv.get_untracked(),
+            "auto_approve_tv": self.aa_tv.get_untracked(),
+            "allow_4k_requests": self.allow_4k.get_untracked(),
+            "auto_approve_4k": self.aa_4k.get_untracked(),
+        });
+        if let Some(o) = body.as_object_mut() {
+            if !is_edit {
+                o.insert("username".into(), json!(uname));
+            }
+            if !is_self {
+                o.insert("role".into(), json!(role));
+                o.insert("enabled".into(), json!(self.enabled.get_untracked()));
+                if !pw.is_empty() {
+                    o.insert("password".into(), json!(pw));
+                }
+            }
+        }
+        self.err.set(String::new());
+        self.saving.set(true);
+        let (method, ep, ok_msg) = match self.editing_id.get_untracked() {
+            Some(id) => (
+                "PATCH",
+                crate::api::fmt_pre("/api/v1/auth/users/", &url_encode(&id)),
+                "User updated",
+            ),
+            None => ("POST", "/api/v1/auth/users".to_string(), "User created"),
+        };
+        run_api(
+            method,
+            ep,
+            body,
+            Box::new(move |_| {
+                self.modal_open.set(false);
+                self.password.set(String::new());
+                app.toast("ok", ok_msg);
+                app.trigger_refresh();
+            }),
+            Box::new(move |e| {
+                let _ = self.err.try_set(e);
+            }),
+            Some(Box::new(move || {
+                let _ = self.saving.try_set(false);
+            })),
+        );
+    }
+}
+
+#[inline(never)]
+fn quota_editor_block(
+    title: &'static str,
+    mode: RwSignal<String>,
+    limit: RwSignal<String>,
+    days: RwSignal<String>,
+) -> AnyView {
+    d::el(
+        "subbox stack",
+        vec![
+            d::div_t("field-label", title.to_string()),
+            d::field_select(
+                "Mode",
+                mode,
+                &[
+                    ("default", "Use default (inherit global)"),
+                    ("custom", "Custom limit (0 = paused)"),
+                ],
+            ),
+            d::show_if_boxed(
+                Box::new(move || mode.get() == "custom"),
+                Box::new(move || {
+                    d::el(
+                        "two-col",
+                        vec![
+                            d::field_input_ty("Limit", "number", "0–10000", limit),
+                            d::field_input_ty("Window (days)", "number", "7", days),
+                        ],
+                    )
+                }),
+            ),
+        ],
+    )
+}
+
+#[inline(never)]
+fn render_user_modal(app: AppState, ui: UserAdminUi) -> AnyView {
+    let body = std::sync::Arc::new(move || {
+        let is_edit = ui.editing_id.get().is_some();
+        let is_self = ui.editing_self.get();
+        let role_sel = view! {
+            <div class="field">
+                <label>"Role"</label>
+                <select
+                    aria-label="Role"
+                    disabled=move || ui.editing_self.get()
+                    prop:value=move || ui.role.get()
+                    on:change=move |ev| ui.role.set(event_target_value(&ev))
+                >
+                    <option value="requester">"Requester"</option>
+                    <option value="manager">"Manager"</option>
+                    <option value="admin">"Admin"</option>
+                </select>
+            </div>
+        }
+        .into_any();
+        let enabled_chk = d::check_ex(
+            "Account enabled",
+            Box::new(move || ui.enabled.get()),
+            Box::new(move || ui.editing_self.get()),
+            Box::new(move |v| ui.enabled.set(v)),
+        );
+        let uname_view = if is_edit {
+            d::el(
+                "field",
+                vec![
+                    d::label_for("", "Username".into()),
+                    d::div_t("badge sensitive-text", ui.username.get_untracked()),
+                ],
+            )
+        } else {
+            d::field_input("Username", "e.g. alex", ui.username)
+        };
+        let pw_view = if is_self {
+            d::div_t(
+                "field-hint",
+                "To change your own password, use account password settings (requires current password).".into(),
+            )
+        } else {
+            d::el(
+                "stack",
+                vec![
+                    d::field_input_ty(
+                        if is_edit {
+                            "Reset Password (optional)"
+                        } else {
+                            "Password (optional, min 8 chars)"
+                        },
+                        "password",
+                        "Leave blank to keep unchanged",
+                        ui.password,
+                    ),
+                    d::div_t(
+                        "field-hint",
+                        "Setting or resetting a password revokes all active sessions for this user.".into(),
+                    ),
+                ],
+            )
+        };
+        let kids = vec![
+            d::show_if_boxed(
+                Box::new(move || !ui.err.get().is_empty()),
+                Box::new(move || d::div_t("banner danger", ui.err.get())),
+            ),
+            d::show_if_boxed(
+                Box::new(move || ui.editing_self.get()),
+                Box::new(move || {
+                    d::div_t(
+                        "banner warn",
+                        "You cannot demote or disable your own admin account.".into(),
+                    )
+                }),
+            ),
+            d::el(
+                "two-col",
+                vec![
+                    uname_view,
+                    d::field_input("Display Name", "Optional display name", ui.display_name),
+                ],
+            ),
+            d::el(
+                "two-col",
+                vec![
+                    d::field_input_ty("Email", "email", "user@example.com", ui.email),
+                    role_sel,
+                ],
+            ),
+            enabled_chk,
+            pw_view,
+            d::show_if_boxed(
+                Box::new(move || !ui.usage_hint.get().is_empty()),
+                Box::new(move || d::div_t("field-hint", ui.usage_hint.get())),
+            ),
+            d::show_if_boxed(
+                Box::new(move || ui.role.get() == "admin"),
+                Box::new(|| {
+                    d::div_t(
+                        "field-hint",
+                        "Admins always have unlimited requests.".into(),
+                    )
+                }),
+            ),
+            d::show_if_boxed(
+                Box::new(move || ui.role.get() != "admin"),
+                Box::new(move || {
+                    d::el(
+                        "stack",
+                        vec![
+                            quota_editor_block("Movie Quota", ui.mv_mode, ui.mv_limit, ui.mv_days),
+                            quota_editor_block("TV Quota", ui.tv_mode, ui.tv_limit, ui.tv_days),
+                        ],
+                    )
+                }),
+            ),
+            d::el(
+                "subbox stack",
+                vec![
+                    d::div_t("field-label", "Permissions".into()),
+                    d::el(
+                        "two-col",
+                        vec![
+                            d::checkbox_row("check-row", "Auto-approve Movies", ui.aa_mv),
+                            d::checkbox_row("check-row", "Auto-approve TV", ui.aa_tv),
+                            d::checkbox_row("check-row", "Allow 4K Requests", ui.allow_4k),
+                            d::checkbox_row("check-row", "Auto-approve 4K", ui.aa_4k),
+                        ],
+                    ),
+                ],
+            ),
+            d::el(
+                "flex wrap",
+                vec![
+                    d::btn_busy_lbl(
+                        "btn sm primary",
+                        if is_edit {
+                            "Save Changes"
+                        } else {
+                            "Create User"
+                        },
+                        "Saving...",
+                        Box::new(move || ui.saving.get()),
+                        Box::new(move || ui.submit(app)),
+                    ),
+                    d::btn("btn sm", "Cancel", move || ui.modal_open.set(false)),
+                ],
+            ),
+        ];
+        d::el("stack", kids)
+    });
+    d::show_if_boxed(
+        Box::new(move || ui.modal_open.get()),
+        Box::new(move || {
+            let title = if ui.editing_id.get_untracked().is_some() {
+                "Edit User"
+            } else {
+                "Add User"
+            };
+            d::modal_narrow_boxed(ui.modal_open, title, body.clone())
+        }),
+    )
+}
+
 fn render_users_invites_tab(app: AppState, st: ReqState) -> AnyView {
+    let ui = UserAdminUi::new();
+    Effect::new(move |_| {
+        let _t = app.refresh_tick.get();
+        if ui.def_editing.get_untracked() || ui.def_saving.get_untracked() {
+            return;
+        }
+        fetch_json(
+            "/api/v1/config".into(),
+            Box::new(move |v| {
+                if let Some(req) = v.get("arr").and_then(|a| a.get("requests")) {
+                    let dm = req
+                        .get("default_movie_weekly_quota")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(5);
+                    let dt = req
+                        .get("default_tv_weekly_quota")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(5);
+                    let _ = ui.def_movie.try_set(dm.to_string());
+                    let _ = ui.def_tv.try_set(dt.to_string());
+                    let _ = ui.def_loaded.try_set(true);
+                }
+            }),
+            None,
+            None,
+        );
+    });
+
+    let defaults_strip = d::dyn_v_boxed(Box::new(move || {
+        if !ui.def_editing.get() {
+            let summary = if ui.def_loaded.get() {
+                crate::api::sbuf!(
+                    "Default Quotas (inherited): Movies ",
+                    ui.def_movie.get(),
+                    " / 7d · TV ",
+                    ui.def_tv.get(),
+                    " / 7d"
+                )
+            } else {
+                "Default Quotas (inherited): loading…".into()
+            };
+            d::el(
+                "user-defaults-strip",
+                vec![
+                    d::span_t("field-hint", summary),
+                    d::btn("btn xs", "Edit Defaults", move || ui.def_editing.set(true)),
+                ],
+            )
+        } else {
+            d::el(
+                "user-defaults-strip",
+                vec![
+                    d::el(
+                        "invite-uses-field",
+                        vec![
+                            d::label_for("def-mv-quota", "Movies / 7d".into()),
+                            num_input_id(
+                                "def-mv-quota",
+                                "input-sm w-74",
+                                "0",
+                                "10000",
+                                ui.def_movie,
+                            ),
+                        ],
+                    ),
+                    d::el(
+                        "invite-uses-field",
+                        vec![
+                            d::label_for("def-tv-quota", "TV / 7d".into()),
+                            num_input_id("def-tv-quota", "input-sm w-74", "0", "10000", ui.def_tv),
+                        ],
+                    ),
+                    d::btn_busy_lbl(
+                        "btn xs primary",
+                        "Save Defaults",
+                        "Saving...",
+                        Box::new(move || ui.def_saving.get()),
+                        Box::new(move || {
+                            let Some(m) = parse_quota_num(&ui.def_movie.get_untracked(), 0, 10_000)
+                            else {
+                                app.toast("danger", "Movie default quota must be 0–10000");
+                                return;
+                            };
+                            let Some(t) = parse_quota_num(&ui.def_tv.get_untracked(), 0, 10_000)
+                            else {
+                                app.toast("danger", "TV default quota must be 0–10000");
+                                return;
+                            };
+                            ui.def_saving.set(true);
+                            run_api(
+                                "PATCH",
+                                "/api/v1/config".into(),
+                                json!({
+                                    "arr": {
+                                        "requests": {
+                                            "default_movie_weekly_quota": m,
+                                            "default_tv_weekly_quota": t
+                                        }
+                                    }
+                                }),
+                                Box::new(move |_| {
+                                    ui.def_editing.set(false);
+                                    app.toast("ok", "Default quotas saved");
+                                    app.trigger_refresh();
+                                }),
+                                Box::new(move |e| app.toast("danger", e)),
+                                Some(Box::new(move || {
+                                    let _ = ui.def_saving.try_set(false);
+                                })),
+                            );
+                        }),
+                    ),
+                    d::btn("btn xs", "Cancel", move || ui.def_editing.set(false)),
+                ],
+            )
+        }
+    }));
+
     let users_card = d::el(
         "card",
         vec![
@@ -1768,38 +2365,48 @@ fn render_users_invites_tab(app: AppState, st: ReqState) -> AnyView {
                 "card-head",
                 vec![
                     d::div_t("card-title", "Users & Quotas".to_string()),
-                    d::btn_busy_lbl(
-                        "btn sm",
-                        "Import Plex Friends",
-                        "Importing...",
-                        Box::new(move || st.import_plex_busy.get()),
-                        Box::new(move || {
-                            st.import_plex_busy.set(true);
-                            run_api(
-                                "POST",
-                                "/api/v1/auth/plex/import-friends".to_string(),
-                                json!({}),
-                                Box::new(move |v| {
-                                    let cnt = i_field(&v, &["imported_count", "friends_imported"]);
-                                    app.toast(
-                                        "ok",
-                                        crate::api::fmt_wrap(
-                                            "Imported ",
-                                            &(cnt),
-                                            " Plex friend(s)",
-                                        ),
+                    d::el(
+                        "flex wrap",
+                        vec![
+                            d::btn("btn sm primary", "+ Add User", move || ui.open_create()),
+                            d::btn_busy_lbl(
+                                "btn sm",
+                                "Import Plex Friends",
+                                "Importing...",
+                                Box::new(move || st.import_plex_busy.get()),
+                                Box::new(move || {
+                                    st.import_plex_busy.set(true);
+                                    run_api(
+                                        "POST",
+                                        "/api/v1/auth/plex/import-friends".to_string(),
+                                        json!({}),
+                                        Box::new(move |v| {
+                                            let cnt = i_field(
+                                                &v,
+                                                &["imported_count", "friends_imported"],
+                                            );
+                                            app.toast(
+                                                "ok",
+                                                crate::api::fmt_wrap(
+                                                    "Imported ",
+                                                    &(cnt),
+                                                    " Plex friend(s)",
+                                                ),
+                                            );
+                                            app.trigger_refresh();
+                                        }),
+                                        Box::new(move |e| app.toast("danger", e)),
+                                        Some(Box::new(move || {
+                                            let _ = st.import_plex_busy.try_set(false);
+                                        })),
                                     );
-                                    app.trigger_refresh();
                                 }),
-                                Box::new(move |e| app.toast("danger", e)),
-                                Some(Box::new(move || {
-                                    let _ = st.import_plex_busy.try_set(false);
-                                })),
-                            );
-                        }),
+                            ),
+                        ],
                     ),
                 ],
             ),
+            defaults_strip,
             d::dyn_v_boxed(Box::new(move || {
                 if !requests_portal_available(app) {
                     return unavailable(app);
@@ -1811,19 +2418,38 @@ fn render_users_invites_tab(app: AppState, st: ReqState) -> AnyView {
                 if list.is_empty() {
                     return d::empty_state("No portal users yet", "");
                 }
+                let auth = app.auth.get();
+                let enabled_admin_count = list
+                    .iter()
+                    .filter(|u| {
+                        s_field(u, &["role"]).eq_ignore_ascii_case("admin")
+                            && u.get("enabled").and_then(Value::as_bool).unwrap_or(true)
+                    })
+                    .count();
                 let rows = list
                     .into_iter()
                     .map(|u| {
                         let id = s_field(&u, &["id"]).to_string();
-                        let name = s_field(&u, &["username", "email"]).to_string();
+                        let uname = s_field(&u, &["username", "email"]).to_string();
+                        let dname = s_field(&u, &["display_name"]).to_string();
+                        let display = if !dname.is_empty() && dname != uname {
+                            crate::api::sbuf!(dname, " (", uname, ")")
+                        } else {
+                            uname.clone()
+                        };
                         let role = s_field(&u, &["role"]).to_string();
                         let is_u_admin = role.eq_ignore_ascii_case("admin");
+                        let is_u_enabled =
+                            u.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+                        let is_self = auth.session_user
+                            && !auth.username.is_empty()
+                            && auth.username.eq_ignore_ascii_case(s_field(&u, &["username"]));
+                        let is_last_admin = is_u_admin && is_u_enabled && enabled_admin_count <= 1;
                         let aa_mv = b_field(&u, &["auto_approve_movies"]);
                         let aa_tv = b_field(&u, &["auto_approve_tv"]);
-                        let aa_both = aa_mv && aa_tv;
                         let (aa_tone, aa_lbl) = if is_u_admin {
-                            ("ok", "Auto-Approve: Admin (Always)")
-                        } else if aa_both {
+                            ("ok", "Auto-Approve: Admin")
+                        } else if aa_mv && aa_tv {
                             ("ok", "Auto-Approve: On")
                         } else if aa_mv || aa_tv {
                             ("info", "Auto-Approve: Partial")
@@ -1832,69 +2458,89 @@ fn render_users_invites_tab(app: AppState, st: ReqState) -> AnyView {
                         };
                         let q_summary = crate::api::sbuf!(
                             "Movies ",
-                            quota_label(
+                            quota_row_label(
                                 &u,
+                                "movie_used",
                                 "effective_movie_limit",
                                 "movie_quota_limit",
                                 "movie_quota_days"
                             ),
                             " · TV ",
-                            quota_label(
+                            quota_row_label(
                                 &u,
+                                "tv_used",
                                 "effective_tv_limit",
                                 "tv_quota_limit",
                                 "tv_quota_days"
                             )
                         );
-                        let id_sv = StoredValue::new(id);
+                        let u_sv = StoredValue::new(u);
+                        let del_sv = StoredValue::new((id, uname));
+                        let del_disabled = is_self || is_last_admin;
+                        let del_title = if is_self {
+                            "Cannot delete your own account"
+                        } else if is_last_admin {
+                            "Cannot delete the last enabled admin"
+                        } else {
+                            "Delete user"
+                        };
 
-                        let mut kids = vec![d::el(
-                            "mw-0",
+                        d::el(
+                            "subbox row",
                             vec![
+                                d::el(
+                                    "mw-0",
+                                    vec![
+                                        d::el(
+                                            "flex wrap",
+                                            vec![
+                                                d::strong_cls("sensitive-text", display),
+                                                d::span_t("badge", role),
+                                                d::status_badge(
+                                                    if is_u_enabled { "ok" } else { "danger" },
+                                                    if is_u_enabled {
+                                                        "Enabled"
+                                                    } else {
+                                                        "Disabled"
+                                                    }
+                                                    .to_string(),
+                                                ),
+                                                d::status_badge(aa_tone, aa_lbl.to_string()),
+                                            ],
+                                        ),
+                                        d::div_t("field-hint", q_summary),
+                                    ],
+                                ),
                                 d::el(
                                     "flex wrap",
                                     vec![
-                                        d::strong_cls("sensitive-text", name),
-                                        d::span_t("badge", role),
-                                        d::status_badge(aa_tone, aa_lbl.to_string()),
+                                        d::btn("btn xs", "Edit", move || {
+                                            u_sv.with_value(|row| ui.open_edit(row, is_self));
+                                        }),
+                                        d::btn_dis_fn(
+                                            "btn xs danger",
+                                            "Delete",
+                                            Box::new(move || del_disabled),
+                                            del_title,
+                                            Box::new(move || {
+                                                let (uid, name) = del_sv.get_value();
+                                                app.confirm_delete(
+                                                    "Delete User?",
+                                                    name,
+                                                    "Permanently deletes this account and revokes all active sessions. This cannot be undone.".to_string(),
+                                                    "Delete User",
+                                                    crate::api::fmt_pre(
+                                                        "/api/v1/auth/users/",
+                                                        &url_encode(&uid),
+                                                    ),
+                                                    "User deleted",
+                                                );
+                                            }),
+                                        ),
                                     ],
                                 ),
-                                d::div_t("field-hint", q_summary),
                             ],
-                        )];
-                        if !is_u_admin {
-                            kids.push(id_busy_btn(
-                                "btn xs",
-                                "Toggle Auto-Approve",
-                                "Saving...",
-                                st.user_busy_id,
-                                id_sv,
-                                Box::new(move || {
-                                    let i = id_sv.get_value();
-                                    let next = !aa_both;
-                                    run_id_toast_api(
-                                        app,
-                                        st.user_busy_id,
-                                        i.clone(),
-                                        "PATCH",
-                                        crate::api::fmt_pre(
-                                            "/api/v1/auth/users/",
-                                            &(url_encode(&i)),
-                                        ),
-                                        json!({
-                                            "auto_approve_movies": next,
-                                            "auto_approve_tv": next
-                                        }),
-                                        if next {
-                                            "Auto-approve enabled"
-                                        } else {
-                                            "Auto-approve disabled"
-                                        },
-                                    );
-                                }),
-                            ));
-                        }
-                        d::el("subbox row", kids)
+                        )
                     })
                     .collect();
                 d::el("stack", rows)
@@ -1927,13 +2573,18 @@ fn render_users_invites_tab(app: AppState, st: ReqState) -> AnyView {
                                 st.inv_role,
                                 &[("requester", "Requester"), ("manager", "Manager")],
                             ),
-                            num_input_ex(
-                                "input-sm w-74",
-                                "1",
-                                "100",
-                                "Max uses",
-                                "Max uses",
-                                st.inv_max_uses,
+                            d::el(
+                                "invite-uses-field",
+                                vec![
+                                    d::label_for("invite-max-uses", "Max uses".into()),
+                                    num_input_id(
+                                        "invite-max-uses",
+                                        "input-sm w-74",
+                                        "1",
+                                        "100",
+                                        st.inv_max_uses,
+                                    ),
+                                ],
                             ),
                             d::show_if(
                                 move || invite_uses(&st.inv_max_uses.get()).is_none(),
@@ -2100,7 +2751,13 @@ fn render_users_invites_tab(app: AppState, st: ReqState) -> AnyView {
         ],
     );
 
-    d::el("two-col", vec![users_card, invites_card])
+    d::el(
+        "",
+        vec![
+            d::el("two-col", vec![users_card, invites_card]),
+            render_user_modal(app, ui),
+        ],
+    )
 }
 
 fn split_csv(raw: &str) -> Vec<String> {
@@ -2965,7 +3622,7 @@ pub(crate) fn render_notifications_workspace(app: AppState) -> AnyView {
     let email_feedback = d::sig_null();
     let em_enabled = d::sig_bool(false);
     let em_notify = d::sig_bool(true);
-    let em_mode = d::sig_str("imap_pop");
+    let em_mode = d::sig_str("capmail");
     let em_addr = d::sig_str("");
     let em_name = d::sig_str("");
     let em_to = d::sig_str("");
@@ -3009,7 +3666,11 @@ pub(crate) fn render_notifications_workspace(app: AppState) -> AnyView {
         em_notify.set(b_field(v, &["notify_on_events"]));
         let m = s_field(v, &["mode"]);
         if !m.is_empty() {
-            em_mode.set(m.to_string());
+            em_mode.set(if m.eq_ignore_ascii_case("imap_pop") {
+                "imap_pop".into()
+            } else {
+                "capmail".into()
+            });
         }
         em_addr.set(s_field(v, &["address"]).to_string());
         em_name.set(s_field(v, &["display_name"]).to_string());
@@ -3042,8 +3703,8 @@ pub(crate) fn render_notifications_workspace(app: AppState) -> AnyView {
             }
             em_in_tls.set(b_field(v, &["imap_tls"]));
         }
-        em_mm_url.set(s_field(v, &["muddlemail_url"]).to_string());
-        em_mm_domain.set(s_field(v, &["muddlemail_domain"]).to_string());
+        em_mm_url.set(s_field(v, &["capmail_url", "muddlemail_url"]).to_string());
+        em_mm_domain.set(s_field(v, &["capmail_domain", "muddlemail_domain"]).to_string());
         email_st.set(v.clone());
     };
 
@@ -3088,7 +3749,7 @@ pub(crate) fn render_notifications_workspace(app: AppState) -> AnyView {
     let save_email = move || {
         let mode = em_mode.get_untracked();
         let proto = em_in_proto.get_untracked();
-        let (smtp_port, in_port) = if mode == "muddlemail" {
+        let (smtp_port, in_port) = if mode == "capmail" {
             (
                 valid_port(&em_smtp_port.get_untracked()).unwrap_or(587),
                 valid_port(&em_in_port.get_untracked()).unwrap_or(993),
@@ -3131,18 +3792,18 @@ pub(crate) fn render_notifications_workspace(app: AppState) -> AnyView {
             "username": em_user.get_untracked().trim(),
         });
         if let Some(obj) = body.as_object_mut() {
-            if mode == "muddlemail" || !mm_url.is_empty() {
-                obj.insert("muddlemail_url".into(), json!(mm_url));
+            if mode == "capmail" || !mm_url.is_empty() {
+                obj.insert("capmail_url".into(), json!(mm_url));
             }
-            if mode == "muddlemail" || !mm_domain.is_empty() {
-                obj.insert("muddlemail_domain".into(), json!(mm_domain));
+            if mode == "capmail" || !mm_domain.is_empty() {
+                obj.insert("capmail_domain".into(), json!(mm_domain));
             }
-            if mode != "muddlemail" || !smtp_host.is_empty() {
+            if mode != "capmail" || !smtp_host.is_empty() {
                 obj.insert("smtp_host".into(), json!(smtp_host));
                 obj.insert("smtp_port".into(), json!(smtp_port));
                 obj.insert("smtp_tls".into(), json!(em_smtp_tls.get_untracked()));
             }
-            if mode != "muddlemail" || !in_host.is_empty() {
+            if mode != "capmail" || !in_host.is_empty() {
                 obj.insert("incoming_protocol".into(), json!(proto));
                 if proto == "pop3" {
                     obj.insert("pop3_host".into(), json!(in_host));
@@ -3161,7 +3822,7 @@ pub(crate) fn render_notifications_workspace(app: AppState) -> AnyView {
         }
         insert_nonempty_str(
             &mut body,
-            "muddlemail_provision_token",
+            "capmail_provision_token",
             &em_mm_tok.get_untracked(),
         );
         run_email_api(
@@ -3193,25 +3854,51 @@ pub(crate) fn render_notifications_workspace(app: AppState) -> AnyView {
     };
 
     let mode_panel = d::dyn_v_boxed(Box::new(move || {
-        if em_mode.get() == "muddlemail" {
-            let has_tok = b_field(&email_st.get(), &["has_muddlemail_provision_token"]);
+        if em_mode.get() == "capmail" {
+            let st_val = email_st.get();
+            let has_tok = b_field(
+                &st_val,
+                &[
+                    "has_capmail_provision_token",
+                    "has_muddlemail_provision_token",
+                ],
+            );
             let tok_lbl = if has_tok {
-                "Provision Token (Sealed — leave blank to reuse)"
+                "CapMail Provisioning Token (Sealed — leave blank to reuse)"
             } else {
-                "Provision Token"
+                "CapMail Provisioning Token"
             };
-            d::details_box(
+            d::el(
                 "subbox stack",
-                "",
-                d::text("Advanced mailbox provisioning"),
                 vec![
+                    d::el(
+                        "provider-onboard",
+                        vec![
+                            d::el(
+                                "mw-0",
+                                vec![
+                                    d::strong_t("Recommended: muddlEmail".into()),
+                                    d::div_t(
+                                        "field-hint",
+                                        "1. Create a domain-scoped provisioning token (zero mail.read/send scopes). 2. Paste it below and click Provision Mailbox.".into(),
+                                    ),
+                                ],
+                            ),
+                            d::btn("btn xs", "Fill muddlEmail defaults", move || {
+                                em_mode.set("capmail".into());
+                                em_mm_url.set("https://mail.muddlemail.com".into());
+                                email_dirty.set(true);
+                                email_revision.update(|n| *n += 1);
+                            }),
+                        ],
+                    ),
                     d::el(
                         "two-col",
                         vec![
                             d::field_input_ty(
-                                "MuddleMail URL",
+                                "CapMail Server URL",
                                 "url",
-                                "https://mail.example.com",
+                                "https://mail.muddlemail.com",
                                 em_mm_url,
                             ),
                             d::field_input_ty("Domain", "text", "example.com", em_mm_domain),
@@ -3220,24 +3907,24 @@ pub(crate) fn render_notifications_workspace(app: AppState) -> AnyView {
                     d::field_input_ty(
                         tok_lbl,
                         "password",
-                        "MuddleMail MCP bearer token",
+                        "Domain-scoped CapMail MCP token",
                         em_mm_tok,
                     ),
                     busy_btn(
                         "btn sm",
-                        "Provision MuddleMail",
+                        "Provision Mailbox",
                         "Provisioning...",
                         "provision",
                         email_busy,
                         Box::new(move || {
                             let mut payload = json!({
-                                "muddlemail_url": em_mm_url.get_untracked().trim(),
-                                "domain": em_mm_domain.get_untracked().trim(),
+                                "capmail_url": em_mm_url.get_untracked().trim(),
+                                "capmail_domain": em_mm_domain.get_untracked().trim(),
                                 "address": em_addr.get_untracked().trim(),
                             });
                             insert_nonempty_str(
                                 &mut payload,
-                                "provision_token",
+                                "capmail_provision_token",
                                 &em_mm_tok.get_untracked(),
                             );
                             email_epoch.update(|id| *id += 1);
@@ -3247,8 +3934,8 @@ pub(crate) fn render_notifications_workspace(app: AppState) -> AnyView {
                                 email_busy,
                                 email_feedback,
                                 "provision",
-                                "Provisioning MuddleMail mailbox...",
-                                "MuddleMail provisioning failed",
+                                "Provisioning CapMail mailbox...",
+                                "CapMail provisioning failed",
                                 "POST",
                                 "/api/v1/email/provision",
                                 payload,
@@ -3272,7 +3959,7 @@ pub(crate) fn render_notifications_workspace(app: AppState) -> AnyView {
                                     set_email_feedback(
                                         email_feedback,
                                         "ok",
-                                        "MuddleMail mailbox provisioned",
+                                        "CapMail mailbox provisioned",
                                         &summary,
                                     );
                                     app.toast("ok", crate::api::fmt_pre("Provisioned ", &(addr)));
@@ -3336,10 +4023,10 @@ pub(crate) fn render_notifications_workspace(app: AppState) -> AnyView {
                     d::el(
                         "",
                         vec![
-                            d::div_t("card-title", "Email Alerts (SMTP / MuddleMail)".to_string()),
+                            d::div_t("card-title", "Email Provider (CapMail / SMTP)".to_string()),
                             d::div_t(
                                 "field-hint",
-                                "Server-wide sender for password resets and alerts. Tests use saved settings. Enabled does not confirm delivery."
+                                "Automated mailbox provisioning requires a CapMail-compatible email server (capability-scoped MCP provisioning + SMTP/IMAP). Tests use saved settings."
                                     .to_string(),
                             ),
                         ],
@@ -3386,8 +4073,8 @@ pub(crate) fn render_notifications_workspace(app: AppState) -> AnyView {
                         "Mode",
                         em_mode,
                         &[
-                            ("imap_pop", "SMTP / IMAP / POP3"),
-                            ("muddlemail", "MuddleMail Self-Provision"),
+                            ("capmail", "CapMail-Compatible Provider (Recommended)"),
+                            ("imap_pop", "Manual SMTP / IMAP"),
                         ],
                     ),
                     d::field_input_ty("From Address", "email", "monarr@example.com", em_addr),
