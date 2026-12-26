@@ -631,7 +631,7 @@ impl GuardianEngine {
         let mut cfg = self.config();
         let mut rules = self.rule_set();
         let tracker = share_limits::resolve_tracker_policy(t, &cfg, &rules);
-        let ignore_bonus = policy.ignore_tracker_bonus() && tracker.protect_bonus_points;
+        let ignore_bonus = policy.ignore_tracker_bonus() && tracker.effective_bonus_protection(t);
         if ignore_bonus {
             if !tracker.enforce_hnr
                 || tracker.rule_name.is_none()
