@@ -5194,6 +5194,8 @@ mod tests {
                 channel: "flood".into(),
                 event_kind: format!("flood-{i}"),
                 dry_run: true,
+                tier: None,
+                severity: None,
                 at: Utc::now(),
             });
         }

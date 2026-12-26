@@ -2861,6 +2861,11 @@ pub trait ControlPlane: Send + Sync {
     async fn job_metrics(&self) -> Result<JobMetrics> {
         Err(MonarrError::ModuleUnavailable("job_metrics".into()))
     }
+
+    /// Additive decoupled dispatch hook for Monarr Mycelium (`ModuleId::Swarm`).
+    async fn swarm_dispatch(&self, _action: &str, _payload: Value, _actor: &str) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Swarm))
+    }
 }
 
 /// Opaque authenticated caller context returned by [`McpHttpBridge::authorize_http_token`]

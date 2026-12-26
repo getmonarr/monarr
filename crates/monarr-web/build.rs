@@ -1,8 +1,8 @@
 mod ui_bundle;
 use std::{env, fs, path::Path};
 use ui_bundle::{
-    compress_gzip, ensure_on_demand_modules_lazy, render_boot_with_all_modules, render_globe,
-    short_hash,
+    compress_gzip, ensure_on_demand_modules_lazy, ensure_swarm_module_lazy, render_boot_with_swarm,
+    render_globe, short_hash,
 };
 
 fn emit_asset(
@@ -30,6 +30,8 @@ fn main() {
         "dist/globe.min.js",
         "dist/monarr_globe.js",
         "dist/monarr_globe_bg.wasm",
+        "dist/monarr_swarm.js",
+        "dist/monarr_swarm_bg.wasm",
         "world_land.bin",
         "world_borders.bin",
         "world_fiber.bin",
@@ -182,16 +184,37 @@ fn main() {
         "workflows.js.gz",
         &workflows,
     );
-    let boot_js = render_boot_with_all_modules(
+    let swarm_js =
+        fs::read(dist_dir.join("monarr_swarm.js")).expect("read ui/dist/monarr_swarm.js");
+    let swarm_js_v = emit_asset(
+        out_path,
+        &mut meta,
+        "MONARR_SWARM_JS_ETAG",
+        "monarr_swarm.js.gz",
+        &swarm_js,
+    );
+    let swarm_wasm =
+        fs::read(dist_dir.join("monarr_swarm_bg.wasm")).expect("read ui/dist/monarr_swarm_bg.wasm");
+    let swarm_wasm_v = emit_asset(
+        out_path,
+        &mut meta,
+        "MONARR_SWARM_WASM_ETAG",
+        "monarr_swarm_bg.wasm.gz",
+        &swarm_wasm,
+    );
+    let boot_js = render_boot_with_swarm(
         &boot_raw,
         &wasm_js_v,
         &player_v,
         &reader_v,
         &backlog_v,
         &workflows_v,
+        &swarm_js_v,
+        &swarm_wasm_v,
         &wasm_v,
     );
     ensure_on_demand_modules_lazy(&boot_js).expect("ensure on-demand UI modules stay lazy");
+    ensure_swarm_module_lazy(&boot_js).expect("ensure monarr-swarm module stays lazy");
     let boot_v = emit_asset(
         out_path,
         &mut meta,

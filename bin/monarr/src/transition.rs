@@ -5223,6 +5223,7 @@ impl MonarrRuntime {
                     rate_limit_rpm: 30,
                     min_severity: Default::default(),
                     include_tags: Vec::new(),
+                    redacted_payload_mode: None,
                 };
                 self.notifiarr.upsert_db_channel(input).await?;
             }

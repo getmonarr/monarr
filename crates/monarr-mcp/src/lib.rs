@@ -26,13 +26,14 @@ mod recovery;
 mod resources;
 mod retention_queue;
 mod settings;
+mod swarm_tools;
 mod tools;
 mod usenet;
 
 pub use tools::{is_destructive_tool, is_unconditionally_destructive_tool};
 
 #[cfg(test)]
-const EXPECTED_TOOL_COUNT: usize = 194;
+const EXPECTED_TOOL_COUNT: usize = 204;
 
 pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 pub const MAX_MCP_MESSAGE_BYTES: usize = 24 * 1024 * 1024;

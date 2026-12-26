@@ -26,7 +26,7 @@ use leptos::prelude::*;
 use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 use wasm_bindgen::closure::Closure;
-use wasm_bindgen::JsCast;
+use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::{spawn_local, JsFuture};
 
 mod boards;
@@ -1583,26 +1583,103 @@ fn toggle_sort(
 
 pub(super) fn activity_nav(app: AppState) -> AnyView {
     use crate::state::RequestsTab;
-    let buttons = [
-        (Route::Pipeline(PipelineTab::Transfers), "Transfers"),
-        (Route::Requests(RequestsTab::Requests), "Requests"),
-        (Route::Requests(RequestsTab::Issues), "Issues"),
-        (Route::Pipeline(PipelineTab::Wanted), "Wanted & Subtitles"),
-        (Route::Pipeline(PipelineTab::CrossSeed), "Cross-Seed"),
-        (Route::Pipeline(PipelineTab::History), "History & Blocklist"),
-        (Route::Globe, "Swarm globe"),
-    ]
-    .into_iter()
-    .map(|(target, label)| {
-        let current = target.clone();
-        d::subnav_tab(
-            Box::new(move || app.route.get() == current),
-            label,
-            Box::new(move || app.navigate(target.clone())),
-        )
-    })
-    .collect();
-    k::div("subnav-bar", vec![k::div("subnav-tabs", buttons)])
+    k::div(
+        "subnav-bar",
+        vec![k::dyn_v(Box::new(move || {
+            let mut items = vec![
+                (Route::Pipeline(PipelineTab::Transfers), "Transfers"),
+                (Route::Requests(RequestsTab::Requests), "Requests"),
+                (Route::Requests(RequestsTab::Issues), "Issues"),
+                (Route::Pipeline(PipelineTab::Wanted), "Wanted & Subtitles"),
+                (Route::Pipeline(PipelineTab::CrossSeed), "Cross-Seed"),
+                (Route::Pipeline(PipelineTab::History), "History & Blocklist"),
+                (Route::Globe, "Swarm globe"),
+            ];
+            if app.auth.get().is_admin && app.module_active("swarm") {
+                items.push((Route::Pipeline(PipelineTab::Swarm), "Mycelium"));
+            }
+            let buttons = items
+                .into_iter()
+                .map(|(target, label)| {
+                    let current = target.clone();
+                    d::subnav_tab(
+                        Box::new(move || app.route.get() == current),
+                        label,
+                        Box::new(move || app.navigate(target.clone())),
+                    )
+                })
+                .collect();
+            k::div("subnav-tabs", buttons)
+        }))],
+    )
+}
+
+fn swarm_host(app: AppState) -> AnyView {
+    let err = RwSignal::new(Option::<String>::None);
+    let attempt = RwSignal::new(0u32);
+    Effect::new(move |_| {
+        let _ = attempt.get();
+        if !app.module_active("swarm") {
+            return;
+        }
+        err.set(None);
+        spawn_local(async move {
+            let call = js_sys::Reflect::get(&window(), &JsValue::from_str("monarrLoadSwarm"))
+                .ok()
+                .and_then(|v| v.dyn_into::<js_sys::Function>().ok());
+            let Some(load) = call else {
+                let _ = err.try_set(Some(
+                    "Mycelium loader unavailable. Refresh the page.".to_string(),
+                ));
+                return;
+            };
+            let res = match load.call1(
+                &JsValue::UNDEFINED,
+                &JsValue::from_str("#monarr-swarm-root"),
+            ) {
+                Ok(p) => JsFuture::from(js_sys::Promise::resolve(&p)).await,
+                Err(e) => Err(e),
+            };
+            if let Err(e) = res {
+                let msg = e
+                    .as_string()
+                    .unwrap_or_else(|| "Failed to load Mycelium UI.".to_string());
+                let _ = err.try_set(Some(msg));
+            }
+        });
+    });
+    on_cleanup(|| {
+        if let Ok(unmount) =
+            js_sys::Reflect::get(&window(), &JsValue::from_str("monarrUnmountSwarm"))
+                .and_then(|v| v.dyn_into::<js_sys::Function>())
+        {
+            let _ = unmount.call0(&JsValue::UNDEFINED);
+        }
+    });
+    view! {
+        <div class="page-wrap swarm-page">
+            <Show
+                when=move || app.module_active("swarm")
+                fallback=|| view! {
+                    <div class="card stack">
+                        <h2 class="section-title">"Monarr Mycelium"</h2>
+                        <p class="field-hint">"The private swarm module is disabled or not compiled."</p>
+                    </div>
+                }
+            >
+                <div id="monarr-swarm-root" class="swarm-host" role="region" aria-label="Monarr Mycelium">
+                    <p class="field-hint" role="status">"Loading Monarr Mycelium…"</p>
+                </div>
+                {move || err.get().map(|msg| view! {
+                    <div class="banner danger" role="alert">
+                        <span class="f-1">{msg}</span>
+                        <button class="btn sm" type="button" on:click=move |_| attempt.update(|n| *n += 1)>"Retry"</button>
+                    </div>
+                })}
+            </Show>
+        </div>
+    }
+    .into_any()
 }
 
 #[component]
@@ -1617,6 +1694,7 @@ pub fn PipelineView(tab: Signal<PipelineTab>) -> impl IntoView {
                 PipelineTab::Wanted => wanted_workspace(app),
                 PipelineTab::CrossSeed => crossseed_workspace(app),
                 PipelineTab::History => history_workspace(app),
+                PipelineTab::Swarm => swarm_host(app),
             })),
         ],
     )

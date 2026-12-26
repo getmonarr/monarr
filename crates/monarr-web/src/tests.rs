@@ -1609,12 +1609,16 @@ async fn api_events_recent_enforces_auth_and_returns_newest_first() {
         channel: "discord".into(),
         event_kind: "first".into(),
         dry_run: true,
+        tier: None,
+        severity: None,
         at: chrono::Utc::now(),
     });
     events.publish(monarr_core::MonarrEvent::NotificationDispatched {
         channel: "discord".into(),
         event_kind: "second".into(),
         dry_run: false,
+        tier: None,
+        severity: None,
         at: chrono::Utc::now(),
     });
     let state = WebAppState {
@@ -17880,15 +17884,17 @@ async fn p17b_served_boot_asset_matches_ui_bundle_and_fits_1mib_budget() {
         .read_to_string(&mut served_boot)
         .expect("gunzip served /assets/monarr-boot.js");
 
-    // 3. Exact byte parity with ui_bundle::render_boot_with_all_modules and zero unresolved __*_V__ tokens.
+    // 3. Exact byte parity with ui_bundle::render_boot_with_swarm and zero unresolved __*_V__ tokens.
     let raw_boot = include_str!("ui/dist/monarr_boot.js");
-    let expected_boot = p17b_ui_bundle::render_boot_with_all_modules(
+    let expected_boot = p17b_ui_bundle::render_boot_with_swarm(
         raw_boot,
         assets::MONARR_UI_JS_ETAG.trim_matches('"'),
         assets::PLAYER_JS_ETAG.trim_matches('"'),
         assets::READER_JS_ETAG.trim_matches('"'),
         assets::BACKLOG_JS_ETAG.trim_matches('"'),
         assets::WORKFLOWS_JS_ETAG.trim_matches('"'),
+        assets::MONARR_SWARM_JS_ETAG.trim_matches('"'),
+        assets::MONARR_SWARM_WASM_ETAG.trim_matches('"'),
         assets::MONARR_UI_WASM_ETAG.trim_matches('"'),
     );
     assert_eq!(served_boot.as_bytes(), expected_boot.as_bytes());
@@ -17906,6 +17912,8 @@ async fn p17b_served_boot_asset_matches_ui_bundle_and_fits_1mib_budget() {
         "__READER_V__",
         "__BACKLOG_V__",
         "__WORKFLOWS_V__",
+        "__SWARM_JS_V__",
+        "__SWARM_WASM_V__",
         "__WASM_V__",
         "__CSS_V__",
         "__BOOT_V__",

@@ -1295,6 +1295,15 @@ fn render_requests_tab(app: AppState, st: ReqState, sug: suggestions::Suggestion
             )
         }),
     );
+    let escrow_btn = d::show_if_boxed(
+        Box::new(move || is_admin(app) && app.module_active("swarm")),
+        Box::new(move || {
+            d::btn("btn sm", "Escrow Mycelium Bounty", move || {
+                app.navigate(Route::Pipeline(crate::state::PipelineTab::Swarm));
+                let _ = crate::api::window().location().set_hash("bounties");
+            })
+        }),
+    );
 
     // Consume the handoff once. Titles never go into history or persistent storage.
     let query = RwSignal::new(app.request_filter.get_untracked());
@@ -1322,7 +1331,7 @@ fn render_requests_tab(app: AppState, st: ReqState, sug: suggestions::Suggestion
                 "card-head",
                 vec![
                     d::div_t("card-title", "Media Requests".to_string()),
-                    sync_btn,
+                    d::el("flex wrap", vec![escrow_btn, sync_btn]),
                 ],
             ),
             d::div_t("field-hint", "Approved titles may still be downloading. Look for Available to start watching. Removing a request leaves library monitoring in place.".into()),

@@ -63,6 +63,7 @@ enum CmdAction {
     ToggleAltSpeed,
     OpenQbitFleet,
     OpenQbitCats,
+    SwarmPanel(&'static str),
     ToggleTheme,
     ToggleDensity,
     ToggleIncognito,
@@ -474,6 +475,39 @@ pub fn cmd_palette() -> AnyView {
             });
         }
 
+        if is_admin && app.module_active("swarm") {
+            for (title, sub, panel) in [
+                ("Mycelium: Open Mycelium", "Private swarm console", ""),
+                (
+                    "Mycelium: Standing",
+                    "Tri-clock freshness, PoS wake margin, cryo-freeze & vouchers",
+                    "standing",
+                ),
+                (
+                    "Mycelium: Tree",
+                    "Recursive cluster tree & zero-content risk telemetry",
+                    "tree",
+                ),
+                (
+                    "Mycelium: Bounties",
+                    "Requests & escrow bounties (2-phase dry-run)",
+                    "bounties",
+                ),
+                (
+                    "Mycelium: Ingest Policy",
+                    "4-wall isolation lock, dry-run batch preview & circuit breaker",
+                    "ingest",
+                ),
+            ] {
+                all.push(CmdEntry {
+                    group: "Mycelium",
+                    title: title.to_string(),
+                    subtitle: sub.to_string(),
+                    action: CmdAction::SwarmPanel(panel),
+                });
+            }
+        }
+
         if is_admin {
             all.push(CmdEntry {
                 group: "Media",
@@ -699,6 +733,10 @@ pub fn cmd_palette() -> AnyView {
             CmdAction::OpenQbitCats => {
                 app.qbit_cats_open.set(true);
                 app.navigate(Route::Pipeline(PipelineTab::Transfers));
+            }
+            CmdAction::SwarmPanel(panel) => {
+                app.navigate(Route::Pipeline(PipelineTab::Swarm));
+                let _ = window().location().set_hash(panel);
             }
             CmdAction::ToggleTheme => app.toggle_theme(),
             CmdAction::ToggleDensity => app.toggle_density(),

@@ -93,6 +93,8 @@ pub fn canonical_mod_id(raw: &str) -> &str {
         || trimmed.eq_ignore_ascii_case("media_illustrated")
     {
         "media-illustrated"
+    } else if trimmed.eq_ignore_ascii_case("mycelium") {
+        "swarm"
     } else {
         trimmed
     }
@@ -175,6 +177,7 @@ pub enum PipelineTab {
     Wanted,
     CrossSeed,
     History,
+    Swarm,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -232,6 +235,7 @@ impl Route {
                 PipelineTab::Wanted => "/pipeline/wanted",
                 PipelineTab::CrossSeed => "/pipeline/crossseed",
                 PipelineTab::History => "/pipeline/history",
+                PipelineTab::Swarm => "/pipeline/swarm",
             }
             .to_string(),
             Route::Globe => "/globe".to_string(),
@@ -278,6 +282,7 @@ impl Route {
                 | "wanted/subtitles" | "wanted/queue" => Route::Pipeline(PipelineTab::Wanted),
                 "wanted/history" | "wanted/blocklist" => Route::Pipeline(PipelineTab::History),
                 "crossseed" => Route::Pipeline(PipelineTab::CrossSeed),
+                "swarm" | "mycelium" => Route::Pipeline(PipelineTab::Swarm),
                 "globe" => Route::Globe,
                 "guardian" => Route::Ops(OpsTab::Guardian),
                 "automation" => Route::Ops(OpsTab::Automation),
@@ -325,6 +330,8 @@ impl Route {
             Route::Pipeline(PipelineTab::CrossSeed)
         } else if p == "/pipeline/history" {
             Route::Pipeline(PipelineTab::History)
+        } else if p == "/pipeline/swarm" || p == "/pipeline/mycelium" {
+            Route::Pipeline(PipelineTab::Swarm)
         } else if p.starts_with("/pipeline") {
             Route::Pipeline(PipelineTab::Transfers)
         } else if p == "/globe" {
@@ -382,6 +389,7 @@ impl Route {
             Route::Pipeline(PipelineTab::Wanted) => "Activity · Wanted & Subtitles",
             Route::Pipeline(PipelineTab::CrossSeed) => "Activity · Cross-Seed",
             Route::Pipeline(PipelineTab::History) => "Activity · History & Blocklist",
+            Route::Pipeline(PipelineTab::Swarm) => "Activity · Mycelium",
             Route::Globe => "Swarm Globe",
             Route::Ops(OpsTab::Guardian) => "Manage · Seeding protection",
             Route::Ops(OpsTab::Automation) => "Manage · Automation & IRC",
@@ -1058,6 +1066,12 @@ impl AppState {
 
     pub fn module_active(&self, id: &str) -> bool {
         self.modules.with(|mods| module_active_in(mods, id))
+    }
+
+    pub fn has_transfer_client(&self) -> bool {
+        self.module_active("bt-external")
+            || self.module_active("usenet")
+            || self.module_active("swarm")
     }
 
     pub fn is_module_compiled(&self, id: &str) -> bool {

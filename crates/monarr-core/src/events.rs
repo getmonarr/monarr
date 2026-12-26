@@ -1,3 +1,4 @@
+use crate::arr::NotificationSeverity;
 use crate::qbit::{QbitServerState, QbitSyncStateKind, QbitVpnHealth};
 use crate::types::{MediaKind, ModuleId, ModuleState, TransferBackendKind, TransferInfo};
 use chrono::{DateTime, Utc};
@@ -6,6 +7,25 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use tokio::sync::broadcast;
+
+/// ISA-18.2 notification priority tier for Mycelium swarm alerts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SwarmAlertTier {
+    Urgent,
+    Tactical,
+    Digest,
+}
+
+impl SwarmAlertTier {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Urgent => "urgent",
+            Self::Tactical => "tactical",
+            Self::Digest => "digest",
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -166,6 +186,22 @@ pub enum MonarrEvent {
         channel: String,
         event_kind: String,
         dry_run: bool,
+        #[serde(default)]
+        tier: Option<SwarmAlertTier>,
+        #[serde(default)]
+        severity: Option<NotificationSeverity>,
+        at: DateTime<Utc>,
+    },
+    SwarmAlert {
+        tier: SwarmAlertTier,
+        severity: NotificationSeverity,
+        category: String,
+        title: String,
+        message: String,
+        #[serde(default)]
+        info_hash: Option<String>,
+        #[serde(default)]
+        dedup_key: Option<String>,
         at: DateTime<Utc>,
     },
     IrcMentioned {
@@ -503,6 +539,8 @@ mod tests {
                 channel: "test".to_string(),
                 event_kind: format!("ev-{idx}"),
                 dry_run: true,
+                tier: None,
+                severity: None,
                 at: Utc::now(),
             });
         }

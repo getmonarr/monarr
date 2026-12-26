@@ -19,6 +19,7 @@ pub mod prowlarr_routes;
 pub mod radarr_compat;
 pub mod seerr_compat;
 pub mod sonarr_compat;
+mod swarm_routes;
 mod telemetry;
 pub mod transfer_ops;
 mod usenet_compat;
@@ -906,6 +907,8 @@ fn build_router_with_telemetry_live_config_and_livetv(
         .route("/assets/globe.js", get(globe::asset_globe_js))
         .route("/assets/monarr-globe.js", get(globe::asset_geometry_js))
         .route("/assets/monarr-globe.wasm", get(globe::asset_geometry_wasm))
+        .route("/assets/monarr-swarm.js", get(assets::swarm_js))
+        .route("/assets/monarr-swarm.wasm", get(assets::swarm_wasm))
         .route("/api/v1/globe/status", get(globe::api_globe_status))
         .route("/api/v1/globe/snapshot", get(globe::api_globe_snapshot))
         .route("/api/v1/globe/history", get(globe::api_globe_history))
@@ -968,6 +971,7 @@ fn build_router_with_telemetry_live_config_and_livetv(
         )
         .merge(parity_routes::router().with_state(state.clone()))
         .merge(livetv_routes::router().with_state(state.clone()))
+        .merge(swarm_routes::router(state.clone()).with_state(state.clone()))
         .merge(
             prowlarr_routes::torznab_router()
                 .with_state(state.clone())
@@ -1741,6 +1745,8 @@ mod read_cache_listener_tests {
                 channel: "test".to_string(),
                 event_kind: format!("ev-{idx}"),
                 dry_run: true,
+                tier: None,
+                severity: None,
                 at: Utc::now(),
             });
         }

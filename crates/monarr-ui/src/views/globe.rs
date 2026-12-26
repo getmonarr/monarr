@@ -69,7 +69,7 @@ pub fn globe_view() -> AnyView {
     view! {
         <div class="page-wrap full-bleed">
             <section id="tab-globe" class="globe-section" aria-label="Swarm Globe">
-                <div id="globe-stage" class="globe-stage" data-bt=move || app.module_active("bt-external").to_string()>
+                <div id="globe-stage" class="globe-stage" data-bt=move || app.module_active("bt-external").to_string() data-swarm=move || app.module_active("swarm").to_string()>
                     <canvas id="globe-canvas"></canvas>
                     <canvas id="globe-2d-canvas" node_ref=c2d_ref></canvas>
                     <canvas id="globe-label-canvas"></canvas>
@@ -124,6 +124,7 @@ pub fn globe_view() -> AnyView {
                                     <span id="globe-stat-dl" class="globe-kpi mono is-dl">"↓ 0 B/s"</span>
                                     <span id="globe-stat-ul" class="globe-kpi mono is-ul">"↑ 0 B/s"</span>
                                     <span id="globe-stat-private" class="globe-kpi mono is-muted hidden">"Local: 0"</span>
+                                    <span id="globe-stat-swarm" class="globe-kpi mono is-muted hidden">"Private Swarm: 0"</span>
                                 </div>
                                 <div class="globe-actions">
                                     <button id="globe-proj-btn" class="globe-act-btn" type="button" data-gaction="toggleProjection" title="Switch 3D Globe / 2D Equal Earth Map (M)">"2D Map"</button>

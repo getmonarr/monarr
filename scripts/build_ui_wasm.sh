@@ -93,6 +93,7 @@ package_wasm_module() {
 }
 package_wasm_module monarr-ui monarr_ui
 package_wasm_module monarr-globe monarr_globe
+package_wasm_module monarr-swarm monarr_swarm
 
 # Split only closures owned by pages gated in main.rs. Shared functions,
 # shell actions and the reusable Setup module controls stay in the primary.
@@ -185,6 +186,22 @@ D.addEventListener('click', async e => {
       }
       await WebAssembly.instantiate(await response.arrayBuffer(), {primary: await primary});
     };
+    window.monarrLoadSwarm = async (sel) => {
+      if (!window.__monarrSwarmMod) {
+        window.__monarrSwarmMod = (async () => {
+          const m = await import('/assets/monarr-swarm.js?v=__SWARM_JS_V__');
+          await m.default({ module_or_path: '/assets/monarr-swarm.wasm?v=__SWARM_WASM_V__' });
+          return m;
+        })();
+        window.__monarrSwarmMod.catch(() => { window.__monarrSwarmMod = null; });
+      }
+      const m = await window.__monarrSwarmMod;
+      m.mount_swarm(sel);
+      return m;
+    };
+    window.monarrUnmountSwarm = () => {
+      if (window.__monarrSwarmMod) window.__monarrSwarmMod.then(m => m.unmount_swarm()).catch(() => {});
+    };
     await primary;
     const sp = Q('#monarr-boot-splash');
     if (sp) sp.remove();
@@ -266,6 +283,7 @@ if command -v node >/dev/null 2>&1; then
   node --check "$DIST_DIR/globe.min.js"
   node --input-type=module --check < "$DIST_DIR/monarr_ui.js"
   node --input-type=module --check < "$DIST_DIR/monarr_globe.js"
+  node --input-type=module --check < "$DIST_DIR/monarr_swarm.js"
   node --input-type=module --check < "$DIST_DIR/monarr_boot.js"
   node --input-type=module --check < "$ROOT_DIR/crates/monarr-web/src/ui/player.js"
   for extra_js in reader.js backlog.js workflows.js; do
@@ -278,6 +296,8 @@ import fs from 'node:fs';
 const dist = process.argv[2];
 const globeSrc = fs.readFileSync(dist + '/monarr_globe.js');
 const globeWasm = fs.readFileSync(dist + '/monarr_globe_bg.wasm');
+const swarmSrc = fs.readFileSync(dist + '/monarr_swarm.js');
+const swarmWasm = fs.readFileSync(dist + '/monarr_swarm_bg.wasm');
 const uiWasm = fs.readFileSync(dist + '/monarr_ui_bg.wasm');
 
 new WebAssembly.Module(globeWasm);
@@ -285,6 +305,13 @@ const globeMod = await import('data:text/javascript;base64,' + globeSrc.toString
 globeMod.initSync({ module: globeWasm });
 const cam = globeMod.Camera.create(37.7, -122.4, 2.5);
 cam.free();
+
+new WebAssembly.Module(swarmWasm);
+const swarmMod = await import('data:text/javascript;base64,' + swarmSrc.toString('base64'));
+swarmMod.initSync({ module: swarmWasm });
+if (typeof swarmMod.mount_swarm !== 'function' || typeof swarmMod.unmount_swarm !== 'function') {
+  throw new Error('monarr_swarm missing mount_swarm/unmount_swarm exports');
+}
 
 const uiMod = new WebAssembly.Module(uiWasm);
 const imports = {};
@@ -319,6 +346,9 @@ GZ_TOTAL=$((GZ_WASM + GZ_JS + GZ_CSS + GZ_BOOT))
 
 GZ_GEOMETRY=$(gzip -9 -c "$DIST_DIR/monarr_globe.js" "$DIST_DIR/monarr_globe_bg.wasm" | wc -c | tr -d ' ')
 GZ_LAZY_GLOBE=$((GZ_GLOBE + GZ_GEOMETRY))
+GZ_SWARM_JS=$(gzip -9 -c "$DIST_DIR/monarr_swarm.js" | wc -c | tr -d ' ')
+GZ_SWARM_WASM=$(gzip -9 -c "$DIST_DIR/monarr_swarm_bg.wasm" | wc -c | tr -d ' ')
+GZ_LAZY_SWARM=$((GZ_SWARM_JS + GZ_SWARM_WASM))
 
 echo "==> Pre-embed shell gzip -9 estimate (NON-AUTHORITATIVE — build.rs uses ui_bundle::compress_gzip + ETag substitution):"
 echo "    monarr_ui_bg.wasm.gz : ${GZ_WASM} B"
@@ -326,6 +356,7 @@ echo "    monarr_ui.js.gz      : ${GZ_JS} B"
 echo "    monarr_ui.css.gz     : ${GZ_CSS} B"
 echo "    monarr_boot.js.gz    : ${GZ_BOOT} B"
 echo "    On-demand globe.min.js.gz: ${GZ_GLOBE} B"
+echo "    On-demand monarr_swarm.{js,wasm}.gz: ${GZ_SWARM_JS} + ${GZ_SWARM_WASM} = ${GZ_LAZY_SWARM} B / 131072 B"
 echo "    TOTAL                : ${GZ_TOTAL} B / 1048576 B"
 
 if [[ "$GZ_TOTAL" -gt 921600 ]]; then

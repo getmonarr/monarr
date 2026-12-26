@@ -70,6 +70,37 @@ pub fn render_boot_with_all_modules(
         .replace("__WORKFLOWS_V__", workflows_v)
 }
 
+/// Render `monarr_boot.js` with cache-busting hashes including the lazy `monarr-swarm` WASM module.
+#[allow(dead_code, clippy::too_many_arguments)]
+pub fn render_boot_with_swarm(
+    boot_raw: &str,
+    wasm_js_v: &str,
+    player_v: &str,
+    reader_v: &str,
+    backlog_v: &str,
+    workflows_v: &str,
+    swarm_js_v: &str,
+    swarm_wasm_v: &str,
+    wasm_v: &str,
+) -> String {
+    render_boot_with_all_modules(
+        boot_raw,
+        wasm_js_v,
+        player_v,
+        reader_v,
+        backlog_v,
+        workflows_v,
+        wasm_v,
+    )
+    .replace("__SWARM_JS_V__", swarm_js_v)
+    .replace("__SWARM_WASM_V__", swarm_wasm_v)
+}
+
+#[allow(dead_code)]
+pub const ON_DEMAND_SWARM_JS: &str = "/assets/monarr-swarm.js";
+#[allow(dead_code)]
+pub const ON_DEMAND_SWARM_WASM: &str = "/assets/monarr-swarm.wasm";
+
 pub fn render_globe(source: &str, js: &str, wasm: &str) -> String {
     source
         .replace("__GLOBE_JS_V__", js)
@@ -312,6 +343,122 @@ pub fn ensure_on_demand_modules_lazy(boot_js: &str) -> Result<(), String> {
                 "missing on-demand UI module dynamic import for '{prefix}' in monarr_boot.js"
             ));
         }
+    }
+    Ok(())
+}
+
+/// Fail-closed verification that the lazy `monarr-swarm` WASM module is never eagerly imported
+/// at startup: `/assets/monarr-swarm.js` and `/assets/monarr-swarm.wasm` may appear ONLY inside
+/// the body of `window.monarrLoadSwarm = async (...) => { ... }`, and `.js` must only be loaded
+/// via dynamic `import()`.
+#[allow(dead_code)]
+pub fn ensure_swarm_module_lazy(boot_js: &str) -> Result<(), String> {
+    let toks = scan_js_tokens(boot_js);
+    let mut loader_bodies: Vec<(usize, usize)> = Vec::new();
+    let mut idx = 0;
+    while idx + 5 < toks.len() {
+        let is_window = matches!(toks[idx], JsTok::Ident(s, e) if &boot_js[s..e] == "window");
+        let is_dot = matches!(toks[idx + 1], JsTok::Punct(b'.', _));
+        let is_name =
+            matches!(toks[idx + 2], JsTok::Ident(s, e) if &boot_js[s..e] == "monarrLoadSwarm");
+        let is_eq = matches!(toks[idx + 3], JsTok::Punct(b'=', _));
+        if is_window && is_dot && is_name && is_eq {
+            let mut j = idx + 4;
+            let mut depth = 0usize;
+            let mut open_pos = None;
+            let mut close_pos = None;
+            while j < toks.len() {
+                match toks[j] {
+                    JsTok::Punct(b'{', pos) => {
+                        if depth == 0 {
+                            open_pos = Some(pos);
+                        }
+                        depth += 1;
+                    }
+                    JsTok::Punct(b'}', pos) if depth > 0 => {
+                        depth -= 1;
+                        if depth == 0 {
+                            close_pos = Some(pos);
+                            // Reject immediately invoked arrow/function expressions, including `(async () => { ... })()`.
+                            let mut k = j + 1;
+                            while k < toks.len() && matches!(toks[k], JsTok::Punct(b')', _)) {
+                                k += 1;
+                            }
+                            if k < toks.len() && matches!(toks[k], JsTok::Punct(b'(', _)) {
+                                return Err(
+                                    "window.monarrLoadSwarm must not be immediately invoked at startup"
+                                        .to_string(),
+                                );
+                            }
+                            break;
+                        }
+                    }
+                    JsTok::Punct(b';', _) if depth == 0 => break,
+                    _ => {}
+                }
+                j += 1;
+            }
+            if let (Some(o), Some(c)) = (open_pos, close_pos) {
+                loader_bodies.push((o, c));
+            }
+        }
+        idx += 1;
+    }
+
+    let mut js_count = 0usize;
+    let mut wasm_count = 0usize;
+    for (ti, tok) in toks.iter().enumerate() {
+        let JsTok::Str {
+            start,
+            end,
+            inner_start,
+            inner_end,
+        } = *tok
+        else {
+            continue;
+        };
+        let literal = &boot_js[inner_start..inner_end];
+        if literal.contains(ON_DEMAND_SWARM_JS) {
+            js_count += 1;
+            let preceded_by_dynamic_import = ti >= 2
+                && matches!(toks[ti - 1], JsTok::Punct(b'(', _))
+                && matches!(toks[ti - 2], JsTok::Ident(s, e) if &boot_js[s..e] == "import")
+                && !(ti >= 3 && matches!(toks[ti - 3], JsTok::Punct(b'.', _)));
+            if !preceded_by_dynamic_import {
+                return Err(
+                    "on-demand swarm module '/assets/monarr-swarm.js' must only be loaded via dynamic import()"
+                        .to_string(),
+                );
+            }
+            let inside_loader = loader_bodies
+                .iter()
+                .any(|&(b_start, b_end)| b_start < start && end <= b_end);
+            if !inside_loader {
+                return Err(
+                    "eager startup import of '/assets/monarr-swarm.js' outside window.monarrLoadSwarm is forbidden"
+                        .to_string(),
+                );
+            }
+        }
+        if literal.contains(ON_DEMAND_SWARM_WASM) {
+            wasm_count += 1;
+            let inside_loader = loader_bodies
+                .iter()
+                .any(|&(b_start, b_end)| b_start < start && end <= b_end);
+            if !inside_loader {
+                return Err(
+                    "eager startup reference to '/assets/monarr-swarm.wasm' outside window.monarrLoadSwarm is forbidden"
+                        .to_string(),
+                );
+            }
+        }
+    }
+
+    if js_count == 0 || wasm_count == 0 {
+        return Err(
+            "missing lazy window.monarrLoadSwarm reference to '/assets/monarr-swarm.{js,wasm}'"
+                .to_string(),
+        );
     }
     Ok(())
 }

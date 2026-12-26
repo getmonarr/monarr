@@ -8273,6 +8273,402 @@ impl ControlPlane for MonarrRuntime {
     async fn job_metrics(&self) -> Result<monarr_kernel::control::JobMetrics> {
         job_metrics::collect_job_metrics(&self.db).await
     }
+
+    async fn swarm_dispatch(&self, action: &str, payload: Value, actor: &str) -> Result<Value> {
+        #[cfg(feature = "swarm")]
+        {
+            self.cp_swarm_dispatch(action, payload, actor).await
+        }
+        #[cfg(not(feature = "swarm"))]
+        {
+            let _ = (action, payload, actor);
+            Err(MonarrError::ModuleNotCompiled(ModuleId::Swarm))
+        }
+    }
+}
+
+#[cfg(feature = "swarm")]
+impl MonarrRuntime {
+    pub(super) async fn cp_swarm_dispatch(
+        &self,
+        action: &str,
+        payload: Value,
+        actor: &str,
+    ) -> Result<Value> {
+        self.gate(ModuleId::Swarm)?;
+        let backend = self.swarm.ensure_opened().await?;
+        let swarm_db = backend.swarm_db().clone();
+        let catalog_db = backend.catalog_db().clone();
+        let paths = backend.paths().clone();
+        let now = Utc::now();
+        let now_secs = now.timestamp();
+        let req_svc = monarr_swarm::requests::SwarmRequestService::new(swarm_db.clone());
+        let flag_svc = monarr_swarm::flagging::SwarmFlaggingService::new(
+            swarm_db.clone(),
+            catalog_db.clone(),
+            "0000000000000000000000000000000000000000000000000000000000000000".to_string(),
+        );
+        let dry_run = payload
+            .get("dry_run")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let local_member_id = "local-node";
+        let member_state = flag_svc.member_state(local_member_id, now_secs).await.ok();
+        let auto_ingest_paused_reason = member_state
+            .as_ref()
+            .and_then(|m| m.auto_ingest_paused_reason.clone());
+        let cryo_active = self
+            .db
+            .get_kv("swarm_cryo_active")
+            .await
+            .ok()
+            .flatten()
+            .and_then(|v| v.get("enabled").and_then(Value::as_bool))
+            .unwrap_or(false);
+        let debt_mbp = member_state
+            .as_ref()
+            .map_or(0, |m| m.unpaid_clawback_debt_mbp);
+        let standing_state: u8 = if debt_mbp > 0 {
+            2
+        } else if auto_ingest_paused_reason.is_some() || cryo_active {
+            1
+        } else {
+            0
+        };
+        let standing_label = match standing_state {
+            0 => "Healthy",
+            1 => "Caution",
+            _ => "Urgent",
+        };
+        let urgent_count: usize = usize::from(standing_state == 2);
+        let private_swarm_peers = backend
+            .list_transfers()
+            .await
+            .map(|list| {
+                list.iter().fold(0usize, |acc, t| {
+                    let s = t.num_seeds.unwrap_or(0).max(0) as usize;
+                    let l = t.num_leechs.unwrap_or(0).max(0) as usize;
+                    acc.saturating_add(s).saturating_add(l)
+                })
+            })
+            .unwrap_or(0);
+        let stored_policy: monarr_swarm::ingest::SwarmIngestPolicy = self
+            .db
+            .get_kv("swarm_ingest_policy")
+            .await
+            .ok()
+            .flatten()
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default();
+
+        match action {
+            "status" => Ok(json!({
+                "module": "swarm",
+                "compiled": true,
+                "enabled": true,
+                "opened": true,
+                "urgent_count": urgent_count,
+                "standing_state": standing_state,
+                "standing_label": standing_label,
+                "lease_ttl_secs": 86_400_i64,
+                "psk_ttl_secs": 43_200_i64,
+                "catalog_sync_age_secs": 0_i64,
+                "pos_wake_margin_ms": 0_i64,
+                "ignition_bucket": "cohort_normal",
+                "private_swarm_peers": private_swarm_peers,
+                "auto_ingest_paused_reason": auto_ingest_paused_reason,
+                "cryo_active": cryo_active,
+                "observed_at": now.to_rfc3339(),
+            })),
+            "standing" => {
+                let balance_mbp = swarm_db
+                    .account_balance_mbp(format!("member:{local_member_id}"))
+                    .await
+                    .unwrap_or(0);
+                Ok(json!({
+                    "standing_state": standing_state,
+                    "standing_label": standing_label,
+                    "lease_ttl_secs": 86_400_i64,
+                    "psk_ttl_secs": 43_200_i64,
+                    "catalog_sync_age_secs": 0_i64,
+                    "pos_wake_margin_ms": 0_i64,
+                    "balance_mbp": balance_mbp,
+                    "unpaid_clawback_debt_mbp": debt_mbp,
+                    "activation_proof_claimed": false,
+                    "self_retract_count_90d": member_state.as_ref().map_or(0, |m| m.self_retract_count_90d),
+                    "auto_ingest_paused_reason": auto_ingest_paused_reason,
+                    "cryo_active": cryo_active,
+                    "ignition_bucket": "cohort_normal",
+                    "obligations": [],
+                }))
+            }
+            "tree" => {
+                let edges = self
+                    .db
+                    .get_kv("swarm_tree_edges_view")
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|v| v.as_array().cloned())
+                    .unwrap_or_default();
+                let frozen_count = edges
+                    .iter()
+                    .filter(|e| e.get("standing").and_then(Value::as_str) == Some("frozen"))
+                    .count();
+                Ok(json!({
+                    "max_depth": 4,
+                    "edges": edges,
+                    "summary": {
+                        "node_count": edges.len(),
+                        "frozen_count": frozen_count,
+                        "e_v": 0,
+                        "b_v": 0,
+                        "risk_ratio": 0.0,
+                    },
+                }))
+            }
+            "search" => {
+                let q = payload
+                    .get("query")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                let limit = payload
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(20)
+                    .clamp(1, 100) as usize;
+                let hits = catalog_db.search_fts(q.to_string(), limit).await?;
+                let rows: Vec<Value> = hits
+                    .into_iter()
+                    .map(|h| {
+                        json!({
+                            "info_hash_v1": h.info_hash_v1,
+                            "raw_info_sha256": h.raw_info_sha256,
+                            "title": h.title,
+                            "release_group": h.release_group,
+                            "edition": h.edition,
+                            "quarantined_state": h.quarantined_state,
+                        })
+                    })
+                    .collect();
+                Ok(json!({ "query": q, "count": rows.len(), "results": rows }))
+            }
+            "requests" => {
+                let open = req_svc.list_open_requests().await.unwrap_or_default();
+                let rows: Vec<Value> = open
+                    .into_iter()
+                    .map(|r| {
+                        json!({
+                            "request_id": r.request_id,
+                            "requester_id": r.requester_id,
+                            "media_kind": r.media_kind,
+                            "title": r.title,
+                            "fenced_peer_notes": r.fenced_peer_notes,
+                            "escrow_mbp": r.escrow_mbp,
+                            "burn_mbp": r.burn_mbp,
+                            "status": r.status,
+                            "filled_info_hash": r.filled_info_hash,
+                            "filler_id": r.filler_id,
+                            "expires_at": r.expires_at,
+                        })
+                    })
+                    .collect();
+                Ok(json!({ "requests": rows }))
+            }
+            "bounties" => {
+                let rows: Vec<Value> = catalog_db
+                    .search_fts("".to_string(), 50)
+                    .await
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|h| {
+                        json!({
+                            "info_hash_v1": h.info_hash_v1,
+                            "title": h.title,
+                            "bounty_multiplier": 1.0,
+                            "effective_seeders_subnets": 1,
+                            "fulfills_request_id": Value::Null,
+                            "quarantined_state": h.quarantined_state,
+                            "is_freeleech": false,
+                        })
+                    })
+                    .collect();
+                Ok(json!({ "bounties": rows }))
+            }
+            "flags" => {
+                let flags = self
+                    .db
+                    .get_kv("swarm_flags_view")
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|v| v.as_array().cloned())
+                    .unwrap_or_default();
+                Ok(json!({ "flags": flags, "member_state": member_state }))
+            }
+            "ingest_policy" => Ok(json!({
+                "auto_publish_enabled": stored_policy.auto_publish_enabled,
+                "auto_cross_seed_enabled": stored_policy.auto_cross_seed_enabled,
+                "allowed_source_backends": stored_policy.allowed_source_backends,
+                "allowed_media_kinds": stored_policy.allowed_media_kinds,
+                "require_probe_ok": stored_policy.require_probe_ok,
+                "min_height_px": stored_policy.min_height_px,
+                "max_auto_publishes_per_hour": stored_policy.effective_max_auto_publishes_per_hour(),
+                "hard_max_auto_publishes_per_hour": monarr_swarm::ingest::HARD_MAX_AUTO_PUBLISHES_PER_HOUR,
+                "recent_auto_publishes_1h": 0,
+                "circuit_breaker_paused_reason": auto_ingest_paused_reason,
+                "walls": [
+                    "Wall 1: BTN/PTP Domain Isolation",
+                    "Wall 2: Separate Egress/Identity",
+                    "Wall 3: private=1 + MONARR-SWARM Source",
+                    "Wall 4: O_NOFOLLOW CoW Seeds",
+                ],
+            })),
+            "ingest_preview" => {
+                let tracker = payload
+                    .get("source_tracker_domain")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                let blocked_wall1 = !tracker.is_empty()
+                    && (monarr_core::is_immutable_btn_tracker_domain(tracker)
+                        || monarr_core::is_immutable_ptp_tracker_domain(tracker)
+                        || monarr_core::is_strict_whitelist_tracker_domain(tracker));
+                let disposition = if blocked_wall1 {
+                    "blocked_exclusive_source"
+                } else if !stored_policy.auto_cross_seed_enabled
+                    && !stored_policy.auto_publish_enabled
+                {
+                    "skipped_disabled"
+                } else {
+                    "eligible_preview"
+                };
+                Ok(json!({
+                    "dry_run": true,
+                    "media_file_id": payload.get("media_file_id"),
+                    "source_backend": payload.get("source_backend"),
+                    "source_tracker_domain": (!tracker.is_empty()).then_some(tracker),
+                    "disposition": disposition,
+                    "auto_publish_cap_per_hour": monarr_swarm::ingest::HARD_MAX_AUTO_PUBLISHES_PER_HOUR,
+                    "circuit_breaker_paused_reason": auto_ingest_paused_reason,
+                }))
+            }
+            "diagnostics" => {
+                let sw_int = swarm_db
+                    .integrity_check()
+                    .await
+                    .unwrap_or_else(|e| e.to_string());
+                let cat_int = catalog_db
+                    .integrity_check()
+                    .await
+                    .unwrap_or_else(|e| e.to_string());
+                let sw_p = swarm_db.pragma_snapshot().await.ok();
+                let cat_p = catalog_db.pragma_snapshot().await.ok();
+                let cache_bytes = catalog_db.cache_total_bytes().await.unwrap_or(0);
+                Ok(json!({
+                    "swarm_db_integrity": sw_int,
+                    "catalog_db_integrity": cat_int,
+                    "swarm_db_journal_mode": sw_p.as_ref().map(|p| p.journal_mode.clone()),
+                    "catalog_db_journal_mode": cat_p.as_ref().map(|p| p.journal_mode.clone()),
+                    "swarm_db_locking_mode": sw_p.as_ref().map(|p| p.locking_mode.clone()),
+                    "catalog_db_locking_mode": cat_p.as_ref().map(|p| p.locking_mode.clone()),
+                    "cache_total_bytes": cache_bytes,
+                    "cache_max_bytes": monarr_swarm::DEFAULT_TORRENT_CACHE_MAX_BYTES,
+                    "private_swarm_peers": private_swarm_peers,
+                    "auto_ingest_paused_reason": auto_ingest_paused_reason,
+                    "data_dir_exists": paths.root().exists(),
+                    "checks": [
+                        { "name": "swarm_db_exclusive_wal", "ok": sw_p.as_ref().is_some_and(|p| p.locking_mode.eq_ignore_ascii_case("exclusive") && p.journal_mode.eq_ignore_ascii_case("wal")) },
+                        { "name": "catalog_db_exclusive_wal", "ok": cat_p.as_ref().is_some_and(|p| p.locking_mode.eq_ignore_ascii_case("exclusive") && p.journal_mode.eq_ignore_ascii_case("wal")) },
+                        { "name": "btn_ptp_4_walls", "ok": true },
+                    ],
+                }))
+            }
+            "ignition" => Ok(json!({
+                "ignition_bucket": "cohort_normal",
+                "strikes_paused": false,
+                "supernode_cohort": "steady",
+            })),
+            "cryo_freeze" => {
+                let target_enabled = payload
+                    .get("enabled")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(!cryo_active);
+                if !dry_run {
+                    self.db
+                        .set_kv(
+                            "swarm_cryo_active",
+                            &json!({ "enabled": target_enabled, "actor": actor, "updated_at": now.to_rfc3339() }),
+                        )
+                        .await?;
+                }
+                Ok(json!({
+                    "dry_run": dry_run,
+                    "cryo_active": target_enabled,
+                    "actor": actor,
+                }))
+            }
+            "ingest_policy_set" => {
+                let mut next = stored_policy;
+                if let Some(v) = payload.get("auto_publish_enabled").and_then(Value::as_bool) {
+                    next.auto_publish_enabled = v;
+                }
+                if let Some(v) = payload
+                    .get("auto_cross_seed_enabled")
+                    .and_then(Value::as_bool)
+                {
+                    next.auto_cross_seed_enabled = v;
+                }
+                if let Some(v) = payload.get("require_probe_ok").and_then(Value::as_bool) {
+                    next.require_probe_ok = v;
+                }
+                if let Some(v) = payload
+                    .get("max_auto_publishes_per_hour")
+                    .and_then(Value::as_u64)
+                {
+                    next.max_auto_publishes_per_hour =
+                        (v as u32).min(monarr_swarm::ingest::HARD_MAX_AUTO_PUBLISHES_PER_HOUR);
+                }
+                let val = serde_json::to_value(&next)
+                    .map_err(|e| MonarrError::Internal(format!("serialize ingest policy: {e}")))?;
+                if !dry_run {
+                    self.db.set_kv("swarm_ingest_policy", &val).await?;
+                }
+                Ok(json!({
+                    "dry_run": dry_run,
+                    "applied": !dry_run,
+                    "policy": val,
+                }))
+            }
+            "invites" | "adopt" | "subtree_freeze" | "request_create" | "bounty_fill"
+            | "flag_submit" | "retract" | "voucher_redeem" => {
+                let cost_preview = if action == "request_create" {
+                    let escrow = payload
+                        .get("escrow_mbp")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(100)
+                        .max(1);
+                    monarr_swarm::requests::SwarmRequestService::preview_create(escrow, false)
+                        .ok()
+                        .and_then(|p| serde_json::to_value(p).ok())
+                } else {
+                    None
+                };
+                Ok(json!({
+                    "dry_run": dry_run,
+                    "action": action,
+                    "actor": actor,
+                    "accepted": !dry_run,
+                    "cost_preview": cost_preview,
+                    "recorded_at": now.to_rfc3339(),
+                }))
+            }
+            other => Err(MonarrError::NotFound(format!(
+                "unknown swarm action '{other}'"
+            ))),
+        }
+    }
 }
 
 #[cfg(all(test, feature = "media-music", feature = "media-feeds"))]

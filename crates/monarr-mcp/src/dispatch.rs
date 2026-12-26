@@ -4730,6 +4730,16 @@ impl McpServer {
                     ))),
                 }
             }
+            "monarr_swarm_status" => self.dispatch_swarm_tool(name, args).await,
+            "monarr_swarm_standing" => self.dispatch_swarm_tool(name, args).await,
+            "monarr_swarm_tree" => self.dispatch_swarm_tool(name, args).await,
+            "monarr_swarm_requests_list" => self.dispatch_swarm_tool(name, args).await,
+            "monarr_swarm_ingest_preview" => self.dispatch_swarm_tool(name, args).await,
+            "monarr_swarm_invite" => self.dispatch_swarm_tool(name, args).await,
+            "monarr_swarm_request_create" => self.dispatch_swarm_tool(name, args).await,
+            "monarr_swarm_flag_submit" => self.dispatch_swarm_tool(name, args).await,
+            "monarr_swarm_ingest_policy_set" => self.dispatch_swarm_tool(name, args).await,
+            "monarr_swarm_voucher_redeem" => self.dispatch_swarm_tool(name, args).await,
             other => Err(MonarrError::NotFound(format!("unknown MCP tool '{other}'"))),
         }
     }

@@ -211,7 +211,7 @@ pub(crate) async fn api_globe_snapshot(
         .get_globe_snapshot_json(&st, valid_hash.as_deref(), q.backend.as_deref())
         .await
     {
-        Ok(bytes) => bytes_json_response(bytes),
+        Ok(bytes) => bytes_json_response(sanitize_globe_snapshot_bytes(bytes)),
         Err(e) => monarr_err_response(&e),
     }
 }
@@ -401,6 +401,271 @@ pub(crate) async fn ws_globe(
     })
 }
 
+fn build_globe_ws_delta(
+    snap: &monarr_core::GlobeSnapshot,
+    prev_peers: &mut HashMap<String, GlobePeerView>,
+    prev_summary_hash: &mut Option<u64>,
+    summary_hash: u64,
+) -> Option<Value> {
+    let (clean_peers, clean_torrents, clean_backends, clean_pulses, private_swarm_peers) =
+        filter_swarm_from_globe_parts(&snap.peers, &snap.torrents, &snap.backends, &snap.pulses);
+    let stripped_peers = snap.peers.len().saturating_sub(clean_peers.len());
+    let stripped_torrents = snap.torrents.len().saturating_sub(clean_torrents.len());
+
+    let mut cur_keys = HashSet::with_capacity(clean_peers.len());
+    let mut upsert: Vec<&GlobePeerView> = Vec::new();
+    let mut next_map = HashMap::with_capacity(clean_peers.len());
+
+    for p in clean_peers {
+        let ck = peer_composite_key(p);
+        cur_keys.insert(ck.clone());
+        if prev_peers.get(&ck) != Some(p) {
+            upsert.push(p);
+        }
+        next_map.insert(ck, p.clone());
+    }
+
+    let remove: Vec<String> = prev_peers
+        .keys()
+        .filter(|k| !cur_keys.contains(*k))
+        .cloned()
+        .collect();
+
+    *prev_peers = next_map;
+    if upsert.is_empty()
+        && remove.is_empty()
+        && clean_pulses.is_empty()
+        && *prev_summary_hash == Some(summary_hash)
+    {
+        return None;
+    }
+    *prev_summary_hash = Some(summary_hash);
+
+    let mut stats_val = serde_json::to_value(&snap.stats).unwrap_or_else(|_| json!({}));
+    if let Value::Object(ref mut m) = stats_val {
+        if stripped_peers > 0 {
+            for k in ["total_peers", "mapped_peers"] {
+                if let Some(cur) = m.get(k).and_then(Value::as_u64) {
+                    m.insert(k.into(), json!(cur.saturating_sub(stripped_peers as u64)));
+                }
+            }
+        }
+        if stripped_torrents > 0 {
+            if let Some(cur) = m.get("active_torrents").and_then(Value::as_u64) {
+                m.insert(
+                    "active_torrents".into(),
+                    json!(cur.saturating_sub(stripped_torrents as u64)),
+                );
+            }
+        }
+        m.insert("private_swarm_peers".into(), json!(private_swarm_peers));
+    }
+    let active_backend = snap
+        .active_backend
+        .filter(|b| *b != monarr_core::TransferBackendKind::MonarrSwarm);
+
+    Some(json!({
+        "type": "delta",
+        "captured_at": snap.captured_at,
+        "home": &snap.home,
+        "stats": stats_val,
+        "private_swarm_peers": private_swarm_peers,
+        "active_backend": active_backend,
+        "backends": clean_backends,
+        "torrents": clean_torrents,
+        "upsert": upsert,
+        "remove": remove,
+        "pulses": clean_pulses,
+    }))
+}
+
+fn is_swarm_backend_str(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "monarr_swarm" | "monarr-swarm" | "swarm"
+    )
+}
+
+fn filter_swarm_from_globe_parts<'a>(
+    peers: &'a [GlobePeerView],
+    torrents: &'a [monarr_core::GlobeTorrentSummary],
+    backends: &'a [monarr_core::GlobeBackendSummary],
+    pulses: &'a [monarr_core::GlobePulse],
+) -> (
+    Vec<&'a GlobePeerView>,
+    Vec<&'a monarr_core::GlobeTorrentSummary>,
+    Vec<&'a monarr_core::GlobeBackendSummary>,
+    Vec<&'a monarr_core::GlobePulse>,
+    usize,
+) {
+    let mut swarm_hashes: HashSet<String> = HashSet::new();
+    let mut backend_reported_swarm_peers = 0usize;
+    let mut clean_backends = Vec::with_capacity(backends.len());
+    for b in backends {
+        if b.backend == monarr_core::TransferBackendKind::MonarrSwarm {
+            backend_reported_swarm_peers =
+                backend_reported_swarm_peers.saturating_add(b.total_peers);
+        } else {
+            clean_backends.push(b);
+        }
+    }
+
+    let mut clean_torrents = Vec::with_capacity(torrents.len());
+    for t in torrents {
+        if t.backend == monarr_core::TransferBackendKind::MonarrSwarm {
+            swarm_hashes.insert(t.info_hash.to_ascii_lowercase());
+        } else {
+            clean_torrents.push(t);
+        }
+    }
+
+    let mut stripped_swarm_peers = 0usize;
+    let mut clean_peers = Vec::with_capacity(peers.len());
+    for p in peers {
+        let is_swarm = p.backend == monarr_core::TransferBackendKind::MonarrSwarm
+            || swarm_hashes.contains(&p.torrent_hash.to_ascii_lowercase());
+        if is_swarm {
+            swarm_hashes.insert(p.torrent_hash.to_ascii_lowercase());
+            stripped_swarm_peers = stripped_swarm_peers.saturating_add(1);
+        } else {
+            clean_peers.push(p);
+        }
+    }
+
+    let clean_pulses: Vec<_> = pulses
+        .iter()
+        .filter(|p| !swarm_hashes.contains(&p.torrent_hash.to_ascii_lowercase()))
+        .collect();
+
+    let private_swarm_peers = backend_reported_swarm_peers.max(stripped_swarm_peers);
+    (
+        clean_peers,
+        clean_torrents,
+        clean_backends,
+        clean_pulses,
+        private_swarm_peers,
+    )
+}
+
+/// Strip all `TransferBackendKind::MonarrSwarm` entries (zero GeoIP coordinates/arcs/pulses)
+/// and expose only the numeric `private_swarm_peers` KPI on `/api/v1/globe/snapshot` and `/ws/globe`.
+pub(crate) fn sanitize_globe_snapshot_bytes(bytes: Bytes) -> Bytes {
+    let Ok(mut val) = serde_json::from_slice::<Value>(&bytes) else {
+        return bytes;
+    };
+    let Some(obj) = val.as_object_mut() else {
+        return bytes;
+    };
+
+    let mut swarm_hashes: HashSet<String> = HashSet::new();
+    let mut backend_swarm_peers = 0usize;
+    if let Some(Value::Array(backends)) = obj.get_mut("backends") {
+        backends.retain(|b| {
+            let is_swarm = b
+                .get("backend")
+                .and_then(Value::as_str)
+                .is_some_and(is_swarm_backend_str);
+            if is_swarm {
+                backend_swarm_peers = backend_swarm_peers.saturating_add(
+                    b.get("total_peers").and_then(Value::as_u64).unwrap_or(0) as usize,
+                );
+            }
+            !is_swarm
+        });
+    }
+
+    let mut stripped_torrents = 0usize;
+    if let Some(Value::Array(torrents)) = obj.get_mut("torrents") {
+        torrents.retain(|t| {
+            let is_swarm = t
+                .get("backend")
+                .and_then(Value::as_str)
+                .is_some_and(is_swarm_backend_str);
+            if is_swarm {
+                stripped_torrents += 1;
+                if let Some(h) = t.get("info_hash").and_then(Value::as_str) {
+                    swarm_hashes.insert(h.to_ascii_lowercase());
+                }
+            }
+            !is_swarm
+        });
+    }
+
+    let mut stripped_peers = 0usize;
+    if let Some(Value::Array(peers)) = obj.get_mut("peers") {
+        peers.retain(|p| {
+            let backend_swarm = p
+                .get("backend")
+                .and_then(Value::as_str)
+                .is_some_and(is_swarm_backend_str);
+            let hash_swarm = p
+                .get("torrent_hash")
+                .and_then(Value::as_str)
+                .is_some_and(|h| swarm_hashes.contains(&h.to_ascii_lowercase()));
+            if backend_swarm || hash_swarm {
+                stripped_peers += 1;
+                if let Some(h) = p.get("torrent_hash").and_then(Value::as_str) {
+                    swarm_hashes.insert(h.to_ascii_lowercase());
+                }
+                return false;
+            }
+            true
+        });
+    }
+
+    if let Some(Value::Array(pulses)) = obj.get_mut("pulses") {
+        pulses.retain(|p| {
+            !p.get("torrent_hash")
+                .and_then(Value::as_str)
+                .is_some_and(|h| swarm_hashes.contains(&h.to_ascii_lowercase()))
+        });
+    }
+
+    if obj
+        .get("active_backend")
+        .and_then(Value::as_str)
+        .is_some_and(is_swarm_backend_str)
+    {
+        obj.insert("active_backend".into(), Value::Null);
+    }
+
+    let existing_top = obj
+        .get("private_swarm_peers")
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as usize;
+    let existing_stats = obj
+        .get("stats")
+        .and_then(|s| s.get("private_swarm_peers"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as usize;
+    let private_swarm_peers = existing_top
+        .max(existing_stats)
+        .max(backend_swarm_peers)
+        .max(stripped_peers);
+
+    obj.insert("private_swarm_peers".into(), json!(private_swarm_peers));
+    if let Some(Value::Object(stats)) = obj.get_mut("stats") {
+        if stripped_peers > 0 {
+            for k in ["total_peers", "mapped_peers"] {
+                if let Some(cur) = stats.get(k).and_then(Value::as_u64) {
+                    stats.insert(k.into(), json!(cur.saturating_sub(stripped_peers as u64)));
+                }
+            }
+        }
+        if stripped_torrents > 0 {
+            if let Some(cur) = stats.get("active_torrents").and_then(Value::as_u64) {
+                stats.insert(
+                    "active_torrents".into(),
+                    json!(cur.saturating_sub(stripped_torrents as u64)),
+                );
+            }
+        }
+        stats.insert("private_swarm_peers".into(), json!(private_swarm_peers));
+    }
+
+    serde_json::to_vec(&val).map(Bytes::from).unwrap_or(bytes)
+}
+
 fn peer_composite_key(p: &GlobePeerView) -> String {
     format!("{}:{}", p.torrent_hash, p.peer_token)
 }
@@ -487,14 +752,21 @@ async fn handle_globe_ws_with_keepalive(
                 .await
             {
                 Ok(cached) => {
+                    let (clean_peers, _, _, _, _) = filter_swarm_from_globe_parts(
+                        &cached.snapshot.peers,
+                        &cached.snapshot.torrents,
+                        &cached.snapshot.backends,
+                        &cached.snapshot.pulses,
+                    );
                     prev_peers.clear();
-                    for p in &cached.snapshot.peers {
+                    for p in clean_peers {
                         prev_peers.insert(peer_composite_key(p), p.clone());
                     }
                     prev_summary_hash = Some(globe_snapshot_summary_hash(&cached.snapshot));
-                    let mut frame = Vec::with_capacity(28 + cached.raw_json.len());
+                    let clean_raw = sanitize_globe_snapshot_bytes(cached.raw_json.clone());
+                    let mut frame = Vec::with_capacity(28 + clean_raw.len());
                     frame.extend_from_slice(br#"{"type":"snapshot","data":"#);
-                    frame.extend_from_slice(&cached.raw_json);
+                    frame.extend_from_slice(&clean_raw);
                     frame.push(b'}');
                     if let Ok(txt) = String::from_utf8(frame) {
                         if !send_ws_with_timeout(&mut socket, Message::Text(txt.into())).await {
@@ -555,49 +827,15 @@ async fn handle_globe_ws_with_keepalive(
                     }
                 };
                 let snap = &cached.snapshot;
-                let mut cur_keys = HashSet::with_capacity(snap.peers.len());
-                let mut upsert: Vec<&GlobePeerView> = Vec::new();
-                let mut next_map = HashMap::with_capacity(snap.peers.len());
-
-                for p in &snap.peers {
-                    let ck = peer_composite_key(p);
-                    cur_keys.insert(ck.clone());
-                    let changed = prev_peers.get(&ck) != Some(p);
-                    if changed {
-                        upsert.push(p);
-                    }
-                    next_map.insert(ck, p.clone());
-                }
-
-                let remove: Vec<String> = prev_peers
-                    .keys()
-                    .filter(|k| !cur_keys.contains(*k))
-                    .cloned()
-                    .collect();
-
-                prev_peers = next_map;
                 let summary_hash = globe_snapshot_summary_hash(snap);
-                if upsert.is_empty()
-                    && remove.is_empty()
-                    && snap.pulses.is_empty()
-                    && prev_summary_hash == Some(summary_hash)
-                {
+                let Some(delta) = build_globe_ws_delta(
+                    snap,
+                    &mut prev_peers,
+                    &mut prev_summary_hash,
+                    summary_hash,
+                ) else {
                     continue;
-                }
-                prev_summary_hash = Some(summary_hash);
-
-                let delta = json!({
-                    "type": "delta",
-                    "captured_at": snap.captured_at,
-                    "home": &snap.home,
-                    "stats": &snap.stats,
-                    "active_backend": snap.active_backend,
-                    "backends": &snap.backends,
-                    "torrents": &snap.torrents,
-                    "upsert": upsert,
-                    "remove": remove,
-                    "pulses": &snap.pulses,
-                });
+                };
                 if !send_ws_with_timeout(&mut socket, Message::Text(delta.to_string().into())).await {
                     break;
                 }
@@ -1440,5 +1678,211 @@ mod tests {
             .unwrap();
         assert_eq!(bad_ws.status(), StatusCode::BAD_REQUEST);
         assert_eq!(ctrl.tick.load(std::sync::atomic::Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn globe_snapshot_excludes_monarr_swarm_coords_and_exposes_numeric_kpi_only() {
+        let raw = json!({
+            "captured_at": "2026-12-26T12:00:00Z",
+            "home": { "lat": 40.71, "lon": -74.01, "label": "Home", "configured": true },
+            "stats": {
+                "total_peers": 3,
+                "mapped_peers": 3,
+                "private_peers": 0,
+                "active_torrents": 2
+            },
+            "active_backend": "monarr_swarm",
+            "backends": [
+                {
+                    "backend": "qbittorrent",
+                    "label": "qBittorrent",
+                    "reachable": true,
+                    "read_only": false,
+                    "active_torrents": 1,
+                    "total_peers": 1,
+                    "mapped_peers": 1,
+                    "dl_bps": 100,
+                    "ul_bps": 0
+                },
+                {
+                    "backend": "monarr_swarm",
+                    "label": "MonarrSwarm",
+                    "reachable": true,
+                    "read_only": true,
+                    "active_torrents": 1,
+                    "total_peers": 2,
+                    "mapped_peers": 2,
+                    "dl_bps": 500,
+                    "ul_bps": 250
+                }
+            ],
+            "torrents": [
+                { "info_hash": "aaaa", "name": "Public", "backend": "qbittorrent", "peer_count": 1, "dl_bps": 100, "ul_bps": 0 },
+                { "info_hash": "bbbb", "name": "PrivateSwarm", "backend": "monarr_swarm", "peer_count": 2, "dl_bps": 500, "ul_bps": 250 }
+            ],
+            "peers": [
+                { "peer_token": "p_pub", "torrent_hash": "aaaa", "backend": "qbittorrent", "lat": 52.37, "lon": 4.90 },
+                { "peer_token": "p_sw1", "torrent_hash": "bbbb", "backend": "monarr_swarm", "lat": 48.85, "lon": 2.35 },
+                { "peer_token": "p_sw2", "torrent_hash": "bbbb", "backend": "qbittorrent", "lat": 35.68, "lon": 139.69 }
+            ],
+            "pulses": [
+                { "kind": "have", "peer_token": "p_pub", "torrent_hash": "aaaa", "lat": 52.37, "lon": 4.90 },
+                { "kind": "have", "peer_token": "p_sw1", "torrent_hash": "bbbb", "lat": 48.85, "lon": 2.35 }
+            ]
+        });
+        let sanitized = sanitize_globe_snapshot_bytes(Bytes::from(raw.to_string()));
+        let parsed: Value = serde_json::from_slice(&sanitized).unwrap();
+        assert_eq!(parsed["private_swarm_peers"], 2);
+        assert_eq!(parsed["stats"]["private_swarm_peers"], 2);
+        assert_eq!(parsed["stats"]["total_peers"], 1);
+        assert_eq!(parsed["stats"]["mapped_peers"], 1);
+        assert_eq!(parsed["stats"]["active_torrents"], 1);
+        assert!(parsed["active_backend"].is_null());
+        assert_eq!(parsed["backends"].as_array().unwrap().len(), 1);
+        assert_eq!(parsed["torrents"].as_array().unwrap().len(), 1);
+        assert_eq!(parsed["peers"].as_array().unwrap().len(), 1);
+        assert_eq!(parsed["peers"][0]["peer_token"], "p_pub");
+        assert_eq!(parsed["pulses"].as_array().unwrap().len(), 1);
+        let text = String::from_utf8(sanitized.to_vec()).unwrap();
+        assert!(!text.contains("p_sw1"));
+        assert!(!text.contains("p_sw2"));
+        assert!(!text.contains("48.85"));
+        assert!(!text.contains("PrivateSwarm"));
+    }
+
+    #[test]
+    fn globe_ws_delta_excludes_swarm_hashes_removes_and_adjusts_stats() {
+        let mk_peer = |tok: &str, hash: &str, backend: TransferBackendKind| GlobePeerView {
+            peer_token: tok.into(),
+            torrent_hash: hash.into(),
+            torrent_name: "T".into(),
+            backend,
+            area_label: "Amsterdam, NL".into(),
+            country_code: Some("NL".into()),
+            geo_key: "NL:AMS".into(),
+            lat: 52.37,
+            lon: 4.90,
+            precision: monarr_core::GeoPrecision::City,
+            network_label: None,
+            client: "Client".into(),
+            progress: 0.5,
+            dl_bps: 100,
+            ul_bps: 0,
+            downloaded_bytes: 100,
+            uploaded_bytes: 0,
+            flags: "".into(),
+            rtt_ms: None,
+            is_inbound: None,
+            have_rx_count: 0,
+            state: GlobePeerState::FeedingUs,
+        };
+
+        let snap1 = GlobeSnapshot {
+            captured_at: chrono::Utc::now(),
+            home: GlobeHomeAnchor {
+                lat: 40.71,
+                lon: -74.01,
+                label: "Home".into(),
+                configured: true,
+            },
+            atlas: GlobeAtlasStatus {
+                city_loaded: false,
+                city_path: None,
+                city_db_type: None,
+                city_build_epoch: None,
+                asn_loaded: false,
+                asn_path: None,
+                attribution: String::new(),
+                fallback_mode: "none".into(),
+            },
+            stats: GlobeStats {
+                total_peers: 3,
+                mapped_peers: 3,
+                private_peers: 0,
+                unmapped_peers: 0,
+                candidate_peers: 0,
+                feeding_us_peers: 3,
+                we_feed_peers: 0,
+                bidirectional_peers: 0,
+                total_dl_bps: 300,
+                total_ul_bps: 0,
+                active_torrents: 2,
+            },
+            active_backend: Some(TransferBackendKind::MonarrSwarm),
+            backends: vec![GlobeBackendSummary {
+                backend: TransferBackendKind::MonarrSwarm,
+                instance_id: None,
+                label: "MonarrSwarm".into(),
+                reachable: true,
+                read_only: true,
+                active_torrents: 1,
+                total_peers: 2,
+                mapped_peers: 2,
+                dl_bps: 200,
+                ul_bps: 0,
+            }],
+            torrents: vec![
+                GlobeTorrentSummary {
+                    info_hash: "aaaa".into(),
+                    name: "Public".into(),
+                    backend: TransferBackendKind::Qbittorrent,
+                    peer_count: 1,
+                    dl_bps: 100,
+                    ul_bps: 0,
+                },
+                GlobeTorrentSummary {
+                    info_hash: "bbbb".into(),
+                    name: "PrivateSwarm".into(),
+                    backend: TransferBackendKind::MonarrSwarm,
+                    peer_count: 2,
+                    dl_bps: 200,
+                    ul_bps: 0,
+                },
+            ],
+            peers: vec![
+                mk_peer("p_pub", "aaaa", TransferBackendKind::Qbittorrent),
+                mk_peer("p_sw1", "bbbb", TransferBackendKind::MonarrSwarm),
+                // Same swarm hash even if tagged with a different backend must still be excluded.
+                mk_peer("p_sw2", "bbbb", TransferBackendKind::Qbittorrent),
+            ],
+            pulses: vec![monarr_core::GlobePulse {
+                kind: monarr_core::GlobePulseKind::Have,
+                peer_token: "p_sw1".into(),
+                torrent_hash: "bbbb".into(),
+                lat: 48.85,
+                lon: 2.35,
+                area_label: "Paris".into(),
+            }],
+        };
+
+        let mut prev_peers = HashMap::new();
+        let mut prev_hash = None;
+        let delta1 = build_globe_ws_delta(
+            &snap1,
+            &mut prev_peers,
+            &mut prev_hash,
+            globe_snapshot_summary_hash(&snap1),
+        )
+        .expect("initial delta");
+        assert_eq!(delta1["private_swarm_peers"], 2);
+        assert_eq!(delta1["stats"]["private_swarm_peers"], 2);
+        assert_eq!(delta1["stats"]["total_peers"], 1);
+        assert_eq!(delta1["stats"]["mapped_peers"], 1);
+        assert_eq!(delta1["stats"]["active_torrents"], 1);
+        assert!(delta1["active_backend"].is_null());
+        assert_eq!(delta1["upsert"].as_array().unwrap().len(), 1);
+        assert_eq!(delta1["upsert"][0]["peer_token"], "p_pub");
+        assert!(delta1["pulses"].as_array().unwrap().is_empty());
+        assert_eq!(prev_peers.len(), 1);
+        assert!(!prev_peers.contains_key("bbbb:p_sw1"));
+        assert!(!prev_peers.contains_key("bbbb:p_sw2"));
+
+        // Removing swarm peers on next snapshot must never emit swarm keys in `remove`.
+        let mut snap2 = snap1.clone();
+        snap2.peers.truncate(1);
+        let delta2 = build_globe_ws_delta(&snap2, &mut prev_peers, &mut prev_hash, 999)
+            .expect("second delta");
+        assert!(delta2["remove"].as_array().unwrap().is_empty());
+        assert!(!delta2.to_string().contains("p_sw"));
     }
 }

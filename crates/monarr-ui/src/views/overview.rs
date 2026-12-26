@@ -385,6 +385,9 @@ pub fn overview_view() -> AnyView {
                 ],
             ));
         }
+        if let Some(swarm) = reports.get().swarm.filter(|s| s.urgent_count > 0) {
+            list.push(attention::swarm_card(app, swarm));
+        }
         let (unread, rows, blocked) = listed.get();
         if unread {
             let time = queue.checked.get_untracked();
@@ -636,7 +639,7 @@ pub fn overview_view() -> AnyView {
                 Widget::Resume => continue_watching(app),
                 Widget::Library => library_card(app),
                 Widget::Transfers => dyn_v(move || {
-                    if !app.module_active("bt-external") && !app.module_active("usenet") {
+                    if !app.has_transfer_client() {
                         return empty();
                     }
                     let snapshot = transfers.get();
@@ -683,7 +686,7 @@ pub fn overview_view() -> AnyView {
                 Widget::Events => event_viewer(app),
             }),
             show_if(
-                move || app.module_active("bt-external") || app.module_active("usenet"),
+                move || app.has_transfer_client(),
                 move || {
                     dyn_v(move || {
                         admin

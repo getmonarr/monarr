@@ -3342,6 +3342,9 @@
       $txt('globe-stat-ul', '↑ ' + fmtRate(s.total_ul_bps || 0));
       $txt('globe-stat-private', `Local/Unmapped: ${hid}`);
       $tog('globe-stat-private', 'hidden', hid === 0);
+      const sw = Number(s.private_swarm_peers ?? this.stats.private_swarm_peers ?? 0) || 0;
+      $txt('globe-stat-swarm', `Private Swarm: ${sw}`);
+      $tog('globe-stat-swarm', 'hidden', sw <= 0);
       $txt('nav-badge-globe', String(mp));
       $tog('nav-badge-globe', 'hidden', mp === 0);
     }

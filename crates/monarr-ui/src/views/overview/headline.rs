@@ -39,7 +39,7 @@ fn next_sentence(report: &Value) -> Option<(&'static str, String, String)> {
 pub(super) fn view(app: AppState, queue: Queue) -> AnyView {
     let body = move || {
         let report = queue.report.get();
-        let has_client = app.module_active("bt-external") || app.module_active("usenet");
+        let has_client = app.has_transfer_client();
         let needs = queue.needs.get();
         if report.is_null() && has_client && needs == 0 {
             return text("Checking your downloads…");

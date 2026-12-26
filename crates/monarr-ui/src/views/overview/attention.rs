@@ -278,6 +278,44 @@ fn peer_actions(
     (hint, actions)
 }
 
+pub(super) fn swarm_card(app: AppState, summary: crate::shell::services::SwarmSummary) -> AnyView {
+    let (tone_cls, label) = match summary.standing_state {
+        2 => ("transfer-alert danger", "Urgent"),
+        1 => ("transfer-alert warn", "Caution"),
+        _ => ("transfer-alert warn", "Attention"),
+    };
+    let n = summary.urgent_count;
+    let count_lbl = if n == 1 {
+        "1 urgent Mycelium alert".to_string()
+    } else {
+        format!("{n} urgent Mycelium alerts")
+    };
+    let ttl_lbl = if summary.lease_ttl_secs > 0 {
+        format!(
+            " · Lease TTL {}",
+            crate::api::fmt_duration(summary.lease_ttl_secs)
+        )
+    } else {
+        " · Lease expired or pending".to_string()
+    };
+    let icon_kind = if summary.standing_state >= 2 {
+        IconKind::Alert
+    } else {
+        IconKind::Warn
+    };
+    alert_card(
+        tone_cls,
+        span_kids("transfer-symbol", vec![icon(icon_kind, 20)]),
+        vec![
+            strong_t(count_lbl),
+            div_t("field-hint", format!("{label}{ttl_lbl}")),
+        ],
+        btn("btn sm primary", "Open Mycelium", move || {
+            open_workspace(app, Route::Pipeline(PipelineTab::Swarm));
+        }),
+    )
+}
+
 pub(super) fn open_queue(app: AppState) {
     app.transfer_focus.set(Some(TransferFocus::Attention));
     open_workspace(app, Route::Pipeline(PipelineTab::Transfers));
