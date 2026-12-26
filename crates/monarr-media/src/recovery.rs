@@ -275,8 +275,75 @@ impl MediaManager {
         let completion = self.completion_lock.clone().lock_owned().await;
         TransferPublicationGuard {
             _visibility: self.transfer_visibility.clone().write_owned().await,
-            _completion: completion,
+            _completion: Some(completion),
+            _removing: None,
         }
+    }
+
+    /// Exclude `process_target` and visibility checks for `hashes` without
+    /// waiting on an unrelated long-running completion holding `completion_lock`.
+    /// Falls back to full `lock_transfer_publication()` whenever `completion_lock`
+    /// is held for an unknown/non-hash operation or matches any target hash.
+    pub async fn lock_transfer_removal_for_hashes(
+        &self,
+        hashes: &[String],
+    ) -> TransferPublicationGuard {
+        if let Ok(completion) = self.completion_lock.clone().try_lock_owned() {
+            return TransferPublicationGuard {
+                _visibility: self.transfer_visibility.clone().write_owned().await,
+                _completion: Some(completion),
+                _removing: None,
+            };
+        }
+        let mut norm_hashes: Vec<String> = hashes
+            .iter()
+            .map(|h| h.trim().to_ascii_lowercase())
+            .filter(|h| !h.is_empty())
+            .collect();
+        norm_hashes.sort();
+        norm_hashes.dedup();
+        if !norm_hashes.is_empty() {
+            let unrelated_now = {
+                let active = self
+                    .active_completion_hash
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                matches!(active.as_deref(), Some(h) if !norm_hashes.iter().any(|t| t == h))
+            };
+            if unrelated_now {
+                let visibility = self.transfer_visibility.clone().write_owned().await;
+                let rem_guard = {
+                    let mut map = self
+                        .removing_hashes
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    for h in &norm_hashes {
+                        *map.entry(h.clone()).or_insert(0) += 1;
+                    }
+                    ActiveRemovalHashesGuard {
+                        map: Arc::clone(&self.removing_hashes),
+                        hashes: norm_hashes.clone(),
+                    }
+                };
+                let still_unrelated = {
+                    let active = self
+                        .active_completion_hash
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    matches!(active.as_deref(), Some(h) if !norm_hashes.iter().any(|t| t == h))
+                };
+                if still_unrelated {
+                    return TransferPublicationGuard {
+                        _visibility: visibility,
+                        _completion: None,
+                        _removing: Some(rem_guard),
+                    };
+                }
+                drop(rem_guard);
+                drop(visibility);
+            }
+        }
+        self.lock_transfer_publication().await
     }
 
     /// For read-only vetoes only. Imports can still update bindings, so
@@ -329,6 +396,70 @@ mod tests {
         assert!(next.as_mut().poll(&mut cx).is_pending());
         drop(publication);
         drop(next.await);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn lock_transfer_removal_for_hashes_bypasses_unrelated_completion_only() -> Result<()> {
+        let dir = tempdir()?;
+        let db = Database::open(&dir.path().join("library.db"))?;
+        let events = EventBus::new(16);
+        let mgr = MediaManager::new(
+            MediaConfig::default(),
+            ImportMode::Hardlink,
+            db.clone(),
+            StorageEngine::new(db.clone()),
+            IndexerHub::from_configs(&[], db, events.clone())?,
+            TransferRouter::new(ExternalClientsConfig::default()),
+            events,
+        );
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        let hash_a = vec!["hash_a".to_string()];
+        let hash_b = vec!["hash_b".to_string()];
+
+        // 1. Active completion on hash_a allows removing hash_b immediately while
+        //    blocking concurrent visibility readers and marking hash_b active.
+        let comp = mgr.completion_lock.lock().await;
+        let active_a = ActiveCompletionHashGuard::enter(
+            Arc::clone(&mgr.active_completion_hash),
+            "hash_a".into(),
+        );
+        let rem_b = tokio::time::timeout(
+            Duration::from_millis(200),
+            mgr.lock_transfer_removal_for_hashes(&hash_b),
+        )
+        .await
+        .expect("removing unrelated hash_b must not wait for hash_a completion");
+        assert!(mgr.removing_hashes.lock().unwrap().contains_key("hash_b"));
+        let mut vis = Box::pin(mgr.lock_transfer_visibility());
+        assert!(vis.as_mut().poll(&mut cx).is_pending());
+
+        // 2. Removing the same hash_a must block until completion finishes.
+        let mut rem_a = Box::pin(mgr.lock_transfer_removal_for_hashes(&hash_a));
+        assert!(rem_a.as_mut().poll(&mut cx).is_pending());
+        drop(rem_b);
+        assert!(!mgr.removing_hashes.lock().unwrap().contains_key("hash_b"));
+        drop(
+            tokio::time::timeout(Duration::from_secs(2), vis)
+                .await
+                .expect("vis must acquire after rem_b drops"),
+        );
+        drop(active_a);
+
+        // 3. Unknown active_completion_hash (None, e.g. video_rescan) must block hash_b.
+        let mut rem_b_blocked = Box::pin(mgr.lock_transfer_removal_for_hashes(&hash_b));
+        assert!(rem_b_blocked.as_mut().poll(&mut cx).is_pending());
+        drop(comp);
+        drop(
+            tokio::time::timeout(Duration::from_secs(2), rem_a)
+                .await
+                .expect("rem_a must acquire after comp drops"),
+        );
+        drop(
+            tokio::time::timeout(Duration::from_secs(2), rem_b_blocked)
+                .await
+                .expect("rem_b_blocked must acquire after rem_a drops"),
+        );
         Ok(())
     }
 

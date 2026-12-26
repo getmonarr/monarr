@@ -101,6 +101,28 @@ pub trait TransferBackend: Send + Sync {
         Ok(rows)
     }
 
+    /// Hash-scoped fresh removal inventory. Defaults to filtering `removal_inventory`.
+    async fn removal_inventory_for_hashes(
+        &self,
+        hashes: &[String],
+        with_files: bool,
+    ) -> Result<Vec<TransferInfo>> {
+        let wanted: std::collections::HashSet<String> = hashes
+            .iter()
+            .map(|h| h.trim().to_ascii_lowercase())
+            .filter(|h| !h.is_empty())
+            .collect();
+        if wanted.is_empty() {
+            return Ok(Vec::new());
+        }
+        Ok(self
+            .removal_inventory(with_files)
+            .await?
+            .into_iter()
+            .filter(|t| wanted.contains(&t.info_hash.trim().to_ascii_lowercase()))
+            .collect())
+    }
+
     /// Recheck a fresh, file-inclusive removal inventory row on its original
     /// backend, with remote paths intact. Missing evidence cannot authorize an
     /// exception. This check grants no permission to remove the transfer.

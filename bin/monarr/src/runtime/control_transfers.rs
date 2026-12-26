@@ -487,11 +487,18 @@ impl MonarrRuntime {
         review_digest: Option<&str>,
         policy_digest: Option<&str>,
     ) -> Result<Value> {
-        #[cfg(feature = "media-library")]
-        let _publication = self.media.lock_transfer_publication().await;
         let _transition = (!dry_run)
             .then(|| self.try_acquire_transition_read_gate("transfer_remove"))
             .transpose()?;
+        #[cfg(feature = "media-library")]
+        let (_visibility, _publication) = if dry_run {
+            (Some(self.media.lock_transfer_visibility().await), None)
+        } else {
+            (
+                None,
+                Some(self.media.lock_transfer_removal_for_hashes(hashes).await),
+            )
+        };
         if expected.is_none() {
             self.ensure_transfers_visible_for_remove(hashes).await?;
         } else if let Some(current) = expected {
@@ -676,7 +683,10 @@ impl MonarrRuntime {
             std::collections::HashMap::new();
         let mut observed = std::collections::HashMap::new();
         {
-            let fresh_inventory = self.transfers.list_transfers_fresh(true).await?;
+            let fresh_inventory = self
+                .transfers
+                .list_transfers_fresh_for_hashes(hashes, true)
+                .await?;
             #[cfg(feature = "guardian")]
             let guardian_healthy = self.removal_guardian_healthy().await;
             let mut by_hash: std::collections::HashMap<String, Vec<TransferInfo>> =
@@ -1040,7 +1050,7 @@ impl MonarrRuntime {
                 let reference = job.reference()?;
                 if !owner.owns_attempt(&reference)
                     || owner
-                        .removal_inventory(false)
+                        .removal_inventory_for_hashes(std::slice::from_ref(&job.info_hash), false)
                         .await?
                         .iter()
                         .any(|t| t.info_hash.eq_ignore_ascii_case(&job.info_hash))
@@ -1385,7 +1395,7 @@ impl MonarrRuntime {
             .await;
         }
         #[cfg(feature = "media-library")]
-        let _publication = self.media.lock_transfer_publication().await;
+        let _visibility = self.media.lock_transfer_visibility().await;
         self.legacy_write_backend(info_hash)
             .await?
             .control_transfer(info_hash, action, delete_policy)
@@ -1420,7 +1430,7 @@ impl MonarrRuntime {
                         .collect::<Vec<_>>()
                 } else {
                     backend
-                        .removal_inventory(false)
+                        .removal_inventory_for_hashes(&[hash.to_string()], false)
                         .await?
                         .into_iter()
                         .filter(|row| row.info_hash.eq_ignore_ascii_case(hash))

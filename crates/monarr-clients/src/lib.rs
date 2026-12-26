@@ -2325,6 +2325,17 @@ impl QbittorrentBackend {
         include_files: bool,
         require_complete: bool,
     ) -> Result<Vec<TransferInfo>> {
+        self.list_transfers_hydrated_scoped(include_trackers, include_files, require_complete, None)
+            .await
+    }
+
+    async fn list_transfers_hydrated_scoped(
+        &self,
+        include_trackers: bool,
+        include_files: bool,
+        require_complete: bool,
+        hashes_filter: Option<&[String]>,
+    ) -> Result<Vec<TransferInfo>> {
         self.ensure_auth().await?;
         let caps = self.ensure_capabilities().await.ok();
         let req_trackers =
@@ -2333,11 +2344,34 @@ impl QbittorrentBackend {
 
         let mut query = Vec::new();
         if req_trackers {
-            query.push("includeTrackers=true");
+            query.push("includeTrackers=true".to_string());
         }
         if req_files {
-            query.push("includeFiles=true");
+            query.push("includeFiles=true".to_string());
         }
+        let post_filter: Option<HashSet<String>> = if let Some(raw_hashes) = hashes_filter {
+            let mut seen = HashSet::new();
+            let mut unique = Vec::new();
+            for raw in raw_hashes {
+                let norm = raw.trim().to_ascii_lowercase();
+                if !norm.is_empty() && seen.insert(norm.clone()) {
+                    unique.push(norm);
+                }
+            }
+            if unique.is_empty() {
+                return Ok(Vec::new());
+            }
+            let valid_hex = unique.len() <= 32
+                && unique.iter().all(|h| {
+                    (1..=64).contains(&h.len()) && h.bytes().all(|b| b.is_ascii_hexdigit())
+                });
+            if valid_hex {
+                query.push(format!("hashes={}", unique.join("%7C")));
+            }
+            Some(seen)
+        } else {
+            None
+        };
         let path = if query.is_empty() {
             "/api/v2/torrents/info".to_string()
         } else {
@@ -2349,6 +2383,9 @@ impl QbittorrentBackend {
                 backend: "qbittorrent".into(),
                 message: format!("invalid JSON from {path}: {e}"),
             })?;
+        if let Some(ref wanted) = post_filter {
+            rows.retain(|r| wanted.contains(&r.hash.trim().to_ascii_lowercase()));
+        }
         if require_complete {
             self.resolve_missing_privacy(&mut rows).await;
         }
@@ -3488,6 +3525,15 @@ impl TransferBackend for QbittorrentBackend {
 
     async fn removal_inventory(&self, with_files: bool) -> Result<Vec<TransferInfo>> {
         self.list_transfers_hydrated_with_strictness(false, with_files, true)
+            .await
+    }
+
+    async fn removal_inventory_for_hashes(
+        &self,
+        hashes: &[String],
+        with_files: bool,
+    ) -> Result<Vec<TransferInfo>> {
+        self.list_transfers_hydrated_scoped(false, with_files, true, Some(hashes))
             .await
     }
 

@@ -24,6 +24,7 @@ struct St {
     pause_sending: RwSignal<bool>,
     pause_retries: RwSignal<u8>,
     recheck_tick: RwSignal<u64>,
+    preview_tick: RwSignal<u64>,
     audit_loading: RwSignal<bool>,
     audit_err: RwSignal<String>,
     audit_matches: RwSignal<Vec<Value>>,
@@ -51,6 +52,7 @@ impl St {
             pause_sending: dom::sig_bool(false),
             pause_retries: RwSignal::new(0u8),
             recheck_tick: dom::sig_u64(0),
+            preview_tick: dom::sig_u64(0),
             audit_loading: dom::sig_bool(false),
             audit_err: dom::sig_str(""),
             audit_matches: dom::sig_vals(),
@@ -186,10 +188,9 @@ impl St {
                 move || {
                     if self.preview_epoch.try_get_untracked() == Some(ep) {
                         let _ = self.recheck_tick.try_update(|n| *n += 1);
-                        app.trigger_refresh();
                     }
                 },
-                std::time::Duration::from_millis(350),
+                std::time::Duration::from_millis(100),
             );
         });
     }
@@ -574,6 +575,7 @@ pub(super) fn dialog(app: AppState) -> AnyView {
 
     k::effect(Box::new(move || {
         let _ = st.recheck_tick.get();
+        let _ = st.preview_tick.get();
         st.preview_epoch.update(|n| *n = n.wrapping_add(1));
         let epoch = st.preview_epoch.get_untracked();
         st.ack.set(false);
@@ -665,7 +667,7 @@ pub(super) fn dialog(app: AppState) -> AnyView {
                                 }
                                 if let Some(att) = att {
                                     let _ = st.resolved_attempt.try_set(Some(att));
-                                    let _ = st.recheck_tick.try_update(|n| *n += 1);
+                                    let _ = st.preview_tick.try_update(|n| *n += 1);
                                 } else {
                                     let _ = st.dry_run_busy.try_set(false);
                                     let _ = st.dry_run_err.try_set(msg);
@@ -691,11 +693,11 @@ pub(super) fn dialog(app: AppState) -> AnyView {
                             let left = st.pause_retries.try_get_untracked().unwrap_or(0);
                             if needs_pause && left > 0 {
                                 let _ = st.pause_retries.try_set(left - 1);
-                                let ms = 500 + u64::from(5 - left) * 250;
+                                let ms = 250 + u64::from(5 - left) * 200;
                                 set_timeout(
                                     move || {
                                         if st.preview_epoch.try_get_untracked() == Some(epoch) {
-                                            let _ = st.recheck_tick.try_update(|n| *n += 1);
+                                            let _ = st.preview_tick.try_update(|n| *n += 1);
                                         }
                                     },
                                     std::time::Duration::from_millis(ms),

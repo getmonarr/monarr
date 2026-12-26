@@ -371,9 +371,47 @@ pub trait WatchlistSubmitter: Send + Sync {
 
 /// Exclusive access for a review that can authorize changes, or a mutation.
 #[must_use]
+struct ActiveRemovalHashesGuard {
+    map: Arc<std::sync::Mutex<HashMap<String, usize>>>,
+    hashes: Vec<String>,
+}
+
+impl Drop for ActiveRemovalHashesGuard {
+    fn drop(&mut self) {
+        let mut guard = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        for h in &self.hashes {
+            if let Some(count) = guard.get_mut(h) {
+                if *count <= 1 {
+                    guard.remove(h);
+                } else {
+                    *count -= 1;
+                }
+            }
+        }
+    }
+}
+
+struct ActiveCompletionHashGuard {
+    slot: Arc<std::sync::Mutex<Option<String>>>,
+}
+
+impl ActiveCompletionHashGuard {
+    fn enter(slot: Arc<std::sync::Mutex<Option<String>>>, hash: String) -> Self {
+        *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(hash);
+        Self { slot }
+    }
+}
+
+impl Drop for ActiveCompletionHashGuard {
+    fn drop(&mut self) {
+        *self.slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
 pub struct TransferPublicationGuard {
     _visibility: tokio::sync::OwnedRwLockWriteGuard<()>,
-    _completion: tokio::sync::OwnedMutexGuard<()>,
+    _completion: Option<tokio::sync::OwnedMutexGuard<()>>,
+    _removing: Option<ActiveRemovalHashesGuard>,
 }
 
 /// Polymorphic `*arr` catalog manager unifying TV, Movies, Music, Books, and Subtitles
@@ -404,6 +442,8 @@ pub struct MediaManager {
     shared_runtime: Arc<tokio::sync::Mutex<MediaSharedRuntime>>,
     // Serialize completion, blocklist and recovery writes across event and polling paths.
     completion_lock: Arc<tokio::sync::Mutex<()>>,
+    active_completion_hash: Arc<std::sync::Mutex<Option<String>>>,
+    removing_hashes: Arc<std::sync::Mutex<HashMap<String, usize>>>,
     // Read-only vetoes can overlap import verification, but not operator changes.
     transfer_visibility: Arc<tokio::sync::RwLock<()>>,
     #[cfg(any(feature = "tv", feature = "movies"))]
@@ -561,6 +601,8 @@ impl MediaManager {
             tv_hunt_turn: Default::default(),
             shared_runtime: Arc::new(tokio::sync::Mutex::new(MediaSharedRuntime::default())),
             completion_lock: Arc::new(tokio::sync::Mutex::new(())),
+            active_completion_hash: Arc::new(std::sync::Mutex::new(None)),
+            removing_hashes: Arc::new(std::sync::Mutex::new(HashMap::new())),
             transfer_visibility: Arc::new(tokio::sync::RwLock::new(())),
             #[cfg(any(feature = "tv", feature = "movies"))]
             item_dispatch_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
@@ -4084,6 +4126,17 @@ impl MediaManager {
             return Ok(TargetProcessResult::in_progress());
         }
         let _guard = self.completion_lock.lock().await;
+        let norm_hash = info_hash.trim().to_ascii_lowercase();
+        if self
+            .removing_hashes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&norm_hash)
+        {
+            return Ok(TargetProcessResult::in_progress());
+        }
+        let _active_hash =
+            ActiveCompletionHashGuard::enter(Arc::clone(&self.active_completion_hash), norm_hash);
         let owner = self.db.usenet_job_instance(info_hash).await?;
         let torrent = match reference {
             Some(r) if r.info_hash.eq_ignore_ascii_case(info_hash) && owner.is_none() => {

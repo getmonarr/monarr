@@ -343,14 +343,10 @@ impl MonarrRuntime {
         dry_run: bool,
         _delete_policy: monarr_core::DeletePolicy,
     ) -> Result<()> {
-        // This scope can veto, never approve. Drop the reader before
-        // remove_attempts_reviewed takes publication and repeats visibility.
+        // This scope can veto, never approve. `remove_attempts_reviewed`
+        // acquires the scoped publication guard before mutating.
         #[cfg(feature = "media-library")]
-        let (_visibility, _publication) = if dry_run {
-            (Some(self.media.lock_transfer_visibility().await), None)
-        } else {
-            (None, Some(self.media.lock_transfer_publication().await))
-        };
+        let _visibility = self.media.lock_transfer_visibility().await;
         let mut present = None;
         let mut targets = Vec::new();
         for raw in hashes {
@@ -363,7 +359,11 @@ impl MonarrRuntime {
             }
             if present.is_none() {
                 let mut map = std::collections::HashMap::<_, Vec<_>>::new();
-                for row in self.transfers.list_transfers_fresh(false).await? {
+                for row in self
+                    .transfers
+                    .list_transfers_fresh_for_hashes(hashes, false)
+                    .await?
+                {
                     if instance_id.is_none_or(|id| row.instance_id.eq_ignore_ascii_case(id)) {
                         map.entry(row.info_hash.trim().to_ascii_lowercase())
                             .or_default()
@@ -1054,7 +1054,7 @@ impl ControlPlane for MonarrRuntime {
             ));
         }
         #[cfg(feature = "media-library")]
-        let _publication = self.media.lock_transfer_publication().await;
+        let _visibility = self.media.lock_transfer_visibility().await;
         if self
             .transfer_hash_is_restricted(&reference.info_hash)
             .await?
@@ -1072,7 +1072,9 @@ impl ControlPlane for MonarrRuntime {
         if !backend.owns_attempt(reference) || attempt.remote_id.is_none() {
             return Err(MonarrError::Policy("unverified transfer attempt".into()));
         }
-        let rows = backend.removal_inventory(false).await?;
+        let rows = backend
+            .removal_inventory_for_hashes(std::slice::from_ref(&reference.info_hash), false)
+            .await?;
         let mut matches = rows
             .iter()
             .filter(|t| t.info_hash.eq_ignore_ascii_case(&reference.info_hash));

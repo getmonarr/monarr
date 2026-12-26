@@ -1096,6 +1096,49 @@ impl TransferRouter {
         Ok(inventory)
     }
 
+    async fn scoped_inventory_for_hashes(
+        &self,
+        hashes: &[String],
+        with_files: bool,
+    ) -> Result<Vec<ScopedTransfer>> {
+        let backends = self.active_backends().await;
+        let mut inventory = Vec::new();
+        let mut instances = HashSet::new();
+        for backend in &backends {
+            let instance = backend.instance_id().trim();
+            if instance.is_empty() || !instances.insert(instance.to_ascii_lowercase()) {
+                return Err(MonarrError::Policy(format!(
+                    "ambiguous transfer instance '{instance}'"
+                )));
+            }
+            let rows = backend
+                .removal_inventory_for_hashes(hashes, with_files)
+                .await?;
+            for mut info in rows {
+                info.instance_id = instance.to_string();
+                inventory.push(ScopedTransfer {
+                    backend: Arc::clone(backend),
+                    info,
+                });
+            }
+        }
+        Ok(inventory)
+    }
+
+    /// Fresh, all-or-error hash-scoped inventory for targeted removal/control checks.
+    pub async fn list_transfers_fresh_for_hashes(
+        &self,
+        hashes: &[String],
+        with_files: bool,
+    ) -> Result<Vec<TransferInfo>> {
+        Ok(self
+            .scoped_inventory_for_hashes(hashes, with_files)
+            .await?
+            .into_iter()
+            .map(|t| t.info)
+            .collect())
+    }
+
     /// Fresh, all-or-error inventory for Guardian decisions.
     pub async fn list_transfers_for_prune(&self, with_files: bool) -> Result<Vec<TransferInfo>> {
         self.list_transfers_fresh(with_files).await
@@ -1635,11 +1678,12 @@ impl TransferRouter {
             return Err(MonarrError::Parse("hashes cannot be empty".into()));
         }
 
-        // Always load full scoped inventory regardless of DeletePolicy so ForceDelete
-        // receives the exact same mirrored-hash, sibling, and file protection checks.
+        // Load only the requested hashes (and any mirrored copies on other backends) first.
+        // Fleet-wide sibling scans happen below only when deleting real files present on disk.
         let mut targets = HashMap::new();
-        let mut siblings = Vec::new();
-        for transfer in self.scoped_inventory(true).await? {
+        let mut sibling_observations_by_hash: HashMap<String, Vec<SiblingObservation>> =
+            HashMap::new();
+        for transfer in self.scoped_inventory_for_hashes(&hashes, true).await? {
             let key = transfer.info.info_hash.trim().to_ascii_lowercase();
             if requested.contains(&key)
                 && instance_id
@@ -1651,7 +1695,16 @@ impl TransferRouter {
                     )));
                 }
             } else {
-                siblings.push(transfer);
+                sibling_observations_by_hash
+                    .entry(key)
+                    .or_default()
+                    .push(SiblingObservation {
+                        instance_id: transfer.info.instance_id.clone(),
+                        info_hash: transfer.info.info_hash.clone(),
+                        online: true,
+                        shares_payload: false,
+                        state: format!("{:?}", transfer.info.state),
+                    });
             }
         }
         for key in &hashes {
@@ -1735,7 +1788,7 @@ impl TransferRouter {
         };
 
         let check_files = policy != DeletePolicy::TorrentOnly;
-        for transfer in siblings.iter_mut().chain(targets.values_mut()) {
+        for transfer in targets.values_mut() {
             let t = &mut transfer.info;
             if t.files.is_empty() && check_files {
                 let detail = transfer.backend.inspect_transfer(&t.info_hash).await?.info;
@@ -1760,65 +1813,209 @@ impl TransferRouter {
             }
         }
 
-        // Sizes of the files this removal could take. One confirmed absent has no data to lose.
+        // Sizes/names of target files actually present on disk. When none exist
+        // (e.g. unstarted 0% downloads), skip the full-fleet sibling scan entirely.
+        let mut has_target_files_on_disk = false;
         let mut removable_sizes = HashSet::new();
+        let mut target_disk_sizes = HashSet::new();
+        let mut target_basenames: HashSet<std::ffi::OsString> = HashSet::new();
+        let mut target_has_zero_nominal = false;
         if check_files {
             for target in targets.values() {
-                for file in &target.info.files {
+                let row = &target.info;
+                let root = local_path(target.backend.as_ref(), &row.save_path)?;
+                let mount_dev = stat_mount_and_ids(&root).map(|(d, _, _, _)| d);
+                let is_never_completed =
+                    row.completed_at.is_none() && row.progress < 0.9999 && row.seed_time_secs == 0;
+                let dl_root = if is_never_completed {
+                    row.download_path
+                        .as_deref()
+                        .and_then(|d| local_path(target.backend.as_ref(), d).ok())
+                } else {
+                    None
+                };
+                for file in &row.files {
                     let path = local_path(target.backend.as_ref(), &file.path)?;
-                    if !matches!(std::fs::metadata(&path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
-                    {
-                        removable_sizes.insert(file.size_bytes);
+                    match std::fs::metadata(&path) {
+                        Ok(meta) => {
+                            has_target_files_on_disk = true;
+                            removable_sizes.insert(file.size_bytes);
+                            target_disk_sizes.insert(meta.len());
+                            if file.size_bytes == 0 {
+                                target_has_zero_nominal = true;
+                            }
+                            if let Some(name) = path.file_name() {
+                                target_basenames.insert(name.to_os_string());
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            if is_never_completed {
+                                let partials = confined_partial_candidates(
+                                    &root,
+                                    dl_root.as_deref(),
+                                    &row.save_path,
+                                    &file.path,
+                                    &path,
+                                    mount_dev,
+                                );
+                                for (_, cand_path, _) in partials {
+                                    if let Ok(meta) = std::fs::metadata(&cand_path) {
+                                        has_target_files_on_disk = true;
+                                        removable_sizes.insert(file.size_bytes);
+                                        target_disk_sizes.insert(meta.len());
+                                        if file.size_bytes == 0 {
+                                            target_has_zero_nominal = true;
+                                        }
+                                        if let Some(name) = cand_path.file_name() {
+                                            target_basenames.insert(name.to_os_string());
+                                        }
+                                        if let Some(name) = path.file_name() {
+                                            target_basenames.insert(name.to_os_string());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Err(_) => {
+                            has_target_files_on_disk = true;
+                            removable_sizes.insert(file.size_bytes);
+                            if file.size_bytes == 0 {
+                                target_has_zero_nominal = true;
+                            }
+                            if let Some(name) = path.file_name() {
+                                target_basenames.insert(name.to_os_string());
+                            }
+                        }
                     }
                 }
             }
         }
         let mut sibling_paths = HashSet::new();
         let mut sibling_inodes = HashSet::new();
-        let mut sibling_observations_by_hash: HashMap<String, Vec<SiblingObservation>> =
-            HashMap::new();
-        for other in &siblings {
-            let sib_key = other.info.info_hash.trim().to_ascii_lowercase();
-            sibling_observations_by_hash
-                .entry(sib_key)
-                .or_default()
-                .push(SiblingObservation {
-                    instance_id: other.info.instance_id.clone(),
-                    info_hash: other.info.info_hash.clone(),
-                    online: true,
-                    shares_payload: false,
-                    state: format!("{:?}", other.info.state),
+        if check_files && has_target_files_on_disk {
+            let mut siblings = Vec::new();
+            for transfer in self.scoped_inventory(true).await? {
+                let key = transfer.info.info_hash.trim().to_ascii_lowercase();
+                let is_target = targets.get(&key).is_some_and(|t| {
+                    t.info
+                        .instance_id
+                        .eq_ignore_ascii_case(&transfer.info.instance_id)
                 });
-            for file in &other.info.files {
-                let path = local_path(other.backend.as_ref(), &file.path)?;
-                let mut found = false;
-                for place in payload_locations(other, file, &path) {
-                    let Ok(id) = StorageEngine::inspect_file(&place) else {
-                        continue;
-                    };
-                    found = true;
-                    if id.ino != 0 {
-                        sibling_inodes.insert((id.dev, id.ino));
-                    }
-                    sibling_paths.insert(std::fs::canonicalize(&place).unwrap_or(place));
+                if !is_target {
+                    siblings.push(transfer);
                 }
-                // A bad mapping or lost mount hides a shared file. Without its identity the
-                // removal cannot tell that another torrent still seeds it.
-                if !found
-                    && file.priority != monarr_core::TransferFilePriority::DoNotDownload
-                    && (file.progress > 0.0 || file.verified_bytes > 0)
-                    && removable_sizes.contains(&file.size_bytes)
-                {
-                    return Err(MonarrError::Policy(format!(
-                        "removal held: torrent '{}' ({}) on '{}' may use the same data, but its file '{}' cannot be checked",
-                        other.info.name,
-                        other.info.info_hash,
-                        other.info.instance_id,
-                        path.display()
-                    )));
-                }
-                sibling_paths.insert(std::fs::canonicalize(&path).unwrap_or(path));
             }
+            for transfer in &mut siblings {
+                let t = &mut transfer.info;
+                if t.files.is_empty() {
+                    let detail = transfer.backend.inspect_transfer(&t.info_hash).await?.info;
+                    if !detail.info_hash.eq_ignore_ascii_case(&t.info_hash)
+                        || detail.files.is_empty()
+                    {
+                        return Err(MonarrError::Policy(format!(
+                            "incomplete file list for '{}' on '{}', refusing safe removal",
+                            t.info_hash, t.instance_id
+                        )));
+                    }
+                    if detail.id != t.id
+                        || detail.added_at != t.added_at
+                        || detail.is_private != t.is_private
+                        || detail.tracker_domain != t.tracker_domain
+                    {
+                        return Err(MonarrError::Policy(format!(
+                            "transfer identity or tracker evidence changed during hydration for '{}'",
+                            t.info_hash
+                        )));
+                    }
+                    t.files = detail.files;
+                    t.save_path = detail.save_path;
+                }
+            }
+            let mut candidates_for_stat = Vec::new();
+            for other in &siblings {
+                let sib_key = other.info.info_hash.trim().to_ascii_lowercase();
+                let obs = sibling_observations_by_hash.entry(sib_key).or_default();
+                if !obs
+                    .iter()
+                    .any(|o| o.instance_id.eq_ignore_ascii_case(&other.info.instance_id))
+                {
+                    obs.push(SiblingObservation {
+                        instance_id: other.info.instance_id.clone(),
+                        info_hash: other.info.info_hash.clone(),
+                        online: true,
+                        shares_payload: false,
+                        state: format!("{:?}", other.info.state),
+                    });
+                }
+                for file in &other.info.files {
+                    let maybe_shared = file.size_bytes == 0
+                        || file.progress < 1.0
+                        || target_has_zero_nominal
+                        || removable_sizes.contains(&file.size_bytes)
+                        || target_disk_sizes.contains(&file.size_bytes)
+                        || file
+                            .path
+                            .file_name()
+                            .is_some_and(|n| target_basenames.contains(n));
+                    if !maybe_shared {
+                        continue;
+                    }
+                    let path = local_path(other.backend.as_ref(), &file.path)?;
+                    let places = payload_locations(other, file, &path);
+                    candidates_for_stat.push((
+                        path,
+                        places,
+                        file.size_bytes,
+                        file.progress,
+                        file.verified_bytes,
+                        file.priority,
+                        other.info.name.clone(),
+                        other.info.info_hash.clone(),
+                        other.info.instance_id.clone(),
+                    ));
+                }
+            }
+            let rem_sizes_check = removable_sizes.clone();
+            let (stat_paths, stat_inodes) = tokio::task::spawn_blocking(move || -> Result<_> {
+                let mut paths = HashSet::new();
+                let mut inodes = HashSet::new();
+                for (path, places, size_bytes, progress, verified_bytes, priority, name, hash, inst) in
+                    candidates_for_stat
+                {
+                    let mut found = false;
+                    for place in places {
+                        let Ok(id) = StorageEngine::inspect_file(&place) else {
+                            continue;
+                        };
+                        found = true;
+                        if id.ino != 0 {
+                            inodes.insert((id.dev, id.ino));
+                        }
+                        paths.insert(std::fs::canonicalize(&place).unwrap_or(place));
+                    }
+                    // A bad mapping or lost mount hides a shared file. Without its identity the
+                    // removal cannot tell that another torrent still seeds it.
+                    if !found
+                        && priority != monarr_core::TransferFilePriority::DoNotDownload
+                        && (progress > 0.0 || verified_bytes > 0)
+                        && rem_sizes_check.contains(&size_bytes)
+                    {
+                        return Err(MonarrError::Policy(format!(
+                            "removal held: torrent '{}' ({}) on '{}' may use the same data, but its file '{}' cannot be checked",
+                            name,
+                            hash,
+                            inst,
+                            path.display()
+                        )));
+                    }
+                    paths.insert(std::fs::canonicalize(&path).unwrap_or(path));
+                }
+                Ok((paths, inodes))
+            })
+            .await
+            .map_err(|e| MonarrError::Internal(format!("sibling scan task failed: {e}")))??;
+            sibling_paths = stat_paths;
+            sibling_inodes = stat_inodes;
         }
 
         let mut planned_paths = HashSet::new();
@@ -2446,7 +2643,16 @@ impl TransferRouter {
                 if !checked.insert(target.info.instance_id.clone()) {
                     continue;
                 }
-                match target.backend.removal_inventory(false).await {
+                let backend_hashes: Vec<String> = planned_targets
+                    .iter()
+                    .filter(|sub| Arc::ptr_eq(&targets[&sub.hash].backend, &target.backend))
+                    .map(|sub| sub.hash.clone())
+                    .collect();
+                match target
+                    .backend
+                    .removal_inventory_for_hashes(&backend_hashes, false)
+                    .await
+                {
                     Ok(rows) => {
                         let listed: HashSet<String> = rows
                             .into_iter()
@@ -2495,7 +2701,16 @@ impl TransferRouter {
             if !checked.insert(&target.info.instance_id) {
                 continue;
             }
-            for row in target.backend.removal_inventory(false).await? {
+            let backend_hashes: Vec<String> = targets
+                .iter()
+                .filter(|(_, selected)| Arc::ptr_eq(&selected.backend, &target.backend))
+                .map(|(h, _)| h.clone())
+                .collect();
+            for row in target
+                .backend
+                .removal_inventory_for_hashes(&backend_hashes, false)
+                .await?
+            {
                 let hash = row.info_hash.trim().to_ascii_lowercase();
                 if targets
                     .get(&hash)
@@ -5400,5 +5615,210 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("5 other seeders"), "{err}");
         assert!(ep.exists());
+    }
+
+    #[tokio::test]
+    async fn removal_skips_full_fleet_scan_for_torrent_only_and_empty_targets_but_checks_real_siblings(
+    ) {
+        struct CountingBackend {
+            rows: Vec<TransferInfo>,
+            full_calls: AtomicUsize,
+            hash_calls: AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl TransferBackend for CountingBackend {
+            fn kind(&self) -> monarr_core::TransferBackendKind {
+                monarr_core::TransferBackendKind::Qbittorrent
+            }
+            fn name(&self) -> &str {
+                "qb"
+            }
+            fn instance_id(&self) -> &str {
+                "qb"
+            }
+            async fn list_transfers(&self) -> Result<Vec<TransferInfo>> {
+                Ok(self.rows.clone())
+            }
+            async fn removal_inventory(&self, _: bool) -> Result<Vec<TransferInfo>> {
+                self.full_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(self.rows.clone())
+            }
+            async fn removal_inventory_for_hashes(
+                &self,
+                hashes: &[String],
+                _: bool,
+            ) -> Result<Vec<TransferInfo>> {
+                self.hash_calls.fetch_add(1, Ordering::SeqCst);
+                let wanted: HashSet<String> =
+                    hashes.iter().map(|h| h.to_ascii_lowercase()).collect();
+                Ok(self
+                    .rows
+                    .iter()
+                    .filter(|r| wanted.contains(&r.info_hash.to_ascii_lowercase()))
+                    .cloned()
+                    .collect())
+            }
+            async fn inspect_transfer(
+                &self,
+                hash: &str,
+            ) -> Result<monarr_core::TransferDetailView> {
+                let info = self
+                    .get_transfer(hash)
+                    .await?
+                    .ok_or_else(|| MonarrError::NotFound(hash.into()))?;
+                Ok(monarr_core::TransferDetailView {
+                    info,
+                    trackers: vec![monarr_core::TransferTrackerInfo {
+                        url: "https://public.example/announce".into(),
+                        num_seeds: Some(10),
+                        status: "working".into(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                })
+            }
+            async fn get_transfer(&self, hash: &str) -> Result<Option<TransferInfo>> {
+                Ok(self
+                    .rows
+                    .iter()
+                    .find(|r| r.info_hash.eq_ignore_ascii_case(hash))
+                    .cloned())
+            }
+            async fn add_transfer(&self, _: AddTransferRequest) -> Result<TransferInfo> {
+                unreachable!()
+            }
+            async fn control_transfer(
+                &self,
+                _: &str,
+                _: TransferAction,
+                _: DeletePolicy,
+            ) -> Result<()> {
+                Ok(())
+            }
+            async fn health_check(&self) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
+        let now = Utc::now();
+        let ep_missing = root.join("missing.mkv");
+        let ep_real = root.join("real.mkv");
+        std::fs::write(&ep_real, b"hello-shared").unwrap();
+        let ep_link = root.join("sibling_link.mkv");
+        std::fs::hard_link(&ep_real, &ep_link).unwrap();
+        let ep_unreadable_same_size = root.join("unreadable.mkv");
+        let ep_unrelated = root.join("unrelated.mkv");
+        std::fs::write(&ep_unrelated, b"unrelated-longer-bytes").unwrap();
+
+        let mk_row = |hash: &str, progress: f64, file: PathBuf, size: u64| TransferInfo {
+            instance_id: "qb".into(),
+            backend: monarr_core::TransferBackendKind::Qbittorrent,
+            id: hash.into(),
+            info_hash: hash.into(),
+            name: hash.into(),
+            state: monarr_core::TransferState::Paused,
+            progress,
+            total_bytes: size,
+            save_path: root.clone(),
+            is_private: false,
+            tracker_domain: Some("public.example".into()),
+            added_at: now,
+            files: vec![monarr_core::TransferFile {
+                index: 0,
+                path: file,
+                size_bytes: size,
+                verified_bytes: if progress >= 1.0 { size } else { 0 },
+                progress,
+                priority: monarr_core::TransferFilePriority::Normal,
+            }],
+            ..Default::default()
+        };
+
+        let storage = StorageEngine::new(monarr_db::Database::open_in_memory().unwrap());
+
+        // 1. TorrentOnly and 0%-unallocated SafeHardlink must NEVER call full removal_inventory.
+        let b1 = Arc::new(CountingBackend {
+            rows: vec![
+                mk_row("h_empty", 0.0, ep_missing, 100),
+                mk_row("h_sib", 1.0, ep_unrelated, 22),
+            ],
+            full_calls: AtomicUsize::new(0),
+            hash_calls: AtomicUsize::new(0),
+        });
+        let r1 = TransferRouter::new(monarr_core::config::ExternalClientsConfig::default());
+        r1.register_backend(Arc::clone(&b1) as Arc<dyn TransferBackend>)
+            .await;
+        for pol in [DeletePolicy::TorrentOnly, DeletePolicy::SafeHardlink] {
+            let rep = r1
+                .remove_transfers_checked(
+                    &storage,
+                    Some("qb"),
+                    &["h_empty".into()],
+                    pol,
+                    true,
+                    |_| Ok(()),
+                )
+                .await
+                .unwrap();
+            assert_eq!(rep.unshared_files_to_delete, 0);
+        }
+        assert_eq!(b1.full_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(b1.hash_calls.load(Ordering::SeqCst), 2);
+
+        // 2. SafeHardlink with real file on disk detects sibling hardlink cleanly.
+        let b2 = Arc::new(CountingBackend {
+            rows: vec![
+                mk_row("h_real", 1.0, ep_real.clone(), 12),
+                mk_row("h_link", 1.0, ep_link, 12),
+                mk_row("h_other", 1.0, root.join("unrelated.mkv"), 22),
+            ],
+            full_calls: AtomicUsize::new(0),
+            hash_calls: AtomicUsize::new(0),
+        });
+        let r2 = TransferRouter::new(monarr_core::config::ExternalClientsConfig::default());
+        r2.register_backend(Arc::clone(&b2) as Arc<dyn TransferBackend>)
+            .await;
+        let rep = r2
+            .remove_transfers_checked(
+                &storage,
+                Some("qb"),
+                &["h_real".into()],
+                DeletePolicy::SafeHardlink,
+                true,
+                |_| Ok(()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(b2.full_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(rep.crossseed_siblings_preserved, 1);
+        assert_eq!(rep.unshared_files_to_delete, 0);
+
+        // 3. Unreadable same-size sibling still holds removal.
+        let b3 = Arc::new(CountingBackend {
+            rows: vec![
+                mk_row("h_real", 1.0, ep_real, 12),
+                mk_row("h_missing_sib", 1.0, ep_unreadable_same_size, 12),
+            ],
+            full_calls: AtomicUsize::new(0),
+            hash_calls: AtomicUsize::new(0),
+        });
+        let r3 = TransferRouter::new(monarr_core::config::ExternalClientsConfig::default());
+        r3.register_backend(Arc::clone(&b3) as Arc<dyn TransferBackend>)
+            .await;
+        let err = r3
+            .remove_transfers_checked(
+                &storage,
+                Some("qb"),
+                &["h_real".into()],
+                DeletePolicy::SafeHardlink,
+                true,
+                |_| Ok(()),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("cannot be checked"), "{err}");
     }
 }
