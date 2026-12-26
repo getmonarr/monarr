@@ -110,6 +110,8 @@ pub struct GuardianRuleSet {
     pub automation_rules: Vec<AutomationRuleRecord>,
 }
 
+pub const ORPHAN_IGNORED_PATHS_KEY: &str = "guardian:orphan_ignored_paths:v1";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OrphanRecycleRecord {
     pub id: String,
@@ -902,6 +904,85 @@ impl GuardianStore {
                 .map_err(|e| MonarrError::Database(e.to_string()))?;
                 Ok(())
             })
+            .await
+    }
+
+    pub async fn delete_orphan_detected_by_ids(&self, ids: &[String]) -> Result<usize> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let batch = ids.to_vec();
+        self.db
+            .with_conn(move |conn| {
+                let tx = conn
+                    .unchecked_transaction()
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let mut deleted = 0usize;
+                {
+                    let mut stmt = tx
+                        .prepare_cached(
+                            "DELETE FROM guardian_orphan_recycle
+                             WHERE id = ?1 AND state = 'detected'",
+                        )
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    for id in &batch {
+                        deleted += stmt
+                            .execute(params![id])
+                            .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    }
+                }
+                tx.commit()
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                Ok(deleted)
+            })
+            .await
+    }
+
+    pub async fn list_all_detected_orphans(&self) -> Result<Vec<OrphanRecycleRecord>> {
+        self.db
+            .with_conn(move |conn| {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT id, original_path, staged_path, dev, ino, size_bytes,
+                                nlink_at_scan, state, first_seen_at, staged_at, purge_after, updated_at
+                         FROM guardian_orphan_recycle
+                         WHERE state = 'detected'
+                         ORDER BY first_seen_at ASC",
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let rows = stmt
+                    .query_map([], map_orphan_row)
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let mut out = Vec::new();
+                for r in rows {
+                    out.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
+                }
+                Ok(out)
+            })
+            .await
+    }
+
+    pub async fn load_ignored_orphan_paths(&self) -> Result<Vec<String>> {
+        let Some(val) = self.db.get_kv(ORPHAN_IGNORED_PATHS_KEY).await? else {
+            return Ok(Vec::new());
+        };
+        let mut paths: Vec<String> = serde_json::from_value(val).unwrap_or_default();
+        paths.retain(|p| !p.trim().is_empty());
+        paths.sort();
+        paths.dedup();
+        Ok(paths)
+    }
+
+    pub async fn save_ignored_orphan_paths(&self, paths: &[String]) -> Result<()> {
+        let mut clean: Vec<String> = paths
+            .iter()
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty())
+            .collect();
+        clean.sort();
+        clean.dedup();
+        self.db
+            .set_kv(ORPHAN_IGNORED_PATHS_KEY, &serde_json::json!(clean))
             .await
     }
 

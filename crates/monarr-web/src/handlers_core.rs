@@ -436,6 +436,19 @@ pub(crate) async fn asset_monarr_admin_wasm(
     )
 }
 
+pub(crate) async fn asset_monarr_settings_wasm(
+    headers: HeaderMap,
+    axum::extract::Query(q): axum::extract::Query<assets::AssetVersionQuery>,
+) -> Response {
+    assets::serve_versioned_asset(
+        &headers,
+        &q,
+        assets::MONARR_SETTINGS_WASM_GZ,
+        "application/wasm",
+        assets::MONARR_SETTINGS_WASM_ETAG,
+    )
+}
+
 pub(crate) async fn asset_monarr_boot_js(
     headers: HeaderMap,
     axum::extract::Query(q): axum::extract::Query<assets::AssetVersionQuery>,

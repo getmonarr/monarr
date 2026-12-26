@@ -35,6 +35,7 @@ function buildAssets() {
   const uiJs = readDist('monarr_ui.js');
   const uiWasm = readDist('monarr_ui_bg.wasm');
   const adminWasm = readDist('monarr_admin.wasm');
+  const settingsWasm = readDist('monarr_settings.wasm');
   const globeJsRaw = readDist('globe.min.js').toString('utf8');
   const geoJs = readDist('monarr_globe.js');
   const geoWasm = readDist('monarr_globe_bg.wasm');
@@ -81,6 +82,7 @@ function buildAssets() {
     ['/assets/monarr-ui.js', { body: uiJs, ct: 'application/javascript; charset=utf-8' }],
     ['/assets/monarr-ui.wasm', { body: uiWasm, ct: 'application/wasm' }],
     ['/assets/monarr-admin.wasm', { body: adminWasm, ct: 'application/wasm' }],
+    ['/assets/monarr-settings.wasm', { body: settingsWasm, ct: 'application/wasm' }],
     ['/assets/monarr-boot.js', { body: bootJs, ct: 'application/javascript; charset=utf-8' }],
     ['/assets/globe.js', { body: globeJs, ct: 'application/javascript; charset=utf-8' }],
     ['/assets/monarr-globe.js', { body: geoJs, ct: 'application/javascript; charset=utf-8' }],

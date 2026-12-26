@@ -22,7 +22,7 @@ static NEXT_CTRL_ID: AtomicU64 = AtomicU64::new(1);
 
 pub(crate) fn next_ctrl_id(prefix: &str) -> String {
     let n = NEXT_CTRL_ID.fetch_add(1, Ordering::Relaxed);
-    format!("{prefix}-{n}")
+    crate::api::sbuf!(prefix, "-", n)
 }
 
 pub(crate) fn span_safe_title(
@@ -87,9 +87,9 @@ pub(crate) fn parse_opt_u64(
     }
     let v = t
         .parse::<u64>()
-        .map_err(|_| format!("{field} must be a whole number"))?;
+        .map_err(|_| crate::api::fmt_suf(field, " must be a whole number"))?;
     if !allow_zero && v == 0 {
-        return Err(format!("{field} must be greater than 0"));
+        return Err(crate::api::fmt_suf(field, " must be greater than 0"));
     }
     Ok(Some(v))
 }
@@ -105,14 +105,14 @@ pub(crate) fn parse_opt_f64(
     }
     let v = t
         .parse::<f64>()
-        .map_err(|_| format!("{field} must be a valid number"))?;
+        .map_err(|_| crate::api::fmt_suf(field, " must be a valid number"))?;
     if !v.is_finite() || v < 0.0 || (!allow_zero && v == 0.0) {
         let cmp = if allow_zero {
             "0 or greater"
         } else {
             "greater than 0"
         };
-        return Err(format!("{field} must be {cmp}"));
+        return Err(crate::api::sbuf!(field, " must be ", cmp));
     }
     Ok(Some(v))
 }
@@ -126,13 +126,13 @@ pub(crate) fn parse_req_u64(
     let t = raw.trim();
     let v = t
         .parse::<u64>()
-        .map_err(|_| format!("{field} must be a whole number"))?;
+        .map_err(|_| crate::api::fmt_suf(field, " must be a whole number"))?;
     if v < min {
-        return Err(format!("{field} must be at least {min}"));
+        return Err(crate::api::sbuf!(field, " must be at least ", min));
     }
     if let Some(hi) = max {
         if v > hi {
-            return Err(format!("{field} must be at most {hi}"));
+            return Err(crate::api::sbuf!(field, " must be at most ", hi));
         }
     }
     Ok(v)
@@ -147,15 +147,15 @@ pub(crate) fn parse_req_i64(
     let t = raw.trim();
     let v = t
         .parse::<i64>()
-        .map_err(|_| format!("{field} must be an integer"))?;
+        .map_err(|_| crate::api::fmt_suf(field, " must be an integer"))?;
     if let Some(lo) = min {
         if v < lo {
-            return Err(format!("{field} must be at least {lo}"));
+            return Err(crate::api::sbuf!(field, " must be at least ", lo));
         }
     }
     if let Some(hi) = max {
         if v > hi {
-            return Err(format!("{field} must be at most {hi}"));
+            return Err(crate::api::sbuf!(field, " must be at most ", hi));
         }
     }
     Ok(v)
@@ -164,7 +164,10 @@ pub(crate) fn parse_req_i64(
 pub(crate) fn parse_req_http_url(raw: &str, field: &str) -> Result<String, String> {
     let t = raw.trim();
     if !(t.starts_with("http://") || t.starts_with("https://")) {
-        return Err(format!("{field} must start with http:// or https://"));
+        return Err(crate::api::fmt_suf(
+            field,
+            " must start with http:// or https://",
+        ));
     }
     Ok(t.to_string())
 }

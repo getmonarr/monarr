@@ -77,8 +77,8 @@ fn seeding_line(all: usize, up: usize, paused: usize) -> String {
     let ready = all.saturating_sub(up + paused);
     let count = |n: usize| wall::thousands(n as u64);
     let mut line = match (up, ready) {
-        (0, _) => format!("{} ready for anyone who asks.", count(ready)),
-        (_, 0) => format!("{} uploading now.", count(up)),
+        (0, _) => crate::api::fmt_suf(&count(ready), " ready for anyone who asks."),
+        (_, 0) => crate::api::fmt_suf(&count(up), " uploading now."),
         (_, 1) => format!(
             "{} uploading now. The other 1 is ready for anyone who asks.",
             count(up)
@@ -90,7 +90,7 @@ fn seeding_line(all: usize, up: usize, paused: usize) -> String {
         ),
     };
     if paused > 0 {
-        line.push_str(&format!(" {} paused.", count(paused)));
+        line.push_str(&crate::api::fmt_wrap(" ", &count(paused), " paused."));
     }
     line
 }
@@ -402,7 +402,7 @@ fn show_all(total: RwSignal<usize>, all: RwSignal<bool>) -> AnyView {
         0 => d::empty(),
         n => d::btn_aria(
             "btn sm",
-            format!("Show all {}", wall::thousands(n as u64)),
+            crate::api::fmt_pre("Show all ", &wall::thousands(n as u64)),
             String::new(),
             String::new(),
             false,
@@ -440,12 +440,16 @@ impl Boards {
                         .iter()
                         .fold(0u64, |n, r| n.saturating_add(r.total_bytes));
                     (
-                        format!("{}.", plural(rows.len(), "transfer", "transfers")),
-                        format!("{} in all.", fmt_bytes(bytes)),
+                        crate::api::fmt_suf(&plural(rows.len(), "transfer", "transfers"), "."),
+                        crate::api::fmt_suf(&fmt_bytes(bytes), " in all."),
                     )
                 }),
             };
-            vec![d::text_s(first), d::span_t("quiet", format!(" {rest}"))].into_any()
+            vec![
+                d::text_s(first),
+                d::span_t("quiet", crate::api::fmt_pre(" ", &rest)),
+            ]
+            .into_any()
         };
         d::h2_cls("workspace-title headline", vec![d::dyn_v(line)])
     }
@@ -473,7 +477,7 @@ impl Boards {
                     .filter_map(|row| live(row, wall.as_deref()))
                     .collect()
             });
-            frames.sort_by(soonest);
+            crate::api::sort_slice_by(&mut frames, soonest);
             frames
         });
         let shelf = [
@@ -574,7 +578,7 @@ impl Boards {
                 .try_with_untracked(|rows| {
                     rows.iter()
                         .find(|r| r.hash == hash && r.ul > 0)
-                        .map(|r| format!("Uploading {}", fmt_speed(r.ul)))
+                        .map(|r| crate::api::fmt_pre("Uploading ", &fmt_speed(r.ul)))
                 })
                 .flatten()
         };
@@ -730,7 +734,7 @@ impl Boards {
                 });
             });
             for list in groups.values_mut() {
-                list.sort_by_key(|at| std::cmp::Reverse(wall.frames[*at].bytes));
+                crate::api::sort_slice_by_key(list, |at| std::cmp::Reverse(wall.frames[*at].bytes));
             }
             groups
         });
@@ -842,7 +846,7 @@ impl Boards {
                         let label = if n == 1 {
                             "Choose it".to_string()
                         } else {
-                            format!("Choose all {}", wall::thousands(n as u64))
+                            crate::api::fmt_pre("Choose all ", &wall::thousands(n as u64))
                         };
                         d::btn_aria(
                             "btn sm",
@@ -878,7 +882,7 @@ impl Boards {
                         <p>
                             <strong>{move || {
                                 let (n, bytes) = count.get();
-                                format!("{}, {}. ", wall::thousands(n as u64), fmt_bytes(bytes))
+                                crate::api::sbuf!(wall::thousands(n as u64), ", ", fmt_bytes(bytes), ". ")
                             }}</strong>
                             {why}
                         </p>

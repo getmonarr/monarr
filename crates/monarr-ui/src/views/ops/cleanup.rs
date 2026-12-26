@@ -98,7 +98,7 @@ fn pair_counts(rows: &[Value]) -> Vec<(String, usize, usize)> {
         .into_iter()
         .map(|(key, (total, ready))| (key, total, ready))
         .collect();
-    out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    crate::api::sort_slice_by(&mut out, |a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     out
 }
 
@@ -173,9 +173,9 @@ fn listed<'a>(
     let title = |r: &Value| (name(r).to_lowercase(), s_field(r, &["id"]).to_string());
     let largest = |key: &str, r: &Value| std::cmp::Reverse(r[key].as_u64().unwrap_or_default());
     match sort {
-        "title" => rows.sort_by_cached_key(|r| title(r)),
-        "age" => rows.sort_by_cached_key(|r| (largest("age_days", r), title(r))),
-        _ => rows.sort_by_cached_key(|r| (largest("bytes", r), title(r))),
+        "title" => crate::api::sort_slice_by_key(&mut rows, |r| title(r)),
+        "age" => crate::api::sort_slice_by_key(&mut rows, |r| (largest("age_days", r), title(r))),
+        _ => crate::api::sort_slice_by_key(&mut rows, |r| (largest("bytes", r), title(r))),
     }
     rows
 }
@@ -230,7 +230,7 @@ fn grouped_shows<'a>(rows: &[&'a Value], sort: &str) -> Vec<ShowGroup<'a>> {
                 }
             }
             let mut pairs: Vec<_> = pair_map.into_iter().collect();
-            pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            crate::api::sort_slice_by(&mut pairs, |a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
             ShowGroup {
                 key,
                 title,
@@ -245,22 +245,24 @@ fn grouped_shows<'a>(rows: &[&'a Value], sort: &str) -> Vec<ShowGroup<'a>> {
         })
         .collect();
     match sort {
-        "title" => groups.sort_by_cached_key(|g| (g.title.to_lowercase(), g.key.clone())),
-        "count" => groups.sort_by_cached_key(|g| {
+        "title" => {
+            crate::api::sort_slice_by_key(&mut groups, |g| (g.title.to_lowercase(), g.key.clone()))
+        }
+        "count" => crate::api::sort_slice_by_key(&mut groups, |g| {
             (
                 std::cmp::Reverse(g.rows.len()),
                 std::cmp::Reverse(g.total_bytes),
                 g.title.to_lowercase(),
             )
         }),
-        "age" => groups.sort_by_cached_key(|g| {
+        "age" => crate::api::sort_slice_by_key(&mut groups, |g| {
             (
                 std::cmp::Reverse(g.max_age),
                 std::cmp::Reverse(g.total_bytes),
                 g.title.to_lowercase(),
             )
         }),
-        _ => groups.sort_by_cached_key(|g| {
+        _ => crate::api::sort_slice_by_key(&mut groups, |g| {
             (
                 std::cmp::Reverse(g.ready_bytes),
                 std::cmp::Reverse(g.total_bytes),
@@ -282,7 +284,7 @@ fn reasons(rows: &[&Value]) -> Vec<(String, usize)> {
         .filter(|(reason, _)| !reason.is_empty())
         .map(|(reason, n)| (reason.to_string(), n))
         .collect();
-    counts.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+    crate::api::sort_slice_by_key(&mut counts, |(_, n)| std::cmp::Reverse(*n));
     counts
 }
 

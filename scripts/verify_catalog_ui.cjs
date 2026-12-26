@@ -116,6 +116,10 @@ const OVERRIDE_ASSET_FILES = {
     file: 'monarr_admin.wasm',
     contentType: 'application/wasm',
   },
+  '/assets/monarr-settings.wasm': {
+    file: 'monarr_settings.wasm',
+    contentType: 'application/wasm',
+  },
   '/assets/monarr-boot.js': {
     file: 'monarr_boot.js',
     contentType: 'application/javascript; charset=utf-8',
@@ -564,6 +568,7 @@ function runSelfTest() {
   assert.deepEqual(Object.keys(OVERRIDE_ASSET_FILES).sort(), [
     '/assets/monarr-admin.wasm',
     '/assets/monarr-boot.js',
+    '/assets/monarr-settings.wasm',
     '/assets/monarr-ui.css',
     '/assets/monarr-ui.js',
     '/assets/monarr-ui.wasm',

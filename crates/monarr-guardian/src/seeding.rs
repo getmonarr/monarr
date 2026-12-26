@@ -342,13 +342,15 @@ fn assess(
             "Set a seed rule for this tracker"
         } else if share_limits::has_protected_tag_or_category(t, cfg).is_some() {
             "Guardian protects this tag or category"
-        } else if policy.protect_bonus_points && !storage.ignore_tracker_bonus() {
+        } else if policy.effective_bonus_protection(&scoped) && !storage.ignore_tracker_bonus() {
             "Guardian protects this tracker's bonus"
-        } else if (policy.protect_bonus_points && !known)
+        } else if (policy.effective_bonus_protection(&scoped) && !known)
             || !is_hnr_satisfied_with_rules(&scoped, cfg, guardian, now)
         {
             "Guardian hit-and-run requirements pending"
-        } else if policy.protect_bonus_points && policy.waiting_for_max_limit(&scoped, now) {
+        } else if policy.effective_bonus_protection(&scoped)
+            && policy.waiting_for_max_limit(&scoped, now)
+        {
             "Tracker retention limit not reached"
         } else {
             ""

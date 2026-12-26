@@ -102,25 +102,37 @@ JS_TOOL="$(mktemp "$WASM_TARGET_DIR/monarr-js.XXXXXXXX")"
 trap 'rm -rf "$DIST_DIR"; rm -f "$JS_TOOL"' EXIT
 rustc --edition=2021 "$ROOT_DIR/scripts/monarr_js.rs" -o "$JS_TOOL"
 "$JS_TOOL" --split-functions "$DIST_DIR"
-wasm-split --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext \
+{
+  printf 'monarr_admin\n'
+  cat "$DIST_DIR/admin-functions"
+  printf '\nmonarr_settings\n'
+  cat "$DIST_DIR/settings-functions"
+} > "$DIST_DIR/split-manifest"
+wasm-split --multi-split --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext \
   --enable-mutable-globals --enable-reference-types --enable-multivalue \
-  --no-placeholders --split-funcs="@$DIST_DIR/admin-functions" --import-namespace=primary \
-  --primary-output="$DIST_DIR/primary.wasm" --secondary-output="$DIST_DIR/monarr_admin.wasm" \
+  --no-placeholders --import-namespace=primary \
+  --manifest="$DIST_DIR/split-manifest" --out-prefix="$DIST_DIR/" \
+  --output="$DIST_DIR/primary.wasm" \
   "$DIST_DIR/monarr_ui_bg.wasm"
 mv "$DIST_DIR/primary.wasm" "$DIST_DIR/monarr_ui_bg.wasm"
-wasm-opt -Oz -tnh --duplicate-function-elimination --merge-similar-functions \
-  --vacuum --dce --optimize-stack-ir --converge \
-  --strip-debug --strip-producers --strip-dwarf \
-  --enable-bulk-memory --enable-nontrapping-float-to-int \
-  --enable-sign-ext --enable-mutable-globals \
-  --enable-reference-types --enable-multivalue \
-  "$DIST_DIR/monarr_admin.wasm" -o "$DIST_DIR/monarr_admin.wasm.opt"
-mv "$DIST_DIR/monarr_admin.wasm.opt" "$DIST_DIR/monarr_admin.wasm"
-rm "$DIST_DIR/symbols" "$DIST_DIR/admin-functions"
+rm "$DIST_DIR/split-manifest"
+for split_mod in monarr_admin monarr_settings; do
+  wasm-opt -Oz -tnh --duplicate-function-elimination --merge-similar-functions \
+    --vacuum --dce --optimize-stack-ir --converge \
+    --strip-debug --strip-producers --strip-dwarf \
+    --enable-bulk-memory --enable-nontrapping-float-to-int \
+    --enable-sign-ext --enable-mutable-globals \
+    --enable-reference-types --enable-multivalue \
+    "$DIST_DIR/${split_mod}.wasm" -o "$DIST_DIR/${split_mod}.wasm.opt"
+  mv "$DIST_DIR/${split_mod}.wasm.opt" "$DIST_DIR/${split_mod}.wasm"
+done
+rm "$DIST_DIR/symbols" "$DIST_DIR/admin-functions" "$DIST_DIR/settings-functions"
 if command -v sha256sum >/dev/null; then
   ADMIN_HASH=$(sha256sum "$DIST_DIR/monarr_admin.wasm" | cut -c1-16)
+  SETTINGS_HASH=$(sha256sum "$DIST_DIR/monarr_settings.wasm" | cut -c1-16)
 else
   ADMIN_HASH=$(shasum -a 256 "$DIST_DIR/monarr_admin.wasm" | cut -c1-16)
+  SETTINGS_HASH=$(shasum -a 256 "$DIST_DIR/monarr_settings.wasm" | cut -c1-16)
 fi
 
 echo "==> Concatenating & minifying CSS token stylesheets"
@@ -189,11 +201,16 @@ D.addEventListener('click', async e => {
 
     const primary = init({ module_or_path: '/assets/monarr-ui.wasm?v=__WASM_V__' });
     window.monarrLoadAdmin = async () => {
-      const response = await fetch('/assets/monarr-admin.wasm?v=__ADMIN_HASH__');
-      if (!response.ok || response.headers.get('ETag') !== '"__ADMIN_HASH__"') {
-        throw new Error('Administration tools changed. Refresh the page.');
-      }
-      await WebAssembly.instantiate(await response.arrayBuffer(), {primary: await primary});
+      const p = await primary;
+      const L = async (u, h) => {
+        const r = await fetch(u);
+        if (!r.ok || r.headers.get('ETag') !== h) throw new Error('Administration tools changed. Refresh the page.');
+        await WebAssembly.instantiate(await r.arrayBuffer(), { primary: p });
+      };
+      await Promise.all([
+        L('/assets/monarr-admin.wasm?v=__ADMIN_HASH__', '"__ADMIN_HASH__"'),
+        L('/assets/monarr-settings.wasm?v=__SETTINGS_HASH__', '"__SETTINGS_HASH__"'),
+      ]);
     };
     window.monarrLoadSwarm = async (sel) => {
       if (!window.__monarrSwarmMod) {
@@ -283,7 +300,7 @@ cat > "$DIST_DIR/index.html" << 'EOF'
 EOF
 
 echo "==> Minifying JavaScript and compacting wasm-bindgen imports"
-sed "s/__ADMIN_HASH__/$ADMIN_HASH/g" "$DIST_DIR/monarr_boot.js" > "$DIST_DIR/boot"
+sed -e "s/__ADMIN_HASH__/$ADMIN_HASH/g" -e "s/__SETTINGS_HASH__/$SETTINGS_HASH/g" "$DIST_DIR/monarr_boot.js" > "$DIST_DIR/boot"
 mv "$DIST_DIR/boot" "$DIST_DIR/monarr_boot.js"
 "$JS_TOOL" "$GLOBE_JS" "$DIST_DIR"
 
@@ -334,6 +351,8 @@ for (const imp of WebAssembly.Module.imports(uiMod)) {
 const inst = new WebAssembly.Instance(uiMod, imports);
 const admin = new WebAssembly.Module(fs.readFileSync(dist + '/monarr_admin.wasm'));
 new WebAssembly.Instance(admin, { primary: inst.exports });
+const settings = new WebAssembly.Module(fs.readFileSync(dist + '/monarr_settings.wasm'));
+new WebAssembly.Instance(settings, { primary: inst.exports });
 const tbl = inst.exports.__wbindgen_externrefs;
 if (!(tbl instanceof WebAssembly.Table)) throw new Error('missing __wbindgen_externrefs table');
 if (tbl.length <= 1024) tbl.grow(1025 - tbl.length);

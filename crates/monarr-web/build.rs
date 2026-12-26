@@ -40,6 +40,7 @@ fn main() {
         "dist/monarr_ui.js",
         "dist/monarr_ui_bg.wasm",
         "dist/monarr_admin.wasm",
+        "dist/monarr_settings.wasm",
         "dist/monarr_boot.js",
         "player.js",
         "reader.js",
@@ -146,10 +147,23 @@ fn main() {
         "monarr_admin.wasm.gz",
         &admin,
     );
+    let settings =
+        fs::read(dist_dir.join("monarr_settings.wasm")).expect("read ui/dist/monarr_settings.wasm");
+    let settings_v = emit_asset(
+        out_path,
+        &mut meta,
+        "MONARR_SETTINGS_WASM_ETAG",
+        "monarr_settings.wasm.gz",
+        &settings,
+    );
     let boot_raw = fs::read_to_string(dist_dir.join("monarr_boot.js")).expect("read boot script");
     assert!(
         boot_raw.contains(&format!("/assets/monarr-admin.wasm?v={admin_v}")),
         "mismatched admin module"
+    );
+    assert!(
+        boot_raw.contains(&format!("/assets/monarr-settings.wasm?v={settings_v}")),
+        "mismatched settings module"
     );
 
     let player = fs::read(ui_dir.join("player.js")).expect("read ui/player.js");

@@ -105,7 +105,12 @@ fn replacement_seeding(policy: &Value) -> String {
     } else {
         "Guardian’s bonus protections apply."
     };
-    format!("Resolution replacements require at least {minimum} other seeders per tracker. Stricter tracker rules take priority. Unknown counts block cleanup. {bonus}")
+    crate::api::sbuf!(
+        "Resolution replacements require at least ",
+        minimum,
+        " other seeders per tracker. Stricter tracker rules take priority. Unknown counts block cleanup. ",
+        bonus
+    )
 }
 
 // Changes in available space can include unrelated writes or releases.
@@ -117,20 +122,25 @@ fn replacement_history(space: &Value) -> String {
         (Some(0), Some(0)) => "No recorded removals.".to_string(),
         (Some(n), Some(bytes)) if n > 0 && bytes > 0 => {
             let unit = if n == 1 { "original" } else { "originals" };
-            format!("{n} {unit} removed ({}).", fmt_bytes(bytes))
+            crate::api::sbuf!(n, " ", unit, " removed (", fmt_bytes(bytes), ").")
         }
         _ => "Removal history unavailable.".to_string(),
     };
     let available = space["available_bytes"]
         .as_u64()
-        .map(|bytes| format!(" {} available now.", fmt_bytes(bytes)))
+        .map(|bytes| crate::api::fmt_wrap(" ", &fmt_bytes(bytes), " available now."))
         .unwrap_or_default();
     let reason = if b_field(space, &["zfs"]) {
         "ZFS snapshots can retain removed files until the last snapshot containing them expires. Monarr keeps these restore points intact."
     } else {
         "Snapshots and other links can retain file data after removal."
     };
-    format!("{removed}{available} Disk space recovered is unverified. {reason}")
+    crate::api::sbuf!(
+        removed,
+        available,
+        " Disk space recovered is unverified. ",
+        reason
+    )
 }
 
 fn metrics(data: &Value, preview: bool) -> AnyView {
@@ -140,7 +150,7 @@ fn metrics(data: &Value, preview: bool) -> AnyView {
     let permanent = enabled && b_field(policy, &["permanent_delete"]);
     let mut totals = vec![crate::components::dom::el2(
         "",
-        text_s(format!("Files outside {px}p")),
+        text_s(crate::api::fmt_wrap("Files outside ", &px, "p")),
         strong_t(
             data["off_target_count"]
                 .as_u64()
@@ -299,7 +309,7 @@ impl Rule {
         }
         let required = |input: RwSignal<String>, label: &str| {
             parse_opt_f64(&input.get_untracked(), label, false)?
-                .ok_or_else(|| format!("Enter {label} for {domain}."))
+                .ok_or_else(|| crate::api::sbuf!("Enter ", label, " for ", domain, "."))
         };
         let hours = if mode == "ratio" {
             0.
@@ -313,7 +323,11 @@ impl Rule {
         };
         let protect = parse_opt_u64(&self.protect.get_untracked(), "Minimum other seeders", true)?;
         if protect.is_some_and(|n| !(5..=u64::from(u32::MAX)).contains(&n)) {
-            return Err(format!("For {domain}, leave the minimum blank or enter a valid count of at least 5 other seeders."));
+            return Err(crate::api::fmt_wrap(
+                "For ",
+                &domain,
+                ", leave the minimum blank or enter a valid count of at least 5 other seeders.",
+            ));
         }
         let bonus = parse_opt_f64(&self.bonus.get_untracked(), "Bonus multiplier", false)?;
         if bonus.is_some_and(|n| n < 1.) {
@@ -441,7 +455,14 @@ fn policy_form(app: AppState, data: &Value, preview: RwSignal<Value>) -> AnyView
                 "off"
             };
             let local = if local { "on" } else { "off" };
-            format!("Resolution & tracker rules · {px}p automation {state} · Local cleanup {local}")
+            crate::api::sbuf!(
+                "Resolution & tracker rules · ",
+                px,
+                "p automation ",
+                state,
+                " · Local cleanup ",
+                local
+            )
         }),
     );
     details_box("card storage-policy", "", header, vec![
@@ -541,30 +562,43 @@ fn confirm(app: AppState, preview: &Value) {
         } else {
             "Monarr may move eligible originals to recovery after verifying the replacement and seeding requirements."
         };
-        format!("Monarr will keep checking for {px}p copies in the background. Replacements may use more space. {action} This preview shows {} of eligible originals, pending final checks.", size(preview, "ready_bytes"))
+        crate::api::sbuf!(
+            "Monarr will keep checking for ",
+            px,
+            "p copies in the background. Replacements may use more space. ",
+            action,
+            " This preview shows ",
+            size(preview, "ready_bytes"),
+            " of eligible originals, pending final checks."
+        )
     } else {
-        format!("Save the {px}p target and tracker rules with automatic replacement off.")
+        crate::api::fmt_wrap(
+            "Save the ",
+            &px,
+            "p target and tracker rules with automatic replacement off.",
+        )
     };
     summary.push(' ');
     summary.push_str(&replacement_seeding(policy));
     if cleanup {
-        summary.push_str(&format!(" Separately, permanently delete eligible superseded standalone files with no torrent history after Guardian checks. This preview identifies {}.", size(preview, "cleanup_ready_bytes")));
+        summary.push_str(&crate::api::fmt_wrap(" Separately, permanently delete eligible superseded standalone files with no torrent history after Guardian checks. This preview identifies ", &size(preview, "cleanup_ready_bytes"), "."));
     }
     app.danger_confirm.set(Some(DangerConfirmReq {
         title: if cleanup && enabled {
-            format!("Allow permanent cleanup and {px}p automation?")
+            crate::api::fmt_wrap("Allow permanent cleanup and ", &px, "p automation?")
         } else if cleanup {
             "Allow permanent cleanup?".into()
         } else if permanent {
-            format!("Enable permanent deletion for {px}p replacements?")
+            crate::api::fmt_wrap("Enable permanent deletion for ", &px, "p replacements?")
         } else if enabled {
-            format!("Enable {px}p automation?")
+            crate::api::fmt_wrap("Enable ", &px, "p automation?")
         } else {
             "Save storage settings?".into()
         },
-        subtitle: format!(
-            "Tracker rules ({}) · Eligible monitored movies and episodes",
-            arr_field(policy, &["rules"]).len()
+        subtitle: crate::api::fmt_wrap(
+            "Tracker rules (",
+            &arr_field(policy, &["rules"]).len(),
+            ") · Eligible monitored movies and episodes",
         ),
         blast_summary: summary,
         confirm_label: if permanent {
@@ -722,7 +756,7 @@ fn inventory(report: Signal<RwSignal<Value>>) -> AnyView {
                         .iter()
                         .filter(|r| matches_row(r, &filter, &search))
                         .collect();
-                    rows.sort_by_cached_key(|r| priority(r, &order, seeds()));
+                    crate::api::sort_slice_by_key(&mut rows, |r| priority(r, &order, seeds()));
                     if rows.is_empty() {
                         return div_t(
                             "card",
@@ -743,7 +777,7 @@ fn inventory(report: Signal<RwSignal<Value>>) -> AnyView {
                     let count = rows.len();
                     let start = offset.get().min((count - 1) / PAGE_SIZE * PAGE_SIZE);
                     let end = (start + PAGE_SIZE).min(count);
-                    let mut views = vec![crate::components::dom::el2("workspace-heading", span_t("field-hint", format!("{}–{end} of {count}", start + 1)), if count > PAGE_SIZE {
+                    let mut views = vec![crate::components::dom::el2("workspace-heading", span_t("field-hint", crate::api::sbuf!(start + 1, "–", end, " of ", count)), if count > PAGE_SIZE {
                                 crate::components::dom::el2("flex", btn_dis("btn", "Previous".into(), start == 0, move || {
                                             offset.set(start.saturating_sub(PAGE_SIZE))
                                         }), btn_dis("btn", "Next".into(), end == count, move || {
@@ -822,7 +856,7 @@ fn age(row: &Value) -> String {
         "added" => "Added",
         _ => "Imported",
     };
-    format!("{source} {days}d ago")
+    crate::api::sbuf!(source, " ", days, "d ago")
 }
 
 fn file_row(file: &Value) -> AnyView {
@@ -853,9 +887,9 @@ fn file_row(file: &Value) -> AnyView {
         ),
         crate::components::dom::el2(
             "",
-            strong_t(format!(
-                "{} · {}",
+            strong_t(crate::api::sbuf!(
                 s_field(file, &["resolution"]),
+                " · ",
                 size(file, "bytes")
             )),
             div_t("field-hint", age(file)),
@@ -901,7 +935,7 @@ fn seed_details(seed: &Value) -> AnyView {
     } else {
         let n = match seed["other_seeders"].as_u64() {
             Some(1) => "1 other seeder".into(),
-            Some(n) => format!("{n} other seeders"),
+            Some(n) => crate::api::fmt_suf(&n, " other seeders"),
             None => "Seeder count unknown".into(),
         };
         tags.push(span_t(
@@ -916,22 +950,22 @@ fn seed_details(seed: &Value) -> AnyView {
     if seed["bonus_multiplier"].is_number() {
         tags.push(span_t(
             "badge violet",
-            format!("≈{}× bonus", decimal(seed, "bonus_multiplier")),
+            crate::api::fmt_wrap("≈", &decimal(seed, "bonus_multiplier"), "× bonus"),
         ));
     }
     if seed["bonus_per_day"].is_number() {
         tags.push(span_t(
             "badge violet",
-            format!("≈{} pts/day", decimal(seed, "bonus_per_day")),
+            crate::api::fmt_wrap("≈", &decimal(seed, "bonus_per_day"), " pts/day"),
         ));
     }
     let hours = decimal(seed, "min_seed_hours");
     let ratio = decimal(seed, "min_ratio");
     let goal = match s_field(seed, &["mode"]) {
-        "time" => format!("{hours}h"),
-        "ratio" => format!("{ratio} ratio"),
-        "both" => format!("{hours}h and {ratio} ratio"),
-        _ => format!("{hours}h or {ratio} ratio"),
+        "time" => crate::api::fmt_suf(&hours, "h"),
+        "ratio" => crate::api::fmt_suf(&ratio, " ratio"),
+        "both" => crate::api::sbuf!(hours, "h and ", ratio, " ratio"),
+        _ => crate::api::sbuf!(hours, "h or ", ratio, " ratio"),
     };
     let active = if b_field(seed, &["seeding"]) {
         "Seeding"
@@ -951,22 +985,24 @@ fn seed_details(seed: &Value) -> AnyView {
                 }
                 .into(),
             ),
-            div_t("field-hint", format!("{active} · {}", age(seed))),
+            div_t("field-hint", crate::api::sbuf!(active, " · ", age(seed))),
             el("flex wrap g-4", tags),
         ),
         crate::components::dom::el3(
             "",
-            strong_t(format!(
-                "{}h seeded · {} ratio",
+            strong_t(crate::api::sbuf!(
                 decimal(seed, "seed_hours"),
-                decimal(seed, "ratio")
+                "h seeded · ",
+                decimal(seed, "ratio"),
+                " ratio"
             )),
-            div_t("field-hint", format!("Goal {goal}")),
+            div_t("field-hint", crate::api::fmt_pre("Goal ", &goal)),
             div_t(
                 "field-hint",
-                format!(
-                    "At least {} other seeders",
-                    seed["minimum_other_seeders"].as_u64().unwrap_or(5)
+                crate::api::fmt_wrap(
+                    "At least ",
+                    &seed["minimum_other_seeders"].as_u64().unwrap_or(5),
+                    " other seeders",
                 ),
             ),
         ),

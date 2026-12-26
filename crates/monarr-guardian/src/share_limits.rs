@@ -281,6 +281,20 @@ pub fn removal_preflight(
     removal_preflight_for_request(t, cfg, rules, now, files_verified, false)
 }
 
+/// Returns `true` when a transfer has never completed downloading and has zero seed time.
+/// Bonus-point retention rules only protect completed/seeding transfers; HnR obligations
+/// remain strictly independent via `evaluate_hnr_obligation`.
+pub fn is_never_completed_download(t: &TransferInfo) -> bool {
+    t.completed_at.is_none() && t.progress < 0.9999 && t.seed_time_secs == 0
+}
+
+impl ResolvedTrackerPolicy {
+    /// Single owner invariant for bonus-point retention: never blocks never-completed downloads.
+    pub(crate) fn effective_bonus_protection(&self, t: &TransferInfo) -> bool {
+        self.protect_bonus_points && !is_never_completed_download(t)
+    }
+}
+
 /// Only defer the cheap bonus veto. A listing cannot establish the exemption.
 pub fn removal_preflight_for_request(
     t: &TransferInfo,
@@ -308,7 +322,21 @@ pub fn removal_preflight_for_request(
         )
     } else if has_protected_tag_or_category(t, cfg).is_some() {
         RemovalPreflight::Blocked("Removal blocked by a protected tag or category.")
-    } else if policy.protect_bonus_points && !(single_queue_detach && empty_queue_candidate(t)) {
+    } else if policy.protect_bonus_points && is_never_completed_download(t) {
+        if t.state == TransferState::Paused {
+            if needs_count {
+                RemovalPreflight::NeedsFileCount
+            } else {
+                RemovalPreflight::Continue
+            }
+        } else {
+            RemovalPreflight::Blocked(
+                "Pause this incomplete transfer before removing it so Monarr can verify partial files safely.",
+            )
+        }
+    } else if policy.effective_bonus_protection(t)
+        && !(single_queue_detach && empty_queue_candidate(t))
+    {
         RemovalPreflight::Blocked("Removal blocked by the tracker's bonus-point retention rule.")
     } else if needs_count {
         RemovalPreflight::NeedsFileCount
@@ -321,7 +349,7 @@ fn empty_queue_candidate(t: &TransferInfo) -> bool {
     t.backend == monarr_core::TransferBackendKind::Qbittorrent
         && t.is_private
         && t.state == TransferState::Paused
-        && t.client_state.as_deref() == Some("stoppedDL")
+        && matches!(t.client_state.as_deref(), Some("stoppedDL" | "pausedDL"))
         && t.completed_at.is_none()
         && t.total_bytes > 0
         && t.amount_left == Some(t.total_bytes)
@@ -439,6 +467,10 @@ pub struct TransferSafetyContext<'a> {
     /// Set by the reviewed single-transfer detach path after fresh piece,
     /// file, lifetime and session counters agree. Never set for pruning.
     pub confirmed_never_started: bool,
+    /// Set by the reviewed manual removal path when live state confirms an
+    /// incomplete transfer is paused and HnR-satisfied (for both `TorrentOnly`
+    /// and `SafeHardlink`). Never set for automated pruning.
+    pub confirmed_incomplete_paused: bool,
 }
 
 impl<'a> TransferSafetyContext<'a> {
@@ -479,6 +511,7 @@ impl<'a> TransferSafetyContext<'a> {
             tracker_rule_verified_override: None,
             enforce_active_state_guard: true,
             confirmed_never_started: false,
+            confirmed_incomplete_paused: false,
         }
     }
 }
@@ -643,6 +676,9 @@ pub fn evaluate_transfer_decision_with_context(
         .client_state
         .as_deref()
         .is_some_and(|s| s.to_ascii_lowercase().contains("moving"));
+    let incomplete_bonus_needs_pause = policy.protect_bonus_points
+        && is_never_completed_download(t)
+        && t.state != TransferState::Paused;
     let active_transfer_busy = (ctx.enforce_active_state_guard
         && (matches!(
             classified.entry.classification,
@@ -654,6 +690,7 @@ pub fn evaluate_transfer_decision_with_context(
                 | TransferState::FetchingMetadata
                 | TransferState::Queued
         )))
+        || incomplete_bonus_needs_pause
         || client_moving;
 
     let empty_detach = ctx.confirmed_never_started
@@ -664,6 +701,18 @@ pub fn evaluate_transfer_decision_with_context(
             .is_some_and(|id| !id.is_empty() && id == t.instance_id)
         && policy.protect_bonus_points
         && empty_queue_candidate(t);
+    let incomplete_paused_ok = ctx.confirmed_incomplete_paused
+        && matches!(
+            ctx.delete_policy,
+            Some(DeletePolicy::TorrentOnly | DeletePolicy::SafeHardlink)
+        )
+        && ctx
+            .instance_id
+            .as_deref()
+            .is_some_and(|id| !id.is_empty() && id == t.instance_id)
+        && t.state == TransferState::Paused
+        && is_never_completed_download(t);
+    let effective_bonus = policy.effective_bonus_protection(t);
     let tracker_rule = TrackerRuleEvidence {
         tracker_domain: t.tracker_domain.clone(),
         matched_rule: classified
@@ -673,8 +722,8 @@ pub fn evaluate_transfer_decision_with_context(
         rule_verified,
         duty_satisfied: hnr_satisfied,
         remaining_seed_secs,
-        bonus_point_keep: !empty_detach
-            && (policy.protect_bonus_points
+        bonus_point_keep: !(empty_detach || incomplete_paused_ok)
+            && (effective_bonus
                 || classified.entry.classification == GuardianClassification::ProtectedBonus),
         min_seed_hours: policy.min_seed_hours,
         min_ratio: policy.min_ratio,
@@ -696,6 +745,9 @@ pub fn evaluate_transfer_decision_with_context(
 
     if empty_detach {
         policy_context.push_str(";verified_empty_queue=true");
+    }
+    if incomplete_paused_ok {
+        policy_context.push_str(";verified_incomplete_paused=true");
     }
     let facts = SafetyEvidenceFacts {
         instance_id: ctx
@@ -1003,7 +1055,7 @@ fn classify_transfer_with_links(
         );
     }
 
-    if resolved.protect_bonus_points {
+    if resolved.effective_bonus_protection(t) {
         return make_entry(
             GuardianClassification::ProtectedBonus,
             "tracker rule marks torrent as bonus-point permaseed".into(),
@@ -1563,17 +1615,59 @@ mod tests {
             tracker_domain: Some("broadcasthe.net".into()),
             ..sample_transfer_with_status(None, 0, now)
         };
+        // Never-completed paused downloads are NOT blocked by bonus-point retention on either
+        // TorrentOnly or SafeHardlink; unpaused incomplete transfers require pausing first.
         assert!(matches!(
             removal_preflight(&t, &cfg, &rules, now, false),
-            RemovalPreflight::Blocked(_)
+            RemovalPreflight::Continue
         ));
         assert!(matches!(
             removal_preflight_for_request(&t, &cfg, &rules, now, false, true),
             RemovalPreflight::Continue
         ));
+        let mut t_dl = t.clone();
+        t_dl.state = TransferState::Downloading;
+        t_dl.client_state = Some("downloading".into());
+        assert!(matches!(
+            removal_preflight_for_request(&t_dl, &cfg, &rules, now, false, false),
+            RemovalPreflight::Blocked(msg) if msg.contains("Pause this incomplete transfer")
+        ));
+        // qBit v4 pausedDL is also accepted by empty_queue_candidate.
+        let mut t_v4 = t.clone();
+        t_v4.client_state = Some("pausedDL".into());
+        assert!(empty_queue_candidate(&t_v4));
+        assert!(empty_queue_candidate(&t));
+        assert!(needs_empty_queue_proof(&t_v4, &cfg, &rules));
+
+        // Completed/seeding permaseed remains strictly blocked by protect_bonus_points.
+        let t_done = TransferInfo {
+            state: TransferState::Seeding,
+            progress: 1.0,
+            completed_at: Some(now - ChronoDuration::hours(200)),
+            seed_time_secs: 200 * 3600,
+            ratio: 2.0,
+            ..t.clone()
+        };
+        assert!(matches!(
+            removal_preflight_for_request(&t_done, &cfg, &rules, now, false, false),
+            RemovalPreflight::Blocked(msg) if msg.contains("bonus-point")
+        ));
+        let mut ctx_done = TransferSafetyContext::for_guardian(&cfg, &rules, now);
+        ctx_done.instance_id = Some(t_done.instance_id.clone());
+        ctx_done.delete_policy = Some(DeletePolicy::TorrentOnly);
+        ctx_done.enforce_active_state_guard = false;
+        assert!(
+            evaluate_transfer_decision_with_context(&t_done, &ctx_done, now)
+                .0
+                .facts
+                .tracker_rule
+                .unwrap()
+                .bonus_point_keep
+        );
+
         let mut ctx = TransferSafetyContext::for_guardian(&cfg, &rules, now);
         ctx.instance_id = Some(t.instance_id.clone());
-        ctx.delete_policy = Some(DeletePolicy::TorrentOnly);
+        ctx.enforce_active_state_guard = false;
         let keeps = |t: &TransferInfo, ctx: &TransferSafetyContext<'_>| {
             evaluate_transfer_decision_with_context(t, ctx, now)
                 .0
@@ -1582,45 +1676,60 @@ mod tests {
                 .unwrap()
                 .bonus_point_keep
         };
-        assert!(keeps(&t, &ctx));
-        ctx.confirmed_never_started = true;
-        assert!(!keeps(&t, &ctx));
-        assert!(keeps(
-            &TransferInfo {
-                downloaded_bytes: 1,
-                ..t.clone()
-            },
-            &ctx
-        ));
-        assert!(keeps(
-            &TransferInfo {
-                pieces_have: Some(1),
-                ..t.clone()
-            },
-            &ctx
-        ));
         for dp in [
-            None,
+            Some(DeletePolicy::TorrentOnly),
             Some(DeletePolicy::SafeHardlink),
-            Some(DeletePolicy::ForceDelete),
         ] {
+            let mut t_case = t.clone();
+            if dp == Some(DeletePolicy::SafeHardlink) {
+                t_case.files = vec![monarr_core::TransferFile {
+                    index: 0,
+                    path: PathBuf::from("/dl/ep.mkv"),
+                    size_bytes: 1_000_000,
+                    ..Default::default()
+                }];
+            }
             ctx.delete_policy = dp;
-            assert!(keeps(&t, &ctx));
+            ctx.confirmed_incomplete_paused = true;
+            assert!(
+                !keeps(&t_case, &ctx),
+                "incomplete paused must clear bonus_point_keep for {dp:?}"
+            );
+            // BTN <10% paused incomplete clears legacy_hnr_protected too.
+            ctx.legacy_hnr_protected = true;
+            let btn_decision = evaluate_transfer_decision_with_context(&t_case, &ctx, now).0;
+            assert_eq!(
+                btn_decision.permissions.detach,
+                monarr_core::SafetyDisposition::KnownSafe,
+                "BTN <10% paused incomplete should clear detach for {dp:?}: {:?}",
+                btn_decision.reasons
+            );
+            ctx.legacy_hnr_protected = false;
         }
-
-        // With legacy_hnr_protected=true (as set at grab time on private torrents):
-        // BTN <10% progress + verified empty queue clears detach, while a non-BTN tracker
-        // with an unsatisfied HnR minimum remains hard-protected.
-        ctx.delete_policy = Some(DeletePolicy::TorrentOnly);
-        ctx.confirmed_never_started = true;
-        ctx.legacy_hnr_protected = true;
-        ctx.enforce_active_state_guard = false;
-        let btn_decision = evaluate_transfer_decision_with_context(&t, &ctx, now).0;
+        // BTN >=10% incomplete remains strictly blocked by HnR even when paused and bonus cleared.
+        let t_btn_15 = TransferInfo {
+            progress: 0.15,
+            downloaded_bytes: 150_000,
+            amount_left: Some(850_000),
+            pieces_have: Some(2),
+            ..t.clone()
+        };
+        assert!(!keeps(&t_btn_15, &ctx));
+        assert!(matches!(
+            removal_preflight_for_request(&t_btn_15, &cfg, &rules, now, false, false),
+            RemovalPreflight::Blocked(msg) if msg.contains("HnR obligation")
+        ));
+        let btn_15_decision = evaluate_transfer_decision_with_context(&t_btn_15, &ctx, now).0;
         assert_eq!(
-            btn_decision.permissions.detach,
-            monarr_core::SafetyDisposition::KnownSafe,
-            "BTN <10% stopped empty-queue detach should clear legacy_hnr_protected: {:?}",
-            btn_decision.reasons
+            btn_15_decision.permissions.detach,
+            monarr_core::SafetyDisposition::Protected
+        );
+        // Automated classification still treats incomplete transfers as ActiveDownloading.
+        assert_eq!(
+            classify_transfer_with_rules(&t, &cfg, &rules, None, now)
+                .entry
+                .classification,
+            GuardianClassification::ActiveDownloading
         );
 
         let mut cfg_other = cfg.clone();
@@ -1641,6 +1750,7 @@ mod tests {
         ctx_other.instance_id = Some(t_other.instance_id.clone());
         ctx_other.delete_policy = Some(DeletePolicy::TorrentOnly);
         ctx_other.confirmed_never_started = true;
+        ctx_other.confirmed_incomplete_paused = true;
         ctx_other.legacy_hnr_protected = true;
         ctx_other.enforce_active_state_guard = false;
         let other_decision = evaluate_transfer_decision_with_context(&t_other, &ctx_other, now).0;
@@ -1648,6 +1758,10 @@ mod tests {
             other_decision.permissions.detach,
             monarr_core::SafetyDisposition::Protected,
             "non-BTN tracker with unsatisfied HnR must stay protected even when empty-queue verified"
+        );
+        assert!(
+            !other_decision.facts.tracker_rule.unwrap().bonus_point_keep,
+            "non-BTN incomplete transfer is blocked by HnR, not bonus-point retention"
         );
     }
 

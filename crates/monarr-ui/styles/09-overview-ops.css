@@ -972,4 +972,5 @@
   }
   .automation-page .auto-row-title { display: flex; align-items: center; }
   .automation-page .check-row { min-height: 44px; }
+  .guardian-page .subbox :is(.btn, .work-disclosure > summary) { min-height: 44px; }
 }

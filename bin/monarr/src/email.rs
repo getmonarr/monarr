@@ -27,6 +27,7 @@ mod route;
 
 pub const EMAIL_KV_KEY: &str = "email_config";
 pub const EMAIL_PASSWORD_VAULT_KEY: &str = "email.password";
+pub const EMAIL_CAPMAIL_TOKEN_VAULT_KEY: &str = "email.capmail_provision_token";
 pub const EMAIL_MUDDLEMAIL_TOKEN_VAULT_KEY: &str = "email.muddlemail_provision_token";
 pub const IRC_BRIDGE_KV_KEY: &str = "irc_email_bridge";
 pub const IRC_BRIDGE_PASSWORD_VAULT_KEY: &str = "racer.irc_bridge.password";
@@ -47,9 +48,13 @@ struct StoredEmailConfig {
     display_name: Option<String>,
     notify_to: Vec<String>,
     notify_on_events: bool,
+    #[serde(alias = "capmail_url")]
     muddlemail_url: Option<String>,
+    #[serde(alias = "capmail_mcp_url")]
     muddlemail_mcp_url: Option<String>,
+    #[serde(alias = "capmail_domain")]
     muddlemail_domain: Option<String>,
+    #[serde(alias = "capmail_provision_token")]
     muddlemail_provision_token: Option<String>,
     incoming_protocol: String,
     imap_host: Option<String>,
@@ -171,16 +176,15 @@ pub async fn load_email_config_from_db_with_vault(
         }
     }
     if cfg.muddlemail_provision_token.is_none() {
-        if let Some(blob) = db
-            .get_vault_secret_blob(EMAIL_MUDDLEMAIL_TOKEN_VAULT_KEY)
-            .await?
-        {
-            if let Ok(secret) = vault.open(
-                EMAIL_MUDDLEMAIL_TOKEN_VAULT_KEY,
-                &blob.ciphertext,
-                &blob.nonce,
-            ) {
-                cfg.muddlemail_provision_token = Some(secret);
+        for key in [
+            EMAIL_CAPMAIL_TOKEN_VAULT_KEY,
+            EMAIL_MUDDLEMAIL_TOKEN_VAULT_KEY,
+        ] {
+            if let Some(blob) = db.get_vault_secret_blob(key).await? {
+                if let Ok(secret) = vault.open(key, &blob.ciphertext, &blob.nonce) {
+                    cfg.muddlemail_provision_token = Some(secret);
+                    break;
+                }
             }
         }
     }
@@ -249,9 +253,15 @@ pub async fn save_email_config_to_db_with_vault(
                 cfg.password.as_ref(),
             ),
             (
-                EMAIL_MUDDLEMAIL_TOKEN_VAULT_KEY,
-                "MuddleMail Provision Token",
+                EMAIL_CAPMAIL_TOKEN_VAULT_KEY,
+                "CapMail Provisioning Token",
                 cfg.muddlemail_provision_token.as_ref(),
+            ),
+            // Clear legacy slot on write so stale rotated tokens never linger as fallback.
+            (
+                EMAIL_MUDDLEMAIL_TOKEN_VAULT_KEY,
+                "CapMail Provisioning Token (legacy)",
+                None,
             ),
         ],
     )
@@ -780,7 +790,7 @@ fn validate_provision_target(
                     .transpose()?)
     {
         return Err(MonarrError::Policy(
-            "changing the MuddleMail service requires a new or cleared provisioning token".into(),
+            "changing the CapMail service requires a new or cleared provisioning token".into(),
         ));
     }
     Ok(())
@@ -798,12 +808,16 @@ fn apply_email_fields(prev: &EmailConfig, patch: &Value) -> Result<EmailConfig> 
     }
     if let Some(v) = obj.get("mode").and_then(Value::as_str) {
         let m = v.trim().to_ascii_lowercase();
-        if !matches!(m.as_str(), "muddlemail" | "imap_pop") {
-            return Err(MonarrError::Parse(format!(
-                "unsupported email mode '{v}'; expected 'muddlemail' or 'imap_pop'"
-            )));
-        }
-        next.mode = m;
+        let canonical = match m.as_str() {
+            "capmail" | "muddlemail" => "capmail",
+            "imap_pop" => "imap_pop",
+            _ => {
+                return Err(MonarrError::Parse(format!(
+                    "unsupported email mode '{v}'; expected 'capmail', 'muddlemail', or 'imap_pop'"
+                )));
+            }
+        };
+        next.mode = canonical.to_string();
     }
     opt_str_update(&mut next.address, obj.get("address"));
     opt_str_update(&mut next.display_name, obj.get("display_name"));
@@ -819,12 +833,24 @@ fn apply_email_fields(prev: &EmailConfig, patch: &Value) -> Result<EmailConfig> 
     if let Some(v) = obj.get("notify_on_events").and_then(Value::as_bool) {
         next.notify_on_events = v;
     }
-    opt_str_update(&mut next.muddlemail_url, obj.get("muddlemail_url"));
-    opt_str_update(&mut next.muddlemail_mcp_url, obj.get("muddlemail_mcp_url"));
-    opt_str_update(&mut next.muddlemail_domain, obj.get("muddlemail_domain"));
+    opt_str_update(
+        &mut next.muddlemail_url,
+        obj.get("capmail_url").or_else(|| obj.get("muddlemail_url")),
+    );
+    opt_str_update(
+        &mut next.muddlemail_mcp_url,
+        obj.get("capmail_mcp_url")
+            .or_else(|| obj.get("muddlemail_mcp_url")),
+    );
+    opt_str_update(
+        &mut next.muddlemail_domain,
+        obj.get("capmail_domain")
+            .or_else(|| obj.get("muddlemail_domain")),
+    );
     secret_update(
         &mut next.muddlemail_provision_token,
-        obj.get("muddlemail_provision_token"),
+        obj.get("capmail_provision_token")
+            .or_else(|| obj.get("muddlemail_provision_token")),
     );
     if let Some(v) = obj.get("incoming_protocol").and_then(Value::as_str) {
         let p = v.trim().to_ascii_lowercase();
@@ -867,21 +893,51 @@ fn apply_email_fields(prev: &EmailConfig, patch: &Value) -> Result<EmailConfig> 
 pub fn redacted_email_status(cfg: &EmailConfig) -> Value {
     let mut val = serde_json::to_value(cfg).unwrap_or_else(|_| json!({}));
     if let Some(obj) = val.as_object_mut() {
+        let has_pw = cfg
+            .password
+            .as_ref()
+            .is_some_and(|s| !s.expose_secret().is_empty());
+        let has_tok = cfg
+            .muddlemail_provision_token
+            .as_ref()
+            .is_some_and(|s| !s.expose_secret().is_empty());
+        let tok_redacted = if has_tok {
+            Value::String("[REDACTED]".to_string())
+        } else {
+            Value::Null
+        };
         obj.insert(
-            "has_password".to_string(),
-            Value::Bool(
-                cfg.password
-                    .as_ref()
-                    .is_some_and(|s| !s.expose_secret().is_empty()),
-            ),
+            "mode".to_string(),
+            Value::String(cfg.canonical_mode().to_string()),
+        );
+        obj.insert(
+            "capmail_url".to_string(),
+            cfg.muddlemail_url
+                .clone()
+                .map_or(Value::Null, Value::String),
+        );
+        obj.insert(
+            "capmail_mcp_url".to_string(),
+            cfg.muddlemail_mcp_url
+                .clone()
+                .map_or(Value::Null, Value::String),
+        );
+        obj.insert(
+            "capmail_domain".to_string(),
+            cfg.muddlemail_domain
+                .clone()
+                .map_or(Value::Null, Value::String),
+        );
+        obj.insert("capmail_provision_token".to_string(), tok_redacted.clone());
+        obj.insert("muddlemail_provision_token".to_string(), tok_redacted);
+        obj.insert("has_password".to_string(), Value::Bool(has_pw));
+        obj.insert(
+            "has_capmail_provision_token".to_string(),
+            Value::Bool(has_tok),
         );
         obj.insert(
             "has_muddlemail_provision_token".to_string(),
-            Value::Bool(
-                cfg.muddlemail_provision_token
-                    .as_ref()
-                    .is_some_and(|s| !s.expose_secret().is_empty()),
-            ),
+            Value::Bool(has_tok),
         );
     }
     val
@@ -1038,13 +1094,13 @@ pub fn parse_mcp_tool_response(raw: &str) -> Result<Value> {
     Ok(result.clone())
 }
 
-async fn call_muddlemail_mcp(
+async fn call_capmail_mcp_with_status(
     http: &reqwest::Client,
     mcp_url: &str,
     token: &str,
     tool_name: &str,
     arguments: Value,
-) -> Result<Value> {
+) -> (Option<u16>, Result<Value>) {
     let body = json!({
         "jsonrpc": "2.0",
         "id": Uuid::new_v4().to_string(),
@@ -1054,7 +1110,7 @@ async fn call_muddlemail_mcp(
             "arguments": arguments,
         }
     });
-    let resp = http
+    let resp = match http
         .post(mcp_url)
         .bearer_auth(token)
         .header("Accept", "application/json, text/event-stream")
@@ -1062,18 +1118,55 @@ async fn call_muddlemail_mcp(
         .timeout(Duration::from_secs(20))
         .send()
         .await
-        .map_err(|e| MonarrError::Network(format!("MuddleMail MCP '{tool_name}' failed: {e}")))?;
+    {
+        Ok(r) => r,
+        Err(e) => {
+            return (
+                None,
+                Err(MonarrError::Network(format!(
+                    "CapMail MCP '{tool_name}' failed: {}",
+                    monarr_core::redact_text_secrets(&e.to_string())
+                ))),
+            );
+        }
+    };
     let status = resp.status();
-    let text = resp.text().await.map_err(|e| {
-        MonarrError::Network(format!("reading MuddleMail MCP response failed: {e}"))
-    })?;
+    let code = Some(status.as_u16());
+    let text = match resp.text().await {
+        Ok(t) => t,
+        Err(e) => {
+            return (
+                code,
+                Err(MonarrError::Network(format!(
+                    "reading CapMail MCP response failed: {}",
+                    monarr_core::redact_text_secrets(&e.to_string())
+                ))),
+            );
+        }
+    };
     if !status.is_success() {
-        return Err(MonarrError::Network(format!(
-            "MuddleMail MCP '{tool_name}' HTTP {status}: {}",
-            text.chars().take(300).collect::<String>()
-        )));
+        let preview: String = text.chars().take(300).collect();
+        return (
+            code,
+            Err(MonarrError::Network(format!(
+                "CapMail MCP '{tool_name}' HTTP {status}: {}",
+                monarr_core::redact_text_secrets(&preview)
+            ))),
+        );
     }
-    parse_mcp_tool_response(&text)
+    (code, parse_mcp_tool_response(&text))
+}
+
+async fn call_muddlemail_mcp(
+    http: &reqwest::Client,
+    mcp_url: &str,
+    token: &str,
+    tool_name: &str,
+    arguments: Value,
+) -> Result<Value> {
+    call_capmail_mcp_with_status(http, mcp_url, token, tool_name, arguments)
+        .await
+        .1
 }
 
 fn extract_host_and_port(
@@ -1118,18 +1211,20 @@ pub struct ProvisionReport {
     pub details: Value,
 }
 
-/// Self-provision a domain and/or mailbox against a MuddleMail MCP server (`POST /mcp`).
+/// Self-provision a domain and/or mailbox against a CapMail-compatible MCP server (`POST /mcp`).
 pub async fn provision_with_muddlemail(prev: &EmailConfig, req: &Value) -> Result<ProvisionReport> {
     let muddlemail_url = req
-        .get("muddlemail_url")
+        .get("capmail_url")
+        .or_else(|| req.get("muddlemail_url"))
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
         .or_else(|| prev.muddlemail_url.clone())
-        .ok_or_else(|| MonarrError::Parse("missing 'muddlemail_url'".into()))?;
+        .ok_or_else(|| MonarrError::Parse("missing 'capmail_url' (or 'muddlemail_url')".into()))?;
     let mcp_url = req
-        .get("muddlemail_mcp_url")
+        .get("capmail_mcp_url")
+        .or_else(|| req.get("muddlemail_mcp_url"))
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -1157,14 +1252,16 @@ pub async fn provision_with_muddlemail(prev: &EmailConfig, req: &Value) -> Resul
         .ok_or_else(|| MonarrError::Parse("invalid email address".into()))?;
     let domain = req
         .get("domain")
+        .or_else(|| req.get("capmail_domain"))
+        .or_else(|| req.get("muddlemail_domain"))
         .and_then(Value::as_str)
-        .or_else(|| req.get("muddlemail_domain").and_then(Value::as_str))
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| addr_domain.to_string());
 
     let token = req
-        .get("provision_token")
+        .get("capmail_provision_token")
+        .or_else(|| req.get("provision_token"))
         .or_else(|| req.get("muddlemail_provision_token"))
         .and_then(Value::as_str)
         .map(str::trim)
@@ -1175,7 +1272,7 @@ pub async fn provision_with_muddlemail(prev: &EmailConfig, req: &Value) -> Resul
                 .as_ref()
                 .map(|s| s.expose_secret().to_string())
         })
-        .ok_or_else(|| MonarrError::Parse("missing MuddleMail 'provision_token'".into()))?;
+        .ok_or_else(|| MonarrError::Parse("missing CapMail 'provision_token'".into()))?;
 
     // Validate before sending the first authenticated request, including when
     // the caller supplies a redacted placeholder or repeats the stored token.
@@ -1238,7 +1335,12 @@ pub async fn provision_with_muddlemail(prev: &EmailConfig, req: &Value) -> Resul
     let default_mail_host = Url::parse(&muddlemail_url)
         .ok()
         .and_then(|u| u.host_str().map(ToOwned::to_owned))
-        .unwrap_or_else(|| "mail.muddlemail.com".to_string());
+        .or_else(|| {
+            Url::parse(&mcp_url)
+                .ok()
+                .and_then(|u| u.host_str().map(ToOwned::to_owned))
+        })
+        .ok_or_else(|| MonarrError::Parse("cannot derive mail host from capmail_url".into()))?;
     let (imap_host, imap_port) = extract_host_and_port(
         &connection_info,
         &["imaps", "imap"],
@@ -1316,12 +1418,12 @@ pub async fn provision_with_muddlemail(prev: &EmailConfig, req: &Value) -> Resul
         prev,
         &json!({
             "enabled": true,
-            "mode": "muddlemail",
+            "mode": "capmail",
             "address": address,
-            "muddlemail_url": muddlemail_url,
-            "muddlemail_mcp_url": mcp_url,
-            "muddlemail_domain": domain,
-            "muddlemail_provision_token": token,
+            "capmail_url": muddlemail_url,
+            "capmail_mcp_url": mcp_url,
+            "capmail_domain": domain,
+            "capmail_provision_token": token,
             "incoming_protocol": "imap",
             "imap_host": imap_host,
             "imap_port": imap_port,
@@ -2036,11 +2138,192 @@ async fn run_incoming_check(cfg: &EmailConfig) -> Value {
     }
 }
 
-/// Test active email configuration end-to-end (`muddlemail` or `imap_pop`) and
+/// Read-only CapMail MCP probe calling `list_domains` and returning sanitized evidence
+/// `{ ok, endpoint, http_status, latency_ms, domain_count, message, error }`.
+pub async fn probe_capmail_mcp(cfg: &EmailConfig) -> Result<Value> {
+    let started = std::time::Instant::now();
+    let raw_url = cfg
+        .muddlemail_mcp_url
+        .as_deref()
+        .or(cfg.muddlemail_url.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let Some(url_str) = raw_url else {
+        return Ok(json!({
+            "ok": false,
+            "endpoint": "",
+            "http_status": Value::Null,
+            "latency_ms": started.elapsed().as_millis() as u64,
+            "domain_count": 0,
+            "message": "CapMail server URL is not configured",
+            "error": "capmail_url is not configured",
+        }));
+    };
+    let mcp_url = match resolve_muddlemail_mcp_url(url_str) {
+        Ok(u) => u,
+        Err(e) => {
+            let err = monarr_core::redact_text_secrets(&e.to_string());
+            return Ok(json!({
+                "ok": false,
+                "endpoint": monarr_core::redact_url_secrets(url_str),
+                "http_status": Value::Null,
+                "latency_ms": started.elapsed().as_millis() as u64,
+                "domain_count": 0,
+                "message": err.clone(),
+                "error": err,
+            }));
+        }
+    };
+    let safe_endpoint = monarr_core::redact_url_secrets(&mcp_url);
+    let Some(token) = cfg
+        .muddlemail_provision_token
+        .as_ref()
+        .map(|s| s.expose_secret().trim())
+        .filter(|s| !s.is_empty() && *s != "[REDACTED]")
+    else {
+        return Ok(json!({
+            "ok": false,
+            "endpoint": safe_endpoint,
+            "http_status": Value::Null,
+            "latency_ms": started.elapsed().as_millis() as u64,
+            "domain_count": 0,
+            "message": "CapMail provisioning token is not configured",
+            "error": "capmail_provision_token is not configured",
+        }));
+    };
+    let http = monarr_kernel::HttpClientPool::try_shared()?.no_redirect_lan_safe();
+    let (http_status, outcome) =
+        call_capmail_mcp_with_status(http, &mcp_url, token, "list_domains", json!({})).await;
+    let latency_ms = started.elapsed().as_millis() as u64;
+    match outcome {
+        Ok(v) => {
+            let domain_count = v
+                .get("domains")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len);
+            Ok(json!({
+                "ok": true,
+                "endpoint": safe_endpoint,
+                "http_status": http_status,
+                "latency_ms": latency_ms,
+                "domain_count": domain_count,
+                "message": format!("CapMail MCP OK ({domain_count} domain(s))"),
+                "error": Value::Null,
+            }))
+        }
+        Err(e) => {
+            let err = monarr_core::redact_text_secrets(&e.to_string());
+            Ok(json!({
+                "ok": false,
+                "endpoint": safe_endpoint,
+                "http_status": http_status,
+                "latency_ms": latency_ms,
+                "domain_count": 0,
+                "message": err.clone(),
+                "error": err,
+            }))
+        }
+    }
+}
+
+/// Live SMTP/IMAP (or POP3) connectivity and auth probe reusing existing email client logic.
+/// Returns sanitized `{ ok, endpoint, protocol, latency_ms, message, error }`.
+pub async fn test_email_connection_live(cfg: &EmailConfig) -> Result<Value> {
+    let started = std::time::Instant::now();
+    let smtp_host = cfg
+        .smtp_host
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let in_proto = if cfg.incoming_protocol.eq_ignore_ascii_case("pop3") {
+        "pop3"
+    } else {
+        "imap"
+    };
+    let in_host = if in_proto == "pop3" {
+        cfg.pop3_host.as_deref()
+    } else {
+        cfg.imap_host.as_deref()
+    }
+    .map(str::trim)
+    .filter(|s| !s.is_empty());
+
+    let mut endpoints = Vec::new();
+    let mut protocols = Vec::new();
+    let mut ok_parts = Vec::new();
+    let mut err_parts = Vec::new();
+
+    if let Some(host) = smtp_host {
+        protocols.push("smtp");
+        endpoints.push(format!("smtp://{host}:{}", cfg.smtp_port));
+        match probe_smtp_connection(cfg, host).await {
+            Ok(detail) => ok_parts.push(monarr_core::redact_text_secrets(&detail)),
+            Err(e) => err_parts.push(format!(
+                "SMTP: {}",
+                monarr_core::redact_text_secrets(&e.to_string())
+            )),
+        }
+    }
+    if let Some(host) = in_host {
+        let port = if in_proto == "pop3" {
+            cfg.pop3_port
+        } else {
+            cfg.imap_port
+        };
+        protocols.push(in_proto);
+        endpoints.push(format!("{in_proto}://{host}:{port}"));
+        match test_incoming_connection(cfg).await {
+            Ok(v) => {
+                let msgs = v.get("inbox_messages").and_then(Value::as_u64).unwrap_or(0);
+                ok_parts.push(format!("{in_proto}://{host}:{port} OK ({msgs} msg(s))"));
+            }
+            Err(e) => err_parts.push(format!(
+                "{}: {}",
+                in_proto.to_ascii_uppercase(),
+                monarr_core::redact_text_secrets(&e.to_string())
+            )),
+        }
+    }
+
+    let latency_ms = started.elapsed().as_millis() as u64;
+    if protocols.is_empty() {
+        return Ok(json!({
+            "ok": false,
+            "endpoint": "",
+            "protocol": in_proto,
+            "latency_ms": latency_ms,
+            "message": "No SMTP or incoming mail host configured",
+            "error": "no mail host configured",
+        }));
+    }
+    let ok = err_parts.is_empty();
+    let protocol = protocols.join("+");
+    let endpoint = endpoints.join(", ");
+    let message = if ok {
+        ok_parts.join("; ")
+    } else {
+        err_parts.join("; ")
+    };
+    let error = if ok {
+        Value::Null
+    } else {
+        Value::String(err_parts.join("; "))
+    };
+    Ok(json!({
+        "ok": ok,
+        "endpoint": endpoint,
+        "protocol": protocol,
+        "latency_ms": latency_ms,
+        "message": message,
+        "error": error,
+    }))
+}
+
+/// Test active email configuration end-to-end (`capmail`/`muddlemail` or `imap_pop`) and
 /// return structured diagnostics `{ ok, mode, checks, summary, error }`.
 pub async fn test_email_connection(cfg: &EmailConfig) -> Result<Value> {
-    let mode = if cfg.mode.trim().eq_ignore_ascii_case("muddlemail") {
-        "muddlemail"
+    let mode = if cfg.is_capmail_mode() {
+        "capmail"
     } else {
         "imap_pop"
     };
@@ -2060,7 +2343,7 @@ pub async fn test_email_connection(cfg: &EmailConfig) -> Result<Value> {
             .is_some_and(|s| !s.trim().is_empty())
     };
 
-    if mode == "muddlemail" {
+    if mode == "capmail" {
         let raw_url = cfg
             .muddlemail_mcp_url
             .as_deref()
@@ -2069,10 +2352,10 @@ pub async fn test_email_connection(cfg: &EmailConfig) -> Result<Value> {
             .filter(|s| !s.is_empty());
         match raw_url {
             None => checks.push(email_check_row(
-                "muddlemail",
-                "MuddleMail API",
+                "capmail",
+                "CapMail API",
                 false,
-                "muddlemail_url is not configured",
+                "capmail_url is not configured",
             )),
             Some(url_str) => {
                 let tok = cfg
@@ -2083,8 +2366,8 @@ pub async fn test_email_connection(cfg: &EmailConfig) -> Result<Value> {
                 match monarr_kernel::HttpClientPool::try_shared().map(|p| p.no_redirect_lan_safe())
                 {
                     Err(e) => checks.push(email_check_row(
-                        "muddlemail",
-                        "MuddleMail API",
+                        "capmail",
+                        "CapMail API",
                         false,
                         e.to_string(),
                     )),
@@ -2092,8 +2375,8 @@ pub async fn test_email_connection(cfg: &EmailConfig) -> Result<Value> {
                         if let Some(token) = tok {
                             match resolve_muddlemail_mcp_url(url_str) {
                                 Err(e) => checks.push(email_check_row(
-                                    "muddlemail",
-                                    "MuddleMail MCP",
+                                    "capmail",
+                                    "CapMail MCP",
                                     false,
                                     e.to_string(),
                                 )),
@@ -2112,15 +2395,15 @@ pub async fn test_email_connection(cfg: &EmailConfig) -> Result<Value> {
                                             .and_then(Value::as_array)
                                             .map_or(0, Vec::len);
                                         checks.push(email_check_row(
-                                            "muddlemail",
-                                            "MuddleMail MCP",
+                                            "capmail",
+                                            "CapMail MCP",
                                             true,
                                             format!("{mcp_url} OK ({doms} domain(s))"),
                                         ));
                                     }
                                     Err(e) => checks.push(email_check_row(
-                                        "muddlemail",
-                                        "MuddleMail MCP",
+                                        "capmail",
+                                        "CapMail MCP",
                                         false,
                                         e.to_string(),
                                     )),
@@ -2138,8 +2421,8 @@ pub async fn test_email_connection(cfg: &EmailConfig) -> Result<Value> {
                                 monarr_kernel::IpScopePolicy::AllowPrivateButBlockMetadata,
                             ) {
                                 Err(e) => checks.push(email_check_row(
-                                    "muddlemail",
-                                    "MuddleMail Endpoint",
+                                    "capmail",
+                                    "CapMail Endpoint",
                                     false,
                                     e.to_string(),
                                 )),
@@ -2151,8 +2434,8 @@ pub async fn test_email_connection(cfg: &EmailConfig) -> Result<Value> {
                                 {
                                     Ok(resp) if resp.status().as_u16() < 500 => {
                                         checks.push(email_check_row(
-                                            "muddlemail",
-                                            "MuddleMail Endpoint",
+                                            "capmail",
+                                            "CapMail Endpoint",
                                             true,
                                             format!(
                                                 "{reach_url} reachable (HTTP {}; provision token not set)",
@@ -2161,8 +2444,8 @@ pub async fn test_email_connection(cfg: &EmailConfig) -> Result<Value> {
                                         ))
                                     }
                                     Ok(resp) => checks.push(email_check_row(
-                                        "muddlemail",
-                                        "MuddleMail Endpoint",
+                                        "capmail",
+                                        "CapMail Endpoint",
                                         false,
                                         format!(
                                             "{reach_url} returned HTTP {}",
@@ -2170,8 +2453,8 @@ pub async fn test_email_connection(cfg: &EmailConfig) -> Result<Value> {
                                         ),
                                     )),
                                     Err(e) => checks.push(email_check_row(
-                                        "muddlemail",
-                                        "MuddleMail Endpoint",
+                                        "capmail",
+                                        "CapMail Endpoint",
                                         false,
                                         format!("{reach_url} unreachable: {e}"),
                                     )),
@@ -4732,7 +5015,7 @@ mod tests {
         };
         let res_mm = test_email_connection(&mm_cfg).await.unwrap();
         assert_eq!(res_mm["ok"], true);
-        assert_eq!(res_mm["mode"], "muddlemail");
+        assert_eq!(res_mm["mode"], "capmail");
         assert_eq!(res_mm["checks"][0]["ok"], true);
     }
 
@@ -4815,5 +5098,174 @@ mod tests {
                 .is_some());
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn capmail_alias_normalization_vault_fallback_redaction_and_probes() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let base = EmailConfig::default();
+        let merged = merge_email_config(
+            &base,
+            &json!({
+                "mode": "muddlemail",
+                "capmail_url": "https://mail.custom.example",
+                "capmail_domain": "custom.example",
+                "capmail_provision_token": "cap_secret_tok_99"
+            }),
+        )
+        .unwrap();
+        assert_eq!(merged.mode, "capmail");
+        assert_eq!(
+            merged.muddlemail_url.as_deref(),
+            Some("https://mail.custom.example")
+        );
+        assert_eq!(merged.muddlemail_domain.as_deref(), Some("custom.example"));
+        assert_eq!(
+            merged.default_capmail_host().as_deref(),
+            Some("mail.custom.example")
+        );
+
+        let redacted = redacted_email_status(&merged);
+        assert_eq!(redacted["mode"], "capmail");
+        assert_eq!(redacted["capmail_provision_token"], "[REDACTED]");
+        assert_eq!(redacted["muddlemail_provision_token"], "[REDACTED]");
+        assert_eq!(redacted["has_capmail_provision_token"], true);
+        assert_eq!(redacted["has_muddlemail_provision_token"], true);
+        assert!(!redacted.to_string().contains("cap_secret_tok_99"));
+
+        // Changing capmail_url while preserving token must be rejected.
+        assert!(matches!(
+            merge_email_config(
+                &merged,
+                &json!({ "capmail_url": "https://evil.example", "capmail_provision_token": "[REDACTED]" }),
+            ),
+            Err(MonarrError::Policy(_))
+        ));
+
+        // Vault save stores under canonical key; legacy key works as transparent read fallback.
+        let db = Database::open_in_memory().unwrap();
+        let vault = SecretVault::ephemeral();
+        save_email_config_to_db_with_vault(&db, &vault, &merged)
+            .await
+            .unwrap();
+        assert!(db
+            .get_vault_secret_blob(EMAIL_CAPMAIL_TOKEN_VAULT_KEY)
+            .await
+            .unwrap()
+            .is_some());
+        assert!(db
+            .get_vault_secret_blob(EMAIL_MUDDLEMAIL_TOKEN_VAULT_KEY)
+            .await
+            .unwrap()
+            .is_none());
+
+        // Move secret strictly to legacy key and confirm transparent fallback read.
+        let (ct, nonce) = vault
+            .seal(EMAIL_MUDDLEMAIL_TOKEN_VAULT_KEY, "legacy_fallback_tok")
+            .unwrap();
+        db.delete_vault_secret(EMAIL_CAPMAIL_TOKEN_VAULT_KEY)
+            .await
+            .unwrap();
+        db.upsert_vault_secret(
+            EMAIL_MUDDLEMAIL_TOKEN_VAULT_KEY,
+            &ct,
+            &nonce,
+            "Legacy token",
+            "tok",
+        )
+        .await
+        .unwrap();
+        let loaded = load_email_config_from_db_with_vault(&db, &vault)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            loaded.muddlemail_provision_token.unwrap().expose_secret(),
+            "legacy_fallback_tok"
+        );
+
+        // Live CapMail MCP probe returns sanitized metadata with domain_count & no secret.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut buf).await;
+                let body = r#"{"jsonrpc":"2.0","id":"1","result":{"structuredContent":{"domains":[{"domain":"a.example"},{"domain":"b.example"}]}}}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        let probe_cfg = EmailConfig {
+            mode: "capmail".into(),
+            muddlemail_url: Some(format!("http://127.0.0.1:{port}")),
+            muddlemail_provision_token: Some(SecretString::new("probe_tok_never_echo")),
+            ..Default::default()
+        };
+        let probe = probe_capmail_mcp(&probe_cfg).await.unwrap();
+        assert_eq!(probe["ok"], true);
+        assert_eq!(probe["http_status"], 200);
+        assert_eq!(probe["domain_count"], 2);
+        assert!(!probe.to_string().contains("probe_tok_never_echo"));
+
+        // Live provision derives default host from custom capmail_url when connection_info omits hosts.
+        let prov_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let prov_port = prov_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            for _ in 0..5 {
+                let Ok((mut sock, _)) = prov_listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let n = tokio::io::AsyncReadExt::read(&mut sock, &mut buf)
+                    .await
+                    .unwrap_or(0);
+                let req_s = String::from_utf8_lossy(&buf[..n]);
+                let body = if req_s.contains("list_domains") {
+                    r#"{"jsonrpc":"2.0","id":"1","result":{"structuredContent":{"domains":[{"domain":"custom.example"}]}}}"#
+                } else if req_s.contains("get_domain_dns") {
+                    r#"{"jsonrpc":"2.0","id":"1","result":{"structuredContent":{"records":[]}}}"#
+                } else if req_s.contains("get_domain_connection_info") {
+                    r#"{"jsonrpc":"2.0","id":"1","result":{"structuredContent":{}}}"#
+                } else if req_s.contains("list_mailboxes") {
+                    r#"{"jsonrpc":"2.0","id":"1","result":{"structuredContent":{"mailboxes":[{"email":"ops@custom.example"}]}}}"#
+                } else {
+                    r#"{"jsonrpc":"2.0","id":"1","result":{"structuredContent":{}}}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        let prov = provision_with_muddlemail(
+            &EmailConfig::default(),
+            &json!({
+                "capmail_url": format!("http://127.0.0.1:{prov_port}"),
+                "capmail_domain": "custom.example",
+                "address": "ops@custom.example",
+                "capmail_provision_token": "tok_prov"
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(prov.config.mode, "capmail");
+        assert_eq!(prov.config.imap_host.as_deref(), Some("127.0.0.1"));
+        assert_eq!(prov.config.smtp_host.as_deref(), Some("127.0.0.1"));
+
+        // Live connection probe returns ok:false cleanly when no host is configured.
+        let unconf = test_email_connection_live(&EmailConfig::default())
+            .await
+            .unwrap();
+        assert_eq!(unconf["ok"], false);
+        assert!(unconf["error"].is_string());
     }
 }

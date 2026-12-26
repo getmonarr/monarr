@@ -730,20 +730,35 @@ fn parse_transfer_remove_safety(
     // without a receipt. Only a successful audit can establish the hold.
     let guardian_hold = !loading && audit_err.trim().is_empty() && hold_count > 0;
     if !audit_err.trim().is_empty() || (!guardian_hold && !dry_run_err.trim().is_empty()) {
-        let err = if !audit_err.trim().is_empty() {
+        let audit_failed = !audit_err.trim().is_empty();
+        let err = if audit_failed {
             audit_err.trim()
         } else {
             dry_run_err.trim()
         };
+        let is_policy = !audit_failed
+            && crate::api::classify_preview_error(err)
+                == crate::api::PreviewErrorKind::PolicyProtected;
         return TransferRemoveSafetyUi {
-            kind: SafetyVerdictKind::Unknown,
+            kind: if is_policy {
+                SafetyVerdictKind::Protected
+            } else {
+                SafetyVerdictKind::Unknown
+            },
             hold_count: 0,
             hardlink_files: 0,
             hl_torrents: 0,
             remove_blocked: true,
             review_digest: String::new(),
             policy_digest: String::new(),
-            unknown_reason: crate::api::fmt_pre("Safety Unknown: ", err),
+            unknown_reason: crate::api::fmt_pre(
+                if is_policy {
+                    "Safety Protected: "
+                } else {
+                    "Safety Unknown: "
+                },
+                err,
+            ),
         };
     }
 
@@ -2539,7 +2554,7 @@ pub(crate) mod ui_kit {
                     .map(str::to_owned)
             })
             .collect();
-        issues.sort();
+        crate::api::sort_slice(&mut issues);
         issues.dedup();
         let wait = s_field(sr, &["waiting_until"]);
         if !wait.is_empty() {
@@ -4681,20 +4696,21 @@ fn mentions_seeding_policy(text: &str) -> bool {
         .any(|needle| low.contains(needle))
 }
 
-fn can_pause_for_empty_review(
+fn can_pause_for_incomplete_review(
     hashes: &[String],
     is_private: bool,
     delete_policy: &str,
     audit_rows: &[Value],
     dry_run_err: &str,
 ) -> bool {
+    let low = dry_run_err.to_ascii_lowercase();
     hashes.len() == 1
         && is_private
-        && delete_policy == "torrent_only"
+        && matches!(delete_policy, "torrent_only" | "safe_hardlink")
         && audit_rows
             .iter()
             .any(|r| s_field(r, &["classification"]) == "active_downloading")
-        && dry_run_err.to_ascii_lowercase().contains("bonus-point")
+        && (low.contains("bonus-point") || low.contains("pause this incomplete transfer"))
 }
 
 fn transfer_remove_modal(app: AppState) -> AnyView {
@@ -4902,9 +4918,20 @@ fn transfer_remove_modal(app: AppState) -> AnyView {
                                 k::span("sensitive-text", safety.unknown_reason.clone()),
                             ],
                         ));
+                    } else if safety.kind == SafetyVerdictKind::Protected
+                        && !safety.unknown_reason.is_empty()
+                    {
+                        kids.push(div_role(
+                            "banner danger",
+                            "alert",
+                            vec![
+                                sk::status_badge("danger", "Safety: Protected".to_string()),
+                                k::span("sensitive-text", safety.unknown_reason.clone()),
+                            ],
+                        ));
                     }
                     if safety.remove_blocked
-                        && can_pause_for_empty_review(
+                        && can_pause_for_incomplete_review(
                             &safety_hashes,
                             is_private,
                             &delete_policy.get(),
@@ -4925,10 +4952,10 @@ fn transfer_remove_modal(app: AppState) -> AnyView {
                                 dom::el(
                                     "f-1 mw-0",
                                     vec![
-                                        k::strong("Pause first to verify 0% removal".into()),
+                                        k::strong("Pause first to verify incomplete removal".into()),
                                         k::div_text(
                                             "field-hint",
-                                            "Private-tracker bonus-point protection requires an active 0% transfer to be paused before Monarr can verify no data was transferred and allow queue-only removal.".into(),
+                                            "Pause this incomplete transfer before Monarr verifies partial files and allows reviewed removal.".into(),
                                         ),
                                     ],
                                 ),
@@ -5009,7 +5036,7 @@ fn transfer_remove_modal(app: AppState) -> AnyView {
                                 ));
                             }
                         }
-                        rows.sort_by_key(|row| removal_hold(row).is_none());
+                        crate::api::sort_slice_by_key(&mut rows, |row| removal_hold(row).is_none());
                     }
                     if hardlink_files > 0 || hl_torrents > 0 {
                         kids.push(div_role(
@@ -5046,7 +5073,9 @@ fn transfer_remove_modal(app: AppState) -> AnyView {
                                     "pending_reannounce" => ("info", "Waiting for tracker"),
                                     "unregistered" => ("warn", "Unregistered"),
                                     "eligible_for_prune" => ("info", "Eligible for review"),
-                                    "active_downloading" => ("info", "Downloading"),
+                                    "active_downloading" => {
+                                        ("info", "Downloading (excluded from automatic pruning)")
+                                    }
                                     _ => ("info", "Review required"),
                                 },
                             };
@@ -5853,15 +5882,19 @@ mod provenance_verdict_tests {
             assert!(result.review_digest.is_empty() && result.policy_digest.is_empty());
         }
 
-        for result in [
-            parse_transfer_remove_safety(&rows, "audit offline", &Value::Null, "denied", false),
-            parse_transfer_remove_safety(&[], "", &Value::Null, "HnR obligation active", false),
-        ] {
-            assert_eq!(result.kind, SafetyVerdictKind::Unknown);
-            assert_eq!(result.hold_count, 0);
-            assert!(result.remove_blocked);
-            assert!(result.review_digest.is_empty() && result.policy_digest.is_empty());
-        }
+        let audit_down =
+            parse_transfer_remove_safety(&rows, "audit offline", &Value::Null, "denied", false);
+        assert_eq!(audit_down.kind, SafetyVerdictKind::Unknown);
+        assert_eq!(audit_down.hold_count, 0);
+        assert!(audit_down.remove_blocked);
+        assert!(audit_down.review_digest.is_empty() && audit_down.policy_digest.is_empty());
+
+        let policy_block =
+            parse_transfer_remove_safety(&[], "", &Value::Null, "HnR obligation active", false);
+        assert_eq!(policy_block.kind, SafetyVerdictKind::Protected);
+        assert_eq!(policy_block.hold_count, 0);
+        assert!(policy_block.remove_blocked);
+        assert!(policy_block.review_digest.is_empty() && policy_block.policy_digest.is_empty());
     }
 
     #[test]
@@ -6059,7 +6092,7 @@ mod provenance_verdict_tests {
 
     #[test]
     fn policy_recovery_helpers_match_only_seeding_holds_and_active_private_bonus_veto() {
-        use super::{can_pause_for_empty_review, mentions_seeding_policy};
+        use super::{can_pause_for_incomplete_review, mentions_seeding_policy};
         assert!(mentions_seeding_policy("HnR obligation active"));
         assert!(mentions_seeding_policy("bonus-point retention rule"));
         assert!(mentions_seeding_policy("Keep seeding until met"));
@@ -6069,40 +6102,46 @@ mod provenance_verdict_tests {
         let h = vec!["a".repeat(40)];
         let active = vec![json!({"classification": "active_downloading"})];
         let veto = "protocol/policy violation: Removal blocked by the tracker's bonus-point retention rule.";
-        assert!(can_pause_for_empty_review(
+        let pause_veto = "Pause this incomplete transfer before removing it so Monarr can verify partial files safely.";
+        assert!(can_pause_for_incomplete_review(
             &h,
             true,
             "torrent_only",
             &active,
             veto
         ));
-        assert!(!can_pause_for_empty_review(
+        assert!(can_pause_for_incomplete_review(
+            &h,
+            true,
+            "safe_hardlink",
+            &active,
+            pause_veto
+        ));
+        assert!(!can_pause_for_incomplete_review(
             &h,
             false,
             "torrent_only",
             &active,
             veto
         ));
-        assert!(!can_pause_for_empty_review(
-            &h,
-            true,
-            "safe_hardlink",
-            &active,
-            veto
-        ));
-        assert!(!can_pause_for_empty_review(
+        assert!(!can_pause_for_incomplete_review(
             &["a".repeat(40), "b".repeat(40)],
             true,
             "torrent_only",
             &active,
             veto
         ));
-        assert!(!can_pause_for_empty_review(
+        assert!(!can_pause_for_incomplete_review(
             &h,
             true,
             "torrent_only",
             &[json!({"classification": "protected_hn_r"})],
             veto
         ));
+
+        let pol_ui = parse_transfer_remove_safety(&active, "", &Value::Null, pause_veto, false);
+        assert_eq!(pol_ui.kind, SafetyVerdictKind::Protected);
+        assert!(pol_ui.remove_blocked);
+        assert!(pol_ui.unknown_reason.starts_with("Safety Protected:"));
     }
 }

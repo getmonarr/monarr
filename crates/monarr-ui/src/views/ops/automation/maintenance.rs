@@ -417,7 +417,9 @@ fn render_output(
                 let queued = i_field(&v, &["queued_count"]);
                 let ms = i_field(&v, &["duration_ms"]);
                 let mut items = arr_field(&v, &["items"]).to_vec();
-                items.sort_by_key(|it| arr_field(it, &["missing_languages"]).is_empty());
+                crate::api::sort_slice_by_key(&mut items, |it| {
+                    arr_field(it, &["missing_languages"]).is_empty()
+                });
                 let detail = if items.is_empty() {
                     crate::components::dom::div_s("field-hint", "No library media files scanned.")
                 } else {
@@ -496,7 +498,7 @@ fn render_output(
                 let corrupt = i_field(&v, &["corrupt"]);
                 let ms = i_field(&v, &["duration_ms"]);
                 let mut results = arr_field(&v, &["results"]).to_vec();
-                results.sort_by_key(|r| b_field(r, &["healthy"]));
+                crate::api::sort_slice_by_key(&mut results, |r| b_field(r, &["healthy"]));
                 let mut kids = vec![stat_strip(vec![
                     ("Scanned", crate::api::sbuf!(scanned, "/", total), false),
                     ("Healthy", healthy.to_string(), false),

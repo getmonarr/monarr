@@ -88,7 +88,11 @@ impl CatalogQuality {
             } else if self.resolution.get() == "off_target" && self.target.get() > 0 {
                 div_t(
                     "field-hint",
-                    format!("Showing titles with files outside the {}p target. Manage replacements in Storage & seeding.", self.target.get()),
+                    crate::api::fmt_wrap(
+                        "Showing titles with files outside the ",
+                        &self.target.get(),
+                        "p target. Manage replacements in Storage & seeding.",
+                    ),
                 )
             } else {
                 empty()
@@ -238,7 +242,7 @@ pub(super) fn badges(item: &Value) -> AnyView {
                 if groups == 1 { "" } else { "s" }
             )
         } else {
-            format!("Duplicates · {copies} files")
+            crate::api::fmt_wrap("Duplicates · ", &copies, " files")
         };
         labels.push(span_t("badge", label));
     }
@@ -246,11 +250,14 @@ pub(super) fn badges(item: &Value) -> AnyView {
     if potential > 0 {
         labels.push(span_t(
             "field-hint",
-            format!("{} in matched originals", fmt_bytes(potential as u64)),
+            crate::api::fmt_suf(&fmt_bytes(potential as u64), " in matched originals"),
         ));
     }
     if recycled > 0 {
-        labels.push(span_t("badge info", format!("{recycled} in recovery")));
+        labels.push(span_t(
+            "badge info",
+            crate::api::fmt_suf(&recycled, " in recovery"),
+        ));
     }
     if (copies > 0 || recycled > 0) && !b_field(q, &["review_disabled"]) {
         labels.push(expect_context::<duplicates::Review>().button(item, copies > 0));

@@ -426,7 +426,7 @@ pub(super) fn bundle_target_label(raw: &str) -> String {
 }
 
 pub(super) fn sort_transcript_keys(mut keys: Vec<String>) -> Vec<String> {
-    keys.sort_by(|a, b| {
+    crate::api::sort_slice_by(&mut keys, |a, b| {
         let a_ann = a
             .split_once(':')
             .map_or(a.as_str(), |(_, c)| c)

@@ -14,6 +14,7 @@ pub mod qbit;
 pub mod queue_control;
 pub mod reader_proof;
 pub mod secret;
+pub mod serde_util;
 pub mod time;
 pub mod traits;
 pub mod types;
@@ -69,6 +70,7 @@ pub use secret::{
     redact_audit_detail, redact_embedded_urls, redact_json_secrets, redact_text_secrets,
     redact_url_secrets, SecretString,
 };
+pub use serde_util::deserialize_double_option;
 pub use time::{utc_days_ago, utc_days_from, utc_secs_ago, utc_secs_from};
 pub use traits::{
     ArrCatalogDomain, ByteVerificationAdmission, ByteVerifyPermit, IndexerClient,
