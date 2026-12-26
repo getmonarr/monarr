@@ -123,11 +123,19 @@ pub struct TransferOpsRow {
     pub last_activity_at: Option<String>,
 }
 
-/// Persistent SQLite (`0028_bt_native_ops`) store for categories, tags, queue/transport prefs,
-/// and extended `transfers` metadata columns.
+/// Persistent SQLite ops store for categories, tags, queue/transport prefs, and extended
+/// `transfers` metadata columns.
+///
+/// Always targets the caller-supplied `Database` / `rusqlite::Connection`; this module never
+/// hardcodes `monarr.db`. `MonarrSwarm` callers MUST pass their dedicated `swarm.db` connection
+/// (see [`ensure_swarm_ops_tables`]).
 pub struct BtOpsStore;
 
-fn ensure_ops_tables(conn: &rusqlite::Connection) -> Result<()> {
+/// Ensure `bt_categories` and `bt_tags` tables exist on the caller-provided SQLite connection.
+///
+/// Never hardcodes a database filename; callers for `MonarrSwarm` should prefer
+/// [`ensure_swarm_ops_tables`] to reject accidental `monarr.db` targeting.
+pub fn ensure_ops_tables(conn: &rusqlite::Connection) -> Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS bt_categories (
             name TEXT PRIMARY KEY,
@@ -140,6 +148,24 @@ fn ensure_ops_tables(conn: &rusqlite::Connection) -> Result<()> {
         );",
     )
     .map_err(|e| MonarrError::Database(e.to_string()))
+}
+
+/// Ensure `bt_categories` and `bt_tags` tables exist on a dedicated `swarm.db` connection,
+/// failing closed if the connection points at `monarr.db`.
+pub fn ensure_swarm_ops_tables(conn: &rusqlite::Connection) -> Result<()> {
+    if let Some(db_path) = conn.path() {
+        let is_monarr_db = std::path::Path::new(db_path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("monarr.db"));
+        if is_monarr_db {
+            return Err(MonarrError::Policy(
+                "refusing to initialize MonarrSwarm ops tables inside monarr.db; pass dedicated swarm.db connection"
+                    .into(),
+            ));
+        }
+    }
+    ensure_ops_tables(conn)
 }
 
 impl BtOpsStore {
@@ -943,5 +969,25 @@ mod tests {
             .unwrap();
         assert_eq!(first.queue_position, Some(1000));
         assert_eq!(last.queue_position, Some(1));
+    }
+
+    #[test]
+    fn ensure_swarm_ops_tables_refuses_monarr_db_and_accepts_swarm_db() {
+        let dir = tempfile::tempdir().unwrap();
+        let main_conn = rusqlite::Connection::open(dir.path().join("monarr.db")).unwrap();
+        let err = ensure_swarm_ops_tables(&main_conn).unwrap_err();
+        assert!(matches!(err, MonarrError::Policy(_)));
+        assert!(err.to_string().contains("swarm.db"));
+
+        let swarm_conn = rusqlite::Connection::open(dir.path().join("swarm.db")).unwrap();
+        ensure_swarm_ops_tables(&swarm_conn).unwrap();
+        let count: i64 = swarm_conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('bt_categories', 'bt_tags')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 2);
     }
 }

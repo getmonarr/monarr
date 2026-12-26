@@ -1,0 +1,770 @@
+use super::*;
+use monarr_core::{
+    AddTransferRequest, DeletePolicy, EventBus, MonarrError, TransferAction, TransferBackend,
+    TransferBackendKind, TransferSource,
+};
+use monarr_metainfo::bencode::BencodeValue;
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use tempfile::TempDir;
+
+fn build_torrent(
+    name: &str,
+    announce: &str,
+    private: Option<i64>,
+    source: Option<&str>,
+) -> Vec<u8> {
+    let mut info = BTreeMap::new();
+    info.insert(b"length".to_vec(), BencodeValue::Int(16_384));
+    info.insert(
+        b"name".to_vec(),
+        BencodeValue::Bytes(name.as_bytes().to_vec()),
+    );
+    info.insert(b"piece length".to_vec(), BencodeValue::Int(16_384));
+    info.insert(b"pieces".to_vec(), BencodeValue::Bytes(vec![0xAB; 20]));
+    if let Some(p) = private {
+        info.insert(b"private".to_vec(), BencodeValue::Int(p));
+    }
+    if let Some(s) = source {
+        info.insert(
+            b"source".to_vec(),
+            BencodeValue::Bytes(s.as_bytes().to_vec()),
+        );
+    }
+    let mut root = BTreeMap::new();
+    root.insert(
+        b"announce".to_vec(),
+        BencodeValue::Bytes(announce.as_bytes().to_vec()),
+    );
+    root.insert(b"info".to_vec(), BencodeValue::Dict(info));
+    BencodeValue::Dict(root).encode()
+}
+
+fn sample_release(seq: i64, hash_byte: u8, title: &str, root_hex: &str) -> CatalogReleaseInput {
+    let h1 = hex::encode([hash_byte; 20]);
+    let h2 = hex::encode([hash_byte; 32]);
+    let sha = hex::encode([hash_byte.wrapping_add(1); 32]);
+    CatalogReleaseInput {
+        info_hash_v1: h1,
+        info_hash_v2: h2,
+        raw_info_sha256: sha,
+        log_seq: seq,
+        title: title.to_string(),
+        clean_title: title.to_lowercase(),
+        category: 2000,
+        media_kind: "movie".to_string(),
+        imdb_id: Some("tt1234567".to_string()),
+        tmdb_id: Some(42),
+        tvdb_id: None,
+        season: None,
+        episode: None,
+        year: Some(2025),
+        resolution: Some("2160p".to_string()),
+        video_codec: Some("hevc".to_string()),
+        hdr_format: Some("dv".to_string()),
+        audio_codec: Some("truehd".to_string()),
+        audio_channels: Some("7.1".to_string()),
+        edition: Some("Criterion".to_string()),
+        release_group: Some("MYC".to_string()),
+        tags_text: "remux hdr".to_string(),
+        total_bytes: 1_000_000,
+        piece_length: 16_384,
+        file_count: 1,
+        uploader_id: "member-a".to_string(),
+        published_at: "2026-01-01T00:00:00Z".to_string(),
+        manifest_json: "{}".to_string(),
+        publisher_sig_b64: "sig".to_string(),
+        files: vec![CatalogFileInput {
+            pieces_root_hex: root_hex.to_string(),
+            file_index: 0,
+            rel_path: "movie.mkv".to_string(),
+            length_bytes: 1_000_000,
+        }],
+    }
+}
+
+fn assert_no_shm_files(dir: &Path) {
+    let mut shm = Vec::new();
+    for entry in fs::read_dir(dir).expect("read dir") {
+        let name = entry.expect("dir entry").file_name();
+        let s = name.to_string_lossy();
+        if s.ends_with("-shm") {
+            shm.push(s.into_owned());
+        }
+    }
+    assert!(shm.is_empty(), "found forbidden SQLite -shm files: {shm:?}");
+}
+
+#[tokio::test]
+async fn swarm_db_schema_pragmas_and_privacy_columns() {
+    let tmp = TempDir::new().unwrap();
+    let db_path = tmp.path().join("swarm.db");
+    let db = SwarmDb::open(&db_path).unwrap();
+
+    let pragmas = db.pragma_snapshot().await.unwrap();
+    assert_eq!(pragmas.locking_mode.to_ascii_lowercase(), "exclusive");
+    assert_eq!(pragmas.journal_mode.to_ascii_lowercase(), "wal");
+    assert_eq!(pragmas.synchronous, 2);
+    assert!(pragmas.foreign_keys);
+    assert_eq!(pragmas.user_version, SWARM_DB_SCHEMA_VERSION);
+    assert_eq!(db.integrity_check().await.unwrap(), "ok");
+    assert_no_shm_files(tmp.path());
+
+    let tables = db.table_names().await.unwrap();
+    for required in [
+        "swarm_schema_migrations",
+        "swarm_identity",
+        "swarm_governance_epochs",
+        "swarm_operational_epochs",
+        "swarm_standing_leases",
+        "swarm_revocation_deltas",
+        "swarm_tree_edges",
+        "swarm_obligations",
+        "swarm_swap_receipts",
+        "swarm_pos_journal",
+        "swarm_choke_reports",
+        "swarm_ledger_tx",
+        "swarm_ledger_legs",
+        "swarm_root_state",
+        "swarm_member_state",
+        "swarm_requests",
+        "swarm_flags",
+        "swarm_ingest_queue",
+        "swarm_replay_guards",
+    ] {
+        assert!(
+            tables.iter().any(|t| t == required),
+            "missing required swarm.db table '{required}'"
+        );
+    }
+
+    // Zero ticket_id or sequential seat columns anywhere in swarm.db.
+    for table in tables {
+        let cols = match table.as_str() {
+            "swarm_schema_migrations" => db.column_names("swarm_schema_migrations").await.unwrap(),
+            "swarm_identity" => db.column_names("swarm_identity").await.unwrap(),
+            "swarm_governance_epochs" => db.column_names("swarm_governance_epochs").await.unwrap(),
+            "swarm_operational_epochs" => {
+                db.column_names("swarm_operational_epochs").await.unwrap()
+            }
+            "swarm_standing_leases" => db.column_names("swarm_standing_leases").await.unwrap(),
+            "swarm_revocation_deltas" => db.column_names("swarm_revocation_deltas").await.unwrap(),
+            "swarm_tree_edges" => db.column_names("swarm_tree_edges").await.unwrap(),
+            "swarm_obligations" => db.column_names("swarm_obligations").await.unwrap(),
+            "swarm_swap_receipts" => db.column_names("swarm_swap_receipts").await.unwrap(),
+            "swarm_pos_journal" => db.column_names("swarm_pos_journal").await.unwrap(),
+            "swarm_choke_reports" => db.column_names("swarm_choke_reports").await.unwrap(),
+            "swarm_ledger_tx" => db.column_names("swarm_ledger_tx").await.unwrap(),
+            "swarm_ledger_legs" => db.column_names("swarm_ledger_legs").await.unwrap(),
+            "swarm_root_state" => db.column_names("swarm_root_state").await.unwrap(),
+            "swarm_member_state" => db.column_names("swarm_member_state").await.unwrap(),
+            "swarm_requests" => db.column_names("swarm_requests").await.unwrap(),
+            "swarm_flags" => db.column_names("swarm_flags").await.unwrap(),
+            "swarm_ingest_queue" => db.column_names("swarm_ingest_queue").await.unwrap(),
+            "swarm_replay_guards" => db.column_names("swarm_replay_guards").await.unwrap(),
+            _ => continue,
+        };
+        for col in cols {
+            let low = col.to_ascii_lowercase();
+            assert!(
+                !low.contains("ticket_id") && !low.contains("seat_num") && !low.contains("seat_no"),
+                "forbidden billing/seat column '{col}' found in table '{table}'"
+            );
+        }
+    }
+
+    // Atomic 0 -> 1 single-claim activation proof.
+    assert!(db
+        .claim_activation_proof_once("mem-1".into())
+        .await
+        .unwrap());
+    assert!(!db
+        .claim_activation_proof_once("mem-1".into())
+        .await
+        .unwrap());
+
+    // Replay guards survive close/reopen.
+    assert!(db
+        .record_replay_guard("lease".into(), "n-1".into(), "2030-01-01T00:00:00Z".into())
+        .await
+        .unwrap());
+    assert!(!db
+        .record_replay_guard("lease".into(), "n-1".into(), "2030-01-01T00:00:00Z".into())
+        .await
+        .unwrap());
+    db.checkpoint_truncate().await.unwrap();
+    drop(db);
+
+    let reopened = SwarmDb::open(&db_path).unwrap();
+    assert!(!reopened
+        .record_replay_guard("lease".into(), "n-1".into(), "2030-01-01T00:00:00Z".into())
+        .await
+        .unwrap());
+    assert!(!reopened
+        .claim_activation_proof_once("mem-1".into())
+        .await
+        .unwrap());
+    assert_no_shm_files(tmp.path());
+}
+
+#[tokio::test]
+async fn multi_leg_ledger_enforces_conservation_idempotency_and_non_negative_users() {
+    let tmp = TempDir::new().unwrap();
+    let db = SwarmDb::open(&tmp.path().join("swarm.db")).unwrap();
+
+    // 2-leg mint: +1,000 BP to alice.
+    let mint = LedgerTxInput {
+        tx_id: "tx-1".into(),
+        idem_key: "idem-mint-1".into(),
+        epoch_day: 1,
+        kind: "EPOCH_MINT".into(),
+        ref_id: None,
+        quorum_sigs_json: None,
+        legs: vec![
+            LedgerLegInput {
+                account_id: "SYS:TREASURY_MINT".into(),
+                delta_mbp: -1_000_000,
+            },
+            LedgerLegInput {
+                account_id: "USER:alice".into(),
+                delta_mbp: 1_000_000,
+            },
+        ],
+    };
+    assert_eq!(
+        db.commit_ledger_tx(mint.clone()).await.unwrap(),
+        LedgerCommitOutcome::Applied
+    );
+    // Duplicate idem_key is idempotent (0 double-credit).
+    assert_eq!(
+        db.commit_ledger_tx(mint).await.unwrap(),
+        LedgerCommitOutcome::Duplicate
+    );
+    assert_eq!(
+        db.account_balance_mbp("USER:alice".into()).await.unwrap(),
+        1_000_000
+    );
+
+    // 3-leg HonestDefect fee: alice -200 BP, patrol +150 BP, burn +50 BP.
+    let defect_3leg = LedgerTxInput {
+        tx_id: "tx-2".into(),
+        idem_key: "idem-defect-2".into(),
+        epoch_day: 1,
+        kind: "HONEST_DEFECT_FEE".into(),
+        ref_id: Some("flag-1".into()),
+        quorum_sigs_json: None,
+        legs: vec![
+            LedgerLegInput {
+                account_id: "USER:alice".into(),
+                delta_mbp: -200_000,
+            },
+            LedgerLegInput {
+                account_id: "USER:patrol".into(),
+                delta_mbp: 150_000,
+            },
+            LedgerLegInput {
+                account_id: "SYS:BURN_SINK".into(),
+                delta_mbp: 50_000,
+            },
+        ],
+    };
+    assert_eq!(
+        db.commit_ledger_tx(defect_3leg).await.unwrap(),
+        LedgerCommitOutcome::Applied
+    );
+    assert_eq!(
+        db.account_balance_mbp("USER:alice".into()).await.unwrap(),
+        800_000
+    );
+    assert_eq!(
+        db.account_balance_mbp("USER:patrol".into()).await.unwrap(),
+        150_000
+    );
+    assert_eq!(
+        db.account_balance_mbp("SYS:BURN_SINK".into())
+            .await
+            .unwrap(),
+        50_000
+    );
+
+    // Unbalanced tx rejected.
+    let unbalanced = LedgerTxInput {
+        tx_id: "tx-bad-sum".into(),
+        idem_key: "idem-bad-sum".into(),
+        epoch_day: 1,
+        kind: "TEST".into(),
+        ref_id: None,
+        quorum_sigs_json: None,
+        legs: vec![
+            LedgerLegInput {
+                account_id: "SYS:TREASURY_MINT".into(),
+                delta_mbp: -100,
+            },
+            LedgerLegInput {
+                account_id: "USER:alice".into(),
+                delta_mbp: 101,
+            },
+        ],
+    };
+    assert!(db.commit_ledger_tx(unbalanced).await.is_err());
+
+    // Negative USER:* balance rejected atomically, plus non-canonical prefix/whitespace rejected.
+    for bad_acct in ["USER:bob", "user:bob", " USER:bob"] {
+        let bad_tx = LedgerTxInput {
+            tx_id: format!("tx-bad-{bad_acct}"),
+            idem_key: format!("idem-bad-{bad_acct}"),
+            epoch_day: 1,
+            kind: "TEST".into(),
+            ref_id: None,
+            quorum_sigs_json: None,
+            legs: vec![
+                LedgerLegInput {
+                    account_id: bad_acct.into(),
+                    delta_mbp: -50_000,
+                },
+                LedgerLegInput {
+                    account_id: "SYS:BURN_SINK".into(),
+                    delta_mbp: 50_000,
+                },
+            ],
+        };
+        assert!(
+            db.commit_ledger_tx(bad_tx).await.is_err(),
+            "must reject '{bad_acct}'"
+        );
+    }
+    assert_eq!(db.account_balance_mbp("USER:bob".into()).await.unwrap(), 0);
+    assert_eq!(
+        db.account_balance_mbp("SYS:BURN_SINK".into())
+            .await
+            .unwrap(),
+        50_000
+    );
+
+    // < 2 legs and zero-delta leg rejected.
+    let one_leg = LedgerTxInput {
+        tx_id: "tx-one".into(),
+        idem_key: "idem-one".into(),
+        epoch_day: 1,
+        kind: "TEST".into(),
+        ref_id: None,
+        quorum_sigs_json: None,
+        legs: vec![LedgerLegInput {
+            account_id: "USER:alice".into(),
+            delta_mbp: 0,
+        }],
+    };
+    assert!(db.commit_ledger_tx(one_leg).await.is_err());
+}
+
+#[tokio::test]
+async fn premigration_backup_snapshot_created_on_upgrade() {
+    let tmp = TempDir::new().unwrap();
+    let db_path = tmp.path().join("swarm.db");
+
+    {
+        let v1 = SwarmDb::open(&db_path).unwrap();
+        assert!(v1
+            .claim_activation_proof_once("pre-upgrade-member".into())
+            .await
+            .unwrap());
+        v1.checkpoint_truncate().await.unwrap();
+    }
+
+    let v2 = SwarmDb::open_with_migration(&db_path, 2, |conn, from, to| {
+        assert_eq!(from, 1);
+        assert_eq!(to, 2);
+        conn.execute(
+            "INSERT INTO swarm_schema_migrations (version, applied_at) VALUES (2, '2026-01-01T00:00:00Z')",
+            [],
+        )
+        .map_err(|e| MonarrError::Database(e.to_string()))?;
+        Ok(())
+    })
+    .unwrap();
+
+    let pragmas = v2.pragma_snapshot().await.unwrap();
+    assert_eq!(pragmas.user_version, 2);
+    assert_eq!(v2.integrity_check().await.unwrap(), "ok");
+
+    let bak_path = tmp.path().join("swarm.db.pre-v2.bak");
+    assert!(bak_path.exists(), "expected automatic swarm.db.pre-v2.bak");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&bak_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "backup must be 0600");
+    }
+
+    let bak_conn = rusqlite::Connection::open(&bak_path).unwrap();
+    let bak_ver: i64 = bak_conn
+        .query_row("PRAGMA user_version;", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(bak_ver, 1);
+    let claimed: i64 = bak_conn
+        .query_row(
+            "SELECT activation_proof_claimed FROM swarm_member_state WHERE member_id = 'pre-upgrade-member'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(claimed, 1);
+    let bak_ok: String = bak_conn
+        .query_row("PRAGMA integrity_check;", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(bak_ok, "ok");
+    assert_no_shm_files(tmp.path());
+}
+
+#[tokio::test]
+async fn catalog_fts5_triggers_and_lru_eviction() {
+    let tmp = TempDir::new().unwrap();
+    assert_eq!(DEFAULT_TORRENT_CACHE_MAX_BYTES, 128 * 1024 * 1024);
+
+    let db =
+        SwarmCatalogDb::open_with_cache_limit(&tmp.path().join("swarm_catalog.db"), 1024).unwrap();
+
+    // INSERT sync.
+    let mut r1 = sample_release(1, 0x11, "Solaris Remux 2160p", "aaaa1111");
+    db.upsert_release(r1.clone()).await.unwrap();
+    let hits = db.search_fts("Solaris".into(), 10).await.unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].title, "Solaris Remux 2160p");
+    assert_eq!(
+        db.lookup_by_pieces_root("aaaa1111".into(), 1_000_000)
+            .await
+            .unwrap(),
+        vec![r1.info_hash_v1.clone()]
+    );
+
+    // UPDATE sync (old token removed, new token searchable).
+    r1.title = "Andrei Rublev Restoration".to_string();
+    r1.clean_title = r1.title.to_lowercase();
+    db.upsert_release(r1.clone()).await.unwrap();
+    assert!(db
+        .search_fts("Solaris".into(), 10)
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(db.search_fts("Rublev".into(), 10).await.unwrap().len(), 1);
+
+    // DELETE sync.
+    assert!(db.delete_release(r1.info_hash_v1).await.unwrap());
+    assert!(db.search_fts("Rublev".into(), 10).await.unwrap().is_empty());
+
+    // LRU eviction (cap = 1024 bytes): insert A (400), B (400), touch A (newer), insert C (400) -> B evicted!
+    db.put_cached_torrent(
+        "aa".into(),
+        vec![1u8; 400],
+        Some("2026-01-01T00:00:01Z".into()),
+    )
+    .await
+    .unwrap();
+    db.put_cached_torrent(
+        "bb".into(),
+        vec![2u8; 400],
+        Some("2026-01-01T00:00:02Z".into()),
+    )
+    .await
+    .unwrap();
+    assert!(db
+        .get_cached_torrent("aa".into(), Some("2026-01-01T00:00:05Z".into()))
+        .await
+        .unwrap()
+        .is_some());
+    let evicted = db
+        .put_cached_torrent(
+            "cc".into(),
+            vec![3u8; 400],
+            Some("2026-01-01T00:00:06Z".into()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(evicted, 1);
+    assert_eq!(db.cache_total_bytes().await.unwrap(), 800);
+    assert!(db
+        .get_cached_torrent("bb".into(), None)
+        .await
+        .unwrap()
+        .is_none());
+    assert!(db
+        .get_cached_torrent("aa".into(), None)
+        .await
+        .unwrap()
+        .is_some());
+    assert!(db
+        .get_cached_torrent("cc".into(), None)
+        .await
+        .unwrap()
+        .is_some());
+    assert_no_shm_files(tmp.path());
+}
+
+#[tokio::test]
+async fn backend_enforces_four_btn_ptp_isolation_walls() {
+    let tmp = TempDir::new().unwrap();
+    let cfg = SwarmConfig {
+        enabled: true,
+        data_dir: tmp.path().join("swarm-data"),
+        ..SwarmConfig::default()
+    };
+    let module = SwarmModule::new(cfg.clone(), EventBus::new(16));
+    let backend = module.ensure_opened().await.unwrap();
+
+    // Wall 2: strict bt config disables all public discovery defaults and leaves approved empty.
+    let bt_cfg = backend.bt_config();
+    assert!(!bt_cfg.enable_dht_public);
+    assert!(!bt_cfg.enable_pex_public);
+    assert!(!bt_cfg.enable_lsd_public);
+    assert!(!bt_cfg.enable_webseeds_public);
+    assert!(bt_cfg.require_private_torrents);
+    assert!(bt_cfg.approved_private_trackers.is_empty());
+    const {
+        assert!(!monarr_bt::PUBLIC_DISCOVERY_COMPILED);
+    }
+
+    // Wall 1: BTN/PTP/strict domains rejected fail-closed on every source type.
+    for bad_host in [
+        "https://tracker.broadcasthe.net/announce",
+        "https://landof.tv:443/announce",
+        "https://please.passthepopcorn.me/announce",
+        "monarr-swarm+https://broadcasthe.net/manifest",
+        "monarr-swarm+https://landof.tv/manifest",
+        "monarr-swarm+https://passthepopcorn.me/manifest",
+        "monarr-swarm+https://tracker.broadcasthe%2enet/m/1",
+        "monarr-swarm+https://LANDOF%2eTV./m/1",
+        "monarr-swarm+https://please.passthepopcorn%2eme/m/1",
+        "monarr-swarm+https://tracker.broadcasthe%252enet/m/1",
+        "monarr-swarm+https://tracker.broadcasthe.net\\@evil.example/m/1",
+        "monarr-swarm+https://bad%ZZhost/m/1",
+    ] {
+        let req = AddTransferRequest::from_source(TransferSource::Magnet(bad_host.to_string()));
+        assert!(
+            backend.add_transfer(req).await.is_err(),
+            "must block {bad_host}"
+        );
+    }
+    let bad_btn_torrent = build_torrent(
+        "btn-leak",
+        "https://tracker.landof.tv/announce",
+        Some(1),
+        Some("MONARR-SWARM:abc123"),
+    );
+    assert!(backend
+        .add_transfer(AddTransferRequest::from_source(
+            TransferSource::TorrentBytes(bad_btn_torrent)
+        ))
+        .await
+        .is_err());
+
+    // Wall 1: plain magnet & NZB rejected.
+    assert!(backend
+        .add_transfer(AddTransferRequest::from_source(TransferSource::Magnet(
+            "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567".into()
+        )))
+        .await
+        .is_err());
+    assert!(backend
+        .add_transfer(AddTransferRequest::from_source(TransferSource::NzbBytes(
+            b"<nzb/>".to_vec()
+        )))
+        .await
+        .is_err());
+
+    // Wall 3: non-private and missing/wrong info.source rejected.
+    let public_t = build_torrent(
+        "public",
+        "https://swarm.example/announce",
+        Some(0),
+        Some("MONARR-SWARM:abc123"),
+    );
+    let no_src_t = build_torrent("nosrc", "https://swarm.example/announce", Some(1), None);
+    let wrong_src_t = build_torrent(
+        "wrongsrc",
+        "https://swarm.example/announce",
+        Some(1),
+        Some("BTN"),
+    );
+    let empty_src_t = build_torrent(
+        "emptysrc",
+        "https://swarm.example/announce",
+        Some(1),
+        Some("MONARR-SWARM:"),
+    );
+    for bad in [public_t, no_src_t, wrong_src_t, empty_src_t] {
+        assert!(backend
+            .add_transfer(AddTransferRequest::from_source(
+                TransferSource::TorrentBytes(bad)
+            ))
+            .await
+            .is_err());
+    }
+
+    // Valid private MONARR-SWARM: torrent succeeds and persists 0600.
+    let valid_t = build_torrent(
+        "valid-release",
+        "monarr-swarm+https://mirror.example/announce",
+        Some(1),
+        Some("MONARR-SWARM:node01"),
+    );
+    let added = backend
+        .add_transfer(AddTransferRequest::from_source(
+            TransferSource::TorrentBytes(valid_t),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(added.backend, TransferBackendKind::MonarrSwarm);
+    backend
+        .control_transfer(
+            &added.info_hash,
+            TransferAction::Pause,
+            DeletePolicy::TorrentOnly,
+        )
+        .await
+        .unwrap();
+    backend
+        .control_transfer(
+            &added.info_hash,
+            TransferAction::Remove,
+            DeletePolicy::TorrentOnly,
+        )
+        .await
+        .unwrap();
+
+    // Valid manifest URI succeeds.
+    let manifest = backend
+        .add_transfer(AddTransferRequest::from_source(TransferSource::Magnet(
+            "monarr-swarm+https://mirror.example/m/abc".into(),
+        )))
+        .await
+        .unwrap();
+    assert_eq!(manifest.backend, TransferBackendKind::MonarrSwarm);
+
+    // Wall 4: O_NOFOLLOW rejects symlinks and traversal.
+    let seeds_dir = backend.paths().seeds_dir();
+    let real_file = seeds_dir.join("ok.bin");
+    fs::write(&real_file, b"payload").unwrap();
+    assert!(open_seed_nofollow(&seeds_dir, Path::new("ok.bin")).is_ok());
+    assert!(open_seed_nofollow(&seeds_dir, Path::new("../swarm.db")).is_err());
+    #[cfg(unix)]
+    {
+        let link = seeds_dir.join("evil-link");
+        std::os::unix::fs::symlink(&real_file, &link).unwrap();
+        assert!(open_seed_nofollow(&seeds_dir, Path::new("evil-link")).is_err());
+    }
+
+    backend.health_check().await.unwrap();
+    module.shutdown_graceful(Duration::from_secs(8)).await;
+    assert_no_shm_files(backend.paths().root());
+}
+
+#[tokio::test]
+async fn disabled_swarm_module_creates_no_directory_or_dbs() {
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().join("swarm-data");
+    let cfg = SwarmConfig {
+        enabled: false,
+        data_dir: data_dir.clone(),
+        ..SwarmConfig::default()
+    };
+    let module = SwarmModule::new(cfg, EventBus::new(4));
+    assert!(!data_dir.exists());
+    assert_eq!(module.health_check().await.unwrap(), "disabled");
+    module.shutdown_graceful(Duration::from_secs(1)).await;
+    assert!(!data_dir.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn sigkill_crash_recovery_keeps_integrity_exclusive_wal_and_zero_shm() {
+    const CHILD_ENV: &str = "MONARR_SWARM_SIGKILL_CHILD_DIR";
+    if let Ok(raw_dir) = std::env::var(CHILD_ENV) {
+        let dir = PathBuf::from(raw_dir);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let sdb = SwarmDb::open(&dir.join("swarm.db")).unwrap();
+            let cdb = SwarmCatalogDb::open(&dir.join("swarm_catalog.db")).unwrap();
+            let _ = sdb
+                .claim_activation_proof_once("crash-mem".into())
+                .await
+                .unwrap();
+            cdb.upsert_release(sample_release(1, 0x33, "Stalker 1979", "cccc3333"))
+                .await
+                .unwrap();
+            println!("MONARR_SWARM_SIGKILL_READY");
+            use std::io::Write;
+            let _ = std::io::stdout().flush();
+            std::thread::sleep(Duration::from_secs(30));
+        });
+        return;
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .arg("--exact")
+        .arg("tests::sigkill_crash_recovery_keeps_integrity_exclusive_wal_and_zero_shm")
+        .arg("--nocapture")
+        .env(CHILD_ENV, tmp.path())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn sigkill child");
+
+    use std::io::{BufRead, BufReader};
+    let stdout = child.stdout.take().unwrap();
+    let mut reader = BufReader::new(stdout);
+    let mut saw_ready = false;
+    loop {
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).expect("wait READY");
+        if n == 0 {
+            break;
+        }
+        if line.trim() == "MONARR_SWARM_SIGKILL_READY" {
+            saw_ready = true;
+            break;
+        }
+    }
+    assert!(saw_ready, "child exited before signaling ready");
+
+    // Simulate hard SIGKILL mid-session without clean WAL checkpoint.
+    let kill_status = Command::new("kill")
+        .args(["-9", &child.id().to_string()])
+        .status()
+        .expect("send SIGKILL");
+    assert!(kill_status.success());
+    let _ = child.wait();
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async move {
+        let sdb = SwarmDb::open(&tmp.path().join("swarm.db")).unwrap();
+        let cdb = SwarmCatalogDb::open(&tmp.path().join("swarm_catalog.db")).unwrap();
+
+        let sp = sdb.pragma_snapshot().await.unwrap();
+        assert_eq!(sp.locking_mode.to_ascii_lowercase(), "exclusive");
+        assert_eq!(sp.journal_mode.to_ascii_lowercase(), "wal");
+        assert_eq!(sp.synchronous, 2);
+        assert_eq!(sdb.integrity_check().await.unwrap(), "ok");
+        assert!(!sdb
+            .claim_activation_proof_once("crash-mem".into())
+            .await
+            .unwrap());
+
+        let cp = cdb.pragma_snapshot().await.unwrap();
+        assert_eq!(cp.locking_mode.to_ascii_lowercase(), "exclusive");
+        assert_eq!(cp.journal_mode.to_ascii_lowercase(), "wal");
+        assert_eq!(cp.synchronous, 2);
+        assert_eq!(cdb.integrity_check().await.unwrap(), "ok");
+        assert_eq!(cdb.search_fts("Stalker".into(), 5).await.unwrap().len(), 1);
+
+        assert_no_shm_files(tmp.path());
+    });
+}

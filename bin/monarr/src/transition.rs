@@ -253,6 +253,7 @@ fn is_allowed_transition_secret_key(key: &str) -> bool {
     }
     const BLOCKED_PREFIXES: &[&str] = &[
         "web.", "mcp.", "auth.", "admin.", "system.", "vault.", "ssh.", "tls.", "secret.", "root.",
+        "swarm.",
     ];
     if BLOCKED_PREFIXES.iter().any(|p| low.starts_with(p)) {
         return false;
@@ -6895,10 +6896,17 @@ mod tests {
                 "KNOWN_SECRETS key '{}' must pass validate_secret_key",
                 spec.key
             );
-            if matches!(spec.key, "web.auth_token" | "mcp.auth_token") {
+            if matches!(
+                spec.key,
+                "web.auth_token"
+                    | "mcp.auth_token"
+                    | "swarm.node_ed25519_pkcs8"
+                    | "swarm.capmail_token"
+                    | "swarm.voucher_blinding_seed"
+            ) {
                 assert!(
                     !is_allowed_transition_secret_key(spec.key),
-                    "auth token '{}' must be blocked",
+                    "auth/custody token '{}' must be blocked",
                     spec.key
                 );
             } else {
@@ -7618,7 +7626,7 @@ root_path = "/data/media/feeds"
                     .collect::<Vec<_>>()
             );
             for (id, enabled, state) in &actual_states {
-                if !enabled && *id != ModuleId::Swarm {
+                if !enabled {
                     assert_eq!(*state, ModuleState::Disabled, "module {id:?}");
                 }
             }

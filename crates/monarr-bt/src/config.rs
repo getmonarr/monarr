@@ -214,3 +214,69 @@ impl Default for BtNativeConfig {
         }
     }
 }
+
+impl BtNativeConfig {
+    /// Construct a hardened configuration strictly for an authorized `MonarrSwarm` instance.
+    ///
+    /// Keeps all public discovery (`DHT`, `PEX`, `LSD`, `WebSeeds`, `BEP-42`) and port mapping
+    /// disabled, enforces `AlwaysStrict` private mode, `require_private_torrents = true`,
+    /// `use_default_strict_whitelist = true`, `allow_private_override = false`, and dedicated
+    /// listen address / data directories isolated from external BTN/PTP clients.
+    pub fn for_authorized_swarm(
+        listen_addr: impl Into<String>,
+        download_dir: impl Into<PathBuf>,
+        resume_dir: impl Into<PathBuf>,
+    ) -> Self {
+        Self {
+            listen_addr: listen_addr.into(),
+            download_dir: download_dir.into(),
+            resume_dir: resume_dir.into(),
+            allow_private_override: false,
+            private_tracker_mode: PrivateTrackerMode::AlwaysStrict,
+            enable_dht_public: false,
+            enable_pex_public: false,
+            enable_lsd_public: false,
+            enable_bep42_dht: false,
+            enable_port_mapping: false,
+            enable_webseeds_public: false,
+            approved_private_trackers: Vec::new(),
+            ssrf_mitigation: true,
+            encryption_mode: EncryptionMode::Require,
+            require_private_torrents: true,
+            use_default_strict_whitelist: true,
+            acknowledge_strict_whitelist_override: false,
+            ..Self::default()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn authorized_swarm_config_disables_all_public_discovery_and_locks_strict_whitelist() {
+        let cfg = BtNativeConfig::for_authorized_swarm(
+            "0.0.0.0:17881",
+            "./swarm-data/seeds",
+            "./swarm-data/bt-resume",
+        );
+        assert_eq!(cfg.listen_addr, "0.0.0.0:17881");
+        assert_eq!(cfg.download_dir, PathBuf::from("./swarm-data/seeds"));
+        assert_eq!(cfg.resume_dir, PathBuf::from("./swarm-data/bt-resume"));
+        assert!(!cfg.enable_dht_public);
+        assert!(!cfg.enable_pex_public);
+        assert!(!cfg.enable_lsd_public);
+        assert!(!cfg.enable_bep42_dht);
+        assert!(!cfg.enable_port_mapping);
+        assert!(!cfg.enable_webseeds_public);
+        assert!(!cfg.allow_private_override);
+        assert_eq!(cfg.private_tracker_mode, PrivateTrackerMode::AlwaysStrict);
+        assert!(cfg.require_private_torrents);
+        assert!(cfg.use_default_strict_whitelist);
+        assert!(!cfg.acknowledge_strict_whitelist_override);
+        assert!(cfg.approved_private_trackers.is_empty());
+        assert!(cfg.ssrf_mitigation);
+        assert_eq!(cfg.encryption_mode, EncryptionMode::Require);
+    }
+}

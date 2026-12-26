@@ -2378,14 +2378,22 @@ async fn phase2_module_counts_and_live_http_endpoints_match_profile() {
     let _compiled_count = modules.iter().filter(|m| m.compiled).count();
     #[cfg(feature = "full")]
     assert_eq!(
-        _compiled_count, 26,
-        "full build compiles 26 ModuleIds before Phase 2 registers ModuleId::Swarm"
+        _compiled_count, 27,
+        "full build compiles all 27 ModuleIds including ModuleId::Swarm"
     );
     #[cfg(all(feature = "nas-mediacenter", not(feature = "full")))]
     assert_eq!(
-        _compiled_count, 19,
-        "nas-mediacenter build must compile exactly 19 ModuleIds"
+        _compiled_count, 20,
+        "nas-mediacenter build must compile exactly 20 ModuleIds including ModuleId::Swarm"
     );
+    #[cfg(feature = "swarm")]
+    {
+        assert!(!rt.registry.is_enabled_sync(ModuleId::Swarm));
+        assert!(
+            !cfg.general.data_dir.join("swarm-data").exists(),
+            "modules.swarm = false must leave swarm-data/ uncreated"
+        );
+    }
 
     #[cfg(feature = "web")]
     {

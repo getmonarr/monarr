@@ -768,6 +768,46 @@ impl MonarrRuntime {
             usenet
         };
 
+        #[cfg(feature = "swarm")]
+        let swarm = {
+            let swarm_enabled = !local_secrets && cfg.modules.is_enabled(ModuleId::Swarm);
+            let swarm_cfg = monarr_swarm::SwarmConfig {
+                enabled: swarm_enabled,
+                data_dir: cfg.general.data_dir.join("swarm-data"),
+                ..monarr_swarm::SwarmConfig::default()
+            };
+            let swarm_mod = Arc::new(monarr_swarm::SwarmModule::new(swarm_cfg, events.clone()));
+            registry
+                .register_with_policy(
+                    Arc::clone(&swarm_mod) as Arc<dyn monarr_core::Module>,
+                    swarm_enabled,
+                    restart_policy,
+                )
+                .await;
+            // Strictly lazy when `modules.swarm == false` or `local_secrets`:
+            // `swarm-data/` is never created and `monarr.db` stays untouched.
+            if swarm_enabled {
+                let backend = swarm_mod.ensure_opened().await?;
+                #[cfg(any(
+                    feature = "bt-external",
+                    feature = "usenet",
+                    feature = "crossseed",
+                    feature = "guardian",
+                    feature = "media-library"
+                ))]
+                transfers.register_swarm_backend(backend).await?;
+                #[cfg(not(any(
+                    feature = "bt-external",
+                    feature = "usenet",
+                    feature = "crossseed",
+                    feature = "guardian",
+                    feature = "media-library"
+                )))]
+                let _ = backend;
+            }
+            swarm_mod
+        };
+
         let hmac_secret = db.ensure_vault_sealed_artwork_hmac_secret(&vault).await?;
         let art_max_mb = cfg
             .media
@@ -1775,6 +1815,8 @@ impl MonarrRuntime {
             qbit_tuners: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
             #[cfg(feature = "usenet")]
             usenet,
+            #[cfg(feature = "swarm")]
+            swarm,
             #[cfg(feature = "media-library")]
             media,
             #[cfg(feature = "crossseed")]

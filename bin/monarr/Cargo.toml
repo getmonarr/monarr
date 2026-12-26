@@ -95,7 +95,7 @@ crossseed = ["dep:monarr-crossseed", "dep:monarr-clients"]
 guardian = ["dep:monarr-guardian", "dep:monarr-clients"]
 racer = ["dep:monarr-racer"]
 maker = ["dep:monarr-maker"]
-swarm = ["maker", "dep:monarr-bt", "dep:monarr-capmail"]
+swarm = ["maker", "dep:monarr-bt", "dep:monarr-capmail", "dep:monarr-swarm"]
 transcode = ["dep:monarr-arr", "monarr-arr/tdarr", "dep:monarr-postprocess"]
 integrity = ["dep:monarr-arr", "monarr-arr/checkrr", "dep:monarr-postprocess"]
 collections = ["dep:monarr-arr", "monarr-arr/kometa", "dep:monarr-postprocess"]
@@ -158,6 +158,7 @@ monarr-mediaserver = { workspace = true, optional = true }
 monarr-plex = { workspace = true, optional = true }
 monarr-postprocess = { workspace = true, optional = true, default-features = false }
 monarr-racer = { workspace = true, optional = true }
+monarr-swarm = { workspace = true, optional = true }
 monarr-usenet = { workspace = true, optional = true }
 monarr-web = { workspace = true, optional = true }
 

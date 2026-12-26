@@ -14,6 +14,7 @@ members = [
     "crates/monarr-capmail",
     "crates/monarr-swarm-crypto",
     "crates/monarr-swarm-econ",
+    "crates/monarr-swarm",
     "crates/monarr-clients",
     "crates/monarr-usenet",
     "crates/monarr-scoring",
@@ -68,6 +69,7 @@ monarr-bt = { path = "crates/monarr-bt", default-features = false }
 monarr-capmail = { path = "crates/monarr-capmail" }
 monarr-swarm-crypto = { path = "crates/monarr-swarm-crypto" }
 monarr-swarm-econ = { path = "crates/monarr-swarm-econ" }
+monarr-swarm = { path = "crates/monarr-swarm" }
 monarr-clients = { path = "crates/monarr-clients" }
 monarr-usenet = { path = "crates/monarr-usenet" }
 monarr-scoring = { path = "crates/monarr-scoring" }

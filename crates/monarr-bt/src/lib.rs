@@ -40,10 +40,12 @@ pub mod resume;
 pub mod schedulers;
 pub mod storage_io;
 pub mod swarm;
+pub mod swarm_noise;
 pub mod telemetry;
 pub mod tracker;
 pub mod transport;
 pub mod utp;
+pub mod utp_punch;
 pub mod wire;
 
 /// Compile-time truth indicating whether public-swarm discovery modules (`dht`, `lsd`, `pex`,

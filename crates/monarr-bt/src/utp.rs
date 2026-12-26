@@ -510,6 +510,7 @@ struct UtpInner {
     fin_sent: bool,
     fin_enqueued: bool,
     fin_tx_seq: Option<u16>,
+    fin_tx_acked: bool,
     fin_seq: Option<u16>,
     fin_received: bool,
     closed: bool,
@@ -982,6 +983,7 @@ impl UtpMux {
                 fin_sent: false,
                 fin_enqueued: false,
                 fin_tx_seq: None,
+                fin_tx_acked: false,
                 fin_seq: None,
                 fin_received: false,
                 closed: false,
@@ -1186,6 +1188,7 @@ impl UtpMux {
                     fin_sent: false,
                     fin_enqueued: false,
                     fin_tx_seq: None,
+                    fin_tx_acked: false,
                     fin_seq: None,
                     fin_received: false,
                     closed: false,
@@ -1336,7 +1339,10 @@ impl UtpMux {
                     }
                 }
                 if g.fin_tx_seq.is_some_and(|fs| seq_le(fs, hdr.ack_nr)) {
-                    g.closed = true;
+                    g.fin_tx_acked = true;
+                    if g.fin_received {
+                        g.closed = true;
+                    }
                     if let Some(w) = g.write_waker.take() {
                         w.wake();
                     }
@@ -1487,6 +1493,12 @@ impl UtpMux {
                                     // Out-of-order empty FIN is now contiguous after all prior data.
                                     g.ack_nr = fs;
                                     g.fin_received = true;
+                                }
+                                if g.fin_received && g.fin_tx_acked {
+                                    g.closed = true;
+                                    if let Some(w) = g.write_waker.take() {
+                                        w.wake();
+                                    }
                                 }
                             }
                             if let Some(w) = g.read_waker.take() {
@@ -1815,6 +1827,7 @@ mod tests {
             fin_sent: false,
             fin_enqueued: false,
             fin_tx_seq: None,
+            fin_tx_acked: false,
             fin_seq: None,
             fin_received: false,
             closed: false,
@@ -2358,7 +2371,7 @@ mod tests {
         assert_eq!(fin_hdr.pkt_type, UtpPacketType::Fin);
         assert_eq!(fin_hdr.seq_nr, 20);
 
-        // Peer ACKs seq 20 -> conn transitions to closed.
+        // Peer ACKs seq 20 -> outbound half is ACKed, conn stays open until peer FIN arrives.
         let ack20 = UtpHeader {
             pkt_type: UtpPacketType::State,
             extension: 0,
@@ -2370,8 +2383,74 @@ mod tests {
             ack_nr: 20,
         };
         mux.process_packet(&inner, &ack20, None, &[]).await;
-        assert!(inner.lock().unwrap().closed);
+        {
+            let g = inner.lock().unwrap();
+            assert!(g.fin_tx_acked);
+            assert!(
+                !g.closed,
+                "conn must stay half-open until peer FIN is also received"
+            );
+        }
 
+        // Peer sends FIN (seq 6, ack 20) -> both halves complete, conn closes.
+        let peer_fin = UtpHeader {
+            pkt_type: UtpPacketType::Fin,
+            extension: 0,
+            connection_id: 43,
+            timestamp_us: 3000,
+            timestamp_diff_us: 0,
+            wnd_size: 64 * 1024,
+            seq_nr: 6,
+            ack_nr: 20,
+        };
+        mux.process_packet(&inner, &peer_fin, None, &[]).await;
+        {
+            let g = inner.lock().unwrap();
+            assert!(g.fin_received);
+            assert!(g.closed);
+        }
+
+        cancel.cancel();
+    }
+
+    #[tokio::test]
+    async fn utp_half_close_write_drop_preserves_inbound_reads() {
+        let cancel = CancellationToken::new();
+        let (_srv_mux, mut accept_rx, srv_addr) =
+            UtpMux::bind("127.0.0.1:0".parse().unwrap(), 32, cancel.clone())
+                .await
+                .unwrap();
+        let (cli_mux, _, _) = UtpMux::bind("127.0.0.1:0".parse().unwrap(), 32, cancel.clone())
+            .await
+            .unwrap();
+
+        let cli = cli_mux
+            .connect(srv_addr, Duration::from_secs(2))
+            .await
+            .unwrap();
+        let srv = accept_rx.recv().await.unwrap();
+        let (mut ar, mut aw) = cli.into_split();
+        let (_br, mut bw) = srv.into_split();
+
+        // Explicitly close outbound write half and let peer ACK our FIN before peer writes 16 KiB.
+        aw.shutdown().await.unwrap();
+        drop(aw);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let payload: Vec<u8> = (0..16_384).map(|i| ((i * 13) % 251) as u8).collect();
+        let expected = payload.clone();
+        let writer = tokio::spawn(async move {
+            bw.write_all(&payload).await.unwrap();
+            bw.flush().await.unwrap();
+            bw.shutdown().await.unwrap();
+        });
+
+        let mut got = vec![0u8; expected.len()];
+        ar.read_exact(&mut got).await.unwrap();
+        assert_eq!(got, expected);
+        let mut eof_buf = [0u8; 1];
+        assert_eq!(ar.read(&mut eof_buf).await.unwrap(), 0);
+        writer.await.unwrap();
         cancel.cancel();
     }
 }

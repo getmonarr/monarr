@@ -10,6 +10,18 @@ pub use monarr_core::{
     IMMUTABLE_BTN_TRACKER_DOMAINS, STRICT_WHITELIST_TRACKER_DOMAINS,
 };
 
+/// Authorization mode binding a torrent policy to standard BitTorrent vs `MonarrSwarm`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SwarmMode {
+    /// Standard BitTorrent swarm policy (public or BEP-27 private).
+    #[default]
+    Standard,
+    /// Authenticated Monarr Mycelium (`MonarrSwarm`) private swarm bound to `swarm_id`.
+    /// BTN/PTP and all strict-whitelist tracker domains are immutably refused.
+    AuthorizedPrivate { swarm_id: [u8; 32] },
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SwarmPolicy {
     pub is_private: bool,
@@ -20,6 +32,8 @@ pub struct SwarmPolicy {
     pub metadata_exchange_enabled: bool,
     pub webseed_enabled: bool,
     pub allow_fallback_trackers: bool,
+    #[serde(default)]
+    pub mode: SwarmMode,
 }
 
 impl SwarmPolicy {
@@ -30,6 +44,60 @@ impl SwarmPolicy {
             cfg,
             cfg.private_tracker_mode == PrivateTrackerMode::AlwaysStrict,
         )
+    }
+
+    /// Construct a locked-down policy bound to an authorized `MonarrSwarm`.
+    pub const fn authorized_private(swarm_id: [u8; 32]) -> Self {
+        Self {
+            is_private: true,
+            dht_enabled: false,
+            pex_enabled: false,
+            lsd_enabled: false,
+            bep10_enabled: false,
+            metadata_exchange_enabled: false,
+            webseed_enabled: false,
+            allow_fallback_trackers: false,
+            mode: SwarmMode::AuthorizedPrivate { swarm_id },
+        }
+    }
+
+    /// Derive a fail-closed `AuthorizedPrivate` policy for `MonarrSwarm`.
+    ///
+    /// Dual-enforces BTN/PTP (`broadcasthe.net`, `landof.tv`, `passthepopcorn.me`) and all
+    /// strict-whitelist tracker refusal regardless of config overrides, requires BEP-27
+    /// `private=1`, rejects zero `swarm_id`, and hard-disables all public discovery flags.
+    pub fn derive_authorized_private(
+        meta: &TorrentMetainfo,
+        swarm_id: [u8; 32],
+        cfg: &BtNativeConfig,
+    ) -> Result<Self> {
+        check_authorized_private_torrent(meta, &swarm_id)?;
+        for raw_url in meta.all_announce_urls() {
+            let host = parse_normalized_tracker_host(&raw_url)?;
+            for blocked in &cfg.blocked_trackers {
+                if host_matches_domain(&host, blocked) {
+                    return Err(MonarrError::Policy(format!(
+                        "AuthorizedPrivate swarm refused blocked tracker domain '{host}'"
+                    )));
+                }
+            }
+        }
+        Ok(Self::authorized_private(swarm_id))
+    }
+
+    /// Derive policy for an explicit [`SwarmMode`].
+    pub fn derive_for_mode(
+        meta: &TorrentMetainfo,
+        mode: SwarmMode,
+        cfg: &BtNativeConfig,
+        strict_mode: bool,
+    ) -> Result<Self> {
+        match mode {
+            SwarmMode::Standard => Ok(Self::derive_with_strict(meta, cfg, strict_mode)),
+            SwarmMode::AuthorizedPrivate { swarm_id } => {
+                Self::derive_authorized_private(meta, swarm_id, cfg)
+            }
+        }
     }
 
     /// Derive swarm capabilities honoring BEP-27 (`private=1`), strict-whitelist domains,
@@ -53,6 +121,7 @@ impl SwarmPolicy {
                 metadata_exchange_enabled: false,
                 webseed_enabled: false,
                 allow_fallback_trackers: false,
+                mode: SwarmMode::Standard,
             }
         } else if strict_mode || !crate::PUBLIC_DISCOVERY_COMPILED {
             if !crate::PUBLIC_DISCOVERY_COMPILED
@@ -75,6 +144,7 @@ impl SwarmPolicy {
                 metadata_exchange_enabled: false,
                 webseed_enabled: false,
                 allow_fallback_trackers: true,
+                mode: SwarmMode::Standard,
             }
         } else {
             let metadata_exchange_enabled = true;
@@ -87,9 +157,51 @@ impl SwarmPolicy {
                 metadata_exchange_enabled,
                 webseed_enabled: cfg.enable_webseeds_public && !meta.url_list.is_empty(),
                 allow_fallback_trackers: true,
+                mode: SwarmMode::Standard,
             }
         }
     }
+}
+
+/// Dual-enforced immutable tracker URL check for `AuthorizedPrivate` / `MonarrSwarm` torrents.
+///
+/// Refuses zero `swarm_id`, unparseable URLs, immutable BTN domains (`broadcasthe.net`,
+/// `landof.tv`), and ALL strict-whitelist tracker domains (`passthepopcorn.me`, etc.) with zero
+/// override or approval exemption.
+pub fn check_authorized_private_url(raw_url: &str, swarm_id: &[u8; 32]) -> Result<()> {
+    if swarm_id.iter().all(|&b| b == 0) {
+        return Err(MonarrError::Policy(
+            "AuthorizedPrivate swarm requires non-zero swarm_id".into(),
+        ));
+    }
+    let normalized_host = parse_normalized_tracker_host(raw_url)?;
+    if is_immutable_btn_tracker_domain(&normalized_host)
+        || is_strict_whitelist_tracker_domain(&normalized_host)
+    {
+        return Err(MonarrError::Policy(format!(
+            "AuthorizedPrivate / MonarrSwarm immutably refused external tracker domain '{normalized_host}'"
+        )));
+    }
+    Ok(())
+}
+
+/// Dual-enforced immutable torrent admission check for `AuthorizedPrivate` / `MonarrSwarm`.
+pub fn check_authorized_private_torrent(meta: &TorrentMetainfo, swarm_id: &[u8; 32]) -> Result<()> {
+    if swarm_id.iter().all(|&b| b == 0) {
+        return Err(MonarrError::Policy(
+            "AuthorizedPrivate swarm requires non-zero swarm_id".into(),
+        ));
+    }
+    if !meta.is_private {
+        return Err(MonarrError::Policy(format!(
+            "AuthorizedPrivate / MonarrSwarm refused non-private torrent '{}' ({})",
+            meta.name, meta.info_hash_v1_hex
+        )));
+    }
+    for raw_url in meta.all_announce_urls() {
+        check_authorized_private_url(&raw_url, swarm_id)?;
+    }
+    Ok(())
 }
 
 /// Returns `true` if any announce URL belongs to a strict-whitelist private tracker domain.
@@ -160,14 +272,107 @@ pub fn check_public_discovery_quarantine(meta: &TorrentMetainfo) -> Result<()> {
     Ok(())
 }
 
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn decode_percent_host_component(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = hex_nibble(bytes[i + 1])?;
+            let lo = hex_nibble(bytes[i + 2])?;
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
 fn parse_normalized_tracker_host(raw_url: &str) -> Result<String> {
     let trimmed = raw_url.trim();
-    let parsed = url::Url::parse(trimmed).map_err(|e| {
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(MonarrError::Policy(format!(
+            "rejected malformed tracker URL '{}'",
+            monarr_core::redact_url_secrets(trimmed)
+        )));
+    }
+    // Parse manually before URL normalization because WHATWG url::Url skips percent-decoding,
+    // IDNA, and IPv4 canonicalization on non-special schemes such as `monarr-swarm+https://`.
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
+        return Err(MonarrError::Policy(format!(
+            "rejected unparseable tracker URL '{}': missing '://'",
+            monarr_core::redact_url_secrets(trimmed)
+        )));
+    };
+    let scheme_bytes = scheme.as_bytes();
+    if scheme_bytes.is_empty()
+        || !scheme_bytes[0].is_ascii_alphabetic()
+        || !scheme_bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    {
+        return Err(MonarrError::Policy(format!(
+            "rejected tracker URL '{}' with invalid scheme",
+            monarr_core::redact_url_secrets(trimmed)
+        )));
+    }
+    let authority = rest.split(['/', '\\', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or(authority).trim();
+    if host_port.is_empty() {
+        return Err(MonarrError::Policy(format!(
+            "rejected tracker URL '{}' missing host",
+            monarr_core::redact_url_secrets(trimmed)
+        )));
+    }
+    let decoded = if host_port.contains('%') {
+        decode_percent_host_component(host_port).ok_or_else(|| {
+            MonarrError::Policy(format!(
+                "rejected tracker URL '{}' with invalid percent-encoding in host",
+                monarr_core::redact_url_secrets(trimmed)
+            ))
+        })?
+    } else {
+        host_port.to_string()
+    };
+    if decoded.chars().any(|c| {
+        c.is_control() || c.is_whitespace() || matches!(c, '%' | '/' | '\\' | '?' | '#' | '@')
+    }) {
+        return Err(MonarrError::Policy(format!(
+            "rejected tracker URL '{}' with forbidden decoded host character",
+            monarr_core::redact_url_secrets(trimmed)
+        )));
+    }
+    let parsed = url::Url::parse(&format!("http://{decoded}/")).map_err(|e| {
         MonarrError::Policy(format!(
             "rejected unparseable tracker URL '{}': {e}",
             monarr_core::redact_url_secrets(trimmed)
         ))
     })?;
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.path() != "/"
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err(MonarrError::Policy(format!(
+            "rejected tracker URL '{}' with ambiguous authority",
+            monarr_core::redact_url_secrets(trimmed)
+        )));
+    }
     let host = parsed.host_str().ok_or_else(|| {
         MonarrError::Policy(format!(
             "rejected tracker URL '{}' missing host",
@@ -175,9 +380,9 @@ fn parse_normalized_tracker_host(raw_url: &str) -> Result<String> {
         ))
     })?;
     let normalized_host = host.trim().trim_end_matches('.').to_ascii_lowercase();
-    if normalized_host.is_empty() {
+    if normalized_host.is_empty() || normalized_host.contains('%') {
         return Err(MonarrError::Policy(format!(
-            "rejected tracker URL '{}' with empty host",
+            "rejected tracker URL '{}' with empty or encoded host",
             monarr_core::redact_url_secrets(trimmed)
         )));
     }
@@ -914,5 +1119,108 @@ mod tests {
             check_tracker_url_policy("https://passthepopcorn.me/announce", &cfg),
             Err(MonarrError::Policy(_))
         ));
+    }
+
+    #[test]
+    fn authorized_private_immutably_refuses_btn_ptp_and_strict_whitelist_domains() {
+        let swarm_id = [0x7Au8; 32];
+        // Even with every possible config override enabled, AuthorizedPrivate MUST refuse BTN/PTP.
+        let permissive_cfg = BtNativeConfig {
+            use_default_strict_whitelist: false,
+            acknowledge_strict_whitelist_override: true,
+            approved_private_trackers: vec![
+                "broadcasthe.net".into(),
+                "landof.tv".into(),
+                "passthepopcorn.me".into(),
+            ],
+            enable_dht_public: true,
+            enable_pex_public: true,
+            enable_lsd_public: true,
+            enable_webseeds_public: true,
+            ..Default::default()
+        };
+
+        for forbidden_url in [
+            "https://broadcasthe.net/announce",
+            "https://tracker.broadcasthe.net./announce",
+            "https://landof.tv/passkey/announce",
+            "udp://sub.landof.tv.:1337/announce",
+            "https://passthepopcorn.me/announce",
+            "https://please.passthepopcorn.me./xyz/announce",
+            "monarr-swarm+https://broadcasthe.net/announce",
+            "monarr-swarm+https://landof.tv/announce",
+            "monarr-swarm+https://passthepopcorn.me/announce",
+            // Percent-encoded, uppercase, trailing-dot, userinfo, and double-encoded variants
+            // on non-special `monarr-swarm+https://` scheme must all fail closed.
+            "monarr-swarm+https://tracker.broadcasthe%2enet/announce",
+            "monarr-swarm+https://TRACKER.BROADCASTHE%2ENET.:8443/announce",
+            "monarr-swarm+https://user:pass@landof%2etv./announce",
+            "monarr-swarm+https://please.passthepopcorn%2EME./xyz/announce",
+            "monarr-swarm+https://tracker.broadcasthe%252enet/announce",
+            "monarr-swarm+https://tracker.landof%252etv/announce",
+            "monarr-swarm+https://passthepopcorn%252eme/announce",
+            "monarr-swarm+https://tracker.broadcasthe%2enet%2fevil/announce",
+            "monarr-swarm+https://tracker.landof%2etv%5cevil/announce",
+            "monarr-swarm+https://tracker.passthepopcorn%2eme%40evil.example/announce",
+            "monarr-swarm+https://bad%ZZ.example/announce",
+            "monarr-swarm+https://bad%2.example/announce",
+            "monarr-swarm+https://tracker.broadcasthe.net\\@evil.example/announce",
+            "monarr-swarm+https://tracker.broadcasthe%2enet?x=1",
+        ] {
+            assert!(
+                matches!(
+                    check_authorized_private_url(forbidden_url, &swarm_id),
+                    Err(MonarrError::Policy(_))
+                ),
+                "expected Policy error for '{forbidden_url}'"
+            );
+            assert!(
+                matches!(
+                    check_strict_whitelist_url(forbidden_url, &[]),
+                    Err(MonarrError::Policy(_))
+                ),
+                "check_strict_whitelist_url must block '{forbidden_url}'"
+            );
+            let mut meta = sample_torrent(1);
+            meta.announce = Some(forbidden_url.into());
+            meta.announce_list = vec![vec![forbidden_url.into()]];
+            assert!(
+                matches!(
+                    SwarmPolicy::derive_for_mode(
+                        &meta,
+                        SwarmMode::AuthorizedPrivate { swarm_id },
+                        &permissive_cfg,
+                        false,
+                    ),
+                    Err(MonarrError::Policy(_))
+                ),
+                "derive_for_mode must reject '{forbidden_url}'"
+            );
+        }
+
+        // Reject zero swarm_id and non-private torrents.
+        let mut ok_meta = sample_torrent(1);
+        ok_meta.announce = Some("monarr-swarm+https://mirror.mycelium.example/announce".into());
+        ok_meta.announce_list = vec![];
+        assert!(
+            SwarmPolicy::derive_authorized_private(&ok_meta, [0u8; 32], &permissive_cfg).is_err()
+        );
+
+        let pub_meta = sample_torrent(0);
+        assert!(
+            SwarmPolicy::derive_authorized_private(&pub_meta, swarm_id, &permissive_cfg).is_err()
+        );
+
+        let pol = SwarmPolicy::derive_authorized_private(&ok_meta, swarm_id, &permissive_cfg)
+            .expect("valid private non-BTN/PTP swarm torrent must pass");
+        assert!(pol.is_private);
+        assert!(!pol.dht_enabled);
+        assert!(!pol.pex_enabled);
+        assert!(!pol.lsd_enabled);
+        assert!(!pol.bep10_enabled);
+        assert!(!pol.metadata_exchange_enabled);
+        assert!(!pol.webseed_enabled);
+        assert!(!pol.allow_fallback_trackers);
+        assert_eq!(pol.mode, SwarmMode::AuthorizedPrivate { swarm_id });
     }
 }

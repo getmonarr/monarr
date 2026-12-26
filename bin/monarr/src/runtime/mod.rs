@@ -668,6 +668,8 @@ pub struct MonarrRuntime {
     >,
     #[cfg(feature = "usenet")]
     usenet: Arc<usenet::UsenetModule>,
+    #[cfg(feature = "swarm")]
+    pub swarm: Arc<monarr_swarm::SwarmModule>,
     #[cfg(feature = "media-library")]
     pub media: Arc<MediaManager>,
     #[cfg(feature = "crossseed")]

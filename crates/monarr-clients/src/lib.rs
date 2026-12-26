@@ -218,11 +218,11 @@ fn extract_tracker_host(raw: &str) -> Option<String> {
         {
             return None;
         }
-        rest.split(['/', '?', '#']).next().unwrap_or("")
+        rest.split(['/', '\\', '?', '#']).next().unwrap_or("")
     } else {
         let without_scheme_prefix = trimmed.strip_prefix("//").unwrap_or(trimmed);
         let host_part = without_scheme_prefix
-            .split(['/', '?', '#'])
+            .split(['/', '\\', '?', '#'])
             .next()
             .unwrap_or("")
             .trim();
@@ -240,7 +240,7 @@ fn extract_tracker_host(raw: &str) -> Option<String> {
         host_part
     };
     let host_port = authority.rsplit('@').next().unwrap_or(authority).trim();
-    if host_port.is_empty() {
+    if host_port.is_empty() || host_port.contains('\\') {
         return None;
     }
     let decoded = if host_port.contains('%') {
@@ -248,10 +248,21 @@ fn extract_tracker_host(raw: &str) -> Option<String> {
     } else {
         host_port.to_string()
     };
-    if decoded.contains('%') || decoded.chars().any(|c| c.is_control() || c.is_whitespace()) {
+    if decoded.contains('%')
+        || decoded.contains('\\')
+        || decoded.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
         return None;
     }
     let parsed = url::Url::parse(&format!("http://{decoded}/")).ok()?;
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.path() != "/"
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return None;
+    }
     let norm = parsed
         .host_str()?
         .trim()
@@ -335,6 +346,45 @@ fn push_unique_strict_domain(out: &mut Vec<String>, host: String) {
     }
 }
 
+const SWARM_MANIFEST_SCHEME: &str = "monarr-swarm+https://";
+const SWARM_INFO_SOURCE_PREFIX: &str = "MONARR-SWARM:";
+
+fn is_swarm_manifest_uri(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    trimmed.len() >= SWARM_MANIFEST_SCHEME.len()
+        && trimmed[..SWARM_MANIFEST_SCHEME.len()].eq_ignore_ascii_case(SWARM_MANIFEST_SCHEME)
+}
+
+fn is_swarm_request(req: &AddTransferRequest) -> bool {
+    if req
+        .tracker_hint
+        .as_deref()
+        .is_some_and(is_swarm_manifest_uri)
+    {
+        return true;
+    }
+    match &req.source {
+        TransferSource::Magnet(uri) => {
+            if is_swarm_manifest_uri(uri) {
+                return true;
+            }
+            url::Url::parse(uri.trim()).is_ok_and(|parsed| {
+                parsed
+                    .query_pairs()
+                    .any(|(k, v)| k.eq_ignore_ascii_case("tr") && is_swarm_manifest_uri(&v))
+            })
+        }
+        TransferSource::TorrentBytes(raw) => TorrentMetainfo::from_bytes(raw).is_ok_and(|meta| {
+            meta.is_private
+                && meta
+                    .source
+                    .as_deref()
+                    .is_some_and(|s| s.starts_with(SWARM_INFO_SOURCE_PREFIX))
+        }),
+        TransferSource::NzbBytes(_) => false,
+    }
+}
+
 fn strict_whitelist_domains_for_request(
     req: &AddTransferRequest,
     parsed_meta: Option<&TorrentMetainfo>,
@@ -359,7 +409,13 @@ fn strict_whitelist_domains_for_request(
         }
     }
     if let TransferSource::Magnet(uri) = &req.source {
-        if let Ok(parsed_magnet) = url::Url::parse(uri.trim()) {
+        let trimmed = uri.trim();
+        if is_swarm_manifest_uri(trimmed) {
+            if let Some(host) = extract_tracker_host(trimmed) {
+                push_unique_strict_domain(&mut domains, host);
+            }
+        }
+        if let Ok(parsed_magnet) = url::Url::parse(trimmed) {
             for (k, v) in parsed_magnet.query_pairs() {
                 if !k.eq_ignore_ascii_case("tr") {
                     continue;
@@ -5744,11 +5800,18 @@ impl TransferRouter {
         if key.is_empty() {
             return Ok(());
         }
-        if kind == TransferBackendKind::Usenet
-            && extract_tracker_host(&key).is_some_and(|h| is_strict_whitelist_tracker_domain(&h))
+        if matches!(
+            kind,
+            TransferBackendKind::Usenet | TransferBackendKind::MonarrSwarm
+        ) && extract_tracker_host(&key).is_some_and(|h| is_strict_whitelist_tracker_domain(&h))
         {
             return Err(MonarrError::Policy(format!(
-                "refusing to route BitTorrent tracker domain '{key}' to Usenet backend"
+                "refusing to route BitTorrent tracker domain '{key}' to {kind} backend"
+            )));
+        }
+        if kind != TransferBackendKind::MonarrSwarm && is_swarm_manifest_uri(&key) {
+            return Err(MonarrError::Policy(format!(
+                "refusing to route MonarrSwarm manifest '{key}' to {kind} backend"
             )));
         }
         let mut cfg = self.cfg.write().unwrap_or_else(|e| e.into_inner());
@@ -6030,12 +6093,16 @@ impl TransferRouter {
             });
         }
 
-        // Also include all non-qBit BT backends (Transmission instances, whether registered via
+        // Also include all non-qBit external BT backends (Transmission instances, whether registered via
         // `replace_transmission_instances`, `register_transmission_backend`, or `register_backend`).
+        // MonarrSwarm is strictly quarantined from BTN/PTP fleet egress pools (Wall 2).
         for b in &all_backends {
-            if b.kind() == TransferBackendKind::Usenet
-                || b.kind() == TransferBackendKind::Qbittorrent
-                || !self.is_backend_enabled(b.kind())
+            if matches!(
+                b.kind(),
+                TransferBackendKind::Usenet
+                    | TransferBackendKind::MonarrSwarm
+                    | TransferBackendKind::Qbittorrent
+            ) || !self.is_backend_enabled(b.kind())
             {
                 continue;
             }
@@ -6455,6 +6522,17 @@ impl TransferRouter {
         *self.version_cache.write().await = None;
     }
 
+    pub async fn register_swarm_backend(&self, backend: Arc<dyn TransferBackend>) -> Result<()> {
+        if backend.kind() != TransferBackendKind::MonarrSwarm {
+            return Err(MonarrError::Policy(format!(
+                "expected MonarrSwarm backend, got {}",
+                backend.kind()
+            )));
+        }
+        self.register_backend(backend).await;
+        Ok(())
+    }
+
     pub async fn register_backend(&self, backend: Arc<dyn TransferBackend>) {
         {
             let mut guard = self.backends.write().await;
@@ -6611,6 +6689,9 @@ impl TransferRouter {
         if matches!(req.source, TransferSource::NzbBytes(_)) {
             return (TransferBackendKind::Usenet, true);
         }
+        if is_swarm_request(req) {
+            return (TransferBackendKind::MonarrSwarm, true);
+        }
         if let Some(pref) = req.preferred_backend {
             return (pref, true);
         }
@@ -6737,6 +6818,12 @@ impl TransferRouter {
             )));
         }
 
+        if is_swarm_request(req) && chosen_kind != TransferBackendKind::MonarrSwarm {
+            return Err(MonarrError::Policy(format!(
+                "MonarrSwarm manifest/torrent cannot route to '{chosen_kind}' backend '{target_name}'"
+            )));
+        }
+
         if !self.is_backend_enabled(chosen_kind) {
             return Err(MonarrError::ModuleDisabled(
                 Self::module_id_for_backend_kind(chosen_kind),
@@ -6768,7 +6855,10 @@ impl TransferRouter {
             return Ok(());
         };
         for existing_backend in guard.iter().filter(|b| {
-            b.kind() != TransferBackendKind::Usenet && self.is_backend_enabled(b.kind())
+            !matches!(
+                b.kind(),
+                TransferBackendKind::Usenet | TransferBackendKind::MonarrSwarm
+            ) && self.is_backend_enabled(b.kind())
         }) {
             // Query live uncached `removal_inventory(false)` rather than `get_transfer`
             // so a <=300s stale `last_known_transfers` cache or unreachable sibling
@@ -7027,6 +7117,15 @@ impl TransferRouter {
             return self.usenet_backend(req).await;
         }
         let strict_domain = Self::is_strict_whitelist_request(req);
+        let swarm_req = is_swarm_request(req);
+        // Wall 1: never permit mixing MonarrSwarm manifests/torrents with BTN/PTP strict domains.
+        if (swarm_req || target_kind == TransferBackendKind::MonarrSwarm) && strict_domain.is_some()
+        {
+            let domain = strict_domain.unwrap_or_default();
+            return Err(MonarrError::Policy(format!(
+                "strict-whitelist tracker '{domain}' is immutably blocked from MonarrSwarm; route strictly to qBittorrent/Transmission"
+            )));
+        }
         let info_hash = Self::extract_info_hash_from_request(req);
 
         let guard = self.backends.read().await;
@@ -7089,7 +7188,10 @@ impl TransferRouter {
                 .or_else(|| {
                     guard.iter().find(|b| {
                         self.is_backend_enabled(b.kind())
-                            && b.kind() != TransferBackendKind::Usenet
+                            && !matches!(
+                                b.kind(),
+                                TransferBackendKind::Usenet | TransferBackendKind::MonarrSwarm
+                            )
                             && (strict_domain.is_none()
                                 || matches!(
                                     b.kind(),
@@ -7138,6 +7240,14 @@ impl TransferRouter {
                 "torrent cannot use a Usenet backend".into(),
             ));
         }
+        if backend.kind() == TransferBackendKind::MonarrSwarm {
+            if strict_domain.is_some() {
+                return Err(MonarrError::Policy(
+                    "strict-whitelist tracker is immutably blocked from MonarrSwarm".into(),
+                ));
+            }
+            return Ok(backend);
+        }
         self.ensure_strict_tracker_egress_budget(req, backend.kind(), backend.instance_id())
             .await?;
         // Enforce P0 same-IP cross-client infohash deduplication across ALL active backends.
@@ -7152,7 +7262,9 @@ impl TransferRouter {
         req: &AddTransferRequest,
     ) -> Result<Arc<dyn TransferBackend>> {
         let backend = self.probe_route(req).await?;
-        if !matches!(req.source, TransferSource::NzbBytes(_)) {
+        if !matches!(req.source, TransferSource::NzbBytes(_))
+            && backend.kind() != TransferBackendKind::MonarrSwarm
+        {
             validate_strict_private_request_and_metadata(req, None)?;
             self.ensure_strict_tracker_egress_budget(req, backend.kind(), backend.instance_id())
                 .await?;
@@ -7732,9 +7844,12 @@ impl Module for ExternalClientsModule {
                         }
                     }
 
-                    // Usenet has its own polling lifecycle even when BT sync is disabled.
+                    // Usenet and MonarrSwarm have their own lifecycles even when BT sync is disabled.
                     for backend in self.router.active_backends().await {
-                        if backend.kind() == TransferBackendKind::Usenet {
+                        if matches!(
+                            backend.kind(),
+                            TransferBackendKind::Usenet | TransferBackendKind::MonarrSwarm
+                        ) {
                             continue;
                         }
                         if backend.kind() == TransferBackendKind::Qbittorrent
@@ -15562,5 +15677,172 @@ mod tests {
         assert_eq!(st_after.last_external_address_v6, None);
 
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn transfer_router_enforces_monarr_swarm_four_walls() {
+        struct MockBackend {
+            kind: TransferBackendKind,
+            name: &'static str,
+        }
+
+        #[async_trait]
+        impl TransferBackend for MockBackend {
+            fn kind(&self) -> TransferBackendKind {
+                self.kind
+            }
+            fn name(&self) -> &str {
+                self.name
+            }
+            async fn list_transfers(&self) -> Result<Vec<TransferInfo>> {
+                Ok(Vec::new())
+            }
+            async fn get_transfer(&self, _hash: &str) -> Result<Option<TransferInfo>> {
+                Ok(None)
+            }
+            async fn add_transfer(&self, req: AddTransferRequest) -> Result<TransferInfo> {
+                Ok(TransferInfo {
+                    id: "0123456789abcdef0123456789abcdef01234567".into(),
+                    info_hash: "0123456789abcdef0123456789abcdef01234567".into(),
+                    name: format!("mock-{}", self.name),
+                    backend: self.kind,
+                    instance_id: self.name.into(),
+                    state: TransferState::Queued,
+                    save_path: PathBuf::from("/tmp"),
+                    tracker_domain: req.tracker_hint,
+                    category: req.category,
+                    tags: req.tags,
+                    added_at: Utc::now(),
+                    ..TransferInfo::default()
+                })
+            }
+            async fn control_transfer(
+                &self,
+                _hash: &str,
+                _action: TransferAction,
+                _delete_policy: DeletePolicy,
+            ) -> Result<()> {
+                Ok(())
+            }
+            async fn health_check(&self) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let router = TransferRouter::new(ExternalClientsConfig {
+            default_backend: TransferBackendKind::Qbittorrent,
+            ..Default::default()
+        });
+        router
+            .register_swarm_backend(Arc::new(MockBackend {
+                kind: TransferBackendKind::MonarrSwarm,
+                name: "monarr_swarm",
+            }))
+            .await
+            .unwrap();
+        router
+            .register_backend(Arc::new(MockBackend {
+                kind: TransferBackendKind::Qbittorrent,
+                name: "qbit-main",
+            }))
+            .await;
+
+        // Wall 1: tracker routes reject BTN/PTP -> MonarrSwarm and swarm URI -> qBittorrent.
+        for bad_domain in ["broadcasthe.net", "landof.tv", "passthepopcorn.me"] {
+            assert!(
+                router
+                    .try_set_tracker_route(bad_domain.into(), TransferBackendKind::MonarrSwarm)
+                    .is_err(),
+                "must block {bad_domain} -> MonarrSwarm"
+            );
+        }
+        assert!(router
+            .try_set_tracker_route(
+                "monarr-swarm+https://mirror.example/m/1".into(),
+                TransferBackendKind::Qbittorrent
+            )
+            .is_err());
+
+        // Wall 1: manifest URIs route strictly to MonarrSwarm and cannot mix with BTN/PTP.
+        let swarm_req = AddTransferRequest::from_source(TransferSource::Magnet(
+            "monarr-swarm+https://mirror.example/m/abc".into(),
+        ));
+        assert_eq!(
+            router.select_backend_kind(&swarm_req),
+            TransferBackendKind::MonarrSwarm
+        );
+        let picked = router.probe_route(&swarm_req).await.unwrap();
+        assert_eq!(picked.kind(), TransferBackendKind::MonarrSwarm);
+
+        let mut mix_btn = swarm_req.clone();
+        mix_btn.tracker_hint = Some("https://tracker.broadcasthe.net/announce".into());
+        assert!(router.probe_route(&mix_btn).await.is_err());
+
+        for bad_manifest in [
+            "monarr-swarm+https://tracker.broadcasthe.net/m/1",
+            "monarr-swarm+https://tracker.broadcasthe%2enet/m/1",
+            "monarr-swarm+https://tracker.broadcasthe.net\\@evil.example/m/1",
+            "monarr-swarm+https://LANDOF%2eTV./m/1",
+            "monarr-swarm+https://please.passthepopcorn.me/m/1",
+            "monarr-swarm+https://please.passthepopcorn%2eme/m/1",
+        ] {
+            let req = AddTransferRequest::from_source(TransferSource::Magnet(bad_manifest.into()));
+            assert!(
+                router.probe_route(&req).await.is_err(),
+                "must block manifest '{bad_manifest}'"
+            );
+            let mut named = req;
+            named.preferred_backend_name = Some("monarr_swarm".into());
+            assert!(
+                router.probe_route(&named).await.is_err(),
+                "must block named manifest '{bad_manifest}'"
+            );
+        }
+
+        let mut force_qbit = swarm_req.clone();
+        force_qbit.preferred_backend_name = Some("qbit-main".into());
+        assert!(router.probe_route(&force_qbit).await.is_err());
+
+        // Wall 1: explicit MonarrSwarm route refuses BTN/PTP/strict trackers.
+        for bad_hint in [
+            "https://tracker.broadcasthe.net/announce",
+            "https://landof.tv/announce",
+            "https://please.passthepopcorn.me/announce",
+        ] {
+            let mut req = AddTransferRequest::from_source(TransferSource::Magnet(
+                "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567".into(),
+            ));
+            req.preferred_backend = Some(TransferBackendKind::MonarrSwarm);
+            req.tracker_hint = Some(bad_hint.into());
+            assert!(router.probe_route(&req).await.is_err());
+        }
+
+        // Wall 2: audit_fleet_egress_ips ignores MonarrSwarm completely.
+        let audit = router.audit_fleet_egress_ips().await;
+        assert!(
+            audit
+                .per_instance
+                .iter()
+                .all(|e| !e.instance_id.eq_ignore_ascii_case("monarr_swarm")),
+            "MonarrSwarm must be excluded from BTN/PTP egress audit: {:?}",
+            audit.per_instance
+        );
+
+        // Ordinary torrents never fall back onto MonarrSwarm when qBittorrent is absent.
+        let swarm_only = TransferRouter::new(ExternalClientsConfig {
+            default_backend: TransferBackendKind::Qbittorrent,
+            ..Default::default()
+        });
+        swarm_only
+            .register_swarm_backend(Arc::new(MockBackend {
+                kind: TransferBackendKind::MonarrSwarm,
+                name: "monarr_swarm",
+            }))
+            .await
+            .unwrap();
+        let plain_mag = AddTransferRequest::from_source(TransferSource::Magnet(
+            "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567".into(),
+        ));
+        assert!(swarm_only.probe_route(&plain_mag).await.is_err());
     }
 }

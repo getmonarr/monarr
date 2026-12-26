@@ -1531,6 +1531,7 @@ dependencies = [
  "monarr-racer",
  "monarr-scoring",
  "monarr-storage",
+ "monarr-swarm",
  "monarr-transition",
  "monarr-usenet",
  "monarr-web",
@@ -1622,6 +1623,8 @@ version = "0.1.3"
 dependencies = [
  "async-trait",
  "axum",
+ "base64 0.23.1",
+ "blake3",
  "bytes",
  "chrono",
  "hex",
@@ -1630,10 +1633,12 @@ dependencies = [
  "monarr-kernel",
  "monarr-metainfo",
  "monarr-storage",
+ "monarr-swarm-crypto",
  "percent-encoding",
  "rand 0.10.5",
  "reflink-copy",
  "reqwest",
+ "ring",
  "rusqlite",
  "rustix",
  "rustls",
@@ -2141,6 +2146,43 @@ dependencies = [
  "url",
  "uuid",
  "walkdir",
+]
+
+[[package]]
+name = "monarr-swarm"
+version = "0.1.3"
+dependencies = [
+ "async-trait",
+ "axum",
+ "base64 0.23.1",
+ "blake3",
+ "chrono",
+ "hex",
+ "monarr-bt",
+ "monarr-capmail",
+ "monarr-core",
+ "monarr-db",
+ "monarr-kernel",
+ "monarr-metainfo",
+ "monarr-storage",
+ "monarr-swarm-crypto",
+ "monarr-swarm-econ",
+ "rand 0.10.5",
+ "reqwest",
+ "ring",
+ "rusqlite",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "url",
+ "uuid",
+ "zeroize",
 ]
 
 [[package]]
