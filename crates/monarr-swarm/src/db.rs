@@ -1190,6 +1190,17 @@ impl SwarmDb {
             })
             .await
     }
+
+    /// Crate-internal access to the dedicated single-writer `swarm.db` actor
+    /// so `ingest.rs`, `requests.rs`, and `flagging.rs` reuse the same `EXCLUSIVE`
+    /// connection without reopening the file.
+    pub(crate) async fn call_conn<T, F>(&self, op: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Connection) -> Result<T> + Send + 'static,
+    {
+        self.handle.call(op).await
+    }
 }
 
 /// File metadata row for `catalog_release_files` (`pieces_root_hex` O(1) index).

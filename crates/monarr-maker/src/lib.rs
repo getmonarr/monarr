@@ -31,6 +31,48 @@ pub struct MakeTorrentOptions {
     pub created_by: String,
 }
 
+/// Required `info.source` prefix for Monarr Mycelium (`MonarrSwarm`) metainfo.
+pub const SWARM_INFO_SOURCE_PREFIX: &str = "MONARR-SWARM:";
+
+/// Validate a short Monarr Mycelium swarm identifier for `info.source = "MONARR-SWARM:<short>"`.
+///
+/// Requires non-empty ASCII alphanumeric/hyphen characters (`1..=32` bytes), forbids leading/trailing
+/// whitespace or hyphens, and refuses BTN/PTP/strict-whitelist or passkey/watermark substrings.
+pub fn validate_swarm_id_short(raw: &str) -> Result<String> {
+    if raw.is_empty() || raw.len() > 32 {
+        return Err(MonarrError::Policy(
+            "swarm_id_short must be 1..=32 ASCII alphanumeric/hyphen characters".into(),
+        ));
+    }
+    if raw.starts_with('-') || raw.ends_with('-') {
+        return Err(MonarrError::Policy(
+            "swarm_id_short must not start or end with '-'".into(),
+        ));
+    }
+    if !raw.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+        return Err(MonarrError::Policy(format!(
+            "swarm_id_short '{raw}' must contain only ASCII alphanumeric characters and '-'"
+        )));
+    }
+    let low = raw.to_ascii_lowercase();
+    for forbidden in [
+        "btn",
+        "ptp",
+        "broadcasthe",
+        "landof",
+        "passthepopcorn",
+        "passkey",
+        "watermark",
+    ] {
+        if low.contains(forbidden) {
+            return Err(MonarrError::Policy(format!(
+                "swarm_id_short '{raw}' contains forbidden token '{forbidden}'"
+            )));
+        }
+    }
+    Ok(raw.to_string())
+}
+
 impl MakeTorrentOptions {
     /// Preset for BroadcasTheNet uploads complying with the July 1, 2023 rule:
     /// `info.private = 1`, `info.source = "BTN"`, and randomized `info.entropy`.
@@ -46,6 +88,43 @@ impl MakeTorrentOptions {
             comment: None,
             created_by,
         }
+    }
+
+    /// Preset for Monarr Mycelium (`MonarrSwarm`) uploads:
+    /// `info.private = 1`, `info.source = "MONARR-SWARM:<short>"`, fresh randomized
+    /// `info.entropy`, zero announce URLs/passkeys, and zero comments/watermarks.
+    ///
+    /// Prefer [`MakeTorrentV2Options::swarm_preset`] or [`build_swarm_torrent`] to force
+    /// BEP-52 Hybrid (v1+v2) metainfo with post-build Merkle verification.
+    pub fn swarm_preset(
+        input_path: PathBuf,
+        swarm_id_short: &str,
+        created_by: String,
+    ) -> Result<Self> {
+        let short = validate_swarm_id_short(swarm_id_short)?;
+        let created_low = created_by.to_ascii_lowercase();
+        if created_low.contains("passkey")
+            || created_low.contains("torrent_pass")
+            || created_low.contains("broadcasthe")
+            || created_low.contains("landof.tv")
+            || created_low.contains("passthepopcorn")
+        {
+            return Err(MonarrError::Policy(
+                "swarm created_by metadata must not contain passkeys or BTN/PTP tracker strings"
+                    .into(),
+            ));
+        }
+        Ok(Self {
+            input_path,
+            announce_urls: Vec::new(),
+            private: true,
+            piece_length: None,
+            source_tag: Some(format!("{SWARM_INFO_SOURCE_PREFIX}{short}")),
+            entropy: None,
+            randomize_entropy: true,
+            comment: None,
+            created_by,
+        })
     }
 }
 
@@ -459,6 +538,33 @@ impl MakeTorrentV2Options {
             verify_after_build: true,
         }
     }
+
+    /// Force BEP-52 Hybrid (v1+v2), `private=1`, `info.source = "MONARR-SWARM:<short>"`,
+    /// fresh randomized `info.entropy`, zero passkeys/watermarks, and post-build verification.
+    pub fn swarm_preset(
+        input_path: PathBuf,
+        swarm_id_short: &str,
+        created_by: String,
+    ) -> Result<Self> {
+        let base = MakeTorrentOptions::swarm_preset(input_path, swarm_id_short, created_by)?;
+        Ok(Self {
+            base,
+            protocol_version: TorrentVersion::Hybrid,
+            allow_bep52_experimental: true,
+            verify_after_build: true,
+        })
+    }
+}
+
+/// Build and verify a BEP-52 Hybrid (`private=1`, `MONARR-SWARM:<short>`) torrent
+/// with fresh randomized entropy and zero announce URLs/passkeys/watermarks.
+pub fn build_swarm_torrent(
+    input_path: PathBuf,
+    swarm_id_short: &str,
+    created_by: String,
+) -> Result<BuiltTorrent> {
+    let opts = MakeTorrentV2Options::swarm_preset(input_path, swarm_id_short, created_by)?;
+    build_torrent_v2(&opts)
 }
 
 /// Options for announce-only (or explicitly confirmed content-key) `.torrent` editing.
@@ -881,6 +987,33 @@ pub fn build_torrent_v2(opts: &MakeTorrentV2Options) -> Result<BuiltTorrent> {
         return Err(MonarrError::Policy(
             "BTN uploads require private BitTorrent v1 metainfo; v2/hybrid is blocked".into(),
         ));
+    }
+    if let Some(src) = opts.base.source_tag.as_deref() {
+        if let Some(short) = src.strip_prefix(SWARM_INFO_SOURCE_PREFIX) {
+            let _ = validate_swarm_id_short(short)?;
+            if !opts.base.private {
+                return Err(MonarrError::Policy(
+                    "MONARR-SWARM torrents must set private=true".into(),
+                ));
+            }
+            if opts.base.announce_urls.iter().any(|u| {
+                let low = u.to_ascii_lowercase();
+                low.contains("broadcasthe")
+                    || low.contains("landof.tv")
+                    || low.contains("passthepopcorn")
+                    || low.contains("passkey")
+                    || low.contains("torrent_pass")
+            }) {
+                return Err(MonarrError::Policy(
+                    "MONARR-SWARM torrents forbid BTN/PTP tracker URLs and passkeys".into(),
+                ));
+            }
+            if opts.base.comment.is_some() {
+                return Err(MonarrError::Policy(
+                    "MONARR-SWARM torrents forbid comments/watermarks".into(),
+                ));
+            }
+        }
     }
 
     let (name, is_dir, files, total_bytes) = collect_input_files(&opts.base.input_path)?;
@@ -2796,5 +2929,63 @@ mod tests {
                 "expected symlink Policy error in build_torrent_v2 for {link_name}, got {v2_err}"
             );
         }
+    }
+
+    #[test]
+    fn swarm_preset_builds_distinct_bep52_hybrid_private_and_blocks_bad_ids() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("Sample.2026.1080p.WEB-DL.mkv");
+        std::fs::write(&file, vec![0x42u8; 40_000]).unwrap();
+
+        for bad in [
+            "",
+            "bad id",
+            "bad/id",
+            "-lead",
+            "trail-",
+            "BTN",
+            "my-btn-1",
+            "ptp",
+            "landof",
+            "broadcasthe",
+            "passthepopcorn",
+            "passkey1",
+            "watermark",
+        ] {
+            assert!(
+                MakeTorrentV2Options::swarm_preset(file.clone(), bad, "Monarr-Swarm".into())
+                    .is_err(),
+                "expected swarm_preset to reject '{bad}'"
+            );
+        }
+        assert!(MakeTorrentV2Options::swarm_preset(
+            file.clone(),
+            "alpha-01",
+            "https://tracker.landof.tv/passkey=abc".into()
+        )
+        .is_err());
+
+        let t1 = build_swarm_torrent(file.clone(), "alpha-01", "Monarr-Swarm/1.0".into()).unwrap();
+        let t2 = build_swarm_torrent(file.clone(), "alpha-01", "Monarr-Swarm/1.0".into()).unwrap();
+        assert_eq!(t1.metainfo.protocol_version, TorrentVersion::Hybrid);
+        assert!(t1.metainfo.is_private);
+        assert_eq!(t1.metainfo.source.as_deref(), Some("MONARR-SWARM:alpha-01"));
+        assert!(t1.metainfo.all_announce_urls().is_empty());
+        assert!(t1.metainfo.comment.is_none());
+        assert!(t1.metainfo.info_hash_v2.is_some());
+        assert_ne!(t1.metainfo.info_hash_v1, t2.metainfo.info_hash_v1);
+        assert_ne!(t1.metainfo.info_hash_v2, t2.metainfo.info_hash_v2);
+
+        let root = monarr_metainfo::bencode::decode_strict(&t1.bytes).unwrap();
+        let info = root.dict_get("info").unwrap();
+        assert!(info
+            .dict_get("entropy")
+            .and_then(BencodeValue::as_int)
+            .is_some());
+
+        let mut bad_opts =
+            MakeTorrentV2Options::swarm_preset(file, "alpha-01", "Monarr-Swarm".into()).unwrap();
+        bad_opts.base.private = false;
+        assert!(build_torrent_v2(&bad_opts).is_err());
     }
 }

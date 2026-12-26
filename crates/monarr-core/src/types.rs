@@ -2079,6 +2079,7 @@ pub enum PostProcessJobKind {
     RssEnclosureDownload,
     Transcode,
     IntegrityCheck,
+    SwarmIngest,
     Custom(String),
 }
 
@@ -2096,6 +2097,7 @@ impl PostProcessJobKind {
             Self::RssEnclosureDownload => "rss_enclosure_download",
             Self::Transcode => "transcode",
             Self::IntegrityCheck => "integrity_check",
+            Self::SwarmIngest => "swarm_ingest",
             Self::Custom(s) => s.as_str(),
         }
     }
@@ -2113,6 +2115,7 @@ impl PostProcessJobKind {
             "rss_enclosure_download" => Self::RssEnclosureDownload,
             "transcode" => Self::Transcode,
             "integrity_check" => Self::IntegrityCheck,
+            "swarm_ingest" => Self::SwarmIngest,
             other => Self::Custom(other.to_string()),
         }
     }

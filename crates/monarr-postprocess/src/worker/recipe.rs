@@ -35,6 +35,7 @@ pub enum PostProcessStage {
     Integrity,
     Collections,
     Feeds,
+    SwarmIngest,
 }
 
 impl PostProcessStage {
@@ -48,12 +49,14 @@ impl PostProcessStage {
             Self::Integrity => "integrity",
             Self::Collections => "collections",
             Self::Feeds => "feeds",
+            Self::SwarmIngest => "swarm_ingest",
         }
     }
 
     /// Enforce canonical P09 stage ordering (`extract -> import -> probe -> subtitle/transcode/integrity`),
     /// while permitting a post-transcode re-probe (`Probe` depending on `Transcode`) and post-transcode
-    /// subtitle/integrity revalidation.
+    /// subtitle/integrity revalidation. `SwarmIngest` depends strictly on `Import` or `Probe`
+    /// (and defaults OFF unless explicitly enabled by `SwarmIngestPolicy`).
     pub fn can_depend_on(self, prerequisite: Self) -> bool {
         match self {
             Self::Extract => matches!(prerequisite, Self::Extract),
@@ -80,6 +83,7 @@ impl PostProcessStage {
                 Self::Extract | Self::Import | Self::Probe | Self::Transcode | Self::Integrity
             ),
             Self::Collections | Self::Feeds => true,
+            Self::SwarmIngest => matches!(prerequisite, Self::Import | Self::Probe),
         }
     }
 }
@@ -342,6 +346,7 @@ enum RecipeModuleScope {
     Integrity,
     Collections,
     Feeds,
+    Swarm,
 }
 
 impl RecipeModuleScope {
@@ -352,6 +357,7 @@ impl RecipeModuleScope {
             "integrity" => Some(Self::Integrity),
             "collections" => Some(Self::Collections),
             "feeds" | "media_feeds" | "media-feeds" => Some(Self::Feeds),
+            "swarm" | "monarr_swarm" | "monarr-swarm" | "mycelium" => Some(Self::Swarm),
             _ => None,
         }
     }
@@ -375,6 +381,7 @@ impl RecipeModuleScope {
                     | PostProcessJobKind::FeedNfoWrite
                     | PostProcessJobKind::RssEnclosureDownload
             ),
+            Self::Swarm => matches!(kind, PostProcessJobKind::SwarmIngest),
         }
     }
 }
@@ -423,6 +430,10 @@ fn validate_stage_for_job(
                         | PostProcessJobKind::RssEnclosureDownload
                 )
         }
+        PostProcessStage::SwarmIngest => {
+            scope == Some(RecipeModuleScope::Swarm)
+                && matches!(parsed_kind, PostProcessJobKind::SwarmIngest)
+        }
         PostProcessStage::Extract | PostProcessStage::Import => !matches!(
             parsed_kind,
             PostProcessJobKind::SubtitleFetch
@@ -432,6 +443,7 @@ fn validate_stage_for_job(
                 | PostProcessJobKind::IntegrityCheck
                 | PostProcessJobKind::KometaCollectionSync
                 | PostProcessJobKind::KometaOverlayRender
+                | PostProcessJobKind::SwarmIngest
         ),
         PostProcessStage::Probe => !matches!(
             parsed_kind,
@@ -441,6 +453,7 @@ fn validate_stage_for_job(
                 | PostProcessJobKind::Transcode
                 | PostProcessJobKind::KometaCollectionSync
                 | PostProcessJobKind::KometaOverlayRender
+                | PostProcessJobKind::SwarmIngest
         ),
     };
     if !valid {
@@ -1825,5 +1838,36 @@ mod tests {
         // Duplicate dependency rejected.
         let dup_dep = StageProvenance::new().with_depends_on(["a", "a"]);
         assert!(dup_dep.validate().is_err());
+    }
+
+    #[test]
+    fn swarm_ingest_stage_depends_strictly_on_import_or_probe() {
+        assert!(PostProcessStage::SwarmIngest.can_depend_on(PostProcessStage::Import));
+        assert!(PostProcessStage::SwarmIngest.can_depend_on(PostProcessStage::Probe));
+        assert!(!PostProcessStage::SwarmIngest.can_depend_on(PostProcessStage::Extract));
+        assert!(!PostProcessStage::SwarmIngest.can_depend_on(PostProcessStage::Transcode));
+        assert!(!PostProcessStage::SwarmIngest.can_depend_on(PostProcessStage::Subtitle));
+        assert!(!PostProcessStage::SwarmIngest.can_depend_on(PostProcessStage::Integrity));
+        assert!(!PostProcessStage::SwarmIngest.can_depend_on(PostProcessStage::Collections));
+        assert!(!PostProcessStage::SwarmIngest.can_depend_on(PostProcessStage::Feeds));
+        assert!(!PostProcessStage::SwarmIngest.can_depend_on(PostProcessStage::SwarmIngest));
+
+        let valid = StageProvenance::new().with_stage(PostProcessStage::SwarmIngest);
+        assert!(valid
+            .validate_for_job("job-sw-1", "swarm", &PostProcessJobKind::SwarmIngest)
+            .is_ok());
+        assert!(valid
+            .validate_for_job("job-sw-2", "monarr-swarm", &PostProcessJobKind::SwarmIngest)
+            .is_ok());
+        assert!(valid
+            .validate_for_job("job-sw-3", "transcode", &PostProcessJobKind::SwarmIngest)
+            .is_err());
+        assert!(valid
+            .validate_for_job("job-sw-4", "swarm", &PostProcessJobKind::Transcode)
+            .is_err());
+        let bad_import = StageProvenance::new().with_stage(PostProcessStage::Import);
+        assert!(bad_import
+            .validate_for_job("job-sw-5", "swarm", &PostProcessJobKind::SwarmIngest)
+            .is_err());
     }
 }

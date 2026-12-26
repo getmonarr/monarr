@@ -9,9 +9,12 @@
 pub mod backend;
 pub mod catalog;
 pub mod db;
+pub mod flagging;
+pub mod ingest;
 pub mod mirror;
 pub mod pos;
 pub mod quorum;
+pub mod requests;
 
 pub use backend::{
     is_swarm_manifest_uri, open_seed_nofollow, strict_swarm_bt_config, validate_swarm_metainfo,

@@ -1,0 +1,2530 @@
+//! Policy-driven Ingest-to-Swarm pipeline for Monarr Mycelium (`ModuleId::Swarm`).
+//!
+//! Safety architecture:
+//! - Fail-closed defaults: `SwarmIngestPolicy::default()` has `auto_publish_enabled = false`
+//!   and `auto_cross_seed_enabled = false`.
+//! - Step A (immutable guardrails, always enforced regardless of permissive user policy):
+//!   - Skip on `"no-swarm"` / `"no-mycelium"` tag.
+//!   - Immutably block `exclusive = true`, BTN (`broadcasthe.net`, `landof.tv`), PTP
+//!     (`passthepopcorn.me`), strict-whitelist domains, and malformed/obfuscated tracker hosts
+//!     (`%2e`, double-encoding, `\\`, `@`, control/whitespace, non-ASCII) with
+//!     `decision = "blocked_exclusive_source"`.
+//!   - Block executable/script/archive extensions and failed `monarr-probe` integrity.
+//! - Step B (O(1) BEP-52 `pieces_root` dedup -> zero-download CoW cross-seed):
+//!   - Computes SHA-256 `pieces_root` via `monarr_metainfo::merkle`.
+//!   - Matches active (non-quarantined, non-tombstoned) `catalog_release_files` rows.
+//!   - Hardlinks into `swarm-data/seeds/` with `O_NOFOLLOW` symlink/traversal refusal;
+//!     any mutable write calls [`break_hardlink_cow_nofollow`] first so external library
+//!     inodes remain bit-for-bit intact.
+//! - Step C (fresh BEP-52 Hybrid auto-publish + blast-radius brake):
+//!   - Rolling 1h cap hard-clamped to `<= 10` auto-publishes per 3600s.
+//!   - Circuit-breaker persisted in `swarm_member_state.auto_ingest_paused_reason` —
+//!     immediately pauses on `>= 1` active Bad-Upload Flag against any auto-published release.
+//!   - Packages via `monarr_maker::MakeTorrentV2Options::swarm_preset` (`Hybrid`, `private=1`,
+//!     `MONARR-SWARM:<short>`, fresh randomized entropy, zero passkeys/watermarks), asserts
+//!     distinct infohashes vs external BTN/PTP torrents, seeds locally first, and emits a
+//!     signed [`ReleaseManifest`].
+
+use crate::backend::{
+    strict_swarm_bt_config, validate_swarm_metainfo, SwarmConfig, SwarmPaths,
+    SWARM_INFO_SOURCE_PREFIX,
+};
+use crate::catalog::{
+    ManifestFileEntry, ManifestMediaInfo, ReleaseManifest, ReleaseManifestPayload,
+};
+use crate::db::{SwarmCatalogDb, SwarmDb};
+use chrono::{DateTime, Duration as ChronoDuration, SecondsFormat, Utc};
+use monarr_bt::config::BtNativeConfig;
+use monarr_core::{
+    is_immutable_btn_tracker_domain, is_immutable_ptp_tracker_domain,
+    is_strict_whitelist_tracker_domain, MediaKind, MonarrError, Result,
+};
+use monarr_maker::{
+    auto_piece_length, build_torrent_v2, validate_swarm_id_short, MakeTorrentV2Options,
+};
+use monarr_metainfo::bencode::decode_with_raw_info;
+use monarr_metainfo::merkle::{
+    compute_file_merkle_root, compute_piece_merkle_root, compute_single_piece_file_merkle_root,
+};
+use monarr_metainfo::metainfo::TorrentMetainfo;
+use monarr_swarm_crypto::SwarmSigningKey;
+use rusqlite::{params, OptionalExtension, TransactionBehavior};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest as Sha2Digest, Sha256};
+use std::collections::BTreeSet;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use uuid::Uuid;
+
+/// Hard immutable ceiling on automatic swarm publishes within a rolling 3600s window.
+pub const HARD_MAX_AUTO_PUBLISHES_PER_HOUR: u32 = 10;
+/// Rolling window width for the auto-publish rate limiter (`3600s`).
+pub const AUTO_PUBLISH_WINDOW_SECS: i64 = 3600;
+/// Canonical decision string recorded when Step A blocks an exclusive/BTN/PTP source.
+pub const DECISION_BLOCKED_EXCLUSIVE_SOURCE: &str = "blocked_exclusive_source";
+
+const NO_SWARM_TAGS: &[&str] = &["no-swarm", "no-mycelium"];
+
+const BLOCKED_EXTENSIONS: &[&str] = &[
+    "exe", "sh", "bat", "cmd", "com", "scr", "msi", "dmg", "pkg", "app", "lnk", "ps1", "psm1",
+    "vbs", "vbe", "js", "jse", "jar", "py", "rb", "pl", "elf", "so", "dylib", "dll", "zip", "rar",
+    "7z", "tar", "gz", "bz2", "xz", "iso", "img", "cab", "ace",
+];
+
+const DEFAULT_ALLOWED_BACKENDS: &[&str] = &["usenet", "nzb", "sabnzbd", "nzbget"];
+
+static COW_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Policy controlling automatic Ingest-to-Swarm execution.
+///
+/// Defaults fail closed: both `auto_publish_enabled` and `auto_cross_seed_enabled`
+/// are `false`, and Step A guardrails remain active regardless of policy settings.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SwarmIngestPolicy {
+    pub auto_publish_enabled: bool,
+    pub auto_cross_seed_enabled: bool,
+    pub allowed_source_backends: Vec<String>,
+    pub allowed_media_kinds: Vec<MediaKind>,
+    pub require_probe_ok: bool,
+    pub min_height_px: Option<u32>,
+    pub allowed_tags: Option<BTreeSet<String>>,
+    /// Requested auto-publish ceiling per rolling hour (hard-clamped to `<= 10`).
+    pub max_auto_publishes_per_hour: u32,
+    pub circuit_breaker_paused_reason: Option<String>,
+}
+
+impl Default for SwarmIngestPolicy {
+    fn default() -> Self {
+        Self {
+            auto_publish_enabled: false,
+            auto_cross_seed_enabled: false,
+            allowed_source_backends: DEFAULT_ALLOWED_BACKENDS
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+            allowed_media_kinds: vec![MediaKind::Movie, MediaKind::Tv],
+            require_probe_ok: true,
+            min_height_px: None,
+            allowed_tags: None,
+            max_auto_publishes_per_hour: HARD_MAX_AUTO_PUBLISHES_PER_HOUR,
+            circuit_breaker_paused_reason: None,
+        }
+    }
+}
+
+impl SwarmIngestPolicy {
+    /// Effective rolling-hour auto-publish limit, immutably clamped to `<= 10`.
+    pub fn effective_max_auto_publishes_per_hour(&self) -> u32 {
+        self.max_auto_publishes_per_hour
+            .min(HARD_MAX_AUTO_PUBLISHES_PER_HOUR)
+    }
+}
+
+/// Exact disposition assigned to an ingest candidate during dry-run preview or execution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IngestDisposition {
+    CrossSeed,
+    Publish,
+    BlockedExclusiveSource,
+    BlockedNoSwarm,
+    BlockedUnsafeExt,
+    BlockedQuality,
+    BlockedRateCap,
+    BlockedCircuitBreaker,
+    SkippedDisabled,
+}
+
+impl IngestDisposition {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::CrossSeed => "cross_seed",
+            Self::Publish => "publish",
+            Self::BlockedExclusiveSource => DECISION_BLOCKED_EXCLUSIVE_SOURCE,
+            Self::BlockedNoSwarm => "blocked_no_swarm",
+            Self::BlockedUnsafeExt => "blocked_unsafe_ext",
+            Self::BlockedQuality => "blocked_quality",
+            Self::BlockedRateCap => "blocked_rate_cap",
+            Self::BlockedCircuitBreaker => "blocked_circuit_breaker",
+            Self::SkippedDisabled => "skipped_disabled",
+        }
+    }
+}
+
+/// Candidate imported media item submitted to the Ingest-to-Swarm pipeline.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IngestCandidate {
+    pub media_file_id: String,
+    pub catalog_item_id: String,
+    pub title: String,
+    pub media_kind: MediaKind,
+    pub source_backend: String,
+    #[serde(default)]
+    pub source_tracker_domain: Option<String>,
+    #[serde(default)]
+    pub source_announce_urls: Vec<String>,
+    #[serde(default)]
+    pub exclusive: bool,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    pub library_path: PathBuf,
+    #[serde(default)]
+    pub length_bytes: u64,
+    #[serde(default)]
+    pub piece_length: Option<u64>,
+    #[serde(default)]
+    pub probe_passed: Option<bool>,
+    #[serde(default)]
+    pub probe_height_px: Option<u32>,
+    #[serde(default)]
+    pub probe_mediainfo: ManifestMediaInfo,
+    #[serde(default)]
+    pub verify_container_magic: bool,
+    #[serde(default)]
+    pub external_info_hash_v1: Option<String>,
+    #[serde(default)]
+    pub external_info_hash_v2: Option<String>,
+    #[serde(default)]
+    pub precomputed_pieces_root_hex: Option<String>,
+    #[serde(default)]
+    pub matched_catalog_info_hash: Option<String>,
+    #[serde(default)]
+    pub category: Option<u32>,
+    #[serde(default)]
+    pub imdb_id: Option<String>,
+    #[serde(default)]
+    pub tmdb_id: Option<u64>,
+    #[serde(default)]
+    pub tvdb_id: Option<u64>,
+    #[serde(default)]
+    pub season: Option<u32>,
+    #[serde(default)]
+    pub episode: Option<u32>,
+    #[serde(default)]
+    pub year: Option<u16>,
+    #[serde(default)]
+    pub fulfills_request_id: Option<String>,
+    #[serde(default)]
+    pub supersedes: Option<String>,
+}
+
+/// Per-item output from dry-run preview APIs (`0` disk mutations).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IngestPreviewItem {
+    pub media_file_id: String,
+    pub catalog_item_id: String,
+    pub disposition: IngestDisposition,
+    pub decision: String,
+    pub reason: String,
+    pub matched_info_hash: Option<String>,
+}
+
+/// Full outcome returned by [`SwarmIngestService::ingest_candidate`].
+#[derive(Debug, Clone)]
+pub struct IngestOutcome {
+    pub media_file_id: String,
+    pub disposition: IngestDisposition,
+    pub decision: String,
+    pub reason: String,
+    pub pieces_root_hex: Option<String>,
+    pub matched_info_hash: Option<String>,
+    pub seed_paths: Vec<PathBuf>,
+    pub torrent_path: Option<PathBuf>,
+    pub manifest: Option<ReleaseManifest>,
+}
+
+fn decode_percent_strict(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = (bytes[i + 1] as char).to_digit(16)?;
+            let lo = (bytes[i + 2] as char).to_digit(16)?;
+            let b = ((hi << 4) | lo) as u8;
+            if b.is_ascii_control()
+                || b.is_ascii_whitespace()
+                || !b.is_ascii()
+                || matches!(b, b'%' | b'/' | b'\\' | b'?' | b'#' | b'@')
+            {
+                return None;
+            }
+            out.push(b);
+            i += 3;
+        } else {
+            if !bytes[i].is_ascii() {
+                return None;
+            }
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Strictly extract and normalize a tracker hostname for immutable BTN/PTP blocking.
+///
+/// Rejects percent-encoded smuggling (e.g. `%2e`, `%252e`), backslash/`@` authority confusion
+/// (e.g. `safe.example\@tracker.landof.tv`), whitespace/control bytes, and non-ASCII hosts.
+fn extract_host_strict_ingest(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || !trimmed.is_ascii()
+        || trimmed
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || c == '\\' || c == '@')
+    {
+        return None;
+    }
+    let authority = if let Some((_scheme, rest)) = trimmed.split_once("://") {
+        rest.split(['/', '?', '#']).next().unwrap_or("")
+    } else {
+        let stripped = trimmed.strip_prefix("//").unwrap_or(trimmed);
+        stripped.split(['/', '?', '#']).next().unwrap_or("")
+    };
+    if authority.is_empty() {
+        return None;
+    }
+    let decoded = if authority.contains('%') {
+        decode_percent_strict(authority)?
+    } else {
+        authority.to_string()
+    };
+    if decoded.contains('%')
+        || decoded.contains('\\')
+        || decoded.contains('@')
+        || decoded
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || !c.is_ascii())
+    {
+        return None;
+    }
+    let parsed = url::Url::parse(&format!("http://{decoded}/")).ok()?;
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.path() != "/"
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return None;
+    }
+    let host = parsed
+        .host_str()?
+        .trim()
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    (!host.is_empty() && !host.contains('%') && !host.contains('@') && !host.contains('\\'))
+        .then_some(host)
+}
+
+fn is_forbidden_backend_label(backend: &str) -> bool {
+    let low = backend.trim().to_ascii_lowercase();
+    low == "btn"
+        || low == "ptp"
+        || low.contains("broadcasthe")
+        || low.contains("landof.tv")
+        || low.contains("passthepopcorn")
+}
+
+fn is_forbidden_tracker_raw(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let raw_low = trimmed.to_ascii_lowercase();
+    if raw_low == "btn" || raw_low == "ptp" {
+        return Some(format!("immutable exclusive tracker alias '{trimmed}'"));
+    }
+    let Some(host) = extract_host_strict_ingest(trimmed) else {
+        return Some(format!(
+            "malformed or obfuscated tracker host rejected fail-closed: '{trimmed}'"
+        ));
+    };
+    if is_immutable_btn_tracker_domain(&host) {
+        return Some(format!("immutable BTN tracker domain '{host}'"));
+    }
+    if is_immutable_ptp_tracker_domain(&host) {
+        return Some(format!("immutable PTP tracker domain '{host}'"));
+    }
+    if is_strict_whitelist_tracker_domain(&host) {
+        return Some(format!(
+            "immutable strict-whitelist tracker domain '{host}'"
+        ));
+    }
+    None
+}
+
+fn is_blocked_extension(path: &Path) -> Option<String> {
+    let fname = path.file_name()?.to_str()?.trim().to_ascii_lowercase();
+    if fname.is_empty() {
+        return None;
+    }
+    let ext = Path::new(&fname)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if ext.is_empty() {
+        return None;
+    }
+    let is_rar_part =
+        ext.starts_with('r') && ext.len() == 3 && ext[1..].bytes().all(|b| b.is_ascii_digit());
+    if BLOCKED_EXTENSIONS.contains(&ext.as_str()) || is_rar_part {
+        return Some(format!(".{ext}"));
+    }
+    None
+}
+
+fn has_no_swarm_tag(tags: &[String]) -> Option<String> {
+    for tag in tags {
+        let low = tag.trim().to_ascii_lowercase();
+        if NO_SWARM_TAGS.contains(&low.as_str()) {
+            return Some(low);
+        }
+    }
+    None
+}
+
+fn check_step_a_guardrails(
+    candidate: &IngestCandidate,
+    inspect_fs: bool,
+) -> Option<(IngestDisposition, String)> {
+    if let Some(tag) = has_no_swarm_tag(&candidate.tags) {
+        return Some((
+            IngestDisposition::BlockedNoSwarm,
+            format!("candidate carries opt-out tag '{tag}'"),
+        ));
+    }
+    if candidate.exclusive {
+        return Some((
+            IngestDisposition::BlockedExclusiveSource,
+            "source marked exclusive=true".to_string(),
+        ));
+    }
+    if is_forbidden_backend_label(&candidate.source_backend) {
+        return Some((
+            IngestDisposition::BlockedExclusiveSource,
+            format!(
+                "source backend '{}' is immutably isolated from Mycelium",
+                candidate.source_backend
+            ),
+        ));
+    }
+    if let Some(ref dom) = candidate.source_tracker_domain {
+        if let Some(reason) = is_forbidden_tracker_raw(dom) {
+            return Some((IngestDisposition::BlockedExclusiveSource, reason));
+        }
+    }
+    for ann in &candidate.source_announce_urls {
+        if let Some(reason) = is_forbidden_tracker_raw(ann) {
+            return Some((IngestDisposition::BlockedExclusiveSource, reason));
+        }
+    }
+
+    if let Some(ext) = is_blocked_extension(&candidate.library_path) {
+        return Some((
+            IngestDisposition::BlockedUnsafeExt,
+            format!("blocked executable/script/archive extension '{ext}'"),
+        ));
+    }
+    if candidate
+        .library_path
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+        || candidate
+            .library_path
+            .as_os_str()
+            .as_encoded_bytes()
+            .contains(&b'\0')
+    {
+        return Some((
+            IngestDisposition::BlockedUnsafeExt,
+            "library path contains traversal or NUL byte".to_string(),
+        ));
+    }
+    if inspect_fs {
+        if let Err(err) = scan_release_tree_safe(&candidate.library_path) {
+            return Some((IngestDisposition::BlockedUnsafeExt, err.to_string()));
+        }
+    }
+    if candidate.probe_passed == Some(false) {
+        return Some((
+            IngestDisposition::BlockedQuality,
+            "monarr-probe integrity check failed".to_string(),
+        ));
+    }
+    None
+}
+
+fn scan_release_tree_safe(root: &Path) -> Result<Vec<PathBuf>> {
+    let meta = fs::symlink_metadata(root).map_err(|e| {
+        MonarrError::Policy(format!(
+            "failed inspecting library path '{}': {e}",
+            root.display()
+        ))
+    })?;
+    if meta.file_type().is_symlink() {
+        return Err(MonarrError::Policy(format!(
+            "symlink refused at library path '{}'",
+            root.display()
+        )));
+    }
+    if meta.is_file() {
+        if let Some(ext) = is_blocked_extension(root) {
+            return Err(MonarrError::Policy(format!(
+                "blocked executable/script/archive extension '{ext}'"
+            )));
+        }
+        return Ok(vec![root.to_path_buf()]);
+    }
+    if !meta.is_dir() {
+        return Err(MonarrError::Policy(format!(
+            "non-regular library path refused '{}'",
+            root.display()
+        )));
+    }
+    let mut files = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let mut entries = Vec::new();
+        for item in fs::read_dir(&dir)? {
+            entries.push(item?.path());
+        }
+        entries.sort();
+        for path in entries {
+            let em = fs::symlink_metadata(&path)?;
+            if em.file_type().is_symlink() {
+                return Err(MonarrError::Policy(format!(
+                    "symlink refused inside release directory '{}'",
+                    path.display()
+                )));
+            }
+            if em.is_dir() {
+                stack.push(path);
+            } else if em.is_file() {
+                if let Some(ext) = is_blocked_extension(&path) {
+                    return Err(MonarrError::Policy(format!(
+                        "blocked executable/script/archive extension '{ext}' at '{}'",
+                        path.display()
+                    )));
+                }
+                files.push(path);
+            } else {
+                return Err(MonarrError::Policy(format!(
+                    "unsupported non-regular entry '{}'",
+                    path.display()
+                )));
+            }
+        }
+    }
+    if files.is_empty() {
+        return Err(MonarrError::Policy(
+            "release directory contains no regular files".into(),
+        ));
+    }
+    files.sort();
+    Ok(files)
+}
+
+fn check_policy_filters(
+    policy: &SwarmIngestPolicy,
+    candidate: &IngestCandidate,
+) -> Option<(IngestDisposition, String)> {
+    let backend_low = candidate.source_backend.trim().to_ascii_lowercase();
+    if !policy
+        .allowed_source_backends
+        .iter()
+        .any(|b| b.trim().eq_ignore_ascii_case(&backend_low))
+    {
+        return Some((
+            IngestDisposition::BlockedQuality,
+            format!(
+                "source backend '{}' not in allowed_source_backends",
+                candidate.source_backend
+            ),
+        ));
+    }
+    if !policy.allowed_media_kinds.contains(&candidate.media_kind) {
+        return Some((
+            IngestDisposition::BlockedQuality,
+            format!(
+                "media_kind {:?} not in allowed_media_kinds",
+                candidate.media_kind
+            ),
+        ));
+    }
+    if policy.require_probe_ok && candidate.probe_passed == Some(false) {
+        return Some((
+            IngestDisposition::BlockedQuality,
+            "monarr-probe integrity required".to_string(),
+        ));
+    }
+    if let Some(min_h) = policy.min_height_px {
+        match candidate.probe_height_px {
+            Some(h) if h >= min_h => {}
+            Some(h) => {
+                return Some((
+                    IngestDisposition::BlockedQuality,
+                    format!("probed height {h}p below policy floor {min_h}p"),
+                ));
+            }
+            None => {
+                return Some((
+                    IngestDisposition::BlockedQuality,
+                    format!("missing probed height for policy floor {min_h}p"),
+                ));
+            }
+        }
+    }
+    if let Some(ref allowed_tags) = policy.allowed_tags {
+        let lower_allowed: BTreeSet<String> = allowed_tags
+            .iter()
+            .map(|t| t.trim().to_ascii_lowercase())
+            .collect();
+        let has_match = candidate
+            .tags
+            .iter()
+            .any(|t| lower_allowed.contains(&t.trim().to_ascii_lowercase()));
+        if !has_match {
+            return Some((
+                IngestDisposition::BlockedQuality,
+                "candidate lacks any tag in policy allowed_tags".to_string(),
+            ));
+        }
+    }
+    None
+}
+
+/// Pure, read-only batch preview returning exact per-item dispositions with `0` disk mutations.
+pub fn preview_ingest_batch(
+    policy: &SwarmIngestPolicy,
+    candidates: &[IngestCandidate],
+) -> Vec<IngestPreviewItem> {
+    let cap = policy.effective_max_auto_publishes_per_hour();
+    let mut planned_publishes: u32 = 0;
+    let mut out = Vec::with_capacity(candidates.len());
+
+    for cand in candidates {
+        let item = preview_one(
+            policy,
+            cand,
+            cand.matched_catalog_info_hash.clone(),
+            policy.circuit_breaker_paused_reason.as_deref(),
+            planned_publishes,
+            cap,
+        );
+        if item.disposition == IngestDisposition::Publish {
+            planned_publishes = planned_publishes.saturating_add(1);
+        }
+        out.push(item);
+    }
+    out
+}
+
+/// Read-only batch preview consulting persisted `swarm_member_state`, `swarm_flags`,
+/// rolling 1h `swarm_ingest_queue` publish counts, and active `catalog_release_files` matches.
+/// Performs zero disk or database mutations.
+pub async fn preview_ingest_batch_with_db(
+    policy: &SwarmIngestPolicy,
+    swarm_db: &SwarmDb,
+    catalog_db: &SwarmCatalogDb,
+    member_id: &str,
+    now: DateTime<Utc>,
+    candidates: &[IngestCandidate],
+) -> Result<Vec<IngestPreviewItem>> {
+    let persisted_pause = query_circuit_breaker_reason(swarm_db, member_id).await?;
+    let active_flag_reason = query_active_auto_publish_flag_reason(swarm_db).await?;
+    let pause_reason = policy
+        .circuit_breaker_paused_reason
+        .clone()
+        .or(persisted_pause)
+        .or(active_flag_reason);
+    let existing_recent = count_recent_auto_publishes(swarm_db, now).await?;
+    let cap = policy.effective_max_auto_publishes_per_hour();
+    let mut planned_publishes = existing_recent;
+    let mut out = Vec::with_capacity(candidates.len());
+
+    for cand in candidates {
+        let matched = if let Some(ref pre) = cand.matched_catalog_info_hash {
+            Some(pre.clone())
+        } else if let (Some(ref root_hex), len) =
+            (&cand.precomputed_pieces_root_hex, cand.length_bytes)
+        {
+            lookup_active_release_by_pieces_root(catalog_db, root_hex, len)
+                .await?
+                .into_iter()
+                .next()
+        } else {
+            None
+        };
+        let item = preview_one(
+            policy,
+            cand,
+            matched,
+            pause_reason.as_deref(),
+            planned_publishes,
+            cap,
+        );
+        if item.disposition == IngestDisposition::Publish {
+            planned_publishes = planned_publishes.saturating_add(1);
+        }
+        out.push(item);
+    }
+    Ok(out)
+}
+
+fn preview_one(
+    policy: &SwarmIngestPolicy,
+    cand: &IngestCandidate,
+    matched_info_hash: Option<String>,
+    pause_reason: Option<&str>,
+    current_publishes_in_window: u32,
+    cap: u32,
+) -> IngestPreviewItem {
+    if let Some((disp, reason)) = check_step_a_guardrails(cand, false) {
+        return IngestPreviewItem {
+            media_file_id: cand.media_file_id.clone(),
+            catalog_item_id: cand.catalog_item_id.clone(),
+            disposition: disp,
+            decision: disp.as_str().to_string(),
+            reason,
+            matched_info_hash: None,
+        };
+    }
+    if !policy.auto_cross_seed_enabled && !policy.auto_publish_enabled {
+        return IngestPreviewItem {
+            media_file_id: cand.media_file_id.clone(),
+            catalog_item_id: cand.catalog_item_id.clone(),
+            disposition: IngestDisposition::SkippedDisabled,
+            decision: IngestDisposition::SkippedDisabled.as_str().to_string(),
+            reason: "auto_cross_seed_enabled and auto_publish_enabled are both false".into(),
+            matched_info_hash,
+        };
+    }
+    if let Some((disp, reason)) = check_policy_filters(policy, cand) {
+        return IngestPreviewItem {
+            media_file_id: cand.media_file_id.clone(),
+            catalog_item_id: cand.catalog_item_id.clone(),
+            disposition: disp,
+            decision: disp.as_str().to_string(),
+            reason,
+            matched_info_hash: None,
+        };
+    }
+    if let Some(info_hash) = matched_info_hash {
+        if !policy.auto_cross_seed_enabled {
+            return IngestPreviewItem {
+                media_file_id: cand.media_file_id.clone(),
+                catalog_item_id: cand.catalog_item_id.clone(),
+                disposition: IngestDisposition::SkippedDisabled,
+                decision: IngestDisposition::SkippedDisabled.as_str().to_string(),
+                reason: "matching catalog release found but auto_cross_seed_enabled=false".into(),
+                matched_info_hash: Some(info_hash),
+            };
+        }
+        return IngestPreviewItem {
+            media_file_id: cand.media_file_id.clone(),
+            catalog_item_id: cand.catalog_item_id.clone(),
+            disposition: IngestDisposition::CrossSeed,
+            decision: IngestDisposition::CrossSeed.as_str().to_string(),
+            reason: "exact active BEP-52 pieces_root match; zero-download CoW cross-seed".into(),
+            matched_info_hash: Some(info_hash),
+        };
+    }
+    if let Some(reason) = pause_reason {
+        return IngestPreviewItem {
+            media_file_id: cand.media_file_id.clone(),
+            catalog_item_id: cand.catalog_item_id.clone(),
+            disposition: IngestDisposition::BlockedCircuitBreaker,
+            decision: IngestDisposition::BlockedCircuitBreaker
+                .as_str()
+                .to_string(),
+            reason: format!("auto-ingest circuit breaker paused: {reason}"),
+            matched_info_hash: None,
+        };
+    }
+    if !policy.auto_publish_enabled {
+        return IngestPreviewItem {
+            media_file_id: cand.media_file_id.clone(),
+            catalog_item_id: cand.catalog_item_id.clone(),
+            disposition: IngestDisposition::SkippedDisabled,
+            decision: IngestDisposition::SkippedDisabled.as_str().to_string(),
+            reason: "auto_publish_enabled is false".into(),
+            matched_info_hash: None,
+        };
+    }
+    if current_publishes_in_window >= cap {
+        return IngestPreviewItem {
+            media_file_id: cand.media_file_id.clone(),
+            catalog_item_id: cand.catalog_item_id.clone(),
+            disposition: IngestDisposition::BlockedRateCap,
+            decision: IngestDisposition::BlockedRateCap.as_str().to_string(),
+            reason: format!(
+                "rolling 1h auto-publish cap reached ({current_publishes_in_window}/{cap})"
+            ),
+            matched_info_hash: None,
+        };
+    }
+    IngestPreviewItem {
+        media_file_id: cand.media_file_id.clone(),
+        catalog_item_id: cand.catalog_item_id.clone(),
+        disposition: IngestDisposition::Publish,
+        decision: IngestDisposition::Publish.as_str().to_string(),
+        reason: "eligible for fresh BEP-52 Hybrid private=1 auto-publish".into(),
+        matched_info_hash: None,
+    }
+}
+
+/// Open a regular file strictly without following symlinks (`O_NOFOLLOW` on Unix).
+#[cfg(unix)]
+fn open_file_nofollow_rw(path: &Path, write: bool) -> Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    OpenOptions::new()
+        .read(true)
+        .write(write)
+        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+        .open(path)
+        .map_err(|e| {
+            MonarrError::Policy(format!(
+                "O_NOFOLLOW open failed for '{}': {e}",
+                path.display()
+            ))
+        })
+}
+
+#[cfg(not(unix))]
+fn open_file_nofollow_rw(path: &Path, write: bool) -> Result<File> {
+    let meta = fs::symlink_metadata(path).map_err(|e| {
+        MonarrError::Policy(format!("metadata failed for '{}': {e}", path.display()))
+    })?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(MonarrError::Policy(format!(
+            "refusing non-regular or symlink '{}'",
+            path.display()
+        )));
+    }
+    OpenOptions::new()
+        .read(true)
+        .write(write)
+        .open(path)
+        .map_err(|e| MonarrError::Policy(format!("open failed for '{}': {e}", path.display())))
+}
+
+#[cfg(unix)]
+fn sync_dir_best_effort(dir: &Path) {
+    if let Ok(d) = File::open(dir) {
+        let _ = d.sync_all();
+    }
+}
+
+#[cfg(not(unix))]
+fn sync_dir_best_effort(_dir: &Path) {}
+
+/// Break a shared hardlink (`nlink > 1`) via atomic temp copy + `fsync` + `rename`
+/// using `O_NOFOLLOW` + `create_new(true)` so subsequent mutable piece writes on a
+/// cross-seed never mutate the original hardlinked library inode.
+#[cfg(unix)]
+pub fn break_hardlink_cow_nofollow(path: &Path) -> Result<bool> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(MonarrError::Storage(e.to_string())),
+    };
+    if meta.file_type().is_symlink() {
+        return Err(MonarrError::Policy(format!(
+            "break_hardlink_cow_nofollow refused symlink '{}'",
+            path.display()
+        )));
+    }
+    if !meta.is_file() || meta.nlink() <= 1 {
+        return Ok(false);
+    }
+
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let seq = COW_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".monarr-cow-{}-{seq}.tmp", std::process::id()));
+
+    let copy_res: Result<()> = (|| {
+        let mut src = open_file_nofollow_rw(path, false)?;
+        let mut dst = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(meta.mode() & 0o777)
+            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+            .open(&tmp)
+            .map_err(|e| {
+                MonarrError::Storage(format!(
+                    "failed creating CoW staging file '{}': {e}",
+                    tmp.display()
+                ))
+            })?;
+        std::io::copy(&mut src, &mut dst)?;
+        dst.sync_data()?;
+        drop(dst);
+        let _ = fs::set_permissions(&tmp, meta.permissions());
+        Ok(())
+    })();
+
+    if let Err(err) = copy_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(MonarrError::Storage(format!(
+            "failed finalizing CoW break for '{}': {err}",
+            path.display()
+        )));
+    }
+    sync_dir_best_effort(parent);
+    Ok(true)
+}
+
+#[cfg(not(unix))]
+pub fn break_hardlink_cow_nofollow(path: &Path) -> Result<bool> {
+    let meta = fs::symlink_metadata(path).map_err(|e| MonarrError::Storage(e.to_string()))?;
+    if meta.file_type().is_symlink() {
+        return Err(MonarrError::Policy(format!(
+            "break_hardlink_cow_nofollow refused symlink '{}'",
+            path.display()
+        )));
+    }
+    Ok(false)
+}
+
+fn validate_safe_seed_rel_path(rel_path: &Path) -> Result<()> {
+    if rel_path.as_os_str().is_empty()
+        || rel_path.as_os_str().as_encoded_bytes().contains(&b'\0')
+        || rel_path.is_absolute()
+        || rel_path
+            .components()
+            .any(|c| !matches!(c, Component::Normal(_)))
+    {
+        return Err(MonarrError::Policy(format!(
+            "unsafe seed relative path rejected '{}'",
+            rel_path.display()
+        )));
+    }
+    Ok(())
+}
+
+fn verify_seed_ancestors_no_symlink(seeds_dir: &Path, rel_path: &Path) -> Result<PathBuf> {
+    validate_safe_seed_rel_path(rel_path)?;
+    let root_meta = fs::symlink_metadata(seeds_dir).map_err(|e| {
+        MonarrError::Policy(format!(
+            "seeds dir unavailable '{}': {e}",
+            seeds_dir.display()
+        ))
+    })?;
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        return Err(MonarrError::Policy(format!(
+            "refusing non-directory or symlink seeds root '{}'",
+            seeds_dir.display()
+        )));
+    }
+    let mut cur = seeds_dir.to_path_buf();
+    let comps: Vec<_> = rel_path.components().collect();
+    for (idx, comp) in comps.iter().enumerate() {
+        cur.push(comp.as_os_str());
+        if idx + 1 < comps.len() {
+            match fs::symlink_metadata(&cur) {
+                Ok(m) if m.file_type().is_symlink() || !m.is_dir() => {
+                    return Err(MonarrError::Policy(format!(
+                        "refusing symlink or non-directory component '{}'",
+                        cur.display()
+                    )));
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    return Err(MonarrError::Policy(format!(
+                        "seed directory component unavailable '{}': {e}",
+                        cur.display()
+                    )));
+                }
+            }
+        }
+    }
+    Ok(cur)
+}
+
+/// Safely rewrite bytes inside `seeds_dir/rel_path` after calling
+/// [`break_hardlink_cow_nofollow`] so a corrupt-piece rewrite on a cross-seed copy
+/// mutates `0` bytes on any original hardlinked library inode.
+pub fn rewrite_seed_piece_cow(
+    seeds_dir: &Path,
+    rel_path: &Path,
+    offset: u64,
+    data: &[u8],
+) -> Result<bool> {
+    let full = verify_seed_ancestors_no_symlink(seeds_dir, rel_path)?;
+    let broke = break_hardlink_cow_nofollow(&full)?;
+    let mut f = open_file_nofollow_rw(&full, true)?;
+    f.seek(SeekFrom::Start(offset))?;
+    f.write_all(data)?;
+    f.sync_data()?;
+    Ok(broke)
+}
+
+/// Verify media container integrity using `monarr-probe` over an `O_NOFOLLOW` descriptor.
+///
+/// Rejects explicit `probe_passed == Some(false)`, symlinks, non-regular files, and
+/// unreadable/truncated headers. When `require_container_magic` is `true`, `.mkv`/`.mp4`
+/// files must parse a valid Matroska or MP4 header structure.
+pub fn verify_probe_integrity(
+    path: &Path,
+    probe_passed: Option<bool>,
+    require_container_magic: bool,
+) -> Result<Option<serde_json::Value>> {
+    if probe_passed == Some(false) {
+        return Err(MonarrError::Policy(
+            "monarr-probe integrity check failed".into(),
+        ));
+    }
+    let mut file = open_file_nofollow_rw(path, false)?;
+    let header = monarr_probe::probe_verified_header(&mut file).map_err(|e| {
+        MonarrError::Policy(format!(
+            "monarr-probe header verification failed for '{}': {e}",
+            path.display()
+        ))
+    })?;
+    if require_container_magic {
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if matches!(ext.as_str(), "mkv" | "mp4" | "m4v" | "mov") && header.partial.is_none() {
+            return Err(MonarrError::Policy(format!(
+                "corrupt or unrecognized {ext} container header at '{}'",
+                path.display()
+            )));
+        }
+    }
+    Ok(header.partial)
+}
+
+/// Compute a file's BEP-52 SHA-256 `pieces_root` (64 lowercase hex; `""` for 0-byte files)
+/// via `monarr_metainfo::merkle`, reading over an `O_NOFOLLOW` descriptor with TOCTOU size checks.
+pub fn compute_file_pieces_root_hex(
+    path: &Path,
+    piece_length: Option<u64>,
+) -> Result<(String, u64)> {
+    let mut file = open_file_nofollow_rw(path, false)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(MonarrError::Policy(format!(
+            "pieces_root requires regular file '{}'",
+            path.display()
+        )));
+    }
+    let expected_len = meta.len();
+    if expected_len == 0 {
+        return Ok((String::new(), 0));
+    }
+    let pl = piece_length.unwrap_or_else(|| auto_piece_length(expected_len));
+    let pl_usize = usize::try_from(pl)
+        .map_err(|_| MonarrError::Config("piece_length exceeds addressable usize".into()))?;
+    let mut read_total = 0u64;
+
+    if expected_len <= pl {
+        let expected_usize = usize::try_from(expected_len)
+            .map_err(|_| MonarrError::Storage("single-piece file exceeds usize".into()))?;
+        let mut data = Vec::with_capacity(expected_usize);
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            let n = file.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            read_total = read_total
+                .checked_add(n as u64)
+                .ok_or_else(|| MonarrError::Storage("hashed byte count overflow".into()))?;
+            if read_total > expected_len {
+                return Err(MonarrError::Storage(format!(
+                    "file '{}' grew during BEP-52 hashing",
+                    path.display()
+                )));
+            }
+            data.extend_from_slice(&buf[..n]);
+        }
+        if read_total != expected_len {
+            return Err(MonarrError::Storage(format!(
+                "file '{}' changed size during BEP-52 hashing",
+                path.display()
+            )));
+        }
+        let root = compute_single_piece_file_merkle_root(&data);
+        return Ok((hex::encode(root), expected_len));
+    }
+
+    let mut piece_hashes = Vec::new();
+    let mut piece_buf = vec![0u8; pl_usize];
+    let mut in_piece = 0usize;
+    loop {
+        let n = file.read(&mut piece_buf[in_piece..])?;
+        if n == 0 {
+            break;
+        }
+        read_total = read_total
+            .checked_add(n as u64)
+            .ok_or_else(|| MonarrError::Storage("hashed byte count overflow".into()))?;
+        if read_total > expected_len {
+            return Err(MonarrError::Storage(format!(
+                "file '{}' grew during BEP-52 hashing",
+                path.display()
+            )));
+        }
+        in_piece += n;
+        if in_piece == pl_usize {
+            piece_hashes.push(compute_piece_merkle_root(&piece_buf, pl_usize));
+            in_piece = 0;
+        }
+    }
+    if read_total != expected_len {
+        return Err(MonarrError::Storage(format!(
+            "file '{}' changed size during BEP-52 hashing",
+            path.display()
+        )));
+    }
+    if in_piece > 0 {
+        piece_hashes.push(compute_piece_merkle_root(&piece_buf[..in_piece], pl_usize));
+    }
+    let root = compute_file_merkle_root(&piece_hashes, pl_usize);
+    Ok((hex::encode(root), expected_len))
+}
+
+fn ensure_subdir_no_symlink(root: &Path, sub: &str) -> Result<PathBuf> {
+    let root_meta = fs::symlink_metadata(root).map_err(|e| {
+        MonarrError::Policy(format!("seeds dir unavailable '{}': {e}", root.display()))
+    })?;
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        return Err(MonarrError::Policy(format!(
+            "refusing non-directory or symlink root '{}'",
+            root.display()
+        )));
+    }
+    let rel = Path::new(sub);
+    validate_safe_seed_rel_path(rel)?;
+    let target = root.join(rel);
+    match fs::symlink_metadata(&target) {
+        Ok(m) if m.file_type().is_symlink() || !m.is_dir() => {
+            return Err(MonarrError::Policy(format!(
+                "refusing symlink or non-directory seed folder '{}'",
+                target.display()
+            )));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir(&target).map_err(|err| {
+                MonarrError::Storage(format!(
+                    "failed creating seed folder '{}': {err}",
+                    target.display()
+                ))
+            })?;
+        }
+        Err(e) => return Err(MonarrError::Storage(e.to_string())),
+    }
+    Ok(target)
+}
+
+fn hardlink_or_copy_into_seeds(
+    seeds_dir: &Path,
+    info_hash_v1: &str,
+    src_path: &Path,
+    rel_dest: &Path,
+) -> Result<PathBuf> {
+    let hash_low = info_hash_v1.to_ascii_lowercase();
+    if hash_low.len() != 40 || !hash_low.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(MonarrError::Policy(
+            "invalid info_hash_v1 for seed folder".into(),
+        ));
+    }
+    validate_safe_seed_rel_path(rel_dest)?;
+    let _src_fd = open_file_nofollow_rw(src_path, false)?;
+    let release_dir = ensure_subdir_no_symlink(seeds_dir, &hash_low)?;
+    let mut cur = release_dir;
+    let comps: Vec<_> = rel_dest.components().collect();
+    for (idx, comp) in comps.iter().enumerate() {
+        cur.push(comp.as_os_str());
+        if idx + 1 < comps.len() {
+            match fs::symlink_metadata(&cur) {
+                Ok(m) if m.file_type().is_symlink() || !m.is_dir() => {
+                    return Err(MonarrError::Policy(format!(
+                        "refusing symlink or non-directory seed parent '{}'",
+                        cur.display()
+                    )));
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    fs::create_dir(&cur)?;
+                }
+                Err(e) => return Err(MonarrError::Storage(e.to_string())),
+            }
+        }
+    }
+
+    if let Ok(existing) = fs::symlink_metadata(&cur) {
+        if existing.file_type().is_symlink() || !existing.is_file() {
+            return Err(MonarrError::Policy(format!(
+                "refusing existing symlink or non-regular seed destination '{}'",
+                cur.display()
+            )));
+        }
+        return Ok(cur);
+    }
+
+    match fs::hard_link(src_path, &cur) {
+        Ok(()) => {
+            if let Some(parent) = cur.parent() {
+                sync_dir_best_effort(parent);
+            }
+            Ok(cur)
+        }
+        Err(_) => {
+            // Fallback copy with O_NOFOLLOW + create_new when cross-device hardlink is unavailable.
+            let mut src = open_file_nofollow_rw(src_path, false)?;
+            #[cfg(unix)]
+            let mut dst = {
+                use std::os::unix::fs::OpenOptionsExt;
+                OpenOptions::new()
+                    .create_new(true)
+                    .write(true)
+                    .mode(0o600)
+                    .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+                    .open(&cur)?
+            };
+            #[cfg(not(unix))]
+            let mut dst = OpenOptions::new().create_new(true).write(true).open(&cur)?;
+            std::io::copy(&mut src, &mut dst)?;
+            dst.sync_data()?;
+            if let Some(parent) = cur.parent() {
+                sync_dir_best_effort(parent);
+            }
+            Ok(cur)
+        }
+    }
+}
+
+fn persist_swarm_torrent_0600(
+    torrents_dir: &Path,
+    info_hash: &str,
+    bytes: &[u8],
+) -> Result<PathBuf> {
+    let lower = info_hash.to_ascii_lowercase();
+    if lower.len() != 40 || !lower.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(MonarrError::Policy(
+            "invalid info_hash_v1 for torrent persistence".into(),
+        ));
+    }
+    let dir_meta = fs::symlink_metadata(torrents_dir)?;
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        return Err(MonarrError::Policy(
+            "torrents_dir must be a non-symlink directory".into(),
+        ));
+    }
+    let dest = torrents_dir.join(format!("{lower}.torrent"));
+    let seq = COW_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = torrents_dir.join(format!(".{lower}.{}.{seq}.tmp", std::process::id()));
+    let _ = fs::remove_file(&tmp);
+    #[cfg(unix)]
+    let mut f = {
+        use std::os::unix::fs::OpenOptionsExt;
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+            .open(&tmp)?
+    };
+    #[cfg(not(unix))]
+    let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+    f.write_all(bytes)?;
+    f.sync_data()?;
+    drop(f);
+    fs::rename(&tmp, &dest).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        MonarrError::Storage(format!("failed finalizing swarm torrent: {e}"))
+    })?;
+    sync_dir_best_effort(torrents_dir);
+    Ok(dest)
+}
+
+async fn lookup_active_release_by_pieces_root(
+    catalog_db: &SwarmCatalogDb,
+    pieces_root_hex: &str,
+    length_bytes: u64,
+) -> Result<Vec<String>> {
+    let root = pieces_root_hex.trim().to_ascii_lowercase();
+    if root.is_empty() && length_bytes > 0 {
+        return Ok(Vec::new());
+    }
+    let len_i64 = i64::try_from(length_bytes)
+        .map_err(|_| MonarrError::Policy("length_bytes overflows i64".into()))?;
+    catalog_db
+        .call_conn(move |conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT f.info_hash_v1
+                     FROM catalog_release_files f
+                     JOIN catalog_releases r ON r.info_hash_v1 = f.info_hash_v1
+                     WHERE f.pieces_root_hex = ?1
+                       AND f.length_bytes = ?2
+                       AND r.quarantined_state = 'active'",
+                )
+                .map_err(|e| {
+                    MonarrError::Database(format!("active pieces_root lookup prepare failed: {e}"))
+                })?;
+            let rows = stmt
+                .query_map(params![root, len_i64], |r| r.get::<_, String>(0))
+                .map_err(|e| {
+                    MonarrError::Database(format!("active pieces_root lookup failed: {e}"))
+                })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(|e| MonarrError::Database(format!("row error: {e}")))?);
+            }
+            Ok(out)
+        })
+        .await
+}
+
+async fn query_circuit_breaker_reason(
+    swarm_db: &SwarmDb,
+    member_id: &str,
+) -> Result<Option<String>> {
+    let mid = member_id.to_string();
+    swarm_db
+        .call_conn(move |conn| {
+            let reason: Option<Option<String>> = conn
+                .query_row(
+                    "SELECT auto_ingest_paused_reason FROM swarm_member_state WHERE member_id = ?1",
+                    params![mid],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| MonarrError::Database(format!("circuit breaker query failed: {e}")))?;
+            Ok(reason.flatten().filter(|s| !s.trim().is_empty()))
+        })
+        .await
+}
+
+async fn persist_circuit_breaker_reason(
+    swarm_db: &SwarmDb,
+    member_id: &str,
+    reason: Option<String>,
+    now: DateTime<Utc>,
+) -> Result<()> {
+    let mid = member_id.to_string();
+    let ts = now.to_rfc3339_opts(SecondsFormat::Micros, true);
+    swarm_db
+        .call_conn(move |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|e| MonarrError::Database(format!("circuit breaker tx begin: {e}")))?;
+            tx.execute(
+                "INSERT OR IGNORE INTO swarm_member_state
+                 (member_id, unpaid_clawback_debt_mbp, activation_proof_claimed, self_retract_count_90d, updated_at)
+                 VALUES (?1, 0, 0, 0, ?2)",
+                params![mid, ts],
+            )
+            .map_err(|e| MonarrError::Database(format!("member state init failed: {e}")))?;
+            tx.execute(
+                "UPDATE swarm_member_state
+                 SET auto_ingest_paused_reason = ?2, updated_at = ?3
+                 WHERE member_id = ?1",
+                params![mid, reason, ts],
+            )
+            .map_err(|e| MonarrError::Database(format!("circuit breaker update failed: {e}")))?;
+            tx.commit()
+                .map_err(|e| MonarrError::Database(format!("circuit breaker tx commit: {e}")))?;
+            Ok(())
+        })
+        .await
+}
+
+async fn query_active_auto_publish_flag_reason(swarm_db: &SwarmDb) -> Result<Option<String>> {
+    swarm_db
+        .call_conn(|conn| {
+            let row: Option<(String, String, String)> = conn
+                .query_row(
+                    "SELECT f.flag_id, f.info_hash_v1, f.status
+                     FROM swarm_flags f
+                     JOIN swarm_ingest_queue q ON q.published_info_hash = f.info_hash_v1
+                     WHERE q.decision = 'publish'
+                       AND lower(f.status) NOT IN (
+                           'resolved', 'dismissed', 'rejected', 'ruled_dismissed', 'ruled_rejected', 'withdrawn'
+                       )
+                     ORDER BY f.created_at DESC
+                     LIMIT 1",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()
+                .map_err(|e| MonarrError::Database(format!("active flag check failed: {e}")))?;
+            Ok(row
+                .map(|(fid, hash, status)| format!("active_bad_upload_flag:{fid}:{hash}:{status}")))
+        })
+        .await
+}
+
+async fn count_recent_auto_publishes(swarm_db: &SwarmDb, now: DateTime<Utc>) -> Result<u32> {
+    let cutoff = now - ChronoDuration::seconds(AUTO_PUBLISH_WINDOW_SECS);
+    swarm_db
+        .call_conn(move |conn| {
+            let mut stmt = conn
+                .prepare("SELECT created_at FROM swarm_ingest_queue WHERE decision = 'publish'")
+                .map_err(|e| MonarrError::Database(format!("rate cap query prepare: {e}")))?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(0))
+                .map_err(|e| MonarrError::Database(format!("rate cap query failed: {e}")))?;
+            let mut count = 0u32;
+            for row in rows {
+                let raw = row.map_err(|e| MonarrError::Database(format!("row error: {e}")))?;
+                if let Ok(dt) = DateTime::parse_from_rfc3339(&raw) {
+                    let utc = dt.with_timezone(&Utc);
+                    if utc >= cutoff && utc <= now + ChronoDuration::seconds(60) {
+                        count = count.saturating_add(1);
+                    }
+                }
+            }
+            Ok(count)
+        })
+        .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn record_ingest_decision(
+    swarm_db: &SwarmDb,
+    cand: &IngestCandidate,
+    pieces_root_hex: Option<&str>,
+    disposition: IngestDisposition,
+    reason: &str,
+    published_info_hash: Option<&str>,
+    now: DateTime<Utc>,
+) -> Result<()> {
+    let id = Uuid::new_v4().to_string();
+    let mf_id = cand.media_file_id.clone();
+    let cat_id = cand.catalog_item_id.clone();
+    let src_backend = cand.source_backend.clone();
+    let src_dom = cand.source_tracker_domain.clone();
+    let tags_json = serde_json::to_string(&cand.tags)
+        .map_err(|e| MonarrError::Internal(format!("serialize tags failed: {e}")))?;
+    let lib_path = cand.library_path.to_string_lossy().to_string();
+    let pr = pieces_root_hex.map(str::to_string);
+    let decision = disposition.as_str().to_string();
+    let dec_reason = reason.to_string();
+    let pub_hash = published_info_hash.map(str::to_string);
+    let ts = now.to_rfc3339_opts(SecondsFormat::Micros, true);
+
+    swarm_db
+        .call_conn(move |conn| {
+            conn.execute(
+                "INSERT INTO swarm_ingest_queue (
+                    id, media_file_id, catalog_item_id, source_backend,
+                    source_tracker_domain, source_tags_json, library_path,
+                    pieces_root_hex, decision, decision_reason,
+                    published_info_hash, created_at, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                 ON CONFLICT(media_file_id) DO UPDATE SET
+                    decision = excluded.decision,
+                    decision_reason = excluded.decision_reason,
+                    pieces_root_hex = excluded.pieces_root_hex,
+                    published_info_hash = excluded.published_info_hash,
+                    updated_at = excluded.updated_at",
+                params![
+                    id,
+                    mf_id,
+                    cat_id,
+                    src_backend,
+                    src_dom,
+                    tags_json,
+                    lib_path,
+                    pr,
+                    decision,
+                    dec_reason,
+                    pub_hash,
+                    ts,
+                    ts,
+                ],
+            )
+            .map_err(|e| MonarrError::Database(format!("ingest queue upsert failed: {e}")))?;
+            Ok(())
+        })
+        .await
+}
+
+fn manifest_media_kind(kind: MediaKind) -> &'static str {
+    match kind {
+        MediaKind::Movie => "movie",
+        MediaKind::Tv | MediaKind::ChannelFeed | MediaKind::LiveChannel => "tv",
+        MediaKind::Music | MediaKind::Audiobook => "music",
+        MediaKind::Book | MediaKind::Comic | MediaKind::Manga => "book",
+        MediaKind::Subtitle | MediaKind::Adult => "other",
+    }
+}
+
+fn build_manifest_from_built(
+    cand: &IngestCandidate,
+    meta: &TorrentMetainfo,
+    torrent_bytes: &[u8],
+    member_id: &str,
+    swarm_id_short: &str,
+    log_seq: u64,
+    now: DateTime<Utc>,
+) -> Result<ReleaseManifestPayload> {
+    let (_root, raw_info_opt) = decode_with_raw_info(torrent_bytes)?;
+    let raw_info = raw_info_opt
+        .ok_or_else(|| MonarrError::Parse("built swarm torrent missing raw info dict".into()))?;
+    let raw_info_sha256 = hex::encode(Sha256::digest(raw_info));
+    let info_hash_v1 = meta.info_hash_v1_hex.to_ascii_lowercase();
+    let info_hash_v2 = meta
+        .info_hash_v2_hex
+        .as_deref()
+        .map(str::to_ascii_lowercase)
+        .ok_or_else(|| {
+            MonarrError::Policy("swarm auto-publish requires BEP-52 Hybrid info_hash_v2".into())
+        })?;
+
+    if !meta.is_private {
+        return Err(MonarrError::Policy(
+            "swarm auto-publish refused non-private metainfo".into(),
+        ));
+    }
+    let expected_source = format!("{SWARM_INFO_SOURCE_PREFIX}{swarm_id_short}");
+    if meta.source.as_deref() != Some(expected_source.as_str()) {
+        return Err(MonarrError::Policy(format!(
+            "swarm auto-publish source mismatch: expected '{expected_source}'"
+        )));
+    }
+    if let Some(ref ext_v1) = cand.external_info_hash_v1 {
+        if info_hash_v1.eq_ignore_ascii_case(ext_v1.trim()) {
+            return Err(MonarrError::Policy(
+                "info_hash_v1 collision with external torrent refused fail-closed".into(),
+            ));
+        }
+    }
+    if let Some(ref ext_v2) = cand.external_info_hash_v2 {
+        if info_hash_v2.eq_ignore_ascii_case(ext_v2.trim()) {
+            return Err(MonarrError::Policy(
+                "info_hash_v2 collision with external torrent refused fail-closed".into(),
+            ));
+        }
+    }
+
+    let mut files = Vec::new();
+    for f in &meta.files {
+        if f.is_padding {
+            continue;
+        }
+        let rel = f
+            .relative_path
+            .components()
+            .filter_map(|c| match c {
+                Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("/");
+        let pieces_root = match f.pieces_root {
+            Some(r) => hex::encode(r),
+            None if f.length == 0 => String::new(),
+            None => {
+                return Err(MonarrError::Policy(format!(
+                    "BEP-52 file '{rel}' missing pieces_root"
+                )));
+            }
+        };
+        files.push(ManifestFileEntry {
+            rel_path: rel,
+            length: f.length,
+            pieces_root,
+        });
+    }
+
+    let category = cand.category.unwrap_or(match cand.media_kind {
+        MediaKind::Movie => 2000,
+        MediaKind::Tv => 5000,
+        MediaKind::Music | MediaKind::Audiobook => 3000,
+        MediaKind::Book | MediaKind::Comic | MediaKind::Manga => 7000,
+        _ => 8000,
+    });
+
+    let payload = ReleaseManifestPayload {
+        log_seq,
+        info_hash_v1,
+        info_hash_v2,
+        raw_info_sha256,
+        title: cand.title.clone(),
+        clean_title: cand.title.to_ascii_lowercase(),
+        category,
+        media_kind: manifest_media_kind(cand.media_kind).to_string(),
+        imdb_id: cand.imdb_id.clone(),
+        tmdb_id: cand.tmdb_id,
+        tvdb_id: cand.tvdb_id,
+        season: cand.season,
+        episode: cand.episode,
+        year: cand.year,
+        mediainfo: cand.probe_mediainfo.clone(),
+        tags: cand.tags.clone(),
+        total_bytes: meta.total_size,
+        piece_length: meta.piece_length,
+        private: 1,
+        info_source: expected_source,
+        files,
+        uploader_id: member_id.to_string(),
+        published_at: now,
+        is_freeleech: false,
+        bounty_milli: 1_000,
+        fulfills_request_id: cand.fulfills_request_id.clone(),
+        supersedes: cand.supersedes.clone(),
+    };
+    payload.validate()?;
+    Ok(payload)
+}
+
+/// Persisted Ingest-to-Swarm execution service bound to isolated `swarm-data/` actors.
+#[derive(Clone)]
+pub struct SwarmIngestService {
+    paths: SwarmPaths,
+    swarm_db: SwarmDb,
+    catalog_db: SwarmCatalogDb,
+    swarm_id_hex: String,
+    swarm_id_short: String,
+    member_id: String,
+    bt_cfg: BtNativeConfig,
+}
+
+impl SwarmIngestService {
+    pub fn new(
+        paths: SwarmPaths,
+        cfg: &SwarmConfig,
+        swarm_db: SwarmDb,
+        catalog_db: SwarmCatalogDb,
+        swarm_id_hex: String,
+        swarm_id_short: String,
+        member_id: String,
+    ) -> Result<Self> {
+        let short = validate_swarm_id_short(&swarm_id_short)?;
+        paths.ensure_dirs_0700()?;
+        let bt_cfg = strict_swarm_bt_config(&paths, cfg);
+        Ok(Self {
+            paths,
+            swarm_db,
+            catalog_db,
+            swarm_id_hex,
+            swarm_id_short: short,
+            member_id,
+            bt_cfg,
+        })
+    }
+
+    pub fn paths(&self) -> &SwarmPaths {
+        &self.paths
+    }
+
+    /// Inspect `swarm_flags` for any active Bad-Upload Flag against an auto-published release
+    /// and persist `auto_ingest_paused_reason` in `swarm_member_state` immediately.
+    pub async fn sync_circuit_breaker(&self, now: DateTime<Utc>) -> Result<Option<String>> {
+        if let Some(existing) =
+            query_circuit_breaker_reason(&self.swarm_db, &self.member_id).await?
+        {
+            return Ok(Some(existing));
+        }
+        if let Some(flag_reason) = query_active_auto_publish_flag_reason(&self.swarm_db).await? {
+            persist_circuit_breaker_reason(
+                &self.swarm_db,
+                &self.member_id,
+                Some(flag_reason.clone()),
+                now,
+            )
+            .await?;
+            return Ok(Some(flag_reason));
+        }
+        Ok(None)
+    }
+
+    /// Explicitly clear a persisted circuit-breaker pause after operator review.
+    pub async fn clear_circuit_breaker(&self, now: DateTime<Utc>) -> Result<()> {
+        persist_circuit_breaker_reason(&self.swarm_db, &self.member_id, None, now).await
+    }
+
+    pub async fn recent_auto_publish_count(&self, now: DateTime<Utc>) -> Result<u32> {
+        count_recent_auto_publishes(&self.swarm_db, now).await
+    }
+
+    /// Execute the full Step A -> Step B -> Step C pipeline for one candidate.
+    pub async fn ingest_candidate(
+        &self,
+        policy: &SwarmIngestPolicy,
+        candidate: &IngestCandidate,
+        signing_key: &SwarmSigningKey,
+        next_log_seq: u64,
+        now: DateTime<Utc>,
+    ) -> Result<IngestOutcome> {
+        // Step A: hard immutable guardrails (always enforced even if policy is permissive).
+        if let Some((disp, reason)) = check_step_a_guardrails(candidate, true) {
+            record_ingest_decision(&self.swarm_db, candidate, None, disp, &reason, None, now)
+                .await?;
+            return Ok(IngestOutcome {
+                media_file_id: candidate.media_file_id.clone(),
+                disposition: disp,
+                decision: disp.as_str().to_string(),
+                reason,
+                pieces_root_hex: None,
+                matched_info_hash: None,
+                seed_paths: Vec::new(),
+                torrent_path: None,
+                manifest: None,
+            });
+        }
+
+        if !policy.auto_cross_seed_enabled && !policy.auto_publish_enabled {
+            let reason = "auto_cross_seed_enabled and auto_publish_enabled are both false";
+            return Ok(IngestOutcome {
+                media_file_id: candidate.media_file_id.clone(),
+                disposition: IngestDisposition::SkippedDisabled,
+                decision: IngestDisposition::SkippedDisabled.as_str().to_string(),
+                reason: reason.to_string(),
+                pieces_root_hex: None,
+                matched_info_hash: None,
+                seed_paths: Vec::new(),
+                torrent_path: None,
+                manifest: None,
+            });
+        }
+
+        if let Some((disp, reason)) = check_policy_filters(policy, candidate) {
+            record_ingest_decision(&self.swarm_db, candidate, None, disp, &reason, None, now)
+                .await?;
+            return Ok(IngestOutcome {
+                media_file_id: candidate.media_file_id.clone(),
+                disposition: disp,
+                decision: disp.as_str().to_string(),
+                reason,
+                pieces_root_hex: None,
+                matched_info_hash: None,
+                seed_paths: Vec::new(),
+                torrent_path: None,
+                manifest: None,
+            });
+        }
+
+        let release_files = scan_release_tree_safe(&candidate.library_path)?;
+        for file_path in &release_files {
+            if let Err(err) = verify_probe_integrity(
+                file_path,
+                candidate.probe_passed,
+                candidate.verify_container_magic,
+            ) {
+                let reason = err.to_string();
+                record_ingest_decision(
+                    &self.swarm_db,
+                    candidate,
+                    None,
+                    IngestDisposition::BlockedQuality,
+                    &reason,
+                    None,
+                    now,
+                )
+                .await?;
+                return Ok(IngestOutcome {
+                    media_file_id: candidate.media_file_id.clone(),
+                    disposition: IngestDisposition::BlockedQuality,
+                    decision: IngestDisposition::BlockedQuality.as_str().to_string(),
+                    reason,
+                    pieces_root_hex: None,
+                    matched_info_hash: None,
+                    seed_paths: Vec::new(),
+                    torrent_path: None,
+                    manifest: None,
+                });
+            }
+        }
+
+        // Step B: O(1) BEP-52 pieces_root dedup -> zero-download CoW cross-seed.
+        if release_files.len() == 1 {
+            let (pieces_root_hex, actual_len) =
+                compute_file_pieces_root_hex(&release_files[0], candidate.piece_length)?;
+            let matches = lookup_active_release_by_pieces_root(
+                &self.catalog_db,
+                &pieces_root_hex,
+                actual_len,
+            )
+            .await?;
+            if let Some(matched_hash) = matches.into_iter().next() {
+                if !policy.auto_cross_seed_enabled {
+                    let reason = "matching catalog release found but auto_cross_seed_enabled=false";
+                    return Ok(IngestOutcome {
+                        media_file_id: candidate.media_file_id.clone(),
+                        disposition: IngestDisposition::SkippedDisabled,
+                        decision: IngestDisposition::SkippedDisabled.as_str().to_string(),
+                        reason: reason.to_string(),
+                        pieces_root_hex: Some(pieces_root_hex),
+                        matched_info_hash: Some(matched_hash),
+                        seed_paths: Vec::new(),
+                        torrent_path: None,
+                        manifest: None,
+                    });
+                }
+                let fname = release_files[0]
+                    .file_name()
+                    .ok_or_else(|| MonarrError::Policy("seed file missing filename".into()))?;
+                let seed_dest = hardlink_or_copy_into_seeds(
+                    &self.paths.seeds_dir(),
+                    &matched_hash,
+                    &release_files[0],
+                    Path::new(fname),
+                )?;
+                let reason = format!("zero-download CoW cross-seed matched {matched_hash}");
+                record_ingest_decision(
+                    &self.swarm_db,
+                    candidate,
+                    Some(&pieces_root_hex),
+                    IngestDisposition::CrossSeed,
+                    &reason,
+                    Some(&matched_hash),
+                    now,
+                )
+                .await?;
+                return Ok(IngestOutcome {
+                    media_file_id: candidate.media_file_id.clone(),
+                    disposition: IngestDisposition::CrossSeed,
+                    decision: IngestDisposition::CrossSeed.as_str().to_string(),
+                    reason,
+                    pieces_root_hex: Some(pieces_root_hex),
+                    matched_info_hash: Some(matched_hash),
+                    seed_paths: vec![seed_dest],
+                    torrent_path: None,
+                    manifest: None,
+                });
+            }
+        }
+
+        // Step C: circuit-breaker pause + rolling 1h rate cap + BEP-52 Hybrid publish.
+        let pause_reason = match policy.circuit_breaker_paused_reason.clone() {
+            Some(r) => Some(r),
+            None => self.sync_circuit_breaker(now).await?,
+        };
+        if let Some(pause) = pause_reason {
+            let reason = format!("auto-ingest circuit breaker paused: {pause}");
+            record_ingest_decision(
+                &self.swarm_db,
+                candidate,
+                None,
+                IngestDisposition::BlockedCircuitBreaker,
+                &reason,
+                None,
+                now,
+            )
+            .await?;
+            return Ok(IngestOutcome {
+                media_file_id: candidate.media_file_id.clone(),
+                disposition: IngestDisposition::BlockedCircuitBreaker,
+                decision: IngestDisposition::BlockedCircuitBreaker
+                    .as_str()
+                    .to_string(),
+                reason,
+                pieces_root_hex: None,
+                matched_info_hash: None,
+                seed_paths: Vec::new(),
+                torrent_path: None,
+                manifest: None,
+            });
+        }
+
+        if !policy.auto_publish_enabled {
+            let reason = "auto_publish_enabled is false";
+            return Ok(IngestOutcome {
+                media_file_id: candidate.media_file_id.clone(),
+                disposition: IngestDisposition::SkippedDisabled,
+                decision: IngestDisposition::SkippedDisabled.as_str().to_string(),
+                reason: reason.to_string(),
+                pieces_root_hex: None,
+                matched_info_hash: None,
+                seed_paths: Vec::new(),
+                torrent_path: None,
+                manifest: None,
+            });
+        }
+
+        let recent = count_recent_auto_publishes(&self.swarm_db, now).await?;
+        let cap = policy.effective_max_auto_publishes_per_hour();
+        if recent >= cap {
+            let reason = format!("rolling 1h auto-publish cap reached ({recent}/{cap})");
+            record_ingest_decision(
+                &self.swarm_db,
+                candidate,
+                None,
+                IngestDisposition::BlockedRateCap,
+                &reason,
+                None,
+                now,
+            )
+            .await?;
+            return Ok(IngestOutcome {
+                media_file_id: candidate.media_file_id.clone(),
+                disposition: IngestDisposition::BlockedRateCap,
+                decision: IngestDisposition::BlockedRateCap.as_str().to_string(),
+                reason,
+                pieces_root_hex: None,
+                matched_info_hash: None,
+                seed_paths: Vec::new(),
+                torrent_path: None,
+                manifest: None,
+            });
+        }
+
+        let mut make_opts = MakeTorrentV2Options::swarm_preset(
+            candidate.library_path.clone(),
+            &self.swarm_id_short,
+            "Monarr-Swarm/1.0".to_string(),
+        )?;
+        make_opts.base.piece_length = candidate.piece_length;
+        let built = build_torrent_v2(&make_opts)?;
+        let validated_meta = validate_swarm_metainfo(&built.bytes, &self.bt_cfg)?;
+
+        let payload = build_manifest_from_built(
+            candidate,
+            &validated_meta,
+            &built.bytes,
+            &self.member_id,
+            &self.swarm_id_short,
+            next_log_seq,
+            now,
+        )?;
+        let manifest = ReleaseManifest::sign(signing_key, &self.swarm_id_hex, payload)?;
+        let info_hash_v1 = manifest.payload().info_hash_v1.clone();
+        let primary_root = manifest
+            .payload()
+            .files
+            .first()
+            .map(|f| f.pieces_root.clone());
+
+        // Seed locally first (hardlink into swarm-data/seeds/ + persist 0600 .torrent).
+        let mut seed_paths = Vec::with_capacity(release_files.len());
+        if candidate.library_path.is_file() {
+            let fname = candidate
+                .library_path
+                .file_name()
+                .ok_or_else(|| MonarrError::Policy("library file missing filename".into()))?;
+            seed_paths.push(hardlink_or_copy_into_seeds(
+                &self.paths.seeds_dir(),
+                &info_hash_v1,
+                &candidate.library_path,
+                Path::new(fname),
+            )?);
+        } else {
+            for f in &release_files {
+                let rel = f
+                    .strip_prefix(&candidate.library_path)
+                    .map_err(|e| MonarrError::Storage(e.to_string()))?;
+                seed_paths.push(hardlink_or_copy_into_seeds(
+                    &self.paths.seeds_dir(),
+                    &info_hash_v1,
+                    f,
+                    rel,
+                )?);
+            }
+        }
+        let torrent_path =
+            persist_swarm_torrent_0600(&self.paths.torrents_dir(), &info_hash_v1, &built.bytes)?;
+
+        // Persist signed ReleaseManifest into local catalog + record queue decision.
+        let manifest_json = String::from_utf8(manifest.to_bounded_json()?)
+            .map_err(|e| MonarrError::Parse(format!("manifest UTF-8 error: {e}")))?;
+        let cat_input = manifest
+            .payload()
+            .to_catalog_release_input(manifest_json, manifest.publisher_sig_b64().to_string())?;
+        self.catalog_db.upsert_release(cat_input).await?;
+
+        let reason = format!("published fresh BEP-52 Hybrid private=1 release {info_hash_v1}");
+        record_ingest_decision(
+            &self.swarm_db,
+            candidate,
+            primary_root.as_deref(),
+            IngestDisposition::Publish,
+            &reason,
+            Some(&info_hash_v1),
+            now,
+        )
+        .await?;
+
+        Ok(IngestOutcome {
+            media_file_id: candidate.media_file_id.clone(),
+            disposition: IngestDisposition::Publish,
+            decision: IngestDisposition::Publish.as_str().to_string(),
+            reason,
+            pieces_root_hex: primary_root,
+            matched_info_hash: Some(info_hash_v1),
+            seed_paths,
+            torrent_path: Some(torrent_path),
+            manifest: Some(manifest),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::{CatalogFileInput, CatalogReleaseInput};
+    use monarr_metainfo::metainfo::TorrentVersion;
+    use tempfile::TempDir;
+
+    fn test_swarm_id_hex() -> String {
+        hex::encode([0x42u8; 32])
+    }
+
+    fn make_service(tmp: &TempDir) -> SwarmIngestService {
+        let root = tmp.path().join("swarm-data");
+        let paths = SwarmPaths::new(root.clone());
+        paths.ensure_dirs_0700().unwrap();
+        let cfg = SwarmConfig {
+            enabled: true,
+            data_dir: root,
+            ..SwarmConfig::default()
+        };
+        let swarm_db = SwarmDb::open(&paths.swarm_db_path()).unwrap();
+        let catalog_db = SwarmCatalogDb::open(&paths.catalog_db_path()).unwrap();
+        SwarmIngestService::new(
+            paths,
+            &cfg,
+            swarm_db,
+            catalog_db,
+            test_swarm_id_hex(),
+            "alpha-01".to_string(),
+            "member-node-1".to_string(),
+        )
+        .unwrap()
+    }
+
+    fn permissive_policy() -> SwarmIngestPolicy {
+        SwarmIngestPolicy {
+            auto_publish_enabled: true,
+            auto_cross_seed_enabled: true,
+            allowed_source_backends: vec![
+                "usenet".into(),
+                "nzb".into(),
+                "btn".into(),
+                "qbit".into(),
+            ],
+            allowed_media_kinds: vec![MediaKind::Movie, MediaKind::Tv],
+            require_probe_ok: false,
+            min_height_px: None,
+            allowed_tags: None,
+            max_auto_publishes_per_hour: 999, // must still clamp to <= 10!
+            circuit_breaker_paused_reason: None,
+        }
+    }
+
+    fn base_candidate(id: &str, path: PathBuf, len: u64) -> IngestCandidate {
+        IngestCandidate {
+            media_file_id: id.to_string(),
+            catalog_item_id: format!("cat-{id}"),
+            title: format!("Sample.Movie.{id}.2026.1080p.WEB-DL"),
+            media_kind: MediaKind::Movie,
+            source_backend: "usenet".to_string(),
+            source_tracker_domain: None,
+            source_announce_urls: Vec::new(),
+            exclusive: false,
+            tags: Vec::new(),
+            library_path: path,
+            length_bytes: len,
+            piece_length: Some(16_384),
+            probe_passed: Some(true),
+            probe_height_px: Some(1080),
+            probe_mediainfo: ManifestMediaInfo::default(),
+            verify_container_magic: false,
+            external_info_hash_v1: None,
+            external_info_hash_v2: None,
+            precomputed_pieces_root_hex: None,
+            matched_catalog_info_hash: None,
+            category: None,
+            imdb_id: None,
+            tmdb_id: None,
+            tvdb_id: None,
+            season: None,
+            episode: None,
+            year: Some(2026),
+            fulfills_request_id: None,
+            supersedes: None,
+        }
+    }
+
+    fn sha256_file_hex(path: &Path) -> String {
+        let bytes = fs::read(path).unwrap();
+        hex::encode(Sha256::digest(bytes))
+    }
+
+    #[test]
+    fn default_policy_fails_closed_and_hard_caps_rate() {
+        let def = SwarmIngestPolicy::default();
+        assert!(!def.auto_publish_enabled);
+        assert!(!def.auto_cross_seed_enabled);
+        assert_eq!(def.effective_max_auto_publishes_per_hour(), 10);
+
+        let perm = permissive_policy();
+        assert_eq!(perm.effective_max_auto_publishes_per_hour(), 10);
+
+        let c = base_candidate("c1", PathBuf::from("/lib/Movie.mkv"), 100);
+        let prev = preview_ingest_batch(&def, &[c]);
+        assert_eq!(prev[0].disposition, IngestDisposition::SkippedDisabled);
+    }
+
+    #[tokio::test]
+    async fn immutable_guardrails_block_btn_ptp_obfuscated_exclusive_noswarm_and_exe_with_zero_disk_mutation(
+    ) {
+        let tmp = TempDir::new().unwrap();
+        let svc = make_service(&tmp);
+        let lib_dir = tmp.path().join("library");
+        fs::create_dir_all(&lib_dir).unwrap();
+        let mkv = lib_dir.join("Show.S01E01.mkv");
+        let exe = lib_dir.join("Installer.exe");
+        fs::write(&mkv, vec![0x33u8; 32_768]).unwrap();
+        fs::write(&exe, vec![0x4Du8; 1_024]).unwrap();
+
+        let policy = permissive_policy();
+        let key = SwarmSigningKey::generate().unwrap();
+        let now = Utc::now();
+
+        let blocked_cases: Vec<(IngestCandidate, IngestDisposition, &str)> = vec![
+            (
+                {
+                    let mut c = base_candidate("btn1", mkv.clone(), 32_768);
+                    c.source_tracker_domain = Some("https://tracker.landof.tv/announce".into());
+                    c
+                },
+                IngestDisposition::BlockedExclusiveSource,
+                DECISION_BLOCKED_EXCLUSIVE_SOURCE,
+            ),
+            (
+                {
+                    let mut c = base_candidate("btn2", mkv.clone(), 32_768);
+                    c.source_tracker_domain = Some("https://broadcasthe.net/announce".into());
+                    c
+                },
+                IngestDisposition::BlockedExclusiveSource,
+                DECISION_BLOCKED_EXCLUSIVE_SOURCE,
+            ),
+            (
+                {
+                    let mut c = base_candidate("ptp1", mkv.clone(), 32_768);
+                    c.source_tracker_domain =
+                        Some("https://please.passthepopcorn.me/announce".into());
+                    c
+                },
+                IngestDisposition::BlockedExclusiveSource,
+                DECISION_BLOCKED_EXCLUSIVE_SOURCE,
+            ),
+            (
+                {
+                    let mut c = base_candidate("pct1", mkv.clone(), 32_768);
+                    c.source_tracker_domain = Some("https://tracker%2elandof%2etv/announce".into());
+                    c
+                },
+                IngestDisposition::BlockedExclusiveSource,
+                DECISION_BLOCKED_EXCLUSIVE_SOURCE,
+            ),
+            (
+                {
+                    let mut c = base_candidate("pct2", mkv.clone(), 32_768);
+                    c.source_tracker_domain =
+                        Some("https://safe.example\\@tracker.landof.tv/announce".into());
+                    c
+                },
+                IngestDisposition::BlockedExclusiveSource,
+                DECISION_BLOCKED_EXCLUSIVE_SOURCE,
+            ),
+            (
+                {
+                    let mut c = base_candidate("pct3", mkv.clone(), 32_768);
+                    c.source_announce_urls =
+                        vec!["https://tracker%252elandof%252etv/announce".into()];
+                    c
+                },
+                IngestDisposition::BlockedExclusiveSource,
+                DECISION_BLOCKED_EXCLUSIVE_SOURCE,
+            ),
+            (
+                {
+                    let mut c = base_candidate("excl1", mkv.clone(), 32_768);
+                    c.exclusive = true;
+                    c
+                },
+                IngestDisposition::BlockedExclusiveSource,
+                DECISION_BLOCKED_EXCLUSIVE_SOURCE,
+            ),
+            (
+                {
+                    let mut c = base_candidate("back1", mkv.clone(), 32_768);
+                    c.source_backend = "btn".into();
+                    c
+                },
+                IngestDisposition::BlockedExclusiveSource,
+                DECISION_BLOCKED_EXCLUSIVE_SOURCE,
+            ),
+            (
+                {
+                    let mut c = base_candidate("ns1", mkv.clone(), 32_768);
+                    c.tags = vec!["No-Swarm".into()];
+                    c
+                },
+                IngestDisposition::BlockedNoSwarm,
+                "blocked_no_swarm",
+            ),
+            (
+                {
+                    let mut c = base_candidate("ns2", mkv.clone(), 32_768);
+                    c.tags = vec!["no-mycelium".into()];
+                    c
+                },
+                IngestDisposition::BlockedNoSwarm,
+                "blocked_no_swarm",
+            ),
+            (
+                base_candidate("exe1", exe.clone(), 1_024),
+                IngestDisposition::BlockedUnsafeExt,
+                "blocked_unsafe_ext",
+            ),
+            (
+                {
+                    let mut c = base_candidate("probe1", mkv.clone(), 32_768);
+                    c.probe_passed = Some(false);
+                    c
+                },
+                IngestDisposition::BlockedQuality,
+                "blocked_quality",
+            ),
+        ];
+
+        // Dry-run preview must flag 100% of blocked cases identically with zero writes.
+        let just_cands: Vec<_> = blocked_cases.iter().map(|(c, _, _)| c.clone()).collect();
+        let previews = preview_ingest_batch(&policy, &just_cands);
+        for (idx, ((_, exp_disp, exp_str), prev)) in
+            blocked_cases.iter().zip(previews.iter()).enumerate()
+        {
+            assert_eq!(prev.disposition, *exp_disp, "preview mismatch at idx {idx}");
+            assert_eq!(
+                prev.decision, *exp_str,
+                "preview decision mismatch at idx {idx}"
+            );
+        }
+
+        // Execution must block 100% with zero files created in seeds/ or torrents/.
+        for (seq, (cand, exp_disp, exp_str)) in blocked_cases.into_iter().enumerate() {
+            let outcome = svc
+                .ingest_candidate(&policy, &cand, &key, (seq + 1) as u64, now)
+                .await
+                .unwrap();
+            assert_eq!(outcome.disposition, exp_disp);
+            assert_eq!(outcome.decision, exp_str);
+            assert!(outcome.seed_paths.is_empty());
+            assert!(outcome.torrent_path.is_none());
+            assert!(outcome.manifest.is_none());
+        }
+        assert_eq!(fs::read_dir(svc.paths().seeds_dir()).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(svc.paths().torrents_dir()).unwrap().count(), 0);
+
+        // Corrupt .mkv container header fails closed when verify_container_magic is enabled.
+        let mut corrupt = base_candidate("corrupt1", mkv.clone(), 32_768);
+        corrupt.verify_container_magic = true;
+        let corrupt_out = svc
+            .ingest_candidate(&policy, &corrupt, &key, 99, now)
+            .await
+            .unwrap();
+        assert_eq!(corrupt_out.disposition, IngestDisposition::BlockedQuality);
+        assert_eq!(fs::read_dir(svc.paths().seeds_dir()).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn exact_pieces_root_cross_seeds_zero_download_and_cow_protects_library_inode() {
+        let tmp = TempDir::new().unwrap();
+        let svc = make_service(&tmp);
+        let lib_dir = tmp.path().join("library");
+        fs::create_dir_all(&lib_dir).unwrap();
+        let src_file = lib_dir.join("Movie.2026.mkv");
+        let original_bytes = vec![0x5Au8; 40_000];
+        fs::write(&src_file, &original_bytes).unwrap();
+        let original_sha = sha256_file_hex(&src_file);
+
+        let (root_hex, len) = compute_file_pieces_root_hex(&src_file, Some(16_384)).unwrap();
+        let match_hash = hex::encode([0xAAu8; 20]);
+        svc.catalog_db
+            .upsert_release(CatalogReleaseInput {
+                info_hash_v1: match_hash.clone(),
+                info_hash_v2: hex::encode([0xBBu8; 32]),
+                raw_info_sha256: hex::encode([0xCCu8; 32]),
+                log_seq: 1,
+                title: "Movie 2026".into(),
+                clean_title: "movie 2026".into(),
+                category: 2000,
+                media_kind: "movie".into(),
+                imdb_id: None,
+                tmdb_id: None,
+                tvdb_id: None,
+                season: None,
+                episode: None,
+                year: Some(2026),
+                resolution: Some("1080p".into()),
+                video_codec: Some("hevc".into()),
+                hdr_format: None,
+                audio_codec: None,
+                audio_channels: None,
+                edition: None,
+                release_group: Some("MYC".into()),
+                tags_text: String::new(),
+                total_bytes: len as i64,
+                piece_length: 16_384,
+                file_count: 1,
+                uploader_id: "peer-1".into(),
+                published_at: "2026-01-01T00:00:00Z".into(),
+                manifest_json: "{}".into(),
+                publisher_sig_b64: "sig".into(),
+                files: vec![CatalogFileInput {
+                    pieces_root_hex: root_hex.clone(),
+                    file_index: 0,
+                    rel_path: "Movie.2026.mkv".into(),
+                    length_bytes: len as i64,
+                }],
+            })
+            .await
+            .unwrap();
+
+        let policy = permissive_policy();
+        let key = SwarmSigningKey::generate().unwrap();
+        let cand = base_candidate("xseed1", src_file.clone(), len);
+        let outcome = svc
+            .ingest_candidate(&policy, &cand, &key, 2, Utc::now())
+            .await
+            .unwrap();
+        assert_eq!(outcome.disposition, IngestDisposition::CrossSeed);
+        assert_eq!(
+            outcome.matched_info_hash.as_deref(),
+            Some(match_hash.as_str())
+        );
+        assert_eq!(outcome.seed_paths.len(), 1);
+        assert!(outcome.torrent_path.is_none());
+
+        // Simulate corrupt-piece rewrite on the cross-seed copy via CoW break.
+        let seeds_dir = svc.paths().seeds_dir();
+        let rel = outcome.seed_paths[0].strip_prefix(&seeds_dir).unwrap();
+        let broke = rewrite_seed_piece_cow(&seeds_dir, rel, 0, &[0xFFu8; 4096]).unwrap();
+        #[cfg(unix)]
+        assert!(broke, "hardlinked seed must break CoW before rewrite");
+        #[cfg(not(unix))]
+        let _ = broke;
+
+        // Original hardlinked library file MUST remain byte-exact.
+        assert_eq!(sha256_file_hex(&src_file), original_sha);
+        assert_ne!(sha256_file_hex(&outcome.seed_paths[0]), original_sha);
+
+        // Traversal and symlink rejection on Wall 4 boundary.
+        assert!(rewrite_seed_piece_cow(&seeds_dir, Path::new("../escape.mkv"), 0, b"bad").is_err());
+        #[cfg(unix)]
+        {
+            let link_path = seeds_dir.join("sym.mkv");
+            std::os::unix::fs::symlink(&src_file, &link_path).unwrap();
+            assert!(break_hardlink_cow_nofollow(&link_path).is_err());
+            assert!(rewrite_seed_piece_cow(&seeds_dir, Path::new("sym.mkv"), 0, b"bad").is_err());
+            assert_eq!(sha256_file_hex(&src_file), original_sha);
+        }
+    }
+
+    #[tokio::test]
+    async fn fresh_publish_hybrid_private_rate_cap_and_circuit_breaker_pause() {
+        let tmp = TempDir::new().unwrap();
+        let svc = make_service(&tmp);
+        let lib_dir = tmp.path().join("library");
+        fs::create_dir_all(&lib_dir).unwrap();
+        let policy = permissive_policy();
+        let key = SwarmSigningKey::generate().unwrap();
+        let pk = key.public_key_bytes();
+        let now = Utc::now();
+
+        let mut published_hashes = Vec::new();
+        for idx in 1..=11u8 {
+            let f = lib_dir.join(format!("Release.{idx:02}.mkv"));
+            fs::write(&f, vec![idx.wrapping_mul(17); 24_000]).unwrap();
+            let mut cand = base_candidate(&format!("pub-{idx:02}"), f, 24_000);
+            cand.external_info_hash_v1 = Some(hex::encode([0xEEu8; 20]));
+            cand.external_info_hash_v2 = Some(hex::encode([0xDDu8; 32]));
+            let outcome = svc
+                .ingest_candidate(&policy, &cand, &key, u64::from(idx), now)
+                .await
+                .unwrap();
+
+            if idx <= 10 {
+                assert_eq!(outcome.disposition, IngestDisposition::Publish);
+                let torrent_path = outcome.torrent_path.unwrap();
+                let raw_torrent = fs::read(&torrent_path).unwrap();
+                let meta = TorrentMetainfo::from_bytes(&raw_torrent).unwrap();
+                assert_eq!(meta.protocol_version, TorrentVersion::Hybrid);
+                assert!(meta.is_private);
+                assert_eq!(meta.source.as_deref(), Some("MONARR-SWARM:alpha-01"));
+                assert!(meta.all_announce_urls().is_empty());
+                assert_ne!(meta.info_hash_v1_hex, hex::encode([0xEEu8; 20]));
+                let manifest = outcome.manifest.unwrap();
+                manifest.verify(&pk, &test_swarm_id_hex()).unwrap();
+                assert_eq!(manifest.payload().private, 1);
+                assert_eq!(manifest.payload().info_source, "MONARR-SWARM:alpha-01");
+                published_hashes.push(manifest.payload().info_hash_v1.clone());
+            } else {
+                // 11th auto-publish in 1h MUST hit hard ceiling of 10!
+                assert_eq!(outcome.disposition, IngestDisposition::BlockedRateCap);
+                assert_eq!(outcome.decision, "blocked_rate_cap");
+                assert!(outcome.torrent_path.is_none());
+            }
+        }
+        assert_eq!(published_hashes.len(), 10);
+
+        // Dry-run preview batch with 12 items also caps at 10 publishes.
+        let batch_cands: Vec<_> = (0..12)
+            .map(|i| {
+                base_candidate(
+                    &format!("dry-{i}"),
+                    lib_dir.join(format!("dry-{i}.mkv")),
+                    1_000,
+                )
+            })
+            .collect();
+        let previews = preview_ingest_batch(&policy, &batch_cands);
+        assert_eq!(
+            previews
+                .iter()
+                .filter(|p| p.disposition == IngestDisposition::Publish)
+                .count(),
+            10
+        );
+        assert_eq!(
+            previews
+                .iter()
+                .filter(|p| p.disposition == IngestDisposition::BlockedRateCap)
+                .count(),
+            2
+        );
+
+        // Advance clock past the 1h rate window so only circuit breaker can block publish.
+        let later = now + ChronoDuration::seconds(3700);
+        let f_after = lib_dir.join("AfterFlag.mkv");
+        fs::write(&f_after, vec![0xC3u8; 24_000]).unwrap();
+        let cand_after = base_candidate("after-flag", f_after, 24_000);
+
+        // A resolved frivolous (rejected) flag MUST NOT trip the circuit breaker.
+        let target_hash_rej = published_hashes[0].clone();
+        svc.swarm_db
+            .call_conn(move |conn| {
+                conn.execute(
+                    "INSERT INTO swarm_flags (
+                        flag_id, info_hash_v1, reporter_id, reporter_sponsor_id,
+                        reporter_subnet, reason_code, severity_class, bond_mbp,
+                        status, ruling, ruled_at, created_at
+                     ) VALUES ('flag-rej', ?1, 'rep-0', 'sp-0', '10.0.0.0/24',
+                               'spam', 'defect', 100000, 'resolved', 'rejected',
+                               '2026-12-26T00:05:00Z', '2026-12-26T00:00:00Z')",
+                    params![target_hash_rej],
+                )
+                .unwrap();
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert_eq!(svc.sync_circuit_breaker(later).await.unwrap(), None);
+        let rej_prev = preview_ingest_batch_with_db(
+            &policy,
+            &svc.swarm_db,
+            &svc.catalog_db,
+            "member-node-1",
+            later,
+            std::slice::from_ref(&cand_after),
+        )
+        .await
+        .unwrap();
+        assert_eq!(rej_prev[0].disposition, IngestDisposition::Publish);
+
+        // Insert 1 active Bad-Upload Flag against an auto-published release.
+        let target_hash = published_hashes[0].clone();
+        svc.swarm_db
+            .call_conn(move |conn| {
+                conn.execute(
+                    "INSERT INTO swarm_flags (
+                        flag_id, info_hash_v1, reporter_id, reporter_sponsor_id,
+                        reporter_subnet, reason_code, severity_class, bond_mbp,
+                        status, created_at
+                     ) VALUES ('flag-1', ?1, 'rep-1', 'sp-1', '10.0.1.0/24',
+                               'bad_encode', 'defect', 100000, 'open', '2026-12-26T00:00:00Z')",
+                    params![target_hash],
+                )
+                .unwrap();
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        let blocked = svc
+            .ingest_candidate(&policy, &cand_after, &key, 99, later)
+            .await
+            .unwrap();
+        assert_eq!(
+            blocked.disposition,
+            IngestDisposition::BlockedCircuitBreaker
+        );
+        assert_eq!(blocked.decision, "blocked_circuit_breaker");
+
+        // Confirm pause reason persisted in swarm_member_state.
+        let persisted = query_circuit_breaker_reason(&svc.swarm_db, "member-node-1")
+            .await
+            .unwrap();
+        assert!(persisted.unwrap().contains("flag-1"));
+
+        // Dry-run DB preview also reflects persisted circuit breaker pause.
+        let db_prev = preview_ingest_batch_with_db(
+            &policy,
+            &svc.swarm_db,
+            &svc.catalog_db,
+            "member-node-1",
+            later,
+            std::slice::from_ref(&cand_after),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            db_prev[0].disposition,
+            IngestDisposition::BlockedCircuitBreaker
+        );
+
+        // Resolving flag-1 as honest_defect keeps the persisted pause active until operator
+        // calls clear_circuit_breaker(), and MUST NOT re-trip once cleared.
+        svc.swarm_db
+            .call_conn(|conn| {
+                conn.execute(
+                    "UPDATE swarm_flags SET status = 'resolved', ruling = 'honest_defect',
+                     ruled_at = '2026-12-26T01:00:00Z' WHERE flag_id = 'flag-1'",
+                    [],
+                )
+                .unwrap();
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert!(svc.sync_circuit_breaker(later).await.unwrap().is_some());
+        svc.clear_circuit_breaker(later).await.unwrap();
+        assert_eq!(svc.sync_circuit_breaker(later).await.unwrap(), None);
+        let cleared_prev = preview_ingest_batch_with_db(
+            &policy,
+            &svc.swarm_db,
+            &svc.catalog_db,
+            "member-node-1",
+            later,
+            &[cand_after],
+        )
+        .await
+        .unwrap();
+        assert_eq!(cleared_prev[0].disposition, IngestDisposition::Publish);
+    }
+}
