@@ -6902,6 +6902,7 @@ mod tests {
                 "web.auth_token"
                     | "mcp.auth_token"
                     | "swarm.node_ed25519_pkcs8"
+                    | "swarm.billing_token"
                     | "swarm.capmail_token"
                     | "swarm.voucher_blinding_seed"
             ) {
