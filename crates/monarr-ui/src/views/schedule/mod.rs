@@ -486,6 +486,7 @@ pub fn schedule_view() -> AnyView {
     ));
     let focused_source = RwSignal::new(get_stored("monarr_cal_source").unwrap_or_default());
     let sources_pop_open = crate::components::dom::sig_bool(false);
+    let sources_pop_tab = crate::components::dom::sig_bool(false);
     let source_pop_query = crate::components::dom::sig_str("");
 
     let premieres_card_size = RwSignal::new(initial_card_size);
@@ -1238,6 +1239,7 @@ pub fn schedule_view() -> AnyView {
                         focused_source,
                         muted_sources,
                         sources_pop_open,
+                        sources_pop_tab,
                         source_pop_query,
                         card_size: premieres_card_size,
                         query: search,

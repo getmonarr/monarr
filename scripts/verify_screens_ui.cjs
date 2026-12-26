@@ -363,8 +363,37 @@ runWithBrowserSession(async ({ page, base, errors }) => {
   assert.ok(await page.locator('.prem-cat-tag').count() >= 14);
   await saveShot('premieres-grouped-light.png');
 
-  // Language filtering: English + untagged vs English only.
+  // Sort: Language (English first) orders English → named A–Z within each category.
+  await sortSel.selectOption('lang_asc');
+  const sortedLangs = await page.locator('.cal-premieres-section').first().locator('.prem-lang-tag').allTextContents();
+  assert.deepEqual(sortedLangs, [
+    'English', 'English', 'English',
+    'Chinese', 'Chinese', 'Chinese', 'Chinese', 'Chinese',
+    'Hindi', 'Italian', 'Japanese', 'Korean',
+  ]);
+
+  // Sort: Group by Language groups English first → A–Z → Untagged last and keeps per-card Hide source visible.
+  await sortSel.selectOption('lang_group');
+  const langGroupHeads = await page.locator('.prem-lang-group .prem-source-head h3').allTextContents();
+  assert.deepEqual(langGroupHeads, ['English', 'Chinese', 'Hindi', 'Italian', 'Japanese', 'Korean', 'Untagged']);
+  const langCardMuteCount = await page.locator('.prem-lang-group .prem-card-mute').count();
+  assert.ok(langCardMuteCount > 0, 'expected per-card Hide source buttons in language groups');
+  assert.equal(await page.locator('.prem-lang-group .prem-card-mute').first().isVisible(), true);
+  await saveShot('premieres-lang-grouped-light.png');
+
+  // One-click [Only] / [All languages] toggle on English language group header.
   const langSel = page.getByLabel('Filter by language');
+  await page.locator('.prem-lang-group').first().getByRole('button', { name: 'Only' }).click();
+  assert.equal(await langSel.inputValue(), 'en');
+  assert.equal(await page.locator('.cal-premiere-card').count(), 4);
+  await page.locator('.prem-lang-group').first().getByRole('button', { name: 'All languages' }).click();
+  assert.equal(await langSel.inputValue(), 'all');
+  assert.equal(await page.locator('.cal-premiere-card').count(), 14);
+
+  // Return to Group by Source for existing persistence & muting checks.
+  await sortSel.selectOption('source_group');
+
+  // Language filtering: English + untagged vs English only.
   await langSel.selectOption('en_or_unknown');
   assert.equal(await page.locator('.cal-premiere-card').count(), 5);
   await langSel.selectOption('en');
@@ -372,13 +401,54 @@ runWithBrowserSession(async ({ page, base, errors }) => {
   await langSel.selectOption('all');
   assert.equal(await page.locator('.cal-premiere-card').count(), 14);
 
-  // Sources popover bulk mute targets only the 5 100%-non-English named sources.
+  // Sources dialog: wide layout, single scrollbar, zero text truncation, 2-tab Visible/Muted switcher.
   await page.locator('.prem-src-trigger').click();
   const pop = page.getByRole('dialog', { name: 'Sources filter' });
   await pop.waitFor();
+  const popAudit = await pop.evaluate(el => {
+    const r = el.getBoundingClientRect();
+    const names = [...el.querySelectorAll('.prem-src-name')].map(n => ({
+      text: n.textContent || '',
+      clipped: n.scrollWidth > n.clientWidth + 1,
+    }));
+    const langs = [...el.querySelectorAll('.prem-src-langs')].map(n => ({
+      text: n.textContent || '',
+      clipped: n.scrollWidth > n.clientWidth + 1,
+    }));
+    return {
+      width: r.width,
+      outerScroll: el.scrollHeight > el.clientHeight + 2,
+      names,
+      langs,
+    };
+  });
+  assert.ok(popAudit.width >= 500, `expected wide Sources dialog >= 500px, got ${popAudit.width}`);
+  assert.equal(popAudit.outerScroll, false, 'Sources dialog should not have outer scrollbar');
+  assert.deepEqual(popAudit.names.filter(x => x.clipped), [], `clipped source names: ${JSON.stringify(popAudit.names)}`);
+  assert.deepEqual(popAudit.langs.filter(x => x.clipped), [], `clipped source languages: ${JSON.stringify(popAudit.langs)}`);
+  const netflixLangs = await pop.locator('.prem-src-row', { hasText: 'Netflix' }).locator('.prem-src-langs').textContent();
+  assert.equal(netflixLangs, 'English, Hindi, Italian');
+  await pop.getByRole('button', { name: 'Visible (9)' }).waitFor();
+  await pop.getByRole('button', { name: 'Muted (0)' }).waitFor();
   await saveShot('premieres-sources-pop-light.png');
+
   await pop.getByRole('button', { name: 'Mute 5 non-English sources' }).click();
-  await page.getByRole('button', { name: 'Close' }).click();
+  await pop.getByRole('button', { name: 'Visible (4)' }).waitFor();
+  await pop.getByRole('button', { name: 'Muted (5)' }).click();
+  for (const mutedSrc of ['CCTV-8', 'iQIYI', 'Mango TV', 'Tencent QQ', 'Viki']) {
+    await pop.locator('.prem-src-row', { hasText: mutedSrc }).waitFor();
+  }
+  const mutedAudit = await pop.evaluate(el => ({
+    outerScroll: el.scrollHeight > el.clientHeight + 2,
+    clippedNames: [...el.querySelectorAll('.prem-src-name')].filter(n => n.scrollWidth > n.clientWidth + 1).map(n => n.textContent),
+    langCount: el.querySelectorAll('.prem-src-langs').length,
+  }));
+  assert.equal(mutedAudit.outerScroll, false, 'Muted tab should not cause outer scrollbar');
+  assert.deepEqual(mutedAudit.clippedNames, []);
+  assert.equal(mutedAudit.langCount, 5);
+  await saveShot('premieres-sources-pop-muted-light.png');
+  await pop.getByRole('button', { name: 'Visible (4)' }).click();
+  await pop.getByRole('button', { name: 'Close' }).click();
   assert.equal(await page.locator('.cal-premiere-card').count(), 8);
   await page.locator('.prem-src-trigger', { hasText: '5 muted' }).waitFor();
 
@@ -416,7 +486,13 @@ runWithBrowserSession(async ({ page, base, errors }) => {
     await page.evaluate(t => { document.documentElement.dataset.theme = t; }, theme);
     await page.setViewportSize({ width: 1440, height: 900 });
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `premieres desktop overflow in ${theme}`);
-    if (theme === 'dark') await saveShot('premieres-desktop-dark.png');
+    if (theme === 'dark') {
+      await saveShot('premieres-desktop-dark.png');
+      await page.locator('.prem-src-trigger').click();
+      await pop.waitFor();
+      await saveShot('premieres-sources-pop-dark.png');
+      await pop.getByRole('button', { name: 'Close' }).click();
+    }
     const domAudit = await page.evaluate(() => {
       const imgs = [...document.querySelectorAll('.cal-premieres-wrap img')];
       const broken = imgs.filter(img => img.complete && img.naturalWidth === 0).length;
@@ -430,7 +506,23 @@ runWithBrowserSession(async ({ page, base, errors }) => {
     for (const width of [390, 375]) {
       await page.setViewportSize({ width, height: 844 });
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `premieres mobile ${width}px overflow in ${theme}`);
-      if (width === 390 && theme === 'light') await saveShot('premieres-mobile-light.png');
+      if (width === 390 && theme === 'light') {
+        await saveShot('premieres-mobile-light.png');
+        await page.locator('.prem-src-trigger').click();
+        await pop.waitFor();
+        const mobPopAudit = await pop.evaluate(el => ({
+          outerScroll: el.scrollHeight > el.clientHeight + 2,
+          overflow: document.documentElement.scrollWidth > innerWidth,
+          clippedNames: [...el.querySelectorAll('.prem-src-name')].filter(n => n.scrollWidth > n.clientWidth + 1).map(n => n.textContent),
+          minBtnH: Math.min(...[...el.querySelectorAll('.btn, .seg-btn')].map(b => b.getBoundingClientRect().height)),
+        }));
+        assert.equal(mobPopAudit.overflow, false, 'mobile Sources dialog page overflow');
+        assert.equal(mobPopAudit.outerScroll, false, 'mobile Sources dialog outer scrollbar');
+        assert.deepEqual(mobPopAudit.clippedNames, []);
+        assert.ok(mobPopAudit.minBtnH >= 44, `mobile Sources dialog button height < 44px: ${mobPopAudit.minBtnH}`);
+        await saveShot('premieres-sources-pop-mobile-light.png');
+        await pop.getByRole('button', { name: 'Close' }).click();
+      }
       const selectBox = await page.getByLabel('Sort premieres').boundingBox();
       assert.ok(selectBox && selectBox.height >= 44, `mobile sort target ${width}px ${theme}: ${JSON.stringify(selectBox)}`);
       const trigBox = await page.locator('.prem-src-trigger').boundingBox();

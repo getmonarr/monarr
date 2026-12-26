@@ -1213,6 +1213,8 @@ pub enum PremiereSort {
     Date,
     SourceGroup,
     SourceAsc,
+    LangGroup,
+    LangAsc,
     Heat,
     Rating,
     Title,
@@ -1225,6 +1227,8 @@ impl PremiereSort {
             Self::Date => "date",
             Self::SourceGroup => "source_group",
             Self::SourceAsc => "source_asc",
+            Self::LangGroup => "lang_group",
+            Self::LangAsc => "lang_asc",
             Self::Heat => "heat",
             Self::Rating => "rating",
             Self::Title => "title",
@@ -1236,6 +1240,8 @@ impl PremiereSort {
         match s.trim().to_ascii_lowercase().as_str() {
             "source_group" | "group" | "group_source" => Self::SourceGroup,
             "source_asc" | "source" | "network" => Self::SourceAsc,
+            "lang_group" | "group_lang" => Self::LangGroup,
+            "lang_asc" | "lang" | "language" => Self::LangAsc,
             "heat" | "popularity" => Self::Heat,
             "rating" => Self::Rating,
             "title" => Self::Title,
@@ -1537,6 +1543,24 @@ fn cmp_title_asc(a: &CalendarEvent, b: &CalendarEvent) -> std::cmp::Ordering {
         .cmp(&b.display_title.to_ascii_lowercase())
 }
 
+fn lang_sort_bucket(ev: &CalendarEvent) -> u8 {
+    if ev.is_english() {
+        0
+    } else if ev.language.is_empty() {
+        2
+    } else {
+        1
+    }
+}
+
+fn cmp_language_english_first(a: &CalendarEvent, b: &CalendarEvent) -> std::cmp::Ordering {
+    lang_sort_bucket(a).cmp(&lang_sort_bucket(b)).then_with(|| {
+        a.language
+            .to_ascii_lowercase()
+            .cmp(&b.language.to_ascii_lowercase())
+    })
+}
+
 pub fn sort_premiere_events(events: &mut [CalendarEvent], sort: PremiereSort) {
     crate::api::sort_slice_by(events, |a, b| match sort {
         PremiereSort::Date => cmp_date_asc(a, b)
@@ -1545,6 +1569,13 @@ pub fn sort_premiere_events(events: &mut [CalendarEvent], sort: PremiereSort) {
             .then_with(|| a.key.cmp(&b.key)),
         PremiereSort::SourceAsc | PremiereSort::SourceGroup => (!a.has_named_source())
             .cmp(&!b.has_named_source())
+            .then_with(|| a.source_key().cmp(&b.source_key()))
+            .then_with(|| b.heat_score.cmp(&a.heat_score))
+            .then_with(|| cmp_date_asc(a, b))
+            .then_with(|| cmp_title_asc(a, b))
+            .then_with(|| a.key.cmp(&b.key)),
+        PremiereSort::LangAsc | PremiereSort::LangGroup => cmp_language_english_first(a, b)
+            .then_with(|| (!a.has_named_source()).cmp(&!b.has_named_source()))
             .then_with(|| a.source_key().cmp(&b.source_key()))
             .then_with(|| b.heat_score.cmp(&a.heat_score))
             .then_with(|| cmp_date_asc(a, b))
@@ -1574,6 +1605,26 @@ pub fn group_premieres_by_source(events: &[CalendarEvent]) -> Vec<(String, Vec<C
         let entry = map
             .entry(map_key)
             .or_insert_with(|| (ev.source_label().to_string(), Vec::new()));
+        entry.1.push(ev.clone());
+    }
+    let mut out = Vec::with_capacity(map.len());
+    for (_, (label, mut items)) in map {
+        sort_premiere_events(&mut items, PremiereSort::Date);
+        out.push((label, items));
+    }
+    out
+}
+
+pub fn group_premieres_by_language(events: &[CalendarEvent]) -> Vec<(String, Vec<CalendarEvent>)> {
+    let mut map: BTreeMap<(u8, String), (String, Vec<CalendarEvent>)> = BTreeMap::new();
+    for ev in events {
+        let map_key = (lang_sort_bucket(ev), ev.language.to_ascii_lowercase());
+        let label = if ev.language.is_empty() {
+            "Untagged".to_string()
+        } else {
+            ev.language.clone()
+        };
+        let entry = map.entry(map_key).or_insert_with(|| (label, Vec::new()));
         entry.1.push(ev.clone());
     }
     let mut out = Vec::with_capacity(map.len());
@@ -2661,6 +2712,50 @@ mod tests {
         assert_eq!(group_names, vec!["iQIYI", "Netflix", "Viki", "Unspecified"]);
         assert_eq!(grouped[1].1[0].display_title, "Alpha IT");
         assert_eq!(grouped[1].1[1].display_title, "Zeta EN");
+
+        assert_eq!(
+            PremiereSort::from_str("lang_group"),
+            PremiereSort::LangGroup
+        );
+        assert_eq!(
+            PremiereSort::from_str("group_lang"),
+            PremiereSort::LangGroup
+        );
+        assert_eq!(PremiereSort::LangGroup.as_str(), "lang_group");
+        assert_eq!(PremiereSort::from_str("lang_asc"), PremiereSort::LangAsc);
+        assert_eq!(PremiereSort::from_str("lang"), PremiereSort::LangAsc);
+        assert_eq!(PremiereSort::from_str("language"), PremiereSort::LangAsc);
+        assert_eq!(PremiereSort::LangAsc.as_str(), "lang_asc");
+
+        let mut by_lang = events.clone();
+        sort_premiere_events(&mut by_lang, PremiereSort::LangAsc);
+        let lang_order: Vec<&str> = by_lang
+            .iter()
+            .map(|e| {
+                if e.language.is_empty() {
+                    "Untagged"
+                } else {
+                    e.language.as_str()
+                }
+            })
+            .collect();
+        assert_eq!(
+            lang_order,
+            vec!["English", "Chinese", "Chinese", "Italian", "Korean", "Untagged"]
+        );
+        // Within Chinese, both are iQIYI, ordered by heat desc (92 before 40).
+        assert_eq!(by_lang[1].display_title, "Drama ZH");
+        assert_eq!(by_lang[2].display_title, "My Library Show");
+
+        let by_lang_groups = group_premieres_by_language(&events);
+        let lang_group_names: Vec<&str> = by_lang_groups.iter().map(|(l, _)| l.as_str()).collect();
+        assert_eq!(
+            lang_group_names,
+            vec!["English", "Chinese", "Italian", "Korean", "Untagged"]
+        );
+        // Within Chinese group, ordered by date asc (Dec 2 before Dec 4).
+        assert_eq!(by_lang_groups[1].1[0].display_title, "Drama ZH");
+        assert_eq!(by_lang_groups[1].1[1].display_title, "My Library Show");
 
         let mut by_rating = events.clone();
         sort_premiere_events(&mut by_rating, PremiereSort::Rating);

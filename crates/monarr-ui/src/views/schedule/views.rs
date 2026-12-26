@@ -1,9 +1,9 @@
 use super::model::{
     compute_language_summary, compute_source_facets, filter_premiere_list,
-    group_premieres_by_source, is_weekend_col, month_grid_days, muted_keys, normalize_card_size,
-    parse_calendar_event, sort_day_events, sort_premiere_events, week_days, weekday_headers,
-    CalDate, CalendarEvent, EventStatus, LanguageFilter, PremiereCategory, PremiereSort,
-    PremieresGroups, WeekStart,
+    group_premieres_by_language, group_premieres_by_source, is_weekend_col, month_grid_days,
+    muted_keys, normalize_card_size, parse_calendar_event, sort_day_events, sort_premiere_events,
+    week_days, weekday_headers, CalDate, CalendarEvent, EventStatus, LanguageFilter,
+    PremiereCategory, PremiereSort, PremieresGroups, SourceFacet, WeekStart,
 };
 use crate::api::{
     api_post, arr_field, b_field, fmt_fixed1, i_field, s_field, schedule_date_str, set_stored,
@@ -35,6 +35,22 @@ mod sv {
                 class=cls
                 title=move || if app.incognito.get() { String::new() } else { title.clone() }
             >{kids}</div>
+        }
+        .into_any()
+    }
+
+    #[inline(never)]
+    pub fn btn_pressed(
+        cls: &'static str,
+        active_cls: &'static str,
+        pressed: bool,
+        label: String,
+        on_click: Box<dyn Fn()>,
+    ) -> AnyView {
+        let c = if pressed { active_cls } else { cls };
+        let p = if pressed { "true" } else { "false" };
+        view! {
+            <button type="button" class=c aria-pressed=p on:click=move |_| on_click()>{label}</button>
         }
         .into_any()
     }
@@ -1102,6 +1118,7 @@ pub struct PremieresViewState {
     pub focused_source: RwSignal<String>,
     pub muted_sources: RwSignal<Vec<String>>,
     pub sources_pop_open: RwSignal<bool>,
+    pub sources_pop_tab: RwSignal<bool>,
     pub source_pop_query: RwSignal<String>,
     pub card_size: RwSignal<String>,
     pub query: RwSignal<String>,
@@ -1200,6 +1217,25 @@ fn toggle_focus_source(st: &PremieresViewState, label: &str) {
     }
 }
 
+fn lang_filter_code(lang_label: &str) -> String {
+    if lang_label == "Untagged" {
+        "untagged".to_string()
+    } else if lang_label.eq_ignore_ascii_case("English") {
+        "en".to_string()
+    } else {
+        crate::api::fmt_pre("lang:", lang_label)
+    }
+}
+
+fn toggle_focus_language(st: &PremieresViewState, lang_label: &str) {
+    let target = lang_filter_code(lang_label);
+    if st.lang.get_untracked().eq_ignore_ascii_case(&target) {
+        st.lang.set("all".to_string());
+    } else {
+        st.lang.set(target);
+    }
+}
+
 fn category_tag_label(ev: &CalendarEvent) -> &'static str {
     if ev.kind.eq_ignore_ascii_case("movie") {
         "Movie"
@@ -1247,26 +1283,26 @@ fn render_premiere_card(
     ev: &CalendarEvent,
     st: &PremieresViewState,
     show_cat_tag: bool,
+    focused_key: &str,
+    hide_lang_tag: bool,
     on_action_busy: RwSignal<Option<String>>,
 ) -> AnyView {
     let poster_view = render_premiere_poster(ev);
     let src_label = ev.source_label().to_string();
     let src_key = ev.source_key();
     let src_for_click = src_label.clone();
-    let src_for_active = src_key.clone();
-    let focused_sig = st.focused_source;
     let st_focus = st.clone();
 
-    let src_chip = sk::btn_pressed_dyn(
+    let src_chip = sv::btn_pressed(
         "prem-src-chip",
         "prem-src-chip active",
-        Box::new(move || focused_sig.get().trim().to_ascii_lowercase() == src_for_active),
-        src_label.clone(),
+        src_key == focused_key,
+        src_label,
         Box::new(move || toggle_focus_source(&st_focus, &src_for_click)),
     );
 
     let mut kicker_kids: Vec<AnyView> = vec![src_chip];
-    if !ev.language.is_empty() && st.lang.with_untracked(|s| s != "en") {
+    if !hide_lang_tag && !ev.language.is_empty() && st.lang.with_untracked(|s| s != "en") {
         kicker_kids.push(span_t("prem-lang-tag", ev.language.clone()));
     }
     let date_lbl = ev
@@ -1377,12 +1413,13 @@ fn render_premiere_section(
     heading: &'static str,
     items: Vec<CalendarEvent>,
     st: &PremieresViewState,
+    focused_key: &str,
     on_action_busy: RwSignal<Option<String>>,
 ) -> AnyView {
     let count = items.len();
     let cards: Vec<AnyView> = items
         .iter()
-        .map(|ev| render_premiere_card(app, ev, st, false, on_action_busy))
+        .map(|ev| render_premiere_card(app, ev, st, false, focused_key, false, on_action_busy))
         .collect();
     sv::section(
         "cal-premieres-section",
@@ -1398,80 +1435,112 @@ fn render_premiere_section(
 }
 
 #[inline(never)]
-fn render_source_group_section(
+#[allow(clippy::too_many_arguments)]
+fn render_grouped_section(
     app: AppState,
-    source_name: String,
+    by_language: bool,
+    group_name: String,
     items: Vec<CalendarEvent>,
     st: &PremieresViewState,
+    focused_key: &str,
+    active_lang: &str,
     on_action_busy: RwSignal<Option<String>>,
 ) -> AnyView {
     let count = items.len();
-    let mut lang_set = BTreeSet::new();
+    let mut hint_set = BTreeSet::new();
     let mut named = false;
     for ev in &items {
         if ev.has_named_source() {
             named = true;
         }
-        if !ev.language.is_empty() {
-            lang_set.insert(ev.language.clone());
+        if by_language {
+            hint_set.insert(ev.source_label().to_string());
+        } else if !ev.language.is_empty() {
+            hint_set.insert(ev.language.clone());
         }
     }
-    let lang_hint = lang_set.into_iter().take(3).collect::<Vec<_>>().join(", ");
-    let hint_view = if lang_hint.is_empty() {
+    let hint_total = hint_set.len();
+    let hint_joined = hint_set.into_iter().take(3).collect::<Vec<_>>().join(", ");
+    let hint_text = if by_language && hint_total > 3 {
+        crate::api::sbuf!(hint_joined, ", +", hint_total - 3)
+    } else {
+        hint_joined
+    };
+    let hint_view = if hint_text.is_empty() {
         empty()
     } else {
-        span_t("field-hint", lang_hint)
+        span_t("field-hint", hint_text)
     };
 
-    let src_key = source_name.to_ascii_lowercase();
-    let src_for_focus = source_name.clone();
-    let focused_sig = st.focused_source;
-    let st_focus = st.clone();
-    let focus_btn = sk::btn_dyn_boxed(
-        Box::new(|| "btn xs"),
-        Box::new(|| false),
-        Box::new({
-            let sk = src_key.clone();
-            move || {
-                if focused_sig.get().trim().to_ascii_lowercase() == sk {
-                    "All sources".to_string()
-                } else {
-                    "Only".to_string()
-                }
-            }
-        }),
-        Box::new(move || toggle_focus_source(&st_focus, &src_for_focus)),
-    );
-
-    let mute_btn = if named {
-        let lbl = source_name.clone();
-        let st_mute = st.clone();
-        sk::btn_aria_boxed(
-            "btn xs ghost",
-            "Hide source".to_string(),
-            crate::api::fmt_pre("Hide source ", &lbl),
-            String::new(),
-            false,
-            Box::new(move || mute_source_label(app, &st_mute, &lbl)),
+    let (section_cls, focus_btn, mute_btn) = if by_language {
+        let target_enc = lang_filter_code(&group_name);
+        let is_focused = active_lang.eq_ignore_ascii_case(&target_enc);
+        let lbl = if is_focused {
+            "All languages".to_string()
+        } else {
+            "Only".to_string()
+        };
+        let lang_for_focus = group_name.clone();
+        let st_focus = st.clone();
+        (
+            "prem-lang-group",
+            sk::btn_boxed(
+                "btn xs",
+                lbl,
+                false,
+                Box::new(move || toggle_focus_language(&st_focus, &lang_for_focus)),
+            ),
+            empty(),
         )
     } else {
-        empty()
+        let is_focused = focused_key == group_name.to_ascii_lowercase();
+        let lbl = if is_focused {
+            "All sources".to_string()
+        } else {
+            "Only".to_string()
+        };
+        let src_for_focus = group_name.clone();
+        let st_focus = st.clone();
+        let mute_btn = if named {
+            let mute_lbl = group_name.clone();
+            let st_mute = st.clone();
+            sk::btn_aria_boxed(
+                "btn xs ghost",
+                "Hide source".to_string(),
+                crate::api::fmt_pre("Hide source ", &mute_lbl),
+                String::new(),
+                false,
+                Box::new(move || mute_source_label(app, &st_mute, &mute_lbl)),
+            )
+        } else {
+            empty()
+        };
+        (
+            "prem-source-group",
+            sk::btn_boxed(
+                "btn xs",
+                lbl,
+                false,
+                Box::new(move || toggle_focus_source(&st_focus, &src_for_focus)),
+            ),
+            mute_btn,
+        )
     };
 
     let cards: Vec<AnyView> = items
         .iter()
-        .map(|ev| render_premiere_card(app, ev, st, true, on_action_busy))
+        .map(|ev| render_premiere_card(app, ev, st, true, focused_key, by_language, on_action_busy))
         .collect();
 
     sv::section(
-        "prem-source-group",
+        section_cls,
         vec![
             crate::components::dom::el2(
                 "prem-source-head",
                 el(
                     "flex wrap g-8",
                     vec![
-                        sk::h3_t("m-0 fs-15", source_name),
+                        sk::h3_t("m-0 fs-15", group_name),
                         span_t("badge mono", count.to_string()),
                         hint_view,
                     ],
@@ -1481,6 +1550,18 @@ fn render_source_group_section(
             el("cal-premieres-grid", cards),
         ],
     )
+}
+
+fn format_facet_langs(langs: &[String]) -> String {
+    if langs.is_empty() {
+        "Untagged".to_string()
+    } else if langs.len() <= 4 {
+        langs.join(", ")
+    } else {
+        let head = langs[..4].join(", ");
+        let extra = langs.len() - 4;
+        crate::api::sbuf!(head, ", +", extra)
+    }
 }
 
 #[inline(never)]
@@ -1499,153 +1580,249 @@ fn render_sources_popover(
             let pop_body = sk::dyn_v_boxed(Box::new(move || {
                 let cat = PremiereCategory::from_str(&st_body.cat.get());
                 let q = st_body.source_pop_query.get().trim().to_ascii_lowercase();
+                let show_muted = st_body.sources_pop_tab.get();
                 let muted_list = st_body.muted_sources.get();
                 let muted_set = muted_keys(&muted_list);
                 let facets = premieres.with(|all| compute_source_facets(&category_items(all, cat)));
-
-                let non_en_unmuted: Vec<String> = facets
-                    .iter()
-                    .filter(|f| f.named && f.all_non_english && !muted_set.contains(&f.key))
-                    .map(|f| f.label.clone())
-                    .collect();
-
-                let bulk_btn = if !non_en_unmuted.is_empty() {
-                    let count = non_en_unmuted.len();
-                    let lbl = if count == 1 {
-                        "Mute 1 non-English source".to_string()
-                    } else {
-                        crate::api::fmt_wrap("Mute ", &count, " non-English sources")
-                    };
-                    let st_bulk = st_body.clone();
-                    let labels = non_en_unmuted.clone();
-                    sk::btn_boxed(
-                        "btn sm",
-                        lbl,
-                        false,
-                        Box::new(move || {
-                            let cur_foc = st_bulk
-                                .focused_source
-                                .get_untracked()
-                                .trim()
-                                .to_ascii_lowercase();
-                            let added = labels.len();
-                            st_bulk.muted_sources.update(|list| {
-                                let mut existing = muted_keys(list);
-                                for name in &labels {
-                                    let k = name.to_ascii_lowercase();
-                                    if existing.insert(k) {
-                                        list.push(name.clone());
-                                    }
-                                }
-                                list.sort_by_key(|a| a.to_ascii_lowercase());
-                            });
-                            if labels
-                                .iter()
-                                .any(|name| name.to_ascii_lowercase() == cur_foc)
-                            {
-                                st_bulk.focused_source.set(String::new());
-                            }
-                            app.toast(
-                                "ok",
-                                crate::api::fmt_wrap(
-                                    "Muted ",
-                                    &added,
-                                    " non-English source(s). Unhide anytime in Sources.",
-                                ),
-                            );
-                        }),
-                    )
-                } else {
-                    empty()
-                };
-
-                let unmuted_rows: Vec<AnyView> = facets
+                let facet_by_key: BTreeMap<&str, &SourceFacet> =
+                    facets.iter().map(|f| (f.key.as_str(), f)).collect();
+                let visible_total = facets
                     .iter()
                     .filter(|f| !muted_set.contains(&f.key))
-                    .filter(|f| {
-                        q.is_empty()
-                            || f.key.contains(&q)
-                            || f.languages
-                                .iter()
-                                .any(|l| l.to_ascii_lowercase().contains(&q))
-                    })
-                    .map(|f| {
-                        let lbl_only = f.label.clone();
-                        let lbl_hide = f.label.clone();
-                        let st_only = st_body.clone();
-                        let st_hide = st_body.clone();
-                        let langs = if f.languages.is_empty() {
-                            "Untagged".to_string()
-                        } else {
-                            f.languages
-                                .iter()
-                                .take(2)
-                                .cloned()
-                                .collect::<Vec<_>>()
-                                .join(", ")
-                        };
-                        let name_cls = if f.all_non_english && f.named {
-                            "prem-src-name"
-                        } else {
-                            "prem-src-name fw-600"
-                        };
-                        crate::components::dom::el2(
-                            "prem-src-row",
-                            el(
-                                "prem-src-row-info",
-                                vec![
-                                    span_t(name_cls, f.label.clone()),
-                                    span_t("badge mono", f.total.to_string()),
-                                    span_t("field-hint trunc", langs),
-                                ],
-                            ),
-                            crate::components::dom::el2(
-                                "flex g-4",
-                                sk::btn_boxed(
-                                    "btn xs",
-                                    "Only".to_string(),
-                                    false,
-                                    Box::new(move || {
-                                        st_only.focused_source.set(lbl_only.clone());
-                                        st_only.sources_pop_open.set(false);
-                                    }),
-                                ),
-                                sk::btn_aria_boxed(
-                                    "btn xs ghost",
-                                    "Hide".to_string(),
-                                    crate::api::fmt_pre("Hide source ", &lbl_hide),
-                                    String::new(),
-                                    false,
-                                    Box::new(move || mute_source_label(app, &st_hide, &lbl_hide)),
-                                ),
-                            ),
-                        )
-                    })
-                    .collect();
+                    .count();
+                let muted_total = muted_list.len();
 
-                let unmuted_view = if unmuted_rows.is_empty() {
-                    crate::components::dom::div_s("field-hint p-8", "No matching visible sources.")
-                } else {
-                    el("prem-src-list", unmuted_rows)
+                let st_tab_v = st_body.sources_pop_tab;
+                let st_tab_m = st_body.sources_pop_tab;
+                let tabs = el(
+                    "segmented prem-src-tabs",
+                    vec![
+                        sv::btn_pressed(
+                            "seg-btn",
+                            "seg-btn active",
+                            !show_muted,
+                            crate::api::fmt_wrap("Visible (", &visible_total, ")"),
+                            Box::new(move || st_tab_v.set(false)),
+                        ),
+                        sv::btn_pressed(
+                            "seg-btn",
+                            "seg-btn active",
+                            show_muted,
+                            crate::api::fmt_wrap("Muted (", &muted_total, ")"),
+                            Box::new(move || st_tab_m.set(true)),
+                        ),
+                    ],
+                );
+
+                let empty_with_clear = |msg: &'static str, show_clear: bool| -> AnyView {
+                    if !show_clear {
+                        return crate::components::dom::div_s("field-hint p-8", msg);
+                    }
+                    let q_sig = st_body.source_pop_query;
+                    crate::components::dom::el2(
+                        "flex wrap g-8 p-8",
+                        crate::components::dom::span_s("field-hint", msg),
+                        sk::btn_boxed(
+                            "btn xs",
+                            "Clear search".to_string(),
+                            false,
+                            Box::new(move || q_sig.set(String::new())),
+                        ),
+                    )
                 };
 
-                let muted_section = if muted_list.is_empty() {
-                    empty()
+                let tab_content = if !show_muted {
+                    let non_en_unmuted: Vec<String> = facets
+                        .iter()
+                        .filter(|f| f.named && f.all_non_english && !muted_set.contains(&f.key))
+                        .map(|f| f.label.clone())
+                        .collect();
+
+                    let bulk_btn = if !non_en_unmuted.is_empty() {
+                        let count = non_en_unmuted.len();
+                        let lbl = if count == 1 {
+                            "Mute 1 non-English source".to_string()
+                        } else {
+                            crate::api::fmt_wrap("Mute ", &count, " non-English sources")
+                        };
+                        let st_bulk = st_body.clone();
+                        let labels = non_en_unmuted;
+                        el(
+                            "prem-src-subbar",
+                            vec![sk::btn_boxed(
+                                "btn sm",
+                                lbl,
+                                false,
+                                Box::new(move || {
+                                    let cur_foc = st_bulk
+                                        .focused_source
+                                        .get_untracked()
+                                        .trim()
+                                        .to_ascii_lowercase();
+                                    let added = labels.len();
+                                    st_bulk.muted_sources.update(|list| {
+                                        let mut existing = muted_keys(list);
+                                        for name in &labels {
+                                            let k = name.to_ascii_lowercase();
+                                            if existing.insert(k) {
+                                                list.push(name.clone());
+                                            }
+                                        }
+                                        list.sort_by_key(|a| a.to_ascii_lowercase());
+                                    });
+                                    if labels
+                                        .iter()
+                                        .any(|name| name.to_ascii_lowercase() == cur_foc)
+                                    {
+                                        st_bulk.focused_source.set(String::new());
+                                    }
+                                    app.toast(
+                                        "ok",
+                                        crate::api::fmt_wrap(
+                                            "Muted ",
+                                            &added,
+                                            " non-English source(s). Unhide anytime in Sources.",
+                                        ),
+                                    );
+                                }),
+                            )],
+                        )
+                    } else {
+                        empty()
+                    };
+
+                    let unmuted_rows: Vec<AnyView> = facets
+                        .iter()
+                        .filter(|f| !muted_set.contains(&f.key))
+                        .filter(|f| {
+                            q.is_empty()
+                                || f.key.contains(&q)
+                                || f.languages
+                                    .iter()
+                                    .any(|l| l.to_ascii_lowercase().contains(&q))
+                        })
+                        .map(|f| {
+                            let lbl_only = f.label.clone();
+                            let lbl_hide = f.label.clone();
+                            let st_only = st_body.clone();
+                            let st_hide = st_body.clone();
+                            let name_cls = if f.all_non_english && f.named {
+                                "prem-src-name"
+                            } else {
+                                "prem-src-name fw-600"
+                            };
+                            crate::components::dom::el2(
+                                "prem-src-row",
+                                crate::components::dom::el2(
+                                    "prem-src-row-info",
+                                    crate::components::dom::el2(
+                                        "prem-src-title-line",
+                                        span_t(name_cls, f.label.clone()),
+                                        span_t("badge mono", f.total.to_string()),
+                                    ),
+                                    span_t("prem-src-langs", format_facet_langs(&f.languages)),
+                                ),
+                                crate::components::dom::el2(
+                                    "prem-src-row-act",
+                                    sk::btn_boxed(
+                                        "btn xs",
+                                        "Only".to_string(),
+                                        false,
+                                        Box::new(move || {
+                                            st_only.focused_source.set(lbl_only.clone());
+                                            st_only.sources_pop_open.set(false);
+                                        }),
+                                    ),
+                                    sk::btn_aria_boxed(
+                                        "btn xs ghost",
+                                        "Hide".to_string(),
+                                        crate::api::fmt_pre("Hide source ", &lbl_hide),
+                                        String::new(),
+                                        false,
+                                        Box::new(move || {
+                                            mute_source_label(app, &st_hide, &lbl_hide)
+                                        }),
+                                    ),
+                                ),
+                            )
+                        })
+                        .collect();
+
+                    let list_view = if unmuted_rows.is_empty() {
+                        empty_with_clear("No matching visible sources.", !q.is_empty())
+                    } else {
+                        el("prem-src-list", unmuted_rows)
+                    };
+                    vec![tabs, bulk_btn, list_view]
+                } else if muted_list.is_empty() {
+                    vec![
+                        tabs,
+                        crate::components::dom::div_s("field-hint p-8", "No muted sources."),
+                    ]
                 } else {
                     let st_clear = st_body.clone();
+                    let subbar = crate::components::dom::el2(
+                        "prem-src-subbar",
+                        span_t(
+                            "field-hint",
+                            crate::api::fmt_suf(
+                                &muted_total,
+                                " muted across Premieres & discovery",
+                            ),
+                        ),
+                        sk::btn_boxed(
+                            "btn xs",
+                            "Unhide all".to_string(),
+                            false,
+                            Box::new(move || {
+                                st_clear.muted_sources.set(Vec::new());
+                                st_clear.sources_pop_tab.set(false);
+                            }),
+                        ),
+                    );
                     let m_rows: Vec<AnyView> = muted_list
                         .iter()
-                        .filter(|m| q.is_empty() || m.to_ascii_lowercase().contains(&q))
-                        .map(|m| {
+                        .filter_map(|m| {
+                            let m_key = m.trim().to_ascii_lowercase();
+                            let facet_opt = facet_by_key.get(m_key.as_str()).copied();
+                            let matches_q = q.is_empty()
+                                || m_key.contains(&q)
+                                || facet_opt.is_some_and(|f| {
+                                    f.languages
+                                        .iter()
+                                        .any(|l| l.to_ascii_lowercase().contains(&q))
+                                });
+                            if !matches_q {
+                                return None;
+                            }
                             let lbl_peek = m.clone();
                             let lbl_unmute = m.clone();
                             let st_peek = st_body.clone();
                             let st_unmute = st_body.clone();
-                            crate::components::dom::el2(
+                            let title_line = match facet_opt {
+                                Some(f) => crate::components::dom::el2(
+                                    "prem-src-title-line",
+                                    span_t("prem-src-name fw-600", m.clone()),
+                                    span_t("badge mono", f.total.to_string()),
+                                ),
+                                None => el(
+                                    "prem-src-title-line",
+                                    vec![span_t("prem-src-name fw-600", m.clone())],
+                                ),
+                            };
+                            let lang_text = match facet_opt {
+                                Some(f) => format_facet_langs(&f.languages),
+                                None => "Not in this month".to_string(),
+                            };
+                            Some(crate::components::dom::el2(
                                 "prem-src-row muted",
-                                span_t("prem-src-name trunc", m.clone()),
                                 crate::components::dom::el2(
-                                    "flex g-4",
+                                    "prem-src-row-info",
+                                    title_line,
+                                    span_t("prem-src-langs", lang_text),
+                                ),
+                                crate::components::dom::el2(
+                                    "prem-src-row-act",
                                     sk::btn_boxed(
                                         "btn xs ghost",
                                         "Only".to_string(),
@@ -1664,31 +1841,18 @@ fn render_sources_popover(
                                         }),
                                     ),
                                 ),
-                            )
+                            ))
                         })
                         .collect();
-                    el(
-                        "prem-src-muted",
-                        vec![
-                            crate::components::dom::el2(
-                                "row",
-                                span_t(
-                                    "field-hint fw-600",
-                                    crate::api::fmt_wrap("Muted (", &muted_list.len(), ")"),
-                                ),
-                                sk::btn_boxed(
-                                    "btn xs",
-                                    "Unhide all".to_string(),
-                                    false,
-                                    Box::new(move || st_clear.muted_sources.set(Vec::new())),
-                                ),
-                            ),
-                            el("prem-src-list muted", m_rows),
-                        ],
-                    )
+                    let list_view = if m_rows.is_empty() {
+                        empty_with_clear("No matching muted sources.", !q.is_empty())
+                    } else {
+                        el("prem-src-list", m_rows)
+                    };
+                    vec![tabs, subbar, list_view]
                 };
 
-                el("stack g-8", vec![bulk_btn, unmuted_view, muted_section])
+                el("prem-pop-body", tab_content)
             }));
 
             sk::el2(
@@ -1705,8 +1869,8 @@ fn render_sources_popover(
                     false,
                     vec![
                         sk::el2(
-                            "row",
-                            sk::strong_cls_s("fs-13", "Sources"),
+                            "prem-src-head",
+                            sk::strong_cls_s("fs-14", "Sources"),
                             sk::btn("btn xs ghost", "Close", move || st_close_btn.set(false)),
                         ),
                         sk::input_aria(
@@ -1750,13 +1914,10 @@ fn render_source_ribbon(premieres: RwSignal<PremieresGroups>, st: PremieresViewS
         }
 
         let st_all = st.clone();
-        let all_chip = sk::btn_pressed_dyn(
+        let all_chip = sv::btn_pressed(
             "chip",
             "chip active",
-            Box::new({
-                let fk = focused_key.clone();
-                move || fk.is_empty()
-            }),
+            focused_key.is_empty(),
             "All sources".to_string(),
             Box::new(move || st_all.focused_source.set(String::new())),
         );
@@ -1773,10 +1934,10 @@ fn render_source_ribbon(premieres: RwSignal<PremieresGroups>, st: PremieresViewS
             let foc_click = focused.clone();
             let st_f = st.clone();
             rendered_keys.insert(focused_key.clone());
-            shown_chips.push(sk::btn_pressed_dyn(
+            shown_chips.push(sv::btn_pressed(
                 "chip",
                 "chip active",
-                Box::new(|| true),
+                true,
                 foc_lbl,
                 Box::new(move || toggle_focus_source(&st_f, &foc_click)),
             ));
@@ -1796,10 +1957,10 @@ fn render_source_ribbon(premieres: RwSignal<PremieresGroups>, st: PremieresViewS
             let chip_text = crate::api::sbuf!(f.label, " ", f.total);
             let is_active = f.key == focused_key;
             let st_c = st.clone();
-            shown_chips.push(sk::btn_pressed_dyn(
+            shown_chips.push(sv::btn_pressed(
                 "chip",
                 "chip active",
-                Box::new(move || is_active),
+                is_active,
                 chip_text,
                 Box::new(move || toggle_focus_source(&st_c, &lbl_click)),
             ));
@@ -1812,7 +1973,13 @@ fn render_source_ribbon(premieres: RwSignal<PremieresGroups>, st: PremieresViewS
                 "chip prem-more-chip",
                 crate::api::fmt_wrap("More (+", &overflow, ")"),
                 false,
-                Box::new(move || st_more.sources_pop_open.update(|v| *v = !*v)),
+                Box::new(move || {
+                    let was_open = st_more.sources_pop_open.get_untracked();
+                    if !was_open {
+                        st_more.sources_pop_tab.set(false);
+                    }
+                    st_more.sources_pop_open.set(!was_open);
+                }),
             ));
         }
 
@@ -1886,7 +2053,10 @@ fn render_active_filter_strip(st: PremieresViewState) -> AnyView {
                 "chip prem-more-chip",
                 crate::api::fmt_wrap("+", &extra, " more muted"),
                 false,
-                Box::new(move || st_pop.sources_pop_open.set(true)),
+                Box::new(move || {
+                    st_pop.sources_pop_tab.set(true);
+                    st_pop.sources_pop_open.set(true);
+                }),
             ));
         }
 
@@ -1977,14 +2147,15 @@ fn render_premieres_triage_bar(
             ),
             ("movies", crate::api::fmt_wrap("Movies (", &mov_n, ")")),
         ];
+        let active_cat = st.cat.get();
         let btns: Vec<AnyView> = pairs
             .into_iter()
             .map(|(val, label)| {
                 let active_sig = st.cat;
-                sk::btn_pressed_dyn(
+                sv::btn_pressed(
                     "seg-btn",
                     "seg-btn active",
-                    Box::new(move || active_sig.get() == val),
+                    active_cat == val,
                     label,
                     Box::new(move || active_sig.set(val.to_string())),
                 )
@@ -2049,16 +2220,26 @@ fn render_premieres_triage_bar(
             ("date", "Sort: Date (earliest)"),
             ("source_group", "Sort: Group by Source"),
             ("source_asc", "Sort: Source (A–Z)"),
+            ("lang_group", "Sort: Group by Language"),
+            ("lang_asc", "Sort: Language (English first)"),
             ("heat", "Sort: Heat (highest)"),
             ("rating", "Sort: Rating (highest)"),
             ("title", "Sort: Title (A–Z)"),
         ],
     );
 
+    let st_trig_open = st.sources_pop_open;
+    let st_trig_tab = st.sources_pop_tab;
     let src_btn = sk::btn_expanded_kids(
         "btn sm prem-src-trigger",
-        Box::new(move || st.sources_pop_open.get()),
-        Box::new(move || st.sources_pop_open.update(|v| *v = !*v)),
+        Box::new(move || st_trig_open.get()),
+        Box::new(move || {
+            let was_open = st_trig_open.get_untracked();
+            if !was_open {
+                st_trig_tab.set(false);
+            }
+            st_trig_open.set(!was_open);
+        }),
         vec![sk::span_dyn(
             "",
             Box::new(move || {
@@ -2215,12 +2396,29 @@ pub fn render_premieres_view(
             );
         }
 
-        if sort == PremiereSort::SourceGroup {
-            let groups = group_premieres_by_source(&visible);
+        let focused_key = focused.trim().to_ascii_lowercase();
+        let active_lang = lang.encode();
+
+        if sort == PremiereSort::SourceGroup || sort == PremiereSort::LangGroup {
+            let by_language = sort == PremiereSort::LangGroup;
+            let groups = if by_language {
+                group_premieres_by_language(&visible)
+            } else {
+                group_premieres_by_source(&visible)
+            };
             let sections: Vec<AnyView> = groups
                 .into_iter()
-                .map(|(src_name, items)| {
-                    render_source_group_section(app, src_name, items, &st_body, on_action_busy)
+                .map(|(group_name, items)| {
+                    render_grouped_section(
+                        app,
+                        by_language,
+                        group_name,
+                        items,
+                        &st_body,
+                        &focused_key,
+                        &active_lang,
+                        on_action_busy,
+                    )
                 })
                 .collect();
             return el("stack", sections);
@@ -2244,6 +2442,7 @@ pub fn render_premieres_view(
                 "New TV Series",
                 new_tv,
                 &st_body,
+                &focused_key,
                 on_action_busy,
             ));
         }
@@ -2254,6 +2453,7 @@ pub fn render_premieres_view(
                 "Returning Seasons",
                 ret_tv,
                 &st_body,
+                &focused_key,
                 on_action_busy,
             ));
         }
@@ -2264,6 +2464,7 @@ pub fn render_premieres_view(
                 "Movie Releases",
                 movies,
                 &st_body,
+                &focused_key,
                 on_action_busy,
             ));
         }
