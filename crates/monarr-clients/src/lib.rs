@@ -5607,6 +5607,7 @@ impl TransferRouter {
     pub fn module_id_for_backend_kind(kind: TransferBackendKind) -> ModuleId {
         match kind {
             TransferBackendKind::Usenet => ModuleId::Usenet,
+            TransferBackendKind::MonarrSwarm => ModuleId::Swarm,
             TransferBackendKind::Qbittorrent | TransferBackendKind::Transmission => {
                 ModuleId::BtExternal
             }
@@ -11175,6 +11176,7 @@ mod tests {
             let usn = Arc::clone(&usenet_enabled);
             router.set_backend_enabled_predicate(Arc::new(move |kind| match kind {
                 TransferBackendKind::Usenet => usn.load(Ordering::SeqCst),
+                TransferBackendKind::MonarrSwarm => false,
                 TransferBackendKind::Qbittorrent | TransferBackendKind::Transmission => {
                     ext.load(Ordering::SeqCst)
                 }
@@ -14399,6 +14401,7 @@ mod tests {
             let bt_flag = Arc::clone(&bt_enabled);
             router.set_backend_enabled_predicate(Arc::new(move |kind| match kind {
                 TransferBackendKind::Usenet => true,
+                TransferBackendKind::MonarrSwarm => false,
                 TransferBackendKind::Qbittorrent | TransferBackendKind::Transmission => {
                     bt_flag.load(AtomicOrdering::SeqCst)
                 }

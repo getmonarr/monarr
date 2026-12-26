@@ -21,11 +21,11 @@ async fn w03_ecosystem_overview_and_module_lifecycle_expose_all_26_modules_and_r
 
     let rt = MonarrRuntime::build(cfg).await.expect("build runtime");
     let mods = rt.list_modules().await;
-    assert_eq!(mods.len(), 26);
+    assert_eq!(mods.len(), 27);
 
     let eco = rt.ecosystem_overview().await.expect("ecosystem_overview");
-    assert_eq!(eco["registry_total"], 26);
-    assert_eq!(eco["total_modules"], 26);
+    assert_eq!(eco["registry_total"], 27);
+    assert_eq!(eco["total_modules"], 27);
     assert_eq!(eco["archetypes"].as_array().map(Vec::len), Some(6));
 
     // Exercise toggle off -> on for an independent module while leaving unrelated modules running.

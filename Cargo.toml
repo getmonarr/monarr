@@ -10,6 +10,8 @@ members = [
     "crates/monarr-kernel",
     "crates/monarr-indexers",
     "crates/monarr-metainfo",
+    "crates/monarr-bt",
+    "crates/monarr-capmail",
     "crates/monarr-clients",
     "crates/monarr-usenet",
     "crates/monarr-scoring",
@@ -59,6 +61,8 @@ monarr-storage = { path = "crates/monarr-storage" }
 monarr-kernel = { path = "crates/monarr-kernel" }
 monarr-indexers = { path = "crates/monarr-indexers" }
 monarr-metainfo = { path = "crates/monarr-metainfo" }
+monarr-bt = { path = "crates/monarr-bt", default-features = false }
+monarr-capmail = { path = "crates/monarr-capmail" }
 monarr-clients = { path = "crates/monarr-clients" }
 monarr-usenet = { path = "crates/monarr-usenet" }
 monarr-scoring = { path = "crates/monarr-scoring" }
@@ -86,6 +90,7 @@ webpki-roots = "1.0"
 async-trait = "0.1"
 futures = "0.3"
 bytes = "1"
+socket2 = { version = "0.6", features = ["all"] }
 
 # Web & HTTP
 axum = { version = "0.8", features = ["ws", "macros"] }
@@ -122,8 +127,8 @@ ab_glyph = "0.2"
 argon2 = "0.6"
 zeroize = { version = "1", features = ["derive"] }
 ring = "0.17"
-blake3 = { version = "1", default-features = false, features = ["std"] }
-sha1 = "0.10"
+blake3 = { version = "1", default-features = false, features = ["pure", "std"] }
+sha1 = "0.11"
 sha2 = "0.11"
 hex = "0.4"
 base64 = "0.23"

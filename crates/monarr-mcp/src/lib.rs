@@ -8563,7 +8563,7 @@ mod tests {
         let list = mods["result"]["structuredContent"]["modules"]
             .as_array()
             .unwrap();
-        assert_eq!(list.len(), 26);
+        assert_eq!(list.len(), 27);
         let crossseed = list.iter().find(|m| m["id"] == "cross-seed").unwrap();
         assert_eq!(crossseed["dependency_satisfied"], false);
         assert_eq!(crossseed["blocked_dependencies"], json!(["bt-external"]));

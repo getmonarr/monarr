@@ -2373,13 +2373,13 @@ async fn phase2_module_counts_and_live_http_endpoints_match_profile() {
         .expect("build runtime");
 
     let modules = rt.list_modules().await;
-    assert_eq!(ModuleId::ALL.len(), 26);
-    assert_eq!(modules.len(), 26);
+    assert_eq!(ModuleId::ALL.len(), 27);
+    assert_eq!(modules.len(), 27);
     let _compiled_count = modules.iter().filter(|m| m.compiled).count();
     #[cfg(feature = "full")]
     assert_eq!(
         _compiled_count, 26,
-        "full build must compile all 26 ModuleIds"
+        "full build compiles 26 ModuleIds before Phase 2 registers ModuleId::Swarm"
     );
     #[cfg(all(feature = "nas-mediacenter", not(feature = "full")))]
     assert_eq!(

@@ -25,6 +25,7 @@ full = [
     "guardian",
     "racer",
     "maker",
+    "swarm",
     "transcode",
     "integrity",
     "collections",
@@ -54,6 +55,8 @@ nas-mediacenter = [
     "crossseed",
     "guardian",
     "racer",
+    "maker",
+    "swarm",
     "collections",
     "policy-sync",
     "requests",
@@ -92,6 +95,7 @@ crossseed = ["dep:monarr-crossseed", "dep:monarr-clients"]
 guardian = ["dep:monarr-guardian", "dep:monarr-clients"]
 racer = ["dep:monarr-racer"]
 maker = ["dep:monarr-maker"]
+swarm = ["maker", "dep:monarr-bt", "dep:monarr-capmail"]
 transcode = ["dep:monarr-arr", "monarr-arr/tdarr", "dep:monarr-postprocess"]
 integrity = ["dep:monarr-arr", "monarr-arr/checkrr", "dep:monarr-postprocess"]
 collections = ["dep:monarr-arr", "monarr-arr/kometa", "dep:monarr-postprocess"]
@@ -139,6 +143,8 @@ webpki-roots.workspace = true
 # Optional modular capability crates
 monarr-archive = { workspace = true, optional = true }
 monarr-arr = { workspace = true, optional = true, default-features = false }
+monarr-bt = { workspace = true, optional = true }
+monarr-capmail = { workspace = true, optional = true }
 monarr-clients = { workspace = true, optional = true }
 monarr-crossseed = { workspace = true, optional = true }
 monarr-horizon = { workspace = true, optional = true }

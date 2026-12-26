@@ -10072,6 +10072,7 @@ impl MediaManager {
                 let label = match row.driver {
                     TransferBackendKind::Qbittorrent => "qBittorrent",
                     TransferBackendKind::Transmission => "Transmission",
+                    TransferBackendKind::MonarrSwarm => "MonarrSwarm",
                     TransferBackendKind::Usenet if row.instance == "usenet" => "Monarr Usenet",
                     TransferBackendKind::Usenet => {
                         let driver = tx.query_row(

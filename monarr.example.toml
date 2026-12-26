@@ -15,6 +15,7 @@ allow_movie_mutations_in_shadow = false
 [modules]
 indexers = true
 bt_external = true
+swarm = false
 usenet = false
 media_tv = true
 media_movies = true

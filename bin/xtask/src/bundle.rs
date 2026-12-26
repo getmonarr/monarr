@@ -594,8 +594,8 @@ fn verify_site_and_brand_parity(root: &Path) -> Result<()> {
         .filter_map(|v| v.as_str())
         .collect();
     ensure!(
-        full_flags.len() == 28 && nas_flags.len() == 23,
-        "unexpected Cargo feature counts: full={}, nas-mediacenter={} (expected 28 and 23)",
+        full_flags.len() == 29 && nas_flags.len() == 25,
+        "unexpected Cargo feature counts: full={}, nas-mediacenter={} (expected 29 and 25)",
         full_flags.len(),
         nas_flags.len()
     );
@@ -605,13 +605,13 @@ fn verify_site_and_brand_parity(root: &Path) -> Result<()> {
     let site_all = parse_js_string_array(&main_js, "const ALL_FEATURES =")?;
     let site_nas = parse_js_string_array(&main_js, "'nas-mediacenter':")?;
     ensure!(
-        site_all.len() == 26,
-        "site/js/main.js ALL_FEATURES has {} modules, expected 26 runtime modules",
+        site_all.len() == 27,
+        "site/js/main.js ALL_FEATURES has {} modules, expected 27 runtime modules",
         site_all.len()
     );
     ensure!(
-        site_nas.len() == 21,
-        "site/js/main.js nas-mediacenter preset has {} modules, expected 21 runtime modules",
+        site_nas.len() == 22,
+        "site/js/main.js nas-mediacenter preset has {} modules, expected 22 runtime modules",
         site_nas.len()
     );
     let expected_all: BTreeSet<&str> = full_flags
@@ -622,7 +622,7 @@ fn verify_site_and_brand_parity(root: &Path) -> Result<()> {
     let expected_nas: BTreeSet<&str> = nas_flags
         .iter()
         .copied()
-        .filter(|&f| !matches!(f, "archive" | "reader-check"))
+        .filter(|&f| !matches!(f, "archive" | "maker" | "reader-check"))
         .collect();
     ensure!(
         site_all.iter().copied().collect::<BTreeSet<_>>() == expected_all,
@@ -637,8 +637,8 @@ fn verify_site_and_brand_parity(root: &Path) -> Result<()> {
         fs::read_to_string(root.join("site/index.html")).context("reading site/index.html")?;
     let chip_count = index_html.matches("data-feature-chip=\"").count();
     ensure!(
-        chip_count == 26,
-        "site/index.html has {chip_count} data-feature-chip buttons, expected 26"
+        chip_count == 27,
+        "site/index.html has {chip_count} data-feature-chip buttons, expected 27"
     );
 
     for svg in [

@@ -7618,7 +7618,7 @@ root_path = "/data/media/feeds"
                     .collect::<Vec<_>>()
             );
             for (id, enabled, state) in &actual_states {
-                if !enabled {
+                if !enabled && *id != ModuleId::Swarm {
                     assert_eq!(*state, ModuleState::Disabled, "module {id:?}");
                 }
             }

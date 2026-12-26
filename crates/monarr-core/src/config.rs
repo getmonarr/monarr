@@ -923,6 +923,7 @@ impl Default for GeneralConfig {
 pub struct ModulesConfig {
     pub indexers: bool,
     pub bt_external: bool,
+    pub swarm: bool,
     pub usenet: bool,
     pub media_tv: bool,
     pub media_movies: bool,
@@ -956,6 +957,7 @@ impl Default for ModulesConfig {
         Self {
             indexers: true,
             bt_external: true,
+            swarm: false,
             usenet: false,
             media_tv: true,
             media_movies: true,
@@ -989,6 +991,7 @@ impl ModulesConfig {
         match id {
             ModuleId::Indexers => self.indexers,
             ModuleId::BtExternal => self.bt_external,
+            ModuleId::Swarm => self.swarm,
             ModuleId::Usenet => self.usenet,
             ModuleId::MediaTv => self.media_tv,
             ModuleId::MediaMovies => self.media_movies,
@@ -1020,6 +1023,7 @@ impl ModulesConfig {
         match id {
             ModuleId::Indexers => self.indexers = enabled,
             ModuleId::BtExternal => self.bt_external = enabled,
+            ModuleId::Swarm => self.swarm = enabled,
             ModuleId::Usenet => self.usenet = enabled,
             ModuleId::MediaTv => self.media_tv = enabled,
             ModuleId::MediaMovies => self.media_movies = enabled,
@@ -4025,6 +4029,7 @@ mod tests {
         let expected_module_keys = [
             "indexers",
             "bt_external",
+            "swarm",
             "usenet",
             "media_tv",
             "media_movies",
@@ -4447,12 +4452,12 @@ mod tests {
 
     #[test]
     fn module_id_as_str_matches_serde_kebab_case_and_aliases() {
-        assert_eq!(ModuleId::ALL.len(), 26);
+        assert_eq!(ModuleId::ALL.len(), 27);
         let distinct: std::collections::HashSet<ModuleId> = ModuleId::ALL.iter().copied().collect();
         assert_eq!(
             distinct.len(),
-            26,
-            "ModuleId::ALL must contain 26 distinct modules"
+            27,
+            "ModuleId::ALL must contain 27 distinct modules"
         );
         for &id in ModuleId::ALL {
             let serialized = serde_json::to_value(id).expect("serialize ModuleId");

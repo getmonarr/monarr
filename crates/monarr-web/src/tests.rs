@@ -18241,7 +18241,7 @@ async fn w03_modules_ecosystem_provenance_csp_contract() {
     )
     .unwrap();
     let mods = mods_body["modules"].as_array().unwrap();
-    assert_eq!(mods.len(), 26);
+    assert_eq!(mods.len(), 27);
 
     let find_mod = |id: &str| mods.iter().find(|m| m["id"] == id).unwrap().clone();
     let crossseed = find_mod("cross-seed");

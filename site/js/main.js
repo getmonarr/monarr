@@ -9,6 +9,7 @@
   const ALL_FEATURES = [
     'indexers',
     'bt-external',
+    'swarm',
     'usenet',
     'media-tv',
     'media-movies',
@@ -40,6 +41,7 @@
     'nas-mediacenter': [
       'indexers',
       'bt-external',
+      'swarm',
       'media-tv',
       'media-movies',
       'media-subtitles',

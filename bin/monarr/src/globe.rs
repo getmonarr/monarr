@@ -149,6 +149,7 @@ pub fn backend_key(kind: TransferBackendKind) -> &'static str {
         TransferBackendKind::Qbittorrent => "qbittorrent",
         TransferBackendKind::Transmission => "transmission",
         TransferBackendKind::Usenet => "usenet",
+        TransferBackendKind::MonarrSwarm => "monarr_swarm",
     }
 }
 
@@ -157,6 +158,7 @@ fn backend_display_label(kind: TransferBackendKind) -> &'static str {
         TransferBackendKind::Qbittorrent => "qBittorrent",
         TransferBackendKind::Transmission => "Transmission",
         TransferBackendKind::Usenet => "Usenet",
+        TransferBackendKind::MonarrSwarm => "MonarrSwarm",
     }
 }
 
