@@ -2614,11 +2614,11 @@ fn describe_dynamic_vault_slot(key: &str) -> (&'static str, &'static str) {
     match key {
         "prowlarr.api_key" => (
             "Retired external Prowlarr API key — Monarr runs native indexers and built-in Prowlarr-compatible routes.",
-            "External Prowlarr integration is retired and never contacted. You can safely remove this legacy key.",
+            "No longer used or contacted by Monarr. You can safely remove this legacy key.",
         ),
         k if k.starts_with("arr_sync.prowlarr.") => (
             "Retired external Prowlarr sync credential — Monarr runs native indexers and built-in Prowlarr-compatible routes.",
-            "External Prowlarr integration is retired and never contacted. You can safely remove this legacy key.",
+            "No longer used or contacted by Monarr. You can safely remove this legacy key.",
         ),
         k if k.starts_with("youtube.oauth.") => (
             "Encrypted OAuth token bundle for a linked YouTube account (refresh and access tokens managed by Monarr).",

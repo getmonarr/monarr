@@ -652,7 +652,11 @@ impl MonarrRuntime {
             let (status, detail) = if is_retired_prowlarr_key(key) {
                 (
                     "not_needed",
-                    "Monarr replaces Prowlarr natively. You can safely remove this retired key.",
+                    if !e.description.is_empty() {
+                        e.description.as_str()
+                    } else {
+                        "External Prowlarr integration is retired — Monarr runs native indexers and Prowlarr-compatible routes built in."
+                    },
                 )
             } else if current && record["status"].is_string() {
                 row["tested_at"] = record["tested_at"].clone();

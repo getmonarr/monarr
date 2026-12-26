@@ -697,8 +697,14 @@ fn render_vault_workspace(app: AppState) -> AnyView {
         let archive = archive_password_slot(&key);
         let desc = s_field(&entry, &["description"]);
         let setup_hint = s_field(&entry, &["setup_hint"]);
+        let label = s_field(&entry, &["label"]);
+        let heading = if label.is_empty() || label == key {
+            s_field(&entry, &["credential", "label", "key"])
+        } else {
+            label
+        };
         let mut kids = vec![
-            sk::strong_t(s_field(&entry, &["label"]).to_string()),
+            sk::strong_t(heading.to_string()),
             sk::div_t_title("vault-key mono", key.clone(), key.clone()),
         ];
         if !desc.is_empty() {

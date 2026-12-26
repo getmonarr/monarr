@@ -2168,7 +2168,7 @@
   .vault-row > * { padding: 0; }
   .vault-state { text-align: right; }
   .vault-detail, .vault-actions { grid-column: 1 / -1; }
-  .vault-actions .btn { flex: 1; min-height: 44px; min-width: 44px; }
+  .vault-actions .btn { flex: 1 0 auto; white-space: nowrap; min-height: 44px; min-width: 44px; }
   .vault-search { flex-wrap: wrap; }
   .vault-search input[type=search] { flex-basis: 100%; }
   .vault-search svg { top: 1.35rem; }
