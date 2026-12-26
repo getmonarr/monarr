@@ -1051,3 +1051,116 @@ async fn drive_download_falls_back_past_zero_piece_peer() {
     let _ = h1.await;
     let _ = h2.await;
 }
+
+#[tokio::test]
+async fn stalled_peer_times_out_and_pause_cancels_immediately() {
+    let tmp = tempfile::tempdir().unwrap();
+    let swarm_id = [0x22u8; 32];
+    let swarm_id_hex = hex::encode(swarm_id);
+    let epoch_day = Utc::now().timestamp().div_euclid(86_400) as u64;
+    let epoch_psk = [0x77u8; 32];
+    let witnesses = make_roster(4);
+    let roster: Vec<SwarmSupernodeCert> = witnesses.iter().map(|(_, c)| c.clone()).collect();
+
+    let src_dir = tmp.path().join("src");
+    fs::create_dir_all(&src_dir).unwrap();
+    let payload_path = src_dir.join("stalled-release.mkv");
+    fs::write(&payload_path, deterministic_payload(PAYLOAD_BYTES)).unwrap();
+    let built = build_swarm_torrent(
+        payload_path,
+        &swarm_id_hex[..16],
+        "Monarr-Swarm/1.0".to_string(),
+    )
+    .unwrap();
+    let meta = TorrentMetainfo::from_bytes(&built.bytes).unwrap();
+    let ih = meta.info_hash_v1_hex.clone();
+
+    let leecher = make_node(
+        &tmp.path().join("leecher"),
+        &swarm_id_hex,
+        StandingState::Active,
+        &witnesses,
+    )
+    .await;
+    let b_leecher = leecher.module.ensure_opened().await.unwrap();
+    let mut id_leecher = make_identity(swarm_id, &leecher, epoch_day, epoch_psk, &roster);
+    id_leecher.handshake_timeout = StdDuration::from_millis(300);
+    let t_leecher = Arc::new(
+        SwarmPeerTransport::new(
+            id_leecher,
+            leecher.paths.clone(),
+            &leecher.cfg,
+            b_leecher.swarm_db().clone(),
+            b_leecher.catalog_db().clone(),
+        )
+        .unwrap()
+        .with_frame_io_timeout(StdDuration::from_millis(300)),
+    );
+
+    // Blackhole listener accepts TCP and holds it open silently forever.
+    let blackhole = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let bh_addr = blackhole.local_addr().unwrap();
+    let bh_cancel = CancellationToken::new();
+    let bh_c = bh_cancel.clone();
+    let bh_task = tokio::spawn(async move {
+        let mut sockets = Vec::new();
+        loop {
+            tokio::select! {
+                _ = bh_c.cancelled() => break,
+                res = blackhole.accept() => {
+                    if let Ok((s, _)) = res {
+                        sockets.push(s);
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    t_leecher.register_peer_addr(bh_addr).await;
+    b_leecher
+        .attach_live_transport(Arc::clone(&t_leecher))
+        .await;
+
+    let mut add_req = AddTransferRequest::from_source(TransferSource::TorrentBytes(built.bytes));
+    add_req.paused = false;
+    b_leecher.add_transfer(add_req).await.unwrap();
+
+    // 1. Pause cancels the in-flight stalled download immediately and allows immediate Resume.
+    tokio::time::sleep(StdDuration::from_millis(50)).await;
+    let pause_t0 = std::time::Instant::now();
+    b_leecher
+        .control_transfer(&ih, TransferAction::Pause, DeletePolicy::TorrentOnly)
+        .await
+        .unwrap();
+    assert!(pause_t0.elapsed() < StdDuration::from_millis(500));
+    let paused_row = b_leecher.get_transfer(&ih).await.unwrap().unwrap();
+    assert_eq!(paused_row.state, TransferState::Paused);
+
+    // 2. Resume against the silent blackhole times out cleanly and records last_error.
+    b_leecher
+        .control_transfer(&ih, TransferAction::Resume, DeletePolicy::TorrentOnly)
+        .await
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + StdDuration::from_secs(20);
+    loop {
+        let row = b_leecher.get_transfer(&ih).await.unwrap().unwrap();
+        if row.error_message.is_some() {
+            let msg = row.error_message.unwrap().to_ascii_lowercase();
+            assert!(
+                msg.contains("timed out") || msg.contains("timeout") || msg.contains("handshake"),
+                "expected timeout/handshake error, got: {msg}"
+            );
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "stalled peer never surfaced error_message: {row:?}"
+        );
+        tokio::time::sleep(StdDuration::from_millis(100)).await;
+    }
+
+    bh_cancel.cancel();
+    let _ = bh_task.await;
+}

@@ -47,8 +47,28 @@ pub const MAX_CAPMAIL_ENVELOPE_BYTES: usize = 64 * 1024;
 pub const MAX_CAPMAIL_RESPONSE_BYTES: usize = 512 * 1024;
 /// Default inbox polling cadence in seconds.
 pub const DEFAULT_CAPMAIL_POLL_SECS: u64 = 15;
-/// Default periodic beacon broadcast cadence in seconds.
-pub const DEFAULT_CAPMAIL_BEACON_SECS: u64 = 600;
+/// Default periodic beacon broadcast cadence in seconds (30 min to stay well inside quota).
+pub const DEFAULT_CAPMAIL_BEACON_SECS: u64 = 1800;
+
+/// Returns `true` when `last_beacon_at` is recent enough (`< beacon_interval_secs / 2`)
+/// to skip an immediate startup broadcast after a restart/redeploy.
+pub fn should_skip_startup_beacon(
+    last_beacon_at: Option<&str>,
+    beacon_interval_secs: u64,
+    now: chrono::DateTime<Utc>,
+) -> bool {
+    let Some(raw) = last_beacon_at.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let Ok(parsed) = chrono::DateTime::parse_from_rfc3339(raw) else {
+        return false;
+    };
+    let half_interval = i64::try_from(beacon_interval_secs.max(60) / 2).unwrap_or(900);
+    let age_secs = now
+        .signed_duration_since(parsed.with_timezone(&Utc))
+        .num_seconds();
+    age_secs >= 0 && age_secs < half_interval
+}
 /// Replay-guard retention window for incoming CAPMail nonces and UIDs.
 const REPLAY_TTL_DAYS: i64 = 30;
 /// Maximum allowed clock skew for incoming signed envelopes (5 min).
@@ -1463,7 +1483,31 @@ impl SwarmCapmailBridge {
         if let Err(e) = self.discover_server().await {
             warn!(error = %sanitize_error_text(&e.to_string()), "initial CAPMail discovery failed");
         }
-        if let Err(e) = self.broadcast_beacon().await {
+        let last_beacon_at: Option<String> = self
+            .swarm_db
+            .call_conn(|conn| {
+                conn.query_row(
+                    "SELECT last_beacon_at FROM swarm_capmail_state WHERE singleton=1",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(db_err)
+                .map(Option::flatten)
+            })
+            .await
+            .ok()
+            .flatten();
+        if should_skip_startup_beacon(
+            last_beacon_at.as_deref(),
+            self.cfg.beacon_interval_secs,
+            Utc::now(),
+        ) {
+            info!(
+                beacon_interval_secs = self.cfg.beacon_interval_secs,
+                "skipping startup CAPMail beacon because a recent beacon already exists"
+            );
+        } else if let Err(e) = self.broadcast_beacon().await {
             warn!(error = %sanitize_error_text(&e.to_string()), "initial CAPMail beacon failed");
         }
         let mut poll_tick = tokio::time::interval(Duration::from_secs(self.cfg.poll_secs.max(5)));
@@ -2205,5 +2249,19 @@ mod tests {
                 ),
             ));
         assert_eq!(node_a.bridge.poll_inbox_once().await.unwrap(), 0);
+    }
+
+    #[test]
+    fn startup_beacon_skip_respects_recent_timestamp_and_30m_default() {
+        assert_eq!(DEFAULT_CAPMAIL_BEACON_SECS, 1800);
+        let now = Utc::now();
+        assert!(!should_skip_startup_beacon(None, 1800, now));
+        assert!(!should_skip_startup_beacon(Some("not-rfc3339"), 1800, now));
+        let recent = (now - chrono::Duration::seconds(300)).to_rfc3339();
+        assert!(should_skip_startup_beacon(Some(&recent), 1800, now));
+        let stale = (now - chrono::Duration::seconds(1000)).to_rfc3339();
+        assert!(!should_skip_startup_beacon(Some(&stale), 1800, now));
+        let future = (now + chrono::Duration::seconds(60)).to_rfc3339();
+        assert!(!should_skip_startup_beacon(Some(&future), 1800, now));
     }
 }

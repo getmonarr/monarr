@@ -59,6 +59,9 @@ pub const MAX_TRANSPORT_FRAME_BYTES: usize = 1024 * 1024;
 pub const MAX_BINARY_FRAME_BYTES: usize = 4 * 1024 * 1024 + 65_536;
 /// Default handshake timeout for inbound/outbound `SwarmNoise` connections.
 pub const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Default per-frame read/write timeout on `SwarmPeerTransport` sessions.
+pub const DEFAULT_FRAME_IO_TIMEOUT: Duration = Duration::from_secs(30);
+const CANCELLED_SENTINEL: &str = "swarm_transfer_cancelled";
 /// Maximum concurrent peer connections served by `run_accept_loop`.
 const MAX_CONCURRENT_PEERS: usize = 64;
 /// Maximum pieces permitted in a single 2-phase PoS challenge.
@@ -553,6 +556,46 @@ pub struct SwarmPeerTransport {
     bound_addr: Arc<StdRwLock<Option<SocketAddr>>>,
     active_peers: Arc<AtomicU64>,
     conn_slots: Arc<Semaphore>,
+    frame_io_timeout: Duration,
+}
+
+async fn write_transport_frame_bounded<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    frame: &TransportFrame,
+    io_timeout: Duration,
+    cancel: Option<&CancellationToken>,
+) -> Result<()> {
+    let fut = tokio::time::timeout(io_timeout, write_transport_frame(writer, frame));
+    let res = match cancel {
+        Some(tok) => tokio::select! {
+            biased;
+            _ = tok.cancelled() => return Err(MonarrError::Policy(CANCELLED_SENTINEL.into())),
+            r = fut => r,
+        },
+        None => fut.await,
+    };
+    res.map_err(|_| transport_err("transport frame write timed out"))?
+}
+
+async fn read_transport_frame_bounded<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    io_timeout: Duration,
+    cancel: Option<&CancellationToken>,
+) -> Result<TransportFrame> {
+    let fut = tokio::time::timeout(io_timeout, read_transport_frame(reader));
+    let res = match cancel {
+        Some(tok) => tokio::select! {
+            biased;
+            _ = tok.cancelled() => return Err(MonarrError::Policy(CANCELLED_SENTINEL.into())),
+            r = fut => r,
+        },
+        None => fut.await,
+    };
+    res.map_err(|_| transport_err("transport frame read timed out"))?
+}
+
+fn is_cancelled_err(err: &MonarrError) -> bool {
+    matches!(err, MonarrError::Policy(msg) if msg == CANCELLED_SENTINEL)
 }
 
 struct ActivePeerGuard(Arc<AtomicU64>);
@@ -592,7 +635,19 @@ impl SwarmPeerTransport {
             bound_addr: Arc::new(StdRwLock::new(None)),
             active_peers: Arc::new(AtomicU64::new(0)),
             conn_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_PEERS)),
+            frame_io_timeout: DEFAULT_FRAME_IO_TIMEOUT,
         })
+    }
+
+    /// Override the per-frame read/write timeout (primarily for tests).
+    pub fn with_frame_io_timeout(mut self, timeout: Duration) -> Self {
+        self.frame_io_timeout = timeout.max(Duration::from_millis(50));
+        self
+    }
+
+    /// Configured per-frame read/write timeout.
+    pub fn frame_io_timeout(&self) -> Duration {
+        self.frame_io_timeout
     }
 
     pub fn member_id(&self) -> &str {
@@ -731,7 +786,7 @@ impl SwarmPeerTransport {
             let frame = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => break,
-                res = read_transport_frame(&mut stream) => match res {
+                res = read_transport_frame_bounded(&mut stream, self.frame_io_timeout, Some(&cancel)) => match res {
                     Ok(f) => f,
                     Err(_) => break,
                 }
@@ -740,7 +795,15 @@ impl SwarmPeerTransport {
                 .dispatch_inbound_frame(frame, &peer_info, peer_addr, &mut pending_pos)
                 .await;
             if let Some(resp) = reply {
-                if write_transport_frame(&mut stream, &resp).await.is_err() {
+                if write_transport_frame_bounded(
+                    &mut stream,
+                    &resp,
+                    self.frame_io_timeout,
+                    Some(&cancel),
+                )
+                .await
+                .is_err()
+                {
                     break;
                 }
             }
@@ -1044,33 +1107,30 @@ impl SwarmPeerTransport {
                         continue;
                     }
                 };
-            if let Err(e) = write_transport_frame(
+            if let Err(e) = write_transport_frame_bounded(
                 &mut stream,
                 &TransportFrame::RequestMetainfo {
                     info_hash_v1: ih.clone(),
                     raw_info_sha256: sha.clone(),
                 },
+                self.frame_io_timeout.min(Duration::from_secs(15)),
+                None,
             )
             .await
             {
                 last_err = Some(e);
                 continue;
             }
-            let frame = match tokio::time::timeout(
-                Duration::from_secs(15),
-                read_transport_frame(&mut stream),
+            let frame = match read_transport_frame_bounded(
+                &mut stream,
+                self.frame_io_timeout.min(Duration::from_secs(15)),
+                None,
             )
             .await
             {
-                Ok(Ok(f)) => f,
-                Ok(Err(e)) => {
+                Ok(f) => f,
+                Err(e) => {
                     last_err = Some(e);
-                    continue;
-                }
-                Err(_) => {
-                    last_err = Some(transport_err(format!(
-                        "metainfo read from {addr} timed out"
-                    )));
                     continue;
                 }
             };
@@ -1482,6 +1542,22 @@ impl SwarmPeerTransport {
         info_hash_v1: &str,
         torrent_bytes: &[u8],
     ) -> Result<DownloadReport> {
+        self.download_torrent_from_peer_cancellable(
+            peer_addr,
+            info_hash_v1,
+            torrent_bytes,
+            CancellationToken::new(),
+        )
+        .await
+    }
+
+    pub async fn download_torrent_from_peer_cancellable(
+        &self,
+        peer_addr: SocketAddr,
+        info_hash_v1: &str,
+        torrent_bytes: &[u8],
+        cancel: CancellationToken,
+    ) -> Result<DownloadReport> {
         let ih = validate_info_hash_v1(info_hash_v1)?;
         let meta = validate_swarm_metainfo(torrent_bytes, &self.bt_cfg)?;
         if meta.info_hash_v1_hex != ih {
@@ -1499,17 +1575,54 @@ impl SwarmPeerTransport {
             return Err(MonarrError::Policy("torrent has zero pieces".into()));
         }
 
+        if cancel.is_cancelled() {
+            return Ok(DownloadReport {
+                info_hash_v1: ih,
+                verified_pieces: 0,
+                total_pieces,
+                downloaded_bytes: 0,
+                receipt_sent: false,
+                receipt_accepted: false,
+                state: "paused".into(),
+            });
+        }
         self.refresh_revocations().await?;
         let noise_cfg = self.identity.to_noise_config();
-        let tcp = tokio::time::timeout(
-            self.identity.handshake_timeout,
-            TcpStream::connect(peer_addr),
-        )
-        .await
-        .map_err(|_| transport_err(format!("timed out connecting to peer {peer_addr}")))?
-        .map_err(|e| transport_err(format!("failed connecting to peer {peer_addr}: {e}")))?;
-        let mut stream =
-            connect_swarm_noise(tcp, false, &noise_cfg, &self.trust, Utc::now()).await?;
+        let tcp = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                return Ok(DownloadReport {
+                    info_hash_v1: ih,
+                    verified_pieces: 0,
+                    total_pieces,
+                    downloaded_bytes: 0,
+                    receipt_sent: false,
+                    receipt_accepted: false,
+                    state: "paused".into(),
+                });
+            }
+            res = tokio::time::timeout(
+                self.identity.handshake_timeout,
+                TcpStream::connect(peer_addr),
+            ) => res
+                .map_err(|_| transport_err(format!("timed out connecting to peer {peer_addr}")))?
+                .map_err(|e| transport_err(format!("failed connecting to peer {peer_addr}: {e}")))?,
+        };
+        let mut stream = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                return Ok(DownloadReport {
+                    info_hash_v1: ih,
+                    verified_pieces: 0,
+                    total_pieces,
+                    downloaded_bytes: 0,
+                    receipt_sent: false,
+                    receipt_accepted: false,
+                    state: "paused".into(),
+                });
+            }
+            res = connect_swarm_noise(tcp, false, &noise_cfg, &self.trust, Utc::now()) => res?,
+        };
         let peer_info = stream.peer_info().clone();
 
         let _ = self
@@ -1528,14 +1641,48 @@ impl SwarmPeerTransport {
             })
             .await;
 
-        write_transport_frame(
+        if let Err(e) = write_transport_frame_bounded(
             &mut stream,
             &TransportFrame::RequestBitfield {
                 info_hash_v1: ih.clone(),
             },
+            self.frame_io_timeout,
+            Some(&cancel),
         )
-        .await?;
-        let (peer_count, peer_bits) = match read_transport_frame(&mut stream).await? {
+        .await
+        {
+            if is_cancelled_err(&e) {
+                return Ok(DownloadReport {
+                    info_hash_v1: ih,
+                    verified_pieces: 0,
+                    total_pieces,
+                    downloaded_bytes: 0,
+                    receipt_sent: false,
+                    receipt_accepted: false,
+                    state: "paused".into(),
+                });
+            }
+            return Err(e);
+        }
+        let bf_frame =
+            match read_transport_frame_bounded(&mut stream, self.frame_io_timeout, Some(&cancel))
+                .await
+            {
+                Ok(f) => f,
+                Err(e) if is_cancelled_err(&e) => {
+                    return Ok(DownloadReport {
+                        info_hash_v1: ih,
+                        verified_pieces: 0,
+                        total_pieces,
+                        downloaded_bytes: 0,
+                        receipt_sent: false,
+                        receipt_accepted: false,
+                        state: "paused".into(),
+                    });
+                }
+                Err(e) => return Err(e),
+            };
+        let (peer_count, peer_bits) = match bf_frame {
             TransportFrame::HaveBitfield {
                 info_hash_v1: resp_ih,
                 piece_count,
@@ -1583,7 +1730,7 @@ impl SwarmPeerTransport {
             if has_bit(&local_bits, idx) {
                 continue;
             }
-            if self.transfer_gate(&ih).await? == "paused" {
+            if cancel.is_cancelled() || self.transfer_gate(&ih).await? == "paused" {
                 self.update_transfer_progress(&ih, verified_count, total_pieces, downloaded_bytes)
                     .await?;
                 return Ok(DownloadReport {
@@ -1599,15 +1746,65 @@ impl SwarmPeerTransport {
             if !has_bit(&peer_bits, idx) {
                 continue;
             }
-            write_transport_frame(
+            if let Err(e) = write_transport_frame_bounded(
                 &mut stream,
                 &TransportFrame::RequestPiece {
                     info_hash_v1: ih.clone(),
                     piece_index: idx,
                 },
+                self.frame_io_timeout,
+                Some(&cancel),
             )
-            .await?;
-            let data = match read_transport_frame(&mut stream).await? {
+            .await
+            {
+                let _ = self
+                    .update_transfer_progress(&ih, verified_count, total_pieces, downloaded_bytes)
+                    .await;
+                if is_cancelled_err(&e) {
+                    return Ok(DownloadReport {
+                        info_hash_v1: ih,
+                        verified_pieces: verified_count,
+                        total_pieces,
+                        downloaded_bytes,
+                        receipt_sent: false,
+                        receipt_accepted: false,
+                        state: "paused".into(),
+                    });
+                }
+                return Err(e);
+            }
+            let piece_frame = match read_transport_frame_bounded(
+                &mut stream,
+                self.frame_io_timeout,
+                Some(&cancel),
+            )
+            .await
+            {
+                Ok(f) => f,
+                Err(e) => {
+                    let _ = self
+                        .update_transfer_progress(
+                            &ih,
+                            verified_count,
+                            total_pieces,
+                            downloaded_bytes,
+                        )
+                        .await;
+                    if is_cancelled_err(&e) {
+                        return Ok(DownloadReport {
+                            info_hash_v1: ih,
+                            verified_pieces: verified_count,
+                            total_pieces,
+                            downloaded_bytes,
+                            receipt_sent: false,
+                            receipt_accepted: false,
+                            state: "paused".into(),
+                        });
+                    }
+                    return Err(e);
+                }
+            };
+            let data = match piece_frame {
                 TransportFrame::PieceData {
                     info_hash_v1: resp_ih,
                     piece_index,
@@ -1677,20 +1874,40 @@ impl SwarmPeerTransport {
             .map_err(|e| MonarrError::Policy(e.to_string()))?;
             let receipt_json = serde_json::to_string(&receipt)
                 .map_err(|e| MonarrError::Parse(format!("serialize SwapReceipt: {e}")))?;
-            write_transport_frame(
+            if write_transport_frame_bounded(
                 &mut stream,
                 &TransportFrame::SwapReceiptNotice { receipt_json },
+                self.frame_io_timeout,
+                Some(&cancel),
             )
-            .await?;
-            receipt_sent = true;
-            if let Ok(TransportFrame::SwapReceiptAck { accepted, .. }) =
-                read_transport_frame(&mut stream).await
+            .await
+            .is_ok()
             {
-                receipt_accepted = accepted;
+                receipt_sent = true;
+                if let Ok(TransportFrame::SwapReceiptAck { accepted, .. }) =
+                    read_transport_frame_bounded(&mut stream, self.frame_io_timeout, Some(&cancel))
+                        .await
+                {
+                    receipt_accepted = accepted;
+                }
             }
         }
 
         let final_state = if verified_count == total_pieces {
+            // Expose verifying/checking while streaming BEP-52 assembly and fsync run.
+            let ih_v = ih.clone();
+            let total_sz_v = i64::try_from(meta.total_size).unwrap_or(i64::MAX);
+            let total_p_v = i64::from(total_pieces);
+            self.swarm_db
+                .call_conn(move |conn| {
+                    conn.execute(
+                        "UPDATE swarm_staged_torrents SET state='verifying', verified_pieces=?2, total_pieces=?2, downloaded_bytes=?3, last_error=NULL WHERE info_hash_v1=?1",
+                        params![ih_v, total_p_v, total_sz_v],
+                    )
+                    .map_err(db_err)?;
+                    Ok(())
+                })
+                .await?;
             let seeds_a = self.paths.seeds_dir();
             let ih_a = ih.clone();
             let meta_a = meta.clone();
@@ -1779,16 +1996,18 @@ impl SwarmPeerTransport {
 
         // Phase 1: wake without disclosing piece indices.
         let wake_t0 = Instant::now();
-        write_transport_frame(
+        write_transport_frame_bounded(
             &mut stream,
             &TransportFrame::PosWake {
                 challenge_id: challenge_id.clone(),
                 info_hash_v1: ih.clone(),
                 witness_id: witness_id.clone(),
             },
+            self.frame_io_timeout,
+            None,
         )
         .await?;
-        let ready = read_transport_frame(&mut stream).await?;
+        let ready = read_transport_frame_bounded(&mut stream, self.frame_io_timeout, None).await?;
         let wake_ms = wake_t0.elapsed().as_millis() as u64;
         match ready {
             TransportFrame::PosReady {
@@ -1804,7 +2023,7 @@ impl SwarmPeerTransport {
 
         // Phase 2: burst challenge for specific piece indices + fresh nonce.
         let burst_t0 = Instant::now();
-        write_transport_frame(
+        write_transport_frame_bounded(
             &mut stream,
             &TransportFrame::PosChallenge {
                 challenge_id: challenge_id.clone(),
@@ -1814,9 +2033,11 @@ impl SwarmPeerTransport {
                 witness_id: witness_id.clone(),
                 deadline_ms,
             },
+            self.frame_io_timeout,
+            None,
         )
         .await?;
-        let resp = read_transport_frame(&mut stream).await?;
+        let resp = read_transport_frame_bounded(&mut stream, self.frame_io_timeout, None).await?;
         let burst_ms = burst_t0.elapsed().as_millis() as u64;
 
         let (digests, reported_wake_ms, reported_burst_ms, seeder_sig_b64, block_proofs) =

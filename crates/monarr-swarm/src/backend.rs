@@ -447,8 +447,16 @@ pub struct MonarrSwarmBackend {
     swarm_db: SwarmDb,
     catalog_db: SwarmCatalogDb,
     live_transport: RwLock<Option<Arc<SwarmPeerTransport>>>,
-    in_flight: Arc<tokio::sync::Mutex<std::collections::BTreeSet<String>>>,
+    in_flight: Arc<
+        tokio::sync::Mutex<
+            std::collections::BTreeMap<String, (u64, tokio_util::sync::CancellationToken)>,
+        >,
+    >,
+    next_gen: Arc<std::sync::atomic::AtomicU64>,
 }
+
+const MAX_DOWNLOAD_ROUNDS: usize = 3;
+const DOWNLOAD_RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_secs(5);
 
 impl MonarrSwarmBackend {
     pub fn new(
@@ -465,7 +473,8 @@ impl MonarrSwarmBackend {
             swarm_db,
             catalog_db,
             live_transport: RwLock::new(None),
-            in_flight: Arc::new(tokio::sync::Mutex::new(std::collections::BTreeSet::new())),
+            in_flight: Arc::new(tokio::sync::Mutex::new(std::collections::BTreeMap::new())),
+            next_gen: Arc::new(std::sync::atomic::AtomicU64::new(1)),
         })
     }
 
@@ -543,6 +552,7 @@ impl MonarrSwarmBackend {
                         let (state, client_state, error_message) = if live {
                             let st = match raw_state.as_str() {
                                 "seeding" => TransferState::Seeding,
+                                "verifying" => TransferState::Checking,
                                 "downloading" => TransferState::Downloading,
                                 _ => TransferState::Paused,
                             };
@@ -600,14 +610,22 @@ impl MonarrSwarmBackend {
         let paths = self.paths.clone();
         let db = self.swarm_db.clone();
         let in_flight = Arc::clone(&self.in_flight);
+        let my_gen = self
+            .next_gen
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        let cancel = tokio_util::sync::CancellationToken::new();
         tokio::spawn(async move {
             {
                 let mut guard = in_flight.lock().await;
-                if !guard.insert(info_hash.clone()) {
-                    return;
+                if let Some((_, existing)) = guard.get(&info_hash) {
+                    if !existing.is_cancelled() {
+                        return;
+                    }
                 }
+                guard.insert(info_hash.clone(), (my_gen, cancel.clone()));
             }
-            let res = Self::drive_download_inner(paths, db.clone(), &transport, &info_hash).await;
+            let res =
+                Self::drive_download_inner(paths, db.clone(), &transport, &info_hash, cancel).await;
             if let Err(err) = res {
                 let ih = info_hash.clone();
                 let msg = err.to_string();
@@ -622,7 +640,10 @@ impl MonarrSwarmBackend {
                     })
                     .await;
             }
-            in_flight.lock().await.remove(&info_hash);
+            let mut guard = in_flight.lock().await;
+            if guard.get(&info_hash).is_some_and(|(g, _)| *g == my_gen) {
+                guard.remove(&info_hash);
+            }
         });
     }
 
@@ -631,6 +652,7 @@ impl MonarrSwarmBackend {
         swarm_db: SwarmDb,
         transport: &SwarmPeerTransport,
         info_hash: &str,
+        cancel: tokio_util::sync::CancellationToken,
     ) -> Result<()> {
         let torrent_path = paths.torrents_dir().join(format!("{info_hash}.torrent"));
         let torrent_bytes =
@@ -656,24 +678,50 @@ impl MonarrSwarmBackend {
             return Ok(());
         }
         let mut last_err = None;
-        for addr in peers {
-            match transport
-                .download_torrent_from_peer(addr, info_hash, &torrent_bytes)
-                .await
-            {
-                Ok(report) if report.state == "seeding" || report.state == "paused" => {
+        for round in 0..MAX_DOWNLOAD_ROUNDS {
+            if cancel.is_cancelled() {
+                return Ok(());
+            }
+            let cur_peers = transport.peer_addrs().await;
+            let iter_peers = if cur_peers.is_empty() {
+                &peers
+            } else {
+                &cur_peers
+            };
+            for addr in iter_peers {
+                if cancel.is_cancelled() {
                     return Ok(());
                 }
-                Ok(report) => {
-                    last_err = Some(MonarrError::Transfer {
-                        backend: "monarr_swarm".into(),
-                        message: format!(
-                            "peer {addr} had {}/{} pieces",
-                            report.verified_pieces, report.total_pieces
-                        ),
-                    });
+                match transport
+                    .download_torrent_from_peer_cancellable(
+                        *addr,
+                        info_hash,
+                        &torrent_bytes,
+                        cancel.clone(),
+                    )
+                    .await
+                {
+                    Ok(report) if report.state == "seeding" || report.state == "paused" => {
+                        return Ok(());
+                    }
+                    Ok(report) => {
+                        last_err = Some(MonarrError::Transfer {
+                            backend: "monarr_swarm".into(),
+                            message: format!(
+                                "peer {addr} had {}/{} pieces",
+                                report.verified_pieces, report.total_pieces
+                            ),
+                        });
+                    }
+                    Err(e) => last_err = Some(e),
                 }
-                Err(e) => last_err = Some(e),
+            }
+            if round + 1 < MAX_DOWNLOAD_ROUNDS && !cancel.is_cancelled() {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Ok(()),
+                    _ = tokio::time::sleep(DOWNLOAD_RETRY_BACKOFF) => {}
+                }
             }
         }
         if let Some(err) = last_err {
@@ -788,6 +836,9 @@ impl TransferBackend for MonarrSwarmBackend {
         let key = info_hash.trim().to_ascii_lowercase();
         let found = match action {
             TransferAction::Pause => {
+                if let Some((_, tok)) = self.in_flight.lock().await.get(&key) {
+                    tok.cancel();
+                }
                 self.swarm_db
                     .call_conn(move |conn| {
                         conn.execute(
@@ -865,6 +916,9 @@ impl TransferBackend for MonarrSwarmBackend {
                     return Err(MonarrError::Policy(
                         "only removing a staging entry is supported".into(),
                     ));
+                }
+                if let Some((_, tok)) = self.in_flight.lock().await.get(&key) {
+                    tok.cancel();
                 }
                 self.swarm_db
                     .call_conn(move |conn| {
