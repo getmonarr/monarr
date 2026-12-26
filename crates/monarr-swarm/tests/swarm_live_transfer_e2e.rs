@@ -516,8 +516,96 @@ async fn live_authenticated_swarm_transfer_receipts_pos_and_settlement() {
         "corrupt piece must never produce a seed file"
     );
 
-    // 6. Real multi-piece download from Node A -> Node B via Resume, verifying byte-exact file & Seeding state.
+    // 6. Real multi-piece download from Node A -> Node B via non-blocking Resume, verifying byte-exact file & Seeding state.
+    // Also verify on-demand RequestMetainfo/MetainfoData cache-miss fetch over SwarmNoise!
+    let raw_info_sha = {
+        let (_, raw_info_opt) =
+            monarr_metainfo::bencode::decode_with_raw_info(&built.bytes).unwrap();
+        hex::encode(<sha2::Sha256 as sha2::Digest>::digest(
+            raw_info_opt.unwrap(),
+        ))
+    };
+    let manifest_payload = monarr_swarm::catalog::ReleaseManifestPayload {
+        log_seq: 1,
+        info_hash_v1: info_hash_v1.clone(),
+        info_hash_v2: meta.info_hash_v2_hex.clone().unwrap(),
+        raw_info_sha256: raw_info_sha.clone(),
+        title: "Sample Live Transfer 2026".into(),
+        clean_title: "sample live transfer 2026".into(),
+        category: 2040,
+        media_kind: "movie".into(),
+        imdb_id: None,
+        tmdb_id: None,
+        tvdb_id: None,
+        season: None,
+        episode: None,
+        year: Some(2026),
+        mediainfo: monarr_swarm::catalog::ManifestMediaInfo::default(),
+        tags: vec!["test".into()],
+        total_bytes: PAYLOAD_BYTES as u64,
+        piece_length: meta.piece_length,
+        private: 1,
+        info_source: "MONARR-SWARM:test1234".into(),
+        files: meta
+            .files
+            .iter()
+            .filter(|f| !f.is_padding)
+            .map(|f| monarr_swarm::catalog::ManifestFileEntry {
+                rel_path: f.relative_path.to_string_lossy().into_owned(),
+                length: f.length,
+                pieces_root: f.pieces_root.map(hex::encode).unwrap_or_default(),
+            })
+            .collect(),
+        uploader_id: node_a.member_id.clone(),
+        published_at: Utc::now(),
+        is_freeleech: true,
+        bounty_milli: 1000,
+        fulfills_request_id: None,
+        supersedes: None,
+    };
+    let m_a = monarr_swarm::catalog::ReleaseManifest::sign(
+        &node_a.signer,
+        &swarm_id_hex,
+        manifest_payload,
+    )
+    .unwrap();
+    let m_a_json = String::from_utf8(m_a.to_bounded_json().unwrap()).unwrap();
+    let rel_in = m_a
+        .payload()
+        .to_catalog_release_input(m_a_json, m_a.publisher_sig_b64().into())
+        .unwrap();
+    backend_a
+        .catalog_db()
+        .upsert_release(rel_in.clone())
+        .await
+        .unwrap();
+    backend_b.catalog_db().upsert_release(rel_in).await.unwrap();
+    backend_a
+        .catalog_db()
+        .put_cached_torrent(raw_info_sha.clone(), built.bytes.clone(), None)
+        .await
+        .unwrap();
+
     transport_b.register_peer_addr(addr_a).await;
+    let fetched = transport_b
+        .fetch_metainfo_from_peers(&info_hash_v1, &raw_info_sha)
+        .await
+        .unwrap();
+    assert_eq!(
+        fetched, built.bytes,
+        "RequestMetainfo/MetainfoData must return exact verified torrent bytes"
+    );
+    assert_eq!(
+        backend_b
+            .catalog_db()
+            .get_cached_torrent(raw_info_sha.clone(), None)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(built.bytes.as_slice()),
+        "fetched metainfo must be cached locally"
+    );
+
     backend_b
         .control_transfer(
             &info_hash_v1,
@@ -526,11 +614,24 @@ async fn live_authenticated_swarm_transfer_receipts_pos_and_settlement() {
         )
         .await
         .unwrap();
-    let done_b = backend_b
-        .get_transfer(&info_hash_v1)
-        .await
-        .unwrap()
-        .unwrap();
+    let deadline = tokio::time::Instant::now() + StdDuration::from_secs(10);
+    let done_b = loop {
+        let info = backend_b
+            .get_transfer(&info_hash_v1)
+            .await
+            .unwrap()
+            .unwrap();
+        if info.state == TransferState::Seeding {
+            break info;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for background download to finish; state={:?} err={:?}",
+            info.state,
+            info.error_message
+        );
+        tokio::time::sleep(StdDuration::from_millis(50)).await;
+    };
     assert_eq!(done_b.state, TransferState::Seeding);
     assert_eq!(done_b.progress, 1.0);
     assert_eq!(done_b.downloaded_bytes, PAYLOAD_BYTES as u64);

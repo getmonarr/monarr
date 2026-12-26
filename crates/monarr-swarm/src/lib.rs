@@ -36,7 +36,7 @@ pub use db::{
 };
 pub use peer_transport::{
     DownloadReport, PosChallengeOutcome, SwarmPeerTransport, SwarmTransportIdentity,
-    TransportFrame, MAX_TRANSPORT_FRAME_BYTES,
+    TransportFrame, MAX_BINARY_FRAME_BYTES, MAX_TRANSPORT_FRAME_BYTES,
 };
 
 use async_trait::async_trait;

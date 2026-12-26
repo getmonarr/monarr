@@ -37,7 +37,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -53,8 +53,10 @@ use uuid::Uuid;
 // Refuse any public-discovery build at compile time.
 const _: () = assert!(!monarr_bt::PUBLIC_DISCOVERY_COMPILED);
 
-/// Strict maximum serialized frame size on `SwarmPeerTransport` (`1 MiB`).
+/// Strict maximum serialized JSON frame size on `SwarmPeerTransport` (`1 MiB`).
 pub const MAX_TRANSPORT_FRAME_BYTES: usize = 1024 * 1024;
+/// Maximum serialized binary frame size for `PieceData` and `MetainfoData` (`4 MiB + 64 KiB`).
+pub const MAX_BINARY_FRAME_BYTES: usize = 4 * 1024 * 1024 + 65_536;
 /// Default handshake timeout for inbound/outbound `SwarmNoise` connections.
 pub const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Maximum concurrent peer connections served by `run_accept_loop`.
@@ -68,7 +70,10 @@ const MAX_POS_PROOF_FILE_BYTES: u64 = 64 * 1024 * 1024;
 
 const FRAME_TAG_JSON: u8 = 0x01;
 const FRAME_TAG_PIECE_DATA: u8 = 0x02;
+const FRAME_TAG_METAINFO_DATA: u8 = 0x03;
 const PIECE_HEADER_LEN: usize = 40 + 4;
+const METAINFO_HEADER_LEN: usize = 40 + 64;
+const MAX_PEER_ADDRS: usize = 64;
 
 /// Canonical signature domain for seeder `PosResponse` attestations.
 pub const DOMAIN_POS_RESPONSE: &str = "monarr.swarm.pos_response.v1";
@@ -193,6 +198,15 @@ pub enum TransportFrame {
         piece_index: u32,
         data: Vec<u8>,
     },
+    RequestMetainfo {
+        info_hash_v1: String,
+        raw_info_sha256: String,
+    },
+    MetainfoData {
+        info_hash_v1: String,
+        raw_info_sha256: String,
+        torrent_bytes: Vec<u8>,
+    },
     SwapReceiptNotice {
         receipt_json: String,
     },
@@ -246,9 +260,9 @@ pub async fn write_transport_frame<W: AsyncWrite + Unpin>(
             data,
         } => {
             let ih = validate_info_hash_v1(info_hash_v1)?;
-            if 1 + PIECE_HEADER_LEN + data.len() > MAX_TRANSPORT_FRAME_BYTES {
+            if 1 + PIECE_HEADER_LEN + data.len() > MAX_BINARY_FRAME_BYTES {
                 return Err(MonarrError::Parse(
-                    "PieceData frame exceeds 1 MiB transport frame cap".into(),
+                    "PieceData frame exceeds binary transport frame cap".into(),
                 ));
             }
             let mut buf = Vec::with_capacity(PIECE_HEADER_LEN + data.len());
@@ -256,6 +270,24 @@ pub async fn write_transport_frame<W: AsyncWrite + Unpin>(
             buf.extend_from_slice(&piece_index.to_be_bytes());
             buf.extend_from_slice(data);
             (FRAME_TAG_PIECE_DATA, buf)
+        }
+        TransportFrame::MetainfoData {
+            info_hash_v1,
+            raw_info_sha256,
+            torrent_bytes,
+        } => {
+            let ih = validate_info_hash_v1(info_hash_v1)?;
+            let sha = validate_hex64(raw_info_sha256, "raw_info_sha256")?;
+            if 1 + METAINFO_HEADER_LEN + torrent_bytes.len() > MAX_BINARY_FRAME_BYTES {
+                return Err(MonarrError::Parse(
+                    "MetainfoData frame exceeds binary transport frame cap".into(),
+                ));
+            }
+            let mut buf = Vec::with_capacity(METAINFO_HEADER_LEN + torrent_bytes.len());
+            buf.extend_from_slice(ih.as_bytes());
+            buf.extend_from_slice(sha.as_bytes());
+            buf.extend_from_slice(torrent_bytes);
+            (FRAME_TAG_METAINFO_DATA, buf)
         }
         other => {
             let buf = serde_json::to_vec(other)
@@ -279,18 +311,33 @@ pub async fn write_transport_frame<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
-/// Read a single bounded frame (`<= MAX_TRANSPORT_FRAME_BYTES`) with zero unbounded allocations.
+/// Read a single bounded frame (`<= 1 MiB` JSON, `<= MAX_BINARY_FRAME_BYTES` binary).
 pub async fn read_transport_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<TransportFrame> {
     let mut len_buf = [0u8; 4];
     reader.read_exact(&mut len_buf).await?;
     let total_len = u32::from_be_bytes(len_buf) as usize;
-    if total_len == 0 || total_len > MAX_TRANSPORT_FRAME_BYTES {
+    if total_len == 0 || total_len > MAX_BINARY_FRAME_BYTES {
         return Err(MonarrError::Parse(format!(
-            "transport frame length {total_len} out of bounds (cap {MAX_TRANSPORT_FRAME_BYTES})"
+            "transport frame length {total_len} out of bounds (cap {MAX_BINARY_FRAME_BYTES})"
         )));
     }
     let mut tag = [0u8; 1];
     reader.read_exact(&mut tag).await?;
+    let max_for_tag = match tag[0] {
+        FRAME_TAG_JSON => MAX_TRANSPORT_FRAME_BYTES,
+        FRAME_TAG_PIECE_DATA | FRAME_TAG_METAINFO_DATA => MAX_BINARY_FRAME_BYTES,
+        other => {
+            return Err(MonarrError::Parse(format!(
+                "unknown transport frame tag 0x{other:02x}"
+            )));
+        }
+    };
+    if total_len > max_for_tag {
+        return Err(MonarrError::Parse(format!(
+            "transport frame length {total_len} out of bounds for tag 0x{:02x} (cap {max_for_tag})",
+            tag[0]
+        )));
+    }
     let body_len = total_len - 1;
     let mut body = vec![0u8; body_len];
     if body_len > 0 {
@@ -300,9 +347,12 @@ pub async fn read_transport_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Resul
         FRAME_TAG_JSON => {
             let frame: TransportFrame = serde_json::from_slice(&body)
                 .map_err(|e| MonarrError::Parse(format!("invalid JSON transport frame: {e}")))?;
-            if matches!(frame, TransportFrame::PieceData { .. }) {
+            if matches!(
+                frame,
+                TransportFrame::PieceData { .. } | TransportFrame::MetainfoData { .. }
+            ) {
                 return Err(MonarrError::Parse(
-                    "PieceData must use binary framing".into(),
+                    "binary payload variants must use binary framing".into(),
                 ));
             }
             validate_decoded_frame(&frame)?;
@@ -329,9 +379,27 @@ pub async fn read_transport_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Resul
                 data,
             })
         }
-        other => Err(MonarrError::Parse(format!(
-            "unknown transport frame tag 0x{other:02x}"
-        ))),
+        FRAME_TAG_METAINFO_DATA => {
+            if body.len() < METAINFO_HEADER_LEN {
+                return Err(MonarrError::Parse(
+                    "truncated binary MetainfoData frame".into(),
+                ));
+            }
+            let ih_str = std::str::from_utf8(&body[..40])
+                .map_err(|_| MonarrError::Parse("non-UTF8 info_hash in MetainfoData".into()))?;
+            let info_hash_v1 = validate_info_hash_v1(ih_str)?;
+            let sha_str = std::str::from_utf8(&body[40..104]).map_err(|_| {
+                MonarrError::Parse("non-UTF8 raw_info_sha256 in MetainfoData".into())
+            })?;
+            let raw_info_sha256 = validate_hex64(sha_str, "raw_info_sha256")?;
+            let torrent_bytes = body[METAINFO_HEADER_LEN..].to_vec();
+            Ok(TransportFrame::MetainfoData {
+                info_hash_v1,
+                raw_info_sha256,
+                torrent_bytes,
+            })
+        }
+        _ => unreachable!("tag validated above"),
     }
 }
 
@@ -547,12 +615,12 @@ impl SwarmPeerTransport {
         Ok(())
     }
 
-    /// Register an authenticated peer socket address for outbound transfers.
+    /// Register an authenticated peer socket address for outbound transfers (newest first, capped at 64).
     pub async fn register_peer_addr(&self, addr: SocketAddr) {
         let mut addrs = self.peer_addrs.lock().await;
-        if !addrs.contains(&addr) {
-            addrs.push(addr);
-        }
+        addrs.retain(|existing| existing != &addr);
+        addrs.insert(0, addr);
+        addrs.truncate(MAX_PEER_ADDRS);
     }
 
     /// Snapshot registered peer socket addresses.
@@ -700,6 +768,20 @@ impl SwarmPeerTransport {
                     }),
                 }
             }
+            TransportFrame::RequestMetainfo {
+                info_hash_v1,
+                raw_info_sha256,
+            } => match self.serve_metainfo(&info_hash_v1, &raw_info_sha256).await {
+                Ok(torrent_bytes) => Some(TransportFrame::MetainfoData {
+                    info_hash_v1: info_hash_v1.to_ascii_lowercase(),
+                    raw_info_sha256: raw_info_sha256.to_ascii_lowercase(),
+                    torrent_bytes,
+                }),
+                Err(e) => Some(TransportFrame::Error {
+                    code: "UNAVAILABLE".into(),
+                    message: e.to_string(),
+                }),
+            },
             TransportFrame::RequestPiece {
                 info_hash_v1,
                 piece_index,
@@ -868,11 +950,226 @@ impl SwarmPeerTransport {
             .await
     }
 
+    async fn serve_metainfo(&self, info_hash_v1: &str, raw_info_sha256: &str) -> Result<Vec<u8>> {
+        let ih = validate_info_hash_v1(info_hash_v1)?;
+        let sha = validate_hex64(raw_info_sha256, "raw_info_sha256")?;
+        let ih_q = ih.clone();
+        let sha_q = sha.clone();
+        let active: bool = self
+            .catalog_db
+            .call_conn(move |conn| {
+                conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM catalog_releases \
+                     WHERE info_hash_v1=?1 AND raw_info_sha256=?2 AND quarantined_state='active')",
+                    params![ih_q, sha_q],
+                    |r| r.get(0),
+                )
+                .map_err(db_err)
+            })
+            .await?;
+        if !active {
+            return Err(MonarrError::NotFound(
+                "active release metainfo unavailable".into(),
+            ));
+        }
+        let bytes = if let Some(cached) = self
+            .catalog_db
+            .get_cached_torrent(sha.clone(), None)
+            .await?
+        {
+            cached
+        } else {
+            let path = self.paths.torrents_dir().join(format!("{ih}.torrent"));
+            tokio::task::spawn_blocking(move || fs::read(&path))
+                .await
+                .map_err(|_| transport_err("torrent read task aborted"))?
+                .map_err(|_| MonarrError::NotFound("metainfo not available locally".into()))?
+        };
+        let bt_cfg = self.bt_cfg.clone();
+        let ih_v = ih.clone();
+        let sha_v = sha.clone();
+        let bytes_out = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
+            let meta = validate_swarm_metainfo(&bytes, &bt_cfg)?;
+            let got_sha = torrent_raw_info_sha256(&bytes)?;
+            if meta.info_hash_v1_hex != ih_v || got_sha != sha_v {
+                return Err(MonarrError::Policy("metainfo hash mismatch".into()));
+            }
+            Ok(bytes)
+        })
+        .await
+        .map_err(|_| transport_err("metainfo verify task aborted"))??;
+        Ok(bytes_out)
+    }
+
+    /// Fetch a verified `.torrent` payload on demand from registered authenticated peers
+    /// over `SwarmNoise`, confirming both `info_hash_v1` and `SHA256(raw_info)` before caching.
+    pub async fn fetch_metainfo_from_peers(
+        &self,
+        info_hash_v1: &str,
+        raw_info_sha256: &str,
+    ) -> Result<Vec<u8>> {
+        let ih = validate_info_hash_v1(info_hash_v1)?;
+        let sha = validate_hex64(raw_info_sha256, "raw_info_sha256")?;
+        let peers = self.peer_addrs().await;
+        if peers.is_empty() {
+            return Err(MonarrError::NotFound(
+                "no authenticated peers registered for metainfo fetch".into(),
+            ));
+        }
+        self.refresh_revocations().await?;
+        let noise_cfg = self.identity.to_noise_config();
+        let mut last_err = None;
+        for addr in peers {
+            let tcp = match tokio::time::timeout(
+                self.identity.handshake_timeout,
+                TcpStream::connect(addr),
+            )
+            .await
+            {
+                Ok(Ok(s)) => s,
+                Ok(Err(e)) => {
+                    last_err = Some(transport_err(format!("connect {addr} failed: {e}")));
+                    continue;
+                }
+                Err(_) => {
+                    last_err = Some(transport_err(format!("connect {addr} timed out")));
+                    continue;
+                }
+            };
+            let mut stream =
+                match connect_swarm_noise(tcp, false, &noise_cfg, &self.trust, Utc::now()).await {
+                    Ok(s) => s,
+                    Err(e) => {
+                        last_err = Some(e);
+                        continue;
+                    }
+                };
+            if let Err(e) = write_transport_frame(
+                &mut stream,
+                &TransportFrame::RequestMetainfo {
+                    info_hash_v1: ih.clone(),
+                    raw_info_sha256: sha.clone(),
+                },
+            )
+            .await
+            {
+                last_err = Some(e);
+                continue;
+            }
+            let frame = match tokio::time::timeout(
+                Duration::from_secs(15),
+                read_transport_frame(&mut stream),
+            )
+            .await
+            {
+                Ok(Ok(f)) => f,
+                Ok(Err(e)) => {
+                    last_err = Some(e);
+                    continue;
+                }
+                Err(_) => {
+                    last_err = Some(transport_err(format!(
+                        "metainfo read from {addr} timed out"
+                    )));
+                    continue;
+                }
+            };
+            match frame {
+                TransportFrame::MetainfoData {
+                    info_hash_v1: resp_ih,
+                    raw_info_sha256: resp_sha,
+                    torrent_bytes,
+                } if resp_ih == ih && resp_sha == sha => {
+                    let bt_cfg = self.bt_cfg.clone();
+                    let ih_v = ih.clone();
+                    let sha_v = sha.clone();
+                    let verified = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
+                        let meta = validate_swarm_metainfo(&torrent_bytes, &bt_cfg)?;
+                        let got_sha = torrent_raw_info_sha256(&torrent_bytes)?;
+                        if meta.info_hash_v1_hex != ih_v || got_sha != sha_v {
+                            return Err(MonarrError::Policy(
+                                "peer returned mismatched metainfo".into(),
+                            ));
+                        }
+                        Ok(torrent_bytes)
+                    })
+                    .await
+                    .map_err(|_| transport_err("metainfo verify task aborted"))??;
+                    let _ = self
+                        .catalog_db
+                        .put_cached_torrent(sha.clone(), verified.clone(), None)
+                        .await;
+                    return Ok(verified);
+                }
+                TransportFrame::Error { code, message } => {
+                    last_err = Some(transport_err(format!(
+                        "peer {addr} metainfo refused ({code}): {message}"
+                    )));
+                }
+                _ => {
+                    last_err = Some(transport_err(format!(
+                        "peer {addr} returned unexpected metainfo response"
+                    )));
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            MonarrError::NotFound("metainfo not found on connected peers".into())
+        }))
+    }
+
     async fn build_bitfield(&self, info_hash_v1: &str) -> Result<(u32, String)> {
         let (ih, meta) = self.load_metainfo(info_hash_v1).await?;
         let state = self.transfer_gate(&ih).await?;
         if state == "paused" {
             return Err(MonarrError::Policy("transfer is paused".into()));
+        }
+        // Fast path for verified seeding torrents: avoid re-hashing hundreds of MiB per handshake.
+        if state == "seeding" {
+            let ih_q = ih.clone();
+            let counts: Option<(i64, i64)> = self
+                .swarm_db
+                .call_conn(move |conn| {
+                    conn.query_row(
+                        "SELECT verified_pieces, total_pieces FROM swarm_staged_torrents WHERE info_hash_v1=?1",
+                        [ih_q],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()
+                    .map_err(db_err)
+                })
+                .await?;
+            let expected_total = i64::try_from(meta.pieces_v1.len()).unwrap_or(0);
+            if matches!(counts, Some((v, t)) if t > 0 && t == expected_total && v >= t) {
+                let seeds = self.paths.seeds_dir();
+                let ih_chk = ih.clone();
+                let files_chk = meta.files.clone();
+                let sizes_ok = tokio::task::spawn_blocking(move || -> bool {
+                    for f in files_chk {
+                        if f.is_padding {
+                            continue;
+                        }
+                        let rel = Path::new(&ih_chk).join(&f.relative_path);
+                        let Ok(fd) = open_seed_nofollow(&seeds, &rel) else {
+                            return false;
+                        };
+                        if fd.metadata().map(|m| m.len()).ok() != Some(f.length) {
+                            return false;
+                        }
+                    }
+                    true
+                })
+                .await
+                .unwrap_or(false);
+                if sizes_ok {
+                    let total = u32::try_from(meta.pieces_v1.len()).unwrap_or(0);
+                    let mut bits = vec![0u8; (total as usize).div_ceil(8)];
+                    for idx in 0..total {
+                        set_bit(&mut bits, idx);
+                    }
+                    return Ok((total, B64_STD.encode(bits)));
+                }
+            }
         }
         let seeds = self.paths.seeds_dir();
         let (bits, total) =
@@ -1204,9 +1501,13 @@ impl SwarmPeerTransport {
 
         self.refresh_revocations().await?;
         let noise_cfg = self.identity.to_noise_config();
-        let tcp = TcpStream::connect(peer_addr)
-            .await
-            .map_err(|e| transport_err(format!("failed connecting to peer {peer_addr}: {e}")))?;
+        let tcp = tokio::time::timeout(
+            self.identity.handshake_timeout,
+            TcpStream::connect(peer_addr),
+        )
+        .await
+        .map_err(|_| transport_err(format!("timed out connecting to peer {peer_addr}")))?
+        .map_err(|e| transport_err(format!("failed connecting to peer {peer_addr}: {e}")))?;
         let mut stream =
             connect_swarm_noise(tcp, false, &noise_cfg, &self.trust, Utc::now()).await?;
         let peer_info = stream.peer_info().clone();
@@ -1276,11 +1577,15 @@ impl SwarmPeerTransport {
         let mut session_bytes: u64 = 0;
         let mut piece_acc = [0u8; 32];
 
+        let mut since_progress_flush: u32 = 0;
+        let mut flushed_first = false;
         for idx in 0..total_pieces {
             if has_bit(&local_bits, idx) {
                 continue;
             }
             if self.transfer_gate(&ih).await? == "paused" {
+                self.update_transfer_progress(&ih, verified_count, total_pieces, downloaded_bytes)
+                    .await?;
                 return Ok(DownloadReport {
                     info_hash_v1: ih,
                     verified_pieces: verified_count,
@@ -1343,8 +1648,13 @@ impl SwarmPeerTransport {
             hasher.update(piece_sha1);
             piece_acc = hasher.finalize().into();
 
-            self.update_transfer_progress(&ih, verified_count, total_pieces, downloaded_bytes)
-                .await?;
+            since_progress_flush += 1;
+            if !flushed_first || since_progress_flush >= 8 || verified_count == total_pieces {
+                self.update_transfer_progress(&ih, verified_count, total_pieces, downloaded_bytes)
+                    .await?;
+                flushed_first = true;
+                since_progress_flush = 0;
+            }
         }
 
         let mut receipt_sent = false;
@@ -2063,6 +2373,13 @@ fn write_part_piece_0600(
     write_atomic_0600(&parts_dir, &format!("{piece_index}.part"), data)
 }
 
+fn torrent_raw_info_sha256(bytes: &[u8]) -> Result<String> {
+    let (_, raw_info_opt) = monarr_metainfo::bencode::decode_with_raw_info(bytes)
+        .map_err(|_| MonarrError::Policy("invalid torrent bencode".into()))?;
+    let raw_info = raw_info_opt.ok_or_else(|| MonarrError::Policy("missing info dict".into()))?;
+    Ok(hex::encode(Sha256::digest(raw_info)))
+}
+
 fn assemble_and_verify_seed_files(
     seeds_dir: &Path,
     info_hash_v1: &str,
@@ -2070,30 +2387,39 @@ fn assemble_and_verify_seed_files(
 ) -> Result<()> {
     let total_pieces = u32::try_from(meta.pieces_v1.len())
         .map_err(|_| MonarrError::Policy("piece count overflow".into()))?;
-    let mut payload = Vec::with_capacity(meta.total_size as usize);
     let parts_rel = Path::new(info_hash_v1).join(".parts");
-    for idx in 0..total_pieces {
-        let rel = parts_rel.join(format!("{idx}.part"));
-        let mut f = open_seed_nofollow(seeds_dir, &rel)?;
-        let mut buf = Vec::new();
-        f.read_to_end(&mut buf)?;
-        verify_piece_bytes(meta, idx, &buf)?;
-        payload.extend_from_slice(&buf);
-    }
-    if payload.len() as u64 != meta.total_size {
-        return Err(MonarrError::Policy(
-            "assembled payload length does not match torrent total_size".into(),
-        ));
-    }
+    let mut current_part_idx: u32 = 0;
+    let mut part_buf: Vec<u8> = Vec::new();
+    let mut part_offset: usize = 0;
+    let mut total_written: u64 = 0;
 
-    let mut cursor = 0usize;
     for f in &meta.files {
-        let len = f.length as usize;
-        let slice = &payload[cursor..cursor + len];
-        cursor += len;
+        let mut remaining = f.length;
         if f.is_padding {
+            while remaining > 0 {
+                if part_offset >= part_buf.len() {
+                    if current_part_idx >= total_pieces {
+                        return Err(MonarrError::Policy(
+                            "insufficient pieces while assembling padding".into(),
+                        ));
+                    }
+                    let rel = parts_rel.join(format!("{current_part_idx}.part"));
+                    let mut pf = open_seed_nofollow(seeds_dir, &rel)?;
+                    part_buf.clear();
+                    pf.read_to_end(&mut part_buf)?;
+                    verify_piece_bytes(meta, current_part_idx, &part_buf)?;
+                    part_offset = 0;
+                    current_part_idx += 1;
+                }
+                let avail = (part_buf.len() - part_offset) as u64;
+                let take = remaining.min(avail) as usize;
+                part_offset += take;
+                remaining -= take as u64;
+                total_written = total_written.saturating_add(take as u64);
+            }
             continue;
         }
+
         let target_rel = Path::new(info_hash_v1).join(&f.relative_path);
         let parent_rel = target_rel
             .parent()
@@ -2103,21 +2429,100 @@ fn assemble_and_verify_seed_files(
             .and_then(|s| s.to_str())
             .ok_or_else(|| MonarrError::Policy("seed file missing UTF-8 name".into()))?;
         let parent_dir = ensure_safe_subdir_0700(seeds_dir, parent_rel)?;
-        write_atomic_0600(&parent_dir, file_name, slice)?;
+        let dest = parent_dir.join(file_name);
+        if let Ok(existing_meta) = fs::symlink_metadata(&dest) {
+            if existing_meta.file_type().is_symlink() {
+                return Err(MonarrError::Policy(
+                    "refusing to overwrite symlink in seeds dir".into(),
+                ));
+            }
+        }
+        let tmp = parent_dir.join(format!(".{file_name}.{}.tmp", Uuid::new_v4()));
+        let mut writer = BufWriter::new(open_temp_0600_nofollow(&tmp)?);
+        let write_res: Result<()> = (|| {
+            while remaining > 0 {
+                if part_offset >= part_buf.len() {
+                    if current_part_idx >= total_pieces {
+                        return Err(MonarrError::Policy(
+                            "insufficient pieces while assembling seed file".into(),
+                        ));
+                    }
+                    let rel = parts_rel.join(format!("{current_part_idx}.part"));
+                    let mut pf = open_seed_nofollow(seeds_dir, &rel)?;
+                    part_buf.clear();
+                    pf.read_to_end(&mut part_buf)?;
+                    verify_piece_bytes(meta, current_part_idx, &part_buf)?;
+                    part_offset = 0;
+                    current_part_idx += 1;
+                }
+                let avail = (part_buf.len() - part_offset) as u64;
+                let take = remaining.min(avail) as usize;
+                writer.write_all(&part_buf[part_offset..part_offset + take])?;
+                part_offset += take;
+                remaining -= take as u64;
+                total_written = total_written.saturating_add(take as u64);
+            }
+            writer.flush()?;
+            let inner = writer.into_inner().map_err(|e| {
+                MonarrError::Io(std::io::Error::other(format!("flush seed file: {e}")))
+            })?;
+            inner.sync_data()?;
+            drop(inner);
+            Ok(())
+        })();
+        if let Err(err) = write_res {
+            let _ = fs::remove_file(&tmp);
+            return Err(err);
+        }
+        set_permissions_mode(&tmp, 0o600)?;
+        fs::rename(&tmp, &dest).inspect_err(|_| {
+            let _ = fs::remove_file(&tmp);
+        })?;
+        #[cfg(unix)]
+        if let Ok(d) = File::open(&parent_dir) {
+            let _ = d.sync_all();
+        }
+    }
+    part_buf.clear();
 
-        // Verify BEP-52 Merkle root via open_seed_nofollow before declaring Seeding.
+    if current_part_idx != total_pieces || total_written != meta.total_size {
+        return Err(MonarrError::Policy(
+            "assembled payload length does not match torrent total_size".into(),
+        ));
+    }
+
+    // Stream BEP-52 Merkle root verification in bounded `piece_length` chunks.
+    let pl = meta.piece_length as usize;
+    let mut chunk_buf = vec![0u8; pl];
+    for f in &meta.files {
+        if f.is_padding {
+            continue;
+        }
         if let Some(expected_root) = f.pieces_root {
+            let target_rel = Path::new(info_hash_v1).join(&f.relative_path);
             let mut fd = open_seed_nofollow(seeds_dir, &target_rel)?;
-            let mut check_bytes = Vec::with_capacity(len);
-            fd.read_to_end(&mut check_bytes)?;
-            let pl = meta.piece_length as usize;
-            let got_root = if check_bytes.len() <= pl {
-                compute_single_piece_file_merkle_root(&check_bytes)
+            let got_root = if f.length <= meta.piece_length {
+                let mut single = vec![0u8; f.length as usize];
+                if !single.is_empty() {
+                    fd.read_exact(&mut single)?;
+                }
+                compute_single_piece_file_merkle_root(&single)
             } else {
-                let piece_hashes: Vec<[u8; 32]> = check_bytes
-                    .chunks(pl)
-                    .map(|c| compute_piece_merkle_root(c, pl))
-                    .collect();
+                let mut piece_hashes = Vec::new();
+                loop {
+                    let mut filled = 0usize;
+                    while filled < pl {
+                        let n = fd.read(&mut chunk_buf[filled..])?;
+                        if n == 0 {
+                            break;
+                        }
+                        filled += n;
+                    }
+                    if filled == 0 {
+                        break;
+                    }
+                    piece_hashes.push(compute_piece_merkle_root(&chunk_buf[..filled], pl));
+                }
                 compute_file_merkle_root(&piece_hashes, pl)
             };
             if got_root != expected_root {

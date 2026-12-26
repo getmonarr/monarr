@@ -447,6 +447,7 @@ pub struct MonarrSwarmBackend {
     swarm_db: SwarmDb,
     catalog_db: SwarmCatalogDb,
     live_transport: RwLock<Option<Arc<SwarmPeerTransport>>>,
+    in_flight: Arc<tokio::sync::Mutex<std::collections::BTreeSet<String>>>,
 }
 
 impl MonarrSwarmBackend {
@@ -464,6 +465,7 @@ impl MonarrSwarmBackend {
             swarm_db,
             catalog_db,
             live_transport: RwLock::new(None),
+            in_flight: Arc::new(tokio::sync::Mutex::new(std::collections::BTreeSet::new())),
         })
     }
 
@@ -594,11 +596,43 @@ impl MonarrSwarmBackend {
             .await
     }
 
-    async fn drive_download(&self, transport: &SwarmPeerTransport, info_hash: &str) -> Result<()> {
-        let torrent_path = self
-            .paths
-            .torrents_dir()
-            .join(format!("{info_hash}.torrent"));
+    fn spawn_download(&self, transport: Arc<SwarmPeerTransport>, info_hash: String) {
+        let paths = self.paths.clone();
+        let db = self.swarm_db.clone();
+        let in_flight = Arc::clone(&self.in_flight);
+        tokio::spawn(async move {
+            {
+                let mut guard = in_flight.lock().await;
+                if !guard.insert(info_hash.clone()) {
+                    return;
+                }
+            }
+            let res = Self::drive_download_inner(paths, db.clone(), &transport, &info_hash).await;
+            if let Err(err) = res {
+                let ih = info_hash.clone();
+                let msg = err.to_string();
+                let _ = db
+                    .call_conn(move |conn| {
+                        conn.execute(
+                            "UPDATE swarm_staged_torrents SET last_error=?2 WHERE info_hash_v1=?1",
+                            params![ih, msg],
+                        )
+                        .map_err(stage_db_error)?;
+                        Ok(())
+                    })
+                    .await;
+            }
+            in_flight.lock().await.remove(&info_hash);
+        });
+    }
+
+    async fn drive_download_inner(
+        paths: SwarmPaths,
+        swarm_db: SwarmDb,
+        transport: &SwarmPeerTransport,
+        info_hash: &str,
+    ) -> Result<()> {
+        let torrent_path = paths.torrents_dir().join(format!("{info_hash}.torrent"));
         let torrent_bytes =
             tokio::fs::read(&torrent_path)
                 .await
@@ -609,8 +643,7 @@ impl MonarrSwarmBackend {
         let peers = transport.peer_addrs().await;
         if peers.is_empty() {
             let ih = info_hash.to_string();
-            let _ = self
-                .swarm_db
+            let _ = swarm_db
                 .call_conn(move |conn| {
                     conn.execute(
                         "UPDATE swarm_staged_torrents SET state='downloading', last_error=?2 WHERE info_hash_v1=?1",
@@ -713,7 +746,7 @@ impl TransferBackend for MonarrSwarmBackend {
             .await?;
         if !req.paused {
             if let Some(t) = transport {
-                self.drive_download(&t, &hash).await?;
+                self.spawn_download(t, hash.clone());
             }
         }
         self.get_transfer(&hash)
@@ -805,7 +838,7 @@ impl TransferBackend for MonarrSwarmBackend {
                             Ok(())
                         })
                         .await?;
-                    self.drive_download(&transport, &key).await?;
+                    self.spawn_download(transport, key.clone());
                 }
                 true
             }

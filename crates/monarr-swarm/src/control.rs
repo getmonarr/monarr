@@ -304,6 +304,29 @@ impl SwarmModule {
                     let head=payload.raw_info_sha256.clone();
                     let stamp=now.to_rfc3339();
                     catalog.upsert_release(rel_input).await?;
+                    if let Some(t_b64) = body.get("torrent_base64").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                        use base64::Engine as _;
+                        let t_bytes = base64::engine::general_purpose::STANDARD
+                            .decode(t_b64)
+                            .map_err(|_| policy("invalid torrent_base64"))?;
+                        let bt_cfg = crate::strict_swarm_bt_config(self.paths(), self.config());
+                        let expected_ih = ih.clone();
+                        let expected_sha = head.clone();
+                        let verified = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
+                            let meta = crate::validate_swarm_metainfo(&t_bytes, &bt_cfg)?;
+                            let (_, raw_info_opt) = monarr_metainfo::bencode::decode_with_raw_info(&t_bytes)
+                                .map_err(|_| policy("invalid announced torrent bencode"))?;
+                            let raw_info = raw_info_opt.ok_or_else(|| policy("announced torrent missing info dict"))?;
+                            let got_sha = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(raw_info));
+                            if meta.info_hash_v1_hex != expected_ih || got_sha != expected_sha {
+                                return Err(policy("announced torrent_base64 does not match manifest hashes"));
+                            }
+                            Ok(t_bytes)
+                        })
+                        .await
+                        .map_err(|_| policy("announced torrent verify aborted"))??;
+                        catalog.put_cached_torrent(head.clone(), verified, None).await?;
+                    }
                     catalog.call_conn(move |c|{
                         c.execute("INSERT INTO catalog_sync_state(singleton,merkle_head_hex,log_seq,last_synced_at,last_peer_id) VALUES(1,?1,?2,?3,?4) \
                             ON CONFLICT(singleton) DO UPDATE SET merkle_head_hex=excluded.merkle_head_hex,log_seq=MAX(catalog_sync_state.log_seq,excluded.log_seq),last_synced_at=excluded.last_synced_at,last_peer_id=excluded.last_peer_id",
@@ -584,26 +607,37 @@ impl SwarmModule {
             return Err(policy("invalid raw_info_sha256"));
         }
         let lookup = key.clone();
-        let active: bool = backend
+        let active_row: Option<String> = backend
             .catalog_db()
             .call_conn(move |c| {
                 c.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM catalog_releases \
-                     WHERE raw_info_sha256 = ?1 AND quarantined_state = 'active')",
+                    "SELECT info_hash_v1 FROM catalog_releases \
+                     WHERE raw_info_sha256 = ?1 AND quarantined_state = 'active'",
                     [lookup],
                     |r| r.get(0),
                 )
+                .optional()
                 .map_err(db_err)
             })
             .await?;
-        if !active {
+        let Some(info_hash_v1) = active_row else {
             return Err(policy("release unavailable or quarantined"));
-        }
-        backend
+        };
+        if let Some(cached) = backend
             .catalog_db()
-            .get_cached_torrent(key, None)
+            .get_cached_torrent(key.clone(), None)
             .await?
-            .ok_or_else(|| MonarrError::NotFound("torrent not present in catalog cache".into()))
+        {
+            return Ok(cached);
+        }
+        if let Some(transport) = backend.live_transport_arc() {
+            return transport
+                .fetch_metainfo_from_peers(&info_hash_v1, &key)
+                .await;
+        }
+        Err(MonarrError::NotFound(
+            "torrent not present in catalog cache".into(),
+        ))
     }
 
     /// Runtime bridge facade: evaluate an imported media candidate against the persisted
