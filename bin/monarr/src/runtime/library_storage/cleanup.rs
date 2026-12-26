@@ -9,7 +9,7 @@ use futures::StreamExt;
 use monarr_core::{compute_policy_digest, BatchReviewReceipt, ReviewScopeKind};
 use monarr_guardian::{
     seeding::{SeedInventory, SeedStatus},
-    ReviewedOriginal, StoragePolicy,
+    ReviewedOriginal, ReviewedRequest, StoragePolicy,
 };
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -46,6 +46,7 @@ struct Row<'a> {
     keep: &'a Video,
     seeds: Vec<SeedStatus>,
     verified: bool,
+    same_resolution: bool,
     /// The original's own subtitle files, which go with it.
     subtitles: Vec<std::path::PathBuf>,
     outcome: std::result::Result<(Place, String), String>,
@@ -65,6 +66,11 @@ impl Row<'_> {
         row["age_days"] = json!(self.file.age_days);
         row["keep"] = file(self.keep);
         row["verified"] = json!(self.verified);
+        row["match_kind"] = json!(if self.same_resolution {
+            "same_resolution"
+        } else {
+            "target"
+        });
         row["ready"] = json!(self.outcome.is_ok());
         row["reason"] = json!(self.outcome.as_ref().err());
         row["subtitles"] = json!(self.subtitles);
@@ -105,6 +111,7 @@ struct Step {
     keep: String,
     name: String,
     fingerprint: String,
+    same_resolution: bool,
     #[serde(skip)]
     bytes: u64,
     #[serde(skip)]
@@ -133,6 +140,7 @@ impl Plan {
                 keep: row.keep.id.clone(),
                 name: format!("{} {episode}", row.file.title).trim().to_owned(),
                 fingerprint: fingerprint.clone(),
+                same_resolution: row.same_resolution,
                 bytes: row.file.bytes,
                 subtitles: row.subtitles.len(),
             });
@@ -291,21 +299,29 @@ impl Effects for Live {
     async fn release(&self, hash: &str, steps: &[Step]) -> Result<()> {
         let files: Vec<_> = steps
             .iter()
-            .map(|s| (s.id.clone(), s.keep.clone(), s.fingerprint.clone()))
+            .map(|s| {
+                (
+                    s.id.clone(),
+                    s.keep.clone(),
+                    s.fingerprint.clone(),
+                    s.same_resolution,
+                )
+            })
             .collect();
         self.guardian
-            .release_reviewed(&self.policy, hash, &files)
+            .release_reviewed_mixed(&self.policy, hash, &files)
             .await
     }
 
     async fn delete(&self, step: &Step) -> Result<u64> {
         self.guardian
-            .delete_reviewed(
+            .delete_reviewed_mixed(
                 &self.policy,
                 &step.id,
                 &step.keep,
                 &self.probe,
                 &step.fingerprint,
+                step.same_resolution,
             )
             .await
     }
@@ -403,27 +419,93 @@ impl MonarrRuntime {
         let verified = self.db.verified_episode_preferences(None).await?;
         let preferences = snapshot_preferences(videos, &verified);
         let by_id: HashMap<_, _> = videos.iter().map(|f| (f.id.as_str(), f)).collect();
-        let found: Vec<_> = videos
+        let mut found: Vec<_> = videos
             .iter()
             .filter(|f| !f.superseded && f.px > target.px())
             .filter(|f| only.is_none_or(|ids| ids.contains(f.id.as_str())))
             .filter_map(|f| Some((f, *by_id.get(f.replacement.as_deref()?)?)))
             .map(|(f, keep)| {
                 let chosen = f.node.as_deref().and_then(|n| preferences.get(n));
-                (f, keep, chosen == Some(&keep.id.as_str()))
+                (f, keep, chosen == Some(&keep.id.as_str()), false)
             })
             .collect();
+        let mut seen_ids: HashSet<&str> = found.iter().map(|(f, ..)| f.id.as_str()).collect();
+        type SameResKey<'a> = (&'a str, Option<&'a str>, Option<&'a str>);
+        let mut same_res_groups: BTreeMap<SameResKey<'_>, Vec<&Video>> = BTreeMap::new();
+        for f in videos.iter().filter(|f| {
+            !f.superseded
+                && f.recovery_at.is_none()
+                && f.kind == MediaKind::Tv
+                && f.exact
+                && f.counted
+                && f.bytes > 0
+        }) {
+            same_res_groups
+                .entry((f.item.as_str(), f.edition.as_deref(), f.node.as_deref()))
+                .or_default()
+                .push(f);
+        }
+        for group in same_res_groups.into_values() {
+            let [a, b] = group.as_slice() else {
+                continue;
+            };
+            if a.px == 0
+                || a.px != b.px
+                || a.edition.is_some()
+                || b.edition.is_some()
+                || a.episode.as_deref().is_some_and(|e| e.starts_with("S00"))
+            {
+                continue;
+            }
+            // Always keep the smaller file. For identical byte sizes, keep the
+            // seeded copy, then the active episode pointer, then smaller ID.
+            let (old, keep) = if a.bytes > b.bytes {
+                (*a, *b)
+            } else if b.bytes > a.bytes {
+                (*b, *a)
+            } else {
+                let a_seeded = !a.seeds(inventory).is_empty();
+                let b_seeded = !b.seeds(inventory).is_empty();
+                if a_seeded && !b_seeded {
+                    (*b, *a)
+                } else if b_seeded && !a_seeded {
+                    (*a, *b)
+                } else if a.episode_reference && !b.episode_reference {
+                    (*b, *a)
+                } else if b.episode_reference && !a.episode_reference {
+                    (*a, *b)
+                } else if a.id <= b.id {
+                    (*b, *a)
+                } else {
+                    (*a, *b)
+                }
+            };
+            if only.is_some_and(|ids| !ids.contains(old.id.as_str()))
+                || !seen_ids.insert(old.id.as_str())
+            {
+                continue;
+            }
+            found.push((old, keep, true, true));
+        }
         let pairs = found
             .iter()
-            .filter(|(.., verified)| *verified)
-            .map(|(f, keep, _)| (f.id.clone(), keep.id.clone()))
+            .filter(|(_, _, verified, _)| *verified)
+            .map(|(f, keep, _, same_resolution)| ReviewedRequest {
+                old: f.id.clone(),
+                keep: keep.id.clone(),
+                same_resolution: *same_resolution,
+            })
             .collect();
         let single_qbit_only = self.transfers.qbit_backends().await.len() == 1
             && self.transfers.bt_backends().await.len() == 1;
-        let mut checks = self.guardian.reviewed_originals(pairs).await?.into_iter();
+        let mut checks = self
+            .guardian
+            .reviewed_originals_mixed(pairs)
+            .await?
+            .into_iter();
         Ok(found
             .into_iter()
-            .map(|(file, keep, verified)| {
+            .map(|(file, keep, verified, same_resolution)| {
                 let seeds = file.seeds(inventory);
                 let mut subtitles = Vec::new();
                 let outcome = if file.kind != MediaKind::Tv {
@@ -455,6 +537,7 @@ impl MonarrRuntime {
                     keep,
                     seeds,
                     verified,
+                    same_resolution,
                     subtitles,
                     outcome,
                 }
@@ -570,8 +653,10 @@ impl MonarrRuntime {
                 .filter(|id| !known.contains(*id))
                 .map(|id| json!({"id":id,"title":"","reason":"No longer in this list."})),
         );
+        let same_resolution_files = plan.steps().filter(|s| s.same_resolution).count();
         let summary = json!({"target_resolution":policy.target_resolution,
-            "files":plan.steps().count(),"bytes":plan.steps().map(|s| s.bytes).sum::<u64>(),
+            "files":plan.steps().count(),"same_resolution_files":same_resolution_files,
+            "bytes":plan.steps().map(|s| s.bytes).sum::<u64>(),
             "subtitles":plan.steps().map(|s| s.subtitles).sum::<usize>(),
             "torrents":torrents,"skipped":skipped});
         Ok((plan, summary))

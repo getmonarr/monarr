@@ -1,0 +1,222 @@
+mod dashboard;
+mod dvr;
+mod guide;
+mod kit;
+mod player;
+mod sources;
+mod studio;
+#[path = "../livetv_vod.rs"]
+mod vod;
+
+use crate::api::{arr_field, i_field};
+use crate::components::dom::{self, IconKind};
+use crate::components::modals::ui_kit as k;
+use crate::json_lite::Value;
+use crate::state::{AppState, LiveTvSubTab, OpsTab, Route, SettingsTab};
+use kit::{self as lt, ask_danger, fetch_json, run_api, trigger_vod_download};
+
+fn fetch_list(url: String, keys: &'static [&'static str], target: RwSignal<Vec<Value>>) {
+    fetch_json(
+        url,
+        Box::new(move |v| target.set(arr_field(&v, keys).to_vec())),
+        None,
+    );
+}
+use leptos::prelude::*;
+use wasm_bindgen::closure::Closure;
+use wasm_bindgen::JsCast;
+
+#[derive(Clone, Copy)]
+pub(crate) struct LiveTvCtx {
+    pub app: AppState,
+    pub watch_target: RwSignal<Option<Value>>,
+    pub clock_secs: RwSignal<i64>,
+    pub last_loaded_ms: RwSignal<f64>,
+}
+
+impl LiveTvCtx {
+    pub fn mark_loaded(self) {
+        let _ = self.last_loaded_ms.try_set(kit::now_ms());
+    }
+}
+
+#[component]
+pub fn LiveTvWorkspace(sub: Signal<LiveTvSubTab>) -> impl IntoView {
+    let app = expect_context::<AppState>();
+    let module_unavail = dom::sig_bool(false);
+    let watch_target = crate::components::dom::sig_opt_val();
+    let clock_secs = RwSignal::new(kit::now_epoch_secs());
+    let clock_ms = RwSignal::new(kit::now_ms());
+    let last_loaded_ms = RwSignal::new(0.0f64);
+    let probe_gen = crate::components::dom::sig_u64(0);
+
+    // 30s ticker keeps freshness age, EPG now-line, and DVR countdowns truthful.
+    let cb = Closure::<dyn FnMut()>::new(move || {
+        let _ = clock_secs.try_set(kit::now_epoch_secs());
+        let _ = clock_ms.try_set(kit::now_ms());
+    });
+    let interval_id = crate::api::window()
+        .set_interval_with_callback_and_timeout_and_arguments_0(cb.as_ref().unchecked_ref(), 30_000)
+        .ok();
+    let cb_stored = StoredValue::new_local(cb);
+    on_cleanup(move || {
+        if let Some(id) = interval_id {
+            crate::api::window().clear_interval_with_handle(id);
+        }
+        cb_stored.dispose();
+    });
+
+    k::effect(Box::new(move || {
+        let _tick = app.refresh_tick.get();
+        if !app.is_module_compiled("live-tv") {
+            module_unavail.set(true);
+            return;
+        }
+        let my_gen = probe_gen.get_untracked().wrapping_add(1);
+        probe_gen.set(my_gen);
+        kit::fetch_json_gen(
+            probe_gen,
+            my_gen,
+            "/api/v1/livetv/telemetry".to_string(),
+            Box::new(move |_| {
+                let _ = module_unavail.try_set(false);
+                let _ = last_loaded_ms.try_set(kit::now_ms());
+            }),
+            Box::new(move |status, _| {
+                if status == 503 {
+                    let _ = module_unavail.try_set(true);
+                }
+            }),
+        );
+    }));
+
+    let ctx = LiveTvCtx {
+        app,
+        watch_target,
+        clock_secs,
+        last_loaded_ms,
+    };
+
+    let tabs: Vec<AnyView> = [
+        (LiveTvSubTab::Dashboard, "Now Playing"),
+        (LiveTvSubTab::Guide, "Guide"),
+        (LiveTvSubTab::Dvr, "DVR"),
+        (LiveTvSubTab::Studio, "Channels"),
+        (LiveTvSubTab::Vod, "On Demand"),
+        (LiveTvSubTab::Endpoints, "Sources & Clients"),
+    ]
+    .into_iter()
+    .map(|(t, lbl)| lt_tab_btn(app, sub, t, lbl))
+    .collect();
+
+    let status_pill = k::dyn_v(Box::new(move || {
+        let live = app.livetv_telemetry.get();
+        let ws = app.ws_state.get();
+        let ws_live = ws.is_live();
+        let active = i_field(&live, &["active_channels"]);
+        let viewers = i_field(&live, &["active_clients"]);
+        let now_m = clock_ms.get();
+        let loaded = last_loaded_ms.get();
+        let fresh_txt = if !ws_live && loaded > 0.0 {
+            crate::api::sbuf!(ws.label(), " · ", kit::fmt_rel_age(loaded, now_m))
+        } else if ws_live {
+            kit::fmt_rel_age(loaded, now_m)
+        } else {
+            ws.label().to_string()
+        };
+        let dot_cls = if !ws_live && loaded <= 0.0 {
+            "lt-status-dot warn"
+        } else if active > 0 {
+            "lt-status-dot live"
+        } else {
+            "lt-status-dot"
+        };
+        let counts = if active > 0 || viewers > 0 {
+            crate::api::sbuf!(active, " live · ", viewers, " watching")
+        } else {
+            "No active streams".to_string()
+        };
+        dom::el_role(
+            "lt-live-pill",
+            "status",
+            String::new(),
+            false,
+            vec![
+                dom::el_role(dot_cls, "", String::new(), true, vec![]),
+                dom::span_t("lt-live-counts", counts),
+                dom::span_t("lt-live-age", fresh_txt),
+            ],
+        )
+    }));
+
+    let header = crate::components::dom::el2(
+        "lt-header",
+        dom::el_role("lt-tabs", "tablist", "Live TV sections".into(), false, tabs),
+        crate::components::dom::el2(
+            "lt-header-right",
+            status_pill,
+            dom::btn_icon("btn sm", IconKind::Refresh, 14, "Refresh", move || {
+                app.trigger_refresh();
+            }),
+        ),
+    );
+
+    let unavail = k::show_if(
+        Box::new(move || module_unavail.get()),
+        Box::new(move || {
+            dom::el_role(
+                "banner warn lt-alert-row",
+                "alert",
+                String::new(),
+                false,
+                vec![
+                    crate::components::dom::el2("flex wrap g-8 f-1", crate::components::dom::badge_s("warn", "Live TV unavailable"), crate::components::dom::span_s("field-hint", "Enable Live TV in module settings to stream channels, browse the guide, or schedule recordings.")),
+                    k::btn(
+                        "btn sm primary",
+                        "Open module settings",
+                        Box::new(move || app.navigate(Route::Settings(SettingsTab::Setup))),
+                    ),
+                ],
+            )
+        }),
+    );
+
+    let panel = k::dyn_v(Box::new(move || {
+        let body = match sub.get() {
+            LiveTvSubTab::Dashboard => dashboard::view(ctx),
+            LiveTvSubTab::Guide => guide::view(ctx),
+            LiveTvSubTab::Dvr => dvr::view(ctx),
+            LiveTvSubTab::Studio => studio::view(ctx),
+            LiveTvSubTab::Vod => vod::live_tv_vod(ctx.app, ctx.watch_target),
+            LiveTvSubTab::Endpoints => sources::view(ctx),
+        };
+        dom::el_role("lt-panel", "tabpanel", String::new(), false, vec![body])
+    }));
+
+    crate::components::dom::el4(
+        "page-wrap livetv-page",
+        header,
+        unavail,
+        panel,
+        player::render_watch_modal(watch_target),
+    )
+}
+
+#[inline(never)]
+fn lt_tab_btn(
+    app: AppState,
+    sub: Signal<LiveTvSubTab>,
+    t: LiveTvSubTab,
+    lbl: &'static str,
+) -> AnyView {
+    view! {
+        <button
+            type="button"
+            role="tab"
+            class=move || if sub.get() == t { "lt-tab active" } else { "lt-tab" }
+            aria-selected=move || if sub.get() == t { "true" } else { "false" }
+            on:click=move |_| app.navigate(Route::Ops(OpsTab::LiveTv(t)))
+        >{lbl}</button>
+    }
+    .into_any()
+}

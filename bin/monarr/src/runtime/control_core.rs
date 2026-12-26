@@ -1004,7 +1004,13 @@ impl MonarrRuntime {
             self.checkrr.update_cfg(cfg.arr.integrity.clone());
         }
         #[cfg(feature = "plex")]
-        self.plex.update_config(cfg);
+        {
+            self.plex.update_config(cfg);
+            self.stream_defer_flag.store(
+                self.plex.should_defer_maintenance().is_some(),
+                std::sync::atomic::Ordering::SeqCst,
+            );
+        }
         #[cfg(feature = "requests")]
         self.seerr.update_config(cfg.arr.requests.clone());
         #[cfg(feature = "policy-sync")]
@@ -4489,14 +4495,25 @@ impl MonarrRuntime {
             let Ok(bindings) = self.db.find_transfer_bindings_by_hash(hash).await else {
                 continue;
             };
-            let mut ids = bindings.into_iter().map(|b| b.catalog_item_id);
-            if let Some(id) = ids.next() {
-                if ids.all(|other| other == id) {
-                    linked.push((hash.clone(), id));
+            let Some(first) = bindings.first() else {
+                continue;
+            };
+            let id = first.catalog_item_id.clone();
+            if !bindings.iter().all(|b| b.catalog_item_id == id) {
+                continue;
+            }
+            let mut bound_node_ids = Vec::new();
+            for b in &bindings {
+                for nid in &b.node_ids {
+                    if !nid.trim().is_empty() && !bound_node_ids.iter().any(|x| x == nid) {
+                        bound_node_ids.push(nid.clone());
+                    }
                 }
             }
+            let all_blocklisted = bindings.iter().all(|b| b.blocklisted);
+            linked.push((hash.clone(), id, bound_node_ids, all_blocklisted));
         }
-        let ids: Vec<String> = linked.iter().map(|(_, id)| id.clone()).collect();
+        let ids: Vec<String> = linked.iter().map(|(_, id, _, _)| id.clone()).collect();
         // This lookup never returns a restricted title.
         let items = self.db.get_catalog_items_by_ids(&ids).await?;
         let plex_mode = if self.registry.is_enabled_sync(ModuleId::Plex) {
@@ -4524,12 +4541,42 @@ impl MonarrRuntime {
             let slot = (item.id.as_str(), "poster", "poster_url");
             let (poster, ..) =
                 self.artwork_slot(&item.metadata_json, slot, row, px_has, &plex_mode);
-            let mut title = json!({ "title": item.title });
+            let mut base = json!({
+                "title": item.title,
+                "item_id": item.id,
+                "item_kind": item.kind.as_str(),
+            });
             if let Some(url) = poster {
-                title["poster_url"] = json!(url);
+                base["poster_url"] = json!(url);
             }
-            for (hash, _) in linked.iter().filter(|(_, id)| *id == item.id) {
-                titles.insert(hash.clone(), title.clone());
+            let matches: Vec<_> = linked
+                .iter()
+                .filter(|(_, id, _, _)| *id == item.id)
+                .collect();
+            #[cfg(feature = "media-library")]
+            let item_nodes = if matches.iter().any(|(_, _, nids, _)| !nids.is_empty()) {
+                self.db.list_catalog_nodes(&item.id).await?
+            } else {
+                Vec::new()
+            };
+            for (hash, _, node_ids, blocklisted) in matches {
+                let mut entry = base.clone();
+                if *blocklisted {
+                    entry["blocklisted"] = json!(true);
+                }
+                #[cfg(feature = "media-library")]
+                if let Some(node) = monarr_media::resolve_search_node(&item_nodes, node_ids) {
+                    entry["search_node_id"] = json!(node.id);
+                    entry["search_node_kind"] = json!(node.node_kind.as_str());
+                    if node.node_kind == monarr_core::CatalogNodeKind::Episode
+                        && node.index_number == Some(0)
+                    {
+                        entry["special_episode"] = json!(true);
+                    }
+                }
+                #[cfg(not(feature = "media-library"))]
+                let _ = node_ids;
+                titles.insert(hash.clone(), entry);
             }
         }
         Ok(titles)
@@ -6190,6 +6237,58 @@ mod config_patch_tests {
             assert_eq!(live(&rt).await, *next, "a failed patch must leave no trace");
             rt.config.write().await.modules.web = true;
         }
+        stop(rt).await;
+    }
+
+    #[cfg(feature = "plex")]
+    #[tokio::test]
+    async fn patch_config_toggles_plex_defer_maintenance_and_clears_stream_flag_immediately() {
+        let tmp = TempDirGuard::new("monarr-plex-defer-patch");
+        let mut cfg = test_cfg(&tmp);
+        cfg.modules.plex = true;
+        cfg.plex.enabled = true;
+        cfg.plex.defer_maintenance_during_streams = true;
+        let rt = MonarrRuntime::build(cfg).await.expect("build");
+
+        rt.stream_defer_flag
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let patched_off = rt
+            .cp_patch_config(json!({ "plex": { "defer_maintenance_during_streams": false } }))
+            .await
+            .expect("disable deferral");
+        assert!(patched_off.get("restart_required").is_none());
+        assert!(
+            !rt.plex
+                .status_snapshot()
+                .await
+                .defer_maintenance_during_streams
+        );
+        let sessions_off = monarr_kernel::ControlPlane::plex_sessions(rt.as_ref())
+            .await
+            .expect("plex sessions");
+        assert_eq!(sessions_off["defer_maintenance_during_streams"], false);
+        assert!(
+            !rt.stream_defer_flag
+                .load(std::sync::atomic::Ordering::SeqCst),
+            "stream_defer_flag must clear immediately when deferral is turned off"
+        );
+
+        let patched_on = rt
+            .cp_patch_config(json!({ "plex": { "defer_maintenance_during_streams": true } }))
+            .await
+            .expect("re-enable deferral");
+        assert!(patched_on.get("restart_required").is_none());
+        assert!(
+            rt.plex
+                .status_snapshot()
+                .await
+                .defer_maintenance_during_streams
+        );
+        let sessions_on = monarr_kernel::ControlPlane::plex_sessions(rt.as_ref())
+            .await
+            .expect("plex sessions");
+        assert_eq!(sessions_on["defer_maintenance_during_streams"], true);
+
         stop(rt).await;
     }
 }

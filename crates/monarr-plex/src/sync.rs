@@ -26,6 +26,8 @@ pub struct PlexSyncReport {
     pub matched_exact_guid: usize,
     pub matched_path: usize,
     pub matched_fuzzy: usize,
+    #[serde(default)]
+    pub matched_manual: usize,
     pub unmatched_in_plex: usize,
     pub pruned_stale: usize,
     pub synced_at: String,
@@ -525,6 +527,9 @@ pub async fn sync_library_for_machine(
         .collect();
     let now = Utc::now();
     let idx = MatchIndex::build_with_section_roots(db, mapper, &section_roots).await?;
+    let manual_links = crate::drift::load_manual_links(db)
+        .await
+        .unwrap_or_default();
 
     let mut report = PlexSyncReport {
         synced_at: now.to_rfc3339(),
@@ -572,11 +577,23 @@ pub async fn sync_library_for_machine(
                 if !keep_keys.insert(it.rating_key.clone()) {
                     continue;
                 }
-                let (cat_id, conf) = idx.match_item(it, mapper);
+                let (cat_id, conf) = if let Some(link) = manual_links.get(&it.rating_key) {
+                    if idx.kind_compatible(&link.catalog_item_id, &it.item_type) {
+                        (
+                            Some(link.catalog_item_id.clone()),
+                            Some("manual".to_string()),
+                        )
+                    } else {
+                        idx.match_item(it, mapper)
+                    }
+                } else {
+                    idx.match_item(it, mapper)
+                };
                 match conf.as_deref() {
                     Some("exact_guid") => report.matched_exact_guid += 1,
                     Some("path") => report.matched_path += 1,
                     Some("fuzzy") => report.matched_fuzzy += 1,
+                    Some("manual") => report.matched_manual += 1,
                     _ => report.unmatched_in_plex += 1,
                 }
                 let mapped_file_path = it.file_paths.first().map(|fp| mapper.map_to_monarr(fp));
@@ -748,6 +765,61 @@ pub async fn sync_library_for_machine(
         .await?;
     report.pruned_stale += pruned_sections_items;
     Ok(report)
+}
+
+pub async fn sync_single_item(
+    client: &PlexClient,
+    db: &Database,
+    mapper: &PathMapper,
+    section_key: &str,
+    rating_key: &str,
+) -> Result<PlexItemRow> {
+    let it = client.fetch_item(section_key, rating_key).await?;
+    let sections = db.list_plex_sections().await.unwrap_or_default();
+    let section_roots: Vec<String> = sections.into_iter().flat_map(|s| s.locations).collect();
+    let idx = MatchIndex::build_with_section_roots(db, mapper, &section_roots).await?;
+    let manual_links = crate::drift::load_manual_links(db)
+        .await
+        .unwrap_or_default();
+    let (cat_id, conf) = if let Some(link) = manual_links.get(&it.rating_key) {
+        if idx.kind_compatible(&link.catalog_item_id, &it.item_type) {
+            (
+                Some(link.catalog_item_id.clone()),
+                Some("manual".to_string()),
+            )
+        } else {
+            idx.match_item(&it, mapper)
+        }
+    } else {
+        idx.match_item(&it, mapper)
+    };
+    let mapped_file_path = it.file_paths.first().map(|fp| mapper.map_to_monarr(fp));
+    let row = PlexItemRow {
+        rating_key: it.rating_key,
+        section_key: if it.section_key.is_empty() {
+            section_key.to_string()
+        } else {
+            it.section_key
+        },
+        item_type: it.item_type,
+        parent_rating_key: it.parent_rating_key,
+        title: it.title,
+        year: it.year,
+        catalog_item_id: cat_id,
+        catalog_node_id: None,
+        match_confidence: conf,
+        file_path: mapped_file_path,
+        guids: it.guids,
+        thumb_path: it.thumb_path,
+        art_path: it.art_path,
+        view_count: it.view_count,
+        last_viewed_at: it.last_viewed_at,
+        added_at: it.added_at,
+        updated_at: Utc::now(),
+    };
+    db.upsert_plex_items_batch(std::slice::from_ref(&row))
+        .await?;
+    Ok(row)
 }
 
 #[cfg(test)]
@@ -1405,5 +1477,53 @@ mod tests {
         let rep_inf = sync_library(&client, &db_inf, &mapper, &[]).await.unwrap();
         assert!(!rep_inf.complete);
         assert_eq!(rep_inf.truncated_sections, 1);
+    }
+
+    #[tokio::test]
+    async fn sync_preserves_manual_link_and_sync_single_item_updates_row() {
+        let db = Database::open_in_memory().unwrap();
+        let mapper = PathMapper::new(vec![]);
+        seed_movie_catalog(&db, "radarr:7", "Alpha Film", "700").await;
+        let addr = spawn_movie_server(
+            "srv-manual",
+            "uuid-manual",
+            vec![json!({
+                "ratingKey": "rk-local",
+                "type": "movie",
+                "title": "Alpha Film Unmatched",
+                "year": 2024,
+                "Guid": [{ "id": "local://rk-local" }],
+                "Media": [{ "Part": [{ "file": "/other/path/alpha.mkv" }] }]
+            })],
+        )
+        .await;
+        let client = PlexClient::new(
+            &format!("http://{addr}"),
+            SecretString::new("tok"),
+            "cid".into(),
+        )
+        .unwrap();
+
+        let first = sync_library(&client, &db, &mapper, &[]).await.unwrap();
+        assert_eq!(first.unmatched_in_plex, 1);
+
+        crate::drift::set_manual_link(&db, "rk-local", Some("radarr:7"), true)
+            .await
+            .unwrap();
+        let second = sync_library(&client, &db, &mapper, &[]).await.unwrap();
+        assert_eq!(second.matched_manual, 1);
+        assert_eq!(second.unmatched_in_plex, 0);
+
+        let row = db
+            .get_plex_item_by_rating_key("rk-local")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.catalog_item_id.as_deref(), Some("radarr:7"));
+        assert_eq!(row.match_confidence.as_deref(), Some("manual"));
+
+        let drift = crate::drift::audit_drift(&db).await.unwrap();
+        assert_eq!(drift.counts.unmatched_in_plex, 0);
+        assert_eq!(drift.counts.total_matched, 1);
     }
 }

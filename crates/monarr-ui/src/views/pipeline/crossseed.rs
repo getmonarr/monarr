@@ -15,7 +15,7 @@ pub(super) fn watch(
     diag: RwSignal<Value>,
     busy: RwSignal<bool>,
 ) {
-    let revision = RwSignal::new(0u64);
+    let revision = crate::components::dom::sig_u64(0);
     let poll = move || {
         let n = revision.get_untracked().wrapping_add(1);
         revision.set(n);
@@ -30,7 +30,7 @@ pub(super) fn watch(
             }),
         );
     };
-    let generation = RwSignal::new(0u64);
+    let generation = crate::components::dom::sig_u64(0);
     Effect::new(move |_| {
         let _ = app.refresh_tick.get();
         let n = generation.get_untracked().wrapping_add(1);
@@ -98,14 +98,12 @@ pub(super) fn cost(app: AppState, config: RwSignal<Value>, status: RwSignal<Valu
     d::dyn_v(move || {
         let cfg = config.get();
         if cfg.get("dry_run").is_none() || status.with(|s| s.get("runtime").is_none()) {
-            return d::el(
+            return crate::components::dom::el2(
                 "banner warn",
-                vec![
-                    d::text(
-                        "Search status or policy unavailable. Wait for loading to finish or retry.",
-                    ),
-                    d::btn("btn sm", "Retry", move || app.trigger_refresh()),
-                ],
+                d::text(
+                    "Search status or policy unavailable. Wait for loading to finish or retry.",
+                ),
+                d::btn("btn sm", "Retry", move || app.trigger_refresh()),
             );
         }
         let cap = i_field(&cfg, &["max_searches_per_cycle"]).clamp(1, 250);
@@ -116,11 +114,7 @@ pub(super) fn cost(app: AppState, config: RwSignal<Value>, status: RwSignal<Valu
             .and_then(Value::as_i64)
             .map(fmt_duration)
             .unwrap_or("no limit".into());
-        d::el("subbox stack g-6",vec![
-            d::strong_t("Both searches can spend provider quota and download torrent metadata.".into()),
-            d::div_t("overview-detail",format!("Up to {cap} targets · {gap}s between targets · {} of pacing for a full batch, plus network and file checks. Target age limit · {age}. Successful checks use a {cooldown} cooldown. Requests per target vary.",fmt_duration((cap-1)*gap))),
-            d::div_t("overview-detail",if b_field(&cfg,&["dry_run"]) {"Preview only. No links or client changes are allowed.".into()}else{"Preview checks your files without linking or adding torrents. It has a separate cooldown. Live starts another search and may add matches. To avoid another search, recheck an individual preview below.".into()}),
-        ])
+        crate::components::dom::el3("subbox stack g-6", crate::components::dom::strong_s("Both searches can spend provider quota and download torrent metadata."), d::div_t("overview-detail",format!("Up to {cap} targets · {gap}s between targets · {} of pacing for a full batch, plus network and file checks. Target age limit · {age}. Successful checks use a {cooldown} cooldown. Requests per target vary.",fmt_duration((cap-1)*gap))), d::div_t("overview-detail",if b_field(&cfg,&["dry_run"]) {"Preview only. No links or client changes are allowed.".into()}else{"Preview checks your files without linking or adding torrents. It has a separate cooldown. Live starts another search and may add matches. To avoid another search, recheck an individual preview below.".into()}))
     })
 }
 
@@ -186,11 +180,13 @@ pub(super) fn run_status(
                 rows.push(d::div_t("field-hint sensitive-text", e.into()));
             }
         } else {
-            rows.push(d::strong_t("No search batch recorded since startup".into()));
+            rows.push(crate::components::dom::strong_s(
+                "No search batch recorded since startup",
+            ));
         }
         let reviewed = arr_field(rt, &["reviewed"]);
         if !reviewed.is_empty() {
-            rows.push(d::div_t("overview-detail","Verified previews · retained for up to one hour, subject to space and restart. Rechecking uses the saved metadata and current file checks.".into()));
+            rows.push(crate::components::dom::div_s("overview-detail", "Verified previews · retained for up to one hour, subject to space and restart. Rechecking uses the saved metadata and current file checks."));
         }
         for entry in reviewed {
             let id = s_field(entry, &["id"]).to_owned();
@@ -201,9 +197,7 @@ pub(super) fn run_status(
             } else {
                 "Full"
             };
-            rows.push(d::el("flex wrap",vec![
-                d::span_t("sensitive-text",format!("{name} · {tracker} · {kind}")),
-                d::btn_dyn(||"btn sm",move ||disabled(status,config,busy,true),||"Recheck and add this match".into(),move ||{
+            rows.push(crate::components::dom::el2("flex wrap", d::span_t("sensitive-text",format!("{name} · {tracker} · {kind}")), d::btn_dyn(||"btn sm",move ||disabled(status,config,busy,true),||"Recheck and add this match".into(),move ||{
                     app.danger_confirm.set(Some(DangerConfirmReq{
                         title:"Recheck and add one match".into(),
                         subtitle:"This uses saved torrent metadata without a new search.".into(),
@@ -214,8 +208,7 @@ pub(super) fn run_status(
                         payload:json!({"dry_run":false,"reviewed_candidate":id.clone()}),
                         on_done_msg:"Reviewed match added".into()
                     }));
-                })
-            ]));
+                })));
         }
         d::el("card stack", rows)
     })
@@ -293,20 +286,18 @@ pub(super) fn sources(status: RwSignal<Value>, config: RwSignal<Value>) -> AnyVi
             vec![],
         )];
         for (label, key, detail) in rows {
-            body.push(d::el(
+            body.push(crate::components::dom::el3(
                 "flex wrap",
-                vec![
-                    d::strong_t(label.to_owned()),
-                    d::span_t(
-                        "badge",
-                        if b_field(&cfg, &[key]) {
-                            "On".into()
-                        } else {
-                            "Off".into()
-                        },
-                    ),
-                    d::span_t("overview-detail", detail),
-                ],
+                d::strong_t(label.to_owned()),
+                d::span_t(
+                    "badge",
+                    if b_field(&cfg, &[key]) {
+                        "On".into()
+                    } else {
+                        "Off".into()
+                    },
+                ),
+                d::span_t("overview-detail", detail),
             ));
         }
         d::el("card stack", body)

@@ -87,9 +87,10 @@ const MIGRATION_0073: &str = include_str!("../migrations/0073_actor_speedup_inde
 
 const MIGRATION_0074: &str = include_str!("../migrations/0074_tv_series_locations.sql");
 const MIGRATION_0075: &str = include_str!("../migrations/0075_user_invites_code_hash.sql");
+const MIGRATION_0076: &str = include_str!("../migrations/0076_livetv_vod_explorer_indexes.sql");
 
 /// Latest schema migration version applied by [`Database::open`].
-pub const LATEST_SCHEMA_VERSION: i64 = 75;
+pub const LATEST_SCHEMA_VERSION: i64 = 76;
 
 /// SQLite `PRAGMA application_id` stamped on `monarr.db` (`"MNRD"` = `0x4d4e5244`).
 pub const MONARR_DB_APPLICATION_ID: i32 = 0x4D4E_5244;
@@ -2005,6 +2006,9 @@ impl Database {
         if max_version >= 75 {
             apply_sql_migration_tx(conn, 75, "migration 0075", MIGRATION_0075)?;
         }
+        if max_version >= 76 {
+            apply_sql_migration_tx(conn, 76, "migration 0076", MIGRATION_0076)?;
+        }
         Ok(())
     }
 }
@@ -3054,6 +3058,71 @@ mod tests {
             })
             .unwrap();
         assert_eq!(bak_v, 74);
+    }
+
+    #[test]
+    fn populated_upgrade_0075_to_0076_creates_vod_explorer_indexes_and_uses_year_index() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        Database::run_migrations_up_to(&mut conn, 75).unwrap();
+        for _ in 0..2 {
+            Database::run_migrations_up_to(&mut conn, 76).unwrap();
+            assert!(migration_applied(&conn, 76).unwrap());
+        }
+        for idx in [
+            "idx_livetv_vod_mappings_kind_year",
+            "idx_livetv_vod_mappings_kind_cat_year",
+            "idx_livetv_vod_mappings_kind_updated",
+            "idx_livetv_vod_mappings_kind_title_en",
+            "idx_livetv_vod_downloads_mapping_status",
+        ] {
+            let exists: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?1",
+                    params![idx],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(exists, 1, "missing index {idx}");
+        }
+        let explain = |sql: &str| -> String {
+            let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            stmt.query_map([], |r| r.get::<_, String>(3))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect::<Vec<_>>()
+                .join(" | ")
+        };
+        let year_plan = explain(
+            "SELECT id FROM livetv_vod_mappings \
+             WHERE enabled = 1 AND vod_kind = 'movie' \
+             ORDER BY year DESC, title COLLATE NOCASE ASC, id ASC LIMIT 48",
+        );
+        assert!(
+            year_plan.contains("idx_livetv_vod_mappings_kind_year")
+                && !year_plan.contains("USE TEMP B-TREE FOR ORDER BY"),
+            "unexpected year_desc plan: {year_plan}"
+        );
+        let updated_plan = explain(
+            "SELECT id FROM livetv_vod_mappings \
+             WHERE enabled = 1 AND vod_kind = 'movie' \
+             ORDER BY updated_at DESC, id ASC LIMIT 48",
+        );
+        assert!(
+            updated_plan.contains("idx_livetv_vod_mappings_kind_updated")
+                && !updated_plan.contains("USE TEMP B-TREE FOR ORDER BY"),
+            "unexpected recent plan: {updated_plan}"
+        );
+        let title_plan = explain(
+            "SELECT id FROM livetv_vod_mappings \
+             WHERE enabled = 1 AND vod_kind = 'movie' \
+             AND title COLLATE NOCASE >= 'a' AND title COLLATE NOCASE < 'b' \
+             ORDER BY title COLLATE NOCASE ASC, id ASC LIMIT 48",
+        );
+        assert!(
+            title_plan.contains("idx_livetv_vod_mappings_kind_title_en")
+                && !title_plan.contains("USE TEMP B-TREE FOR ORDER BY"),
+            "unexpected title_asc + starts_with plan: {title_plan}"
+        );
     }
 
     #[tokio::test]

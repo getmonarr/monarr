@@ -342,6 +342,8 @@ impl ControlPlane for TestControl {
             .map(|item| {
                 let mut title = item.metadata_json.clone();
                 title["title"] = json!(item.title);
+                title["item_id"] = json!(item.id);
+                title["item_kind"] = json!(item.kind.as_str());
                 (item.id.clone(), title)
             })
             .collect())
@@ -2214,8 +2216,9 @@ async fn home_frames_add_titles_progress_and_the_soonest_arrivals() {
         body["attention"],
         json!([{
             "info_hash": "stuck", "name": "Glass.Harbor.S01E04.WEB", "state": "Error",
-            "backend": "qbittorrent", "progress": 0.62,
-            "title": "Glass Harbor", "part": "S01E04", "poster_url": signed,
+            "backend": "qbittorrent", "progress": 0.62, "is_private": true,
+            "title": "Glass Harbor", "item_id": "stuck", "item_kind": "tv",
+            "part": "S01E04", "poster_url": signed,
         }])
     );
     let arriving = body["arriving"].as_array().unwrap();
@@ -11629,6 +11632,9 @@ async fn livetv_legacy_and_additive_admin_routes_delegate_to_control_plane() {
         async fn livetv_sync_epg_source(&self, id: &str) -> Result<Value> {
             Ok(json!({ "route": "sync_epg_source", "id": id }))
         }
+        async fn livetv_list_epg_channels(&self, query: Value) -> Result<Value> {
+            Ok(json!({ "route": "epg_channels", "query": query }))
+        }
         async fn livetv_epg_guide(&self, query: Value) -> Result<Value> {
             Ok(json!({ "route": "epg_guide", "query": query }))
         }
@@ -12022,6 +12028,12 @@ async fn livetv_legacy_and_additive_admin_routes_delegate_to_control_plane() {
             None,
             "sync_epg_source",
         ),
+        (
+            "GET",
+            "/api/v1/livetv/epg/channels?q=abc&limit=30&epg_source_id=e-1",
+            None,
+            "epg_channels",
+        ),
         ("GET", "/api/v1/livetv/epg/guide?hours=6", None, "epg_guide"),
         ("GET", "/api/v1/livetv/epg/now?limit=20", None, "epg_now"),
         (
@@ -12194,6 +12206,35 @@ async fn livetv_legacy_and_additive_admin_routes_delegate_to_control_plane() {
         );
     }
 
+    // Verify unauthenticated 401 and query forwarding on /api/v1/livetv/epg/channels
+    let epg_ch_unauth = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/livetv/epg/channels?q=abc")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(epg_ch_unauth.status(), StatusCode::UNAUTHORIZED);
+    let epg_ch_resp = call(
+        "GET",
+        "/api/v1/livetv/epg/channels?q=abc&limit=30&epg_source_id=e-1",
+        None,
+    )
+    .await;
+    assert_eq!(epg_ch_resp.status(), StatusCode::OK);
+    let epg_ch_body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(epg_ch_resp.into_body(), 64 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(epg_ch_body["query"]["q"], "abc");
+    assert_eq!(epg_ch_body["query"]["limit"], 30);
+    assert_eq!(epg_ch_body["query"]["epg_source_id"], "e-1");
+
     // Verify telemetry snapshot + SSE stream
     let tel_resp = call("GET", "/api/v1/livetv/telemetry", None).await;
     assert_eq!(tel_resp.status(), StatusCode::OK);
@@ -12207,6 +12248,38 @@ async fn livetv_legacy_and_additive_admin_routes_delegate_to_control_plane() {
             .is_some_and(|ct| ct.starts_with("text/event-stream")),
         "expected text/event-stream content-type"
     );
+
+    // Verify new VOD explorer query params type-coerce cleanly and default include_adult=false.
+    let vod_q_resp = call(
+        "GET",
+        "/api/v1/livetv/vod/mappings?vod_kind=movie&sort=year_desc&year_min=2020&year_max=2026&starts_with=M&container_ext=mkv&library_status=in_library",
+        None,
+    )
+    .await;
+    assert_eq!(vod_q_resp.status(), StatusCode::OK);
+    let vod_q_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(vod_q_resp.into_body(), 64 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(vod_q_json["query"]["year_min"], json!(2020));
+    assert_eq!(vod_q_json["query"]["year_max"], json!(2026));
+    assert_eq!(vod_q_json["query"]["sort"], json!("year_desc"));
+    assert_eq!(vod_q_json["query"]["starts_with"], json!("M"));
+    assert_eq!(vod_q_json["query"]["container_ext"], json!("mkv"));
+    assert_eq!(vod_q_json["query"]["library_status"], json!("in_library"));
+    assert_eq!(vod_q_json["query"]["include_adult"], json!(false));
+
+    let cat_resp = call("GET", "/api/v1/livetv/vod/categories?vod_kind=movie", None).await;
+    assert_eq!(cat_resp.status(), StatusCode::OK);
+    let cat_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(cat_resp.into_body(), 64 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(cat_json["query"]["include_adult"], json!(false));
 }
 
 #[tokio::test]
@@ -19386,4 +19459,217 @@ async fn slice1_release_hardening_proxy_guard_host_ip_csrf_bind_results_scrub_an
         "leaked port in 502: {post_text}"
     );
     assert_eq!(post_body["error"], "upstream sidecar unreachable");
+}
+
+#[tokio::test]
+async fn plex_drift_remediation_routes_require_auth_and_invalidate_cache() {
+    use std::sync::atomic::AtomicUsize;
+
+    struct DriftActionControl {
+        drift_calls: AtomicUsize,
+        actions: std::sync::Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl ControlPlane for DriftActionControl {
+        async fn status_json(&self) -> Result<Value> {
+            Ok(json!({ "ok": true }))
+        }
+        async fn list_modules(&self) -> Vec<ModuleDescriptor> {
+            Vec::new()
+        }
+        async fn toggle_module(&self, id: ModuleId, _enabled: bool) -> Result<ModuleDescriptor> {
+            Err(MonarrError::ModuleDisabled(id))
+        }
+        async fn get_redacted_config(&self) -> Result<Value> {
+            Ok(json!({}))
+        }
+        async fn patch_config(&self, _patch: Value) -> Result<Value> {
+            Ok(json!({}))
+        }
+        async fn plex_drift(&self) -> Result<Value> {
+            let n = self.drift_calls.fetch_add(1, Ordering::Relaxed) + 1;
+            Ok(json!({ "call": n, "counts": { "unmatched_in_plex": 0, "ignored": 0 } }))
+        }
+        async fn plex_item_matches(
+            &self,
+            rating_key: &str,
+            title: Option<&str>,
+            year: Option<u16>,
+            _agent: Option<&str>,
+        ) -> Result<Value> {
+            self.actions
+                .lock()
+                .unwrap()
+                .push(format!("matches:{rating_key}:{:?}:{:?}", title, year));
+            Ok(json!({ "rating_key": rating_key, "candidates": [] }))
+        }
+        async fn plex_item_match_apply(&self, rating_key: &str, req: Value) -> Result<Value> {
+            self.actions
+                .lock()
+                .unwrap()
+                .push(format!("match:{rating_key}:{}", req["guid"]));
+            Ok(json!({ "ok": true, "rating_key": rating_key }))
+        }
+        async fn plex_item_refresh(&self, rating_key: &str) -> Result<Value> {
+            self.actions
+                .lock()
+                .unwrap()
+                .push(format!("refresh:{rating_key}"));
+            Ok(json!({ "ok": true, "rating_key": rating_key }))
+        }
+        async fn plex_drift_link(&self, req: Value) -> Result<Value> {
+            self.actions
+                .lock()
+                .unwrap()
+                .push(format!("link:{}", req["rating_key"]));
+            Ok(json!({ "ok": true }))
+        }
+        async fn plex_drift_ignore(&self, req: Value) -> Result<Value> {
+            self.actions
+                .lock()
+                .unwrap()
+                .push(format!("ignore:{}", req["key"]));
+            Ok(json!({ "ok": true }))
+        }
+        async fn plex_section_empty_trash(&self, section_key: &str) -> Result<Value> {
+            self.actions
+                .lock()
+                .unwrap()
+                .push(format!("trash:{section_key}"));
+            Ok(json!({ "ok": true, "section_key": section_key }))
+        }
+    }
+
+    let control = Arc::new(DriftActionControl {
+        drift_calls: AtomicUsize::new(0),
+        actions: std::sync::Mutex::new(Vec::new()),
+    });
+    let app = build_router(
+        WebAppState {
+            cfg: WebConfig {
+                auth_token: Some(SecretString::new("drift-secret")),
+                ..Default::default()
+            },
+            control: control.clone(),
+            mcp: None,
+            events: EventBus::default(),
+        },
+        None,
+    );
+
+    // Every new route fails closed without auth.
+    for (method, uri) in [
+        ("GET", "/api/v1/plex/items/42/matches"),
+        ("POST", "/api/v1/plex/items/42/match"),
+        ("POST", "/api/v1/plex/items/42/refresh"),
+        ("POST", "/api/v1/plex/drift/link"),
+        ("POST", "/api/v1/plex/drift/ignore"),
+        ("POST", "/api/v1/plex/sections/6/empty-trash"),
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "{method} {uri}");
+    }
+
+    // Prime drift cache.
+    let r0 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/plex/drift")
+                .header(header::AUTHORIZATION, "Bearer drift-secret")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r0.status(), StatusCode::OK);
+    assert_eq!(control.drift_calls.load(Ordering::Relaxed), 1);
+
+    // GET matches works with query params without invalidating cache.
+    let rm = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/plex/items/42/matches?title=Blippi&year=2022")
+                .header(header::AUTHORIZATION, "Bearer drift-secret")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rm.status(), StatusCode::OK);
+
+    // Each mutation hits ControlPlane and invalidates drift cache.
+    let mut expected_calls = 1usize;
+    for (uri, body) in [
+        (
+            "/api/v1/plex/items/42/match",
+            r#"{"guid":"plex://show/1","name":"Blippi","year":2022}"#,
+        ),
+        ("/api/v1/plex/items/42/refresh", "{}"),
+        (
+            "/api/v1/plex/drift/link",
+            r#"{"rating_key":"42","catalog_item_id":"sonarr:50","accept_local_agent":true}"#,
+        ),
+        (
+            "/api/v1/plex/drift/ignore",
+            r#"{"key":"plex:99","ignore":true,"note":"DVR"}"#,
+        ),
+        ("/api/v1/plex/sections/6/empty-trash", "{}"),
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header(header::AUTHORIZATION, "Bearer drift-secret")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "{uri}");
+
+        let rd = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/plex/drift")
+                    .header(header::AUTHORIZATION, "Bearer drift-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rd.status(), StatusCode::OK);
+        expected_calls += 1;
+        assert_eq!(
+            control.drift_calls.load(Ordering::Relaxed),
+            expected_calls,
+            "cache not invalidated after {uri}"
+        );
+    }
+
+    let acts = control.actions.lock().unwrap().clone();
+    assert_eq!(acts.len(), 6);
+    assert!(acts[0].starts_with("matches:42:Some(\"Blippi\"):Some(2022)"));
+    assert!(acts[1].starts_with("match:42:"));
+    assert_eq!(acts[2], "refresh:42");
+    assert_eq!(acts[3], "link:\"42\"");
+    assert_eq!(acts[4], "ignore:\"plex:99\"");
+    assert_eq!(acts[5], "trash:6");
 }

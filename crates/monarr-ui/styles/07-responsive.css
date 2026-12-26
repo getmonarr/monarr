@@ -20,14 +20,8 @@
   .cal-week-grid {
     grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
   }
-  .two-col, .livetv-studio-grid {
+  .two-col {
     grid-template-columns: minmax(0, 1fr);
-  }
-}
-
-@media (max-width: 1120px) {
-  .epg-track-head > span:first-child:nth-last-child(n+10) ~ span:nth-child(even) {
-    display: none;
   }
 }
 
@@ -44,21 +38,6 @@
   }
   .desktop-only {
     display: none !important;
-  }
-  .epg-axis, .epg-row {
-    grid-template-columns: 124px minmax(0, 1fr);
-  }
-  .epg-track-head {
-    gap: 6px;
-  }
-  .epg-track-head > span {
-    font-size: 0.6875rem;
-  }
-  .epg-track-head > span:first-child:nth-last-child(n+5) ~ span:nth-child(even) {
-    display: none;
-  }
-  .epg-track-head > span:first-child:nth-last-child(n+10) ~ span:not(:nth-child(4n+1)) {
-    display: none;
   }
   .globe-stage {
     display: flex;
@@ -345,9 +324,7 @@
     max-height: 68vh;
     min-height: 300px;
   }
-  .vlist-viewport,
-  .vlist-viewport.epg-viewport,
-  .epg-viewport {
+  .vlist-viewport {
     height: clamp(280px, 52vh, 520px);
     height: clamp(280px, 52dvh, 520px);
   }
@@ -384,8 +361,11 @@
   .step-pill,
   .check-row,
   .touch-target,
-  .epg-ch-btn,
-  .epg-prog,
+  .lt-tab,
+  .lt-preset,
+  .lt-epg-ch-btn,
+  .lt-epg-watch-btn,
+  .lt-epg-prog,
   .bucket-pill,
   .bucket-add-chip,
   .bucket-del-btn,
@@ -407,7 +387,7 @@
     min-height: 44px;
     height: auto;
   }
-  .epg-track {
+  .lt-epg-track {
     height: 50px;
   }
   .bucket-del-btn,
@@ -739,8 +719,8 @@
 }
 
 @media (max-width: 375px) {
-  .epg-axis, .epg-row {
-    grid-template-columns: 96px minmax(0, 1fr);
+  .lt-epg-axis, .lt-epg-row {
+    grid-template-columns: 108px minmax(0, 1fr);
   }
 }
 
@@ -794,3 +774,9 @@
 }
 
 main :is(h1,h2)[tabindex="-1"] { scroll-margin-top: calc(var(--topbar-h) + 12px); }
+
+/* Keep scrolling sub-nav strip inside the layout viewport (avoid 100vw scrollbar overflow). */
+@media (max-width: 700px) {
+  .subnav-bar { max-width: 100%; overflow: hidden; }
+  .subnav-tabs { max-width: 100%; width: 100%; box-sizing: border-box; }
+}

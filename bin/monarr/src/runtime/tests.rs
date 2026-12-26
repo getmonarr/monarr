@@ -1324,11 +1324,16 @@ async fn transfer_titles_name_only_one_clear_visible_title_with_the_library_post
         titles[&hash('a')],
         json!({
             "title": "Title movie",
+            "item_id": "movie",
+            "item_kind": "movie",
             "poster_url": library["items"]["movie"]["signed_poster_url"],
         })
     );
     assert!(titles[&hash('a')]["poster_url"].is_string());
-    assert_eq!(titles[&hash('b')], json!({ "title": "Title bare" }));
+    assert_eq!(
+        titles[&hash('b')],
+        json!({ "title": "Title bare", "item_id": "bare", "item_kind": "movie" })
+    );
     // Two titles, a restricted title and an unknown transfer all stay unnamed.
     assert_eq!(titles.len(), 2);
 
@@ -1395,6 +1400,99 @@ async fn transfer_titles_name_only_one_clear_visible_title_with_the_library_post
     let old = rt.artwork_store.sign_url_with_exp("poster-sheet-old", exp);
     let sig = old.rsplit("sig=").next().unwrap().to_string();
     assert!(sheet("poster-sheet-old".into(), sig).await.is_err());
+
+    // Verify TV season-pack -> season node, single-episode -> episode node, and blocklisted flag.
+    let show = CatalogItem {
+        id: "tv-show".into(),
+        kind: MediaKind::Tv,
+        title: "Show One".into(),
+        year: None,
+        external_id: None,
+        monitored: true,
+        quality_profile: "HD".into(),
+        root_path: std::path::PathBuf::from("/tv"),
+        status: "wanted".into(),
+        metadata_json: json!({}),
+        created_at: now,
+        updated_at: now,
+    };
+    rt.db.upsert_catalog_item(&show).await.unwrap();
+    for (nid, parent, kind, idx) in [
+        ("tv-s1", None, monarr_core::CatalogNodeKind::Season, 1),
+        (
+            "tv-s1e1",
+            Some("tv-s1"),
+            monarr_core::CatalogNodeKind::Episode,
+            1,
+        ),
+        (
+            "tv-s1e2",
+            Some("tv-s1"),
+            monarr_core::CatalogNodeKind::Episode,
+            2,
+        ),
+    ] {
+        rt.db
+            .upsert_catalog_node(&monarr_core::CatalogNode {
+                id: nid.into(),
+                catalog_item_id: "tv-show".into(),
+                parent_node_id: parent.map(str::to_owned),
+                node_kind: kind,
+                index_number: Some(idx),
+                secondary_index: None,
+                title: nid.into(),
+                monitored: true,
+                air_or_release_at: None,
+                status: monarr_core::NodeStatus::Wanted,
+                cutoff_met: false,
+                domain_meta: json!({}),
+                created_at: now,
+                updated_at: now,
+            })
+            .await
+            .unwrap();
+    }
+    for (id, c, node_ids_json, blocklisted) in [
+        ("bind-ep", 'f', r#"["tv-s1e1"]"#, 0i64),
+        ("bind-pack", 'g', r#"["tv-s1e1","tv-s1e2"]"#, 1i64),
+    ] {
+        let h = hash(c);
+        let nids = node_ids_json.to_string();
+        rt.db
+            .with_conn(move |conn| {
+                conn.execute(
+                    "INSERT INTO transfer_bindings (id, info_hash, catalog_item_id, node_ids_json,
+                        release_title, grab_explanation_json, state, blocklisted, created_at, updated_at)
+                     VALUES (?1, ?2, 'tv-show', ?3, 'release', '{}', 'snatched', ?4, ?5, ?5)",
+                    monarr_db::rusqlite::params![id, h, nids, blocklisted, now.to_rfc3339()],
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))
+            })
+            .await
+            .unwrap();
+    }
+    let tv_titles = rt.transfer_titles(&['f', 'g'].map(hash)).await.unwrap();
+    assert_eq!(
+        tv_titles[&hash('f')],
+        json!({
+            "title": "Show One",
+            "item_id": "tv-show",
+            "item_kind": "tv",
+            "search_node_id": "tv-s1e1",
+            "search_node_kind": "episode",
+        })
+    );
+    assert_eq!(
+        tv_titles[&hash('g')],
+        json!({
+            "title": "Show One",
+            "item_id": "tv-show",
+            "item_kind": "tv",
+            "search_node_id": "tv-s1",
+            "search_node_kind": "season",
+            "blocklisted": true,
+        })
+    );
 }
 
 fn percent_encoding_decode(raw: &str) -> String {

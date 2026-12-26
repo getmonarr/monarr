@@ -173,7 +173,7 @@ impl Layout {
                     .and_then(Value::as_bool)
                     .unwrap_or(compact),
             ),
-            mobile_filters: RwSignal::new(false),
+            mobile_filters: crate::components::dom::sig_bool(false),
             resize: RwSignal::new(None),
             drag: RwSignal::new(None),
         };

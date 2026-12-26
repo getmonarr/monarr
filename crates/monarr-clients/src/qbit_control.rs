@@ -979,7 +979,6 @@ impl QbittorrentBackend {
             && row.upload_rate_bps == 0
             && row.progress == 0.0
             && row.ratio == 0.0
-            && row.time_active_secs == Some(0)
             && row.seed_time_secs == 0
             && row.total_wasted == Some(0)
             && row.pieces_have == Some(0)
@@ -5166,8 +5165,16 @@ mod tests {
         let expected = qb.current_tag_inventory(HASH).await.unwrap();
         assert!(qb.confirmed_never_started(&expected).await.unwrap());
 
+        // A stalled private torrent waiting days at 0 bytes/0 pieces/0 seed time/0 wasted
+        // accrues time_active in qBittorrent while remaining unstarted once stopped.
+        let mut waited = fixture.clone();
+        *waited.pointer_mut("/info/0/time_active").unwrap() = json!(357872);
+        *responses.lock().unwrap() = waited;
+        assert!(qb.confirmed_never_started(&expected).await.unwrap());
+
         for (field, change) in [
             ("/info/0/state", json!("pausedDL")),
+            ("/info/0/state", json!("stalledDL")),
             ("/info/0/force_start", json!(true)),
             ("/info/0/added_on", json!(1001)),
             ("/info/0/tags", json!("family")),
@@ -5195,6 +5202,16 @@ mod tests {
             assert!(
                 !qb.confirmed_never_started(&expected).await.unwrap(),
                 "{field}"
+            );
+        }
+        for key in ["seeding_time", "total_wasted"] {
+            let mut changed = fixture.clone();
+            *changed.pointer_mut(&format!("/info/0/{key}")).unwrap() = json!(1);
+            *changed.pointer_mut(&format!("/properties/{key}")).unwrap() = json!(1);
+            *responses.lock().unwrap() = changed;
+            assert!(
+                !qb.confirmed_never_started(&expected).await.unwrap(),
+                "{key}"
             );
         }
         for (path, key) in [

@@ -649,6 +649,40 @@ pub(super) async fn streams_match(
     px == target.px() && (duration / old_duration - 1.).abs() <= 0.02
 }
 
+/// Reviewed same-resolution duplicate check: both live streams must match the
+/// expected resolution, stay within 2% duration, and preserve every audio
+/// language present on the original copy.
+pub(super) async fn same_resolution_streams_match(
+    bin: &Path,
+    old: &Path,
+    kept: &Path,
+    expected_px: u32,
+    old_langs: &str,
+    kept_langs: &str,
+) -> bool {
+    if expected_px == 0 {
+        return false;
+    }
+    let Some((old_px, old_duration, old_report)) = probed_stream(bin, old).await else {
+        return false;
+    };
+    if old_px != expected_px {
+        return false;
+    }
+    let Some((kept_px, kept_duration, kept_report)) = probed_stream(bin, kept).await else {
+        return false;
+    };
+    if kept_px != expected_px || (kept_duration / old_duration - 1.).abs() > 0.02 {
+        return false;
+    }
+    crate::withdrawal::preference::audio_languages(&old_report, old_langs)
+        .zip(crate::withdrawal::preference::audio_languages(
+            &kept_report,
+            kept_langs,
+        ))
+        .is_some_and(|(prior, retained)| prior.is_subset(&retained))
+}
+
 /// Manual duplicate review compares the displayed resolutions to both live
 /// streams. Preserve each audio and subtitle track by role and language,
 /// including the count of untagged tracks.

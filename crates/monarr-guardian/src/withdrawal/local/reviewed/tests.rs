@@ -1110,3 +1110,367 @@ async fn high_sys_8_transmission_seed_details_map_paths_into_guardian_seed_inven
     tr_srv.abort();
     Ok(())
 }
+
+#[tokio::test]
+async fn same_resolution_cleanup_keeps_smaller_repoints_episode_and_fails_closed() -> Result<()> {
+    let f = Fixture::new().await?;
+    let lib_dir = f.lib.base.join("library");
+    let dl_dir = f.lib.base.join("downloads/SameRes");
+    fs::create_dir_all(&dl_dir)?;
+
+    // Override probe so any 720p file returns 720p / 3600s / eng audio, and *jpn* returns jpn audio.
+    let probe_script = json!({"format":{"duration":"3600"},"streams":[
+        {"codec_type":"video","height":720,"width":1280},
+        {"codec_type":"audio","tags":{"language":"eng"}}]});
+    let probe_jpn = json!({"format":{"duration":"3600"},"streams":[
+        {"codec_type":"video","height":720,"width":1280},
+        {"codec_type":"audio","tags":{"language":"jpn"}}]});
+    fs::write(
+        &f.lib.probe,
+        format!(
+            "#!/bin/sh\ncase \"$*\" in\n*jpn*) echo '{}' ;;\n*) echo '{}' ;;\nesac\n",
+            probe_jpn, probe_script
+        ),
+    )?;
+    fs::set_permissions(&f.lib.probe, fs::Permissions::from_mode(0o700))?;
+
+    let add_ep = |ep_num: u32,
+                  old_id: &'static str,
+                  old_name: &'static str,
+                  old_bytes: &'static [u8],
+                  old_hash: Option<&'static str>,
+                  old_lang: &'static str,
+                  new_id: &'static str,
+                  new_name: &'static str,
+                  new_bytes: &'static [u8],
+                  new_hash: Option<&'static str>,
+                  new_lang: &'static str| {
+        let db = f.db.clone();
+        let old_p = lib_dir.join(old_name);
+        let new_p = lib_dir.join(new_name);
+        async move {
+            fs::write(&old_p, old_bytes)?;
+            fs::write(&new_p, new_bytes)?;
+            for (id, path, hash, lang) in [
+                (old_id, &old_p, old_hash, old_lang),
+                (new_id, &new_p, new_hash, new_lang),
+            ] {
+                let st = StorageEngine::inspect_file(path)?;
+                let entry = monarr_db::MediaFileEntry {
+                    id: id.into(),
+                    catalog_item_id: "series".into(),
+                    quality_label: "720p".into(),
+                    imported_at: Utc::now(),
+                    score: 0,
+                    path: path.clone(),
+                    size_bytes: st.size_bytes,
+                    dev: st.dev,
+                    ino: st.ino,
+                    source_info_hash: hash.map(str::to_owned),
+                };
+                db.insert_media_file(&entry).await?;
+                db.capture_file_revision(&entry).await?;
+                let (id_s, lang_s) = (id.to_owned(), lang.to_owned());
+                db.with_conn(move |c| {
+                    c.execute(
+                        "INSERT INTO media_file_details(media_file_id,node_ids_json,languages_json,updated_at)
+                         VALUES(?1,json_array('ep'||?2),json_array(?3),'1')",
+                        params![id_s, ep_num, lang_s],
+                    )
+                    .unwrap();
+                    Ok(())
+                })
+                .await?;
+            }
+            let old_s = old_id.to_owned();
+            db.with_conn(move |c| {
+                c.execute(
+                    "INSERT INTO catalog_nodes(id,catalog_item_id,node_kind,index_number,secondary_index,
+                        title,status,domain_meta_json,created_at,updated_at)
+                     VALUES('ep'||?1,'series','episode',1,?1,'Title '||?1,'available',json_object('episode_file_id',?2),'1','1')",
+                    params![ep_num, old_s],
+                )
+                .unwrap();
+                Ok(())
+            })
+            .await?;
+            Ok::<_, MonarrError>((old_p, new_p))
+        }
+    };
+
+    // Ep 5: standalone 720p+720p (larger holds episode_file_id).
+    let (old5, new5) = add_ep(
+        5,
+        "sonarr:ef:5",
+        "Example.S01E05.Title 5.720p.BluRay.mkv",
+        &[b'A'; 120],
+        None,
+        "English",
+        "small5",
+        "Example.S01E05.Title 5.720p.WEB-DL.mkv",
+        &[b'B'; 60],
+        None,
+        "English",
+    )
+    .await?;
+
+    // Ep 6: native Monarr seeding hardlink (larger seeded by a cleared torrent).
+    let hash6 = "b".repeat(40);
+    let old6_name = "Example.S01E06.Title 6.720p.BluRay.mkv";
+    let old6_dl = dl_dir.join(old6_name);
+    let (old6, new6) = add_ep(
+        6,
+        "native6",
+        old6_name,
+        &[b'C'; 140],
+        Some(Box::leak(hash6.clone().into_boxed_str())),
+        "English",
+        "small6",
+        "Example.S01E06.Title 6.720p.WEB-DL.mkv",
+        &[b'D'; 70],
+        None,
+        "English",
+    )
+    .await?;
+    fs::hard_link(&old6, &old6_dl)?;
+
+    // Negative fixtures:
+    // Ep 7: equal bytes, different SHA-256.
+    add_ep(
+        7,
+        "eq7a",
+        "Example.S01E07.Title 7.720p.BluRay.mkv",
+        &[b'E'; 80],
+        None,
+        "English",
+        "eq7b",
+        "Example.S01E07.Title 7.720p.WEB-DL.mkv",
+        &[b'F'; 80],
+        None,
+        "English",
+    )
+    .await?;
+    // Ep 8: same source_info_hash on both copies.
+    let hash8 = "d".repeat(40);
+    let hash8_s: &'static str = Box::leak(hash8.into_boxed_str());
+    add_ep(
+        8,
+        "sameh8a",
+        "Example.S01E08.Title 8.720p.BluRay.mkv",
+        &[b'G'; 100],
+        Some(hash8_s),
+        "English",
+        "sameh8b",
+        "Example.S01E08.Title 8.720p.WEB-DL.mkv",
+        &[b'H'; 50],
+        Some(hash8_s),
+        "English",
+    )
+    .await?;
+    // Ep 9: audio language mismatch (live ffprobe returns jpn on smaller copy).
+    add_ep(
+        9,
+        "lang9a",
+        "Example.S01E09.Title 9.720p.BluRay.mkv",
+        &[b'I'; 100],
+        None,
+        "English",
+        "lang9b",
+        "Example.S01E09.Title 9.720p.jpn.WEB-DL.mkv",
+        &[b'J'; 50],
+        None,
+        "English",
+    )
+    .await?;
+
+    let reqs = vec![
+        ReviewedRequest {
+            old: "sonarr:ef:5".into(),
+            keep: "small5".into(),
+            same_resolution: true,
+        },
+        ReviewedRequest {
+            old: "small5".into(),
+            keep: "sonarr:ef:5".into(),
+            same_resolution: true,
+        },
+        ReviewedRequest {
+            old: "eq7a".into(),
+            keep: "eq7b".into(),
+            same_resolution: true,
+        },
+        ReviewedRequest {
+            old: "sameh8a".into(),
+            keep: "sameh8b".into(),
+            same_resolution: true,
+        },
+        ReviewedRequest {
+            old: "lang9a".into(),
+            keep: "lang9b".into(),
+            same_resolution: true,
+        },
+    ];
+    let results = f.g.reviewed_originals_mixed(reqs).await?;
+    let rev5 = results[0].as_ref().unwrap().clone();
+    assert!(results[1].is_err(), "swapped smaller-as-delete must fail");
+    assert!(
+        results[2].as_ref().unwrap_err().contains("Same size"),
+        "equal-size diff-sha must fail: {:?}",
+        results[2]
+    );
+    assert!(
+        results[3].as_ref().unwrap_err().contains("same torrent"),
+        "same source_info_hash must fail: {:?}",
+        results[3]
+    );
+    let rev9 = results[4].as_ref().unwrap().clone();
+
+    // Cross-mode fingerprint rejection: same_resolution fingerprint cannot authorize off-target delete.
+    assert!(f
+        .g
+        .delete_reviewed_mixed(
+            &f.policy,
+            "sonarr:ef:5",
+            "small5",
+            &f.lib.probe,
+            &rev5.fingerprint,
+            false
+        )
+        .await
+        .is_err());
+
+    // Live audio mismatch must fail at delete time.
+    assert!(f
+        .g
+        .delete_reviewed_mixed(
+            &f.policy,
+            "lang9a",
+            "lang9b",
+            &f.lib.probe,
+            &rev9.fingerprint,
+            true
+        )
+        .await
+        .is_err());
+
+    // Standalone happy path deletes larger and atomically repoints episode_file_id to smaller.
+    let freed5 =
+        f.g.delete_reviewed_mixed(
+            &f.policy,
+            "sonarr:ef:5",
+            "small5",
+            &f.lib.probe,
+            &rev5.fingerprint,
+            true,
+        )
+        .await?;
+    assert_eq!(freed5, 120);
+    assert!(!old5.exists() && new5.exists());
+    let ptr5: String = f
+        .db
+        .with_conn(|c| {
+            Ok(c.query_row(
+                "SELECT json_extract(domain_meta_json,'$.episode_file_id') FROM catalog_nodes WHERE id='ep5'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap())
+        })
+        .await?;
+    assert_eq!(ptr5, "small5");
+
+    // Native seeding hardlink pair: hold while seeders < 5, release & delete once seeders >= 5.
+    let client6 = Client {
+        row: json!({"hash":hash6,"name":"SameRes","category":"tv","tags":"",
+            "save_path":f.lib.base.join("downloads"),"content_path":dl_dir,
+            "progress":1.0,"amount_left":0,"size":140,"total_size":140,"downloaded":140,"uploaded":280,
+            "ratio":2.0,"state":"stalledUP","added_on":Utc::now().timestamp()-500000,
+            "seeding_time":400000,"private":true,"tracker":"https://tracker.example/announce",
+            "has_tracker_error":false}),
+        files: json!([{"name":format!("SameRes/{old6_name}"),"index":0,"size":140,"progress":1.0,"priority":1}]),
+        seeders: Arc::new(AtomicUsize::new(3)),
+        present: Arc::new(AtomicBool::new(true)),
+        deletes: Default::default(),
+    };
+    let (url6, srv6) = client6.clone().serve().await?;
+    f.g.transfers
+        .replace_qbit_instances(vec![QbittorrentConfig {
+            id: Some("home6".into()),
+            url: url6,
+            ..Default::default()
+        }])
+        .await?;
+    let rev6 =
+        f.g.reviewed_originals_mixed(vec![ReviewedRequest {
+            old: "native6".into(),
+            keep: "small6".into(),
+            same_resolution: true,
+        }])
+        .await?
+        .remove(0)
+        .unwrap();
+    assert!(rev6.linked && !rev6.released);
+    assert!(!f.g.release_allowed(&f.policy, &hash6).await);
+    assert!(f
+        .g
+        .release_reviewed_mixed(
+            &f.policy,
+            &hash6,
+            &[(
+                "native6".into(),
+                "small6".into(),
+                rev6.fingerprint.clone(),
+                true
+            )],
+        )
+        .await
+        .is_err());
+
+    client6.seeders.store(7, Ordering::SeqCst);
+    assert!(f.g.release_allowed(&f.policy, &hash6).await);
+    f.g.release_reviewed_mixed(
+        &f.policy,
+        &hash6,
+        &[("native6".into(), "small6".into(), rev6.fingerprint, true)],
+    )
+    .await?;
+    client6.present.store(false, Ordering::SeqCst);
+    let rev6_after =
+        f.g.reviewed_originals_mixed(vec![ReviewedRequest {
+            old: "native6".into(),
+            keep: "small6".into(),
+            same_resolution: true,
+        }])
+        .await?
+        .remove(0)
+        .unwrap();
+    assert!(rev6_after.released);
+    let freed6 =
+        f.g.delete_reviewed_mixed(
+            &f.policy,
+            "native6",
+            "small6",
+            &f.lib.probe,
+            &rev6_after.fingerprint,
+            true,
+        )
+        .await?;
+    assert_eq!(freed6, 140);
+    assert!(!old6.exists() && !old6_dl.exists() && new6.exists());
+    let ptr6: String = f
+        .db
+        .with_conn(|c| {
+            Ok(c.query_row(
+                "SELECT json_extract(domain_meta_json,'$.episode_file_id') FROM catalog_nodes WHERE id='ep6'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap())
+        })
+        .await?;
+    assert_eq!(ptr6, "small6");
+
+    srv6.abort();
+    f.server.abort();
+    Ok(())
+}

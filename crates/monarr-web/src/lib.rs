@@ -99,9 +99,11 @@ use crate::handlers_media::{
     api_movies_collections, api_movies_exclusion_add, api_movies_exclusion_delete,
     api_movies_exclusions_list, api_movies_refresh_metadata, api_movies_rss_sync, api_naming_get,
     api_naming_set, api_plex_artwork_signed, api_plex_auth_pin_apply, api_plex_auth_pin_check,
-    api_plex_auth_pin_create, api_plex_drift, api_plex_scan, api_plex_sessions, api_plex_status,
-    api_plex_sync, api_plex_test, api_policy_bundles, api_policy_sync, api_profiles_cf_list,
-    api_profiles_cf_upsert, api_profiles_delay_list, api_profiles_quality_definitions_list,
+    api_plex_auth_pin_create, api_plex_drift, api_plex_drift_ignore, api_plex_drift_link,
+    api_plex_item_match_apply, api_plex_item_matches, api_plex_item_refresh, api_plex_scan,
+    api_plex_section_empty_trash, api_plex_sessions, api_plex_status, api_plex_sync, api_plex_test,
+    api_policy_bundles, api_policy_sync, api_profiles_cf_list, api_profiles_cf_upsert,
+    api_profiles_delay_list, api_profiles_quality_definitions_list,
     api_profiles_quality_definitions_upsert, api_profiles_quality_list,
     api_profiles_quality_upsert, api_profiles_release_list, api_request_approve,
     api_request_decline, api_request_delete, api_requests_list, api_requests_submit,
@@ -694,6 +696,24 @@ fn build_router_with_telemetry_live_config_and_livetv(
         .route("/api/v1/plex/status", get(api_plex_status))
         .route("/api/v1/plex/sessions", get(api_plex_sessions))
         .route("/api/v1/plex/drift", get(api_plex_drift))
+        .route("/api/v1/plex/drift/link", post(api_plex_drift_link))
+        .route("/api/v1/plex/drift/ignore", post(api_plex_drift_ignore))
+        .route(
+            "/api/v1/plex/items/{rating_key}/matches",
+            get(api_plex_item_matches),
+        )
+        .route(
+            "/api/v1/plex/items/{rating_key}/match",
+            post(api_plex_item_match_apply),
+        )
+        .route(
+            "/api/v1/plex/items/{rating_key}/refresh",
+            post(api_plex_item_refresh),
+        )
+        .route(
+            "/api/v1/plex/sections/{section_key}/empty-trash",
+            post(api_plex_section_empty_trash),
+        )
         .route("/api/v1/plex/sync", post(api_plex_sync))
         .route("/api/v1/plex/scan", post(api_plex_scan))
         .route("/api/v1/plex/test", post(api_plex_test))

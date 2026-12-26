@@ -699,7 +699,6 @@ impl MonarrRuntime {
                 if policy == DeletePolicy::TorrentOnly
                     && hashes.len() == 1
                     && !tr.instance_id.trim().is_empty()
-                    && !legacy_hnr_hashes.contains(&key)
                     && !mixed_binding_hashes.contains(&key)
                     && monarr_guardian::share_limits::needs_empty_queue_proof(&tr, &g_cfg, &g_rules)
                     && backend.confirmed_never_started(&tr).await?

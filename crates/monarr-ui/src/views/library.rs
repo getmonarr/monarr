@@ -84,32 +84,30 @@ fn file_upload_row(
     target_text: RwSignal<String>,
     loaded_label: RwSignal<String>,
 ) -> AnyView {
-    el(
+    crate::components::dom::el1(
         "file-drop-row subbox",
-        vec![el(
+        crate::components::dom::el2(
             "row g-8",
-            vec![
-                file_input(
-                    accept,
-                    Box::new(|| false),
-                    Box::new(move |input, file| {
-                        read_text_file_bounded(app, file, target_text, loaded_label);
-                        input.set_value("");
-                    }),
-                ),
-                span_dyn(
-                    "field-hint",
-                    Box::new(move || {
-                        let lbl = loaded_label.get();
-                        if lbl.is_empty() {
-                            hint.to_string()
-                        } else {
-                            crate::api::fmt_pre("Loaded: ", &(lbl))
-                        }
-                    }),
-                ),
-            ],
-        )],
+            file_input(
+                accept,
+                Box::new(|| false),
+                Box::new(move |input, file| {
+                    read_text_file_bounded(app, file, target_text, loaded_label);
+                    input.set_value("");
+                }),
+            ),
+            span_dyn(
+                "field-hint",
+                Box::new(move || {
+                    let lbl = loaded_label.get();
+                    if lbl.is_empty() {
+                        hint.to_string()
+                    } else {
+                        crate::api::fmt_pre("Loaded: ", &(lbl))
+                    }
+                }),
+            ),
+        ),
     )
 }
 
@@ -131,7 +129,7 @@ fn parse_js_json(val: &wasm_bindgen::JsValue) -> Option<Value> {
 fn time_cell_view(raw: &str) -> AnyView {
     let (rel, disp, tip) = format_local_time_parts(raw);
     if rel == "—" && disp.is_empty() {
-        return span_t("field-hint", "—".to_string());
+        return crate::components::dom::span_s("field-hint", "—");
     }
     let primary = if rel.is_empty() { disp.clone() } else { rel };
     view! {
@@ -287,7 +285,10 @@ fn bucket_badge_view(app: AppState, bucket_id: &str) -> Option<AnyView> {
     let color = s_field(&found, &["color"]).to_string();
     Some(span_kids(
         "badge bucket-tag",
-        vec![el(bucket_dot_cls(&color), vec![]), text_s(name)],
+        vec![
+            crate::components::dom::el0(bucket_dot_cls(&color)),
+            text_s(name),
+        ],
     ))
 }
 
@@ -349,10 +350,10 @@ fn bucket_select_inline(app: AppState, current_bucket: String, patch_ep: String)
 
 #[inline(never)]
 fn bucket_bar(app: AppState) -> AnyView {
-    let create_open = RwSignal::new(false);
-    let new_name = RwSignal::new(String::new());
+    let create_open = crate::components::dom::sig_bool(false);
+    let new_name = crate::components::dom::sig_str("");
     let new_color = RwSignal::new("sky".to_string());
-    let busy = RwSignal::new(false);
+    let busy = crate::components::dom::sig_bool(false);
 
     Effect::new(move |_| {
         let _tick = app.refresh_tick.get();
@@ -386,58 +387,57 @@ fn bucket_bar(app: AppState) -> AnyView {
         );
     };
 
-    el(
+    crate::components::dom::el2(
         "bucket-bar-wrap",
-        vec![
-            dyn_v(move || {
-                let cur = app.active_bucket.get();
-                let list = app.buckets.get();
-                let mut pills: Vec<AnyView> = vec![btn_dyn(
-                    move || {
-                        if app.active_bucket.get().is_empty() {
-                            "chip bucket-pill active"
-                        } else {
-                            "chip bucket-pill"
-                        }
-                    },
-                    || false,
-                    || "All Buckets".to_string(),
-                    move || app.active_bucket.set(String::new()),
-                )];
-
-                for b in list {
-                    let bid = s_field(&b, &["id"]).to_string();
-                    let name = s_field(&b, &["name"]).to_string();
-                    let color = s_field(&b, &["color"]).to_string();
-                    let cnt = i_field(&b, &["item_count"]);
-                    let is_act = cur == bid;
-                    let bid_sel = bid.clone();
-                    let bid_del = bid.clone();
-                    let name_del = name.clone();
-                    let pill_cls = if is_act {
+        dyn_v(move || {
+            let cur = app.active_bucket.get();
+            let list = app.buckets.get();
+            let mut pills: Vec<AnyView> = vec![btn_dyn(
+                move || {
+                    if app.active_bucket.get().is_empty() {
                         "chip bucket-pill active"
                     } else {
                         "chip bucket-pill"
-                    };
-                    pills.push(btn_kids(
-                        pill_cls,
-                        crate::api::sbuf!("Filter by bucket: ", &name),
-                        name.clone(),
-                        Box::new(move || {
-                            if app.active_bucket.get_untracked() == bid_sel {
-                                app.active_bucket.set(String::new());
-                            } else {
-                                app.active_bucket.set(bid_sel.clone());
-                            }
-                        }),
-                        vec![
-                            el(bucket_dot_cls(&color), vec![]),
-                            span_t("", name),
-                            span_t("bucket-cnt", cnt.to_string()),
-                        ],
-                    ));
-                    if is_act {
-                        pills.push(btn_s(
+                    }
+                },
+                || false,
+                || "All Buckets".to_string(),
+                move || app.active_bucket.set(String::new()),
+            )];
+
+            for b in list {
+                let bid = s_field(&b, &["id"]).to_string();
+                let name = s_field(&b, &["name"]).to_string();
+                let color = s_field(&b, &["color"]).to_string();
+                let cnt = i_field(&b, &["item_count"]);
+                let is_act = cur == bid;
+                let bid_sel = bid.clone();
+                let bid_del = bid.clone();
+                let name_del = name.clone();
+                let pill_cls = if is_act {
+                    "chip bucket-pill active"
+                } else {
+                    "chip bucket-pill"
+                };
+                pills.push(btn_kids(
+                    pill_cls,
+                    crate::api::sbuf!("Filter by bucket: ", &name),
+                    name.clone(),
+                    Box::new(move || {
+                        if app.active_bucket.get_untracked() == bid_sel {
+                            app.active_bucket.set(String::new());
+                        } else {
+                            app.active_bucket.set(bid_sel.clone());
+                        }
+                    }),
+                    vec![
+                        crate::components::dom::el0(bucket_dot_cls(&color)),
+                        span_t("", name),
+                        span_t("bucket-cnt", cnt.to_string()),
+                    ],
+                ));
+                if is_act {
+                    pills.push(btn_s(
                             "btn xs ghost bucket-del-btn",
                             "Delete Bucket".to_string(),
                             move || {
@@ -451,61 +451,58 @@ fn bucket_bar(app: AppState) -> AnyView {
                                 );
                             },
                         ));
-                    }
                 }
+            }
 
-                pills.push(btn_dyn(
-                    || "chip bucket-add-chip",
-                    || false,
-                    move || {
-                        if create_open.get() {
-                            "Cancel".to_string()
-                        } else {
-                            "+ New Bucket".to_string()
-                        }
-                    },
-                    move || create_open.update(|o| *o = !*o),
-                ));
-
-                el("bucket-bar", pills)
-            }),
-            show_if(
-                move || create_open.get(),
+            pills.push(btn_dyn(
+                || "chip bucket-add-chip",
+                || false,
                 move || {
-                    el(
-                        "bucket-create-row flex wrap ai-c g-8",
-                        vec![
-                            enter_input(
-                                Box::new(|| "text"),
-                                "input-sm f-160",
-                                "Bucket name (e.g. Kids' Shows)",
-                                new_name,
-                                Box::new(do_create),
-                            ),
-                            select_static(
-                                "input-sm",
-                                "Bucket color",
-                                new_color,
-                                &[
-                                    ("sky", "Sky"),
-                                    ("emerald", "Emerald"),
-                                    ("amber", "Amber"),
-                                    ("violet", "Violet"),
-                                    ("rose", "Rose"),
-                                    ("slate", "Slate"),
-                                ],
-                            ),
-                            btn_dyn(
-                                || "btn xs primary",
-                                move || busy.get(),
-                                || "Create".to_string(),
-                                do_create,
-                            ),
-                        ],
-                    )
+                    if create_open.get() {
+                        "Cancel".to_string()
+                    } else {
+                        "+ New Bucket".to_string()
+                    }
                 },
-            ),
-        ],
+                move || create_open.update(|o| *o = !*o),
+            ));
+
+            el("bucket-bar", pills)
+        }),
+        show_if(
+            move || create_open.get(),
+            move || {
+                crate::components::dom::el3(
+                    "bucket-create-row flex wrap ai-c g-8",
+                    enter_input(
+                        Box::new(|| "text"),
+                        "input-sm f-160",
+                        "Bucket name (e.g. Kids' Shows)",
+                        new_name,
+                        Box::new(do_create),
+                    ),
+                    select_static(
+                        "input-sm",
+                        "Bucket color",
+                        new_color,
+                        &[
+                            ("sky", "Sky"),
+                            ("emerald", "Emerald"),
+                            ("amber", "Amber"),
+                            ("violet", "Violet"),
+                            ("rose", "Rose"),
+                            ("slate", "Slate"),
+                        ],
+                    ),
+                    btn_dyn(
+                        || "btn xs primary",
+                        move || busy.get(),
+                        || "Create".to_string(),
+                        do_create,
+                    ),
+                )
+            },
+        ),
     )
 }
 
@@ -688,7 +685,7 @@ fn poster_card_view(
             }
         }),
         vec![
-            el("poster-art", vec![art, el("poster-corner", corner)]),
+            crate::components::dom::el2("poster-art", art, el("poster-corner", corner)),
             el("poster-meta", meta),
         ],
     )
@@ -733,6 +730,7 @@ pub fn library_view(tab: Signal<LibraryTab>) -> AnyView {
         (LibraryTab::All, "All Media", IconKind::Library),
         (LibraryTab::Tv, "Series", IconKind::Tv),
         (LibraryTab::Movies, "Movies", IconKind::Movie),
+        (LibraryTab::Duplicates, "Duplicates", IconKind::Layers),
         (LibraryTab::Storage, "Storage & seeding", IconKind::Shield),
         (LibraryTab::Youtube, "YouTube & Feeds", IconKind::Youtube),
         (
@@ -745,25 +743,19 @@ pub fn library_view(tab: Signal<LibraryTab>) -> AnyView {
     .map(|(t, lbl, ico)| subnav_tab_btn(app, tab, t, lbl, ico))
     .collect();
 
-    el(
-        "",
-        vec![
-            view! { <div class="subnav-bar" class:hidden=move || tab.get()==LibraryTab::Schedule>{el("subnav-tabs", tabs)}</div> }.into_any(),
-            show_if(
+    crate::components::dom::el3("", view! { <div class="subnav-bar" class:hidden=move || tab.get()==LibraryTab::Schedule>{el("subnav-tabs", tabs)}</div> }.into_any(), show_if(
                 move || tab.get() == LibraryTab::Youtube && app.module_active("media-feeds"),
                 move || bucket_bar(app),
-            ),
-            dyn_v(move || match tab.get() {
+            ), dyn_v(move || match tab.get() {
                 LibraryTab::Tv => catalog_workspace("tv", app),
                 LibraryTab::Movies => catalog_workspace("movie", app),
+                LibraryTab::Duplicates => super::ops::cleanup::workspace(app),
                 LibraryTab::Storage => super::ops::storage::workspace(app),
                 LibraryTab::All => catalog_workspace("all", app),
                 LibraryTab::Youtube => youtube_workspace(app),
                 LibraryTab::Collections => collections_workspace(app),
                 LibraryTab::Schedule => crate::views::schedule::schedule_view(),
-            }),
-        ],
-    )
+            }))
 }
 
 fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
@@ -792,9 +784,9 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
     let tag_index = crate::components::show_tags::TagIndexes::new();
     let tag_filter = sig_str("");
     let importing = sig_bool(false);
-    let selected = RwSignal::new(BTreeSet::<String>::new());
-    let epoch = RwSignal::new(0u64);
-    let total = RwSignal::new(0usize);
+    let selected = crate::components::dom::sig_set_str();
+    let epoch = crate::components::dom::sig_u64(0);
+    let total = crate::components::dom::sig_usize(0);
     let title = match kind {
         "tv" => "Series",
         "movie" => "Movies",
@@ -1056,59 +1048,55 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
     };
 
     let actions = move || {
-        el(
+        crate::components::dom::el2(
             "toolbar library-actions",
-            vec![
-                btn_icon("btn primary", IconKind::Plus, 16, "Find & Add", move || {
-                    app.open_find_add("")
-                }),
-                show_if(can_scan, move || {
-                    btn_busy_lbl(
-                        "btn",
-                        "Import folders",
-                        "Importing…",
-                        Box::new(move || importing.get()),
-                        Box::new(move || import(false)),
-                    )
-                }),
-            ],
+            btn_icon("btn primary", IconKind::Plus, 16, "Find & Add", move || {
+                app.open_find_add("")
+            }),
+            show_if(can_scan, move || {
+                btn_busy_lbl(
+                    "btn",
+                    "Import folders",
+                    "Importing…",
+                    Box::new(move || importing.get()),
+                    Box::new(move || import(false)),
+                )
+            }),
         )
     };
-    let heading = el(
+    let heading = crate::components::dom::el2(
         "workspace-heading",
-        vec![
-            h2_cls(
-                "workspace-title headline",
-                vec![dyn_v(move || {
-                    let count = total.get();
-                    if loading.get() || !error.get().is_empty() || count == 0 {
-                        return text(title);
-                    }
-                    let noun = match (kind, count) {
-                        ("tv", _) => "series",
-                        ("movie", 1) => "movie",
-                        ("movie", _) => "movies",
-                        (_, 1) => "title",
-                        _ => "titles",
-                    };
-                    let rest = items.with(|list| {
-                        frames::summary(
-                            list.iter()
-                                .filter(|it| item_matches_kind_filter(it, kind, "all")),
-                        )
-                    });
-                    vec![
-                        text_s(format!(
-                            "{} {noun}.",
-                            crate::views::overview::count(count as u64)
-                        )),
-                        span_t("quiet", format!(" {rest}")),
-                    ]
-                    .into_any()
-                })],
-            ),
-            show_if(move || total.get() != 0 && !disabled(), actions),
-        ],
+        h2_cls(
+            "workspace-title headline",
+            vec![dyn_v(move || {
+                let count = total.get();
+                if loading.get() || !error.get().is_empty() || count == 0 {
+                    return text(title);
+                }
+                let noun = match (kind, count) {
+                    ("tv", _) => "series",
+                    ("movie", 1) => "movie",
+                    ("movie", _) => "movies",
+                    (_, 1) => "title",
+                    _ => "titles",
+                };
+                let rest = items.with(|list| {
+                    frames::summary(
+                        list.iter()
+                            .filter(|it| item_matches_kind_filter(it, kind, "all")),
+                    )
+                });
+                vec![
+                    text_s(format!(
+                        "{} {noun}.",
+                        crate::views::overview::count(count as u64)
+                    )),
+                    span_t("quiet", format!(" {rest}")),
+                ]
+                .into_any()
+            })],
+        ),
+        show_if(move || total.get() != 0 && !disabled(), actions),
     );
 
     let tools = details_box(
@@ -1119,29 +1107,27 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
             show_if(
                 move || !disabled() && can_scan(),
                 move || {
-                    el(
+                    crate::components::dom::el4(
                         "toolbar-group",
-                        vec![
-                            btn_busy_lbl(
-                                "btn sm",
-                                "RSS Sync",
-                                "Syncing…",
-                                Box::new(move || rss_busy.get()),
-                                Box::new(move || fanout_media_post(true)),
-                            ),
-                            btn_busy_lbl(
-                                "btn sm",
-                                "Refresh Artwork",
-                                "Refreshing…",
-                                Box::new(move || meta_busy.get()),
-                                Box::new(move || fanout_media_post(false)),
-                            ),
-                            btn_busy("btn sm", "Discover Disk", importing, move || import(true)),
-                            span_t(
-                                "field-hint",
-                                "Discover Disk also syncs configured external catalogs.".into(),
-                            ),
-                        ],
+                        btn_busy_lbl(
+                            "btn sm",
+                            "RSS Sync",
+                            "Syncing…",
+                            Box::new(move || rss_busy.get()),
+                            Box::new(move || fanout_media_post(true)),
+                        ),
+                        btn_busy_lbl(
+                            "btn sm",
+                            "Refresh Artwork",
+                            "Refreshing…",
+                            Box::new(move || meta_busy.get()),
+                            Box::new(move || fanout_media_post(false)),
+                        ),
+                        btn_busy("btn sm", "Discover Disk", importing, move || import(true)),
+                        crate::components::dom::span_s(
+                            "field-hint",
+                            "Discover Disk also syncs configured external catalogs.",
+                        ),
                     )
                 },
             ),
@@ -1263,9 +1249,9 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
         ],
     )];
     if kind == "all" {
-        filters.push(el(
+        filters.push(crate::components::dom::el1(
             "chip-bar",
-            vec![dyn_v(move || {
+            dyn_v(move || {
                 let chips: Vec<AnyView> = available_kinds()
                     .into_iter()
                     .map(|k| {
@@ -1287,7 +1273,7 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
                     })
                     .collect();
                 chips.into_any()
-            })],
+            }),
         ));
     }
 
@@ -1296,39 +1282,57 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
         filters,
     );
     let notice = show_if(disabled, move || {
-        el(
+        crate::components::dom::el3(
             "card library-notice",
-            vec![
-                strong_t(
-                    match kind {
-                        "tv" => "Series management is off",
-                        "movie" => "Movie management is off",
-                        _ => "Media modules are off",
-                    }
-                    .into(),
-                ),
-                p_t(
-                    "workspace-description",
-                    "Enable the relevant media module to add and monitor titles.".into(),
-                ),
-                btn("btn primary", "Setup & modules", move || {
-                    app.navigate(Route::Settings(SettingsTab::Setup))
-                }),
-            ],
+            strong_t(
+                match kind {
+                    "tv" => "Series management is off",
+                    "movie" => "Movie management is off",
+                    _ => "Media modules are off",
+                }
+                .into(),
+            ),
+            crate::components::dom::p_s(
+                "workspace-description",
+                "Enable the relevant media module to add and monitor titles.",
+            ),
+            btn("btn primary", "Setup & modules", move || {
+                app.navigate(Route::Settings(SettingsTab::Setup))
+            }),
         )
     });
     let mut page_kids = vec![
         heading,
         notice,
         filters,
-        el(
+        crate::components::dom::el2(
             "library-filters",
-            vec![
-                tools,
-                show_if(move || total.get() != 0, move || quality.controls()),
-            ],
+            tools,
+            show_if(move || total.get() != 0, move || quality.controls()),
         ),
         quality.notice(app),
+        dyn_v(move || {
+            let dup_titles = quality.summaries.with(|map| {
+                map.values()
+                    .filter(|v| i_field(v, &["duplicate_count"]) > 0)
+                    .count()
+            });
+            if dup_titles == 0
+                || quality.copies.get() == "duplicates"
+                || quality.copies.get() == "savings"
+            {
+                return empty();
+            }
+            let noun = if dup_titles == 1 { "title" } else { "titles" };
+            crate::components::dom::el1(
+                "flex wrap",
+                btn_s(
+                    "btn sm",
+                    format!("{dup_titles} {noun} with duplicates · Clean up"),
+                    move || app.navigate(Route::Library(LibraryTab::Duplicates)),
+                ),
+            )
+        }),
         review.dialog(),
     ];
     let main_section = dyn_v(move || {
@@ -1350,7 +1354,7 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
                     String::new(),
                     false,
                     vec![
-                        strong_t("Couldn’t load the library".into()),
+                        crate::components::dom::strong_s("Couldn’t load the library"),
                         p_t("workspace-description", err),
                         btn("btn", "Retry", move || app.trigger_refresh()),
                     ],
@@ -1374,43 +1378,44 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
                         "status",
                         String::new(),
                         false,
-                        vec![strong_t("No titles match these filters".into()), clear()],
+                        vec![
+                            crate::components::dom::strong_s("No titles match these filters"),
+                            clear(),
+                        ],
                     );
                 }
                 if disabled() {
                     return empty();
                 }
-                return el(
+                return crate::components::dom::el4(
                     "card library-notice library-welcome",
-                    vec![
-                        icon(
-                            match kind {
-                                "tv" => IconKind::Tv,
-                                "movie" => IconKind::Movie,
-                                _ => IconKind::Library,
-                            },
-                            28,
-                        ),
-                        h3_t(
-                            "",
-                            match kind {
-                                "tv" => "Add your first series",
-                                "movie" => "Add your first movie",
-                                _ => "Add your first title",
-                            }
-                            .into(),
-                        ),
-                        p_t(
-                            "workspace-description",
-                            if can_scan() {
-                                "Search for a title or import media from your configured folders."
-                            } else {
-                                "Search for a title or enter the details manually."
-                            }
-                            .into(),
-                        ),
-                        actions(),
-                    ],
+                    icon(
+                        match kind {
+                            "tv" => IconKind::Tv,
+                            "movie" => IconKind::Movie,
+                            _ => IconKind::Library,
+                        },
+                        28,
+                    ),
+                    h3_t(
+                        "",
+                        match kind {
+                            "tv" => "Add your first series",
+                            "movie" => "Add your first movie",
+                            _ => "Add your first title",
+                        }
+                        .into(),
+                    ),
+                    p_t(
+                        "workspace-description",
+                        if can_scan() {
+                            "Search for a title or import media from your configured folders."
+                        } else {
+                            "Search for a title or enter the details manually."
+                        }
+                        .into(),
+                    ),
+                    actions(),
                 );
             }
             let count = list.len();
@@ -1434,29 +1439,22 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
                         let b_cell = if show {
                             library_bucket(app, &it)
                         } else {
-                            bucket_badge_view(app, s_field(&it, &["bucket_id"]))
-                                .unwrap_or_else(|| span_t("field-hint", "—".to_string()))
+                            bucket_badge_view(app, s_field(&it, &["bucket_id"])).unwrap_or_else(
+                                || crate::components::dom::span_s("field-hint", "—"),
+                            )
                         };
                         let tag_cell = tag_index.row_editor(app, &it);
                         tr_clickable(
                             vec![
                                 td_v(
                                     "",
-                                    el(
+                                    crate::components::dom::el4(
                                         "flex wrap",
-                                        vec![
-                                            library_title(
-                                                "library-table-title sensitive-text",
-                                                title,
-                                            ),
-                                            tag_cell,
-                                            play_button(app, &it),
-                                            verification::item_badge(
-                                                verification::flag(&it),
-                                                false,
-                                            )
+                                        library_title("library-table-title sensitive-text", title),
+                                        tag_cell,
+                                        play_button(app, &it),
+                                        verification::item_badge(verification::flag(&it), false)
                                             .unwrap_or_else(empty),
-                                        ],
                                     ),
                                 ),
                                 td_v("", span_t(k_cls, k_lbl.to_string())),
@@ -1531,7 +1529,7 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
             }
             let index =
                 sort.is_empty() && (alpha_btns.len() > 2 || !active_letter.get().is_empty());
-            let mut body = vec![el("", vec![main_view])];
+            let mut body = vec![crate::components::dom::el1("", main_view)];
             if index {
                 body.push(el_role(
                     "alpha-rail",
@@ -1543,21 +1541,17 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
             }
             let wall = el(if index { "alpha-wall" } else { "" }, body);
             if filters_active() {
-                el(
+                crate::components::dom::el2(
                     "stack",
-                    vec![
-                        el(
-                            "toolbar-group",
-                            vec![
-                                span_t(
-                                    "workspace-description",
-                                    crate::api::sbuf!(count, " of ", total.get(), " titles"),
-                                ),
-                                clear(),
-                            ],
+                    crate::components::dom::el2(
+                        "toolbar-group",
+                        span_t(
+                            "workspace-description",
+                            crate::api::sbuf!(count, " of ", total.get(), " titles"),
                         ),
-                        wall,
-                    ],
+                        clear(),
+                    ),
+                    wall,
                 )
             } else {
                 wall
@@ -1567,44 +1561,39 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
         let mass_bar = show_if(
             move || mass_edit.get() && !selected.get().is_empty(),
             move || {
-                el(
+                crate::components::dom::el2(
                     "mass-bar",
-                    vec![
-                        span_kids(
-                            "",
-                            vec![dyn_v(move || {
-                                strong_t(crate::api::fmt_suf(
-                                    &(selected.get().len()),
-                                    " item(s) selected",
-                                ))
-                            })],
+                    span_kids(
+                        "",
+                        vec![dyn_v(move || {
+                            strong_t(crate::api::fmt_suf(
+                                &(selected.get().len()),
+                                " item(s) selected",
+                            ))
+                        })],
+                    ),
+                    crate::components::dom::el2(
+                        "flex wrap",
+                        crate::components::show_tags::batch(
+                            app,
+                            selected,
+                            items,
+                            tag_index,
+                            batch_busy,
+                            batch_message,
                         ),
-                        el(
-                            "flex wrap",
-                            vec![
-                                crate::components::show_tags::batch(
-                                    app,
-                                    selected,
-                                    items,
-                                    tag_index,
-                                    batch_busy,
-                                    batch_message,
-                                ),
-                                btn("btn sm danger", "Delete Selected", move || {
-                                    if batch_busy.get_untracked() {
-                                        return;
-                                    }
-                                    let ids: Vec<String> =
-                                        selected.get_untracked().into_iter().collect();
-                                    let cnt = ids.len();
-                                    app.delete_target.set(Some(DeleteTarget {
-                                        ids,
-                                        label: crate::api::fmt_suf(&(cnt), " selected items"),
-                                    }));
-                                }),
-                            ],
-                        ),
-                    ],
+                        btn("btn sm danger", "Delete Selected", move || {
+                            if batch_busy.get_untracked() {
+                                return;
+                            }
+                            let ids: Vec<String> = selected.get_untracked().into_iter().collect();
+                            let cnt = ids.len();
+                            app.delete_target.set(Some(DeleteTarget {
+                                ids,
+                                label: crate::api::fmt_suf(&(cnt), " selected items"),
+                            }));
+                        }),
+                    ),
                 )
             },
         );
@@ -1864,12 +1853,12 @@ fn youtube_workspace(app: AppState) -> AnyView {
             return active_youtube_workspace(app);
         }
         if app.modules.with(Vec::is_empty) {
-            return el(
+            return crate::components::dom::el1(
                 "page-wrap",
-                vec![empty_state(
+                empty_state(
                     "Checking YouTube / Media Feeds status",
                     "Waiting for module status.",
-                )],
+                ),
             );
         }
         let msg = if app.module_status("media-feeds") == crate::state::ModuleStatus::NotCompiled {
@@ -1877,94 +1866,90 @@ fn youtube_workspace(app: AppState) -> AnyView {
         } else {
             "Enable media-feeds in Setup & Modules to manage channels, queues, and RSS feeds."
         };
-        el(
+        crate::components::dom::el1(
             "page-wrap",
-            vec![el(
+            crate::components::dom::el2(
                 "card guard-off",
-                vec![
-                    icon(IconKind::Youtube, 24),
-                    el(
-                        "stack",
-                        vec![
-                            h3_t("card-title", "YouTube / Media Feeds is disabled".into()),
-                            p_t("workspace-description", msg.into()),
-                            el(
-                                "flex wrap",
-                                vec![btn("btn sm primary", "Open module settings", move || {
-                                    app.navigate(Route::Settings(SettingsTab::Setup))
-                                })],
-                            ),
-                        ],
+                icon(IconKind::Youtube, 24),
+                crate::components::dom::el3(
+                    "stack",
+                    crate::components::dom::h3_s("card-title", "YouTube / Media Feeds is disabled"),
+                    p_t("workspace-description", msg.into()),
+                    crate::components::dom::el1(
+                        "flex wrap",
+                        btn("btn sm primary", "Open module settings", move || {
+                            app.navigate(Route::Settings(SettingsTab::Setup))
+                        }),
                     ),
-                ],
-            )],
+                ),
+            ),
         )
     })
 }
 
 fn active_youtube_workspace(app: AppState) -> AnyView {
-    let yt_status = RwSignal::new(Value::Null);
-    let channels = RwSignal::new(Vec::<Value>::new());
-    let videos = RwSignal::new(Vec::<Value>::new());
-    let playlists = RwSignal::new(Vec::<Value>::new());
-    let presets = RwSignal::new(Vec::<Value>::new());
-    let rss_feeds = RwSignal::new(Vec::<Value>::new());
-    let rss_items = RwSignal::new(Vec::<Value>::new());
-    let yt_loading = RwSignal::new(true);
-    let yt_err = RwSignal::new(String::new());
-    let yt_seq = RwSignal::new(0u64);
-    let rss_seq = RwSignal::new(0u64);
+    let yt_status = crate::components::dom::sig_null();
+    let channels = crate::components::dom::sig_vals();
+    let videos = crate::components::dom::sig_vals();
+    let playlists = crate::components::dom::sig_vals();
+    let presets = crate::components::dom::sig_vals();
+    let rss_feeds = crate::components::dom::sig_vals();
+    let rss_items = crate::components::dom::sig_vals();
+    let yt_loading = crate::components::dom::sig_bool(true);
+    let yt_err = crate::components::dom::sig_str("");
+    let yt_seq = crate::components::dom::sig_u64(0);
+    let rss_seq = crate::components::dom::sig_u64(0);
     let subtab = RwSignal::new("channels".to_string());
-    let show_connect = RwSignal::new(false);
-    let custom_oauth_open = RwSignal::new(false);
+    let show_connect = crate::components::dom::sig_bool(false);
+    let custom_oauth_open = crate::components::dom::sig_bool(false);
 
-    let grab_url = RwSignal::new(String::new());
-    let grab_quality = RwSignal::new(String::new());
-    let grab_busy = RwSignal::new(false);
-    let add_ch_in = RwSignal::new(String::new());
-    let add_ch_busy = RwSignal::new(false);
-    let poll_busy = RwSignal::new(false);
-    let queue_busy = RwSignal::new(false);
-    let poll_ch_busy = RwSignal::new(Option::<String>::None);
-    let toggle_ch_busy = RwSignal::new(Option::<String>::None);
+    let grab_url = crate::components::dom::sig_str("");
+    let grab_quality = crate::components::dom::sig_str("");
+    let grab_busy = crate::components::dom::sig_bool(false);
+    let add_ch_in = crate::components::dom::sig_str("");
+    let add_ch_busy = crate::components::dom::sig_bool(false);
+    let poll_busy = crate::components::dom::sig_bool(false);
+    let queue_busy = crate::components::dom::sig_bool(false);
+    let poll_ch_busy = crate::components::dom::sig_opt_str();
+    let toggle_ch_busy = crate::components::dom::sig_opt_str();
     let yt_banner = RwSignal::new(Option::<(String, String)>::None);
 
-    let takeout_text = RwSignal::new(String::new());
-    let takeout_file_lbl = RwSignal::new(String::new());
-    let takeout_busy = RwSignal::new(false);
+    let takeout_text = crate::components::dom::sig_str("");
+    let takeout_file_lbl = crate::components::dom::sig_str("");
+    let takeout_busy = crate::components::dom::sig_bool(false);
 
-    let cookies_text = RwSignal::new(String::new());
-    let cookies_file_lbl = RwSignal::new(String::new());
-    let cookies_busy = RwSignal::new(false);
-    let prev_cookies_cfg = RwSignal::new(false);
+    let cookies_text = crate::components::dom::sig_str("");
+    let cookies_file_lbl = crate::components::dom::sig_str("");
+    let cookies_busy = crate::components::dom::sig_bool(false);
+    let prev_cookies_cfg = crate::components::dom::sig_bool(false);
 
-    let ytdl_yaml_open = RwSignal::new(false);
-    let ytdl_yaml_txt = RwSignal::new(String::new());
-    let ytdl_cfg_txt = RwSignal::new(String::new());
-    let ytdl_file_lbl = RwSignal::new(String::new());
-    let ytdl_busy = RwSignal::new(false);
-    let ytdl_preview = RwSignal::new(Value::Null);
-    let ytdl_err = RwSignal::new(Option::<String>::None);
+    let ytdl_yaml_open = crate::components::dom::sig_bool(false);
+    let ytdl_yaml_txt = crate::components::dom::sig_str("");
+    let ytdl_cfg_txt = crate::components::dom::sig_str("");
+    let ytdl_file_lbl = crate::components::dom::sig_str("");
+    let ytdl_busy = crate::components::dom::sig_bool(false);
+    let ytdl_preview = crate::components::dom::sig_null();
+    let ytdl_err = crate::components::dom::sig_opt_str();
 
-    let oauth_cid = RwSignal::new(String::new());
-    let oauth_sec = RwSignal::new(String::new());
-    let oauth_json_lbl = RwSignal::new(String::new());
-    let oauth_cid_seeded = RwSignal::new(false);
-    let oauth_save_busy = RwSignal::new(false);
-    let oauth_sync_busy = RwSignal::new(false);
+    let oauth_cid = crate::components::dom::sig_str("");
+    let oauth_sec = crate::components::dom::sig_str("");
+    let oauth_json_lbl = crate::components::dom::sig_str("");
+    let oauth_cid_seeded = crate::components::dom::sig_bool(false);
+    let oauth_save_busy = crate::components::dom::sig_bool(false);
+    let oauth_sync_busy = crate::components::dom::sig_bool(false);
 
-    let web_oauth_busy = RwSignal::new(false);
-    let web_oauth_waiting = RwSignal::new(false);
-    let web_oauth_url = RwSignal::new(Option::<String>::None);
-    let web_oauth_gen = RwSignal::new(0u64);
+    let web_oauth_busy = crate::components::dom::sig_bool(false);
+    let web_oauth_waiting = crate::components::dom::sig_bool(false);
+    let web_oauth_url = crate::components::dom::sig_opt_str();
+    let web_oauth_gen = crate::components::dom::sig_u64(0);
     let oauth_handles = StoredValue::new_local(None::<OAuthPopupHandles>);
 
-    let device_box = RwSignal::new(Value::Null);
-    let device_start_busy = RwSignal::new(false);
+    let device_box = crate::components::dom::sig_null();
+    let device_start_busy = crate::components::dom::sig_bool(false);
     let device_remaining_secs = RwSignal::new(0i64);
-    let device_poll_status = RwSignal::new(String::new());
+    let device_poll_status = crate::components::dom::sig_str("");
     let device_poll_err = RwSignal::new(Option::<(String, String)>::None);
-    let device_poll_gen = RwSignal::new(0u64);
+    let device_poll_gen = crate::components::dom::sig_u64(0);
     let device_popup = StoredValue::new_local(None::<web_sys::Window>);
 
     on_cleanup(move || {
@@ -2105,264 +2090,255 @@ fn active_youtube_workspace(app: AppState) -> AnyView {
         });
     });
 
-    let toolbar = el(
+    let toolbar = crate::components::dom::el2(
         "toolbar",
-        vec![
-            el(
-                "toolbar-group",
-                vec![
-                    input_aria(
-                        "text",
-                        "input-sm w-270",
-                        "Quick Grab URL (YouTube / feed)...",
-                        "Quick Grab URL",
-                        grab_url,
-                        None,
-                    ),
-                    view! {
-                        <select
-                            class="input-sm"
-                            aria-label="Quick Grab quality"
-                            prop:value=move || grab_quality.get()
-                            on:change=move |ev| grab_quality.set(event_target_value(&ev))
-                        >
-                            <option value="">"Default Quality"</option>
-                            <option value="2160p">"2160p (4K)"</option>
-                            <option value="1080p">"1080p"</option>
-                            <option value="best">"Best Available"</option>
-                            <option value="audio">"Audio Only (M4A/MP3)"</option>
-                        </select>
-                    }
-                    .into_any(),
-                    btn_dyn(
-                        || "btn sm primary",
-                        move || grab_busy.get(),
-                        move || {
-                            if grab_busy.get() {
-                                "Grabbing...".to_string()
-                            } else {
-                                "Quick Grab".to_string()
-                            }
-                        },
-                        move || {
-                            if grab_busy.get_untracked() {
-                                return;
-                            }
-                            let u = grab_url.get_untracked().trim().to_string();
-                            let q = grab_quality.get_untracked();
-                            if u.is_empty() {
-                                app.toast("warn", "Enter a YouTube or media URL to grab.");
-                                return;
-                            }
-                            grab_busy.set(true);
-                            spawn_local(async move {
-                                let res = api_post(
-                                    "/api/v1/youtube/grab",
-                                    json!({ "url": u, "quality": q }),
-                                )
-                                .await;
-                                let _ = grab_busy.try_set(false);
-                                match res {
-                                    Ok(_) => {
-                                        let _ = grab_url.try_set(String::new());
-                                        app.toast("ok", "Queued Quick Grab");
-                                        app.trigger_refresh();
-                                    }
-                                    Err(e) => app.toast("danger", e.to_string()),
+        el(
+            "toolbar-group",
+            vec![
+                input_aria(
+                    "text",
+                    "input-sm w-270",
+                    "Quick Grab URL (YouTube / feed)...",
+                    "Quick Grab URL",
+                    grab_url,
+                    None,
+                ),
+                view! {
+                    <select
+                        class="input-sm"
+                        aria-label="Quick Grab quality"
+                        prop:value=move || grab_quality.get()
+                        on:change=move |ev| grab_quality.set(event_target_value(&ev))
+                    >
+                        <option value="">"Default Quality"</option>
+                        <option value="2160p">"2160p (4K)"</option>
+                        <option value="1080p">"1080p"</option>
+                        <option value="best">"Best Available"</option>
+                        <option value="audio">"Audio Only (M4A/MP3)"</option>
+                    </select>
+                }
+                .into_any(),
+                btn_dyn(
+                    || "btn sm primary",
+                    move || grab_busy.get(),
+                    move || {
+                        if grab_busy.get() {
+                            "Grabbing...".to_string()
+                        } else {
+                            "Quick Grab".to_string()
+                        }
+                    },
+                    move || {
+                        if grab_busy.get_untracked() {
+                            return;
+                        }
+                        let u = grab_url.get_untracked().trim().to_string();
+                        let q = grab_quality.get_untracked();
+                        if u.is_empty() {
+                            app.toast("warn", "Enter a YouTube or media URL to grab.");
+                            return;
+                        }
+                        grab_busy.set(true);
+                        spawn_local(async move {
+                            let res =
+                                api_post("/api/v1/youtube/grab", json!({ "url": u, "quality": q }))
+                                    .await;
+                            let _ = grab_busy.try_set(false);
+                            match res {
+                                Ok(_) => {
+                                    let _ = grab_url.try_set(String::new());
+                                    app.toast("ok", "Queued Quick Grab");
+                                    app.trigger_refresh();
                                 }
-                            });
-                        },
-                    ),
-                    btn_dyn(
-                        || "btn sm",
-                        move || poll_busy.get(),
-                        move || {
-                            if poll_busy.get() {
-                                "Polling...".to_string()
-                            } else {
-                                "Poll Enabled".to_string()
+                                Err(e) => app.toast("danger", e.to_string()),
                             }
-                        },
-                        move || {
-                            if poll_busy.get_untracked() {
-                                return;
-                            }
-                            poll_busy.set(true);
-                            spawn_local(async move {
-                                let res = api_post("/api/v1/youtube/poll", json!({})).await;
-                                let _ = poll_busy.try_set(false);
-                                match res {
-                                    Ok(v) => {
-                                        let polled = i_field(&v, &["channels_polled"]);
-                                        let queued = i_field(&v, &["videos_queued"]);
-                                        let errs = arr_field(&v, &["errors"]);
-                                        if polled == 0 && errs.is_empty() {
-                                            let msg = "No enabled channels to poll — add or enable a channel first".to_string();
-                                            app.toast("warn", msg.clone());
-                                            let _ =
-                                                yt_banner.try_set(Some(("warn".to_string(), msg)));
-                                        } else if errs.is_empty() {
-                                            let msg = crate::api::sbuf!(
-                                                "Polled ",
-                                                polled,
-                                                " channel(s) · ",
-                                                queued,
-                                                " new video(s) queued"
-                                            );
-                                            app.toast("ok", msg.clone());
-                                            let _ =
-                                                yt_banner.try_set(Some(("ok".to_string(), msg)));
-                                        } else {
-                                            let msg = crate::api::sbuf!(
-                                                "Polled ",
-                                                polled,
-                                                " channel(s) · ",
-                                                queued,
-                                                " queued · ",
-                                                errs.len(),
-                                                " error(s)"
-                                            );
-                                            app.toast("warn", msg.clone());
-                                            let _ =
-                                                yt_banner.try_set(Some(("warn".to_string(), msg)));
-                                        }
-                                        app.trigger_refresh();
+                        });
+                    },
+                ),
+                btn_dyn(
+                    || "btn sm",
+                    move || poll_busy.get(),
+                    move || {
+                        if poll_busy.get() {
+                            "Polling...".to_string()
+                        } else {
+                            "Poll Enabled".to_string()
+                        }
+                    },
+                    move || {
+                        if poll_busy.get_untracked() {
+                            return;
+                        }
+                        poll_busy.set(true);
+                        spawn_local(async move {
+                            let res = api_post("/api/v1/youtube/poll", json!({})).await;
+                            let _ = poll_busy.try_set(false);
+                            match res {
+                                Ok(v) => {
+                                    let polled = i_field(&v, &["channels_polled"]);
+                                    let queued = i_field(&v, &["videos_queued"]);
+                                    let errs = arr_field(&v, &["errors"]);
+                                    if polled == 0 && errs.is_empty() {
+                                        let msg = "No enabled channels to poll — add or enable a channel first".to_string();
+                                        app.toast("warn", msg.clone());
+                                        let _ = yt_banner.try_set(Some(("warn".to_string(), msg)));
+                                    } else if errs.is_empty() {
+                                        let msg = crate::api::sbuf!(
+                                            "Polled ",
+                                            polled,
+                                            " channel(s) · ",
+                                            queued,
+                                            " new video(s) queued"
+                                        );
+                                        app.toast("ok", msg.clone());
+                                        let _ = yt_banner.try_set(Some(("ok".to_string(), msg)));
+                                    } else {
+                                        let msg = crate::api::sbuf!(
+                                            "Polled ",
+                                            polled,
+                                            " channel(s) · ",
+                                            queued,
+                                            " queued · ",
+                                            errs.len(),
+                                            " error(s)"
+                                        );
+                                        app.toast("warn", msg.clone());
+                                        let _ = yt_banner.try_set(Some(("warn".to_string(), msg)));
                                     }
-                                    Err(e) => {
-                                        let msg = e.to_string();
-                                        app.toast("danger", msg.clone());
-                                        let _ =
-                                            yt_banner.try_set(Some(("danger".to_string(), msg)));
-                                    }
+                                    app.trigger_refresh();
                                 }
-                            });
-                        },
-                    ),
-                    btn_dyn(
-                        || "btn sm",
-                        move || queue_busy.get(),
-                        move || {
-                            if queue_busy.get() {
-                                "Running Queue...".to_string()
-                            } else {
-                                "Run Queue".to_string()
+                                Err(e) => {
+                                    let msg = e.to_string();
+                                    app.toast("danger", msg.clone());
+                                    let _ = yt_banner.try_set(Some(("danger".to_string(), msg)));
+                                }
                             }
-                        },
-                        move || {
-                            if queue_busy.get_untracked() {
-                                return;
-                            }
-                            queue_busy.set(true);
-                            spawn_local(async move {
-                                let res = api_post("/api/v1/youtube/queue/run", json!({})).await;
-                                let _ = queue_busy.try_set(false);
-                                match res {
-                                    Ok(v) => {
-                                        let processed = i_field(&v, &["processed"]);
-                                        let succeeded = i_field(&v, &["succeeded"]);
-                                        let skipped = i_field(&v, &["skipped"]);
-                                        let failed = i_field(&v, &["failed"]);
-                                        let (tone, msg) = if processed == 0 {
-                                            (
+                        });
+                    },
+                ),
+                btn_dyn(
+                    || "btn sm",
+                    move || queue_busy.get(),
+                    move || {
+                        if queue_busy.get() {
+                            "Running Queue...".to_string()
+                        } else {
+                            "Run Queue".to_string()
+                        }
+                    },
+                    move || {
+                        if queue_busy.get_untracked() {
+                            return;
+                        }
+                        queue_busy.set(true);
+                        spawn_local(async move {
+                            let res = api_post("/api/v1/youtube/queue/run", json!({})).await;
+                            let _ = queue_busy.try_set(false);
+                            match res {
+                                Ok(v) => {
+                                    let processed = i_field(&v, &["processed"]);
+                                    let succeeded = i_field(&v, &["succeeded"]);
+                                    let skipped = i_field(&v, &["skipped"]);
+                                    let failed = i_field(&v, &["failed"]);
+                                    let (tone, msg) = if processed == 0 {
+                                        (
                                                 "info",
                                                 "Download queue is empty — no queued videos to process.".to_string(),
                                             )
-                                        } else if failed > 0 {
-                                            (
-                                                "warn",
-                                                crate::api::sbuf!(
-                                                    "Queue run: ",
-                                                    processed,
-                                                    " processed (",
-                                                    succeeded,
-                                                    " downloaded, ",
-                                                    skipped,
-                                                    " skipped, ",
-                                                    failed,
-                                                    " failed)"
-                                                ),
-                                            )
-                                        } else {
-                                            (
-                                                "ok",
-                                                crate::api::sbuf!(
-                                                    "Queue run complete: ",
-                                                    succeeded,
-                                                    " downloaded, ",
-                                                    skipped,
-                                                    " skipped"
-                                                ),
-                                            )
-                                        };
-                                        app.toast(tone, msg.clone());
-                                        let _ = yt_banner.try_set(Some((tone.to_string(), msg)));
-                                        app.trigger_refresh();
-                                    }
-                                    Err(e) => {
-                                        let msg = e.to_string();
-                                        app.toast("danger", msg.clone());
-                                        let _ =
-                                            yt_banner.try_set(Some(("danger".to_string(), msg)));
-                                    }
+                                    } else if failed > 0 {
+                                        (
+                                            "warn",
+                                            crate::api::sbuf!(
+                                                "Queue run: ",
+                                                processed,
+                                                " processed (",
+                                                succeeded,
+                                                " downloaded, ",
+                                                skipped,
+                                                " skipped, ",
+                                                failed,
+                                                " failed)"
+                                            ),
+                                        )
+                                    } else {
+                                        (
+                                            "ok",
+                                            crate::api::sbuf!(
+                                                "Queue run complete: ",
+                                                succeeded,
+                                                " downloaded, ",
+                                                skipped,
+                                                " skipped"
+                                            ),
+                                        )
+                                    };
+                                    app.toast(tone, msg.clone());
+                                    let _ = yt_banner.try_set(Some((tone.to_string(), msg)));
+                                    app.trigger_refresh();
                                 }
-                            });
-                        },
-                    ),
-                    btn_dyn(
-                        move || {
-                            if show_connect.get() {
-                                "btn sm primary"
-                            } else {
-                                "btn sm"
+                                Err(e) => {
+                                    let msg = e.to_string();
+                                    app.toast("danger", msg.clone());
+                                    let _ = yt_banner.try_set(Some(("danger".to_string(), msg)));
+                                }
                             }
-                        },
-                        || false,
-                        move || {
-                            if show_connect.get() {
-                                "Hide Options".to_string()
-                            } else {
-                                "More Options".to_string()
-                            }
-                        },
-                        move || show_connect.update(|v| *v = !*v),
+                        });
+                    },
+                ),
+                btn_dyn(
+                    move || {
+                        if show_connect.get() {
+                            "btn sm primary"
+                        } else {
+                            "btn sm"
+                        }
+                    },
+                    || false,
+                    move || {
+                        if show_connect.get() {
+                            "Hide Options".to_string()
+                        } else {
+                            "More Options".to_string()
+                        }
+                    },
+                    move || show_connect.update(|v| *v = !*v),
+                ),
+                btn("btn sm", "Import ytdl-sub YAML", move || {
+                    ytdl_err.set(None);
+                    ytdl_preview.set(Value::Null);
+                    ytdl_yaml_open.set(true);
+                }),
+            ],
+        ),
+        crate::components::dom::el1(
+            "toolbar-group",
+            dyn_v(move || {
+                let st = yt_status.get();
+                let eng = st.get("engine").cloned().unwrap_or(Value::Null);
+                let dl_ready = b_field(
+                    &eng.get("downloader").cloned().unwrap_or(Value::Null),
+                    &["ready"],
+                ) || b_field(&st, &["ready"]);
+                let mx_ready = b_field(
+                    &eng.get("muxer").cloned().unwrap_or(Value::Null),
+                    &["ready"],
+                ) || b_field(&st, &["ready"]);
+                let has_err =
+                    !s_field(&st, &["error"]).is_empty() || !s_field(&eng, &["error"]).is_empty();
+                let fallback_tone = if has_err { "warn" } else { "info" };
+                vec![
+                    crate::components::dom::badge_s(
+                        if dl_ready { "ok" } else { fallback_tone },
+                        "Stream Engine: Built-in",
                     ),
-                    btn("btn sm", "Import ytdl-sub YAML", move || {
-                        ytdl_err.set(None);
-                        ytdl_preview.set(Value::Null);
-                        ytdl_yaml_open.set(true);
-                    }),
-                ],
-            ),
-            el(
-                "toolbar-group",
-                vec![dyn_v(move || {
-                    let st = yt_status.get();
-                    let eng = st.get("engine").cloned().unwrap_or(Value::Null);
-                    let dl_ready = b_field(
-                        &eng.get("downloader").cloned().unwrap_or(Value::Null),
-                        &["ready"],
-                    ) || b_field(&st, &["ready"]);
-                    let mx_ready = b_field(
-                        &eng.get("muxer").cloned().unwrap_or(Value::Null),
-                        &["ready"],
-                    ) || b_field(&st, &["ready"]);
-                    let has_err = !s_field(&st, &["error"]).is_empty()
-                        || !s_field(&eng, &["error"]).is_empty();
-                    let fallback_tone = if has_err { "warn" } else { "info" };
-                    vec![
-                        status_badge(
-                            if dl_ready { "ok" } else { fallback_tone },
-                            "Stream Engine: Built-in".to_string(),
-                        ),
-                        status_badge(
-                            if mx_ready { "ok" } else { fallback_tone },
-                            "MP4 Remuxer: Built-in".to_string(),
-                        ),
-                    ]
-                    .into_any()
-                })],
-            ),
-        ],
+                    crate::components::dom::badge_s(
+                        if mx_ready { "ok" } else { fallback_tone },
+                        "MP4 Remuxer: Built-in",
+                    ),
+                ]
+                .into_any()
+            }),
+        ),
     );
 
     let kpis = dyn_v(move || {
@@ -2411,30 +2387,28 @@ fn active_youtube_workspace(app: AppState) -> AnyView {
                     .filter(|v| s_field(v, &["status"]) == "failed")
                     .count() as i64,
             );
-        el(
+        crate::components::dom::el4(
             "kpi-grid",
-            vec![
-                kpi_card("Download & Remux Engine", "Built-in".to_string(), summary),
-                kpi_card(
-                    "Subscribed Channels",
-                    crate::api::sbuf!(ch_enabled, " active / ", ch_total, " total"),
-                    if ch_enabled == 0 && ch_total > 0 {
-                        "Enable channels below to auto-poll".to_string()
-                    } else {
-                        "Auto-mirror enabled channels".to_string()
-                    },
-                ),
-                kpi_card(
-                    "Queued & Active Downloads",
-                    queued.to_string(),
-                    crate::api::fmt_suf(&(vid_total), " total tracked videos"),
-                ),
-                kpi_card(
-                    "Failed Downloads",
-                    failed.to_string(),
-                    "Retry or inspect cookies".to_string(),
-                ),
-            ],
+            kpi_card("Download & Remux Engine", "Built-in".to_string(), summary),
+            kpi_card(
+                "Subscribed Channels",
+                crate::api::sbuf!(ch_enabled, " active / ", ch_total, " total"),
+                if ch_enabled == 0 && ch_total > 0 {
+                    "Enable channels below to auto-poll".to_string()
+                } else {
+                    "Auto-mirror enabled channels".to_string()
+                },
+            ),
+            kpi_card(
+                "Queued & Active Downloads",
+                queued.to_string(),
+                crate::api::fmt_suf(&(vid_total), " total tracked videos"),
+            ),
+            kpi_card(
+                "Failed Downloads",
+                failed.to_string(),
+                "Retry or inspect cookies".to_string(),
+            ),
         )
     });
 
@@ -2886,39 +2860,18 @@ fn active_youtube_workspace(app: AppState) -> AnyView {
                     };
                     let label_del = label.clone();
                     let handle_del = handle.clone();
-                    let mut meta_kids = vec![el(
-                        "flex wrap ai-c g-8",
-                        vec![
-                            icon(IconKind::Youtube, 16),
-                            strong_cls("sensitive-text", label),
-                            status_badge(tone, status_str),
-                            if handle.is_empty() {
+                    let mut meta_kids = vec![crate::components::dom::el4("flex wrap ai-c g-8", icon(IconKind::Youtube, 16), strong_cls("sensitive-text", label), status_badge(tone, status_str), if handle.is_empty() {
                                 empty()
                             } else {
                                 span_t("field-hint sensitive-text", handle)
-                            },
-                        ],
-                    )];
+                            })];
                     if !last_sync.is_empty() {
-                        meta_kids.push(el(
-                            "flex g-6 ai-c",
-                            vec![
-                                span_t("field-hint", "Last synced:".to_string()),
-                                time_cell_view(&last_sync),
-                            ],
-                        ));
+                        meta_kids.push(crate::components::dom::el2("flex g-6 ai-c", crate::components::dom::span_s("field-hint", "Last synced:"), time_cell_view(&last_sync)));
                     }
                     if !last_err.is_empty() {
                         meta_kids.push(div_t("banner warn sensitive-text", last_err));
                     }
-                    el(
-                        "card yt-hero",
-                        vec![
-                            el("yt-hero-copy stack", meta_kids),
-                            el(
-                                "flex wrap g-8",
-                                vec![
-                                    btn_dyn(
+                    crate::components::dom::el2("card yt-hero", el("yt-hero-copy stack", meta_kids), crate::components::dom::el3("flex wrap g-8", btn_dyn(
                                         || "btn sm primary",
                                         move || oauth_sync_busy.get(),
                                         move || {
@@ -2931,11 +2884,9 @@ fn active_youtube_workspace(app: AppState) -> AnyView {
                                         move || {
                                             sync_youtube_oauth_subs(app, oauth_sync_busy, yt_banner)
                                         },
-                                    ),
-                                    btn("btn sm", "More options", move || {
+                                    ), btn("btn sm", "More options", move || {
                                         show_connect.update(|v| *v = !*v);
-                                    }),
-                                    btn("btn sm danger", "Disconnect", move || {
+                                    }), btn("btn sm danger", "Disconnect", move || {
                                         let sub = if handle_del.is_empty() {
                                             label_del.clone()
                                         } else {
@@ -2952,11 +2903,7 @@ fn active_youtube_workspace(app: AppState) -> AnyView {
                                             payload: json!({ "account_id": aid.clone() }),
                                             on_done_msg: "Disconnected Google account".into(),
                                         }));
-                                    }),
-                                ],
-                            ),
-                        ],
-                    )
+                                    })))
                 })
                 .collect();
             return el("stack", cards);
@@ -2968,23 +2915,7 @@ fn active_youtube_workspace(app: AppState) -> AnyView {
 
         let busy_now = move || device_start_busy.get() || web_oauth_busy.get();
 
-        el(
-            "card yt-hero",
-            vec![
-                el(
-                    "yt-hero-copy",
-                    vec![
-                        div_t("card-title", "Connect YouTube Account".to_string()),
-                        div_t(
-                            "field-hint",
-                            "1-click Google sign-in — opens Google's approval screen with your code pre-filled and auto-syncs your subscriptions.".to_string(),
-                        ),
-                    ],
-                ),
-                el(
-                    "flex wrap ai-c g-8",
-                    vec![
-                        btn_icon_dis(
+        crate::components::dom::el2("card yt-hero", crate::components::dom::el2("yt-hero-copy", crate::components::dom::div_s("card-title", "Connect YouTube Account"), crate::components::dom::div_s("field-hint", "1-click Google sign-in — opens Google's approval screen with your code pre-filled and auto-syncs your subscriptions.")), crate::components::dom::el2("flex wrap ai-c g-8", btn_icon_dis(
                             "btn primary yt-hero-cta",
                             IconKind::Youtube,
                             16,
@@ -2997,14 +2928,9 @@ fn active_youtube_workspace(app: AppState) -> AnyView {
                             }),
                             Box::new(busy_now),
                             Box::new(trigger_one_click_signin),
-                        ),
-                        btn("btn sm ghost", "More options", move || {
+                        ), btn("btn sm ghost", "More options", move || {
                             show_connect.update(|v| *v = !*v);
-                        }),
-                    ],
-                ),
-            ],
-        )
+                        })))
     });
 
     let active_approval_card = dyn_v(move || {
@@ -3037,60 +2963,39 @@ fn active_youtube_workspace(app: AppState) -> AnyView {
                         false,
                         vec![
                             span_t("mw-0 f-1", msg),
-                            el(
+                            crate::components::dom::el2(
                                 "flex wrap g-8",
-                                vec![
-                                    if show_test_users {
-                                        ext_link(
-                                            "btn xs",
-                                            test_users_url.clone(),
-                                            "Add Test User ↗",
-                                        )
-                                    } else {
-                                        empty()
-                                    },
-                                    if show_retry {
-                                        btn("btn xs primary", "Start New Code", move || {
-                                            let popup = open_google_popup_sync();
-                                            launch_device_flow(popup);
-                                        })
-                                    } else {
-                                        empty()
-                                    },
-                                ],
+                                if show_test_users {
+                                    ext_link("btn xs", test_users_url.clone(), "Add Test User ↗")
+                                } else {
+                                    empty()
+                                },
+                                if show_retry {
+                                    btn("btn xs primary", "Start New Code", move || {
+                                        let popup = open_google_popup_sync();
+                                        launch_device_flow(popup);
+                                    })
+                                } else {
+                                    empty()
+                                },
                             ),
                         ],
                     )
                 })
                 .unwrap_or_else(empty);
 
-            return el(
-                "card stack",
-                vec![el(
-                    "row g-12",
-                    vec![
-                        qr_view.unwrap_or_else(empty),
-                        el(
+            return crate::components::dom::el1("card stack", crate::components::dom::el2("row g-12", qr_view.unwrap_or_else(empty), el(
                             "mw-0 f-1 stack",
                             vec![
-                                div_t("card-title", "Approve in Google".to_string()),
-                                div_t(
-                                    "field-hint",
-                                    "Click below (code is already pre-filled) or scan the QR code on your phone, then click Allow.".to_string(),
-                                ),
-                                el(
-                                    "flex wrap ai-c g-8",
-                                    vec![
-                                        span_t("yt-code-pill", code),
-                                        btn("btn sm", "Copy Code", move || {
+                                crate::components::dom::div_s("card-title", "Approve in Google"),
+                                crate::components::dom::div_s("field-hint", "Click below (code is already pre-filled) or scan the QR code on your phone, then click Allow."),
+                                crate::components::dom::el2("flex wrap ai-c g-8", span_t("yt-code-pill", code), btn("btn sm", "Copy Code", move || {
                                             copy_to_clipboard(
                                                 app,
                                                 code_copy.clone(),
                                                 "Device code copied",
                                             );
-                                        }),
-                                    ],
-                                ),
+                                        })),
                                 el_role(
                                     "field-hint",
                                     "status",
@@ -3099,10 +3004,7 @@ fn active_youtube_workspace(app: AppState) -> AnyView {
                                     vec![text_s(status_txt)],
                                 ),
                                 err_view,
-                                el(
-                                    "flex wrap g-8",
-                                    vec![
-                                        approval_url
+                                crate::components::dom::el2("flex wrap g-8", approval_url
                                             .map(|u| {
                                                 ext_link(
                                                     "btn primary yt-hero-cta",
@@ -3110,21 +3012,15 @@ fn active_youtube_workspace(app: AppState) -> AnyView {
                                                     "Open Google Approval →",
                                                 )
                                             })
-                                            .unwrap_or_else(empty),
-                                        btn("btn sm ghost", "Cancel", move || {
+                                            .unwrap_or_else(empty), btn("btn sm ghost", "Cancel", move || {
                                             device_poll_gen.update(|g| *g += 1);
                                             close_oauth_popup(device_popup);
                                             device_box.set(Value::Null);
                                             device_poll_status.set(String::new());
                                             device_poll_err.set(None);
-                                        }),
-                                    ],
-                                ),
+                                        })),
                             ],
-                        ),
-                    ],
-                )],
-            );
+                        )));
         }
 
         if web_oauth_waiting.get() {
@@ -3137,23 +3033,21 @@ fn active_youtube_workspace(app: AppState) -> AnyView {
                 String::new(),
                 false,
                 vec![
-                    span_t(
+                    crate::components::dom::span_s(
                         "",
-                        "Waiting for Google Sign-In in popup window...".to_string(),
+                        "Waiting for Google Sign-In in popup window...",
                     ),
-                    el(
+                    crate::components::dom::el2(
                         "flex wrap g-8",
-                        vec![
-                            url_opt
-                                .map(|u| ext_link("btn sm primary", u, "Open Google Sign-In →"))
-                                .unwrap_or_else(empty),
-                            btn("btn sm ghost", "Cancel", move || {
-                                web_oauth_gen.update(|g| *g += 1);
-                                web_oauth_waiting.set(false);
-                                web_oauth_url.set(None);
-                                teardown_oauth_listeners(oauth_handles);
-                            }),
-                        ],
+                        url_opt
+                            .map(|u| ext_link("btn sm primary", u, "Open Google Sign-In →"))
+                            .unwrap_or_else(empty),
+                        btn("btn sm ghost", "Cancel", move || {
+                            web_oauth_gen.update(|g| *g += 1);
+                            web_oauth_waiting.set(false);
+                            web_oauth_url.set(None);
+                            teardown_oauth_listeners(oauth_handles);
+                        }),
                     ),
                 ],
             );
@@ -3221,50 +3115,20 @@ fn active_youtube_workspace(app: AppState) -> AnyView {
                 let custom_oauth_body = el(
                     "stack mt-10",
                     vec![
-                        div_t(
-                            "field-hint",
-                            "Not needed for normal use — Monarr's built-in 1-click sign-in works out of the box. Use this only if you want to supply your own Google Cloud OAuth credentials.".to_string(),
-                        ),
-                        el(
-                            "flex wrap g-6",
-                            vec![
-                                ext_link("btn xs ghost", enable_api_url, "Enable YouTube API ↗"),
-                                ext_link("btn xs ghost", create_client_url, "Create OAuth Client ↗"),
-                                ext_link("btn xs ghost", test_users_url, "Test Users ↗"),
-                            ],
-                        ),
+                        crate::components::dom::div_s("field-hint", "Not needed for normal use — Monarr's built-in 1-click sign-in works out of the box. Use this only if you want to supply your own Google Cloud OAuth credentials."),
+                        crate::components::dom::el3("flex wrap g-6", ext_link("btn xs ghost", enable_api_url, "Enable YouTube API ↗"), ext_link("btn xs ghost", create_client_url, "Create OAuth Client ↗"), ext_link("btn xs ghost", test_users_url, "Test Users ↗")),
                         if browser_oauth_ok {
-                            el(
-                                "subbox row",
-                                vec![
-                                    el(
-                                        "mw-0 f-1",
-                                        vec![
-                                            div_t(
-                                                "field-label",
-                                                "Authorized Redirect URI (Web Application client only)".to_string(),
-                                            ),
-                                            div_t("mono trunc fs-12 sensitive-text", redir_disp),
-                                        ],
-                                    ),
-                                    btn("btn xs", "Copy URI", move || {
+                            crate::components::dom::el2("subbox row", crate::components::dom::el2("mw-0 f-1", crate::components::dom::div_s("field-label", "Authorized Redirect URI (Web Application client only)"), div_t("mono trunc fs-12 sensitive-text", redir_disp)), btn("btn xs", "Copy URI", move || {
                                         copy_to_clipboard(
                                             app,
                                             redir_copy.clone(),
                                             "Redirect URI copied",
                                         );
-                                    }),
-                                ],
-                            )
+                                    }))
                         } else {
                             empty()
                         },
-                        el(
-                            "file-drop-row subbox",
-                            vec![el(
-                                "row g-8",
-                                vec![
-                                    file_input(
+                        crate::components::dom::el1("file-drop-row subbox", crate::components::dom::el2("row g-8", file_input(
                                         ".json,application/json",
                                         Box::new(|| false),
                                         Box::new(move |input, file| {
@@ -3300,8 +3164,7 @@ fn active_youtube_workspace(app: AppState) -> AnyView {
                                             }
                                             input.set_value("");
                                         }),
-                                    ),
-                                    span_dyn(
+                                    ), span_dyn(
                                         "field-hint",
                                         Box::new(move || {
                                             let lbl = oauth_json_lbl.get();
@@ -3311,22 +3174,15 @@ fn active_youtube_workspace(app: AppState) -> AnyView {
                                                 crate::api::fmt_pre("Imported: ", &(lbl))
                                             }
                                         }),
-                                    ),
-                                ],
-                            )],
-                        ),
-                        el(
-                            "two-col",
-                            vec![
-                                input_aria(
+                                    ))),
+                        crate::components::dom::el2("two-col", input_aria(
                                     "text",
                                     "sensitive-text",
                                     "Google OAuth Client ID",
                                     "Google OAuth Client ID",
                                     oauth_cid,
                                     None,
-                                ),
-                                input_aria(
+                                ), input_aria(
                                     "password",
                                     "",
                                     if sec_configured {
@@ -3337,12 +3193,8 @@ fn active_youtube_workspace(app: AppState) -> AnyView {
                                     "Google OAuth Client Secret",
                                     oauth_sec,
                                     None,
-                                ),
-                            ],
-                        ),
-                        el(
-                            "flex wrap g-8",
-                            vec![btn_dyn(
+                                )),
+                        crate::components::dom::el1("flex wrap g-8", btn_dyn(
                                 || "btn sm primary",
                                 move || oauth_save_busy.get(),
                                 move || {
@@ -3384,8 +3236,7 @@ fn active_youtube_workspace(app: AppState) -> AnyView {
                                         }
                                     });
                                 },
-                            )],
-                        ),
+                            )),
                     ],
                 );
                 let custom_oauth_details = view! {
@@ -3408,33 +3259,13 @@ fn active_youtube_workspace(app: AppState) -> AnyView {
                 }
                 .into_any();
 
-                let takeout_box = el(
-                    "subbox stack",
-                    vec![
-                        el(
-                            "row",
-                            vec![
-                                el(
-                                    "",
-                                    vec![
-                                        strong_t("Import via Google Takeout".to_string()),
-                                        div_t(
-                                            "field-hint",
-                                            "Export your YouTube subscriptions CSV/OPML from Google Takeout and drop it here.".to_string(),
-                                        ),
-                                    ],
-                                ),
-                                ext_link("btn sm", takeout_url, "Open Google Takeout ↗"),
-                            ],
-                        ),
-                        file_upload_row(
+                let takeout_box = crate::components::dom::el4("subbox stack", crate::components::dom::el2("row", crate::components::dom::el2("", crate::components::dom::strong_s("Import via Google Takeout"), crate::components::dom::div_s("field-hint", "Export your YouTube subscriptions CSV/OPML from Google Takeout and drop it here.")), ext_link("btn sm", takeout_url, "Open Google Takeout ↗")), file_upload_row(
                             app,
                             ".csv,.opml,.xml",
                             "Upload subscriptions.csv / .opml (<= 2 MiB) or paste below",
                             takeout_text,
                             takeout_file_lbl,
-                        ),
-                        view! {
+                        ), view! {
                             <textarea
                                 rows="3"
                                 class="mono sensitive-text"
@@ -3444,10 +3275,7 @@ fn active_youtube_workspace(app: AppState) -> AnyView {
                                 on:input=move |ev| takeout_text.set(event_target_value(&ev))
                             ></textarea>
                         }
-                        .into_any(),
-                        el(
-                            "flex wrap",
-                            vec![btn_dyn(
+                        .into_any(), crate::components::dom::el1("flex wrap", btn_dyn(
                                 || "btn primary sm",
                                 move || takeout_busy.get(),
                                 move || {
@@ -3490,19 +3318,13 @@ fn active_youtube_workspace(app: AppState) -> AnyView {
                                         }
                                     });
                                 },
-                            )],
-                        ),
-                    ],
-                );
+                            )));
 
                 let cookies_box = el(
                     "subbox stack",
                     vec![
-                        strong_t("Cookies.txt (age-restricted & members-only videos)".to_string()),
-                        div_t(
-                            "field-hint",
-                            "Optional. Standard public channels and RSS feeds work without cookies.".to_string(),
-                        ),
+                        crate::components::dom::strong_s("Cookies.txt (age-restricted & members-only videos)"),
+                        crate::components::dom::div_s("field-hint", "Optional. Standard public channels and RSS feeds work without cookies."),
                         file_upload_row(
                             app,
                             ".txt",
@@ -3521,10 +3343,7 @@ fn active_youtube_workspace(app: AppState) -> AnyView {
                             ></textarea>
                         }
                         .into_any(),
-                        el(
-                            "flex wrap g-8",
-                            vec![
-                                btn_dyn(
+                        crate::components::dom::el3("flex wrap g-8", btn_dyn(
                                     || "btn sm",
                                     move || cookies_busy.get(),
                                     move || {
@@ -3560,8 +3379,7 @@ fn active_youtube_workspace(app: AppState) -> AnyView {
                                             }
                                         });
                                     },
-                                ),
-                                btn_dyn(
+                                ), btn_dyn(
                                     || "btn primary sm",
                                     move || cookies_busy.get(),
                                     move || {
@@ -3604,8 +3422,7 @@ fn active_youtube_workspace(app: AppState) -> AnyView {
                                             }
                                         });
                                     },
-                                ),
-                                if cookies_configured {
+                                ), if cookies_configured {
                                     btn_dyn(
                                         || "btn sm danger",
                                         move || cookies_busy.get(),
@@ -3626,127 +3443,113 @@ fn active_youtube_workspace(app: AppState) -> AnyView {
                                     )
                                 } else {
                                     empty()
-                                },
-                            ],
-                        ),
+                                }),
                     ],
                 );
 
-                el(
-                    "card stack",
-                    vec![
-                        card_head(
+                crate::components::dom::el4("card stack", card_head(
                             "More Options / Advanced",
                             "Alternative import via Google Takeout, optional Cookies.txt for members-only videos, or custom OAuth credentials.",
                             vec![btn("btn sm", "Hide", move || show_connect.set(false))],
-                        ),
-                        takeout_box,
-                        cookies_box,
-                        custom_oauth_details,
-                    ],
-                )
+                        ), takeout_box, cookies_box, custom_oauth_details)
             })
         },
     );
 
-    let subtab_bar = el(
+    let subtab_bar = crate::components::dom::el2(
         "row",
-        vec![
-            segmented(
-                vec![
-                    ("channels", "Channels"),
-                    ("playlists", "Playlists"),
-                    ("videos", "Download Queue"),
-                    ("presets", "Presets"),
-                    ("rss", "Podcasts / RSS"),
-                ],
-                subtab,
+        segmented(
+            vec![
+                ("channels", "Channels"),
+                ("playlists", "Playlists"),
+                ("videos", "Download Queue"),
+                ("presets", "Presets"),
+                ("rss", "Podcasts / RSS"),
+            ],
+            subtab,
+        ),
+        crate::components::dom::el3(
+            "flex wrap g-6",
+            btn_icon(
+                "btn sm primary",
+                IconKind::Plus,
+                14,
+                "Find & Add",
+                move || {
+                    app.open_find_add("");
+                },
             ),
-            el(
-                "flex wrap g-6",
-                vec![
-                    btn_icon(
-                        "btn sm primary",
-                        IconKind::Plus,
-                        14,
-                        "Find & Add",
-                        move || {
-                            app.open_find_add("");
-                        },
-                    ),
-                    input_aria(
-                        "text",
-                        "input-sm sensitive-text",
-                        "Channel @handle or URL",
-                        "YouTube channel handle or URL",
-                        add_ch_in,
-                        None,
-                    ),
-                    btn_dyn(
-                        || "btn sm",
-                        move || add_ch_busy.get(),
-                        move || {
-                            if add_ch_busy.get() {
-                                "Adding...".to_string()
-                            } else {
-                                "Add channel feed".to_string()
-                            }
-                        },
-                        move || {
-                            if add_ch_busy.get_untracked() {
-                                return;
-                            }
-                            let c = add_ch_in.get_untracked().trim().to_string();
-                            if c.is_empty() {
-                                app.toast("warn", "Enter a channel @handle, URL, or UC... ID.");
-                                return;
-                            }
-                            add_ch_busy.set(true);
-                            let cur_b = app.active_bucket.get_untracked();
-                            let mut payload = json!({ "input": c, "download_enabled": true });
-                            if !cur_b.trim().is_empty() {
-                                payload["bucket_id"] = json!(cur_b);
-                            }
-                            spawn_local(async move {
-                                let res = api_post("/api/v1/youtube/channels", payload).await;
-                                let _ = add_ch_busy.try_set(false);
-                                match res {
-                                    Ok(v) => {
-                                        let _ = add_ch_in.try_set(String::new());
-                                        let ch_title = v
-                                            .pointer("/channel/title")
-                                            .and_then(Value::as_str)
-                                            .unwrap_or("Channel");
-                                        let queued = v
-                                            .pointer("/poll/queued")
-                                            .and_then(Value::as_i64)
-                                            .unwrap_or(0);
-                                        let msg = if queued > 0 {
-                                            crate::api::sbuf!(
-                                                "Added ",
-                                                ch_title,
-                                                " · ",
-                                                queued,
-                                                " video(s) queued"
-                                            )
-                                        } else {
-                                            crate::api::fmt_wrap(
-                                                "Added ",
-                                                &(ch_title),
-                                                " (feed downloads enabled)",
-                                            )
-                                        };
-                                        app.toast("ok", msg);
-                                        app.trigger_refresh();
-                                    }
-                                    Err(e) => app.toast("danger", e.to_string()),
-                                }
-                            });
-                        },
-                    ),
-                ],
+            input_aria(
+                "text",
+                "input-sm sensitive-text",
+                "Channel @handle or URL",
+                "YouTube channel handle or URL",
+                add_ch_in,
+                None,
             ),
-        ],
+            btn_dyn(
+                || "btn sm",
+                move || add_ch_busy.get(),
+                move || {
+                    if add_ch_busy.get() {
+                        "Adding...".to_string()
+                    } else {
+                        "Add channel feed".to_string()
+                    }
+                },
+                move || {
+                    if add_ch_busy.get_untracked() {
+                        return;
+                    }
+                    let c = add_ch_in.get_untracked().trim().to_string();
+                    if c.is_empty() {
+                        app.toast("warn", "Enter a channel @handle, URL, or UC... ID.");
+                        return;
+                    }
+                    add_ch_busy.set(true);
+                    let cur_b = app.active_bucket.get_untracked();
+                    let mut payload = json!({ "input": c, "download_enabled": true });
+                    if !cur_b.trim().is_empty() {
+                        payload["bucket_id"] = json!(cur_b);
+                    }
+                    spawn_local(async move {
+                        let res = api_post("/api/v1/youtube/channels", payload).await;
+                        let _ = add_ch_busy.try_set(false);
+                        match res {
+                            Ok(v) => {
+                                let _ = add_ch_in.try_set(String::new());
+                                let ch_title = v
+                                    .pointer("/channel/title")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("Channel");
+                                let queued = v
+                                    .pointer("/poll/queued")
+                                    .and_then(Value::as_i64)
+                                    .unwrap_or(0);
+                                let msg = if queued > 0 {
+                                    crate::api::sbuf!(
+                                        "Added ",
+                                        ch_title,
+                                        " · ",
+                                        queued,
+                                        " video(s) queued"
+                                    )
+                                } else {
+                                    crate::api::fmt_wrap(
+                                        "Added ",
+                                        &(ch_title),
+                                        " (feed downloads enabled)",
+                                    )
+                                };
+                                app.toast("ok", msg);
+                                app.trigger_refresh();
+                            }
+                            Err(e) => app.toast("danger", e.to_string()),
+                        }
+                    });
+                },
+            ),
+        ),
     );
 
     let tab_body = dyn_v(move || match subtab.get().as_str() {
@@ -3769,9 +3572,10 @@ fn active_youtube_workspace(app: AppState) -> AnyView {
                     let busy_dis = st == "downloading" || st == "downloaded";
                     let act_lbl = if st == "failed" { "Retry" } else { "Download" };
                     let play_btn = if downloaded_media_file_id(&v).is_some() {
-                        el(
+                        crate::components::dom::el2(
                             "flex wrap g-4",
-                            vec![verification::file_badge(&v), play_button(app, &v)],
+                            verification::file_badge(&v),
+                            play_button(app, &v),
                         )
                     } else {
                         empty()
@@ -3782,29 +3586,27 @@ fn active_youtube_workspace(app: AppState) -> AnyView {
                         td_v("", status_badge(tone, st)),
                         td_v(
                             "",
-                            el(
+                            crate::components::dom::el2(
                                 "flex wrap g-6 ai-c",
-                                vec![
-                                    play_btn,
-                                    btn_dis(
-                                        "btn xs primary",
-                                        act_lbl.to_string(),
-                                        busy_dis,
-                                        move || {
-                                            fire_post_silent(
-                                                app,
-                                                crate::api::fmt_wrap(
-                                                    "/api/v1/youtube/videos/",
-                                                    &(url_encode(&id)),
-                                                    "/action",
-                                                ),
-                                                json!({ "action": "download" }),
-                                                "Video queued for download",
-                                                true,
-                                            );
-                                        },
-                                    ),
-                                ],
+                                play_btn,
+                                btn_dis(
+                                    "btn xs primary",
+                                    act_lbl.to_string(),
+                                    busy_dis,
+                                    move || {
+                                        fire_post_silent(
+                                            app,
+                                            crate::api::fmt_wrap(
+                                                "/api/v1/youtube/videos/",
+                                                &(url_encode(&id)),
+                                                "/action",
+                                            ),
+                                            json!({ "action": "download" }),
+                                            "Video queued for download",
+                                            true,
+                                        );
+                                    },
+                                ),
                             ),
                         ),
                     ])
@@ -3823,22 +3625,20 @@ fn active_youtube_workspace(app: AppState) -> AnyView {
             let cards: Vec<AnyView> = list
                 .into_iter()
                 .map(|p| {
-                    el(
+                    crate::components::dom::el2(
                         "card",
-                        vec![
-                            strong_cls(
-                                "sensitive-text",
-                                s_field(&p, &["title", "name"]).to_string(),
-                            ),
-                            div_t(
-                                "field-hint trunc sensitive-text",
-                                s_field(
-                                    &p,
-                                    &["playlist_url", "channel_url", "url", "channel_id", "id"],
-                                )
-                                .to_string(),
-                            ),
-                        ],
+                        strong_cls(
+                            "sensitive-text",
+                            s_field(&p, &["title", "name"]).to_string(),
+                        ),
+                        div_t(
+                            "field-hint trunc sensitive-text",
+                            s_field(
+                                &p,
+                                &["playlist_url", "channel_url", "url", "channel_id", "id"],
+                            )
+                            .to_string(),
+                        ),
                     )
                 })
                 .collect();
@@ -3862,37 +3662,33 @@ fn active_youtube_workspace(app: AppState) -> AnyView {
                     let cont = s_field(res, &["container", "container_format"]).to_string();
                     let vc = s_field(res, &["video_codec", "default_video_codec"]).to_string();
                     let out_root = s_field(res, &["output_root", "root_path"]).to_string();
-                    el(
+                    crate::components::dom::el2(
                         "card",
-                        vec![
-                            el(
-                                "row",
-                                vec![
-                                    strong_cls("sensitive-text", title),
-                                    status_badge(
-                                        "info",
-                                        crate::api::sbuf!(
-                                            if q.is_empty() { "best" } else { &q },
-                                            if cont.is_empty() { "" } else { " · " },
-                                            cont
-                                        ),
-                                    ),
-                                ],
-                            ),
-                            div_t(
-                                "field-hint trunc sensitive-text",
+                        crate::components::dom::el2(
+                            "row",
+                            strong_cls("sensitive-text", title),
+                            status_badge(
+                                "info",
                                 crate::api::sbuf!(
-                                    "Codec: ",
-                                    if vc.is_empty() { "auto" } else { &vc },
-                                    " · Root: ",
-                                    if out_root.is_empty() {
-                                        "default"
-                                    } else {
-                                        &out_root
-                                    }
+                                    if q.is_empty() { "best" } else { &q },
+                                    if cont.is_empty() { "" } else { " · " },
+                                    cont
                                 ),
                             ),
-                        ],
+                        ),
+                        div_t(
+                            "field-hint trunc sensitive-text",
+                            crate::api::sbuf!(
+                                "Codec: ",
+                                if vc.is_empty() { "auto" } else { &vc },
+                                " · Root: ",
+                                if out_root.is_empty() {
+                                    "default"
+                                } else {
+                                    &out_root
+                                }
+                            ),
+                        ),
                     )
                 })
                 .collect();
@@ -3906,25 +3702,22 @@ fn active_youtube_workspace(app: AppState) -> AnyView {
                 .filter(|f| bf.is_empty() || s_field(f, &["bucket_id"]) == bf)
                 .collect();
             if list.is_empty() {
-                return el(
+                return crate::components::dom::el3(
                     "empty-state stack ai-c g-8",
-                    vec![
-                        strong_t("No RSS or podcast feeds".to_string()),
-                        div_t(
-                            "field-hint",
-                            "Search podcasts by name or paste any RSS feed URL using Find & Add."
-                                .to_string(),
-                        ),
-                        btn_icon(
-                            "btn sm primary",
-                            IconKind::Plus,
-                            14,
-                            "Find & Add",
-                            move || {
-                                app.open_find_add("");
-                            },
-                        ),
-                    ],
+                    crate::components::dom::strong_s("No RSS or podcast feeds"),
+                    crate::components::dom::div_s(
+                        "field-hint",
+                        "Search podcasts by name or paste any RSS feed URL using Find & Add.",
+                    ),
+                    btn_icon(
+                        "btn sm primary",
+                        IconKind::Plus,
+                        14,
+                        "Find & Add",
+                        move || {
+                            app.open_find_add("");
+                        },
+                    ),
                 );
             }
             let all_rss_items = rss_items.get();
@@ -3935,15 +3728,13 @@ fn active_youtube_workspace(app: AppState) -> AnyView {
                     let bid = s_field(&f, &["bucket_id"]).to_string();
                     let b_badge = bucket_badge_view(app, &bid);
                     let mut card_kids = vec![
-                        el(
+                        crate::components::dom::el2(
                             "row",
-                            vec![
-                                strong_cls(
-                                    "sensitive-text",
-                                    s_field(&f, &["title", "name"]).to_string(),
-                                ),
-                                b_badge.unwrap_or_else(empty),
-                            ],
+                            strong_cls(
+                                "sensitive-text",
+                                s_field(&f, &["title", "name"]).to_string(),
+                            ),
+                            b_badge.unwrap_or_else(empty),
                         ),
                         div_t(
                             "field-hint trunc sensitive-text",
@@ -3964,16 +3755,14 @@ fn active_youtube_workspace(app: AppState) -> AnyView {
                             .map(|ep| {
                                 let raw_t = s_field(ep, &["title"]);
                                 let title = if raw_t.is_empty() { "Episode" } else { raw_t };
-                                el(
+                                crate::components::dom::el3(
                                     "row g-6",
-                                    vec![
-                                        span_t(
-                                            "trunc sensitive-text fs-12 mw-0 f-1",
-                                            title.to_string(),
-                                        ),
-                                        verification::file_badge(ep),
-                                        play_button(app, ep),
-                                    ],
+                                    span_t(
+                                        "trunc sensitive-text fs-12 mw-0 f-1",
+                                        title.to_string(),
+                                    ),
+                                    verification::file_badge(ep),
+                                    play_button(app, ep),
                                 )
                             })
                             .collect();
@@ -3992,20 +3781,9 @@ fn active_youtube_workspace(app: AppState) -> AnyView {
                 .filter(|ch| bf.is_empty() || s_field(ch, &["bucket_id"]) == bf)
                 .collect();
             if list.is_empty() {
-                return el(
-                    "empty-state stack ai-c g-8",
-                    vec![
-                        strong_t("No YouTube channels in this view".to_string()),
-                        div_t(
-                            "field-hint",
-                            "Search YouTube channels by name, paste a @handle/URL, or connect via Google Sign-In."
-                                .to_string(),
-                        ),
-                        btn_icon("btn sm primary", IconKind::Plus, 14, "Find & Add", move || {
+                return crate::components::dom::el3("empty-state stack ai-c g-8", crate::components::dom::strong_s("No YouTube channels in this view"), crate::components::dom::div_s("field-hint", "Search YouTube channels by name, paste a @handle/URL, or connect via Google Sign-In."), btn_icon("btn sm primary", IconKind::Plus, 14, "Find & Add", move || {
                             app.open_find_add("");
-                        }),
-                    ],
-                );
+                        }));
             }
             let cards: Vec<AnyView> = list
                 .into_iter()
@@ -4038,42 +3816,30 @@ fn active_youtube_workspace(app: AppState) -> AnyView {
                             ch_tip,
                             vec![
                                 channel_image("yt-channel-banner", s_field(&ch, &["fanart_url"])),
-                                el(
+                                crate::components::dom::el2(
                                     "flex ai-c g-10",
-                                    vec![
-                                        el(
-                                            "yt-channel-icon",
-                                            vec![
-                                                icon(IconKind::Youtube, 24),
-                                                channel_image(
-                                                    "yt-channel-avatar",
-                                                    s_field(&ch, &["thumbnail_url"]),
-                                                ),
-                                            ],
+                                    crate::components::dom::el2(
+                                        "yt-channel-icon",
+                                        icon(IconKind::Youtube, 24),
+                                        channel_image(
+                                            "yt-channel-avatar",
+                                            s_field(&ch, &["thumbnail_url"]),
                                         ),
-                                        el(
-                                            "stack g-4 mw-0",
-                                            vec![
-                                                div_t("sensitive-text fw-600", title),
-                                                el(
-                                                    "flex wrap g-4 ai-c",
-                                                    vec![
-                                                        b_badge.unwrap_or_else(empty),
-                                                        status_badge(
-                                                            if enabled { "ok" } else { "info" },
-                                                            if enabled {
-                                                                "Active"
-                                                            } else {
-                                                                "Paused"
-                                                            }
-                                                            .to_string(),
-                                                        ),
-                                                        grab_all,
-                                                    ],
-                                                ),
-                                            ],
+                                    ),
+                                    crate::components::dom::el2(
+                                        "stack g-4 mw-0",
+                                        div_t("sensitive-text fw-600", title),
+                                        crate::components::dom::el3(
+                                            "flex wrap g-4 ai-c",
+                                            b_badge.unwrap_or_else(empty),
+                                            status_badge(
+                                                if enabled { "ok" } else { "info" },
+                                                if enabled { "Active" } else { "Paused" }
+                                                    .to_string(),
+                                            ),
+                                            grab_all,
                                         ),
-                                    ],
+                                    ),
                                 ),
                             ],
                         ),
@@ -4095,120 +3861,114 @@ fn active_youtube_workspace(app: AppState) -> AnyView {
                     if !last_err.is_empty() {
                         card_kids.push(div_t("banner warn sensitive-text", last_err));
                     }
-                    card_kids.push(el(
+                    card_kids.push(crate::components::dom::el3(
                         "flex wrap ai-c g-6",
-                        vec![
-                            bucket_select_inline(
-                                app,
-                                ch_bucket,
-                                crate::api::fmt_pre(
-                                    "/api/v1/youtube/channels/",
-                                    &(url_encode(&id)),
-                                ),
-                            ),
-                            btn_dyn(
-                                || "btn xs",
-                                move || toggle_ch_busy.get().as_deref() == Some(id_t_cmp.as_str()),
-                                move || if enabled { "Disable" } else { "Enable" }.to_string(),
-                                move || {
-                                    if toggle_ch_busy.get_untracked().is_some() {
-                                        return;
-                                    }
-                                    let cid = id_t.clone();
-                                    toggle_ch_busy.set(Some(cid.clone()));
-                                    spawn_local(async move {
-                                        let res = api_post(
-                                            "/api/v1/youtube/channels/bulk-select",
-                                            json!({
-                                                "channel_ids": [cid],
-                                                "download_enabled": !enabled
-                                            }),
-                                        )
-                                        .await;
-                                        let _ = toggle_ch_busy.try_set(None);
-                                        match res {
-                                            Ok(_) => {
-                                                app.toast(
-                                                    "ok",
-                                                    if enabled {
-                                                        "Channel paused"
-                                                    } else {
-                                                        "Channel enabled for auto-polling"
-                                                    },
-                                                );
-                                                app.trigger_refresh();
-                                            }
-                                            Err(e) => app.toast("danger", e.to_string()),
+                        bucket_select_inline(
+                            app,
+                            ch_bucket,
+                            crate::api::fmt_pre("/api/v1/youtube/channels/", &(url_encode(&id))),
+                        ),
+                        btn_dyn(
+                            || "btn xs",
+                            move || toggle_ch_busy.get().as_deref() == Some(id_t_cmp.as_str()),
+                            move || if enabled { "Disable" } else { "Enable" }.to_string(),
+                            move || {
+                                if toggle_ch_busy.get_untracked().is_some() {
+                                    return;
+                                }
+                                let cid = id_t.clone();
+                                toggle_ch_busy.set(Some(cid.clone()));
+                                spawn_local(async move {
+                                    let res = api_post(
+                                        "/api/v1/youtube/channels/bulk-select",
+                                        json!({
+                                            "channel_ids": [cid],
+                                            "download_enabled": !enabled
+                                        }),
+                                    )
+                                    .await;
+                                    let _ = toggle_ch_busy.try_set(None);
+                                    match res {
+                                        Ok(_) => {
+                                            app.toast(
+                                                "ok",
+                                                if enabled {
+                                                    "Channel paused"
+                                                } else {
+                                                    "Channel enabled for auto-polling"
+                                                },
+                                            );
+                                            app.trigger_refresh();
                                         }
-                                    });
-                                },
-                            ),
-                            btn_dyn(
-                                || "btn xs primary",
-                                move || poll_ch_busy.get().as_deref() == Some(id_p_cmp.as_str()),
-                                move || {
-                                    if poll_ch_busy.get().as_deref() == Some(id_p.as_str()) {
-                                        "Polling...".to_string()
-                                    } else {
-                                        "Poll Now".to_string()
+                                        Err(e) => app.toast("danger", e.to_string()),
                                     }
-                                },
-                                move || {
-                                    if poll_ch_busy.get_untracked().is_some() {
-                                        return;
-                                    }
-                                    let cid = id.clone();
-                                    poll_ch_busy.set(Some(cid.clone()));
-                                    spawn_local(async move {
-                                        let res = api_post(
-                                            &crate::api::fmt_wrap(
-                                                "/api/v1/youtube/channels/",
-                                                &(url_encode(&cid)),
-                                                "/poll",
-                                            ),
-                                            json!({}),
-                                        )
-                                        .await;
-                                        let _ = poll_ch_busy.try_set(None);
-                                        match res {
-                                            Ok(v) => {
-                                                let seen = i_field(&v, &["entries_seen"]);
-                                                let disc = i_field(&v, &["discovered_new"]);
-                                                let queued = i_field(&v, &["queued"]);
-                                                let skipped = i_field(&v, &["skipped"]);
-                                                let msg = crate::api::sbuf!(
-                                                    "Channel polled: ",
-                                                    seen,
-                                                    " entries, ",
-                                                    disc,
-                                                    " new, ",
-                                                    queued,
-                                                    " queued (",
-                                                    skipped,
-                                                    " skipped)"
-                                                );
-                                                app.toast(
-                                                    if queued > 0 { "ok" } else { "info" },
-                                                    msg.clone(),
-                                                );
-                                                let _ = yt_banner.try_set(Some((
-                                                    if queued > 0 { "ok" } else { "info" }
-                                                        .to_string(),
-                                                    msg,
-                                                )));
-                                                app.trigger_refresh();
-                                            }
-                                            Err(e) => {
-                                                let msg = e.to_string();
-                                                app.toast("danger", msg.clone());
-                                                let _ = yt_banner
-                                                    .try_set(Some(("danger".to_string(), msg)));
-                                            }
+                                });
+                            },
+                        ),
+                        btn_dyn(
+                            || "btn xs primary",
+                            move || poll_ch_busy.get().as_deref() == Some(id_p_cmp.as_str()),
+                            move || {
+                                if poll_ch_busy.get().as_deref() == Some(id_p.as_str()) {
+                                    "Polling...".to_string()
+                                } else {
+                                    "Poll Now".to_string()
+                                }
+                            },
+                            move || {
+                                if poll_ch_busy.get_untracked().is_some() {
+                                    return;
+                                }
+                                let cid = id.clone();
+                                poll_ch_busy.set(Some(cid.clone()));
+                                spawn_local(async move {
+                                    let res = api_post(
+                                        &crate::api::fmt_wrap(
+                                            "/api/v1/youtube/channels/",
+                                            &(url_encode(&cid)),
+                                            "/poll",
+                                        ),
+                                        json!({}),
+                                    )
+                                    .await;
+                                    let _ = poll_ch_busy.try_set(None);
+                                    match res {
+                                        Ok(v) => {
+                                            let seen = i_field(&v, &["entries_seen"]);
+                                            let disc = i_field(&v, &["discovered_new"]);
+                                            let queued = i_field(&v, &["queued"]);
+                                            let skipped = i_field(&v, &["skipped"]);
+                                            let msg = crate::api::sbuf!(
+                                                "Channel polled: ",
+                                                seen,
+                                                " entries, ",
+                                                disc,
+                                                " new, ",
+                                                queued,
+                                                " queued (",
+                                                skipped,
+                                                " skipped)"
+                                            );
+                                            app.toast(
+                                                if queued > 0 { "ok" } else { "info" },
+                                                msg.clone(),
+                                            );
+                                            let _ = yt_banner.try_set(Some((
+                                                if queued > 0 { "ok" } else { "info" }.to_string(),
+                                                msg,
+                                            )));
+                                            app.trigger_refresh();
                                         }
-                                    });
-                                },
-                            ),
-                        ],
+                                        Err(e) => {
+                                            let msg = e.to_string();
+                                            app.toast("danger", msg.clone());
+                                            let _ = yt_banner
+                                                .try_set(Some(("danger".to_string(), msg)));
+                                        }
+                                    }
+                                });
+                            },
+                        ),
                     ));
                     el("card", card_kids)
                 })
@@ -4310,10 +4070,9 @@ Plex TV Show by Date:
     url: \"https://www.youtube.com/channel/CHANNEL_ID\"";
 
         vec![
-            div_t(
+            crate::components::dom::div_s(
                 "field-hint",
-                "Migrate existing ytdl-sub channel subscriptions & presets into Monarr."
-                    .to_string(),
+                "Migrate existing ytdl-sub channel subscriptions & presets into Monarr.",
             ),
             file_upload_row(
                 app,
@@ -4322,23 +4081,21 @@ Plex TV Show by Date:
                 ytdl_yaml_txt,
                 ytdl_file_lbl,
             ),
-            el(
+            crate::components::dom::el2(
                 "flex wrap",
-                vec![
-                    btn("btn xs", "Load Example YAML", move || {
-                        ytdl_yaml_txt.set(example_ytdl.to_string());
-                        ytdl_file_lbl.set("example-subscriptions.yaml".to_string());
-                        ytdl_err.set(None);
-                        ytdl_preview.set(Value::Null);
-                    }),
-                    btn("btn xs ghost", "Clear", move || {
-                        ytdl_yaml_txt.set(String::new());
-                        ytdl_cfg_txt.set(String::new());
-                        ytdl_file_lbl.set(String::new());
-                        ytdl_err.set(None);
-                        ytdl_preview.set(Value::Null);
-                    }),
-                ],
+                btn("btn xs", "Load Example YAML", move || {
+                    ytdl_yaml_txt.set(example_ytdl.to_string());
+                    ytdl_file_lbl.set("example-subscriptions.yaml".to_string());
+                    ytdl_err.set(None);
+                    ytdl_preview.set(Value::Null);
+                }),
+                btn("btn xs ghost", "Clear", move || {
+                    ytdl_yaml_txt.set(String::new());
+                    ytdl_cfg_txt.set(String::new());
+                    ytdl_file_lbl.set(String::new());
+                    ytdl_err.set(None);
+                    ytdl_preview.set(Value::Null);
+                }),
             ),
             view! {
                 <textarea
@@ -4355,9 +4112,9 @@ Plex TV Show by Date:
                 "subbox",
                 "ptr fs-125 fw-600",
                 text("Optional: config.yaml (custom presets)"),
-                vec![el(
+                vec![crate::components::dom::el1(
                     "mt-8",
-                    vec![view! {
+                    view! {
                         <textarea
                             rows="4"
                             class="mono sensitive-text"
@@ -4367,7 +4124,7 @@ Plex TV Show by Date:
                             on:input=move |ev| ytdl_cfg_txt.set(event_target_value(&ev))
                         ></textarea>
                     }
-                    .into_any()],
+                    .into_any(),
                 )],
             ),
             dyn_v(move || {
@@ -4406,34 +4163,32 @@ Plex TV Show by Date:
                 }
                 el("stack", kids)
             }),
-            el(
+            crate::components::dom::el2(
                 "flex wrap",
-                vec![
-                    btn_dyn(
-                        || "btn sm",
-                        move || ytdl_busy.get(),
-                        move || {
-                            if ytdl_busy.get() {
-                                "Working...".to_string()
-                            } else {
-                                "Preview (Dry-Run)".to_string()
-                            }
-                        },
-                        move || run_ytdl_import(true),
-                    ),
-                    btn_dyn(
-                        || "btn sm primary",
-                        move || ytdl_busy.get(),
-                        move || {
-                            if ytdl_busy.get() {
-                                "Importing...".to_string()
-                            } else {
-                                "Import Subscriptions".to_string()
-                            }
-                        },
-                        move || run_ytdl_import(false),
-                    ),
-                ],
+                btn_dyn(
+                    || "btn sm",
+                    move || ytdl_busy.get(),
+                    move || {
+                        if ytdl_busy.get() {
+                            "Working...".to_string()
+                        } else {
+                            "Preview (Dry-Run)".to_string()
+                        }
+                    },
+                    move || run_ytdl_import(true),
+                ),
+                btn_dyn(
+                    || "btn sm primary",
+                    move || ytdl_busy.get(),
+                    move || {
+                        if ytdl_busy.get() {
+                            "Importing...".to_string()
+                        } else {
+                            "Import Subscriptions".to_string()
+                        }
+                    },
+                    move || run_ytdl_import(false),
+                ),
             ),
         ]
         .into_any()
@@ -4443,20 +4198,18 @@ Plex TV Show by Date:
         let e = yt_err.get();
         if e.is_empty() {
             if yt_loading.get() && channels.with(Vec::is_empty) && videos.with(Vec::is_empty) {
-                div_t("field-hint", "Loading YouTube & RSS feeds…".into())
+                crate::components::dom::div_s("field-hint", "Loading YouTube & RSS feeds…")
             } else {
                 empty()
             }
         } else {
-            el(
+            crate::components::dom::el2(
                 "banner warn",
-                vec![
-                    div_t(
-                        "f-1 sensitive-text",
-                        format!("YouTube & Feeds load error: {e}"),
-                    ),
-                    btn("btn sm", "Retry", move || app.trigger_refresh()),
-                ],
+                div_t(
+                    "f-1 sensitive-text",
+                    format!("YouTube & Feeds load error: {e}"),
+                ),
+                btn("btn sm", "Retry", move || app.trigger_refresh()),
             )
         }
     });
@@ -4472,10 +4225,7 @@ Plex TV Show by Date:
             active_approval_card,
             connect_panel,
             subtab_bar,
-            div_t(
-                "field-hint",
-                "Channel feeds follow new uploads. To fill missing episodes, monitor the series in Library → Series and check its channel under Seasons & Episodes.".into(),
-            ),
+            crate::components::dom::div_s("field-hint", "Channel feeds follow new uploads. To fill missing episodes, monitor the series in Library → Series and check its channel under Seasons & Episodes."),
             tab_body,
             yaml_modal,
         ],
@@ -4528,22 +4278,20 @@ fn render_overlay_studio_body(prev: Value, diff: Value, lib_items: Vec<Value>) -
             .map(format_item_label)
             .unwrap_or_else(|| s_field(&prev, &["title", "item_id"]).into());
 
-        let mut kids = vec![el(
+        let mut kids = vec![crate::components::dom::el2(
             "row",
-            vec![
-                strong_cls("sensitive-text", title_lbl),
-                if rk.is_empty() {
-                    empty()
-                } else {
-                    span_t("badge mono", crate::api::fmt_pre("Plex #", &(rk)))
-                },
-            ],
+            strong_cls("sensitive-text", title_lbl),
+            if rk.is_empty() {
+                empty()
+            } else {
+                span_t("badge mono", crate::api::fmt_pre("Plex #", &(rk)))
+            },
         )];
 
         if badges.is_empty() {
-            kids.push(div_t(
+            kids.push(crate::components::dom::div_s(
                 "field-hint",
-                "No overlay badges matched this item's metadata/MediaInfo.".to_string(),
+                "No overlay badges matched this item's metadata/MediaInfo.",
             ));
         } else {
             let chips: Vec<AnyView> = badges
@@ -4631,13 +4379,13 @@ fn render_overlay_studio_body(prev: Value, diff: Value, lib_items: Vec<Value>) -
                     let n_keep = arr_field(d, &["unchanged"]).len();
                     let n_unm = arr_field(d, &["unmatched_in_plex"]).len();
                     let st_badge = if b_field(d, &["deleted"]) {
-                        status_badge("warn", "Will delete".to_string())
+                        crate::components::dom::badge_s("warn", "Will delete")
                     } else if b_field(d, &["created"]) {
-                        status_badge("info", "Will create".to_string())
+                        crate::components::dom::badge_s("info", "Will create")
                     } else if b_field(d, &["dry_run"]) {
-                        status_badge("info", "Dry-Run".to_string())
+                        crate::components::dom::badge_s("info", "Dry-Run")
                     } else {
-                        status_badge("ok", "Synced".to_string())
+                        crate::components::dom::badge_s("ok", "Synced")
                     };
                     tr_cells(vec![
                         td_v("", strong_cls("sensitive-text", cname)),
@@ -4727,12 +4475,12 @@ fn render_overlay_studio_body(prev: Value, diff: Value, lib_items: Vec<Value>) -
 }
 
 fn collections_workspace(app: AppState) -> AnyView {
-    let yaml_open = RwSignal::new(false);
-    let yaml_txt = RwSignal::new(String::new());
-    let yaml_file_lbl = RwSignal::new(String::new());
-    let yaml_busy = RwSignal::new(false);
-    let yaml_preview = RwSignal::new(Value::Null);
-    let yaml_err = RwSignal::new(Option::<String>::None);
+    let yaml_open = crate::components::dom::sig_bool(false);
+    let yaml_txt = crate::components::dom::sig_str("");
+    let yaml_file_lbl = crate::components::dom::sig_str("");
+    let yaml_busy = crate::components::dom::sig_bool(false);
+    let yaml_preview = crate::components::dom::sig_null();
+    let yaml_err = crate::components::dom::sig_opt_str();
 
     let validated = sig_str("");
     let run_kometa_yaml = move |dry_run: bool| {
@@ -4835,10 +4583,7 @@ overlays:
       resolution: \"4k\"";
 
         vec![
-            div_t(
-                "field-hint",
-                "Import Kometa-compatible YAML defining collections, dynamic_collections, or poster overlays. Validate before importing. All rules start disabled. Duplicate names are rejected.".to_string(),
-            ),
+            crate::components::dom::div_s("field-hint", "Import Kometa-compatible YAML defining collections, dynamic_collections, or poster overlays. Validate before importing. All rules start disabled. Duplicate names are rejected."),
             file_upload_row(
                 app,
                 ".yml,.yaml",
@@ -4846,23 +4591,17 @@ overlays:
                 yaml_txt,
                 yaml_file_lbl,
             ),
-            el(
-                "flex wrap",
-                vec![
-                    btn("btn xs", "Load Example YAML", move || {
+            crate::components::dom::el2("flex wrap", btn("btn xs", "Load Example YAML", move || {
                         yaml_txt.set(example_kometa.to_string());
                         yaml_file_lbl.set("example-collections.yml".to_string());
                         yaml_err.set(None);
                         yaml_preview.set(Value::Null);
-                    }),
-                    btn("btn xs ghost", "Clear", move || {
+                    }), btn("btn xs ghost", "Clear", move || {
                         yaml_txt.set(String::new());
                         yaml_file_lbl.set(String::new());
                         yaml_err.set(None);
                         yaml_preview.set(Value::Null);
-                    }),
-                ],
-            ),
+                    })),
             view! {
                 <textarea
                     rows="8"
@@ -4904,24 +4643,15 @@ overlays:
                             span_t(tone, crate::api::sbuf!(n, " (", rk, ")"))
                         })
                         .collect();
-                    kids.push(el(
-                        "subbox stack",
-                        vec![
-                            strong_t(crate::api::sbuf!("Dry-Run Validation: ", pr.len(), " rule(s) parsed · ", warns.len(), " warning(s)")),
-                            if chips.is_empty() {
-                                div_t("field-hint", "No rules found in YAML.".to_string())
+                    kids.push(crate::components::dom::el2("subbox stack", strong_t(crate::api::sbuf!("Dry-Run Validation: ", pr.len(), " rule(s) parsed · ", warns.len(), " warning(s)")), if chips.is_empty() {
+                                crate::components::dom::div_s("field-hint", "No rules found in YAML.")
                             } else {
                                 el("flex wrap", chips)
-                            },
-                        ],
-                    ));
+                            }));
                 }
                 el("stack", kids)
             }),
-            el(
-                "flex wrap",
-                vec![
-                    btn_dyn(
+            crate::components::dom::el2("flex wrap", btn_dyn(
                         || "btn sm",
                         move || yaml_busy.get(),
                         move || {
@@ -4932,8 +4662,7 @@ overlays:
                             }
                         },
                         move || run_kometa_yaml(true),
-                    ),
-                    btn_dyn(
+                    ), btn_dyn(
                         || "btn sm primary",
                         move || yaml_busy.get() || validated.get()!=yaml_txt.get() || validated.get().is_empty(),
                         move || {
@@ -4944,9 +4673,7 @@ overlays:
                             }
                         },
                         move || run_kometa_yaml(false),
-                    ),
-                ],
-            ),
+                    )),
         ]
         .into_any()
     });

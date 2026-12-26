@@ -32,9 +32,29 @@ use tracing::{debug, warn};
 use uuid::Uuid;
 
 const MAX_UPGRADE_JOBS_PER_SCAN: usize = 32;
+const MAX_DAILY_GAP_RETRY_JOBS_PER_SCAN: usize = 100;
 const SCAN_CACHE_TTL: Duration = Duration::from_secs(60);
 const SCAN_EMBEDDED_BUDGET_MS: u64 = 2_500;
 const DEFAULT_SWEEP_STARTUP_DELAY: Duration = Duration::from_secs(90);
+
+fn daily_gap_retry_eligible_at(
+    prev: &crate::worker::PostProcessJobRecord,
+    now: DateTime<Utc>,
+) -> Option<DateTime<Utc>> {
+    let ended = prev.finished_at?;
+    if now - ended < chrono::Duration::days(1) {
+        return None;
+    }
+    let succeeded_gap = prev.status == PostProcessJobStatus::Succeeded
+        && prev.result_json["evaluated_languages"].is_array();
+    let exhausted_retry_dead_letter = prev.status == PostProcessJobStatus::DeadLetter
+        && prev.attempts >= prev.max_attempts.max(1)
+        && prev
+            .last_error
+            .as_deref()
+            .is_some_and(|e| e.starts_with("exhausted "));
+    (succeeded_gap || exhausted_retry_dead_letter).then_some(ended)
+}
 
 type MutationLockCheck = Arc<dyn Fn() -> bool + Send + Sync>;
 
@@ -913,6 +933,8 @@ impl SubtitleModule {
         let mut queued_count = 0usize;
         let mut enqueued_any = false;
         let mut upgrade_count = 0usize;
+        let mut retry_gap_jobs: Vec<(DateTime<Utc>, EnqueuePostprocessJob, MediaFileEntry)> =
+            Vec::new();
         let mut upgrade_jobs = Vec::new();
         let interval_hours = self.current_subtitles_cfg().upgrade_interval_hours.max(1);
 
@@ -947,17 +969,17 @@ impl SubtitleModule {
                 missing_count += 1;
                 if !require_live_enabled || self.current_subtitles_cfg().live_enabled {
                     let previous = get_postprocess_job(&self.db, &fetch_job_id).await?;
-                    let (should_enqueue, force_requeue) = if dry_run {
-                        (previous.is_none(), false)
+                    let (should_enqueue, force_requeue, retry_gap_ended) = if dry_run {
+                        (previous.is_none(), false, None)
                     } else if file_revision.is_none() {
-                        (false, false)
+                        (false, false, None)
                     } else {
                         match previous.as_ref() {
-                            None => (true, false),
+                            None => (true, false, None),
                             Some(prev) if prev.status == PostProcessJobStatus::Planned => {
-                                (true, false)
+                                (true, false, None)
                             }
-                            Some(prev) if prev.status.is_active() => (false, false),
+                            Some(prev) if prev.status.is_active() => (false, false, None),
                             Some(prev) if prev.status == PostProcessJobStatus::RetryWait => {
                                 let same_rev = prev
                                     .detail_json
@@ -965,9 +987,9 @@ impl SubtitleModule {
                                     .and_then(Value::as_str)
                                     == file_revision.as_deref();
                                 if same_rev {
-                                    (false, false)
+                                    (false, false, None)
                                 } else {
-                                    (true, true)
+                                    (true, true, None)
                                 }
                             }
                             Some(prev) => {
@@ -982,25 +1004,21 @@ impl SubtitleModule {
                                     .is_some_and(|v| *v == json!(missing_slots));
                                 let event_only_same_rev =
                                     prev.detail_json.get("missing_slots").is_none() && same_rev;
-                                // A successful search can leave a language missing.
-                                // Retry an unchanged gap at most daily on an automated
-                                // sweep. Leave held, cancelled and active jobs alone.
-                                let retry_gap = require_live_enabled
-                                    && queued_count < 100
-                                    && prev.status == PostProcessJobStatus::Succeeded
-                                    && prev.result_json["evaluated_languages"].is_array()
-                                    && prev.finished_at.is_some_and(|ended| {
-                                        now - ended >= chrono::Duration::days(1)
-                                    });
                                 if same_rev && (same_slots || event_only_same_rev) {
-                                    (retry_gap, retry_gap)
+                                    // Retry an unchanged gap or aged exhausted-retry failure at
+                                    // most daily on an automated sweep, ordered oldest finished_at
+                                    // first. Leave held, cancelled, permanent-fail and active jobs alone.
+                                    let eligible_at = require_live_enabled
+                                        .then(|| daily_gap_retry_eligible_at(prev, now))
+                                        .flatten();
+                                    (false, false, eligible_at)
                                 } else {
-                                    (true, true)
+                                    (true, true, None)
                                 }
                             }
                         }
                     };
-                    if should_enqueue {
+                    if should_enqueue || retry_gap_ended.is_some() {
                         let mut spec = EnqueuePostprocessJob::new(
                             fetch_job_id.clone(),
                             "subtitles",
@@ -1012,7 +1030,11 @@ impl SubtitleModule {
                         spec.priority = 70;
                         spec.max_attempts = 5;
                         spec.inode_lock_checked = true;
-                        spec.force_requeue = force_requeue;
+                        spec.force_requeue = if retry_gap_ended.is_some() {
+                            true
+                        } else {
+                            force_requeue
+                        };
                         spec.detail_json = json!({
                             "file_revision": file_revision,
                             "media_fingerprint": media_fingerprint,
@@ -1024,7 +1046,9 @@ impl SubtitleModule {
                             "episode_code": episode_code,
                             "file_name": file_name,
                         });
-                        if self
+                        if let Some(ended) = retry_gap_ended {
+                            retry_gap_jobs.push((ended, spec, mf.clone()));
+                        } else if self
                             .verify_scan_job(&mf, &spec, require_live_enabled)
                             .await?
                         {
@@ -1102,6 +1126,29 @@ impl SubtitleModule {
                 missing_slots,
                 upgrade_slots,
             });
+        }
+        // Retry the stalest unchanged gaps / exhausted-retry failures first so large
+        // libraries never starve older items behind recently imported files.
+        retry_gap_jobs.sort_by_key(|(ended, _, _)| *ended);
+        for (_, spec, file) in retry_gap_jobs {
+            if queued_count >= MAX_DAILY_GAP_RETRY_JOBS_PER_SCAN
+                || self.is_mutations_locked()
+                || (require_live_enabled && !self.current_subtitles_cfg().live_enabled)
+            {
+                break;
+            }
+            if !self
+                .verify_scan_job(&file, &spec, require_live_enabled)
+                .await?
+            {
+                continue;
+            }
+            if let Ok(rec) = enqueue_or_requeue_postprocess_job(&self.db, &spec).await {
+                enqueued_any = true;
+                if !dry_run && rec.status == PostProcessJobStatus::Queued {
+                    queued_count += 1;
+                }
+            }
         }
         // Serve never-attempted files first, then the oldest completed attempts.
         upgrade_jobs.sort_by_key(|(last, _, _)| *last);
@@ -3042,5 +3089,289 @@ mod tests {
             updated_job.detail_json["file_revision"],
             json!(expected_rev)
         );
+    }
+
+    #[tokio::test]
+    async fn scan_library_daily_gap_retries_oldest_first_without_starvation() {
+        let dir = tempdir().unwrap();
+        let db = Database::open(&dir.path().join("subtitles_fair.db")).unwrap();
+        let now = Utc::now();
+
+        db.upsert_catalog_item(&CatalogItem {
+            id: "mov-fair".into(),
+            kind: MediaKind::Movie,
+            title: "Fairness".into(),
+            year: Some(2026),
+            external_id: None,
+            monitored: true,
+            quality_profile: "default".into(),
+            root_path: dir.path().to_path_buf(),
+            status: "available".into(),
+            metadata_json: json!({}),
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+
+        // Seed 102 files. Files 0..2 were imported earliest (so list_media_files returns
+        // them last under imported_at DESC) but have the oldest finished_at timestamps.
+        let mut expected_requeued = Vec::new();
+        let mut expected_deferred = Vec::new();
+        for idx in 0..102usize {
+            let mf_id = format!("mf-fair-{idx:03}");
+            let path = dir.path().join(format!("Fair.{idx:03}.mkv"));
+            std::fs::write(&path, format!("video-bytes-{idx:03}")).unwrap();
+            let imported_at = now - chrono::Duration::hours((200 - idx) as i64);
+            let mut mf = MediaFileEntry {
+                id: mf_id.clone(),
+                quality_label: "1080p".into(),
+                score: 100,
+                ..MediaFileEntry::discovered(
+                    "mov-fair",
+                    path.clone(),
+                    &std::fs::metadata(&path).unwrap(),
+                )
+            };
+            mf.imported_at = imported_at;
+            db.insert_media_file(&mf).await.unwrap();
+            let rev_db = Database::capture_media_revision(&mf).await.unwrap();
+            let mf_id_rev = mf_id.clone();
+            db.with_conn(move |conn| rev_db.record(conn, &mf_id_rev))
+                .await
+                .unwrap();
+
+            let rev_s = subtitle_file_revision(&path).unwrap();
+            let finished_at = if idx < 2 {
+                expected_requeued.push(mf_id.clone());
+                now - chrono::Duration::days(10 + idx as i64)
+            } else if idx >= 100 {
+                expected_deferred.push(mf_id.clone());
+                now - chrono::Duration::hours(25)
+            } else {
+                now - chrono::Duration::days(3)
+            };
+            let fin_s = finished_at.to_rfc3339_opts(SecondsFormat::Secs, true);
+            let detail_s = json!({
+                "file_revision": rev_s,
+                "missing_languages": ["en"],
+                "missing_slots": [{
+                    "lang": "en",
+                    "forced": false,
+                    "hi": "exclude",
+                    "is_upgrade": false,
+                    "existing_track_id": null,
+                    "existing_score": null,
+                    "existing_hash_matched": false,
+                    "needs_download": true
+                }],
+            })
+            .to_string();
+            let job_id = format!("bazarr:fetch:{mf_id}");
+            db.with_conn(move |conn| {
+                conn.execute(
+                    "INSERT INTO postprocess_jobs (
+                        id, module_id, catalog_item_id, media_file_id, job_kind, status,
+                        priority, attempts, max_attempts, next_run_at, finished_at,
+                        inode_lock_checked, dry_run, detail_json, result_json, created_at, updated_at
+                     ) VALUES (?1, 'subtitles', 'mov-fair', ?2, 'subtitle_fetch', 'succeeded',
+                               70, 1, 5, ?3, ?3, 1, 0, ?4, '{\"evaluated_languages\":[\"en\"]}', ?3, ?3)",
+                    params![job_id, mf_id, fin_s, detail_s],
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        }
+
+        let module = SubtitleModule::new(db.clone(), vec!["en".into()]).with_subtitles_config(
+            SubtitlesModuleConfig {
+                live_enabled: true,
+                ..Default::default()
+            },
+        );
+        let rep = module
+            .scan_library_with_live_guard(false, true)
+            .await
+            .unwrap();
+        assert_eq!(rep.queued_count, MAX_DAILY_GAP_RETRY_JOBS_PER_SCAN);
+
+        for mf_id in expected_requeued {
+            let job = get_postprocess_job(&db, &format!("bazarr:fetch:{mf_id}"))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                job.status,
+                PostProcessJobStatus::Queued,
+                "oldest-finished {mf_id} must not starve behind newer imports"
+            );
+        }
+        for mf_id in expected_deferred {
+            let job = get_postprocess_job(&db, &format!("bazarr:fetch:{mf_id}"))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                job.status,
+                PostProcessJobStatus::Succeeded,
+                "newest-finished {mf_id} must defer past 100-job cap"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn scan_library_retries_aged_exhausted_dead_letter_but_skips_permanent_blocked_and_cancelled(
+    ) {
+        let dir = tempdir().unwrap();
+        let db = Database::open(&dir.path().join("subtitles_dl.db")).unwrap();
+        let now = Utc::now();
+
+        db.upsert_catalog_item(&CatalogItem {
+            id: "mov-dl".into(),
+            kind: MediaKind::Movie,
+            title: "DeadLetter".into(),
+            year: Some(2026),
+            external_id: None,
+            monitored: true,
+            quality_profile: "default".into(),
+            root_path: dir.path().to_path_buf(),
+            status: "available".into(),
+            metadata_json: json!({}),
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+
+        let cases = [
+            (
+                "mf-dl-aged",
+                "dead_letter",
+                5i32,
+                5i32,
+                Some("exhausted 5 attempts: gestdown HTTP 423"),
+                now - chrono::Duration::days(2),
+                PostProcessJobStatus::Queued,
+            ),
+            (
+                "mf-dl-fresh",
+                "dead_letter",
+                5,
+                5,
+                Some("exhausted 5 attempts: gestdown HTTP 423"),
+                now - chrono::Duration::hours(2),
+                PostProcessJobStatus::DeadLetter,
+            ),
+            (
+                "mf-dl-perm",
+                "dead_letter",
+                1,
+                5,
+                Some("media revision unavailable"),
+                now - chrono::Duration::days(5),
+                PostProcessJobStatus::DeadLetter,
+            ),
+            (
+                "mf-blocked",
+                "blocked",
+                1,
+                5,
+                Some("audio exclusion requires current, unambiguous FFprobe languages"),
+                now - chrono::Duration::days(5),
+                PostProcessJobStatus::Blocked,
+            ),
+            (
+                "mf-cancelled",
+                "cancelled",
+                1,
+                5,
+                None,
+                now - chrono::Duration::days(5),
+                PostProcessJobStatus::Cancelled,
+            ),
+        ];
+
+        for (mf_id, status, attempts, max_attempts, last_error, finished_at, _) in cases {
+            let path = dir.path().join(format!("{mf_id}.mkv"));
+            std::fs::write(&path, format!("bytes-{mf_id}")).unwrap();
+            let mf = MediaFileEntry {
+                id: mf_id.into(),
+                quality_label: "1080p".into(),
+                score: 100,
+                ..MediaFileEntry::discovered(
+                    "mov-dl",
+                    path.clone(),
+                    &std::fs::metadata(&path).unwrap(),
+                )
+            };
+            db.insert_media_file(&mf).await.unwrap();
+            let rev_db = Database::capture_media_revision(&mf).await.unwrap();
+            let mf_id_rev = mf_id.to_string();
+            db.with_conn(move |conn| rev_db.record(conn, &mf_id_rev))
+                .await
+                .unwrap();
+
+            let rev_s = subtitle_file_revision(&path).unwrap();
+            let fin_s = finished_at.to_rfc3339_opts(SecondsFormat::Secs, true);
+            let detail_s = json!({
+                "file_revision": rev_s,
+                "missing_languages": ["en"],
+                "missing_slots": [{
+                    "lang": "en",
+                    "forced": false,
+                    "hi": "exclude",
+                    "is_upgrade": false,
+                    "existing_track_id": null,
+                    "existing_score": null,
+                    "existing_hash_matched": false,
+                    "needs_download": true
+                }],
+            })
+            .to_string();
+            let job_id = format!("bazarr:fetch:{mf_id}");
+            let st_s = status.to_string();
+            let err_s = last_error.map(str::to_string);
+            let mf_s = mf_id.to_string();
+            db.with_conn(move |conn| {
+                conn.execute(
+                    "INSERT INTO postprocess_jobs (
+                        id, module_id, catalog_item_id, media_file_id, job_kind, status,
+                        priority, attempts, max_attempts, next_run_at, finished_at, last_error,
+                        inode_lock_checked, dry_run, detail_json, result_json, created_at, updated_at
+                     ) VALUES (?1, 'subtitles', 'mov-dl', ?2, 'subtitle_fetch', ?3,
+                               70, ?4, ?5, ?6, ?6, ?7, 1, 0, ?8, '{}', ?6, ?6)",
+                    params![job_id, mf_s, st_s, attempts, max_attempts, fin_s, err_s, detail_s],
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        }
+
+        let module = SubtitleModule::new(db.clone(), vec!["en".into()]).with_subtitles_config(
+            SubtitlesModuleConfig {
+                live_enabled: true,
+                ..Default::default()
+            },
+        );
+        let rep = module
+            .scan_library_with_live_guard(false, true)
+            .await
+            .unwrap();
+        assert_eq!(rep.queued_count, 1);
+
+        for (mf_id, _, _, _, _, _, expected_status) in cases {
+            let job = get_postprocess_job(&db, &format!("bazarr:fetch:{mf_id}"))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(job.status, expected_status, "unexpected status for {mf_id}");
+            if mf_id == "mf-dl-aged" {
+                assert_eq!(job.attempts, 0);
+            }
+        }
     }
 }

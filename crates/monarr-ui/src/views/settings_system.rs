@@ -289,25 +289,23 @@ fn cfg_url_field(
     sig: RwSignal<String>,
     dirty: RwSignal<bool>,
 ) -> AnyView {
-    d::el(
+    crate::components::dom::el2(
         "field",
-        vec![
-            d::label_for(id, label.to_string()),
-            d::input_ex(d::InputCfg {
-                id,
-                cls: "input-sm",
-                min: "",
-                step: "",
-                ty: Box::new(|| "url"),
-                placeholder: Box::new(move || ph.to_string()),
-                value: Box::new(move || sig.get()),
-                on_input: Box::new(move |v| {
-                    sig.set(v);
-                    dirty.set(true);
-                }),
-                on_enter: None,
+        d::label_for(id, label.to_string()),
+        d::input_ex(d::InputCfg {
+            id,
+            cls: "input-sm",
+            min: "",
+            step: "",
+            ty: Box::new(|| "url"),
+            placeholder: Box::new(move || ph.to_string()),
+            value: Box::new(move || sig.get()),
+            on_input: Box::new(move |v| {
+                sig.set(v);
+                dirty.set(true);
             }),
-        ],
+            on_enter: None,
+        }),
     )
 }
 
@@ -401,14 +399,12 @@ fn render_health_kpis(tel: &Value, readiness: &Value) -> AnyView {
         crate::api::sbuf!(ws_ev, " events · ", ws_gl, " globe · ", ws_tot, " total")
     };
 
-    d::el(
+    crate::components::dom::el4(
         "kpi-grid",
-        vec![
-            d::kpi_card("Runtime Uptime", uptime, uptime_detail),
-            d::kpi_card("Memory RSS", rss_val, rss_detail),
-            d::kpi_tone("HTTP Traffic & Errors", http_val, http_detail, http_tone),
-            d::kpi_card("Live WebSockets", ws_val, ws_detail),
-        ],
+        d::kpi_card("Runtime Uptime", uptime, uptime_detail),
+        d::kpi_card("Memory RSS", rss_val, rss_detail),
+        d::kpi_tone("HTTP Traffic & Errors", http_val, http_detail, http_tone),
+        d::kpi_card("Live WebSockets", ws_val, ws_detail),
     )
 }
 
@@ -436,24 +432,22 @@ fn render_mcp_card(
             let enable_http = b_field(mcp_cfg, &["enable_http"])
                 && (web_cfg.is_null() || b_field(web_cfg, &["enable_mcp_http"]));
             let enable_stdio = b_field(mcp_cfg, &["enable_stdio"]);
-            d::el(
+            crate::components::dom::el3(
                 "flex wrap",
-                vec![
-                    d::status_badge(badge_tone, badge_lbl),
-                    d::status_badge(
-                        if enable_http { "ok" } else { "info" },
-                        if enable_http { "HTTP On" } else { "HTTP Off" }.to_string(),
-                    ),
-                    d::status_badge(
-                        if enable_stdio { "ok" } else { "info" },
-                        if enable_stdio {
-                            "Stdio On"
-                        } else {
-                            "Stdio Off"
-                        }
-                        .to_string(),
-                    ),
-                ],
+                d::status_badge(badge_tone, badge_lbl),
+                d::status_badge(
+                    if enable_http { "ok" } else { "info" },
+                    if enable_http { "HTTP On" } else { "HTTP Off" }.to_string(),
+                ),
+                d::status_badge(
+                    if enable_stdio { "ok" } else { "info" },
+                    if enable_stdio {
+                        "Stdio On"
+                    } else {
+                        "Stdio Off"
+                    }
+                    .to_string(),
+                ),
             )
         }))],
     );
@@ -480,7 +474,7 @@ fn render_mcp_card(
             .map(ToString::to_string)
             .collect();
         let toolsets_badge = if toolsets.is_empty() {
-            d::span_t("badge info", "Toolsets: All Active".to_string())
+            crate::components::dom::span_s("badge info", "Toolsets: All Active")
         } else {
             let joined = toolsets.join(", ");
             let cnt = toolsets.len();
@@ -540,13 +534,7 @@ fn render_mcp_card(
         )
     }));
 
-    let snippets = d::el(
-        "subbox stack",
-        vec![
-            d::el(
-                "row",
-                vec![
-                    d::el_role(
+    let snippets = crate::components::dom::el3("subbox stack", crate::components::dom::el2("row", d::el_role(
                         "segmented",
                         "tablist",
                         "MCP Quick-Connect Snippets".to_string(),
@@ -556,8 +544,7 @@ fn render_mcp_card(
                             d::tab_btn(mcp_tab, "json", "Claude / Cursor / AGY JSON"),
                             d::tab_btn(mcp_tab, "curl", "curl Probe"),
                         ],
-                    ),
-                    d::btn_boxed(
+                    ), d::btn_boxed(
                         "btn sm primary",
                         "Copy Snippet".to_string(),
                         false,
@@ -568,29 +555,16 @@ fn render_mcp_card(
                             );
                             copy_to_clipboard(app, snippet, "Copied MCP quick-connect snippet");
                         }),
-                    ),
-                ],
-            ),
-            d::pre_dyn(
+                    )), d::pre_dyn(
                 "code-block scroll-xs sensitive-text",
                 Box::new(move || mcp_snippet(mcp_tab.get().as_str(), &mcp_url_for(&cfg.get()))),
-            ),
-            d::el(
-                "field-hint",
-                vec![
-                    d::text("Never embed live tokens in shared configs — replace "),
-                    d::span_t("mono", "<YOUR_MCP_TOKEN>".to_string()),
-                    d::text(" with your MCP/Web bearer token. Static route/token or weakening edits require restart."),
-                ],
-            ),
-        ],
-    );
+            ), crate::components::dom::el3("field-hint", d::text("Never embed live tokens in shared configs — replace "), crate::components::dom::span_s("mono", "<YOUR_MCP_TOKEN>"), d::text(" with your MCP/Web bearer token. Static route/token or weakening edits require restart.")));
 
     let audit_log = d::dyn_v_boxed(Box::new(move || {
         let audit_rows = mcp_audit.get();
         let is_unavail = audit_unavail.get();
         let count_badge = if is_unavail {
-            d::span_t("badge", "Audit endpoint unavailable".to_string())
+            crate::components::dom::span_s("badge", "Audit endpoint unavailable")
         } else {
             d::span_t(
                 "badge mono",
@@ -628,7 +602,7 @@ fn render_mcp_card(
                         if dry_run { "Dry-Run" } else { "Live" }.to_string(),
                     )];
                     if confirmed {
-                        mode_kids.push(d::span_t("badge ok", "Confirmed".to_string()));
+                        mode_kids.push(crate::components::dom::span_s("badge ok", "Confirmed"));
                     }
                     d::tr_cells(vec![
                         d::td_t("mono nowrap", ts),
@@ -654,22 +628,18 @@ fn render_mcp_card(
                 rows,
             )
         };
-        d::el(
+        crate::components::dom::el2(
             "stack g-8",
-            vec![
-                d::el(
-                    "row",
-                    vec![
-                        d::strong_cls("fs-13", "Recent MCP Audit Log".to_string()),
-                        count_badge,
-                    ],
-                ),
-                body,
-            ],
+            crate::components::dom::el2(
+                "row",
+                crate::components::dom::strong_cls_s("fs-13", "Recent MCP Audit Log"),
+                count_badge,
+            ),
+            body,
         )
     }));
 
-    d::el("card", vec![head, guardrails, snippets, audit_log])
+    crate::components::dom::el4("card", head, guardrails, snippets, audit_log)
 }
 
 fn render_config_editor_card(
@@ -768,22 +738,19 @@ fn render_config_editor_card(
         if !locked {
             return d::empty();
         }
-        d::el(
-            "banner warn",
-            vec![d::span_kids(
+        crate::components::dom::el1("banner warn", d::span_kids(
                 "flex",
                 vec![
                     d::icon(IconKind::Lock, 15),
                     d::span_kids(
                         "",
                         vec![
-                            d::strong_t("Runtime mutations are locked".to_string()),
+                            crate::components::dom::strong_s("Runtime mutations are locked"),
                             d::text(" — settings cannot be changed here. To unlock, stop Monarr, run monarr unlock-mutations, set lock_runtime_mutations = false in monarr.toml and start it again."),
                         ],
                     ),
                 ],
-            )],
-        )
+            ))
     }));
 
     let err_banner = d::show_if_boxed(
@@ -812,7 +779,7 @@ fn render_config_editor_card(
     let col_safety = d::el(
         "subbox stack",
         vec![
-            d::strong_cls("fs-13", "Safety & Guardrails".to_string()),
+            crate::components::dom::strong_cls_s("fs-13", "Safety & Guardrails"),
             cfg_checkbox(
                 "Lock runtime mutations (shadow mode)",
                 form.lock_mutations,
@@ -821,10 +788,7 @@ fn render_config_editor_card(
             d::show_if_boxed(
                 Box::new(move || form.lock_mutations.get()),
                 Box::new(|| {
-                    d::div_t(
-                        "field-hint",
-                        "Once saved, this page cannot turn the lock off. Stop Monarr and run monarr unlock-mutations to release it.".to_string(),
-                    )
+                    crate::components::dom::div_s("field-hint", "Once saved, this page cannot turn the lock off. Stop Monarr and run monarr unlock-mutations to release it.")
                 }),
             ),
             cfg_checkbox(
@@ -839,9 +803,9 @@ fn render_config_editor_card(
                     .and_then(Value::as_bool)
                     == Some(true);
                 if hard_lock {
-                    d::div_t(
+                    crate::components::dom::div_s(
                         "field-hint",
-                        "guardian.lock_dry_run is active in monarr.toml.".to_string(),
+                        "guardian.lock_dry_run is active in monarr.toml.",
                     )
                 } else {
                     d::empty()
@@ -855,96 +819,88 @@ fn render_config_editor_card(
         ],
     );
 
-    let col_web = d::el(
+    let col_web = crate::components::dom::el4(
         "subbox stack",
-        vec![
-            d::strong_cls("fs-13", "Web & Integrations".to_string()),
-            cfg_checkbox(
-                "Enable Torznab proxy (/torznab)",
-                form.torznab_proxy,
+        crate::components::dom::strong_cls_s("fs-13", "Web & Integrations"),
+        cfg_checkbox(
+            "Enable Torznab proxy (/torznab)",
+            form.torznab_proxy,
+            form.dirty,
+        ),
+        crate::components::dom::el1(
+            "sensitive-text",
+            d::dyn_v_boxed(Box::new(move || {
+                // The running daemon refuses a new assistant address, and one
+                // refused key rejects the whole save.
+                let url = cfg
+                    .get()
+                    .pointer("/web/assistant_url")
+                    .and_then(Value::as_str)
+                    .unwrap_or("not set")
+                    .to_string();
+                crate::components::dom::el3(
+                    "field",
+                    crate::components::dom::strong_cls_s("fs-12", "Assistant Sidecar URL"),
+                    d::span_t("mono", url),
+                    crate::components::dom::div_s(
+                        "field-hint",
+                        "Change web.assistant_url in monarr.toml and restart.",
+                    ),
+                )
+            })),
+        ),
+        crate::components::dom::el1(
+            "sensitive-text",
+            cfg_url_field(
+                "cfg-tv-gateway-url",
+                "TV Gateway URL",
+                "http://127.0.0.1:8765",
+                form.tv_gateway_url,
                 form.dirty,
             ),
-            d::el(
-                "sensitive-text",
-                vec![d::dyn_v_boxed(Box::new(move || {
-                    // The running daemon refuses a new assistant address, and one
-                    // refused key rejects the whole save.
-                    let url = cfg
-                        .get()
-                        .pointer("/web/assistant_url")
-                        .and_then(Value::as_str)
-                        .unwrap_or("not set")
-                        .to_string();
-                    d::el(
-                        "field",
-                        vec![
-                            d::strong_cls("fs-12", "Assistant Sidecar URL".to_string()),
-                            d::span_t("mono", url),
-                            d::div_t(
-                                "field-hint",
-                                "Change web.assistant_url in monarr.toml and restart.".to_string(),
-                            ),
-                        ],
-                    )
-                }))],
-            ),
-            d::el(
-                "sensitive-text",
-                vec![cfg_url_field(
-                    "cfg-tv-gateway-url",
-                    "TV Gateway URL",
-                    "http://127.0.0.1:8765",
-                    form.tv_gateway_url,
-                    form.dirty,
-                )],
-            ),
-        ],
+        ),
     );
 
-    let col_storage = d::el(
+    let col_storage = crate::components::dom::el4(
         "subbox stack",
-        vec![
-            d::strong_cls("fs-13", "Storage & Media".to_string()),
-            d::el(
-                "field",
-                vec![
-                    d::label_for("cfg-import-mode", "Import Mode".to_string()),
-                    d::select_ex(
-                        "cfg-import-mode",
-                        "input-sm",
-                        "",
-                        Box::new(move || form.import_mode.get()),
-                        Box::new(move |v| {
-                            form.import_mode.set(v);
-                            form.dirty.set(true);
-                        }),
-                        Box::new(|| {
-                            [
-                                ("hardlink_or_copy", "hardlink_or_copy (Recommended)"),
-                                ("hardlink", "hardlink (Strict)"),
-                                ("copy", "copy"),
-                                ("move", "move"),
-                                ("reflink", "reflink"),
-                                ("symlink", "symlink"),
-                            ]
-                            .into_iter()
-                            .map(|(v, l)| (v.to_string(), l.to_string()))
-                            .collect()
-                        }),
-                    ),
-                ],
+        crate::components::dom::strong_cls_s("fs-13", "Storage & Media"),
+        crate::components::dom::el2(
+            "field",
+            d::label_for("cfg-import-mode", "Import Mode".to_string()),
+            d::select_ex(
+                "cfg-import-mode",
+                "input-sm",
+                "",
+                Box::new(move || form.import_mode.get()),
+                Box::new(move |v| {
+                    form.import_mode.set(v);
+                    form.dirty.set(true);
+                }),
+                Box::new(|| {
+                    [
+                        ("hardlink_or_copy", "hardlink_or_copy (Recommended)"),
+                        ("hardlink", "hardlink (Strict)"),
+                        ("copy", "copy"),
+                        ("move", "move"),
+                        ("reflink", "reflink"),
+                        ("symlink", "symlink"),
+                    ]
+                    .into_iter()
+                    .map(|(v, l)| (v.to_string(), l.to_string()))
+                    .collect()
+                }),
             ),
-            cfg_checkbox(
-                "Read local poster/fanart sidecars",
-                form.sidecar_read,
-                form.dirty,
-            ),
-            cfg_checkbox(
-                "Write local poster/fanart sidecars",
-                form.sidecar_write,
-                form.dirty,
-            ),
-        ],
+        ),
+        cfg_checkbox(
+            "Read local poster/fanart sidecars",
+            form.sidecar_read,
+            form.dirty,
+        ),
+        cfg_checkbox(
+            "Write local poster/fanart sidecars",
+            form.sidecar_write,
+            form.dirty,
+        ),
     );
 
     let raw_cfg = d::dyn_v_boxed(Box::new(move || {
@@ -958,36 +914,31 @@ fn render_config_editor_card(
             "debug-raw",
             "",
             d::text("Full Effective Configuration (Redacted JSON)"),
-            vec![d::el(
+            vec![crate::components::dom::el2(
                 "stack mt-8",
-                vec![
-                    d::el(
-                        "row",
-                        vec![
-                            d::span_t(
-                                "field-hint",
-                                "All SecretString credentials are automatically redacted."
-                                    .to_string(),
-                            ),
-                            d::btn_boxed(
-                                "btn xs",
-                                "Copy JSON".to_string(),
-                                false,
-                                Box::new(move || {
-                                    copy_to_clipboard(
-                                        app,
-                                        pretty_copy.clone(),
-                                        "Copied redacted configuration JSON",
-                                    );
-                                }),
-                            ),
-                        ],
+                crate::components::dom::el2(
+                    "row",
+                    crate::components::dom::span_s(
+                        "field-hint",
+                        "All SecretString credentials are automatically redacted.",
                     ),
-                    d::pre_dyn(
-                        "code-block sensitive-text scroll-md",
-                        Box::new(move || pretty.clone()),
+                    d::btn_boxed(
+                        "btn xs",
+                        "Copy JSON".to_string(),
+                        false,
+                        Box::new(move || {
+                            copy_to_clipboard(
+                                app,
+                                pretty_copy.clone(),
+                                "Copied redacted configuration JSON",
+                            );
+                        }),
                     ),
-                ],
+                ),
+                d::pre_dyn(
+                    "code-block sensitive-text scroll-md",
+                    Box::new(move || pretty.clone()),
+                ),
             )],
         )
     }));
@@ -998,131 +949,127 @@ fn render_config_editor_card(
             head,
             lock_banner,
             err_banner,
-            d::el("three-col", vec![col_safety, col_web, col_storage]),
+            crate::components::dom::el3("three-col", col_safety, col_web, col_storage),
             raw_cfg,
         ],
     )
 }
 
 fn render_routes_card(tel: RwSignal<Value>, route_filter: RwSignal<String>) -> AnyView {
-    d::el(
+    crate::components::dom::el2(
         "card",
-        vec![
-            d::card_head(
-                "Route Performance & Latency",
-                "Top normalized HTTP routes sorted by peak latency (>=500ms or 5xx highlighted)",
-                vec![d::input_sig(
-                    "search",
-                    "input-sm mw-190",
-                    "Filter routes...",
-                    route_filter,
-                )],
-            ),
-            d::dyn_v_boxed(Box::new(move || {
-                let t = tel.get();
-                let q = route_filter.get().trim().to_ascii_lowercase();
-                let filtered: Vec<Value> = arr_field(&t, &["routes"])
-                    .iter()
-                    .filter(|r| {
-                        q.is_empty() || s_field(r, &["route"]).to_ascii_lowercase().contains(&q)
-                    })
-                    .cloned()
-                    .collect();
-                let slow_cnt = filtered
-                    .iter()
-                    .filter(|r| i_field(r, &["max_ms"]) >= 500)
-                    .count();
-                let err5_cnt = filtered
-                    .iter()
-                    .filter(|r| i_field(r, &["errors_5xx"]) > 0)
-                    .count();
+        d::card_head(
+            "Route Performance & Latency",
+            "Top normalized HTTP routes sorted by peak latency (>=500ms or 5xx highlighted)",
+            vec![d::input_sig(
+                "search",
+                "input-sm mw-190",
+                "Filter routes...",
+                route_filter,
+            )],
+        ),
+        d::dyn_v_boxed(Box::new(move || {
+            let t = tel.get();
+            let q = route_filter.get().trim().to_ascii_lowercase();
+            let filtered: Vec<Value> = arr_field(&t, &["routes"])
+                .iter()
+                .filter(|r| {
+                    q.is_empty() || s_field(r, &["route"]).to_ascii_lowercase().contains(&q)
+                })
+                .cloned()
+                .collect();
+            let slow_cnt = filtered
+                .iter()
+                .filter(|r| i_field(r, &["max_ms"]) >= 500)
+                .count();
+            let err5_cnt = filtered
+                .iter()
+                .filter(|r| i_field(r, &["errors_5xx"]) > 0)
+                .count();
 
-                if filtered.is_empty() {
-                    return d::empty_state(
-                        if t.is_null() {
-                            "Loading route telemetry..."
-                        } else {
-                            "No matching HTTP routes"
-                        },
-                        "",
-                    );
-                }
+            if filtered.is_empty() {
+                return d::empty_state(
+                    if t.is_null() {
+                        "Loading route telemetry..."
+                    } else {
+                        "No matching HTTP routes"
+                    },
+                    "",
+                );
+            }
 
-                let mut badges = vec![d::span_t(
-                    "badge mono",
-                    crate::api::fmt_suf(&(filtered.len()), " routes"),
-                )];
-                if slow_cnt > 0 {
-                    badges.push(d::status_badge(
-                        "warn",
-                        crate::api::fmt_suf(&(slow_cnt), " slow (>=500ms)"),
-                    ));
-                }
-                if err5_cnt > 0 {
-                    badges.push(d::status_badge(
-                        "danger",
-                        crate::api::fmt_suf(&(err5_cnt), " with 5xx"),
-                    ));
-                }
+            let mut badges = vec![d::span_t(
+                "badge mono",
+                crate::api::fmt_suf(&(filtered.len()), " routes"),
+            )];
+            if slow_cnt > 0 {
+                badges.push(d::status_badge(
+                    "warn",
+                    crate::api::fmt_suf(&(slow_cnt), " slow (>=500ms)"),
+                ));
+            }
+            if err5_cnt > 0 {
+                badges.push(d::status_badge(
+                    "danger",
+                    crate::api::fmt_suf(&(err5_cnt), " with 5xx"),
+                ));
+            }
 
-                let rows: Vec<AnyView> = filtered
-                    .into_iter()
-                    .map(|r| {
-                        let route = s_field(&r, &["route"]).to_string();
-                        let count = i_field(&r, &["count"]);
-                        let avg_ms = f_field(&r, &["avg_ms"]);
-                        let max_ms = i_field(&r, &["max_ms"]);
-                        let e4 = i_field(&r, &["errors_4xx"]);
-                        let e5 = i_field(&r, &["errors_5xx"]);
-                        let is_5xx = e5 > 0;
-                        let is_slow = max_ms >= 500;
-                        let row_cls = if is_5xx {
-                            "bg-danger"
-                        } else if is_slow {
-                            "bg-warn"
-                        } else {
-                            ""
-                        };
-                        let route_title = route.clone();
-                        let max_cell = if max_ms >= 1000 {
-                            d::span_t("badge danger mono", crate::api::fmt_suf(&(max_ms), " ms"))
-                        } else if is_slow {
-                            d::span_t("badge warn mono", crate::api::fmt_suf(&(max_ms), " ms"))
-                        } else {
-                            d::span_t("", crate::api::fmt_suf(&(max_ms), " ms"))
-                        };
-                        let e5_cell = if is_5xx {
-                            d::span_t("badge danger mono", e5.to_string())
-                        } else {
-                            d::span_t("", "0".to_string())
-                        };
-                        d::tr_cls(
-                            row_cls,
-                            vec![
-                                d::td_t_title("mono trunc maxw-200", route_title, route),
-                                d::td_t("mono", count.to_string()),
-                                d::td_t("mono", fmt_fixed1(avg_ms)),
-                                d::td_v("mono", max_cell),
-                                d::td_t("mono", e4.to_string()),
-                                d::td_v("mono", e5_cell),
-                            ],
-                        )
-                    })
-                    .collect();
+            let rows: Vec<AnyView> = filtered
+                .into_iter()
+                .map(|r| {
+                    let route = s_field(&r, &["route"]).to_string();
+                    let count = i_field(&r, &["count"]);
+                    let avg_ms = f_field(&r, &["avg_ms"]);
+                    let max_ms = i_field(&r, &["max_ms"]);
+                    let e4 = i_field(&r, &["errors_4xx"]);
+                    let e5 = i_field(&r, &["errors_5xx"]);
+                    let is_5xx = e5 > 0;
+                    let is_slow = max_ms >= 500;
+                    let row_cls = if is_5xx {
+                        "bg-danger"
+                    } else if is_slow {
+                        "bg-warn"
+                    } else {
+                        ""
+                    };
+                    let route_title = route.clone();
+                    let max_cell = if max_ms >= 1000 {
+                        d::span_t("badge danger mono", crate::api::fmt_suf(&(max_ms), " ms"))
+                    } else if is_slow {
+                        d::span_t("badge warn mono", crate::api::fmt_suf(&(max_ms), " ms"))
+                    } else {
+                        d::span_t("", crate::api::fmt_suf(&(max_ms), " ms"))
+                    };
+                    let e5_cell = if is_5xx {
+                        d::span_t("badge danger mono", e5.to_string())
+                    } else {
+                        crate::components::dom::span_s("", "0")
+                    };
+                    d::tr_cls(
+                        row_cls,
+                        vec![
+                            d::td_t_title("mono trunc maxw-200", route_title, route),
+                            d::td_t("mono", count.to_string()),
+                            d::td_t("mono", fmt_fixed1(avg_ms)),
+                            d::td_v("mono", max_cell),
+                            d::td_t("mono", e4.to_string()),
+                            d::td_v("mono", e5_cell),
+                        ],
+                    )
+                })
+                .collect();
 
-                d::el(
-                    "stack",
-                    vec![
-                        d::el("flex wrap", badges),
-                        d::table_wrap(
-                            &["Route", "Reqs", "Avg ms", "Max ms", "4xx", "5xx"],
-                            "scroll-lg",
-                            rows,
-                        ),
-                    ],
-                )
-            })),
-        ],
+            crate::components::dom::el2(
+                "stack",
+                d::el("flex wrap", badges),
+                d::table_wrap(
+                    &["Route", "Reqs", "Avg ms", "Max ms", "4xx", "5xx"],
+                    "scroll-lg",
+                    rows,
+                ),
+            )
+        })),
     )
 }
 
@@ -1178,186 +1125,178 @@ fn render_errors_panel(
         }),
     );
 
-    d::el(
+    crate::components::dom::el2(
         "card",
-        vec![
-            d::card_head(
-                "Active Site Errors",
-                "HTTP 5xx, slow routes & browser telemetry incidents",
-                vec![auto_rem_chk],
-            ),
-            d::dyn_v_boxed(Box::new(move || {
-                let err_snap = web_errors.get();
-                let unavail = errors_unavail.get();
-                let active_items: Vec<Value> = arr_field(&err_snap, &["items"])
-                    .iter()
-                    .filter(|it| !b_field(it, &["dismissed"]))
-                    .cloned()
-                    .collect();
+        d::card_head(
+            "Active Site Errors",
+            "HTTP 5xx, slow routes & browser telemetry incidents",
+            vec![auto_rem_chk],
+        ),
+        d::dyn_v_boxed(Box::new(move || {
+            let err_snap = web_errors.get();
+            let unavail = errors_unavail.get();
+            let active_items: Vec<Value> = arr_field(&err_snap, &["items"])
+                .iter()
+                .filter(|it| !b_field(it, &["dismissed"]))
+                .cloned()
+                .collect();
 
-                // An old empty list does not show that nothing is wrong now.
-                if unavail && active_items.is_empty() {
-                    return d::empty_state(
-                        "Site errors endpoint unavailable",
-                        "Could not query /api/v1/web/errors on this daemon.",
-                    );
-                }
+            // An old empty list does not show that nothing is wrong now.
+            if unavail && active_items.is_empty() {
+                return d::empty_state(
+                    "Site errors endpoint unavailable",
+                    "Could not query /api/v1/web/errors on this daemon.",
+                );
+            }
 
-                if active_items.is_empty() {
-                    return d::el(
-                        "banner ok",
-                        vec![d::span_kids(
-                            "flex",
-                            vec![
-                                d::icon(IconKind::Check, 16),
-                                d::span_kids(
-                                    "",
-                                    vec![
-                                        d::strong_t("0 active errors".to_string()),
-                                        d::text(" — HTTP routes and UI telemetry are healthy."),
-                                    ],
-                                ),
-                            ],
-                        )],
-                    );
-                }
-
-                d::el(
-                    "stack",
-                    active_items
-                        .into_iter()
-                        .map(|it| {
-                            let fp = s_field(&it, &["fingerprint"]).to_string();
-                            let sev = s_field(&it, &["severity"]).to_string();
-                            let kind = s_field(&it, &["kind"]).to_string();
-                            let route = s_field(&it, &["route_or_tab"]).to_string();
-                            let msg = s_field(&it, &["message"]).to_string();
-                            let cnt = i_field(&it, &["count"]).max(1);
-                            let last = short_iso_time(s_field(&it, &["last_seen"]));
-                            let stage = s_field(&it, &["remediation_stage"]).to_string();
-                            let summary = s_field(&it, &["summary", "root_cause"]).to_string();
-                            let sev_tone = if sev.eq_ignore_ascii_case("warning") {
-                                "warn"
-                            } else {
-                                "danger"
-                            };
-                            let fp_rem = fp.clone();
-                            let fp_dis = fp.clone();
-                            let fp_dis_cmp = fp.clone();
-                            let fp_cmp = fp;
-
-                            let mut badges = vec![d::status_badge(
-                                sev_tone,
-                                if sev.is_empty() {
-                                    "error".to_string()
-                                } else {
-                                    sev
-                                },
-                            )];
-                            if !kind.is_empty() {
-                                badges.push(d::span_t("badge mono", kind));
-                            }
-                            if !route.is_empty() {
-                                badges.push(d::span_t("badge mono error-route", route));
-                            }
-                            badges.push(d::span_t("badge mono", crate::api::fmt_suf(&(cnt), "x")));
-                            if !stage.is_empty() && stage != "none" {
-                                badges.push(d::span_t("badge accent", stage));
-                            }
-
-                            let mut card_kids = vec![
-                                d::el(
-                                    "row",
-                                    vec![
-                                        d::el("flex wrap g-6", badges),
-                                        d::span_t("field-hint mono", last),
-                                    ],
-                                ),
-                                d::sensitive(msg),
-                            ];
-                            if !summary.is_empty() {
-                                card_kids.push(d::div_t("field-hint sensitive-text", summary));
-                            }
-                            card_kids.push(d::el(
-                                "flex wrap",
+            if active_items.is_empty() {
+                return crate::components::dom::el1(
+                    "banner ok",
+                    d::span_kids(
+                        "flex",
+                        vec![
+                            d::icon(IconKind::Check, 16),
+                            d::span_kids(
+                                "",
                                 vec![
-                                    d::btn_dis_fn(
-                                        "btn xs primary",
-                                        "Remediate",
-                                        Box::new(move || {
-                                            busy_fp.get().as_deref() == Some(fp_cmp.as_str())
-                                        }),
-                                        "",
-                                        Box::new(move || {
-                                            if busy_fp.get_untracked().is_some() {
-                                                return;
-                                            }
-                                            let f = fp_rem.clone();
-                                            busy_fp.set(Some(f.clone()));
-                                            spawn_local(async move {
-                                                match api_post(
-                                                    &crate::api::fmt_wrap(
-                                                        "/api/v1/web/errors/",
-                                                        &(url_encode(&f)),
-                                                        "/remediate",
-                                                    ),
-                                                    json!({}),
-                                                )
-                                                .await
-                                                {
-                                                    Ok(_) => {
-                                                        app.toast("ok", "Remediation dispatched");
-                                                        app.trigger_refresh();
-                                                    }
-                                                    Err(e) => app.toast("danger", e.to_string()),
-                                                }
-                                                let _ = busy_fp.try_set(None);
-                                            });
-                                        }),
-                                    ),
-                                    d::btn_dis_fn(
-                                        "btn xs",
-                                        "Dismiss",
-                                        Box::new(move || {
-                                            busy_fp.get().as_deref() == Some(fp_dis_cmp.as_str())
-                                        }),
-                                        "",
-                                        Box::new(move || {
-                                            if busy_fp.get_untracked().is_some() {
-                                                return;
-                                            }
-                                            let f = fp_dis.clone();
-                                            busy_fp.set(Some(f.clone()));
-                                            spawn_local(async move {
-                                                match api_post(
-                                                    &crate::api::fmt_wrap(
-                                                        "/api/v1/web/errors/",
-                                                        &(url_encode(&f)),
-                                                        "/dismiss",
-                                                    ),
-                                                    json!({}),
-                                                )
-                                                .await
-                                                {
-                                                    Ok(v) => {
-                                                        let _ = web_errors.try_set(v);
-                                                        app.toast("ok", "Error dismissed");
-                                                        app.trigger_refresh();
-                                                    }
-                                                    Err(e) => app.toast("danger", e.to_string()),
-                                                }
-                                                let _ = busy_fp.try_set(None);
-                                            });
-                                        }),
-                                    ),
+                                    crate::components::dom::strong_s("0 active errors"),
+                                    d::text(" — HTTP routes and UI telemetry are healthy."),
                                 ],
-                            ));
-                            d::el("subbox stack", card_kids)
-                        })
-                        .collect(),
-                )
-            })),
-        ],
+                            ),
+                        ],
+                    ),
+                );
+            }
+
+            d::el(
+                "stack",
+                active_items
+                    .into_iter()
+                    .map(|it| {
+                        let fp = s_field(&it, &["fingerprint"]).to_string();
+                        let sev = s_field(&it, &["severity"]).to_string();
+                        let kind = s_field(&it, &["kind"]).to_string();
+                        let route = s_field(&it, &["route_or_tab"]).to_string();
+                        let msg = s_field(&it, &["message"]).to_string();
+                        let cnt = i_field(&it, &["count"]).max(1);
+                        let last = short_iso_time(s_field(&it, &["last_seen"]));
+                        let stage = s_field(&it, &["remediation_stage"]).to_string();
+                        let summary = s_field(&it, &["summary", "root_cause"]).to_string();
+                        let sev_tone = if sev.eq_ignore_ascii_case("warning") {
+                            "warn"
+                        } else {
+                            "danger"
+                        };
+                        let fp_rem = fp.clone();
+                        let fp_dis = fp.clone();
+                        let fp_dis_cmp = fp.clone();
+                        let fp_cmp = fp;
+
+                        let mut badges = vec![d::status_badge(
+                            sev_tone,
+                            if sev.is_empty() {
+                                "error".to_string()
+                            } else {
+                                sev
+                            },
+                        )];
+                        if !kind.is_empty() {
+                            badges.push(d::span_t("badge mono", kind));
+                        }
+                        if !route.is_empty() {
+                            badges.push(d::span_t("badge mono error-route", route));
+                        }
+                        badges.push(d::span_t("badge mono", crate::api::fmt_suf(&(cnt), "x")));
+                        if !stage.is_empty() && stage != "none" {
+                            badges.push(d::span_t("badge accent", stage));
+                        }
+
+                        let mut card_kids = vec![
+                            crate::components::dom::el2(
+                                "row",
+                                d::el("flex wrap g-6", badges),
+                                d::span_t("field-hint mono", last),
+                            ),
+                            d::sensitive(msg),
+                        ];
+                        if !summary.is_empty() {
+                            card_kids.push(d::div_t("field-hint sensitive-text", summary));
+                        }
+                        card_kids.push(crate::components::dom::el2(
+                            "flex wrap",
+                            d::btn_dis_fn(
+                                "btn xs primary",
+                                "Remediate",
+                                Box::new(move || busy_fp.get().as_deref() == Some(fp_cmp.as_str())),
+                                "",
+                                Box::new(move || {
+                                    if busy_fp.get_untracked().is_some() {
+                                        return;
+                                    }
+                                    let f = fp_rem.clone();
+                                    busy_fp.set(Some(f.clone()));
+                                    spawn_local(async move {
+                                        match api_post(
+                                            &crate::api::fmt_wrap(
+                                                "/api/v1/web/errors/",
+                                                &(url_encode(&f)),
+                                                "/remediate",
+                                            ),
+                                            json!({}),
+                                        )
+                                        .await
+                                        {
+                                            Ok(_) => {
+                                                app.toast("ok", "Remediation dispatched");
+                                                app.trigger_refresh();
+                                            }
+                                            Err(e) => app.toast("danger", e.to_string()),
+                                        }
+                                        let _ = busy_fp.try_set(None);
+                                    });
+                                }),
+                            ),
+                            d::btn_dis_fn(
+                                "btn xs",
+                                "Dismiss",
+                                Box::new(move || {
+                                    busy_fp.get().as_deref() == Some(fp_dis_cmp.as_str())
+                                }),
+                                "",
+                                Box::new(move || {
+                                    if busy_fp.get_untracked().is_some() {
+                                        return;
+                                    }
+                                    let f = fp_dis.clone();
+                                    busy_fp.set(Some(f.clone()));
+                                    spawn_local(async move {
+                                        match api_post(
+                                            &crate::api::fmt_wrap(
+                                                "/api/v1/web/errors/",
+                                                &(url_encode(&f)),
+                                                "/dismiss",
+                                            ),
+                                            json!({}),
+                                        )
+                                        .await
+                                        {
+                                            Ok(v) => {
+                                                let _ = web_errors.try_set(v);
+                                                app.toast("ok", "Error dismissed");
+                                                app.trigger_refresh();
+                                            }
+                                            Err(e) => app.toast("danger", e.to_string()),
+                                        }
+                                        let _ = busy_fp.try_set(None);
+                                    });
+                                }),
+                            ),
+                        ));
+                        d::el("subbox stack", card_kids)
+                    })
+                    .collect(),
+            )
+        })),
     )
 }
 
@@ -1375,7 +1314,7 @@ pub fn system_workspace() -> AnyView {
     let cfg_error = d::sig_opt_str();
     let cfg_load_err = d::sig_opt_str();
     let tel_load_err = d::sig_opt_str();
-    let sys_seq = RwSignal::new(0u64);
+    let sys_seq = crate::components::dom::sig_u64(0);
     let busy_fp = d::sig_opt_str();
     let form = CfgForm::new();
 
@@ -1496,12 +1435,10 @@ pub fn system_workspace() -> AnyView {
             super::overview::event_viewer(app),
             render_mcp_card(app, cfg, mcp_tab, mcp_audit, audit_unavail),
             render_config_editor_card(app, cfg, form, cfg_saving, cfg_error),
-            d::el(
+            crate::components::dom::el2(
                 "two-col",
-                vec![
-                    render_routes_card(tel, route_filter),
-                    render_errors_panel(app, web_errors, tel, errors_unavail, busy_fp),
-                ],
+                render_routes_card(tel, route_filter),
+                render_errors_panel(app, web_errors, tel, errors_unavail, busy_fp),
             ),
         ],
     )

@@ -21,9 +21,9 @@ mod accounting;
 mod archive;
 pub(super) mod episode;
 mod local;
-mod preference;
+pub(crate) mod preference;
 
-pub use local::ReviewedOriginal;
+pub use local::{ReviewedOriginal, ReviewedRequest};
 pub use monarr_core::STORAGE_POLICY_KEY;
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]

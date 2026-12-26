@@ -245,7 +245,7 @@ pub(super) fn panel(
             return d::empty();
         };
         let step = RwSignal::new(Step::Idle);
-        let prio_in = RwSignal::new(String::new());
+        let prio_in = crate::components::dom::sig_str("");
         k::dyn_v(Box::new(move || {
             let job = job.clone();
             let children = match step.get() {
@@ -257,7 +257,10 @@ pub(super) fn panel(
                         Box::new(move || run(current, step, prio_in, job.clone(), None)),
                     ),
                 ],
-                Step::Busy => vec![k::div_text("field-hint", "Loading group controls…".into())],
+                Step::Busy => vec![crate::components::dom::div_s(
+                    "field-hint",
+                    "Loading group controls…",
+                )],
                 Step::Finished(msg) => vec![
                     k::div_text("field-hint", msg.into()),
                     k::btn(
@@ -345,37 +348,35 @@ pub(super) fn panel(
                         k::div_text("field-hint mono", ctrl.summary()),
                     ];
                     if !ctrl.can_pause && ctrl.resume_at.is_some() {
-                        kids.push(k::div_text(
+                        kids.push(crate::components::dom::div_s(
                             "field-hint",
-                            "Existing time gate will be preserved.".into(),
+                            "Existing time gate will be preserved.",
                         ));
                     }
-                    kids.push(k::div(
+                    kids.push(crate::components::dom::el2(
                         "flex wrap g-6",
-                        vec![
-                            k::btn(
-                                "btn sm",
-                                "Cancel",
-                                Box::new(move || step.set(Step::Ready(c_back.clone()))),
-                            ),
-                            k::btn(
-                                "btn sm primary",
-                                if ctrl.can_pause {
-                                    "Confirm pause"
-                                } else {
-                                    "Confirm resume"
-                                },
-                                Box::new(move || {
-                                    run(
-                                        current,
-                                        step,
-                                        prio_in,
-                                        job.clone(),
-                                        Some((ctrl.clone(), op.clone())),
-                                    )
-                                }),
-                            ),
-                        ],
+                        k::btn(
+                            "btn sm",
+                            "Cancel",
+                            Box::new(move || step.set(Step::Ready(c_back.clone()))),
+                        ),
+                        k::btn(
+                            "btn sm primary",
+                            if ctrl.can_pause {
+                                "Confirm pause"
+                            } else {
+                                "Confirm resume"
+                            },
+                            Box::new(move || {
+                                run(
+                                    current,
+                                    step,
+                                    prio_in,
+                                    job.clone(),
+                                    Some((ctrl.clone(), op.clone())),
+                                )
+                            }),
+                        ),
                     ));
                     kids
                 }

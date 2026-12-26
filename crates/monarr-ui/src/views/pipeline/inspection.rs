@@ -130,6 +130,14 @@ impl Inspector {
     // queue. Usenet controls still require an independently matched queue row.
     pub fn on_home(self, app: AppState) -> AnyView {
         let admin = expect_context::<crate::AdminViews>();
+        let last_esc = RwSignal::new(app.escape_tick.get_untracked());
+        k::effect(Box::new(move || {
+            let cur = app.escape_tick.get();
+            if cur != last_esc.get_untracked() {
+                last_esc.set(cur);
+                self.hash.set(None);
+            }
+        }));
         k::effect(Box::new(move || {
             if !app.module_active("bt-external") {
                 self.hash.set(None);
@@ -147,7 +155,7 @@ impl Inspector {
                     "Transfer details".into(),
                     Box::new(close),
                     vec![
-                        d::h3_t("", "Transfer details".into()),
+                        crate::components::dom::h3_s("", "Transfer details"),
                         d::btn("btn", "Close", close),
                     ],
                     vec![pending],
@@ -205,12 +213,10 @@ pub(super) fn checked_transfer(
 }
 
 pub(super) fn retry_panel(reason: &str, retry: impl Fn() + 'static) -> AnyView {
-    d::el(
+    crate::components::dom::el2(
         "stack",
-        vec![
-            d::div_t("field-hint", reason.to_string()),
-            d::btn("btn sm", "Retry lookup", retry),
-        ],
+        d::div_t("field-hint", reason.to_string()),
+        d::btn("btn sm", "Retry lookup", retry),
     )
 }
 
@@ -220,9 +226,9 @@ pub(crate) fn transfer_preview(
     index: Option<usize>,
 ) -> AnyView {
     if !valid_hash(&hash) {
-        return d::div_t(
+        return crate::components::dom::div_s(
             "field-hint",
-            "No torrent hash recorded. Live inspection unavailable.".into(),
+            "No torrent hash recorded. Live inspection unavailable.",
         );
     }
     let data = d::sig_null();
@@ -251,10 +257,10 @@ pub(crate) fn transfer_preview(
             });
         }
         let Some(info) = v.get("info") else {
-            return d::div_t("field-hint", "Checking transfer…".into());
+            return crate::components::dom::div_s("field-hint", "Checking transfer…");
         };
         let mut items = vec![
-            d::div_t("field-label", "Live transfer · Read only".into()),
+            crate::components::dom::div_s("field-label", "Live transfer · Read only"),
             sk::sensitive(s_field(info, &["name"]).to_string()),
             sk::sensitive(s_field(info, &["instance_id"]).to_string()),
             d::div_t(
@@ -277,22 +283,20 @@ pub(crate) fn transfer_preview(
             })
             .collect();
         if matched.is_empty() || (index.is_some() && matched.len() != 1) {
-            items.push(d::div_t(
+            items.push(crate::components::dom::div_s(
                 "field-hint",
-                "File detail unavailable or ambiguous.".into(),
+                "File detail unavailable or ambiguous.",
             ));
         } else {
             for file in matched {
-                items.push(d::el(
+                items.push(crate::components::dom::el3(
                     "flex wrap",
-                    vec![
-                        sk::sensitive(s_field(file, &["path"]).to_string()),
-                        d::div_t(
-                            "field-hint",
-                            fmt_bytes(i_field(file, &["size_bytes"]).max(0) as u64),
-                        ),
-                        verification::file_badge(file),
-                    ],
+                    sk::sensitive(s_field(file, &["path"]).to_string()),
+                    d::div_t(
+                        "field-hint",
+                        fmt_bytes(i_field(file, &["size_bytes"]).max(0) as u64),
+                    ),
+                    verification::file_badge(file),
                 ));
             }
         }

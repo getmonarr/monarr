@@ -9,7 +9,7 @@ fn delete_pick_aria_label(incognito: bool, item_label: &str) -> String {
     if incognito {
         "Select duplicate file for deletion".to_string()
     } else {
-        format!("Select {item_label} for deletion")
+        crate::api::fmt_wrap("Select ", item_label, " for deletion")
     }
 }
 
@@ -91,17 +91,15 @@ fn label(row: &Value) -> String {
 }
 
 fn file_line(file: &Value, role: &'static str, class: &'static str) -> AnyView {
-    el(
+    crate::components::dom::el3(
         "dup-file",
-        vec![
-            span_t(class, role.into()),
-            strong_t(format!(
-                "{} · {}",
-                s_field(file, &["resolution"]),
-                fmt_bytes(file["bytes"].as_u64().unwrap_or_default())
-            )),
-            span_t("dup-path sensitive-text", s_field(file, &["path"]).into()),
-        ],
+        span_t(class, role.into()),
+        strong_t(crate::api::sbuf!(
+            s_field(file, &["resolution"]),
+            " · ",
+            fmt_bytes(file["bytes"].as_u64().unwrap_or_default())
+        )),
+        span_t("dup-path sensitive-text", s_field(file, &["path"]).into()),
     )
 }
 
@@ -147,7 +145,7 @@ impl Review {
         let aria = if self.app.incognito.get() {
             action.into()
         } else {
-            format!("{action} for {}", s_field(item, &["title"]))
+            crate::api::sbuf!(action, " for ", s_field(item, &["title"]))
         };
         view! {
             <button type="button" class="btn sm duplicate-open" aria-label=aria
@@ -254,7 +252,7 @@ impl Review {
                 {dyn_v(move||{
                     let step=self.step.get();
                     if step==Step::Working {
-                        return el("modal-body",vec![view!{<div role="status">{move||self.message.get()}</div>}.into_any()]);
+                        return crate::components::dom::el1("modal-body", view!{<div role="status">{move||self.message.get()}</div>}.into_any());
                     }
                     let mut body=Vec::new();
                     if !self.message.get().is_empty(){body.push(status(self.message.get()));}
@@ -270,7 +268,7 @@ impl Review {
                         },
                         _=>self.report.with(|v|self.content(v,step,&mut body)),
                     };
-                    vec![el("modal-body",body),el("modal-foot",vec![footer])].into_any()
+                    vec![el("modal-body",body),crate::components::dom::el1("modal-foot", footer)].into_any()
                 })}
             </dialog>
         }.into_any()
@@ -310,24 +308,20 @@ impl Review {
             }.into_any()
         };
         let note = if b_field(row, &["lower_resolution"]) {
-            span_t("badge warn", "Keeps lower resolution".into())
+            crate::components::dom::span_s("badge warn", "Keeps lower resolution")
         } else if s_field(row, &["match_kind"]) == "identical" {
-            span_t("badge info", "Matching checksums".into())
+            crate::components::dom::span_s("badge info", "Matching checksums")
         } else {
-            span_t("badge info", "Matches target".into())
+            crate::components::dom::span_s("badge info", "Matches target")
         };
-        el(
+        crate::components::dom::el2(
             "dup-group",
-            vec![
-                el("dup-line", vec![heading, note]),
-                el(
-                    "dup-pair",
-                    vec![
-                        file_line(keep, "Keep", "badge ok"),
-                        file_line(old, "To recovery", "badge warn"),
-                    ],
-                ),
-            ],
+            crate::components::dom::el2("dup-line", heading, note),
+            crate::components::dom::el2(
+                "dup-pair",
+                file_line(keep, "Keep", "badge ok"),
+                file_line(old, "To recovery", "badge warn"),
+            ),
         )
     }
 
@@ -358,7 +352,10 @@ impl Review {
             }));
         }
         if confirm && b_field(row, &["lower_resolution"]) {
-            line.push(span_t("badge warn", "Keeps lower resolution".into()));
+            line.push(crate::components::dom::span_s(
+                "badge warn",
+                "Keeps lower resolution",
+            ));
         }
         let mut content = vec![el("dup-line", line)];
         let original = if confirm {
@@ -367,9 +364,10 @@ impl Review {
             file_line(&row["file"], "In recovery", "badge info")
         };
         if deletable {
-            content.push(el(
+            content.push(crate::components::dom::el2(
                 "dup-pair",
-                vec![file_line(&row["keep"], "Keep", "badge ok"), original],
+                file_line(&row["keep"], "Keep", "badge ok"),
+                original,
             ));
         } else {
             content.push(original);
@@ -389,19 +387,50 @@ impl Review {
             let deleting = self.deleting.with(BTreeSet::len);
             if deleting > 0 {
                 return vec![
-                    view!{<span role="status">{format!("{deleting} selected for deletion")}</span>}.into_any(),
-                    btn("btn","Clear selection", move||self.deleting.update(BTreeSet::clear)),
-                    btn("btn warning","Review deletion",move||self.show(Step::Delete)),
-                ].into_any();
+                    el_role(
+                        "",
+                        "status",
+                        String::new(),
+                        false,
+                        vec![text_s(crate::api::fmt_suf(
+                            &deleting,
+                            " selected for deletion",
+                        ))],
+                    ),
+                    btn("btn", "Clear selection", move || {
+                        self.deleting.update(BTreeSet::clear)
+                    }),
+                    btn("btn warning", "Review deletion", move || {
+                        self.show(Step::Delete)
+                    }),
+                ]
+                .into_any();
             }
             if !movable {
                 return empty();
             }
             vec![
-                view!{<span role="status">{move||format!("{} selected",self.selected.with(BTreeSet::len))}</span>}.into_any(),
-                btn_dis_fn("btn primary","Review selection",Box::new(move||self.selected.with(BTreeSet::is_empty)),"",
-                    Box::new(move||self.show(Step::Move)))
-            ].into_any()
+                el_role(
+                    "",
+                    "status",
+                    String::new(),
+                    false,
+                    vec![span_dyn(
+                        "",
+                        Box::new(move || {
+                            crate::api::fmt_suf(&self.selected.with(BTreeSet::len), " selected")
+                        }),
+                    )],
+                ),
+                btn_dis_fn(
+                    "btn primary",
+                    "Review selection",
+                    Box::new(move || self.selected.with(BTreeSet::is_empty)),
+                    "",
+                    Box::new(move || self.show(Step::Move)),
+                ),
+            ]
+            .into_any()
         })
     }
 
@@ -417,11 +446,16 @@ impl Review {
             let bytes = selected.iter().fold(0u64, |sum, &i| {
                 sum.saturating_add(recycled[i]["file"]["bytes"].as_u64().unwrap_or_default())
             });
-            body.push(strong_t(format!(
-                "Remove {count} {files} from recovery · {} in total",
-                fmt_bytes(bytes)
+            body.push(strong_t(crate::api::sbuf!(
+                "Remove ",
+                count,
+                " ",
+                files,
+                " from recovery · ",
+                fmt_bytes(bytes),
+                " in total"
             )));
-            body.push(p_t("field-hint","Only the recovery copies marked Delete will be erased. Check the original paths below. Snapshots may delay or reduce the space you regain.".into()));
+            body.push(crate::components::dom::p_s("field-hint", "Only the recovery copies marked Delete will be erased. Check the original paths below. Snapshots may delay or reduce the space you regain."));
             for i in selected {
                 body.push(self.recovery_row(i, &recycled[i], true));
             }
@@ -440,7 +474,7 @@ impl Review {
                 btn_dyn(
                     || "btn danger",
                     move || !self.confirmed.get(),
-                    move || format!("Permanently delete {count} {files}"),
+                    move || crate::api::sbuf!("Permanently delete ", count, " ", files),
                     move || self.apply(),
                 ),
             ]
@@ -448,13 +482,11 @@ impl Review {
         }
         if let Step::Restore(i) = step {
             let row = &recycled[i];
-            body.push(p_t("","This file will return to its original path. Existing files will never be overwritten.".into()));
-            body.push(el(
+            body.push(crate::components::dom::p_s("", "This file will return to its original path. Existing files will never be overwritten."));
+            body.push(crate::components::dom::el2(
                 "dup-group",
-                vec![
-                    strong_t(label(row)),
-                    file_line(&row["file"], "Restore", "badge info"),
-                ],
+                strong_t(label(row)),
+                file_line(&row["file"], "Restore", "badge info"),
             ));
             return vec![
                 back(),
@@ -472,14 +504,25 @@ impl Review {
                     lower += usize::from(b_field(&rows[i], &["lower_resolution"]));
                 }
             }
-            body.push(strong_t(format!(
-                "{} will move out of the library. Recovery still uses this space.",
-                fmt_bytes(bytes)
+            body.push(strong_t(crate::api::fmt_suf(
+                &fmt_bytes(bytes),
+                " will move out of the library. Recovery still uses this space.",
             )));
             if lower > 0 {
-                body.push(div_t("banner warn",format!("Keeping the {target}p target means lower resolution for {lower} of {} selections.",selected.len())));
+                body.push(div_t(
+                    "banner warn",
+                    crate::api::sbuf!(
+                        "Keeping the ",
+                        target,
+                        "p target means lower resolution for ",
+                        lower,
+                        " of ",
+                        selected.len(),
+                        " selections."
+                    ),
+                ));
             }
-            body.push(p_t("field-hint","Monarr checks playback, transfers, checksums and tracks before each move. You can restore files here or use the In recovery filter.".into()));
+            body.push(crate::components::dom::p_s("field-hint", "Monarr checks playback, transfers, checksums and tracks before each move. You can restore files here or use the In recovery filter."));
             for &i in &selected {
                 body.push(self.comparison(i, &rows[i], true));
             }
@@ -488,9 +531,14 @@ impl Review {
                 back(),
                 btn_s(
                     "btn primary",
-                    format!(
-                        "Move {count} {} to recovery",
-                        if count == 1 { "file" } else { "files" }
+                    crate::api::sbuf!(
+                        "Move ",
+                        count,
+                        if count == 1 {
+                            " file to recovery"
+                        } else {
+                            " files to recovery"
+                        }
                     ),
                     move || self.apply(),
                 ),
@@ -503,30 +551,31 @@ impl Review {
             let has_selection = move || {
                 !self.selected.with(BTreeSet::is_empty) || !self.deleting.with(BTreeSet::is_empty)
             };
-            body.push(el(
+            body.push(crate::components::dom::el3(
                 "dup-line",
-                vec![
-                    btn_dis_fn(
-                        "btn",
-                        "Previous",
-                        Box::new(move || page == 0 || has_selection()),
-                        "",
-                        Box::new(move || self.load_page(page.saturating_sub(1))),
-                    ),
-                    strong_t(format!("Page {} of {pages}", page + 1)),
-                    btn_dis_fn(
-                        "btn",
-                        "Next",
-                        Box::new(move || page + 1 >= pages || has_selection()),
-                        "",
-                        Box::new(move || self.load_page(page + 1)),
-                    ),
-                ],
+                btn_dis_fn(
+                    "btn",
+                    "Previous",
+                    Box::new(move || page == 0 || has_selection()),
+                    "",
+                    Box::new(move || self.load_page(page.saturating_sub(1))),
+                ),
+                strong_t(crate::api::sbuf!("Page ", page + 1, " of ", pages)),
+                btn_dis_fn(
+                    "btn",
+                    "Next",
+                    Box::new(move || page + 1 >= pages || has_selection()),
+                    "",
+                    Box::new(move || self.load_page(page + 1)),
+                ),
             ));
-            body.push(div_t("field-hint", "Selections apply to this page only. Finish or clear your selection to change pages.".into()));
+            body.push(crate::components::dom::div_s("field-hint", "Selections apply to this page only. Finish or clear your selection to change pages."));
         }
         if !recycled.is_empty() {
-            body.push(h3_t("", format!("In recovery · {}", recycled.len())));
+            body.push(h3_t(
+                "",
+                crate::api::fmt_pre("In recovery · ", &recycled.len()),
+            ));
             let choices: BTreeSet<_> = recycled
                 .iter()
                 .enumerate()
@@ -534,17 +583,17 @@ impl Review {
                 .collect();
             let count = choices.len();
             if count > 0 {
-                body.push(p_t("field-hint","To free space, select recovery copies for permanent deletion. Check the original paths and the files you’ll keep. You’ll confirm before anything is erased.".into()));
+                body.push(crate::components::dom::p_s("field-hint", "To free space, select recovery copies for permanent deletion. Check the original paths and the files you’ll keep. You’ll confirm before anything is erased."));
             }
             if count > 1 {
-                body.push(el(
+                body.push(crate::components::dom::el1(
                     "dup-line",
-                    vec![btn_dyn(
+                    btn_dyn(
                         || "btn sm",
                         move || !self.selected.with(BTreeSet::is_empty),
-                        move || format!("Select {count} eligible for deletion"),
+                        move || crate::api::fmt_wrap("Select ", &count, " eligible for deletion"),
                         move || self.deleting.set(choices.clone()),
-                    )],
+                    ),
                 ));
             }
             for (index, row) in recycled.iter().enumerate() {
@@ -565,28 +614,30 @@ impl Review {
             .filter_map(|(i, r)| pair(r).map(|_| i))
             .collect();
         let n = choices.len();
-        body.push(strong_t(format!(
-            "{n} eligible · {} protected · {target}p target",
-            rows.len() - n
+        body.push(strong_t(crate::api::sbuf!(
+            n,
+            " eligible · ",
+            rows.len() - n,
+            " protected · ",
+            target,
+            "p target"
         )));
         if n > 0 {
-            body.push(p_t("field-hint","Compare the two copies before choosing. Recovery removes a file from the library and keeps it on disk. Torrents and automation settings stay unchanged.".into()));
+            body.push(crate::components::dom::p_s("field-hint", "Compare the two copies before choosing. Recovery removes a file from the library and keeps it on disk. Torrents and automation settings stay unchanged."));
             if n > 1 {
-                body.push(el(
+                body.push(crate::components::dom::el2(
                     "dup-line",
-                    vec![
-                        btn_dis_fn(
-                            "btn sm",
-                            "Select all eligible",
-                            Box::new(move || !self.deleting.with(BTreeSet::is_empty)),
-                            "",
-                            Box::new(move || self.selected.set(choices.clone())),
-                        ),
-                        btn("btn sm", "Clear selection", move || {
-                            self.selected.update(BTreeSet::clear);
-                            self.deleting.update(BTreeSet::clear);
-                        }),
-                    ],
+                    btn_dis_fn(
+                        "btn sm",
+                        "Select all eligible",
+                        Box::new(move || !self.deleting.with(BTreeSet::is_empty)),
+                        "",
+                        Box::new(move || self.selected.set(choices.clone())),
+                    ),
+                    btn("btn sm", "Clear selection", move || {
+                        self.selected.update(BTreeSet::clear);
+                        self.deleting.update(BTreeSet::clear);
+                    }),
                 ));
             }
         }
@@ -670,9 +721,14 @@ impl Review {
                     note = "Stopped before the next file.".into();
                     break;
                 }
-                self.message.set(format!(
-                    "Checking {title} · {} of {total}. Large files can take a few minutes.",
-                    done + 1
+                self.message.set(crate::api::sbuf!(
+                    "Checking ",
+                    title,
+                    " · ",
+                    done + 1,
+                    " of ",
+                    total,
+                    ". Large files can take a few minutes."
                 ));
                 let mut request =
                     json!({"action":action,"item_id":item,"file_id":file,"review_digest":token});
@@ -696,28 +752,44 @@ impl Review {
                         done += 1
                     }
                     Ok(v) if v["completed"].as_bool() == Some(false) => {
-                        note=format!("Stopped at {title}. A final file, playback or transfer check blocked the change.");
+                        note = crate::api::fmt_wrap(
+                            "Stopped at ",
+                            &title,
+                            ". A final file, playback or transfer check blocked the change.",
+                        );
                         break;
                     }
                     Err(e) if e.status == 409 => {
-                        note=format!("Stopped at {title}. This review changed or expired. Check the new comparison.");
+                        note = crate::api::fmt_wrap(
+                            "Stopped at ",
+                            &title,
+                            ". This review changed or expired. Check the new comparison.",
+                        );
                         break;
                     }
                     _ => {
-                        note=format!("Couldn’t confirm {title}. Check the refreshed list and recovery before trying again.");
+                        note = crate::api::fmt_wrap(
+                            "Couldn’t confirm ",
+                            &title,
+                            ". Check the refreshed list and recovery before trying again.",
+                        );
                         break;
                     }
                 }
             }
             let result = match step {
-                Step::Delete => format!(
-                    "Permanently deleted · {done} of {total} · {}",
+                Step::Delete => crate::api::sbuf!(
+                    "Permanently deleted · ",
+                    done,
+                    " of ",
+                    total,
+                    " · ",
                     fmt_bytes(deleted_bytes)
                 ),
-                Step::Restore(_) => format!("Restored · {done} of {total}"),
-                _ => format!("Moved to recovery · {done} of {total}"),
+                Step::Restore(_) => crate::api::sbuf!("Restored · ", done, " of ", total),
+                _ => crate::api::sbuf!("Moved to recovery · ", done, " of ", total),
             };
-            self.message.set(format!("{result}. {note}"));
+            self.message.set(crate::api::sbuf!(result, ". ", note));
             self.app.trigger_refresh();
             self.load();
         });
