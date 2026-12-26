@@ -31,10 +31,15 @@ pub use decision::{
     DownloadRejectionReason, ExistingMediaSnapshot, RejectionType, UpgradableSpecification,
 };
 pub use organizer::{
-    build_radarr_movie_path, build_radarr_movie_path_with_mediainfo, build_sonarr_episode_path,
-    build_sonarr_episode_path_with_mediainfo, clean_filename_segment, ColonReplacementFormat,
-    MediaInfoTokens, MultiEpisodeStyle, RadarrNamingConfig, RadarrRenameContext,
-    SonarrNamingConfig, SonarrRenameContext, TrashRadarrNamingPreset, TrashSonarrNamingPreset,
+    build_audiobook_path, build_book_path, build_feed_entry_path, build_illustrated_path,
+    build_music_track_path, build_radarr_movie_path, build_radarr_movie_path_with_mediainfo,
+    build_sonarr_episode_path, build_sonarr_episode_path_with_mediainfo, clean_filename_segment,
+    media_kind_capability, AudiobookNamingConfig, AudiobookRenameContext, BookNamingConfig,
+    BookRenameContext, ColonReplacementFormat, FeedNamingConfig, FeedRenameContext,
+    IllustratedNamingConfig, IllustratedRenameContext, MediaInfoTokens, MediaKindCapability,
+    MultiEpisodeStyle, MusicNamingConfig, MusicRenameContext, RadarrNamingConfig,
+    RadarrRenameContext, SonarrNamingConfig, SonarrRenameContext, TrashRadarrNamingPreset,
+    TrashSonarrNamingPreset, MEDIA_KIND_CAPABILITIES,
 };
 pub use parser::{
     canonical_title_matches, has_token, is_hashed_or_obfuscated_title, is_sample_filename,
