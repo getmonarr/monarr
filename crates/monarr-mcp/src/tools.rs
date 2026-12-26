@@ -1046,7 +1046,7 @@ pub fn all_tool_definitions() -> Value {
                 "type": "object",
                 "required": ["key", "reason"],
                 "properties": {
-                    "key": { "type": "string", "description": "Vault secret slot key (e.g. btn.api_key, qbit.password, prowlarr.api_key, plex.token)" },
+                    "key": { "type": "string", "description": "Vault secret slot key (e.g. btn.api_key, qbit.password, media.tmdb_api_key, plex.token)" },
                     "reason": { "type": "string", "description": "Concise explanation of why the credential is needed" }
                 }
             }

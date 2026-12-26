@@ -1,7 +1,7 @@
 use crate::api::{api_get, api_post, arr_field, b_field, s_field, url_encode};
 use crate::components::dom as sk;
 use crate::json_lite::{json, Value};
-use crate::state::{AppState, Route, SettingsTab};
+use crate::state::{AppState, LibraryTab, OpsTab, Route, SettingsTab};
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
@@ -65,6 +65,16 @@ pub(crate) fn open_vault(app: AppState, service: &str) {
 
 fn archive_password_slot(key: &str) -> bool {
     key.starts_with("usenet.archive.") && !key.ends_with(".password")
+}
+
+#[inline(never)]
+fn push_hint_lines(items: &mut Vec<AnyView>, message: &str, desc: &str, hint: &str) {
+    if !desc.is_empty() && desc != message {
+        items.push(sk::div_t("vault-hint", desc.to_owned()));
+    }
+    if !hint.is_empty() && hint != message && hint != desc {
+        items.push(sk::div_t("vault-hint", hint.to_owned()));
+    }
 }
 
 const OS_KEY: &str = "media.opensubtitles_api_key";
@@ -256,7 +266,7 @@ impl Vault {
         let field = crate::components::dom::el2(
             "vault-field",
             sk::strong_cls("sensitive-text", name.to_string()),
-            sk::div_t("vault-key mono sensitive-text", k.clone()),
+            sk::div_t_title("vault-key mono sensitive-text", k.clone(), k.clone()),
         );
         let mut status_items = vec![if testing {
             crate::components::dom::badge_s("info", "Checking…")
@@ -269,8 +279,11 @@ impl Vault {
             status_items.push(sk::span_t_title("vault-date", date, age));
         }
         let message = s_field(&entry, &["status_detail"]).to_owned();
+        let desc = s_field(&entry, &["description"]);
+        let setup_hint = s_field(&entry, &["setup_hint"]);
         let detail = if set && (k == OS_KEY || k == OS_USER) {
             let mut items = Vec::new();
+            let mut shown_msg = "";
             if status == "verified" && !testing {
                 let label = if k == OS_KEY {
                     api_access(&entry)
@@ -296,14 +309,18 @@ impl Vault {
                     items.push(sk::span_t("", crate::api::sbuf!(n, " downloads/day")));
                 }
             } else if !testing {
-                items.push(sk::span_t("", message));
+                shown_msg = message.as_str();
+                items.push(sk::span_t("", message.clone()));
             }
             if k == OS_KEY && busy.is_empty() {
                 items.push(self.api_plan(&entry));
             }
+            push_hint_lines(&mut items, shown_msg, desc, setup_hint);
             sk::el("vault-detail vault-access", items)
         } else {
-            sk::div_t("vault-detail sensitive-text", message)
+            let mut items = vec![sk::div_t("sensitive-text", message.clone())];
+            push_hint_lines(&mut items, &message, desc, setup_hint);
+            sk::el("vault-detail", items)
         };
         let test_key = k.clone();
         let (check, _) = test_labels(&entry);
@@ -320,6 +337,8 @@ impl Vault {
                 _ => "Test access with the service",
             }
         };
+        let removable = b_field(&entry, &["removable"]);
+        let retired = s_field(&entry, &["manage_mode"]) == "retired";
         let mut btns = vec![
             sk::btn_aria(
                 "btn",
@@ -342,27 +361,51 @@ impl Vault {
             ),
         ];
         let app = self.app;
-        if set && archive_password_slot(&k) {
+        if removable {
             let key = k.clone();
-            let forget_aria = format!("Forget ZIP password for {title}");
+            let archive = archive_password_slot(&k);
+            let (btn_lbl, aria, req_title, blast, confirm_lbl, ack, done) = if archive {
+                (
+                    "Forget",
+                    crate::api::sbuf!("Forget ZIP password for ", title),
+                    "Forget ZIP password?",
+                    "Reprocessing this archive will require the password again.",
+                    "Forget password",
+                    "I no longer need this saved password.",
+                    "ZIP password removed",
+                )
+            } else {
+                (
+                    "Remove",
+                    crate::api::sbuf!("Remove ", title),
+                    "Remove saved credential?",
+                    if retired {
+                        "Removes this retired Prowlarr key from the Vault. Native indexers are unaffected."
+                    } else {
+                        "Removes the encrypted value from the Vault. Any integration using this slot will stop authenticating until replaced."
+                    },
+                    "Remove credential",
+                    "I understand this saved credential will be removed.",
+                    "Credential removed",
+                )
+            };
             btns.push(sk::btn_aria(
                 "btn xs danger",
-                "Forget".to_string(),
-                forget_aria,
+                btn_lbl.into(),
+                aria,
                 String::new(),
-                false,
+                !busy.is_empty(),
                 move || {
                     app.danger_confirm.set(Some(crate::state::DangerConfirmReq {
-                        title: "Forget ZIP password?".into(),
+                        title: req_title.into(),
                         subtitle: key.clone(),
-                        blast_summary: "Reprocessing this archive will require the password again."
-                            .into(),
-                        confirm_label: "Forget password".into(),
-                        ack_label: Some("I no longer need this saved password.".into()),
+                        blast_summary: blast.into(),
+                        confirm_label: confirm_lbl.into(),
+                        ack_label: Some(ack.into()),
                         endpoint: crate::api::fmt_pre("/api/v1/secrets/", &url_encode(&key)),
                         method: "DELETE".into(),
                         payload: Value::Null,
-                        on_done_msg: "ZIP password removed".into(),
+                        on_done_msg: done.into(),
                     }));
                 },
             ));
@@ -414,6 +457,10 @@ impl Vault {
                 field,
                 " ",
                 key,
+                " ",
+                s_field(&entry, &["description"]),
+                " ",
+                s_field(&entry, &["setup_hint"]),
                 " ",
                 membership(&entry),
                 " ",
@@ -648,31 +695,74 @@ fn render_vault_workspace(app: AppState) -> AnyView {
         let entry = v.editing.get_untracked();
         let key = s_field(&entry, &["key"]).to_string();
         let archive = archive_password_slot(&key);
-        sk::el(
-            "stack",
-            vec![
-                sk::strong_t(s_field(&entry, &["label"]).to_string()),
-                sk::div_t("vault-key mono", key.clone()),
-                sk::div_t("", s_field(&entry, &["setup_hint"]).to_string()),
-                view! {
-                    <input type="password" aria-label="New credential value" placeholder="New value"
-                        autocomplete="new-password" autocapitalize="off" spellcheck="false" autofocus
-                        prop:value=move || edit_val.get() on:input=move |ev| edit_val.set(event_target_value(&ev)) />
-                }.into_any(),
-                sk::div_t(
-                    "field-hint",
-                    if archive {
-                        "Spaces are preserved. Resume the transfer after saving."
-                    } else if b_field(&entry, &["configured"]) {
-                        "Saving replaces the current value and clears its test result."
-                    } else {
-                        "Monarr encrypts this value. You can replace it later."
-                    }
-                    .to_string(),
-                ),
-                crate::components::dom::el2("flex wrap", save_button(v, key.clone(), edit_val, saving, true), save_button(v, key, edit_val, saving, false)),
-            ],
-        )
+        let desc = s_field(&entry, &["description"]);
+        let setup_hint = s_field(&entry, &["setup_hint"]);
+        let label = s_field(&entry, &["label"]);
+        let heading = if label.is_empty() || label == key {
+            s_field(&entry, &["credential", "label", "key"])
+        } else {
+            label
+        };
+        let mut kids = vec![
+            sk::strong_t(heading.to_string()),
+            sk::div_t_title("vault-key mono", key.clone(), key.clone()),
+        ];
+        if !desc.is_empty() {
+            kids.push(sk::div_t("", desc.to_owned()));
+        }
+        if !setup_hint.is_empty() && setup_hint != desc {
+            kids.push(sk::div_t("field-hint", setup_hint.to_owned()));
+        }
+        match s_field(&entry, &["manage_mode"]) {
+            "oauth_managed" => {
+                kids.push(sk::div_t(
+                    "banner info",
+                    "OAuth tokens are managed by YouTube sign-in. Reconnect or manage this account in Library → YouTube.".into(),
+                ));
+                kids.push(sk::btn("btn", "Open Library → YouTube", move || {
+                    v.edit_open.set(false);
+                    app.navigate(Route::Library(LibraryTab::Youtube));
+                }));
+            }
+            "oauth_or_token" => {
+                kids.push(sk::btn("btn", "Open Ops → Plex", move || {
+                    v.edit_open.set(false);
+                    app.navigate(Route::Ops(OpsTab::Plex));
+                }));
+            }
+            "passkey_import" => {
+                kids.push(sk::btn("btn", "Import passkeys", move || {
+                    v.edit_open.set(false);
+                    import_open.set(true);
+                }));
+            }
+            _ => {}
+        }
+        kids.push(
+            view! {
+                <input type="password" aria-label="New credential value" placeholder="New value"
+                    autocomplete="new-password" autocapitalize="off" spellcheck="false" autofocus
+                    prop:value=move || edit_val.get() on:input=move |ev| edit_val.set(event_target_value(&ev)) />
+            }
+            .into_any(),
+        );
+        kids.push(sk::div_t(
+            "field-hint",
+            if archive {
+                "Spaces are preserved. Resume the transfer after saving."
+            } else if b_field(&entry, &["configured"]) {
+                "Saving replaces the current value and clears its test result."
+            } else {
+                "Monarr encrypts this value. You can replace it later."
+            }
+            .to_string(),
+        ));
+        kids.push(crate::components::dom::el2(
+            "flex wrap",
+            save_button(v, key.clone(), edit_val, saving, true),
+            save_button(v, key, edit_val, saving, false),
+        ));
+        sk::el("stack", kids)
     });
     let import_busy = sk::sig_bool(false);
     let importer = sk::modal_narrow(import_open, "Import tracker passkeys", move || {
