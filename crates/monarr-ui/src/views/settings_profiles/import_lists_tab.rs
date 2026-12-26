@@ -266,41 +266,29 @@ impl ImportWizardState {
         self.manual_root.set(false);
         let default_kind = if prov_id == "stevenlu" { "movie" } else { kind };
         f.kind.set(default_kind.to_string());
-        match prov_id {
-            "trakt" => {
-                self.preset.set("trending".to_string());
-                f.name.set("Trakt Trending".to_string());
-                f.cfg_endpoint
-                    .set(trakt_preset_endpoint("trending", default_kind, "", ""));
-            }
-            "tmdb" => {
-                self.preset.set("popular".to_string());
-                f.name.set("TMDB Popular".to_string());
-                f.cfg_endpoint
-                    .set(tmdb_preset_endpoint("popular", default_kind, ""));
-            }
-            "imdb" => {
-                f.name.set("IMDb List".to_string());
-                f.cfg_endpoint.set(String::new());
-            }
-            "mdblist" => {
-                f.name.set("MDBList".to_string());
-                f.cfg_endpoint.set(String::new());
-            }
-            "plex_watchlist" => {
-                f.name.set("Plex Watchlist".to_string());
-                f.cfg_endpoint.set(String::new());
-            }
+        let (name, preset, ep) = match prov_id {
+            "trakt" => (
+                "Trakt Trending",
+                "trending",
+                trakt_preset_endpoint("trending", default_kind, "", ""),
+            ),
+            "tmdb" => (
+                "TMDB Popular",
+                "popular",
+                tmdb_preset_endpoint("popular", default_kind, ""),
+            ),
+            "imdb" => ("IMDb List", "trending", String::new()),
+            "mdblist" => ("MDBList", "trending", String::new()),
+            "plex_watchlist" => ("Plex Watchlist", "trending", String::new()),
             "stevenlu" => {
-                f.name.set("StevenLu Popular Movies".to_string());
                 f.cfg_url.set(STEVENLU_URL.to_string());
-                f.cfg_endpoint.set(String::new());
+                ("StevenLu Popular Movies", "trending", String::new())
             }
-            _ => {
-                f.name.set("Custom Feed".to_string());
-                f.cfg_endpoint.set(String::new());
-            }
-        }
+            _ => ("Custom Feed", "trending", String::new()),
+        };
+        self.preset.set(preset.to_string());
+        f.name.set(name.to_string());
+        f.cfg_endpoint.set(ep);
         let roots = self.root_options.get_untracked();
         if let Some(best) = roots
             .iter()
@@ -370,6 +358,83 @@ impl ImportWizardState {
     }
 }
 
+const TRAKT_PRESETS: &[(&str, &str)] = &[
+    ("trending", "Trending"),
+    ("popular", "Popular"),
+    ("anticipated", "Anticipated"),
+    ("watched_weekly", "Most Watched (Week)"),
+    ("watchlist", "My Watchlist"),
+    ("custom_user", "Custom user list"),
+];
+
+const TMDB_PRESETS: &[(&str, &str)] = &[
+    ("popular", "Popular"),
+    ("trending_week", "Trending (Week)"),
+    ("top_rated", "Top Rated"),
+    ("now_or_air", "Now Playing / On Air"),
+    ("custom_list", "Custom TMDB List ID"),
+];
+
+const LIST_KIND_OPTS: &[(&str, &str)] = &[("tv", "TV Series"), ("movie", "Movies"), ("any", "Any")];
+
+#[inline(never)]
+fn sync_custom_endpoint(f: ImportListForm, wz: ImportWizardState) {
+    let prov = f.provider.get_untracked();
+    let preset = wz.preset.get_untracked();
+    let ep = if prov == "trakt" && preset == "custom_user" {
+        trakt_preset_endpoint(
+            "custom_user",
+            &f.kind.get_untracked(),
+            &f.cfg_user.get_untracked(),
+            &f.cfg_slug.get_untracked(),
+        )
+    } else if prov == "tmdb" && preset == "custom_list" {
+        tmdb_preset_endpoint(
+            "custom_list",
+            &f.kind.get_untracked(),
+            &f.cfg_list_id.get_untracked(),
+        )
+    } else {
+        String::new()
+    };
+    if !ep.is_empty() {
+        f.cfg_endpoint.set(ep);
+    }
+}
+
+#[inline(never)]
+fn preview_key_field(label: &'static str, hint: &'static str, wz: ImportWizardState) -> AnyView {
+    ctrl_field(
+        label,
+        hint,
+        sk::input_ex(sk::InputCfg {
+            id: "",
+            cls: "",
+            min: "",
+            step: "",
+            ty: Box::new(|| "password"),
+            placeholder: Box::new(|| "Optional preview key".into()),
+            value: Box::new(move || wz.preview_key.get()),
+            on_input: Box::new(move |v| wz.preview_key.set(v)),
+            on_enter: None,
+        }),
+    )
+}
+
+#[inline(never)]
+fn radio_sync_btn(label: &'static str, f: ImportListForm, search_on_add: bool) -> AnyView {
+    sk::btn_pressed_dyn(
+        "btn xs",
+        "btn xs primary",
+        Box::new(move || f.search_on_add.get() == search_on_add),
+        label.into(),
+        Box::new(move || {
+            f.enable_auto_add.set(true);
+            f.search_on_add.set(search_on_add);
+        }),
+    )
+}
+
 #[inline(never)]
 fn render_provider_gallery(on_pick: Box<dyn Fn(&'static str)>) -> AnyView {
     let on_pick = std::rc::Rc::new(on_pick);
@@ -378,21 +443,20 @@ fn render_provider_gallery(on_pick: Box<dyn Fn(&'static str)>) -> AnyView {
         .map(|p| {
             let pid = p.id;
             let cb = on_pick.clone();
-            view! {
-                <button
-                    type="button"
-                    class="provider-card"
-                    aria-label=p.name
-                    on:click=move |_| cb(pid)
-                >
-                    <div class="row">
-                        <strong>{p.name}</strong>
-                        <span class="badge info">{p.badge}</span>
-                    </div>
-                    <span class="field-hint">{p.desc}</span>
-                </button>
-            }
-            .into_any()
+            sk::btn_kids(
+                "provider-card",
+                String::new(),
+                p.name.into(),
+                Box::new(move || cb(pid)),
+                vec![
+                    sk::el2(
+                        "row",
+                        sk::strong_s(p.name),
+                        sk::span_s("badge info", p.badge),
+                    ),
+                    sk::span_s("field-hint", p.desc),
+                ],
+            )
         })
         .collect();
     sk::el("provider-grid", cards)
@@ -447,11 +511,7 @@ fn render_wizard_modal(ctx: ProfilesCtx, wz: ImportWizardState) -> AnyView {
 
                 let prov = f.provider.get();
                 let meta = provider_meta(&prov);
-                let kind_opts = vec![
-                    ("tv".to_string(), "TV Series".to_string()),
-                    ("movie".to_string(), "Movies".to_string()),
-                    ("any".to_string(), "Any".to_string()),
-                ];
+                let kind_opts = pair_opts(LIST_KIND_OPTS);
 
                 let banner_acts = if !editing {
                     sk::btn("btn xs ghost", "← Change provider", move || {
@@ -478,25 +538,6 @@ fn render_wizard_modal(ctx: ProfilesCtx, wz: ImportWizardState) -> AnyView {
 
                 let source_fields = match prov.as_str() {
                     "trakt" => {
-                        let presets = vec![
-                            ("trending".to_string(), "Trending".to_string()),
-                            ("popular".to_string(), "Popular".to_string()),
-                            ("anticipated".to_string(), "Anticipated".to_string()),
-                            ("watched_weekly".to_string(), "Most Watched (Week)".to_string()),
-                            ("watchlist".to_string(), "My Watchlist".to_string()),
-                            ("custom_user".to_string(), "Custom user list".to_string()),
-                        ];
-                        let sync_ep = move |preset: &str| {
-                            let ep = trakt_preset_endpoint(
-                                preset,
-                                &f.kind.get_untracked(),
-                                &f.cfg_user.get_untracked(),
-                                &f.cfg_slug.get_untracked(),
-                            );
-                            if !ep.is_empty() {
-                                f.cfg_endpoint.set(ep);
-                            }
-                        };
                         let preset_sel = sk::select_ex(
                             "",
                             "",
@@ -504,9 +545,17 @@ fn render_wizard_modal(ctx: ProfilesCtx, wz: ImportWizardState) -> AnyView {
                             Box::new(move || wz.preset.get()),
                             Box::new(move |val| {
                                 wz.preset.set(val.clone());
-                                sync_ep(&val);
+                                let ep = trakt_preset_endpoint(
+                                    &val,
+                                    &f.kind.get_untracked(),
+                                    &f.cfg_user.get_untracked(),
+                                    &f.cfg_slug.get_untracked(),
+                                );
+                                if !ep.is_empty() {
+                                    f.cfg_endpoint.set(ep);
+                                }
                             }),
-                            Box::new(move || presets.clone()),
+                            Box::new(|| pair_opts(TRAKT_PRESETS)),
                         );
                         sk::el3(
                             "stack",
@@ -549,13 +598,6 @@ fn render_wizard_modal(ctx: ProfilesCtx, wz: ImportWizardState) -> AnyView {
                         )
                     }
                     "tmdb" => {
-                        let presets = vec![
-                            ("popular".to_string(), "Popular".to_string()),
-                            ("trending_week".to_string(), "Trending (Week)".to_string()),
-                            ("top_rated".to_string(), "Top Rated".to_string()),
-                            ("now_or_air".to_string(), "Now Playing / On Air".to_string()),
-                            ("custom_list".to_string(), "Custom TMDB List ID".to_string()),
-                        ];
                         let preset_sel = sk::select_ex(
                             "",
                             "",
@@ -572,7 +614,7 @@ fn render_wizard_modal(ctx: ProfilesCtx, wz: ImportWizardState) -> AnyView {
                                     f.cfg_endpoint.set(ep);
                                 }
                             }),
-                            Box::new(move || presets.clone()),
+                            Box::new(|| pair_opts(TMDB_PRESETS)),
                         );
                         let status_badge = match wz.tmdb_configured.get() {
                             Some(true) => sk::span_s("badge ok", "TMDB key sealed in Vault"),
@@ -598,43 +640,40 @@ fn render_wizard_modal(ctx: ProfilesCtx, wz: ImportWizardState) -> AnyView {
                                     },
                                 ),
                             ),
-                            ctrl_field(
+                            preview_key_field(
                                 "One-off TMDB Key for Preview (optional)",
                                 "Used only for dry-run preview; never saved here",
-                                view! {
-                                    <input
-                                        type="password"
-                                        autocomplete="off"
-                                        placeholder="Optional preview key"
-                                        prop:value=move || wz.preview_key.get()
-                                        on:input=move |ev| wz.preview_key.set(event_target_value(&ev))
-                                    />
-                                }
-                                .into_any(),
+                                wz,
                             ),
                         )
                     }
                     "imdb" => {
-                        let paste_input = view! {
-                            <input
-                                type="text"
-                                placeholder="https://www.imdb.com/list/ls012345678/ or ls012345678"
-                                prop:value=move || {
-                                    let cur = wz.raw_paste.get();
-                                    if cur.is_empty() { f.cfg_list_id.get() } else { cur }
+                        let paste_input = sk::input_ex(sk::InputCfg {
+                            id: "",
+                            cls: "",
+                            min: "",
+                            step: "",
+                            ty: Box::new(|| "text"),
+                            placeholder: Box::new(|| {
+                                "https://www.imdb.com/list/ls012345678/ or ls012345678".into()
+                            }),
+                            value: Box::new(move || {
+                                let cur = wz.raw_paste.get();
+                                if cur.is_empty() {
+                                    f.cfg_list_id.get()
+                                } else {
+                                    cur
                                 }
-                                on:input=move |ev| {
-                                    let val = event_target_value(&ev);
-                                    wz.raw_paste.set(val.clone());
-                                    if let Some(ls) = extract_imdb_list_id(&val) {
-                                        f.cfg_list_id.set(ls);
-                                    } else {
-                                        f.cfg_list_id.set(val.trim().to_string());
-                                    }
-                                }
-                            />
-                        }
-                        .into_any();
+                            }),
+                            on_input: Box::new(move |val| {
+                                wz.raw_paste.set(val.clone());
+                                f.cfg_list_id.set(
+                                    extract_imdb_list_id(&val)
+                                        .unwrap_or_else(|| val.trim().to_string()),
+                                );
+                            }),
+                            on_enter: None,
+                        });
                         sk::el2(
                             "stack",
                             ctrl_field(
@@ -653,22 +692,25 @@ fn render_wizard_modal(ctx: ProfilesCtx, wz: ImportWizardState) -> AnyView {
                         )
                     }
                     "mdblist" => {
-                        let paste_input = view! {
-                            <input
-                                type="text"
-                                placeholder="https://mdblist.com/lists/alice/top-movies"
-                                prop:value=move || wz.raw_paste.get()
-                                on:input=move |ev| {
-                                    let val = event_target_value(&ev);
-                                    wz.raw_paste.set(val.clone());
-                                    if let Some((u, s)) = parse_mdblist_input(&val) {
-                                        f.cfg_user.set(u);
-                                        f.cfg_slug.set(s);
-                                    }
+                        let paste_input = sk::input_ex(sk::InputCfg {
+                            id: "",
+                            cls: "",
+                            min: "",
+                            step: "",
+                            ty: Box::new(|| "text"),
+                            placeholder: Box::new(|| {
+                                "https://mdblist.com/lists/alice/top-movies".into()
+                            }),
+                            value: Box::new(move || wz.raw_paste.get()),
+                            on_input: Box::new(move |val| {
+                                wz.raw_paste.set(val.clone());
+                                if let Some((u, s)) = parse_mdblist_input(&val) {
+                                    f.cfg_user.set(u);
+                                    f.cfg_slug.set(s);
                                 }
-                            />
-                        }
-                        .into_any();
+                            }),
+                            on_enter: None,
+                        });
                         sk::el3(
                             "stack",
                             ctrl_field(
@@ -681,19 +723,10 @@ fn render_wizard_modal(ctx: ProfilesCtx, wz: ImportWizardState) -> AnyView {
                                 ctrl_field("Username", "", sig_input("text", "alice", f.cfg_user)),
                                 ctrl_field("List Slug", "", sig_input("text", "top-movies", f.cfg_slug)),
                             ),
-                            ctrl_field(
+                            preview_key_field(
                                 "Optional API Key for Preview",
                                 "Only needed for private lists or higher rate limits",
-                                view! {
-                                    <input
-                                        type="password"
-                                        autocomplete="off"
-                                        placeholder="Optional key"
-                                        prop:value=move || wz.preview_key.get()
-                                        on:input=move |ev| wz.preview_key.set(event_target_value(&ev))
-                                    />
-                                }
-                                .into_any(),
+                                wz,
                             ),
                         )
                     }
@@ -785,36 +818,8 @@ fn render_wizard_modal(ctx: ProfilesCtx, wz: ImportWizardState) -> AnyView {
 
                 let sync_behavior = sk::el2(
                     "flex wrap",
-                    view! {
-                        <label class="check-row">
-                            <input
-                                type="radio"
-                                name="import-sync-behavior"
-                                prop:checked=move || !f.search_on_add.get()
-                                on:change=move |_| {
-                                    f.enable_auto_add.set(true);
-                                    f.search_on_add.set(false);
-                                }
-                            />
-                            <span>"Add & monitor only"</span>
-                        </label>
-                    }
-                    .into_any(),
-                    view! {
-                        <label class="check-row">
-                            <input
-                                type="radio"
-                                name="import-sync-behavior"
-                                prop:checked=move || f.search_on_add.get()
-                                on:change=move |_| {
-                                    f.enable_auto_add.set(true);
-                                    f.search_on_add.set(true);
-                                }
-                            />
-                            <span>"Add, monitor & search immediately"</span>
-                        </label>
-                    }
-                    .into_any(),
+                    radio_sync_btn("Add & monitor only", f, false),
+                    radio_sync_btn("Add, monitor & search immediately", f, true),
                 );
 
                 let preview_box = sk::dyn_v(move || {
@@ -936,27 +941,8 @@ fn render_wizard_modal(ctx: ProfilesCtx, wz: ImportWizardState) -> AnyView {
                         if wz.preview_busy.get_untracked() {
                             return;
                         }
+                        sync_custom_endpoint(f, wz);
                         let prov = f.provider.get_untracked();
-                        if prov == "trakt" && wz.preset.get_untracked() == "custom_user" {
-                            let ep = trakt_preset_endpoint(
-                                "custom_user",
-                                &f.kind.get_untracked(),
-                                &f.cfg_user.get_untracked(),
-                                &f.cfg_slug.get_untracked(),
-                            );
-                            if !ep.is_empty() {
-                                f.cfg_endpoint.set(ep);
-                            }
-                        } else if prov == "tmdb" && wz.preset.get_untracked() == "custom_list" {
-                            let ep = tmdb_preset_endpoint(
-                                "custom_list",
-                                &f.kind.get_untracked(),
-                                &f.cfg_list_id.get_untracked(),
-                            );
-                            if !ep.is_empty() {
-                                f.cfg_endpoint.set(ep);
-                            }
-                        }
                         let mut cfg_m = Map::new();
                         for (k, sig) in [
                             ("url", f.cfg_url),
@@ -1008,27 +994,7 @@ fn render_wizard_modal(ctx: ProfilesCtx, wz: ImportWizardState) -> AnyView {
                     Box::new(move || ctx.modal_saving.get()),
                     Box::new(move || ctx.modal_saving.get()),
                     Box::new(move || {
-                        let prov = f.provider.get_untracked();
-                        if prov == "trakt" && wz.preset.get_untracked() == "custom_user" {
-                            let ep = trakt_preset_endpoint(
-                                "custom_user",
-                                &f.kind.get_untracked(),
-                                &f.cfg_user.get_untracked(),
-                                &f.cfg_slug.get_untracked(),
-                            );
-                            if !ep.is_empty() {
-                                f.cfg_endpoint.set(ep);
-                            }
-                        } else if prov == "tmdb" && wz.preset.get_untracked() == "custom_list" {
-                            let ep = tmdb_preset_endpoint(
-                                "custom_list",
-                                &f.kind.get_untracked(),
-                                &f.cfg_list_id.get_untracked(),
-                            );
-                            if !ep.is_empty() {
-                                f.cfg_endpoint.set(ep);
-                            }
-                        }
+                        sync_custom_endpoint(f, wz);
                         let existing_id = f.id.get_untracked().trim().to_string();
                         match f.to_payload() {
                             Ok(body) => save_by_id(

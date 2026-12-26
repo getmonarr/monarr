@@ -1359,7 +1359,7 @@ fn render_indexer_card(
         d::btn_aria_boxed(
             "btn xs",
             "Edit".to_string(),
-            format!("Edit {name_aria}"),
+            crate::api::fmt_pre("Edit ", &name_aria),
             String::new(),
             false,
             Box::new(move || form.open_edit(&idx_for_edit)),
@@ -1367,7 +1367,7 @@ fn render_indexer_card(
         d::btn_aria_boxed(
             "btn xs",
             toggle_lbl.to_string(),
-            format!("{toggle_lbl} {name_aria}"),
+            crate::api::sbuf!(toggle_lbl, " ", name_aria),
             String::new(),
             toggling_id.get_untracked().as_deref() == Some(id_tog_busy.as_str()),
             Box::new(move || {
@@ -1450,7 +1450,7 @@ fn render_indexer_card(
         let reset = d::btn_aria_boxed(
             "btn xs warning",
             "Reset Circuit".to_string(),
-            format!("Reset circuit breaker for {name_aria}"),
+            crate::api::fmt_pre("Reset circuit breaker for ", &name_aria),
             String::new(),
             resetting_id.get_untracked().as_deref() == Some(id_rst_busy.as_str()),
             Box::new(move || {
@@ -1498,7 +1498,7 @@ fn render_indexer_card(
         foot_btns.push(d::btn_aria_boxed(
             "btn xs",
             "Copy Torznab URL".to_string(),
-            format!("Copy Torznab URL for {name_aria}"),
+            crate::api::fmt_pre("Copy Torznab URL for ", &name_aria),
             String::new(),
             false,
             Box::new(move || {
@@ -1516,14 +1516,14 @@ fn render_indexer_card(
     foot_btns.push(d::btn_aria_boxed(
         "btn xs danger",
         "Delete".to_string(),
-        format!("Delete {name_aria}"),
+        crate::api::fmt_pre("Delete ", &name_aria),
         String::new(),
         false,
         Box::new(move || {
             let i = id_del_arm.clone();
             app.danger_confirm.set(Some(crate::state::DangerConfirmReq {
-                title: format!("Delete indexer {del_title}?"),
-                subtitle: format!("Indexer ID: {i}"),
+                title: crate::api::fmt_wrap("Delete indexer ", &del_title, "?"),
+                subtitle: crate::api::fmt_pre("Indexer ID: ", &i),
                 blast_summary: "Removes this indexer definition, disables its Torznab endpoint, and impacts future Prowlarr/search syncs. Stored Vault credentials remain until rotated or removed.".to_string(),
                 confirm_label: "Delete Indexer".to_string(),
                 ack_label: Some("I understand deleting this indexer removes it from active search and sync.".to_string()),
@@ -1792,7 +1792,7 @@ fn render_cred_field_row(
         "field",
         crate::components::dom::el2(
             "row g-6",
-            view! { <label class="field-label" for=ctrl_id_for>{label_txt}</label> }.into_any(),
+            d::label_for_dyn(ctrl_id_for, label_txt),
             d::dyn_v_boxed(Box::new(move || {
                 let (sealed, hint) = sealed_now();
                 let badge_label = if sealed {
@@ -2519,19 +2519,15 @@ fn render_scorer_lab(
                     opts
                 }),
             ),
-            view! {
-                <input
-                    class="w-125"
-                    type="number"
-                    min="0"
-                    step="0.1"
-                    aria-label="Release size in GiB"
-                    placeholder="Size (GiB)"
-                    prop:value=move || lab_size_gb.get()
-                    on:input=move |ev| lab_size_gb.set(event_target_value(&ev))
-                />
-            }
-            .into_any(),
+            d::input_num_aria(
+                Box::new(|| "w-125"),
+                "0.1",
+                "0",
+                "Size (GiB)",
+                "Release size in GiB".into(),
+                Box::new(move || lab_size_gb.get()),
+                Box::new(move |v| lab_size_gb.set(v)),
+            ),
             d::btn_busy_lbl(
                 "btn primary",
                 "Evaluate",
@@ -2630,7 +2626,8 @@ pub fn indexers_workspace() -> AnyView {
                         let _ = aux_err.try_set(None);
                     }
                     Err(e) => {
-                        let _ = aux_err.try_set(Some(format!("Presets unavailable: {e}")));
+                        let _ =
+                            aux_err.try_set(Some(crate::api::fmt_pre("Presets unavailable: ", &e)));
                     }
                 }
             }),
@@ -2648,7 +2645,8 @@ pub fn indexers_workspace() -> AnyView {
                         let _ = secrets.try_set(arr_field(&v, &["secrets", "items"]).to_vec());
                     }
                     Err(e) => {
-                        let _ = aux_err.try_set(Some(format!("Vault status unavailable: {e}")));
+                        let _ = aux_err
+                            .try_set(Some(crate::api::fmt_pre("Vault status unavailable: ", &e)));
                     }
                 }
             }),

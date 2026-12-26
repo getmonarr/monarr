@@ -104,7 +104,7 @@ fn language_field(
         if options.is_empty() {
             return k::input("Language code", "text", "en", selected);
         }
-        options.sort_by(|a, b| a.1.cmp(&b.1));
+        crate::api::sort_slice_by(&mut options, |a, b| a.1.cmp(&b.1));
         k::div(
             "stack",
             vec![

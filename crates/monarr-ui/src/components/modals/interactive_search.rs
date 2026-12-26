@@ -412,7 +412,7 @@ fn results(search: Search, report: Arc<Value>) -> AnyView {
                 }
                 let order = sort.get();
                 if order != "rank" {
-                    shown.sort_by_key(|(row, _)| sort_key(row, &order));
+                    crate::api::sort_slice_by_key(&mut shown, |(row, _)| sort_key(row, &order));
                 }
                 let tv = report["item"]["kind"].as_str() == Some("tv");
                 dom::table_wrap(

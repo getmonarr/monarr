@@ -265,33 +265,34 @@ fn render_provider_card(
 
     let health = render_provider_health(&pr);
 
-    let mut acts = Vec::new();
-    if guide.needs_key {
-        acts.push(sk::btn_dis_fn(
+    let mk_toggle_btn = |next_enabled: bool, lbl: &'static str| {
+        let p_tog = pid_tog.clone();
+        let p_cmp = pid_tog_cmp.clone();
+        sk::btn_dis_fn(
             "btn xs",
-            if enabled { "Disable" } else { "Enable" },
-            Box::new(move || prov_busy.get().as_deref() == Some(pid_tog_cmp.as_str())),
+            lbl,
+            Box::new(move || prov_busy.get().as_deref() == Some(p_cmp.as_str())),
             "",
             Box::new(move || {
                 if prov_busy.get_untracked().is_some() {
                     return;
                 }
-                let p = pid_tog.clone();
+                let p = p_tog.clone();
                 prov_busy.set(Some(p.clone()));
                 spawn_req_res(
                     "PATCH",
                     crate::api::fmt_pre("/api/v1/subtitles/providers/", &url_encode(&p)),
-                    Some(j_obj(&[("enabled", j_b(!enabled))])),
+                    Some(j_obj(&[("enabled", j_b(next_enabled))])),
                     Box::new(move |res| {
                         let _ = prov_busy.try_set(None);
                         match res {
                             Ok(_) => {
                                 app.toast(
                                     "ok",
-                                    if enabled {
-                                        "Provider disabled"
-                                    } else {
+                                    if next_enabled {
                                         "Provider enabled"
+                                    } else {
+                                        "Provider disabled"
                                     },
                                 );
                                 let _ = local_tick.try_update(|n| *n += 1);
@@ -301,6 +302,14 @@ fn render_provider_card(
                     }),
                 );
             }),
+        )
+    };
+
+    let mut acts = Vec::new();
+    if guide.needs_key {
+        acts.push(mk_toggle_btn(
+            !enabled,
+            if enabled { "Disable" } else { "Enable" },
         ));
         acts.push(sk::btn_dis_fn(
             "btn xs primary",
@@ -364,34 +373,7 @@ fn render_provider_card(
             }),
         ));
         if enabled {
-            acts.push(sk::btn_dis_fn(
-                "btn xs",
-                "Disable",
-                Box::new(move || prov_busy.get().as_deref() == Some(pid_tog_cmp.as_str())),
-                "",
-                Box::new(move || {
-                    if prov_busy.get_untracked().is_some() {
-                        return;
-                    }
-                    let p = pid_tog.clone();
-                    prov_busy.set(Some(p.clone()));
-                    spawn_req_res(
-                        "PATCH",
-                        crate::api::fmt_pre("/api/v1/subtitles/providers/", &url_encode(&p)),
-                        Some(j_obj(&[("enabled", j_b(false))])),
-                        Box::new(move |res| {
-                            let _ = prov_busy.try_set(None);
-                            match res {
-                                Ok(_) => {
-                                    app.toast("ok", "Provider disabled");
-                                    let _ = local_tick.try_update(|n| *n += 1);
-                                }
-                                Err(e) => toast_api_err(app, e),
-                            }
-                        }),
-                    );
-                }),
-            ));
+            acts.push(mk_toggle_btn(false, "Disable"));
         }
     }
 
@@ -487,13 +469,13 @@ fn render_provider_card(
                 );
             }),
         ));
-        view! {
-            <details class="provider-onboard" open=!configured>
-                <summary>"Setup & Access"</summary>
-                <div class="stack g-6">{body}</div>
-            </details>
-        }
-        .into_any()
+        sk::details_box_open(
+            "provider-onboard",
+            "",
+            !configured,
+            sk::text("Setup & Access"),
+            vec![sk::el("stack g-6", body)],
+        )
     } else {
         sk::div_s("field-hint", guide.summary)
     };
@@ -861,12 +843,11 @@ pub(super) fn render_subtitles_tab(ctx: ProfilesCtx) -> AnyView {
         editor,
     );
 
-    let profiles_card = view! {
-        <fieldset class="subtitle-profile-editor" disabled=move || saving.get()>
-            {profiles_card}
-        </fieldset>
-    }
-    .into_any();
+    let profiles_card = sk::fieldset_dis(
+        "subtitle-profile-editor",
+        Box::new(move || saving.get()),
+        vec![profiles_card],
+    );
 
     let providers_card = sk::el2(
         "card stack",

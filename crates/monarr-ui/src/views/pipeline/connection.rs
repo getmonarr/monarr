@@ -40,7 +40,7 @@ pub(super) fn header(inspector: Inspector) -> AnyView {
             let mut line = Vec::new();
             let pct = info.get("progress").and_then(Value::as_f64).map(norm_pct);
             if let Some(pct) = pct {
-                line.push(d::strong_t(format!("{}%", fmt_fixed1(pct))));
+                line.push(d::strong_t(crate::api::fmt_suf(&fmt_fixed1(pct), "%")));
             }
             if let Some(total) = info
                 .get("total_bytes")
@@ -51,7 +51,7 @@ pub(super) fn header(inspector: Inspector) -> AnyView {
                 line.push(d::span_t(
                     "",
                     if pct.is_some() {
-                        format!("of {size}")
+                        crate::api::fmt_pre("of ", &size)
                     } else {
                         size
                     },
@@ -59,13 +59,16 @@ pub(super) fn header(inspector: Inspector) -> AnyView {
             }
             for (key, arrow) in [("download_rate_bps", "↓"), ("upload_rate_bps", "↑")] {
                 if let Some(rate) = info.get(key).and_then(Value::as_u64) {
-                    line.push(d::span_t("", format!("{arrow} {}", fmt_speed(rate))));
+                    line.push(d::span_t(
+                        "",
+                        crate::api::sbuf!(arrow, " ", fmt_speed(rate)),
+                    ));
                 }
             }
             if let Some(n) = connections(data) {
                 line.push(d::span_t(
                     "",
-                    format!("{n} {} connected", if n == 1 { "peer" } else { "peers" }),
+                    crate::api::sbuf!(n, " ", if n == 1 { "peer" } else { "peers" }, " connected"),
                 ));
             }
             let mut head = vec![
@@ -264,17 +267,17 @@ pub(super) fn linked_title(data: &Value) -> Option<LinkedTitle> {
     let search_title = if let Some(entry) = node_entry {
         let _ = entry;
         let suffix = match (node_kind, node_idx, node_sec) {
-            ("season", Some(idx), _) => format!("Season {idx}"),
+            ("season", Some(idx), _) => crate::api::fmt_pre("Season ", &idx),
             ("special", _, _) => "Specials".into(),
             ("episode", Some(s), Some(e)) => format!("S{s:02}E{e:02}"),
-            ("episode", Some(e), None) => format!("Episode {e}"),
+            ("episode", Some(e), None) => crate::api::fmt_pre("Episode ", &e),
             _ if !node_title.is_empty() => node_title.into(),
             _ => String::new(),
         };
         if suffix.is_empty() {
             title.to_string()
         } else {
-            format!("{title} › {suffix}")
+            crate::api::sbuf!(title, " › ", suffix)
         }
     } else {
         title.to_string()
@@ -528,7 +531,10 @@ pub(super) fn tracker_row(tr: &Value, actions: AnyView) -> AnyView {
         ),
     ];
     if let Some(tier) = tr.get("tier").and_then(Value::as_u64) {
-        title.push(d::span_t("tracker-tier", format!("Tier {tier}")));
+        title.push(d::span_t(
+            "tracker-tier",
+            crate::api::fmt_pre("Tier ", &tier),
+        ));
     }
     let mut report = vec![d::el("tracker-name", title)];
     if !msg.is_empty() {

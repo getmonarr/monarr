@@ -345,6 +345,10 @@ fn build_router_with_telemetry_live_config_and_livetv(
             "/assets/monarr-admin.wasm",
             get(handlers_core::asset_monarr_admin_wasm),
         )
+        .route(
+            "/assets/monarr-settings.wasm",
+            get(handlers_core::asset_monarr_settings_wasm),
+        )
         .route("/assets/monarr-boot.js", get(asset_monarr_boot_js))
         .route("/assets/monarr-player.js", get(assets::player_js))
         .route("/assets/monarr-reader.js", get(assets::reader_js))

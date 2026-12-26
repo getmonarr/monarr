@@ -217,7 +217,7 @@ impl TagEditor {
                                     names.push(label.clone());
                                 }
                             }
-                            names.sort();
+                            crate::api::sort_slice(&mut names);
                             data["labels"] = json!(names);
                         });
                         self.current.set(updated);

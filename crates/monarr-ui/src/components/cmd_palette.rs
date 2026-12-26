@@ -46,7 +46,7 @@ fn rank_cmd_entries(all: Vec<CmdEntry>, q: &str, limit: usize) -> Vec<CmdEntry> 
         .into_iter()
         .filter_map(|e| cmd_match_rank(&e.title, &e.subtitle, e.group, q).map(|r| (r, e)))
         .collect();
-    ranked.sort_by_key(|(r, _)| *r);
+    crate::api::sort_slice_by_key(&mut ranked, |(r, _)| *r);
     ranked.into_iter().map(|(_, e)| e).take(limit).collect()
 }
 

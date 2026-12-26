@@ -456,7 +456,7 @@ impl ReqState {
         let query = self.submitted_q.with_untracked(|q| url_encode(q));
         let mut url = crate::api::sbuf!("/api/v1/discover/search?q=", query, "&kind=movie");
         if page > 1 {
-            url.push_str(&format!("&page={page}"));
+            url.push_str(&crate::api::fmt_pre("&page=", &page));
         }
         read_portal(url, self.discover_items, self.search_epoch);
     }
@@ -824,7 +824,10 @@ fn discover_workspace(app: AppState, st: ReqState, sug: suggestions::Suggestions
             sections.push(d::el(
                 "workspace-heading request-results",
                 vec![
-                    d::h3_t("sensitive-text", format!("Results for “{q}”")),
+                    d::h3_t(
+                        "sensitive-text",
+                        crate::api::fmt_wrap("Results for “", &q, "”"),
+                    ),
                     d::btn("btn", "Clear search", move || {
                         st.discover_q.set(String::new());
                         st.run_discover();
@@ -925,7 +928,7 @@ fn discover_results(
         if studio.is_empty() {
             return grid(list);
         }
-        let mut header = vec![d::h3_t("", format!("{studio} movies"))];
+        let mut header = vec![d::h3_t("", crate::api::fmt_suf(&studio, " movies"))];
         if pages > 1 {
             header.push(d::el(
                 "flex wrap",
@@ -933,7 +936,10 @@ fn discover_results(
                     d::btn_dis("btn", "Previous".into(), page <= 1, move || {
                         st.read_movie_page(page - 1)
                     }),
-                    d::span_t("field-hint", format!("Page {page} of {pages}")),
+                    d::span_t(
+                        "field-hint",
+                        crate::api::sbuf!("Page ", page, " of ", pages),
+                    ),
                     d::btn_dis("btn", "Next".into(), page >= pages, move || {
                         st.read_movie_page(page + 1)
                     }),
@@ -1010,20 +1016,28 @@ fn discover_card(app: AppState, st: ReqState, mut it: Value, source: &'static st
     // together on narrow cards and include the type in the accessible name.
     let (context, name) = if language.is_empty() {
         let context = if year > 0 {
-            format!("{media} · {year}")
+            crate::api::sbuf!(media, " · ", year)
         } else {
             media.to_owned()
         };
-        let name = format!("{title}, {context}");
+        let name = crate::api::sbuf!(title, ", ", context);
         (context, name)
     } else {
         let date = if year > 0 {
-            format!("{year} · ")
+            crate::api::fmt_suf(&year, " · ")
         } else {
             String::new()
         };
-        let name = format!("{title}, {media}, {date}original language {language}");
-        (format!("{date}{language}"), name)
+        let name = crate::api::sbuf!(
+            title,
+            ", ",
+            media,
+            ", ",
+            date,
+            "original language ",
+            language
+        );
+        (crate::api::fmt_pre(&date, &language), name)
     };
     let poster = tmdb_img(s_field(&it, &["poster_url", "poster_path"]), "w342");
     let art = if poster.is_empty() {
@@ -1044,7 +1058,10 @@ fn discover_card(app: AppState, st: ReqState, mut it: Value, source: &'static st
         d::div_t("poster-sub", context),
     ];
     if !label.is_empty() {
-        meta.push(d::div_t("discover-status", format!("● {label}")));
+        meta.push(d::div_t(
+            "discover-status",
+            crate::api::fmt_pre("● ", label),
+        ));
     }
     let incog = app.incognito.get();
     let details = d::btn_kids(
@@ -1054,10 +1071,10 @@ fn discover_card(app: AppState, st: ReqState, mut it: Value, source: &'static st
             if label.is_empty() {
                 "Open title details".to_string()
             } else {
-                format!("Open title details · {label}")
+                crate::api::fmt_pre("Open title details · ", label)
             }
         } else {
-            format!("{name} {label}")
+            crate::api::sbuf!(name, " ", label)
         },
         Box::new(move || st.open_discover_detail(row.get_value())),
         vec![d::el("poster-art", vec![art]), d::el("poster-meta", meta)],
@@ -1084,7 +1101,7 @@ fn discover_card(app: AppState, st: ReqState, mut it: Value, source: &'static st
                 if incog {
                     text.to_string()
                 } else {
-                    format!("{text} · {name}")
+                    crate::api::sbuf!(text, " · ", name)
                 },
                 String::new(),
                 state.is_some(),
@@ -1123,11 +1140,14 @@ fn submit_quick_request(app: AppState, st: ReqState, key: RequestKey, it: &Value
             });
             match result {
                 Ok(response) => {
-                    app.toast("ok", format!("{title} · {}", request_outcome(&response)));
+                    app.toast(
+                        "ok",
+                        crate::api::sbuf!(title, " · ", request_outcome(&response)),
+                    );
                     // Refresh quota without replacing the grid or losing loaded pages.
                     let _ = st.quota_refresh.try_set(());
                 }
-                Err(err) => app.toast("danger", format!("{title} · {err}")),
+                Err(err) => app.toast("danger", crate::api::sbuf!(title, " · ", err)),
             }
         }),
     );
@@ -1177,7 +1197,7 @@ impl RequestPages {
         let label = if count == 0 {
             "0 matches".into()
         } else {
-            format!("{}–{end} of {count}", start + 1)
+            crate::api::sbuf!(start + 1, "–", end, " of ", count)
         };
         let controls = d::el(
             "flex wrap",
@@ -1230,7 +1250,7 @@ fn tracking_panel(app: AppState, st: ReqState, query: RwSignal<String>) -> AnyVi
             let table = rows.into_iter().map(|r| {
                 let year = i_field(&r, &["year"]);
                 let mut title = s_field(&r, &["title"]).to_string();
-                if year > 0 { title.push_str(&format!(" ({year})")); }
+                if year > 0 { title.push_str(&crate::api::fmt_wrap(" (", &year, ")")); }
                 let mut source = s_field(&r, &["source"]).to_string();
                 if b_field(&r,&["has_request"]) && source != "Request" { source.push_str(" + request"); }
                 let stage = s_field(&r,&["stage"]).to_string();
@@ -1250,7 +1270,7 @@ fn tracking_panel(app: AppState, st: ReqState, query: RwSignal<String>) -> AnyVi
             for (field,label) in [("title","Title"),("source","Source"),("stage","Stage"),("date","Release reference")] {
                 let text = s_field(&r,&[field]);
                 if !text.is_empty() {
-                    lines.push(d::div_t("sensitive-text",format!("{label} · {text}")));
+                    lines.push(d::div_t("sensitive-text", crate::api::sbuf!(label, " · ", text)));
                 }
             }
             lines.push(d::p_t("", tracking_next(&r, is_admin(app)).into()));
@@ -1869,6 +1889,59 @@ impl UserAdminUi {
     }
 
     #[inline(never)]
+    fn load_quota_pair(
+        u: &Value,
+        lim_key: &str,
+        days_key: &str,
+        mode: RwSignal<String>,
+        limit: RwSignal<String>,
+        days: RwSignal<String>,
+        def_limit: RwSignal<String>,
+    ) {
+        match u.get(lim_key).and_then(Value::as_u64) {
+            Some(lim) => {
+                mode.set("custom".into());
+                limit.set(lim.to_string());
+            }
+            None => {
+                mode.set("default".into());
+                limit.set(def_limit.get_untracked());
+            }
+        }
+        days.set(i_field(u, &[days_key]).max(1).to_string());
+    }
+
+    #[inline(never)]
+    fn parse_quota_pair(
+        label: &str,
+        mode: RwSignal<String>,
+        limit: RwSignal<String>,
+        days: RwSignal<String>,
+        err: RwSignal<String>,
+    ) -> Option<(Option<u32>, u32)> {
+        let lim = if mode.get_untracked() == "custom" {
+            let Some(n) = parse_quota_num(&limit.get_untracked(), 0, 10_000) else {
+                err.set(crate::api::fmt_suf(
+                    label,
+                    " quota limit must be a whole number (0–10000).",
+                ));
+                return None;
+            };
+            Some(n)
+        } else {
+            None
+        };
+        let Some(d) = parse_quota_num(&days.get_untracked(), 1, 365) else {
+            err.set(crate::api::fmt_suf(
+                label,
+                " quota window must be 1–365 days.",
+            ));
+            return None;
+        };
+        Some((lim, d))
+    }
+
+    #[inline(never)]
     fn open_edit(self, u: &Value, is_self: bool) {
         let id = s_field(u, &["id"]).to_string();
         self.editing_id.set(Some(id.clone()));
@@ -1885,30 +1958,24 @@ impl UserAdminUi {
         self.enabled
             .set(u.get("enabled").and_then(Value::as_bool).unwrap_or(true));
         self.password.set(String::new());
-        match u.get("movie_quota_limit").and_then(Value::as_u64) {
-            Some(lim) => {
-                self.mv_mode.set("custom".into());
-                self.mv_limit.set(lim.to_string());
-            }
-            None => {
-                self.mv_mode.set("default".into());
-                self.mv_limit.set(self.def_movie.get_untracked());
-            }
-        }
-        self.mv_days
-            .set(i_field(u, &["movie_quota_days"]).max(1).to_string());
-        match u.get("tv_quota_limit").and_then(Value::as_u64) {
-            Some(lim) => {
-                self.tv_mode.set("custom".into());
-                self.tv_limit.set(lim.to_string());
-            }
-            None => {
-                self.tv_mode.set("default".into());
-                self.tv_limit.set(self.def_tv.get_untracked());
-            }
-        }
-        self.tv_days
-            .set(i_field(u, &["tv_quota_days"]).max(1).to_string());
+        Self::load_quota_pair(
+            u,
+            "movie_quota_limit",
+            "movie_quota_days",
+            self.mv_mode,
+            self.mv_limit,
+            self.mv_days,
+            self.def_movie,
+        );
+        Self::load_quota_pair(
+            u,
+            "tv_quota_limit",
+            "tv_quota_days",
+            self.tv_mode,
+            self.tv_limit,
+            self.tv_days,
+            self.def_tv,
+        );
         self.aa_mv.set(b_field(u, &["auto_approve_movies"]));
         self.aa_tv.set(b_field(u, &["auto_approve_tv"]));
         self.allow_4k.set(b_field(u, &["allow_4k_requests"]));
@@ -1952,33 +2019,14 @@ impl UserAdminUi {
             return;
         }
         let role = self.role.get_untracked();
-        let mv_lim = if self.mv_mode.get_untracked() == "custom" {
-            let Some(n) = parse_quota_num(&self.mv_limit.get_untracked(), 0, 10_000) else {
-                self.err
-                    .set("Movie quota limit must be a whole number (0–10000).".into());
-                return;
-            };
-            Some(n)
-        } else {
-            None
-        };
-        let Some(mv_days) = parse_quota_num(&self.mv_days.get_untracked(), 1, 365) else {
-            self.err
-                .set("Movie quota window must be 1–365 days.".into());
+        let Some((mv_lim, mv_days)) =
+            Self::parse_quota_pair("Movie", self.mv_mode, self.mv_limit, self.mv_days, self.err)
+        else {
             return;
         };
-        let tv_lim = if self.tv_mode.get_untracked() == "custom" {
-            let Some(n) = parse_quota_num(&self.tv_limit.get_untracked(), 0, 10_000) else {
-                self.err
-                    .set("TV quota limit must be a whole number (0–10000).".into());
-                return;
-            };
-            Some(n)
-        } else {
-            None
-        };
-        let Some(tv_days) = parse_quota_num(&self.tv_days.get_untracked(), 1, 365) else {
-            self.err.set("TV quota window must be 1–365 days.".into());
+        let Some((tv_lim, tv_days)) =
+            Self::parse_quota_pair("TV", self.tv_mode, self.tv_limit, self.tv_days, self.err)
+        else {
             return;
         };
         let dn = self.display_name.get_untracked().trim().to_string();
@@ -2903,10 +2951,16 @@ fn build_request_payload(
             }
             Some(RequestKey::Tvdb(id)) => {
                 o.insert("tvdb_id".into(), json!(id));
-                o.insert("external_id".into(), json!(format!("tvdb:{id}")));
+                o.insert(
+                    "external_id".into(),
+                    json!(crate::api::fmt_pre("tvdb:", &id)),
+                );
             }
             Some(RequestKey::Tvmaze(id)) => {
-                o.insert("external_id".into(), json!(format!("tvmaze:{id}")));
+                o.insert(
+                    "external_id".into(),
+                    json!(crate::api::fmt_pre("tvmaze:", &id)),
+                );
             }
             None => {}
         }
@@ -2968,7 +3022,7 @@ fn request_scope(kind: &str, seasons: &str, is_4k: bool) -> String {
     } else if seasons.trim().is_empty() {
         "TV series · All seasons".to_string()
     } else {
-        format!("TV series · Seasons {}", seasons.trim())
+        crate::api::fmt_pre("TV series · Seasons ", seasons.trim())
     };
     if is_4k {
         label.push_str(" · 4K");
@@ -3125,7 +3179,10 @@ fn render_discover_detail_modal(app: AppState, st: ReqState) -> AnyView {
                         }
                         let original = d::original_language(&it);
                         if !original.is_empty() {
-                            meta_badges.push(d::span_t("badge", format!("Original · {original}")));
+                            meta_badges.push(d::span_t(
+                                "badge",
+                                crate::api::fmt_pre("Original · ", &original),
+                            ));
                         }
                         if !tmdb_status.is_empty() {
                             meta_badges.push(d::span_t("badge", tmdb_status));
@@ -3281,7 +3338,7 @@ fn render_discover_detail_modal(app: AppState, st: ReqState) -> AnyView {
                             };
                             body.push(d::p_t(
                                 "field-hint brk-word",
-                                format!("{label} · {}", spoken.join(", ")),
+                                crate::api::sbuf!(label, " · ", spoken.join(", ")),
                             ));
                         }
                         body.push(d::el("req-detail-links", link_kids));
@@ -3454,8 +3511,9 @@ fn render_discover_detail_modal(app: AppState, st: ReqState) -> AnyView {
                                                 == Some(selection)
                                             {
                                                 let outcome = request_outcome(&response);
-                                                st.receipt
-                                                    .set(Some(format!("{scope} · {outcome}")));
+                                                st.receipt.set(Some(crate::api::sbuf!(
+                                                    scope, " · ", outcome
+                                                )));
                                             } else {
                                                 app.toast("ok", "Request submitted");
                                             }

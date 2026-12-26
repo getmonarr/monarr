@@ -192,6 +192,28 @@ fn spec_chip_label(sp: &Value) -> String {
     )
 }
 
+fn cf_matches_filters(
+    c: &Value,
+    usage_map: &BTreeMap<String, Vec<CfUsage>>,
+    q: &str,
+    uf: &str,
+    cf_cat: &str,
+) -> bool {
+    let id = s_field(c, &["id"]);
+    let name = s_field(c, &["name"]);
+    let specs = arr_field(c, &["specs_json", "specifications", "specs"]);
+    let usages = usage_map.get(id).map(Vec::as_slice).unwrap_or(&[]);
+    let rename_inc = b_field(
+        c,
+        &["include_when_renaming", "includeCustomFormatWhenRenaming"],
+    );
+    !((uf == "used" && usages.is_empty())
+        || (uf == "unused" && !usages.is_empty())
+        || (uf == "rename" && !rename_inc)
+        || (cf_cat != "all" && classify_cf_category(name, specs) != cf_cat)
+        || !matches_cf_query(name, specs, usages, q))
+}
+
 #[inline(never)]
 pub(super) fn render_custom_formats_tab(ctx: ProfilesCtx) -> AnyView {
     let usage_filter = RwSignal::new("all");
@@ -234,29 +256,7 @@ pub(super) fn render_custom_formats_tab(ctx: ProfilesCtx) -> AnyView {
                     let total = cfs.len();
                     let shown = cfs
                         .iter()
-                        .filter(|c| {
-                            let id = s_field(c, &["id"]);
-                            let name = s_field(c, &["name"]);
-                            let specs = arr_field(c, &["specs_json", "specifications", "specs"]);
-                            let usages = usage_map.get(id).map(Vec::as_slice).unwrap_or(&[]);
-                            let rename_inc = b_field(
-                                c,
-                                &["include_when_renaming", "includeCustomFormatWhenRenaming"],
-                            );
-                            if uf == "used" && usages.is_empty() {
-                                return false;
-                            }
-                            if uf == "unused" && !usages.is_empty() {
-                                return false;
-                            }
-                            if uf == "rename" && !rename_inc {
-                                return false;
-                            }
-                            if cf_cat != "all" && classify_cf_category(name, specs) != cf_cat {
-                                return false;
-                            }
-                            matches_cf_query(name, specs, usages, &q)
-                        })
+                        .filter(|c| cf_matches_filters(c, &usage_map, &q, uf, cf_cat))
                         .count();
                     crate::api::sbuf!("Showing ", shown, " of ", total, " formats")
                 }),
@@ -312,29 +312,7 @@ pub(super) fn render_custom_formats_tab(ctx: ProfilesCtx) -> AnyView {
 
         let filtered: Vec<Value> = cfs
             .into_iter()
-            .filter(|c| {
-                let id = s_field(c, &["id"]);
-                let name = s_field(c, &["name"]);
-                let specs = arr_field(c, &["specs_json", "specifications", "specs"]);
-                let usages = usage_map.get(id).map(Vec::as_slice).unwrap_or(&[]);
-                let rename_inc = b_field(
-                    c,
-                    &["include_when_renaming", "includeCustomFormatWhenRenaming"],
-                );
-                if uf == "used" && usages.is_empty() {
-                    return false;
-                }
-                if uf == "unused" && !usages.is_empty() {
-                    return false;
-                }
-                if uf == "rename" && !rename_inc {
-                    return false;
-                }
-                if cf_cat != "all" && classify_cf_category(name, specs) != cf_cat {
-                    return false;
-                }
-                matches_cf_query(name, specs, usages, &q)
-            })
+            .filter(|c| cf_matches_filters(c, &usage_map, &q, uf, cf_cat))
             .collect();
 
         if filtered.is_empty() {

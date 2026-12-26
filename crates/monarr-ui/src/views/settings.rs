@@ -628,7 +628,7 @@ impl Vault {
         let app = self.app;
         if set && archive_password_slot(&k) {
             let key = k.clone();
-            let forget_aria = format!("Forget ZIP password for {title}");
+            let forget_aria = crate::api::fmt_pre("Forget ZIP password for ", &title);
             btns.push(sk::btn_aria(
                 "btn xs danger",
                 "Forget".to_string(),
@@ -943,7 +943,7 @@ fn render_vault_workspace(app: AppState) -> AnyView {
                 // Keep groups in place while testing. Reprioritize on the next visit.
                 v.entries.with_untracked(|prev| {
                     if !prev.is_empty() {
-                        entries.sort_by_cached_key(|row| {
+                        crate::api::sort_slice_by_key(&mut entries, |row| {
                             prev.iter()
                                 .position(|r| r["service"] == row["service"])
                                 .unwrap_or(prev.len())
@@ -999,7 +999,7 @@ fn render_vault_workspace(app: AppState) -> AnyView {
                 };
                 app.danger_confirm.set(Some(crate::state::DangerConfirmReq {
                     title: "Replace existing tracker passkeys?".into(),
-                    subtitle: format!("Source: {src}"),
+                    subtitle: crate::api::fmt_pre("Source: ", src),
                     blast_summary: "Existing tracker passkeys in the AES-256-GCM Vault matching extracted trackers will be overwritten.".into(),
                     confirm_label: "Replace Passkeys".into(),
                     ack_label: Some("I understand matching Vault tracker passkeys will be overwritten.".into()),
@@ -1138,7 +1138,7 @@ fn render_vault_workspace(app: AppState) -> AnyView {
                                 .map(|s| s_field(s, &["category"]))
                                 .filter(|s| !s.is_empty())
                                 .collect();
-                            names.sort_unstable();
+                            crate::api::sort_slice(&mut names);
                             names.dedup();
                             let mut choices = vec![(String::new(), "All categories".into())];
                             choices.extend(names.into_iter().map(|s| (s.to_owned(), s.to_owned())));

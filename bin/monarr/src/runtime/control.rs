@@ -3339,8 +3339,10 @@ impl ControlPlane for MonarrRuntime {
         }
         match kind {
             #[cfg(any(feature = "media-tv", feature = "media-movies"))]
-            monarr_core::MediaKind::Tv => serde_json::to_value(self.media.load_sonarr_naming().await)
-                .map_err(|e| MonarrError::Internal(e.to_string())),
+            monarr_core::MediaKind::Tv => {
+                serde_json::to_value(self.media.load_sonarr_naming().await)
+                    .map_err(|e| MonarrError::Internal(e.to_string()))
+            }
             #[cfg(not(any(feature = "media-tv", feature = "media-movies")))]
             monarr_core::MediaKind::Tv => {
                 serde_json::to_value(monarr_scoring::SonarrNamingConfig::default())

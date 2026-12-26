@@ -1231,7 +1231,7 @@ pub fn filter_events(
 
 #[allow(dead_code)]
 pub fn sort_day_events(events: &mut [CalendarEvent]) {
-    events.sort_by(|a, b| {
+    crate::api::sort_slice_by(events, |a, b| {
         a.status
             .cmp(&b.status)
             .then_with(|| a.local_hm.is_none().cmp(&b.local_hm.is_none()))

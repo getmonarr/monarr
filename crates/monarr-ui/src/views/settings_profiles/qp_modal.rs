@@ -250,28 +250,30 @@ fn render_rules_tab(f: QpForm) -> AnyView {
         ),
     );
 
-    let upgrades_fieldset = view! {
-        <fieldset class="qp-upgrade-fields" disabled=move || !f.upgrade_allowed.get()>
-            <div class="two-col">
-                {ctrl_field(
+    let upgrades_fieldset = sk::fieldset_dis(
+        "qp-upgrade-fields",
+        Box::new(move || !f.upgrade_allowed.get()),
+        vec![
+            sk::el2(
+                "two-col",
+                ctrl_field(
                     "Upgrade Until Quality",
                     "Stops quality upgrades once this quality or group is reached.",
                     cutoff_select,
-                )}
-                {ctrl_field(
+                ),
+                ctrl_field(
                     "Upgrade Until Score",
                     "Stops upgrades once a release reaches this custom format score.",
                     sig_input("number", "1800", f.cutoff_format_score),
-                )}
-            </div>
-            {ctrl_field(
+                ),
+            ),
+            ctrl_field(
                 "Min Score Gain",
                 "Minimum custom format score increase required to replace an existing release.",
                 sig_input("number", "1", f.min_upgrade_format_score),
-            )}
-        </fieldset>
-    }
-    .into_any();
+            ),
+        ],
+    );
 
     let upgrades_card = sk::el2(
         "subbox stack",
@@ -452,45 +454,37 @@ fn render_qualities_tab(f: QpForm, ui: QpModalUi) -> AnyView {
                 }
             });
 
-            let up_btn = sk::btn_aria(
-                "btn xs ghost qp-move-btn",
-                "↑".to_string(),
-                crate::api::fmt_wrap("Move ", &disp_name, " up"),
-                "Move up (higher priority)".to_string(),
-                prev_vec_idx.is_none(),
-                move || {
-                    f.items.update(|list| {
-                        let Some(pos) = list.iter().position(|r| r.id == item_id) else {
-                            return;
-                        };
-                        if let Some(next_hi) =
-                            ((pos + 1)..list.len()).find(|&i| list[i].allowed.get_untracked())
-                        {
-                            list.swap(pos, next_hi);
-                        }
-                    });
-                },
-            );
-
-            let dn_btn = sk::btn_aria(
-                "btn xs ghost qp-move-btn",
-                "↓".to_string(),
-                crate::api::fmt_wrap("Move ", &disp_name, " down"),
-                "Move down (lower priority)".to_string(),
-                next_vec_idx.is_none(),
-                move || {
-                    f.items.update(|list| {
-                        let Some(pos) = list.iter().position(|r| r.id == item_id) else {
-                            return;
-                        };
-                        if let Some(next_lo) =
-                            (0..pos).rev().find(|&i| list[i].allowed.get_untracked())
-                        {
-                            list.swap(pos, next_lo);
-                        }
-                    });
-                },
-            );
+            let mk_move = |up: bool, disabled: bool| {
+                let (sym, dir, tip) = if up {
+                    ("↑", " up", "Move up (higher priority)")
+                } else {
+                    ("↓", " down", "Move down (lower priority)")
+                };
+                sk::btn_aria(
+                    "btn xs ghost qp-move-btn",
+                    sym.to_string(),
+                    crate::api::fmt_wrap("Move ", &disp_name, dir),
+                    tip.to_string(),
+                    disabled,
+                    move || {
+                        f.items.update(|list| {
+                            let Some(pos) = list.iter().position(|r| r.id == item_id) else {
+                                return;
+                            };
+                            let target = if up {
+                                ((pos + 1)..list.len()).find(|&i| list[i].allowed.get_untracked())
+                            } else {
+                                (0..pos).rev().find(|&i| list[i].allowed.get_untracked())
+                            };
+                            if let Some(idx) = target {
+                                list.swap(pos, idx);
+                            }
+                        });
+                    },
+                )
+            };
+            let up_btn = mk_move(true, prev_vec_idx.is_none());
+            let dn_btn = mk_move(false, next_vec_idx.is_none());
 
             let content = if is_group {
                 let member_chips: Vec<AnyView> = item
@@ -557,17 +551,14 @@ fn render_qualities_tab(f: QpForm, ui: QpModalUi) -> AnyView {
                     .and_then(lookup_quality_by_key)
                     .map(|m| sk::span_t("badge mono qp-res-chip", m.res_label.to_string()))
                     .unwrap_or_else(sk::empty);
-                let sel_cb = view! {
-                    <label class="qp-sel-group" title="Select to group">
-                        <input
-                            type="checkbox"
-                            aria-label=crate::api::fmt_wrap("Select ", &disp_name, " to group")
-                            prop:checked=move || item_sel.selected.get()
-                            on:change=move |ev| item_sel.selected.set(event_target_checked(&ev))
-                        />
-                    </label>
-                }
-                .into_any();
+                let sel_cb = sk::el1(
+                    "qp-sel-group",
+                    sk::checkbox_aria(
+                        crate::api::fmt_wrap("Select ", &disp_name, " to group"),
+                        Box::new(move || item_sel.selected.get()),
+                        Box::new(move |v| item_sel.selected.set(v)),
+                    ),
+                );
                 sk::el2(
                     "qp-qrow-main",
                     sk::el4(
@@ -732,13 +723,12 @@ fn render_qualities_tab(f: QpForm, ui: QpModalUi) -> AnyView {
             return sk::empty();
         }
         let summary_lbl = crate::api::fmt_wrap("Disabled & Available (", &off_count, ")");
-        view! {
-            <details class="qp-disabled-section">
-                <summary class="qp-disabled-summary">{summary_lbl}</summary>
-                <div class="qp-disabled-list">{off_rows}</div>
-            </details>
-        }
-        .into_any()
+        sk::details_box(
+            "qp-disabled-section",
+            "qp-disabled-summary",
+            sk::text_s(summary_lbl),
+            vec![sk::el("qp-disabled-list", off_rows)],
+        )
     });
 
     let ladder_head = sk::el2(
@@ -871,16 +861,15 @@ fn render_cf_tab(ctx: ProfilesCtx, f: QpForm, ui: QpModalUi) -> AnyView {
                         sk::btn("btn xs ghost qp-quick-pill", "0", move || {
                             score_sig.set("0".to_string());
                         }),
-                        view! {
-                            <input
-                                type="number"
-                                class=input_cls
-                                aria-label=aria_in
-                                prop:value=move || score_sig.get()
-                                on:input=move |ev| score_sig.set(event_target_value(&ev))
-                            />
-                        }
-                        .into_any(),
+                        sk::input_num_aria(
+                            Box::new(input_cls),
+                            "",
+                            "",
+                            "",
+                            aria_in,
+                            Box::new(move || score_sig.get()),
+                            Box::new(move |v| score_sig.set(v)),
+                        ),
                     ),
                 ))
             })
@@ -946,30 +935,37 @@ pub(super) fn render_qp_editor_modal(ctx: ProfilesCtx) -> AnyView {
                 sk::btn("btn sm", "Close", move || f.open.set(false)),
             ];
 
-            let tab_bar = view! {
-                <div class="qp-modal-tabs" role="tablist" aria-label="Quality profile sections">
-                    {sk::tab_btn_dyn(
+            let tab_bar = sk::el_role(
+                "qp-modal-tabs",
+                "tablist",
+                "Quality profile sections".into(),
+                false,
+                vec![
+                    sk::tab_btn_dyn(
                         Box::new(move || ui.active_tab.get() == "rules"),
                         Box::new(|| "Rules & Upgrades".to_string()),
                         Box::new(move || ui.active_tab.set("rules")),
-                    )}
-                    {sk::tab_btn_dyn(
+                    ),
+                    sk::tab_btn_dyn(
                         Box::new(move || ui.active_tab.get() == "qualities"),
                         Box::new(move || {
                             crate::api::fmt_wrap("Qualities (", &count_allowed(f), " allowed)")
                         }),
                         Box::new(move || ui.active_tab.set("qualities")),
-                    )}
-                    {sk::tab_btn_dyn(
+                    ),
+                    sk::tab_btn_dyn(
                         Box::new(move || ui.active_tab.get() == "cf"),
                         Box::new(move || {
-                            crate::api::fmt_wrap("Custom Formats (", &count_scored_cfs(f), " scored)")
+                            crate::api::fmt_wrap(
+                                "Custom Formats (",
+                                &count_scored_cfs(f),
+                                " scored)",
+                            )
                         }),
                         Box::new(move || ui.active_tab.set("cf")),
-                    )}
-                </div>
-            }
-            .into_any();
+                    ),
+                ],
+            );
 
             let pane = sk::dyn_v(move || match ui.active_tab.get() {
                 "qualities" => render_qualities_tab(f, ui),

@@ -603,6 +603,91 @@ pub async fn api_put(path: &str, body: Value) -> Result<Value, ApiError> {
 }
 
 #[inline(never)]
+pub fn sort_order_idx(
+    len: usize,
+    cmp: &mut dyn FnMut(usize, usize) -> std::cmp::Ordering,
+) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..len).collect();
+    if len < 2 {
+        return order;
+    }
+    let mut buf = vec![0usize; len];
+    let mut width = 1usize;
+    while width < len {
+        let mut lo = 0;
+        while lo < len {
+            let mid = (lo + width).min(len);
+            let hi = (mid + width).min(len);
+            let (mut i, mut j, mut k) = (lo, mid, lo);
+            while i < mid && j < hi {
+                if cmp(order[i], order[j]) != std::cmp::Ordering::Greater {
+                    buf[k] = order[i];
+                    i += 1;
+                } else {
+                    buf[k] = order[j];
+                    j += 1;
+                }
+                k += 1;
+            }
+            while i < mid {
+                buf[k] = order[i];
+                i += 1;
+                k += 1;
+            }
+            while j < hi {
+                buf[k] = order[j];
+                j += 1;
+                k += 1;
+            }
+            lo = hi;
+        }
+        std::mem::swap(&mut order, &mut buf);
+        width *= 2;
+    }
+    order
+}
+
+#[inline(never)]
+pub fn apply_order_swaps(order: &[usize], swap: &mut dyn FnMut(usize, usize)) {
+    let len = order.len();
+    if len < 2 {
+        return;
+    }
+    let mut at: Vec<usize> = (0..len).collect();
+    let mut loc: Vec<usize> = (0..len).collect();
+    for (dst, &want) in order.iter().enumerate() {
+        let cur = loc[want];
+        if cur != dst {
+            swap(dst, cur);
+            let displaced = at[dst];
+            at[dst] = want;
+            loc[want] = dst;
+            at[cur] = displaced;
+            loc[displaced] = cur;
+        }
+    }
+}
+
+#[inline]
+pub fn sort_slice<T: Ord>(s: &mut [T]) {
+    let order = sort_order_idx(s.len(), &mut |a, b| s[a].cmp(&s[b]));
+    apply_order_swaps(&order, &mut |a, b| s.swap(a, b));
+}
+
+#[inline]
+pub fn sort_slice_by<T>(s: &mut [T], mut cmp: impl FnMut(&T, &T) -> std::cmp::Ordering) {
+    let order = sort_order_idx(s.len(), &mut |a, b| cmp(&s[a], &s[b]));
+    apply_order_swaps(&order, &mut |a, b| s.swap(a, b));
+}
+
+#[inline]
+pub fn sort_slice_by_key<T, K: Ord>(s: &mut [T], mut key: impl FnMut(&T) -> K) {
+    let keys: Vec<K> = s.iter().map(&mut key).collect();
+    let order = sort_order_idx(s.len(), &mut |a, b| keys[a].cmp(&keys[b]));
+    apply_order_swaps(&order, &mut |a, b| s.swap(a, b));
+}
+
+#[inline(never)]
 pub fn spawn_mutation(
     app: crate::state::AppState,
     method: &'static str,
@@ -3146,5 +3231,27 @@ mod api_ws_tests {
                 "{msg}"
             );
         }
+    }
+
+    #[test]
+    fn sort_slice_helpers_are_stable_and_match_std() {
+        let mut empty: Vec<i32> = vec![];
+        super::sort_slice(&mut empty);
+        assert!(empty.is_empty());
+
+        let mut single = vec![42];
+        super::sort_slice(&mut single);
+        assert_eq!(single, vec![42]);
+
+        let mut pairs = vec![(2, 'a'), (1, 'b'), (2, 'c'), (0, 'd'), (1, 'e'), (2, 'f')];
+        super::sort_slice_by_key(&mut pairs, |&(k, _)| k);
+        assert_eq!(
+            pairs,
+            vec![(0, 'd'), (1, 'b'), (1, 'e'), (2, 'a'), (2, 'c'), (2, 'f')]
+        );
+
+        let mut nums = vec![5, 3, 8, 1, 4, 2, 7, 6];
+        super::sort_slice_by(&mut nums, |a, b| b.cmp(a));
+        assert_eq!(nums, vec![8, 7, 6, 5, 4, 3, 2, 1]);
     }
 }

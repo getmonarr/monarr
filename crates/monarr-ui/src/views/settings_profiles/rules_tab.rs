@@ -239,28 +239,25 @@ fn qd_range_svg(min_v: f64, pref_v: f64, max_v: f64) -> AnyView {
     .into_any()
 }
 
+#[inline(never)]
 fn qd_input_cell(
     sig: RwSignal<String>,
     dirty: RwSignal<bool>,
     ph: &'static str,
     aria: String,
 ) -> AnyView {
-    view! {
-        <input
-            type="number"
-            class="qd-num-input mono"
-            step="0.1"
-            min="0"
-            placeholder=ph
-            aria-label=aria
-            prop:value=move || sig.get()
-            on:input=move |ev| {
-                sig.set(event_target_value(&ev));
-                dirty.set(true);
-            }
-        />
-    }
-    .into_any()
+    sk::input_num_aria(
+        Box::new(|| "qd-num-input mono"),
+        "0.1",
+        "0",
+        ph,
+        aria,
+        Box::new(move || sig.get()),
+        Box::new(move |v| {
+            sig.set(v);
+            dirty.set(true);
+        }),
+    )
 }
 
 fn render_qd_row(d: QdRowData, kind: String) -> AnyView {
@@ -415,6 +412,64 @@ fn save_quality_definitions(ctx: ProfilesCtx) {
     );
 }
 
+fn rule_item_row(
+    title: String,
+    badges: Vec<AnyView>,
+    summary: String,
+    on_edit: Box<dyn Fn()>,
+    on_del: Box<dyn Fn()>,
+) -> AnyView {
+    let mut head = vec![sk::strong_t(title)];
+    head.extend(badges);
+    sk::el2(
+        "subbox row rules-item-row",
+        sk::el2(
+            "mw-0 f-1 stack g-4",
+            sk::el("flex wrap", head),
+            sk::div_t("field-hint", summary),
+        ),
+        sk::el2(
+            "flex wrap rules-item-actions",
+            sk::btn_boxed("btn xs ghost", "Edit".to_string(), false, on_edit),
+            sk::btn_boxed(
+                "btn xs ghost rules-del-btn",
+                "Delete".to_string(),
+                false,
+                on_del,
+            ),
+        ),
+    )
+}
+
+fn rule_section_card(
+    title: &'static str,
+    sub: &'static str,
+    add_lbl: &'static str,
+    on_add: Box<dyn Fn()>,
+    empty_t: &'static str,
+    empty_s: &'static str,
+    rows: Vec<AnyView>,
+) -> AnyView {
+    sk::el2(
+        "card",
+        sk::card_head(
+            title,
+            sub,
+            vec![sk::btn_boxed(
+                "btn sm primary",
+                add_lbl.to_string(),
+                false,
+                on_add,
+            )],
+        ),
+        if rows.is_empty() {
+            sk::empty_state(empty_t, empty_s)
+        } else {
+            sk::el("stack g-8", rows)
+        },
+    )
+}
+
 #[inline(never)]
 pub(super) fn render_definitions_rules_tab(ctx: ProfilesCtx) -> AnyView {
     let res_filter = RwSignal::new("all");
@@ -422,169 +477,120 @@ pub(super) fn render_definitions_rules_tab(ctx: ProfilesCtx) -> AnyView {
     let rules_top = sk::dyn_v(move || {
         let kind = ctx.kind.get();
         let k_rel = kind.clone();
-        let rels = ctx.release_profiles.get();
-        let rel_card = sk::el2(
-            "card",
-            sk::card_head(
-                "Release Profiles",
-                "Must-match, blocked & preferred release terms",
-                vec![sk::btn(
-                    "btn sm primary",
-                    "+ Add Release Profile",
-                    move || {
-                        ctx.rel_form.open_blank(&k_rel);
-                    },
-                )],
-            ),
-            if rels.is_empty() {
-                sk::empty_state(
-                    "No release profiles configured",
-                    "Add terms to require or block specific release groups or tags.",
-                )
-            } else {
-                let rows: Vec<AnyView> = rels
-                    .into_iter()
-                    .map(|r| {
-                        let id = s_field(&r, &["id"]).to_string();
-                        let name = s_field(&r, &["name"]).to_string();
-                        let pj = profile_inner(&r);
-                        let enabled =
-                            r.get("enabled")
-                                .and_then(Value::as_bool)
-                                .unwrap_or_else(|| {
-                                    pj.get("enabled").and_then(Value::as_bool).unwrap_or(true)
-                                });
-                        let req_n = arr_field(pj, &["required"]).len();
-                        let ign_n = arr_field(pj, &["ignored"]).len();
-                        let pref_n = arr_field(pj, &["preferred"]).len();
-                        let indexer_ids = crate::api::str_list(pj, "indexer_ids");
-                        let tags = crate::api::str_list(pj, "tags");
-                        let summary =
-                            format_release_summary(req_n, ign_n, pref_n, &indexer_ids, &tags);
-                        let r_edit = r.clone();
-                        let k_e = kind.clone();
-                        let id_d = id.clone();
-                        let name_d = name.clone();
-                        sk::el2(
-                            "subbox row rules-item-row",
-                            sk::el2(
-                                "mw-0 f-1 stack g-4",
-                                sk::el2(
-                                    "flex wrap",
-                                    sk::strong_t(name),
-                                    sk::status_badge(
-                                        if enabled { "ok" } else { "warn" },
-                                        if enabled { "Enabled" } else { "Disabled" }.to_string(),
-                                    ),
-                                ),
-                                sk::div_t("field-hint", summary),
-                            ),
-                            sk::el2(
-                                "flex wrap rules-item-actions",
-                                sk::btn("btn xs ghost", "Edit", move || {
-                                    ctx.rel_form.open_from_row(&r_edit, &k_e);
-                                }),
-                                sk::btn("btn xs ghost rules-del-btn", "Delete", move || {
-                                    open_simple_delete(
-                                        ctx,
-                                        DeleteKind::ReleaseProfile,
-                                        id_d.clone(),
-                                        name_d.clone(),
-                                    );
-                                }),
-                            ),
+        let rel_rows: Vec<AnyView> = ctx
+            .release_profiles
+            .get()
+            .into_iter()
+            .map(|r| {
+                let id = s_field(&r, &["id"]).to_string();
+                let name = s_field(&r, &["name"]).to_string();
+                let pj = profile_inner(&r);
+                let enabled = r
+                    .get("enabled")
+                    .and_then(Value::as_bool)
+                    .unwrap_or_else(|| pj.get("enabled").and_then(Value::as_bool).unwrap_or(true));
+                let summary = format_release_summary(
+                    arr_field(pj, &["required"]).len(),
+                    arr_field(pj, &["ignored"]).len(),
+                    arr_field(pj, &["preferred"]).len(),
+                    &crate::api::str_list(pj, "indexer_ids"),
+                    &crate::api::str_list(pj, "tags"),
+                );
+                let (k_e, name_d) = (kind.clone(), name.clone());
+                rule_item_row(
+                    name,
+                    vec![sk::status_badge(
+                        if enabled { "ok" } else { "warn" },
+                        if enabled { "Enabled" } else { "Disabled" }.to_string(),
+                    )],
+                    summary,
+                    Box::new(move || ctx.rel_form.open_from_row(&r, &k_e)),
+                    Box::new(move || {
+                        open_simple_delete(
+                            ctx,
+                            DeleteKind::ReleaseProfile,
+                            id.clone(),
+                            name_d.clone(),
                         )
-                    })
-                    .collect();
-                sk::el("stack g-8", rows)
-            },
+                    }),
+                )
+            })
+            .collect();
+        let rel_card = rule_section_card(
+            "Release Profiles",
+            "Must-match, blocked & preferred release terms",
+            "+ Add Release Profile",
+            Box::new(move || ctx.rel_form.open_blank(&k_rel)),
+            "No release profiles configured",
+            "Add terms to require or block specific release groups or tags.",
+            rel_rows,
         );
 
         let k_del = kind.clone();
-        let dels = ctx.delay_profiles.get();
-        let del_card = sk::el2(
-            "card",
-            sk::card_head(
-                "Delay Profiles",
-                "Protocol preference, grab wait timers & bypass rules",
-                vec![sk::btn(
-                    "btn sm primary",
-                    "+ Add Delay Profile",
-                    move || {
-                        ctx.del_form.open_blank(&k_del);
-                    },
-                )],
-            ),
-            if dels.is_empty() {
-                sk::empty_state(
-                    "No delay profiles configured",
-                    "Use delay profiles to wait for a preferred protocol or higher quality.",
-                )
-            } else {
-                let rows: Vec<AnyView> = dels
-                    .into_iter()
-                    .map(|d| {
-                        let id = s_field(&d, &["id"]).to_string();
-                        let name = s_field(&d, &["name"]).to_string();
-                        let order = i_field(&d, &["order_index"]);
-                        let is_default = order >= 2_000_000_000;
-                        let pj = profile_inner(&d);
-                        let pref_raw = s_field(pj, &["preferred_protocol", "preferredProtocol"]);
-                        let pref = if pref_raw.is_empty() {
-                            "torrent"
-                        } else {
-                            pref_raw
-                        };
-                        let t_mins = i_field(pj, &["torrent_delay_mins", "torrentDelay"]);
-                        let u_mins = i_field(pj, &["usenet_delay_mins", "usenetDelay"]);
-                        let tags = crate::api::str_list(pj, "tags");
-                        let summary = format_delay_summary(pref, t_mins, u_mins, is_default, &tags);
-                        let d_edit = d.clone();
-                        let k_e = kind.clone();
-                        let id_d = id.clone();
-                        let name_d = name.clone();
-                        let prio_cls = if is_default { "badge" } else { "badge mono" };
-                        sk::el2(
-                            "subbox row rules-item-row",
-                            sk::el2(
-                                "mw-0 f-1 stack g-4",
-                                sk::el3(
-                                    "flex wrap",
-                                    sk::strong_t(name),
-                                    sk::span_t(prio_cls, format_priority_order(order)),
-                                    sk::span_t(
-                                        "badge accent",
-                                        crate::api::fmt_pre(
-                                            "Prefer ",
-                                            if pref.eq_ignore_ascii_case("usenet") {
-                                                "Usenet"
-                                            } else {
-                                                "Torrent"
-                                            },
-                                        ),
-                                    ),
-                                ),
-                                sk::div_t("field-hint", summary),
+        let del_rows: Vec<AnyView> = ctx
+            .delay_profiles
+            .get()
+            .into_iter()
+            .map(|d| {
+                let id = s_field(&d, &["id"]).to_string();
+                let name = s_field(&d, &["name"]).to_string();
+                let order = i_field(&d, &["order_index"]);
+                let is_default = order >= 2_000_000_000;
+                let pj = profile_inner(&d);
+                let pref_raw = s_field(pj, &["preferred_protocol", "preferredProtocol"]);
+                let pref = if pref_raw.is_empty() {
+                    "torrent"
+                } else {
+                    pref_raw
+                };
+                let summary = format_delay_summary(
+                    pref,
+                    i_field(pj, &["torrent_delay_mins", "torrentDelay"]),
+                    i_field(pj, &["usenet_delay_mins", "usenetDelay"]),
+                    is_default,
+                    &crate::api::str_list(pj, "tags"),
+                );
+                let (k_e, name_d) = (kind.clone(), name.clone());
+                rule_item_row(
+                    name,
+                    vec![
+                        sk::span_t(
+                            if is_default { "badge" } else { "badge mono" },
+                            format_priority_order(order),
+                        ),
+                        sk::span_t(
+                            "badge accent",
+                            crate::api::fmt_pre(
+                                "Prefer ",
+                                if pref.eq_ignore_ascii_case("usenet") {
+                                    "Usenet"
+                                } else {
+                                    "Torrent"
+                                },
                             ),
-                            sk::el2(
-                                "flex wrap rules-item-actions",
-                                sk::btn("btn xs ghost", "Edit", move || {
-                                    ctx.del_form.open_from_row(&d_edit, &k_e);
-                                }),
-                                sk::btn("btn xs ghost rules-del-btn", "Delete", move || {
-                                    open_simple_delete(
-                                        ctx,
-                                        DeleteKind::DelayProfile,
-                                        id_d.clone(),
-                                        name_d.clone(),
-                                    );
-                                }),
-                            ),
+                        ),
+                    ],
+                    summary,
+                    Box::new(move || ctx.del_form.open_from_row(&d, &k_e)),
+                    Box::new(move || {
+                        open_simple_delete(
+                            ctx,
+                            DeleteKind::DelayProfile,
+                            id.clone(),
+                            name_d.clone(),
                         )
-                    })
-                    .collect();
-                sk::el("stack g-8", rows)
-            },
+                    }),
+                )
+            })
+            .collect();
+        let del_card = rule_section_card(
+            "Delay Profiles",
+            "Protocol preference, grab wait timers & bypass rules",
+            "+ Add Delay Profile",
+            Box::new(move || ctx.del_form.open_blank(&k_del)),
+            "No delay profiles configured",
+            "Use delay profiles to wait for a preferred protocol or higher quality.",
+            del_rows,
         );
 
         sk::el2("rules-top-grid", rel_card, del_card)
@@ -618,7 +624,7 @@ pub(super) fn render_definitions_rules_tab(ctx: ProfilesCtx) -> AnyView {
                 "Reload preferences or verify the media module is running.",
             );
         }
-        defs.sort_by_key(|d| quality_sort_key(d.res, &d.quality_name));
+        crate::api::sort_slice_by_key(&mut defs, |d| quality_sort_key(d.res, &d.quality_name));
         let kind = ctx.kind.get();
         let filt = res_filter.get();
 
@@ -661,15 +667,16 @@ pub(super) fn render_definitions_rules_tab(ctx: ProfilesCtx) -> AnyView {
         } else {
             let cnt = legacy_rows.len();
             let tbl = sk::table_wrap(&headers, "qd-table-wrap", legacy_rows);
-            view! {
-                <details class="qd-legacy-box">
-                    <summary class="qd-legacy-summary">
-                        {crate::api::fmt_wrap("Pre-release / Legacy qualities (", &cnt, ")")}
-                    </summary>
-                    {tbl}
-                </details>
-            }
-            .into_any()
+            sk::details_box(
+                "qd-legacy-box",
+                "qd-legacy-summary",
+                sk::text_s(crate::api::fmt_wrap(
+                    "Pre-release / Legacy qualities (",
+                    &cnt,
+                    ")",
+                )),
+                vec![tbl],
+            )
         };
 
         sk::el2("stack g-10", main_view, legacy_view)

@@ -1782,7 +1782,7 @@ fn rules_tab(
     let tracker_keys = Memo::new(move |_| {
         rules_val.with(|raw| {
             let mut list = split_rule_groups(raw).0;
-            list.sort_by(|a, b| {
+            crate::api::sort_slice_by(&mut list, |a, b| {
                 (!b_field(a, &["enabled"]), i_field(a, &["priority"]))
                     .cmp(&(!b_field(b, &["enabled"]), i_field(b, &["priority"])))
                     .then_with(|| {
@@ -3059,6 +3059,57 @@ fn is_monarr_internal_orphan_path(path: &str) -> bool {
     path.contains(".monarr-recovery-") || path.contains(".reseed-protected-")
 }
 
+struct OrphanPathSpec {
+    ep: &'static str,
+    lbl: &'static str,
+    busy_lbl: &'static str,
+    ok_msg: &'static str,
+    err_pre: &'static str,
+}
+
+#[inline(never)]
+fn orphan_path_btn(
+    app: AppState,
+    busy_path: RwSignal<Option<String>>,
+    selected_orphans: Option<RwSignal<BTreeSet<String>>>,
+    oid: String,
+    path: String,
+    spec: OrphanPathSpec,
+) -> AnyView {
+    let p_cmp = path.clone();
+    d::btn_busy_lbl(
+        "btn xs",
+        spec.lbl,
+        spec.busy_lbl,
+        Box::new(move || busy_path.get().as_deref() == Some(p_cmp.as_str())),
+        Box::new(move || {
+            let p = path.clone();
+            let id_rm = oid.clone();
+            busy_path.set(Some(p.clone()));
+            spawn_req_res(
+                "POST",
+                spec.ep.into(),
+                Some(json!({ "path": p })),
+                Box::new(move |res| {
+                    let _ = busy_path.try_set(None);
+                    match res {
+                        Ok(_) => {
+                            if let Some(sel) = selected_orphans {
+                                let _ = sel.try_update(|s| {
+                                    s.remove(&id_rm);
+                                });
+                            }
+                            app.toast("ok", spec.ok_msg);
+                            app.trigger_refresh();
+                        }
+                        Err(e) => app.toast("danger", crate::api::fmt_pre(spec.err_pre, &e)),
+                    }
+                }),
+            );
+        }),
+    )
+}
+
 #[inline(never)]
 fn orphans_tab(
     app: AppState,
@@ -3386,7 +3437,6 @@ fn orphans_tab(
                     let id_stage = id.clone();
                     let path = s_field(&o, &["original_path", "path"]).to_string();
                     let path_ign = path.clone();
-                    let path_cmp = path.clone();
                     let internal = is_monarr_internal_orphan_path(&path);
                     let sz = fmt_bytes(i_field(&o, &["size_bytes", "size"]).max(0) as u64);
                     let nlink = i_field(&o, &["nlink_at_scan", "nlink"]).max(1);
@@ -3448,40 +3498,19 @@ fn orphans_tab(
                                         }));
                                     }),
                                 ),
-                                d::btn_busy_lbl(
-                                    "btn xs",
-                                    "Ignore",
-                                    "Ignoring...",
-                                    Box::new(move || {
-                                        busy_path.get().as_deref() == Some(path_cmp.as_str())
-                                    }),
-                                    Box::new(move || {
-                                        let p = path_ign.clone();
-                                        let oid = id_ign.clone();
-                                        busy_path.set(Some(p.clone()));
-                                        spawn_req_res(
-                                            "POST",
-                                            "/api/v1/guardian/orphans/ignore".into(),
-                                            Some(json!({ "path": p })),
-                                            Box::new(move |res| {
-                                                let _ = busy_path.try_set(None);
-                                                match res {
-                                                    Ok(_) => {
-                                                        let _ = selected_orphans
-                                                            .try_update(|s| {
-                                                                s.remove(&oid);
-                                                            });
-                                                        app.toast("ok", "Orphan path ignored");
-                                                        app.trigger_refresh();
-                                                    }
-                                                    Err(e) => app.toast(
-                                                        "danger",
-                                                        crate::api::fmt_pre("Ignore failed: ", &e),
-                                                    ),
-                                                }
-                                            }),
-                                        );
-                                    }),
+                                orphan_path_btn(
+                                    app,
+                                    busy_path,
+                                    Some(selected_orphans),
+                                    id_ign,
+                                    path_ign,
+                                    OrphanPathSpec {
+                                        ep: "/api/v1/guardian/orphans/ignore",
+                                        lbl: "Ignore",
+                                        busy_lbl: "Ignoring...",
+                                        ok_msg: "Orphan path ignored",
+                                        err_pre: "Ignore failed: ",
+                                    },
                                 ),
                             ),
                         ),
@@ -3531,43 +3560,23 @@ fn orphans_tab(
                 .into_iter()
                 .map(|p| {
                     let p_un = p.clone();
-                    let p_cmp = p.clone();
                     d::tr_cells(vec![
                         d::td_v("mono", d::sensitive(p)),
                         d::td_v(
                             "",
-                            d::btn_busy_lbl(
-                                "btn xs",
-                                "Unignore",
-                                "Removing...",
-                                Box::new(move || {
-                                    busy_path.get().as_deref() == Some(p_cmp.as_str())
-                                }),
-                                Box::new(move || {
-                                    let path_s = p_un.clone();
-                                    busy_path.set(Some(path_s.clone()));
-                                    spawn_req_res(
-                                        "POST",
-                                        "/api/v1/guardian/orphans/unignore".into(),
-                                        Some(json!({ "path": path_s })),
-                                        Box::new(move |res| {
-                                            let _ = busy_path.try_set(None);
-                                            match res {
-                                                Ok(_) => {
-                                                    app.toast(
-                                                        "ok",
-                                                        "Path removed from ignore list",
-                                                    );
-                                                    app.trigger_refresh();
-                                                }
-                                                Err(e) => app.toast(
-                                                    "danger",
-                                                    crate::api::fmt_pre("Unignore failed: ", &e),
-                                                ),
-                                            }
-                                        }),
-                                    );
-                                }),
+                            orphan_path_btn(
+                                app,
+                                busy_path,
+                                None,
+                                String::new(),
+                                p_un,
+                                OrphanPathSpec {
+                                    ep: "/api/v1/guardian/orphans/unignore",
+                                    lbl: "Unignore",
+                                    busy_lbl: "Removing...",
+                                    ok_msg: "Path removed from ignore list",
+                                    err_pre: "Unignore failed: ",
+                                },
                             ),
                         ),
                     ])

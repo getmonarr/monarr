@@ -145,7 +145,9 @@ impl Wall {
                 }
             })
             .collect();
-        frames.sort_by(|a, b| b.added.cmp(&a.added).then_with(|| a.hash.cmp(&b.hash)));
+        crate::api::sort_slice_by(&mut frames, |a, b| {
+            b.added.cmp(&a.added).then_with(|| a.hash.cmp(&b.hash))
+        });
         let sheet = v.get("sheet").and_then(|sheet| {
             let url = s_field(sheet, &["url"]);
             let columns = sheet.get("columns")?.as_u64()? as usize;

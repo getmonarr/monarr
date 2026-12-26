@@ -409,7 +409,7 @@ fn first_season_num(data: &Value) -> i64 {
                 .collect()
         })
         .unwrap_or_default();
-    keys.sort();
+    crate::api::sort_slice(&mut keys);
     keys.first().map(|(_, n)| *n).unwrap_or(1)
 }
 

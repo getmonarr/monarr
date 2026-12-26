@@ -2554,7 +2554,7 @@ pub(crate) mod ui_kit {
                     .map(str::to_owned)
             })
             .collect();
-        issues.sort();
+        crate::api::sort_slice(&mut issues);
         issues.dedup();
         let wait = s_field(sr, &["waiting_until"]);
         if !wait.is_empty() {
@@ -5036,7 +5036,7 @@ fn transfer_remove_modal(app: AppState) -> AnyView {
                                 ));
                             }
                         }
-                        rows.sort_by_key(|row| removal_hold(row).is_none());
+                        crate::api::sort_slice_by_key(&mut rows, |row| removal_hold(row).is_none());
                     }
                     if hardlink_files > 0 || hl_torrents > 0 {
                         kids.push(div_role(

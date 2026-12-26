@@ -1863,7 +1863,10 @@ fn extract_xml_tag_preview(block: &str, tag: &str) -> Option<String> {
     let close = format!("</{tag}>");
     let end = rest.find(&close)?;
     let mut val = rest[..end].trim();
-    if let Some(s) = val.strip_prefix("<![CDATA[").and_then(|s| s.strip_suffix("]]>")) {
+    if let Some(s) = val
+        .strip_prefix("<![CDATA[")
+        .and_then(|s| s.strip_suffix("]]>"))
+    {
         val = s.trim();
     }
     (!val.is_empty()).then(|| val.to_string())
@@ -1912,16 +1915,25 @@ fn parse_import_preview_candidates(
                 .or_else(|| after.find("</entry>"))
                 .unwrap_or(after.len());
             let block = &after[..end_pos];
-            let title = extract_xml_tag_preview(block, "title").unwrap_or_else(|| "Untitled".into());
+            let title =
+                extract_xml_tag_preview(block, "title").unwrap_or_else(|| "Untitled".into());
             let link = extract_xml_tag_preview(block, "link")
                 .or_else(|| extract_xml_tag_preview(block, "guid"))
                 .unwrap_or_default();
-            if let Some(tt) = extract_imdb_tt_id_preview(&link)
-                .or_else(|| extract_imdb_tt_id_preview(block))
+            if let Some(tt) =
+                extract_imdb_tt_id_preview(&link).or_else(|| extract_imdb_tt_id_preview(block))
             {
                 push(&mut out, &mut seen, "imdb", tt, default_kind, title, None);
             } else if !title.is_empty() && title != "Untitled" {
-                push(&mut out, &mut seen, "rss", title.clone(), default_kind, title, None);
+                push(
+                    &mut out,
+                    &mut seen,
+                    "rss",
+                    title.clone(),
+                    default_kind,
+                    title,
+                    None,
+                );
             }
             rest = &after[end_pos.min(after.len())..];
             if rest.is_empty() || out.len() >= 100 {
@@ -2519,8 +2531,8 @@ async fn api_import_lists_preview(
         .map(|(scheme, external_id, kind, title, year)| {
             let id_low = external_id.to_ascii_lowercase();
             let full_low = format!("{scheme}:{id_low}");
-            let already = existing_ext.contains(&(kind, id_low))
-                || existing_ext.contains(&(kind, full_low));
+            let already =
+                existing_ext.contains(&(kind, id_low)) || existing_ext.contains(&(kind, full_low));
             json!({
                 "title": title,
                 "year": year,
@@ -2790,19 +2802,25 @@ async fn api_naming_preview(
         }
     }
     let preview = match kind {
-        MediaKind::Music => monarr_scoring::MusicNamingConfig::from_json_lossy(&base)
-            .map(|c| c.preview_sample()),
-        MediaKind::Book => monarr_scoring::BookNamingConfig::from_json_lossy(&base)
-            .map(|c| c.preview_sample()),
+        MediaKind::Music => {
+            monarr_scoring::MusicNamingConfig::from_json_lossy(&base).map(|c| c.preview_sample())
+        }
+        MediaKind::Book => {
+            monarr_scoring::BookNamingConfig::from_json_lossy(&base).map(|c| c.preview_sample())
+        }
         MediaKind::Audiobook => monarr_scoring::AudiobookNamingConfig::from_json_lossy(&base)
             .map(|c| c.preview_sample()),
         MediaKind::Comic => monarr_scoring::IllustratedNamingConfig::from_json_lossy(&base, false)
             .map(|c| c.preview_sample(false)),
         MediaKind::Manga => monarr_scoring::IllustratedNamingConfig::from_json_lossy(&base, true)
             .map(|c| c.preview_sample(true)),
-        MediaKind::ChannelFeed => monarr_scoring::FeedNamingConfig::from_json_lossy(&base)
-            .map(|c| c.preview_sample()),
-        _ => Err(format!("naming preview unsupported for kind '{}'", kind.as_str())),
+        MediaKind::ChannelFeed => {
+            monarr_scoring::FeedNamingConfig::from_json_lossy(&base).map(|c| c.preview_sample())
+        }
+        _ => Err(format!(
+            "naming preview unsupported for kind '{}'",
+            kind.as_str()
+        )),
     };
     match preview {
         Ok(v) => Json(v).into_response(),
@@ -10157,14 +10175,16 @@ mod tests {
             &["media.tmdb_api_key"]
         ));
 
-        let trakt = br#"[{"show":{"title":"Severance","year":2022,"ids":{"tvdb":371980,"tmdb":95396}}}]"#;
+        let trakt =
+            br#"[{"show":{"title":"Severance","year":2022,"ids":{"tvdb":371980,"tmdb":95396}}}]"#;
         let parsed = parse_import_preview_candidates("trakt", MediaKind::Tv, trakt).unwrap();
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].0, "tvdb");
         assert_eq!(parsed[0].1, "371980");
         assert_eq!(parsed[0].3, "Severance");
 
-        let tmdb = br#"{"results":[{"id":693134,"title":"Dune: Part Two","release_date":"2024-03-01"}]}"#;
+        let tmdb =
+            br#"{"results":[{"id":693134,"title":"Dune: Part Two","release_date":"2024-03-01"}]}"#;
         let parsed = parse_import_preview_candidates("tmdb", MediaKind::Movie, tmdb).unwrap();
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].0, "tmdb");

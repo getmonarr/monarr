@@ -39,7 +39,7 @@ fn groups<'a>(rows: &'a [Value], reason: &str) -> BTreeMap<&'a str, Vec<&'a Valu
         }
     }
     for entries in groups.values_mut() {
-        entries.sort_by_key(|e| std::cmp::Reverse(i_field(e, &["timestamp"])));
+        crate::api::sort_slice_by_key(entries, |e| std::cmp::Reverse(i_field(e, &["timestamp"])));
     }
     groups
 }

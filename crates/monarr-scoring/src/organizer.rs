@@ -1602,19 +1602,34 @@ fn json_colon_mode(
         .unwrap_or(default)
 }
 
-fn build_contained_media_path(
-    library_root: &Path,
-    folder_templates: &[&str],
-    file_template: &str,
+struct ContainedMediaPathInput<'a> {
+    library_root: &'a Path,
+    folder_templates: &'a [&'a str],
+    file_template: &'a str,
     rename: bool,
     replace_illegal: bool,
     colon_mode: ColonReplacementFormat,
-    custom_colon: &str,
-    tokens: &HashMap<&str, String>,
-    original_filename: &str,
-    ext: &str,
-    default_ext: &str,
-) -> PathBuf {
+    custom_colon: &'a str,
+    tokens: &'a HashMap<&'a str, String>,
+    original_filename: &'a str,
+    ext: &'a str,
+    default_ext: &'a str,
+}
+
+fn build_contained_media_path(input: ContainedMediaPathInput<'_>) -> PathBuf {
+    let ContainedMediaPathInput {
+        library_root,
+        folder_templates,
+        file_template,
+        rename,
+        replace_illegal,
+        colon_mode,
+        custom_colon,
+        tokens,
+        original_filename,
+        ext,
+        default_ext,
+    } = input;
     let mut dir = library_root.to_path_buf();
     for tmpl in folder_templates {
         if tmpl.trim().is_empty() {
@@ -1824,19 +1839,19 @@ pub fn build_music_track_path(
     } else {
         &cfg.track_format
     };
-    build_contained_media_path(
+    build_contained_media_path(ContainedMediaPathInput {
         library_root,
-        &[&cfg.artist_folder_format, &cfg.album_folder_format],
-        file_tmpl,
-        cfg.rename_tracks,
-        cfg.replace_illegal_characters,
-        cfg.colon_replacement_format,
-        &cfg.custom_colon_replacement_format,
-        &tokens,
-        &ctx.original_filename,
+        folder_templates: &[&cfg.artist_folder_format, &cfg.album_folder_format],
+        file_template: file_tmpl,
+        rename: cfg.rename_tracks,
+        replace_illegal: cfg.replace_illegal_characters,
+        colon_mode: cfg.colon_replacement_format,
+        custom_colon: &cfg.custom_colon_replacement_format,
+        tokens: &tokens,
+        original_filename: &ctx.original_filename,
         ext,
-        "flac",
-    )
+        default_ext: "flac",
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1956,19 +1971,19 @@ pub fn build_book_path(
     );
     tokens.insert("ISBN", ctx.isbn.clone().unwrap_or_default());
     tokens.insert("Format", ctx.format.clone());
-    build_contained_media_path(
+    build_contained_media_path(ContainedMediaPathInput {
         library_root,
-        &[&cfg.author_folder_format, &cfg.book_folder_format],
-        &cfg.file_format,
-        cfg.rename_books,
-        cfg.replace_illegal_characters,
-        cfg.colon_replacement_format,
-        &cfg.custom_colon_replacement_format,
-        &tokens,
-        &ctx.original_filename,
+        folder_templates: &[&cfg.author_folder_format, &cfg.book_folder_format],
+        file_template: &cfg.file_format,
+        rename: cfg.rename_books,
+        replace_illegal: cfg.replace_illegal_characters,
+        colon_mode: cfg.colon_replacement_format,
+        custom_colon: &cfg.custom_colon_replacement_format,
+        tokens: &tokens,
+        original_filename: &ctx.original_filename,
         ext,
-        "epub",
-    )
+        default_ext: "epub",
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2096,19 +2111,19 @@ pub fn build_audiobook_path(
     tokens.insert("Narrator", ctx.narrator.clone().unwrap_or_default());
     tokens.insert("part", ctx.part_number.max(1).to_string());
     tokens.insert("Format", ctx.format.clone());
-    build_contained_media_path(
+    build_contained_media_path(ContainedMediaPathInput {
         library_root,
-        &[&cfg.author_folder_format, &cfg.book_folder_format],
-        &cfg.file_format,
-        cfg.rename_audiobooks,
-        cfg.replace_illegal_characters,
-        cfg.colon_replacement_format,
-        &cfg.custom_colon_replacement_format,
-        &tokens,
-        &ctx.original_filename,
+        folder_templates: &[&cfg.author_folder_format, &cfg.book_folder_format],
+        file_template: &cfg.file_format,
+        rename: cfg.rename_audiobooks,
+        replace_illegal: cfg.replace_illegal_characters,
+        colon_mode: cfg.colon_replacement_format,
+        custom_colon: &cfg.custom_colon_replacement_format,
+        tokens: &tokens,
+        original_filename: &ctx.original_filename,
         ext,
-        "m4b",
-    )
+        default_ext: "m4b",
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2287,19 +2302,19 @@ pub fn build_illustrated_path(
         "Release Year",
         ctx.release_year.map(|y| y.to_string()).unwrap_or_default(),
     );
-    build_contained_media_path(
+    build_contained_media_path(ContainedMediaPathInput {
         library_root,
-        &[&cfg.series_folder_format, &cfg.volume_folder_format],
-        &cfg.issue_format,
-        cfg.rename_issues,
-        cfg.replace_illegal_characters,
-        cfg.colon_replacement_format,
-        &cfg.custom_colon_replacement_format,
-        &tokens,
-        &ctx.original_filename,
+        folder_templates: &[&cfg.series_folder_format, &cfg.volume_folder_format],
+        file_template: &cfg.issue_format,
+        rename: cfg.rename_issues,
+        replace_illegal: cfg.replace_illegal_characters,
+        colon_mode: cfg.colon_replacement_format,
+        custom_colon: &cfg.custom_colon_replacement_format,
+        tokens: &tokens,
+        original_filename: &ctx.original_filename,
         ext,
-        "cbz",
-    )
+        default_ext: "cbz",
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2413,19 +2428,19 @@ pub fn build_feed_entry_path(
     tokens.insert("Entry Title", ctx.entry_title.clone());
     tokens.insert("Entry Id", ctx.entry_id.clone());
     tokens.insert("Quality Title", ctx.quality_title.clone());
-    build_contained_media_path(
+    build_contained_media_path(ContainedMediaPathInput {
         library_root,
-        &[&cfg.channel_folder_format],
-        &cfg.entry_format,
-        cfg.rename_entries,
-        cfg.replace_illegal_characters,
-        cfg.colon_replacement_format,
-        &cfg.custom_colon_replacement_format,
-        &tokens,
-        &ctx.original_filename,
+        folder_templates: &[&cfg.channel_folder_format],
+        file_template: &cfg.entry_format,
+        rename: cfg.rename_entries,
+        replace_illegal: cfg.replace_illegal_characters,
+        colon_mode: cfg.colon_replacement_format,
+        custom_colon: &cfg.custom_colon_replacement_format,
+        tokens: &tokens,
+        original_filename: &ctx.original_filename,
         ext,
-        "mkv",
-    )
+        default_ext: "mkv",
+    })
 }
 
 #[cfg(test)]
