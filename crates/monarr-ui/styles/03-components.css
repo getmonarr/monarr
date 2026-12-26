@@ -1308,9 +1308,7 @@ button.live-rate-pill.alt-on {
   margin-top: auto;
 }
 .provider-onboard {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
+  display: block;
   padding: 10px 12px;
   border-radius: var(--radius-sm);
   border: 1px solid var(--accent-border);
@@ -1318,13 +1316,22 @@ button.live-rate-pill.alt-on {
   min-width: 0;
   overflow: hidden;
 }
+.provider-onboard > * + * {
+  margin-top: 8px;
+}
+.provider-onboard > .stack {
+  min-width: 0;
+}
+.provider-onboard .badge,
+.provider-onboard .btn {
+  white-space: normal;
+  max-width: 100%;
+  text-align: left;
+}
 .provider-onboard input,
 .provider-onboard select {
   min-width: 0;
   width: 100%;
-}
-.provider-onboard > .btn {
-  align-self: flex-start;
 }
 .provider-onboard > summary {
   cursor: pointer;
