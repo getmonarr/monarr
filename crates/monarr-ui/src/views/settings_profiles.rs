@@ -990,6 +990,11 @@ struct QpForm {
     quality_definitions: RwSignal<Vec<Value>>,
     cf_search: RwSignal<String>,
     cf_filter: RwSignal<String>,
+    modal_tab: RwSignal<&'static str>,
+    modal_reset_armed: RwSignal<bool>,
+    modal_drag_id: RwSignal<Option<u32>>,
+    modal_drag_over_id: RwSignal<Option<u32>>,
+    modal_was_open: RwSignal<bool>,
 }
 
 impl QpForm {
@@ -1017,6 +1022,11 @@ impl QpForm {
             quality_definitions: RwSignal::new(Vec::new()),
             cf_search: sig_str(""),
             cf_filter: sig_str("all"),
+            modal_tab: RwSignal::new("rules"),
+            modal_reset_armed: sig_bool(false),
+            modal_drag_id: RwSignal::new(None),
+            modal_drag_over_id: RwSignal::new(None),
+            modal_was_open: sig_bool(false),
         }
     }
 

@@ -2537,7 +2537,7 @@ fn render_users_invites_tab(app: AppState, st: ReqState) -> AnyView {
                             "subbox row",
                             vec![
                                 d::el(
-                                    "mw-0",
+                                    "mw-0 f-1",
                                     vec![
                                         d::el(
                                             "flex wrap",
@@ -2560,7 +2560,7 @@ fn render_users_invites_tab(app: AppState, st: ReqState) -> AnyView {
                                     ],
                                 ),
                                 d::el(
-                                    "flex wrap",
+                                    "flex shrink-0",
                                     vec![
                                         d::btn("btn xs", "Edit", move || {
                                             u_sv.with_value(|row| ui.open_edit(row, is_self));
@@ -4131,7 +4131,7 @@ pub(crate) fn render_notifications_workspace(app: AppState) -> AnyView {
                         "Mode",
                         em_mode,
                         &[
-                            ("capmail", "CapMail-Compatible Provider (Recommended)"),
+                            ("capmail", "CapMail (Recommended)"),
                             ("imap_pop", "Manual SMTP / IMAP"),
                         ],
                     ),

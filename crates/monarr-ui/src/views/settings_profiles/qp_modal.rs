@@ -11,21 +11,14 @@ struct QpModalUi {
 }
 
 fn modal_ui(ctx: ProfilesCtx) -> QpModalUi {
-    ctx.qp_form.rows.get_value().with(|| {
-        if let Some(ui) = use_context::<QpModalUi>() {
-            ui
-        } else {
-            let ui = QpModalUi {
-                active_tab: RwSignal::new("rules"),
-                reset_armed: sig_bool(false),
-                drag_id: RwSignal::new(None),
-                drag_over_id: RwSignal::new(None),
-                was_open: sig_bool(false),
-            };
-            provide_context(ui);
-            ui
-        }
-    })
+    let f = ctx.qp_form;
+    QpModalUi {
+        active_tab: f.modal_tab,
+        reset_armed: f.modal_reset_armed,
+        drag_id: f.modal_drag_id,
+        drag_over_id: f.modal_drag_over_id,
+        was_open: f.modal_was_open,
+    }
 }
 
 pub(super) fn qp_active_tab(ctx: ProfilesCtx) -> RwSignal<&'static str> {
@@ -1035,5 +1028,28 @@ mod tests {
         assert_eq!(score_input_cls("-10000"), "qp-cf-input is-neg mono");
         assert_eq!(score_input_cls("0"), "qp-cf-input mono");
         assert_eq!(score_input_cls(""), "qp-cf-input mono");
+    }
+
+    #[test]
+    fn modal_ui_signals_survive_open_from_row_cleanup() {
+        use crate::json_lite::json;
+        Owner::new().with(|| {
+            let form = QpForm::new();
+            form.modal_tab.set("cf");
+            form.modal_was_open.set(true);
+            let row = json!({
+                "id": "qp-1",
+                "name": "HD-1080p",
+                "kind": "movie",
+                "items_json": []
+            });
+            // Calling Edit then Clone invokes `self.rows.with_cleanup(...)`.
+            form.open_from_row(&row, "movie", false, &[]);
+            assert_eq!(form.modal_tab.get_untracked(), "cf");
+            assert!(form.modal_was_open.get_untracked());
+            form.open_from_row(&row, "movie", true, &[]);
+            assert_eq!(form.modal_tab.get_untracked(), "cf");
+            assert!(form.modal_was_open.get_untracked());
+        });
     }
 }

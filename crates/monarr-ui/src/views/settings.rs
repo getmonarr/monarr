@@ -86,7 +86,7 @@ fn entry_check_kind(entry: &Value) -> &str {
 
 fn test_labels(entry: &Value) -> (&'static str, &'static str) {
     match entry_check_kind(entry) {
-        "inbound_token" => ("View Auth Usage", "Save & inspect usage"),
+        "inbound_token" => ("Auth Usage", "Save & inspect usage"),
         "announce_key" => ("Test via API", "Save"),
         "live" if matches!(s_field(entry, &["key"]), OS_USER | OS_PASS) => {
             ("Test Live", "Save & test login")

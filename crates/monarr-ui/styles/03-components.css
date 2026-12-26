@@ -1248,6 +1248,11 @@ button.live-rate-pill.alt-on {
   overflow-y: auto;
   padding-right: 2px;
 }
+.provider-grid-unclipped {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(320px, 100%), 1fr));
+  gap: 10px;
+}
 .provider-card {
   display: flex;
   flex-direction: column;
@@ -1311,6 +1316,15 @@ button.live-rate-pill.alt-on {
   border: 1px solid var(--accent-border);
   background: var(--accent-bg);
   min-width: 0;
+  overflow: hidden;
+}
+.provider-onboard input,
+.provider-onboard select {
+  min-width: 0;
+  width: 100%;
+}
+.provider-onboard > .btn {
+  align-self: flex-start;
 }
 .provider-onboard > summary {
   cursor: pointer;

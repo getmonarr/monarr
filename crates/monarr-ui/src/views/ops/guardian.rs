@@ -3536,7 +3536,7 @@ fn orphans_tab(
             crate::components::dom::el2(
                 "row",
                 d::el2(
-                    "",
+                    "stack g-2 mw-0 f-1",
                     d::strong_cls(
                         "fs-sm",
                         crate::api::fmt_wrap("Detected Orphan Files (", &(det_len), ")"),

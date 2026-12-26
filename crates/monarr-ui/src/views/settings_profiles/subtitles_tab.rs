@@ -402,7 +402,7 @@ fn render_provider_card(
         ));
         if pid == "opensubtitles" {
             body.push(sk::el2(
-                "two-col",
+                "stack g-6",
                 ctrl_field(
                     "Username (optional)",
                     "For user-tier daily quota",
@@ -873,7 +873,7 @@ pub(super) fn render_subtitles_tab(ctx: ProfilesCtx) -> AnyView {
             if cards.is_empty() {
                 sk::empty_state("Loading subtitle providers…", "")
             } else {
-                sk::el("provider-grid", cards)
+                sk::el("provider-grid-unclipped", cards)
             }
         })),
     );
