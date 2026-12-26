@@ -115,6 +115,15 @@ wasm-split --multi-split --enable-bulk-memory --enable-nontrapping-float-to-int 
   "$DIST_DIR/monarr_ui_bg.wasm"
 mv "$DIST_DIR/primary.wasm" "$DIST_DIR/monarr_ui_bg.wasm"
 rm "$DIST_DIR/split-manifest"
+wasm-opt -Oz -tnh --duplicate-function-elimination --merge-similar-functions \
+  --vacuum --dce --optimize-stack-ir --converge \
+  --low-memory-unused --zero-filled-memory \
+  --strip-debug --strip-producers --strip-dwarf \
+  --enable-bulk-memory --enable-nontrapping-float-to-int \
+  --enable-sign-ext --enable-mutable-globals \
+  --enable-reference-types --enable-multivalue \
+  "$DIST_DIR/monarr_ui_bg.wasm" -o "$DIST_DIR/monarr_ui_bg.wasm.opt"
+mv "$DIST_DIR/monarr_ui_bg.wasm.opt" "$DIST_DIR/monarr_ui_bg.wasm"
 for split_mod in monarr_admin monarr_settings; do
   wasm-opt -Oz -tnh --duplicate-function-elimination --merge-similar-functions \
     --vacuum --dce --optimize-stack-ir --converge \

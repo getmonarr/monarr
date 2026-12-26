@@ -180,8 +180,11 @@
   .title-caption { position: absolute; inset-inline-start: 50%; top: calc(100% + 6px); width: max-content; max-width: 220px; padding: 8px 11px 9px; border-radius: 8px; translate: -50% 0; background: var(--bg-surface); box-shadow: 0 0 0 1px var(--border-control), var(--shadow-lg); visibility: hidden; pointer-events: none; }
 }
 .title-frame:is(:hover, :focus-visible) > .title-caption { visibility: visible; }
-.distance { display: flex; align-items: center; gap: 10px; min-height: 40px; color: var(--ink-2); font-size: var(--text-sm); font-weight: 560; }
-.distance input { width: clamp(7rem, 14vw, 12rem); accent-color: var(--accent); }
+.distance { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; min-height: 40px; color: var(--ink-2); font-size: var(--text-sm); font-weight: 560; }
+.distance-slider { display: inline-flex; align-items: center; gap: 8px; }
+.distance-presets { display: inline-flex; align-items: center; gap: 3px; }
+.distance-presets .btn.active { background: var(--accent-bg); border-color: var(--accent-border); color: var(--accent-fg); }
+.distance input { width: clamp(6.5rem, 12vw, 10rem); accent-color: var(--accent); }
 @media (max-width: 900px), (pointer: coarse) { .distance { min-height: 44px; } .distance input { min-height: 44px; } }
 :root[data-incognito="true"] .tile { background-image: none; }
 

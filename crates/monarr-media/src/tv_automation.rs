@@ -7348,6 +7348,7 @@ pub struct TvSeriesEditPatch {
     pub monitored: Option<bool>,
     pub quality_profile: Option<String>,
     pub root_path: Option<String>,
+    pub bucket_id: Option<String>,
     pub tags: Option<Vec<String>>,
     pub series_type: Option<String>,
     pub season_folder: Option<bool>,
@@ -7366,6 +7367,11 @@ pub struct VideoBulkEditRequest {
     pub root_path: Option<String>,
     pub series_type: Option<String>,
     pub season_folder: Option<bool>,
+    pub monitor_type: Option<String>,
+    pub monitor_new_items: Option<String>,
+    pub monitor_specials: Option<bool>,
+    pub use_scene_numbering: Option<bool>,
+    pub bucket_id: Option<String>,
     pub add_tags: Vec<String>,
     pub remove_tags: Vec<String>,
     pub expected_tags: BTreeMap<String, Vec<String>>,
@@ -11490,8 +11496,27 @@ impl MediaManager {
             }
         }
 
+        let valid_bucket: Option<Option<&str>> = if let Some(ref raw_bid) = patch.bucket_id {
+            let bid = raw_bid.trim();
+            if bid.is_empty() {
+                Some(None)
+            } else {
+                if self.db.get_library_bucket(bid).await?.is_none() {
+                    return Err(MonarrError::NotFound(format!("bucket '{bid}' not found")));
+                }
+                Some(Some(bid))
+            }
+        } else {
+            None
+        };
+
         item.updated_at = Utc::now();
         self.db.upsert_catalog_item(&item).await?;
+        if let Some(bucket_opt) = valid_bucket {
+            self.db
+                .set_catalog_item_bucket(&item.id, bucket_opt)
+                .await?;
+        }
         if item.quality_profile != previous_profile {
             monarr_scoring::refresh_tv_series_cutoffs(&self.db, &item.id).await?;
         }
@@ -11499,6 +11524,46 @@ impl MediaManager {
             self.db.set_item_tags(&item.id, tags).await?;
         }
         Ok(item)
+    }
+}
+
+#[cfg(feature = "tv")]
+fn validate_bulk_monitor_type(raw: &str) -> Result<&'static str> {
+    let norm = raw.trim().to_ascii_lowercase().replace(['-', '_'], "");
+    match norm.as_str() {
+        "all" => Ok("all"),
+        "future" => Ok("future"),
+        "missing" => Ok("missing"),
+        "existing" => Ok("existing"),
+        "firstseason" => Ok("first_season"),
+        "lastseason" | "latestseason" => Ok("last_season"),
+        "pilot" => Ok("pilot"),
+        "recent" => Ok("recent"),
+        "monitorspecials" => Ok("monitor_specials"),
+        "unmonitorspecials" => Ok("unmonitor_specials"),
+        "none" => Ok("none"),
+        _ => Err(MonarrError::Parse(format!("invalid monitor_type '{raw}'"))),
+    }
+}
+
+#[cfg(feature = "tv")]
+fn validate_bulk_series_type(raw: &str) -> Result<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "standard" => Ok("standard"),
+        "daily" => Ok("daily"),
+        "anime" => Ok("anime"),
+        _ => Err(MonarrError::Parse(format!("invalid series_type '{raw}'"))),
+    }
+}
+
+#[cfg(feature = "tv")]
+fn validate_bulk_monitor_new_items(raw: &str) -> Result<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "all" => Ok("all"),
+        "none" => Ok("none"),
+        _ => Err(MonarrError::Parse(format!(
+            "invalid monitor_new_items '{raw}'"
+        ))),
     }
 }
 
@@ -11522,11 +11587,15 @@ impl MediaManager {
         req: VideoBulkEditRequest,
     ) -> Result<BulkEditReport> {
         let has_tags = !req.add_tags.is_empty() || !req.remove_tags.is_empty();
-        let has_fields = req.monitored.is_some()
+        let has_patch_fields = req.monitored.is_some()
             || req.quality_profile.is_some()
             || req.root_path.is_some()
             || req.series_type.is_some()
-            || req.season_folder.is_some();
+            || req.season_folder.is_some()
+            || req.monitor_new_items.is_some()
+            || req.monitor_specials.is_some()
+            || req.use_scene_numbering.is_some();
+        let has_fields = has_patch_fields || req.monitor_type.is_some() || req.bucket_id.is_some();
         if kind == MediaKind::Movie && has_fields {
             return Err(MonarrError::Parse(
                 "Choose only tags to add or remove for movies.".into(),
@@ -11546,6 +11615,40 @@ impl MediaManager {
                 "bulk edit capped at {MAX_BULK_ITEMS} items per request"
             )));
         }
+        #[cfg(feature = "tv")]
+        let valid_monitor_type = req
+            .monitor_type
+            .as_deref()
+            .map(validate_bulk_monitor_type)
+            .transpose()?;
+        #[cfg(feature = "tv")]
+        let valid_series_type = req
+            .series_type
+            .as_deref()
+            .map(validate_bulk_series_type)
+            .transpose()?;
+        #[cfg(feature = "tv")]
+        let valid_monitor_new = req
+            .monitor_new_items
+            .as_deref()
+            .map(validate_bulk_monitor_new_items)
+            .transpose()?;
+        #[cfg(feature = "tv")]
+        let valid_bucket: Option<Option<&str>> = if let Some(ref raw) = req.bucket_id {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                Some(None)
+            } else {
+                if self.db.get_library_bucket(trimmed).await?.is_none() {
+                    return Err(MonarrError::NotFound(format!(
+                        "bucket '{trimmed}' not found"
+                    )));
+                }
+                Some(Some(trimmed))
+            }
+        } else {
+            None
+        };
         let mut updated_count = 0usize;
         let mut failed_count = 0usize;
         let mut errors = BTreeMap::new();
@@ -11553,16 +11656,38 @@ impl MediaManager {
         for id in &req.item_ids {
             let result: Result<()> = async {
                 #[cfg(feature = "tv")]
-                if has_fields {
+                if has_patch_fields {
                     let patch = TvSeriesEditPatch {
                         monitored: req.monitored,
                         quality_profile: req.quality_profile.clone(),
                         root_path: req.root_path.clone(),
-                        series_type: req.series_type.clone(),
+                        series_type: valid_series_type.map(ToOwned::to_owned),
                         season_folder: req.season_folder,
+                        monitor_new_items: valid_monitor_new.map(ToOwned::to_owned),
+                        monitor_specials: req.monitor_specials,
+                        use_scene_numbering: req.use_scene_numbering,
                         ..Default::default()
                     };
                     self.update_tv_series(id, patch).await?;
+                } else if valid_monitor_type.is_some() || valid_bucket.is_some() {
+                    let item =
+                        self.db.get_catalog_item(id).await?.ok_or_else(|| {
+                            MonarrError::NotFound(format!("series '{id}' not found"))
+                        })?;
+                    if item.kind != MediaKind::Tv {
+                        return Err(MonarrError::Config(format!(
+                            "catalog item '{id}' is {}, not tv",
+                            item.kind.as_str()
+                        )));
+                    }
+                }
+                #[cfg(feature = "tv")]
+                if let Some(mt) = valid_monitor_type {
+                    self.apply_series_monitoring(id, mt).await?;
+                }
+                #[cfg(feature = "tv")]
+                if let Some(bucket_opt) = valid_bucket {
+                    self.db.set_catalog_item_bucket(id, bucket_opt).await?;
                 }
                 if has_tags {
                     let labels = self
@@ -17934,6 +18059,115 @@ mod tests {
         assert!(db.get_catalog_item("alpha").await?.unwrap().monitored);
         assert!(db.get_catalog_item("beta").await?.unwrap().monitored);
         assert!(!db.get_catalog_item("film").await?.unwrap().monitored);
+        // Bulk unmonitor + series metadata fields.
+        let unmon = mgr
+            .bulk_edit_tv_series(TvBulkEditRequest {
+                item_ids: vec!["alpha".into(), "beta".into()],
+                monitored: Some(false),
+                quality_profile: Some("HD-1080p".into()),
+                series_type: Some("anime".into()),
+                season_folder: Some(false),
+                monitor_new_items: Some("none".into()),
+                monitor_specials: Some(true),
+                use_scene_numbering: Some(true),
+                ..Default::default()
+            })
+            .await?;
+        assert_eq!((unmon.updated_count, unmon.failed_count), (2, 0));
+        let alpha = db.get_catalog_item("alpha").await?.unwrap();
+        assert!(!alpha.monitored);
+        assert_eq!(alpha.quality_profile, "HD-1080p");
+        assert_eq!(alpha.metadata_json["series_type"], "anime");
+        assert_eq!(alpha.metadata_json["season_folder"], false);
+        assert_eq!(alpha.metadata_json["monitor_new_items"], "none");
+        assert_eq!(alpha.metadata_json["monitor_specials"], true);
+        assert_eq!(alpha.metadata_json["use_scene_numbering"], true);
+        // Bulk bucket assignment & clearing, plus Season Pass monitor_type.
+        db.create_library_bucket(&monarr_db::NewLibraryBucketInput {
+            id: "kids".into(),
+            name: "Kids".into(),
+            color: "sky".into(),
+            icon: "tv".into(),
+            default_root_path: None,
+            default_quality_profile: None,
+            sort_order: 0,
+        })
+        .await?;
+        let now = Utc::now();
+        db.upsert_catalog_node(&CatalogNode {
+            id: "alpha-s1e1".into(),
+            catalog_item_id: "alpha".into(),
+            parent_node_id: None,
+            node_kind: CatalogNodeKind::Episode,
+            index_number: Some(1),
+            secondary_index: Some(1),
+            title: "Pilot".into(),
+            air_or_release_at: Some(now - ChronoDuration::days(10)),
+            monitored: true,
+            status: NodeStatus::Wanted,
+            cutoff_met: false,
+            domain_meta: json!({}),
+            created_at: now,
+            updated_at: now,
+        })
+        .await?;
+        let sp = mgr
+            .bulk_edit_tv_series(TvBulkEditRequest {
+                item_ids: vec!["alpha".into()],
+                monitor_type: Some("none".into()),
+                bucket_id: Some("kids".into()),
+                ..Default::default()
+            })
+            .await?;
+        assert_eq!((sp.updated_count, sp.failed_count), (1, 0));
+        assert_eq!(
+            db.get_catalog_item_bucket("alpha").await?.as_deref(),
+            Some("kids")
+        );
+        assert!(!db.list_catalog_nodes("alpha").await?[0].monitored);
+        let clear_b = mgr
+            .bulk_edit_tv_series(TvBulkEditRequest {
+                item_ids: vec!["alpha".into()],
+                bucket_id: Some(String::new()),
+                ..Default::default()
+            })
+            .await?;
+        assert_eq!((clear_b.updated_count, clear_b.failed_count), (1, 0));
+        assert_eq!(db.get_catalog_item_bucket("alpha").await?, None);
+        // Fail-closed rejection for unknown monitor_type, series_type, monitor_new_items, or missing bucket.
+        for invalid in [
+            TvBulkEditRequest {
+                item_ids: vec!["alpha".into()],
+                monitor_type: Some("bogus".into()),
+                ..Default::default()
+            },
+            TvBulkEditRequest {
+                item_ids: vec!["alpha".into()],
+                series_type: Some("soap".into()),
+                ..Default::default()
+            },
+            TvBulkEditRequest {
+                item_ids: vec!["alpha".into()],
+                monitor_new_items: Some("maybe".into()),
+                ..Default::default()
+            },
+            TvBulkEditRequest {
+                item_ids: vec!["alpha".into()],
+                bucket_id: Some("does-not-exist".into()),
+                ..Default::default()
+            },
+        ] {
+            assert!(mgr.bulk_edit_tv_series(invalid).await.is_err());
+        }
+        // Bucket/monitor_type reject non-TV items per row.
+        let non_tv = mgr
+            .bulk_edit_tv_series(TvBulkEditRequest {
+                item_ids: vec!["film".into()],
+                bucket_id: Some("kids".into()),
+                ..Default::default()
+            })
+            .await?;
+        assert_eq!((non_tv.updated_count, non_tv.failed_count), (0, 1));
         db.set_item_tags("alpha", &["First".into()]).await?;
         let add = TvBulkEditRequest {
             item_ids: vec!["alpha".into()],

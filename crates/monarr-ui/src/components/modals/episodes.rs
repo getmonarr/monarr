@@ -14,7 +14,7 @@ pub(super) fn matches_panel(app: AppState, ids: &[Value]) -> AnyView {
                 <div class="flex wrap">
                     <strong>{name.clone()}</strong>
                     <span class="mono sensitive-text brk-word">{value}</span>
-                    <button type="button" class="btn xs" aria-label=format!("Copy {name} ID")
+                    <button type="button" class="btn xs" aria-label=crate::api::fmt_wrap("Copy ", &name, " ID")
                         on:click=move |_| crate::api::copy_to_clipboard(app,copy.clone(),"Catalog number copied")>"Copy"</button>
                 </div>
             });
@@ -69,9 +69,9 @@ impl Season {
         if self.total == 0 {
             return "No episode information".into();
         }
-        let mut message = format!("{} of {} available", self.available, self.total);
+        let mut message = crate::api::sbuf!(self.available, " of ", self.total, " available");
         if self.upcoming > 0 {
-            message.push_str(&format!(" · {} upcoming", self.upcoming));
+            message.push_str(&crate::api::fmt_wrap(" · ", &self.upcoming, " upcoming"));
         }
         message
     }
@@ -158,7 +158,15 @@ fn link_buttons(app: AppState, file: &Value, actions: &mut Vec<AnyView>) {
     let single = matches.len() == 1;
     let buttons:Vec<_>=matches.into_iter().map(|(hash,client,index,source)|{
         let explain=if source {"Original download"} else {"Shared file"};
-        let title=format!("{explain} · {client} · {}… · file {}", &hash[..8], index+1);
+        let title = crate::api::sbuf!(
+            explain,
+            " · ",
+            client,
+            " · ",
+            &hash[..8],
+            "… · file ",
+            index + 1
+        );
         let tip_sv = StoredValue::new(title.clone());
         let open=RwSignal::new(false);
         let hash=StoredValue::new(hash);
@@ -207,7 +215,7 @@ pub(super) enum LinkState {
 fn follow_links(id: String, state: RwSignal<LinkState>) {
     state.set(LinkState::Looking);
     spawn_local(async move {
-        let path = format!("/api/v1/library/{}/provenance", url_encode(&id));
+        let path = crate::api::fmt_wrap("/api/v1/library/", &url_encode(&id), "/provenance");
         // Poll within the four-second inventory lifetime, even if the first
         // scan takes most of its twelve-second timeout to complete.
         for ms in [350, 750, 1500, 2500, 2500, 2500, 2500, 2500] {
@@ -226,11 +234,12 @@ fn follow_links(id: String, state: RwSignal<LinkState>) {
                 break;
             }
             if !b_field(&data, &["torrent_links_pending"]) {
-                let matches = arr_field(&data, &["files"])
-                    .iter()
-                    .filter(|f| !arr_field(f, &["torrent_matches"]).is_empty())
-                    .map(|f| (s_field(f, &["media_file_id"]).to_string(), f.clone()))
-                    .collect();
+                let mut matches = BTreeMap::new();
+                for f in arr_field(&data, &["files"]) {
+                    if !arr_field(f, &["torrent_matches"]).is_empty() {
+                        matches.insert(s_field(f, &["media_file_id"]).to_string(), f.clone());
+                    }
+                }
                 let _ = state.try_set(LinkState::Ready(matches));
                 return;
             }
@@ -259,6 +268,20 @@ pub(super) struct PanelState {
     expanded: RwSignal<Option<String>>,
     busy: RwSignal<Option<String>>,
 }
+
+pub(crate) const MONITOR_STRATEGIES: &[(&str, &str)] = &[
+    ("all", "All episodes"),
+    ("future", "Future episodes"),
+    ("missing", "Missing episodes"),
+    ("existing", "Existing episodes"),
+    ("last_season", "Last season"),
+    ("first_season", "First season"),
+    ("pilot", "Pilot only"),
+    ("recent", "Recent (90 days)"),
+    ("monitor_specials", "Monitor specials"),
+    ("unmonitor_specials", "Unmonitor specials"),
+    ("none", "None"),
+];
 
 impl PanelState {
     pub(super) fn new() -> Self {
@@ -318,6 +341,89 @@ impl PanelState {
             controls.push(dom::checkbox_row("check-row", "Missing only", self.missing));
         }
         dom::el("episode-filters", controls)
+    }
+
+    fn season_pass_bar(self, app: AppState, item_id: String, season_nums: Vec<i64>) -> AnyView {
+        let strategy = dom::sig_str("future");
+        let pass_busy = dom::sig_bool(false);
+        let nums_chk = season_nums.clone();
+        let all_open = move || {
+            !nums_chk.is_empty()
+                && self
+                    .open_seasons
+                    .with(|open| nums_chk.iter().all(|n| open.contains(n)))
+        };
+        let ep = crate::api::fmt_wrap("/api/v1/tv/", &url_encode(&item_id), "/monitor");
+        dom::el3(
+            "season-pass-bar",
+            dom::select_static(
+                "input-sm",
+                "Season Pass strategy",
+                strategy,
+                MONITOR_STRATEGIES,
+            ),
+            dom::btn_busy_lbl(
+                "btn sm",
+                "Apply Season Pass",
+                "Applying…",
+                Box::new(move || pass_busy.get()),
+                Box::new(move || {
+                    if pass_busy.get_untracked() {
+                        return;
+                    }
+                    spawn_req_cb(
+                        app,
+                        "POST",
+                        ep.clone(),
+                        Some(json!({ "monitor_type": strategy.get_untracked() })),
+                        Some(pass_busy),
+                        "Season Pass failed",
+                        Box::new(move |v| {
+                            let updated = i_field(&v, &["nodes_updated"]);
+                            let mon = i_field(&v, &["monitored_episodes"]);
+                            app.toast(
+                                "ok",
+                                crate::api::sbuf!(
+                                    "Updated ",
+                                    updated,
+                                    " entries · ",
+                                    mon,
+                                    " episodes monitored"
+                                ),
+                            );
+                            app.trigger_refresh();
+                        }),
+                    );
+                }),
+            ),
+            dom::btn_dyn(
+                || "btn sm ghost",
+                || false,
+                move || {
+                    if all_open() {
+                        "Collapse all"
+                    } else {
+                        "Expand all"
+                    }
+                    .into()
+                },
+                move || {
+                    let close = !season_nums.is_empty()
+                        && self
+                            .open_seasons
+                            .with_untracked(|open| season_nums.iter().all(|n| open.contains(n)));
+                    self.open_seasons.update(|open| {
+                        if close {
+                            open.clear();
+                        } else {
+                            for &n in &season_nums {
+                                open.insert(n);
+                            }
+                        }
+                    });
+                },
+            ),
+        )
     }
 }
 
@@ -384,9 +490,9 @@ fn monitor_button(
     let group = is_season(n);
     let action = if monitored { "Unmonitor" } else { "Monitor" };
     let aria = if group {
-        Some(format!("Monitor {label}"))
+        Some(crate::api::fmt_pre("Monitor ", &label))
     } else {
-        is_episode(n).then(|| format!("{action} {label}"))
+        is_episode(n).then(|| crate::api::sbuf!(action, " ", label))
     };
     let pressed = group.then(|| monitored.to_string());
     let caption = if group {
@@ -403,9 +509,10 @@ fn monitor_button(
     } else {
         dom::text(action)
     };
-    let path = format!(
-        "/api/v1/library/{}/nodes/{}",
+    let path = crate::api::sbuf!(
+        "/api/v1/library/",
         url_encode(s_field(item, &["id"])),
+        "/nodes/",
         url_encode(node)
     );
     let node = node.to_owned();
@@ -531,7 +638,7 @@ impl List {
                 app.isearch_target.set(Some(target));
             };
             if matches!(target, ActionTarget::Season | ActionTarget::Episode) {
-                let hint = format!("Search for {label}");
+                let hint = crate::api::fmt_pre("Search for ", &label);
                 let button = dom::btn_kids(
                     "btn ghost episode-search",
                     hint.clone(),
@@ -548,7 +655,7 @@ impl List {
                 actions.push(dom::btn_aria(
                     "btn xs",
                     "Search".into(),
-                    format!("Search for {label}"),
+                    crate::api::fmt_pre("Search for ", &label),
                     String::new(),
                     false,
                     search,
@@ -617,14 +724,14 @@ impl List {
                 file_actions(app, file, links, &mut actions);
             }
             if let Some(file) = playable {
-                quick = title_info::play_file(file, format!("Play {label}"));
+                quick = title_info::play_file(file, crate::api::fmt_pre("Play ", &label));
             }
             if mon == Some(false) && status != "Unmonitored" {
                 meta.push(monitoring.to_string());
             }
             more.push(dom::el("flex wrap", actions));
             let key = if nid.is_empty() {
-                format!("row-{row}")
+                crate::api::fmt_pre("row-", &row)
             } else {
                 nid.to_string()
             };
@@ -791,7 +898,7 @@ pub(super) fn entries(list: List, covered: &[String]) -> AnyView {
                 index.push(EpisodeIndex {
                     row,
                     number,
-                    search: format!("{} {title}", entry.label).to_lowercase(),
+                    search: crate::api::sbuf!(entry.label, " ", title).to_lowercase(),
                     missing: status.1 == "Missing",
                 });
                 // A manual import can supply episodes without a parent node.
@@ -821,6 +928,13 @@ pub(super) fn entries(list: List, covered: &[String]) -> AnyView {
                     .is_ok_and(|num| stats.len() > 1 && stats.contains_key(&num))
         }) {
             panel.season.set(String::new());
+        }
+        if tv {
+            let iid = item_sv.with_value(|v| s_field(v, &["id"]).to_owned());
+            if !iid.is_empty() {
+                let snums: Vec<i64> = stats.keys().copied().collect();
+                controls.push(panel.season_pass_bar(list.app, iid, snums));
+            }
         }
         controls.push(panel.controls(&stats, index.iter().any(|ep| ep.missing)));
     }

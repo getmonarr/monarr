@@ -8,7 +8,8 @@ const STORAGE: &str = "monarr_library_distance";
 /// Tiles on the shared sheet are this wide. Closer than this needs real posters.
 const TILE: f64 = 64.0;
 const NEAREST: f64 = 260.0;
-const USUAL: f64 = 124.0;
+const USUAL: f64 = 156.0;
+const PRESETS: &[(f64, &str)] = &[(84.0, "Small"), (156.0, "Medium"), (224.0, "Large")];
 
 /// What of a title is here.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,13 +43,13 @@ pub(super) fn words(item: &Value) -> String {
     match here(item) {
         Here::All => "All here".into(),
         Here::Part(percent) => match files {
-            Some(files) if episodes > 0 => format!("{files} of {episodes} episodes"),
+            Some(files) if episodes > 0 => crate::api::sbuf!(files, " of ", episodes, " episodes"),
             _ if s_field(item, &["status"]).starts_with("partial")
                 && item_completion_pct(item) <= 0.0 =>
             {
                 "Part of it is here".into()
             }
-            _ => format!("{percent}% here"),
+            _ => crate::api::fmt_suf(&percent, "% here"),
         },
         Here::Nothing => match s_field(item, &["status"]) {
             "downloading" => "On its way",
@@ -84,14 +85,14 @@ pub(super) fn summary<'a>(items: impl Iterator<Item = &'a Value>) -> String {
     if part == 0 && none == 0 {
         return "All of it is here.".into();
     }
-    let mut parts = vec![format!("{} complete", count(all))];
+    let mut parts = vec![crate::api::fmt_suf(&count(all), " complete")];
     if part > 0 {
-        parts.push(format!("{} filling in", count(part)));
+        parts.push(crate::api::fmt_suf(&count(part), " filling in"));
     }
     if none > 0 {
-        parts.push(format!("{} not here", count(none)));
+        parts.push(crate::api::fmt_suf(&count(none), " not here"));
     }
-    format!("{}.", parts.join(", "))
+    crate::api::fmt_suf(&parts.join(", "), ".")
 }
 
 /// The sheet of small posters, where each title sits on it, and which titles
@@ -113,7 +114,7 @@ impl Art {
         let sheet = v.get("sheet").and_then(|s| {
             let url = s_field(s, &["url"]);
             let columns = s.get("columns")?.as_u64()? as usize;
-            (!url.is_empty() && columns > 0).then(|| (format!("{origin}{url}"), columns))
+            (!url.is_empty() && columns > 0).then(|| (crate::api::sbuf!(origin, url), columns))
         });
         let mut wrong = HashMap::new();
         for row in arr_field(v, &["transfers"]) {
@@ -191,14 +192,71 @@ impl Frames {
         frames
     }
 
+    pub(super) fn fault_of(self, id: &str) -> Option<bool> {
+        self.art.with(|a| a.wrong.get(id).copied())
+    }
+
+    pub(super) fn fault_count<'a>(self, ids: impl Iterator<Item = &'a str>) -> usize {
+        self.art
+            .with(|a| ids.filter(|id| a.wrong.contains_key(*id)).count())
+    }
+
+    /// Reusable Contact Sheet status frame for Overview, Details, and Table rows.
+    #[inline(never)]
+    pub(super) fn frame_box(self, item: &Value, extra_cls: &'static str) -> AnyView {
+        let id = s_field(item, &["id"]).to_string();
+        let url = item_poster_url(item);
+        let state = here(item);
+        let percent = match state {
+            Here::All => 100,
+            Here::Part(p) => p,
+            Here::Nothing => 0,
+        };
+        let has_poster = !url.is_empty();
+        el1(
+            extra_cls,
+            dyn_v(move || {
+                let base = match (self.fault_of(&id), state, has_poster) {
+                    (Some(true), _, false) => "frame torn bare",
+                    (Some(true), _, true) => "frame torn",
+                    (Some(false), _, false) => "frame snapped bare",
+                    (Some(false), _, true) => "frame snapped",
+                    (None, Here::All, false) => "frame whole bare",
+                    (None, Here::All, true) => "frame whole",
+                    (None, Here::Nothing, false) => "frame absent bare",
+                    (None, Here::Nothing, true) => "frame absent",
+                    (None, Here::Part(_), false) => "frame bare",
+                    (None, Here::Part(_), true) => "frame",
+                };
+                crate::views::overview::poster(base, url.clone(), Box::new(move || percent))
+            }),
+        )
+    }
+
     /// Slide away to see everything, slide closer to read each poster.
     pub(super) fn slider(self) -> AnyView {
         let (far, near) = nearest_allowed();
         // Even steps to the eye are even ratios, not even pixels.
         let to_step = move |w: f64| ((w / far).ln() / (near / far).ln() * 100.0).round();
         let to_width = move |step: f64| far * (near / far).powf(step / 100.0);
-        view! {
-            <label class="distance">
+        let presets: Vec<AnyView> = PRESETS
+            .iter()
+            .map(|&(w, lbl)| {
+                btn_pressed_dyn(
+                    "btn xs",
+                    "btn xs active",
+                    Box::new(move || (self.distance.get() - w).abs() < 18.0),
+                    lbl.to_string(),
+                    Box::new(move || {
+                        let clamped = w.clamp(far, near);
+                        self.distance.set(clamped);
+                        crate::api::set_stored(STORAGE, &crate::api::fmt_fixed1(clamped), true);
+                    }),
+                )
+            })
+            .collect();
+        let range = view! {
+            <label class="distance-slider">
                 <span>"Distance"</span>
                 <input type="range" min="0" max="100" step="1"
                     aria-label="Distance, from the whole library to a few posters close up"
@@ -207,12 +265,23 @@ impl Frames {
                         if let Ok(step) = event_target_value(&ev).parse::<f64>() {
                             let width = to_width(step.clamp(0.0, 100.0));
                             self.distance.set(width);
-                            crate::api::set_stored(STORAGE, &format!("{width:.1}"), true);
+                            crate::api::set_stored(STORAGE, &crate::api::fmt_fixed1(width), true);
                         }
                     } />
             </label>
         }
-        .into_any()
+        .into_any();
+        el2(
+            "distance",
+            range,
+            el_role(
+                "distance-presets",
+                "group",
+                "Poster size presets".into(),
+                false,
+                presets,
+            ),
+        )
     }
 
     pub(super) fn grid(self, list: Vec<Value>) -> AnyView {
@@ -224,8 +293,8 @@ impl Frames {
             .collect::<Vec<_>>();
         view! {
             <div class="title-wall" class:near=move || near.get()
-                style:--far=move || format!("{:.1}px", self.distance.get())
-                style:--sheet=move || sheet().map(|(url, _)| format!("url(\"{url}\")"))
+                style:--far=move || crate::api::fmt_suf(&crate::api::fmt_fixed1(self.distance.get()), "px")
+                style:--sheet=move || sheet().map(|(url, _)| crate::api::fmt_wrap("url(\"", &url, "\")"))
                 style:--columns=move || sheet().map(|(_, n)| n.to_string())>
                 {frames}
             </div>
@@ -286,13 +355,15 @@ impl Frames {
             let copies = i_field(q, &["duplicate_count"]);
             if copies > 0 {
                 if groups > 0 && canonical_item_kind(item) == "tv" {
-                    format!(
-                        "{groups} duplicate episode{}",
+                    crate::api::sbuf!(
+                        groups,
+                        " duplicate episode",
                         if groups == 1 { "" } else { "s" }
                     )
                 } else {
-                    format!(
-                        "{copies} duplicate file{}",
+                    crate::api::sbuf!(
+                        copies,
+                        " duplicate file",
                         if copies == 1 { "" } else { "s" }
                     )
                 }
@@ -302,7 +373,7 @@ impl Frames {
         };
         let has_dup_hint = !dup_hint.is_empty();
         let by_year = if year > 0 {
-            format!("{year} · ")
+            crate::api::fmt_suf(&year, " · ")
         } else {
             String::new()
         };
@@ -314,7 +385,7 @@ impl Frames {
                     initial_tab: "overview".to_string(),
                 }))>
                 <span class=class class:bare=!has_poster aria-hidden="true"
-                    style:--p=format!("{percent}%")
+                    style:--p=crate::api::fmt_suf(&percent, "%")
                     style:--column=move || place.get().map(|p| p.0.to_string())
                     style:--row=move || place.get().map(|p| p.1.to_string())>
                     {layers}

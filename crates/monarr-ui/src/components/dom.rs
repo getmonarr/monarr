@@ -1431,13 +1431,24 @@ pub fn tr_cls(cls: &'static str, cells: Vec<AnyView>) -> AnyView {
     view! { <tr class=cls>{cells}</tr> }.into_any()
 }
 
+#[allow(dead_code)]
 pub fn tr_clickable(cells: Vec<AnyView>, on_click: impl Fn() + 'static) -> AnyView {
-    tr_clickable_boxed(cells, Box::new(on_click))
+    tr_clickable_cls("clickable", cells, Box::new(on_click))
 }
 
 #[inline(never)]
+pub fn tr_clickable_cls(
+    cls: &'static str,
+    cells: Vec<AnyView>,
+    on_click: Box<dyn Fn()>,
+) -> AnyView {
+    view! { <tr class=cls on:click=move |_| on_click()>{cells}</tr> }.into_any()
+}
+
+#[allow(dead_code)]
+#[inline(never)]
 pub fn tr_clickable_boxed(cells: Vec<AnyView>, on_click: Box<dyn Fn()>) -> AnyView {
-    view! { <tr class="clickable" on:click=move |_| on_click()>{cells}</tr> }.into_any()
+    tr_clickable_cls("clickable", cells, on_click)
 }
 
 #[inline(never)]

@@ -25,6 +25,15 @@ mod search_reasons;
 mod title_info;
 mod transfer_removal;
 
+pub(crate) use episodes::MONITOR_STRATEGIES;
+
+fn meta_bool(meta: &Value, k1: &str, k2: &str, default: bool) -> bool {
+    meta.get(k1)
+        .or_else(|| meta.get(k2))
+        .and_then(Value::as_bool)
+        .unwrap_or(default)
+}
+
 fn count_duplicate_groups(kind: &str, files: &[Value]) -> usize {
     if !matches!(kind, "tv" | "movie") {
         return 0;
@@ -1256,6 +1265,11 @@ fn detail_drawer(app: AppState) -> AnyView {
     let mon_edit = dom::sig_bool(true);
     let prof_edit = dom::sig_str("default");
     let bucket_edit = dom::sig_str("");
+    let series_type_edit = dom::sig_str("standard");
+    let season_folder_edit = dom::sig_bool(true);
+    let monitor_new_edit = dom::sig_str("all");
+    let monitor_specials_edit = dom::sig_bool(false);
+    let scene_num_edit = dom::sig_bool(false);
 
     k::effect(Box::new(move || {
         let _tick = app.refresh_tick.get();
@@ -1321,6 +1335,42 @@ fn detail_drawer(app: AppState) -> AnyView {
                                 }
                                 let _ =
                                     bucket_edit.try_set(s_field(item, &["bucket_id"]).to_string());
+                                let meta = &item["metadata_json"];
+                                let st_raw = s_field(meta, &["series_type", "seriesType"])
+                                    .trim()
+                                    .to_ascii_lowercase();
+                                let _ = series_type_edit.try_set(match st_raw.as_str() {
+                                    "daily" => "daily".into(),
+                                    "anime" => "anime".into(),
+                                    _ => "standard".into(),
+                                });
+                                let _ = season_folder_edit.try_set(meta_bool(
+                                    meta,
+                                    "season_folder",
+                                    "seasonFolder",
+                                    true,
+                                ));
+                                let mni = s_field(meta, &["monitor_new_items", "monitorNewItems"]);
+                                let _ = monitor_new_edit.try_set(
+                                    if mni.trim().eq_ignore_ascii_case("none") {
+                                        "none"
+                                    } else {
+                                        "all"
+                                    }
+                                    .into(),
+                                );
+                                let _ = monitor_specials_edit.try_set(meta_bool(
+                                    meta,
+                                    "monitor_specials",
+                                    "monitorSpecials",
+                                    false,
+                                ));
+                                let _ = scene_num_edit.try_set(meta_bool(
+                                    meta,
+                                    "use_scene_numbering",
+                                    "useSceneNumbering",
+                                    false,
+                                ));
                             }
                             let item_kind = s_field(&v["item"], &["kind"]);
                             let item_kind = video_kind(item_kind).unwrap_or(item_kind);
@@ -2187,6 +2237,56 @@ fn detail_drawer(app: AppState) -> AnyView {
                                 ),
                             ],
                         );
+                        let is_tv = kind == "tv";
+                        let folder_path = safety.with_value(|(p, _, _)| p.clone());
+                        let folder_view = if folder_path.is_empty() {
+                            sk::empty()
+                        } else {
+                            dom::el2(
+                                "field",
+                                dom::div_t("field-label", "Folder Path".to_string()),
+                                dom::div_t("field-hint mono sensitive-text brk-word", folder_path),
+                            )
+                        };
+                        let tv_fields = if is_tv {
+                            dom::el(
+                                "tv-edit-grid",
+                                vec![
+                                    dom::el2(
+                                        "field",
+                                        dom::div_t("field-label", "Series Type".to_string()),
+                                        dom::select_static(
+                                            "input-sm",
+                                            "Series Type",
+                                            series_type_edit,
+                                            &[
+                                                ("standard", "Standard"),
+                                                ("daily", "Daily"),
+                                                ("anime", "Anime"),
+                                            ],
+                                        ),
+                                    ),
+                                    dom::el2(
+                                        "field",
+                                        dom::div_t(
+                                            "field-label",
+                                            "Monitor New Seasons".to_string(),
+                                        ),
+                                        dom::select_static(
+                                            "input-sm",
+                                            "Monitor New Seasons",
+                                            monitor_new_edit,
+                                            &[("all", "All future"), ("none", "None")],
+                                        ),
+                                    ),
+                                    k::check("Use season folders", season_folder_edit),
+                                    k::check("Monitor specials", monitor_specials_edit),
+                                    k::check("Use scene numbering", scene_num_edit),
+                                ],
+                            )
+                        } else {
+                            sk::empty()
+                        };
                         k::div(
                             "card",
                             vec![
@@ -2194,6 +2294,7 @@ fn detail_drawer(app: AppState) -> AnyView {
                                     "card-title",
                                     "Edit Monitoring, Quality & Bucket".to_string(),
                                 ),
+                                folder_view,
                                 k::check(
                                     "Monitored for automated acquisition & upgrades",
                                     mon_edit,
@@ -2252,6 +2353,7 @@ fn detail_drawer(app: AppState) -> AnyView {
                                         })),
                                     ],
                                 ),
+                                tv_fields,
                                 bucket_sel,
                                 k::div(
                                     "flex",
@@ -2264,31 +2366,55 @@ fn detail_drawer(app: AppState) -> AnyView {
                                             if edit_busy.get_untracked() {
                                                 return;
                                             }
-                                            let id_s = id_for_save.get_value();
+                                            let enc = url_encode(&id_for_save.get_value());
                                             let mon = mon_edit.get_untracked();
                                             let qp = prof_edit.get_untracked();
                                             let b_raw = bucket_edit.get_untracked();
-                                            let b_val = if b_raw.trim().is_empty() {
-                                                Value::Null
+                                            let (path, body) = if is_tv {
+                                                (
+                                                    crate::api::fmt_pre("/api/v1/tv/", &enc),
+                                                    json!({
+                                                        "monitored": mon,
+                                                        "quality_profile": qp,
+                                                        "bucket_id": b_raw,
+                                                        "series_type": series_type_edit.get_untracked(),
+                                                        "season_folder": season_folder_edit.get_untracked(),
+                                                        "monitor_new_items": monitor_new_edit.get_untracked(),
+                                                        "monitor_specials": monitor_specials_edit.get_untracked(),
+                                                        "use_scene_numbering": scene_num_edit.get_untracked()
+                                                    }),
+                                                )
                                             } else {
-                                                json!(b_raw)
+                                                let b_val = if b_raw.trim().is_empty() {
+                                                    Value::Null
+                                                } else {
+                                                    json!(b_raw)
+                                                };
+                                                (
+                                                    crate::api::fmt_pre("/api/v1/library/", &enc),
+                                                    json!({
+                                                        "monitored": mon,
+                                                        "quality_profile": qp,
+                                                        "bucket_id": b_val
+                                                    }),
+                                                )
                                             };
                                             spawn_req_cb(
                                                 app,
                                                 "PATCH",
-                                                crate::api::fmt_pre(
-                                                    "/api/v1/library/",
-                                                    &(url_encode(&id_s)),
-                                                ),
-                                                Some(json!({
-                                                    "monitored": mon,
-                                                    "quality_profile": qp,
-                                                    "bucket_id": b_val
-                                                })),
+                                                path,
+                                                Some(body),
                                                 Some(edit_busy),
                                                 "Update failed",
                                                 Box::new(move |_| {
-                                                    app.toast("ok", "Item updated");
+                                                    app.toast(
+                                                        "ok",
+                                                        if is_tv {
+                                                            "Series updated"
+                                                        } else {
+                                                            "Item updated"
+                                                        },
+                                                    );
                                                     app.refresh_buckets();
                                                     app.trigger_refresh();
                                                 }),

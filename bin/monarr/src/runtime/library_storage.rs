@@ -293,6 +293,8 @@ struct Summary {
     groups: HashSet<(Option<String>, Option<String>)>,
     recycled: usize,
     potential: u64,
+    total_bytes: u64,
+    file_count: usize,
 }
 
 fn summary(files: &[Video], target: StorageResolution) -> Value {
@@ -305,6 +307,10 @@ fn summary(files: &[Video], target: StorageResolution) -> Value {
             continue;
         }
         s.resolutions.insert(f.px);
+        if f.counted {
+            s.total_bytes = s.total_bytes.saturating_add(f.bytes);
+            s.file_count += 1;
+        }
         if target.is_mismatch(f.px) && f.counted {
             s.off_target += 1;
             off_target += 1;
@@ -328,7 +334,8 @@ fn summary(files: &[Video], target: StorageResolution) -> Value {
             };
             json!({"item_id":id,"resolution":label,"resolutions":resolutions,
             "duplicate_groups":s.groups.len(),"recycled_count":s.recycled,
-            "duplicate_count":s.duplicates,"potential_bytes":s.potential,"off_target_count":s.off_target})
+            "duplicate_count":s.duplicates,"potential_bytes":s.potential,"off_target_count":s.off_target,
+            "total_bytes":s.total_bytes,"file_count":s.file_count})
         })
         .collect();
     json!({"items":items,"target_resolution":target,"off_target_count":off_target})
@@ -428,8 +435,12 @@ mod tests {
         assert_eq!(first["target_resolution"], 720);
         assert_eq!(first["off_target_count"], 3);
         assert_eq!(first["items"][0]["duplicate_count"], 0);
+        assert_eq!(first["items"][0]["total_bytes"], 40);
+        assert_eq!(first["items"][0]["file_count"], 2);
         assert_eq!(first["items"][1]["resolution"], "mixed");
         assert_eq!(first["items"][1]["duplicate_count"], 0);
+        assert_eq!(first["items"][1]["total_bytes"], 60);
+        assert_eq!(first["items"][1]["file_count"], 3);
         rt.db.with_conn(|c| c.execute("UPDATE media_file_details SET node_ids_json='[\"ep1\"]' WHERE media_file_id='c'",[]).map_err(db_err)).await?;
         rt.db.with_conn(|c| c.execute(r#"UPDATE catalog_nodes SET domain_meta_json='{"episode_file_id":"c"}' WHERE id='ep1'"#,[]).map_err(db_err)).await?;
         // The new receipt arrives after the catalog snapshot. Only the

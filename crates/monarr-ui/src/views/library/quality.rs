@@ -42,16 +42,14 @@ impl CatalogQuality {
                             .set(v["target_resolution"].as_u64().unwrap_or_default());
                         let supported = v["duplicate_review"].as_bool() != Some(false);
                         if let Value::Array(rows) = v["items"].take() {
-                            self.summaries.set(
-                                rows.into_iter()
-                                    .map(|mut r| {
-                                        if !supported {
-                                            r["review_disabled"] = json!(true);
-                                        }
-                                        (s_field(&r, &["item_id"]).to_string(), r)
-                                    })
-                                    .collect(),
-                            );
+                            let mut map = BTreeMap::new();
+                            for mut r in rows {
+                                if !supported {
+                                    r["review_disabled"] = json!(true);
+                                }
+                                map.insert(s_field(&r, &["item_id"]).to_string(), r);
+                            }
+                            self.summaries.set(map);
                         }
                     }
                     _ => self.failed.set(true),
@@ -100,6 +98,25 @@ impl CatalogQuality {
         })
     }
 
+    pub fn sort_control(self) -> AnyView {
+        select_static(
+            "input-sm",
+            "Sort library",
+            self.sort,
+            &[
+                ("", "Title A–Z"),
+                ("title_desc", "Title Z–A"),
+                ("missing", "Most missing episodes"),
+                ("completion_asc", "Least complete"),
+                ("size_desc", "Largest on disk"),
+                ("duplicate_count", "Most duplicates"),
+                ("resolution", "Highest resolution"),
+                ("added", "Newest first"),
+                ("year_desc", "Year (newest)"),
+            ],
+        )
+    }
+
     pub fn controls(self) -> AnyView {
         vec![
             select_static(
@@ -125,18 +142,6 @@ impl CatalogQuality {
                     ("duplicates", "Duplicates"),
                     ("recovery", "In recovery"),
                     ("savings", "Originals with matches"),
-                ],
-            ),
-            select_static(
-                "input-sm",
-                "Sort library",
-                self.sort,
-                &[
-                    ("", "Title A–Z"),
-                    ("added", "Newest first"),
-                    ("resolution", "Highest resolution"),
-                    ("duplicate_count", "Most duplicates"),
-                    ("potential_bytes", "Largest matched originals"),
                 ],
             ),
         ]
@@ -183,10 +188,49 @@ pub(super) fn matches(
         }
 }
 
+pub(super) fn item_bytes(item: &Value) -> u64 {
+    item["video_quality"]["total_bytes"]
+        .as_u64()
+        .filter(|&b| b > 0)
+        .or_else(|| {
+            item["metadata_json"]["size_on_disk"]
+                .as_u64()
+                .filter(|&b| b > 0)
+        })
+        .unwrap_or(0)
+}
+
+fn missing_ep_count(item: &Value) -> i64 {
+    let meta = &item["metadata_json"];
+    let total = i_field(meta, &["episode_count"]);
+    let Some(have) = meta.get("episode_file_count").and_then(Value::as_i64) else {
+        return 0;
+    };
+    if total > 0 {
+        (total - have).max(0)
+    } else {
+        0
+    }
+}
+
+pub(super) fn sort_items(list: &mut [Value], sort: &str) {
+    crate::api::sort_slice_by_key(list, |it| {
+        let title = s_field(it, &["title"]).trim();
+        (rank(it, sort), catalog_initial(title), title.to_lowercase())
+    });
+    if sort == "title_desc" {
+        list.reverse();
+    }
+}
+
 pub(super) fn rank(item: &Value, sort: &str) -> i64 {
     let q = &item["video_quality"];
     match sort {
-        "" => 0,
+        "" | "title_desc" => 0,
+        "missing" => missing_ep_count(item).saturating_neg(),
+        "completion_asc" => (item_completion_pct(item) * 100.0).round() as i64,
+        "size_desc" => (item_bytes(item).min(i64::MAX as u64) as i64).saturating_neg(),
+        "year_desc" => i_field(item, &["year"]).saturating_neg(),
         "resolution" => -arr_field(q, &["resolutions"])
             .iter()
             .chain([&q["resolution"]])
@@ -237,9 +281,13 @@ pub(super) fn badges(item: &Value) -> AnyView {
     if copies > 0 {
         let groups = i_field(q, &["duplicate_groups"]);
         let label = if groups > 0 && canonical_item_kind(item) == "tv" {
-            format!(
-                "{groups} episode{} · {copies} files",
-                if groups == 1 { "" } else { "s" }
+            crate::api::sbuf!(
+                groups,
+                " episode",
+                if groups == 1 { "" } else { "s" },
+                " · ",
+                copies,
+                " files"
             )
         } else {
             crate::api::fmt_wrap("Duplicates · ", &copies, " files")
@@ -295,5 +343,16 @@ mod tests {
             rank(&at("2026-12-05T11:19:23.767Z"), "added")
                 < rank(&at("2026-09-30T23:59:59Z"), "added")
         );
+        let s_a = json!({"title":"Alpha","year":2020,"metadata_json":{"episode_count":10,"episode_file_count":2,"size_on_disk":500}});
+        let s_b = json!({"title":"Beta","year":2025,"metadata_json":{"episode_count":10,"episode_file_count":10},"video_quality":{"total_bytes":2000}});
+        assert!(rank(&s_a, "missing") < rank(&s_b, "missing"));
+        assert!(rank(&s_a, "completion_asc") < rank(&s_b, "completion_asc"));
+        assert!(rank(&s_b, "size_desc") < rank(&s_a, "size_desc"));
+        assert!(rank(&s_b, "year_desc") < rank(&s_a, "year_desc"));
+        let mut items = vec![s_a, s_b];
+        sort_items(&mut items, "title_desc");
+        assert_eq!(s_field(&items[0], &["title"]), "Beta");
+        assert_eq!(item_bytes(&items[0]), 2000);
+        assert_eq!(item_bytes(&items[1]), 500);
     }
 }

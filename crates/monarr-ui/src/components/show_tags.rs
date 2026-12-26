@@ -1,18 +1,15 @@
 use super::dom::*;
-use crate::api::{
-    api_get, api_patch, api_post, arr_field, b_field, s_field, spawn_req_res, str_list, url_encode,
-};
+use crate::api::{arr_field, s_field, spawn_req_res, str_list};
 use crate::json_lite::{json, Value};
 use crate::state::AppState;
 use leptos::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
-use wasm_bindgen_futures::spawn_local;
 
-const BULK_LIMIT: usize = 200;
-const TV_EDIT: &str = "/api/v1/tv/bulk-edit";
-const MOVIE_EDIT: &str = "/api/v1/movies/bulk-edit";
+pub(crate) const BULK_LIMIT: usize = 200;
+pub(crate) const TV_EDIT: &str = "/api/v1/tv/bulk-edit";
+pub(crate) const MOVIE_EDIT: &str = "/api/v1/movies/bulk-edit";
 
-fn field(movie: bool) -> &'static str {
+pub(crate) fn field(movie: bool) -> &'static str {
     if movie {
         "movie_tags"
     } else {
@@ -20,7 +17,7 @@ fn field(movie: bool) -> &'static str {
     }
 }
 
-fn is_movie(row: &Value) -> Option<bool> {
+pub(crate) fn is_movie(row: &Value) -> Option<bool> {
     match s_field(row, &["kind", "media_kind"]) {
         "movie" => Some(true),
         "tv" => Some(false),
@@ -49,7 +46,7 @@ impl TagIndexes {
         }
     }
 
-    fn index(self, movie: bool) -> RwSignal<Value> {
+    pub(crate) fn index(self, movie: bool) -> RwSignal<Value> {
         if movie {
             self.movies
         } else {
@@ -113,7 +110,7 @@ impl TagIndexes {
     }
 }
 
-fn labels(value: Option<&Value>) -> Option<Vec<String>> {
+pub(crate) fn labels(value: Option<&Value>) -> Option<Vec<String>> {
     value?
         .as_array()?
         .iter()
@@ -121,13 +118,13 @@ fn labels(value: Option<&Value>) -> Option<Vec<String>> {
         .collect()
 }
 
-fn tag_delta(ids: Vec<String>, tag: &str, adding: bool, expected: Value) -> Value {
+pub(crate) fn tag_delta(ids: Vec<String>, tag: &str, adding: bool, expected: Value) -> Value {
     let mut data = json!({"item_ids":ids,"expected_tags":expected});
     data[if adding { "add_tags" } else { "remove_tags" }] = json!([tag]);
     data
 }
 
-fn results(report: &Value, ids: &[String]) -> Result<BTreeMap<String, String>, String> {
+pub(crate) fn results(report: &Value, ids: &[String]) -> Result<BTreeMap<String, String>, String> {
     let invalid =
         || "The response did not confirm the selection. Refresh and check the items.".to_string();
     let count = |name: &str| {
@@ -148,15 +145,14 @@ fn results(report: &Value, ids: &[String]) -> Result<BTreeMap<String, String>, S
     {
         return Err(invalid());
     }
-    Ok(errors
-        .iter()
-        .map(|(id, e)| {
-            (
-                id.clone(),
-                e.as_str().unwrap_or("The update failed.").to_string(),
-            )
-        })
-        .collect())
+    let mut out = BTreeMap::new();
+    for (id, e) in errors.iter() {
+        out.insert(
+            id.clone(),
+            e.as_str().unwrap_or("The update failed.").to_string(),
+        );
+    }
+    Ok(out)
 }
 
 #[derive(Clone, Copy)]
@@ -287,7 +283,7 @@ pub fn editor(
             chips.push(
                 view! {
                     <button class="show-tag" type="button" disabled=move||edit.busy.get()
-                        title=description aria-label=format!("Remove {name} from this {kind}")
+                        title=description aria-label=crate::api::sbuf!("Remove ", name, " from this ", kind)
                         on:click=move |_|edit.apply(action_tag.clone(),false,false)>
                         {if linked {"Rule · "}else{""}}{name.clone()} " ×"
                     </button>
@@ -315,7 +311,7 @@ pub fn editor(
                         continue;
                     }
                     let label = if edit.used(&name) {
-                        format!("{name} · Download rule")
+                        crate::api::fmt_suf(&name, " · Download rule")
                     } else {
                         name.clone()
                     };
@@ -328,7 +324,7 @@ pub fn editor(
                         0,
                         btn_s(
                             "btn xs primary",
-                            format!("Create and add “{query}”"),
+                            crate::api::fmt_wrap("Create and add “", &query, "”"),
                             move || edit.apply(query.clone(), true, false),
                         ),
                     );
@@ -351,7 +347,13 @@ pub fn editor(
     let undo = dyn_v(move || match edit.undo.get() {
         Some((tag, add)) => btn_s(
             "btn xs",
-            format!("Undo {} “{tag}”", if add { "removing" } else { "adding" }),
+            crate::api::sbuf!(
+                "Undo ",
+                if add { "removing" } else { "adding" },
+                " “",
+                tag,
+                "”"
+            ),
             move || edit.apply(tag.clone(), add, true),
         ),
         None => empty(),
@@ -366,201 +368,6 @@ pub fn editor(
             {undo}{picker}
             <span class="fg-danger" role="alert">{move||edit.error.get()}</span>
         </div>
-    }.into_any()
-}
-
-#[derive(Clone, Copy)]
-enum Change {
-    Monitor,
-    Tags(bool),
-}
-
-pub fn batch(
-    app: AppState,
-    selected: RwSignal<BTreeSet<String>>,
-    items: RwSignal<Vec<Value>>,
-    index: TagIndexes,
-    busy: RwSignal<bool>,
-    message: RwSignal<String>,
-) -> AnyView {
-    let tag = sig_str("");
-    let apply = move |change: Change| {
-        let tag = tag.get_untracked().trim().to_owned();
-        let ids = selected.get_untracked();
-        if ids.is_empty() || busy.get_untracked() {
-            return;
-        }
-        let mut tv = Vec::new();
-        let mut movies = Vec::new();
-        let mut others = Vec::new();
-        let mut errors = BTreeMap::<String, String>::new();
-        let mut names = BTreeMap::new();
-        let mut expected = json!({});
-        items.with_untracked(|rows| {
-            for row in rows {
-                let id = s_field(row, &["id"]);
-                if !ids.contains(id) {
-                    continue;
-                }
-                names.insert(id.to_owned(), s_field(row, &["title"]).to_owned());
-                if let Some(movie) = is_movie(row) {
-                    if matches!(change, Change::Tags(_)) {
-                        let labels = index.index(movie).with_untracked(|v| {
-                            labels(
-                                v.get("modified")
-                                    .and_then(|v| v.get(id))
-                                    .or_else(|| row.get(field(movie))),
-                            )
-                        });
-                        let Some(tags) = labels else {
-                            errors.insert(id.to_owned(), "Tags unavailable".into());
-                            continue;
-                        };
-                        expected[id] = json!(tags);
-                        if movie {
-                            movies.push(id.to_owned());
-                            continue;
-                        }
-                    } else if movie {
-                        others.push(id.to_owned());
-                        continue;
-                    }
-                    tv.push(id.to_owned());
-                } else if matches!(change, Change::Monitor) {
-                    others.push(id.to_owned());
-                } else {
-                    errors.insert(
-                        id.to_owned(),
-                        "Select TV shows or movies to edit tags".into(),
-                    );
-                }
-            }
-        });
-        for id in &ids {
-            if !names.contains_key(id) {
-                errors.insert(id.clone(), "No longer in the library".into());
-            }
-        }
-        busy.set(true);
-        message.set("Updating selection…".into());
-        spawn_local(async move {
-            let edits = tv
-                .chunks(BULK_LIMIT)
-                .map(|ids| (TV_EDIT, ids))
-                .chain(movies.chunks(BULK_LIMIT).map(|ids| (MOVIE_EDIT, ids)));
-            for (path, chunk) in edits {
-                let payload = match change {
-                    Change::Monitor => json!({"item_ids":chunk.to_vec(),"monitored":true}),
-                    Change::Tags(add) => {
-                        let mut snapshot = json!({});
-                        for id in chunk {
-                            snapshot[id.as_str()] = expected[id.as_str()].clone();
-                        }
-                        tag_delta(chunk.to_vec(), &tag, add, snapshot)
-                    }
-                };
-                match api_post(path, payload)
-                    .await
-                    .map_err(|e| e.to_string())
-                    .and_then(|v| results(&v, chunk))
-                {
-                    Ok(failed) => errors.extend(failed),
-                    Err(e) => {
-                        for id in chunk {
-                            errors.insert(id.clone(), e.clone());
-                        }
-                    }
-                }
-            }
-            for id in others {
-                if let Err(e) = api_patch(
-                    &format!("/api/v1/library/{}", url_encode(&id)),
-                    json!({"monitored":true}),
-                )
-                .await
-                {
-                    errors.insert(id, e.to_string());
-                }
-            }
-            let refresh = api_get("/api/v1/library").await;
-            if busy.try_get_untracked().is_none() {
-                return;
-            }
-            let mut confirmed = BTreeSet::new();
-            if let Ok(v) = refresh {
-                let rows = arr_field(&v, &["items"]);
-                for row in rows {
-                    let id = s_field(row, &["id"]);
-                    if !ids.contains(id) || errors.contains_key(id) {
-                        continue;
-                    }
-                    let ok = match change {
-                        Change::Monitor => b_field(row, &["monitored"]),
-                        Change::Tags(add) => is_movie(row)
-                            .and_then(|movie| labels(row.get(field(movie))))
-                            .is_some_and(|tags| {
-                                tags.iter().any(|t| t.eq_ignore_ascii_case(&tag)) == add
-                            }),
-                    };
-                    if ok {
-                        confirmed.insert(id.to_owned());
-                    }
-                }
-                if !rows.is_empty() {
-                    index.load(&v);
-                    items.set(rows.to_vec());
-                }
-            }
-            let pending: BTreeSet<_> = ids.difference(&confirmed).cloned().collect();
-            let count = format!("Confirmed {} of {} updates", confirmed.len(), ids.len());
-            if pending.is_empty() {
-                app.toast("ok", count);
-                message.set(String::new());
-            } else {
-                let reasons: Vec<_> = pending
-                    .iter()
-                    .map(|id| {
-                        format!(
-                            "{} — {}",
-                            names.get(id).unwrap_or(id),
-                            errors
-                                .get(id)
-                                .map(String::as_str)
-                                .unwrap_or("Update not confirmed")
-                        )
-                    })
-                    .collect();
-                message.set(format!("{count}. {}", reasons.join(" · ")));
-                app.toast(
-                    "warn",
-                    "Some changes need review. The unconfirmed items remain selected.",
-                );
-            }
-            selected.set(pending);
-            busy.set(false);
-        });
-    };
-    let all_video = move || {
-        selected.with(|ids| {
-            items.with(|rows| {
-                rows.iter()
-                    .filter(|it| ids.contains(s_field(it, &["id"])) && is_movie(it).is_some())
-                    .count()
-                    == ids.len()
-            })
-        })
-    };
-    view!{
-        <button class="btn sm" disabled=move||busy.get() on:click=move |_|apply(Change::Monitor)>"Monitor Selected"</button>
-        <div class="bulk-tags" hidden=move||!all_video()>
-            <input class="input-sm" placeholder="Tag name" aria-label="Tag name" prop:value=move||tag.get()
-                on:input=move|e|tag.set(event_target_value(&e))/>
-            <button type="button" class="btn sm" disabled=move||busy.get()||tag.get().trim().is_empty()
-                on:click=move |_|apply(Change::Tags(true))>"Add tag"</button>
-            <button type="button" class="btn sm" disabled=move||busy.get()||tag.get().trim().is_empty()
-                on:click=move |_|apply(Change::Tags(false))>"Remove tag"</button>
-        </div>
-        <span class="bulk-errors sensitive-text" role="status">{move||message.get()}</span>
     }.into_any()
 }
 
