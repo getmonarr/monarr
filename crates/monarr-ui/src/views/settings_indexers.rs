@@ -77,6 +77,7 @@ struct CardActions {
 #[derive(Clone, Copy)]
 struct IndexerForm {
     open: RwSignal<bool>,
+    step: RwSignal<u8>,
     editing_id: RwSignal<Option<String>>,
     preset_search: RwSignal<String>,
     preset_group: RwSignal<String>,
@@ -120,6 +121,7 @@ impl IndexerForm {
     fn new() -> Self {
         Self {
             open: d::sig_bool(false),
+            step: RwSignal::new(0),
             editing_id: RwSignal::new(None),
             preset_search: d::sig_str(""),
             preset_group: d::sig_str("all"),
@@ -174,6 +176,7 @@ impl IndexerForm {
     }
 
     fn open_add(self) {
+        self.step.set(0);
         self.editing_id.set(None);
         self.preset_search.set(String::new());
         self.preset_group.set("all".to_string());
@@ -304,6 +307,7 @@ impl IndexerForm {
             pid_set,
         ];
 
+        self.step.set(1);
         self.editing_id.set(Some(id));
         self.preset_search.set(String::new());
         self.preset_group.set("all".to_string());
@@ -395,6 +399,27 @@ impl IndexerForm {
         }
     }
 
+    fn apply_preset_and_advance(self, p: &Value) {
+        self.apply_preset(p);
+        self.step.set(1);
+    }
+
+    fn open_custom_source(self) {
+        self.preset_id.set(String::new());
+        self.name.set(String::new());
+        self.url.set(String::new());
+        self.url_redacted.set(false);
+        self.url_redacted_preview.set(String::new());
+        self.kind.set("torznab".to_string());
+        self.privacy.set("private".to_string());
+        self.selected_cats.set(vec![2000, 5000]);
+        self.custom_cats_csv.set(String::new());
+        self.clear_secret_inputs();
+        self.form_error.set(None);
+        self.verify_result.set(None);
+        self.step.set(1);
+    }
+
     fn cred_signals(self, field: &str) -> (RwSignal<String>, RwSignal<bool>) {
         match field {
             "api_user" => (self.api_user, self.show_api_user),
@@ -417,6 +442,83 @@ fn normalize_kind_str(raw: &str) -> String {
     } else {
         k
     }
+}
+
+fn is_nab_kind(kind: &str) -> bool {
+    matches!(normalize_kind_str(kind).as_str(), "torznab" | "newznab")
+}
+
+fn adapter_short_label(kind: &str) -> &'static str {
+    match normalize_kind_str(kind).as_str() {
+        "torznab" => "Torznab",
+        "newznab" => "Newznab",
+        "unit3d" => "UNIT3D",
+        "gazelle" => "Gazelle",
+        "btn_json_rpc" => "BTN JSON-RPC",
+        "ptp" => "PTP",
+        "hdbits" => "HDBits",
+        "beyond_hd" => "BeyondHD",
+        "file_list" => "FileList",
+        "avistaz" => "AvistaZ",
+        "torrent_rss" => "RSS",
+        "nyaa" => "Nyaa",
+        "cardigann" => "Cardigann",
+        _ => "Custom",
+    }
+}
+
+fn title_case_chip(raw: &str) -> String {
+    let mut chars = raw.trim().chars();
+    match chars.next() {
+        Some(c) => {
+            let mut out = c.to_uppercase().to_string();
+            out.push_str(chars.as_str());
+            out
+        }
+        None => String::new(),
+    }
+}
+
+fn extract_url_host(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let after_scheme = trimmed.split_once("://").map_or(trimmed, |(_, rest)| rest);
+    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+    let host = if host_port.starts_with('[') {
+        host_port
+            .split(']')
+            .next()
+            .map(|s| crate::api::fmt_suf(s, "]"))
+    } else {
+        host_port.split(':').next().map(ToOwned::to_owned)
+    }?;
+    let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    (!host.is_empty() && !host.contains("example.") && !host.contains("[redacted]")).then_some(host)
+}
+
+fn preset_is_added(preset: &Value, existing: &[Value]) -> bool {
+    let pid = s_field(preset, &["id"]).trim();
+    if pid.is_empty() || pid.ends_with("-generic") || pid == "torrent-rss" {
+        return false;
+    }
+    let p_host = extract_url_host(s_field(preset, &["default_url", "base_url", "url"]));
+    existing.iter().any(|idx| {
+        let idx_pid = s_field(idx, &["preset_id"]).trim();
+        if !idx_pid.is_empty() && idx_pid.eq_ignore_ascii_case(pid) {
+            return true;
+        }
+        if let Some(ref ph) = p_host {
+            let idx_host =
+                extract_url_host(s_field(idx, &["domain", "base_url", "url", "redacted_url"]));
+            if idx_host.as_deref() == Some(ph.as_str()) {
+                return true;
+            }
+        }
+        false
+    })
 }
 
 fn normalize_slug(raw: &str) -> String {
@@ -923,7 +1025,7 @@ fn submit_indexer(app: AppState, form: IndexerForm, presets: Vec<Value>, verify:
                     if verify {
                         if let Some(vr) = v.get("verify_result") {
                             let ok = b_field(vr, &["ok"]);
-                            let msg = if ok {
+                            let base_msg = if ok {
                                 let m = s_field(vr, &["message"]);
                                 if m.is_empty() {
                                     "Live probe passed.".to_string()
@@ -938,17 +1040,28 @@ fn submit_indexer(app: AppState, form: IndexerForm, presets: Vec<Value>, verify:
                                     e.to_string()
                                 }
                             };
+                            let lat = vr
+                                .get("latency_ms")
+                                .and_then(Value::as_u64)
+                                .map(|ms| crate::api::fmt_wrap(" (", &ms, " ms)"))
+                                .unwrap_or_default();
+                            let hint = s_field(vr, &["recovery_hint"]);
+                            let msg = if !ok && !hint.is_empty() {
+                                crate::api::sbuf!(base_msg, lat, " · ", hint)
+                            } else {
+                                crate::api::sbuf!(base_msg, lat)
+                            };
                             let _ = form.verify_result.try_set(Some((ok, msg.clone())));
                             app.toast(if ok { "ok" } else { "warn" }, msg);
                         } else {
                             let _ = form
                                 .verify_result
-                                .try_set(Some((true, "Indexer saved.".to_string())));
-                            app.toast("ok", "Indexer saved");
+                                .try_set(Some((true, "Search source saved.".to_string())));
+                            app.toast("ok", "Search source saved");
                         }
                     } else {
                         let _ = form.open.try_set(false);
-                        app.toast("ok", "Indexer saved");
+                        app.toast("ok", "Search source saved");
                     }
                 }
                 Err(e) => {
@@ -1426,20 +1539,22 @@ fn render_indexer_card(
     d::el("card", card_kids)
 }
 
+#[inline(never)]
 fn render_preset_picker(
     form: IndexerForm,
     presets: RwSignal<Vec<Value>>,
     preset_groups: RwSignal<Vec<Value>>,
+    existing_indexers: RwSignal<Option<Vec<Value>>>,
 ) -> AnyView {
     crate::components::dom::el4(
-        "subbox stack g-10",
+        "stack g-10",
         crate::components::dom::el2(
             "row",
-            crate::components::dom::span_s("field-label", "Select Tracker or Usenet Preset"),
+            crate::components::dom::span_s("field-label", "Choose a Tracker or Usenet Source"),
             d::dyn_v_boxed(Box::new(move || {
                 d::span_t(
                     "badge mono",
-                    crate::api::fmt_suf(&(presets.get().len()), " presets"),
+                    crate::api::fmt_suf(&(presets.get().len()), " sources"),
                 )
             })),
         ),
@@ -1448,7 +1563,7 @@ fn render_preset_picker(
             d::input_sig(
                 "search",
                 "f-220",
-                "Filter presets by name, kind, or protocol...",
+                "Search by name, protocol, or adapter...",
                 form.preset_search,
             ),
         ),
@@ -1512,11 +1627,36 @@ fn render_preset_picker(
             })),
         ),
         crate::components::dom::el1(
-            "idx-grid-210",
+            "provider-grid",
             d::dyn_v_boxed(Box::new(move || {
                 let q = form.preset_search.get().trim().to_ascii_lowercase();
                 let grp = form.preset_group.get();
                 let sel = form.preset_id.get();
+                let existing = existing_indexers.get().unwrap_or_default();
+                let mut cards: Vec<AnyView> = vec![d::btn_kids(
+                    "provider-card",
+                    "Add custom or manual feed".to_string(),
+                    "Custom or Manual Feed".to_string(),
+                    Box::new(move || form.open_custom_source()),
+                    vec![
+                        crate::components::dom::el1(
+                            "provider-card-head",
+                            crate::components::dom::span_s(
+                                "provider-card-title",
+                                "+ Custom / Manual Feed",
+                            ),
+                        ),
+                        crate::components::dom::div_s(
+                            "provider-card-desc",
+                            "Connect any Torznab, Newznab, or RSS feed URL manually.",
+                        ),
+                        crate::components::dom::el2(
+                            "provider-card-meta",
+                            crate::components::dom::span_s("badge", "Torznab / Newznab / RSS"),
+                            crate::components::dom::span_s("badge info", "Manual"),
+                        ),
+                    ],
+                )];
                 let filtered: Vec<Value> = presets
                     .get()
                     .into_iter()
@@ -1539,41 +1679,69 @@ fn render_preset_picker(
                         .any(|s| s.to_ascii_lowercase().contains(&q))
                     })
                     .collect();
-                if filtered.is_empty() {
-                    return crate::components::dom::div_s(
+                if filtered.is_empty() && !q.is_empty() {
+                    cards.push(crate::components::dom::div_s(
                         "field-hint",
-                        "No presets match that filter.",
-                    );
+                        "No presets match that filter. Use Custom / Manual Feed to enter any URL.",
+                    ));
+                    return cards.into_any();
                 }
-                filtered
-                    .into_iter()
-                    .map(|p| {
-                        let pid = s_field(&p, &["id"]).to_string();
-                        let pname = s_field(&p, &["name"]).to_string();
-                        let proto = s_field(&p, &["protocol"]).to_string();
-                        let priv_str = s_field(&p, &["privacy"]).to_string();
-                        let active = sel.eq_ignore_ascii_case(&pid);
-                        let p_click = p;
-                        d::btn_kids(
-                            if active {
-                                "picker-option active card-surface"
+                for p in filtered {
+                    let pid = s_field(&p, &["id"]).to_string();
+                    let pname = s_field(&p, &["name"]).to_string();
+                    let pdesc = s_field(&p, &["description"]).to_string();
+                    let proto = title_case_chip(s_field(&p, &["protocol"]));
+                    let priv_str = title_case_chip(s_field(&p, &["privacy"]));
+                    let adapter = adapter_short_label(s_field(&p, &["kind"]));
+                    let added = preset_is_added(&p, &existing);
+                    let active = sel.eq_ignore_ascii_case(&pid);
+                    let head_kids = if added {
+                        vec![
+                            d::span_t("provider-card-title", pname.clone()),
+                            crate::components::dom::span_s("badge ok shrink-0", "Added"),
+                        ]
+                    } else {
+                        vec![d::span_t("provider-card-title", pname.clone())]
+                    };
+                    let mut meta_kids = Vec::new();
+                    if !proto.is_empty() {
+                        meta_kids.push(d::span_t("badge", proto));
+                    }
+                    if !priv_str.is_empty() {
+                        meta_kids.push(d::span_t(
+                            if priv_str.eq_ignore_ascii_case("private") {
+                                "badge violet"
                             } else {
-                                "picker-option card-surface"
+                                "badge info"
                             },
-                            String::new(),
-                            String::new(),
-                            Box::new(move || form.apply_preset(&p_click)),
-                            vec![
-                                d::span_t("trunc fw-600", pname),
-                                d::span_t(
-                                    "badge mono shrink-0",
-                                    crate::api::sbuf!(proto, "/", priv_str),
-                                ),
-                            ],
-                        )
-                    })
-                    .collect::<Vec<AnyView>>()
-                    .into_any()
+                            priv_str,
+                        ));
+                    }
+                    meta_kids.push(d::span_t("badge mono", adapter.to_string()));
+                    let mut inner = vec![d::el("provider-card-head", head_kids)];
+                    if !pdesc.is_empty() {
+                        inner.push(d::div_t("provider-card-desc", pdesc));
+                    }
+                    inner.push(d::el("provider-card-meta", meta_kids));
+                    let aria = if added {
+                        crate::api::fmt_suf(&pname, " (Already added)")
+                    } else {
+                        pname.clone()
+                    };
+                    let p_click = p;
+                    cards.push(d::btn_kids(
+                        if active {
+                            "provider-card active"
+                        } else {
+                            "provider-card"
+                        },
+                        aria,
+                        pname,
+                        Box::new(move || form.apply_preset_and_advance(&p_click)),
+                        inner,
+                    ));
+                }
+                cards.into_any()
             })),
         ),
     )
@@ -1702,56 +1870,91 @@ fn render_cred_field_row(
     )
 }
 
+#[inline(never)]
 fn render_indexer_modal(
     app: AppState,
     form: IndexerForm,
     presets: RwSignal<Vec<Value>>,
     preset_groups: RwSignal<Vec<Value>>,
     secrets: RwSignal<Vec<Value>>,
+    existing_indexers: RwSignal<Option<Vec<Value>>>,
 ) -> AnyView {
     let head_left = Box::new(move || {
-        vec![
-            crate::components::dom::el2("flex wrap", d::h3_dyn(Box::new(move || {
-                        if form.editing_id.get().is_some() {
-                            "Edit Native Indexer"
-                        } else {
-                            "Add Native Indexer"
-                        }
-                        .to_string()
-                    })), d::dyn_v_boxed(Box::new(move || {
-                        form.editing_id
-                            .get()
-                            .map(|id| d::span_t("badge mono sensitive-text", id))
-                            .unwrap_or_else(d::empty)
-                    }))),
-            crate::components::dom::div_s("card-sub", "Credentials are sealed into the write-only AES-256-GCM Vault and never echoed back."),
-        ]
+        vec![crate::components::dom::el2(
+            "stack g-2 mw-0 f-1",
+            crate::components::dom::el2(
+                "flex wrap ai-c g-6",
+                d::h3_dyn(Box::new(move || {
+                    if form.editing_id.get().is_some() {
+                        "Edit Search Source"
+                    } else {
+                        "Add Search Source"
+                    }
+                    .to_string()
+                })),
+                d::dyn_v_boxed(Box::new(move || {
+                    form.editing_id
+                        .get()
+                        .map(|id| d::span_t("badge mono sensitive-text", id))
+                        .unwrap_or_else(d::empty)
+                })),
+            ),
+            d::div_t(
+                "card-sub",
+                if form.editing_id.get().is_some() {
+                    "Step 2 of 2 · Connect & verify"
+                } else if form.step.get() == 0 {
+                    "Step 1 of 2 · Choose a tracker or Usenet provider"
+                } else {
+                    "Step 2 of 2 · Connect & verify"
+                }
+                .to_string(),
+            ),
+        )]
     });
 
     let body = Box::new(move || {
-        let preset_picker = d::dyn_v_boxed(Box::new(move || {
-            if form.editing_id.get().is_none() {
-                render_preset_picker(form, presets, preset_groups)
-            } else {
-                d::empty()
-            }
-        }));
+        if form.editing_id.get().is_none() && form.step.get() == 0 {
+            return vec![render_preset_picker(
+                form,
+                presets,
+                preset_groups,
+                existing_indexers,
+            )];
+        }
 
         let preset_banner = d::dyn_v_boxed(Box::new(move || {
             let list = presets.get();
             let pid = form.preset_id.get();
+            let is_edit = form.editing_id.get().is_some();
             let eid = form.editing_id.get().unwrap_or_default();
             let kind = form.kind.get();
             let url = form.url.get();
-            let allow_fuzzy = form.editing_id.get().is_some();
-            let Some(p) = resolve_preset(&list, &pid, &eid, &kind, &url, allow_fuzzy) else {
-                return d::empty();
-            };
-            let pname = s_field(p, &["name"]).to_string();
-            let desc = s_field(p, &["description"]).to_string();
-            let hint = s_field(p, &["setup_hint"]).to_string();
-            let proto = s_field(p, &["protocol"]).to_string();
-            let priv_s = s_field(p, &["privacy"]).to_string();
+            let matched = resolve_preset(&list, &pid, &eid, &kind, &url, is_edit);
+            let pname = matched
+                .map(|p| s_field(p, &["name"]).to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| {
+                    let cur = form.name.get();
+                    if cur.trim().is_empty() {
+                        "Custom / Manual Feed".to_string()
+                    } else {
+                        cur
+                    }
+                });
+            let desc = matched
+                .map(|p| s_field(p, &["description"]).to_string())
+                .unwrap_or_default();
+            let hint = matched
+                .map(|p| s_field(p, &["setup_hint"]).to_string())
+                .unwrap_or_default();
+            let proto = matched
+                .map(|p| title_case_chip(s_field(p, &["protocol"])))
+                .unwrap_or_default();
+            let priv_s = matched
+                .map(|p| title_case_chip(s_field(p, &["privacy"])))
+                .unwrap_or_else(|| title_case_chip(&form.privacy.get()));
+            let adapter = adapter_short_label(&kind);
             let mut top = vec![d::strong_t(pname)];
             if !proto.is_empty() {
                 top.push(d::span_t("badge", proto));
@@ -1759,122 +1962,48 @@ fn render_indexer_modal(
             if !priv_s.is_empty() {
                 top.push(d::span_t("badge violet", priv_s));
             }
-            let mut inner = vec![d::el("flex wrap", top)];
+            top.push(d::span_t("badge mono", adapter.to_string()));
+            let mut left = vec![d::el("flex wrap ai-c g-6", top)];
             if !desc.is_empty() {
-                inner.push(d::div_t("explainer-banner-text", desc));
+                left.push(d::div_t("explainer-banner-text", desc));
             }
             if !hint.is_empty() {
-                inner.push(crate::components::dom::el2(
+                left.push(crate::components::dom::el2(
                     "explainer-banner-text",
                     crate::components::dom::strong_s("Setup: "),
                     hint.into_any(),
                 ));
             }
+            let right = if !is_edit {
+                d::btn_boxed(
+                    "btn xs shrink-0",
+                    "← Change source".to_string(),
+                    false,
+                    Box::new(move || form.step.set(0)),
+                )
+            } else {
+                d::empty()
+            };
             crate::components::dom::el1(
                 "explainer-banner accent",
-                d::el("explainer-banner-body", inner),
+                crate::components::dom::el2(
+                    "flex wrap ai-start jc-sb g-8 w-full",
+                    d::el("explainer-banner-body f-1 mw-0", left),
+                    right,
+                ),
             )
         }));
 
-        let identity_section = crate::components::dom::el4(
-            "subbox stack g-10",
-            crate::components::dom::div_s("field-label", "Identity & Connection"),
-            crate::components::dom::el2(
-                "two-col sensitive-text",
-                d::field_input_ty(
-                    "Indexer Name",
-                    "text",
-                    "e.g. BroadcasTheNet (BTN)",
-                    form.name,
-                ),
-                crate::components::dom::el2(
-                    "stack g-4",
-                    d::field_input_ty("Base URL", "url", "https://tracker.example.org", form.url),
-                    d::dyn_v_boxed(Box::new(move || {
-                        if form.editing_id.get().is_some() && form.url_redacted.get() {
-                            let pv = form.url_redacted_preview.get();
-                            d::div_t(
-                                            "field-hint sensitive-text",
-                                            format!("Stored URL contains redacted secret ({pv}). Leave blank to keep the stored URL unchanged, or enter a full replacement URL."),
-                                        )
-                        } else {
-                            d::empty()
-                        }
-                    })),
-                ),
-            ),
-            crate::components::dom::el3(
-                "three-col",
-                crate::components::dom::el2(
-                    "field",
-                    d::label_for("idx-adapter-kind", "Adapter Kind".to_string()),
-                    d::select_ex(
-                        "idx-adapter-kind",
-                        "",
-                        "",
-                        Box::new(move || form.kind.get()),
-                        Box::new(move |raw| {
-                            let next_k = normalize_kind_str(&raw);
-                            form.kind.set(next_k.clone());
-                            let cur_pid = form.preset_id.get_untracked();
-                            if !cur_pid.is_empty() {
-                                let matches_preset = presets.get_untracked().iter().any(|p| {
-                                    s_field(p, &["id"]).eq_ignore_ascii_case(&cur_pid)
-                                        && normalize_kind_str(s_field(p, &["kind"])) == next_k
-                                });
-                                if !matches_preset {
-                                    form.preset_id.set(String::new());
-                                }
-                            }
-                            if matches!(next_k.as_str(), "btn_json_rpc" | "ptp") {
-                                form.flaresolverr_enabled.set(false);
-                            }
-                        }),
-                        Box::new(move || {
-                            let mut opts: Vec<(String, String)> = ADAPTER_KINDS
-                                .iter()
-                                .map(|&(v, lbl)| (v.to_string(), lbl.to_string()))
-                                .collect();
-                            if form.kind.get() == "cardigann" {
-                                opts.push(("cardigann".to_string(), "Cardigann".to_string()));
-                            }
-                            opts
-                        }),
-                    ),
-                ),
-                d::field_select(
-                    "Privacy",
-                    form.privacy,
-                    &[
-                        ("private", "private"),
-                        ("semi-private", "semi-private"),
-                        ("public", "public"),
-                    ],
-                ),
-                d::num_field("Priority (1 = highest)", "", "", "", form.priority),
-            ),
-            d::checkbox_row(
-                "check-row",
-                "Enabled for automated search, RSS sync, and interactive search",
-                form.enabled,
-            ),
-        );
-
         let creds_section = crate::components::dom::el2(
-            "subbox stack g-10",
+            "subbox stack g-8",
             crate::components::dom::el2(
-                "row",
-                crate::components::dom::span_s("field-label", "Authentication & Vault Credentials"),
-                d::dyn_v_boxed(Box::new(move || {
-                    if form.editing_id.get().is_some() {
-                        crate::components::dom::span_s(
-                            "field-hint",
-                            "Leave blank to keep existing Vault secret",
-                        )
-                    } else {
-                        d::empty()
-                    }
-                })),
+                "flex wrap ai-c jc-sb g-6",
+                crate::components::dom::span_s("field-label", "Vault Credentials"),
+                d::badge_icon(
+                    "info",
+                    "Write-only AES-256-GCM Vault".to_string(),
+                    IconKind::Lock,
+                ),
             ),
             d::dyn_v_boxed(Box::new(move || {
                 let list = presets.get();
@@ -1892,55 +2021,168 @@ fn render_indexer_modal(
                         "No API credentials required for this public feed.",
                     );
                 }
-                d::el(
+                let mut kids = Vec::new();
+                if is_edit {
+                    kids.push(crate::components::dom::div_s(
+                        "field-hint",
+                        "Leave blank to keep existing Vault secret.",
+                    ));
+                }
+                kids.push(d::el(
                     "two-col",
                     fields
                         .into_iter()
                         .map(|f| render_cred_field_row(f, form, is_edit, secrets))
                         .collect(),
-                )
+                ));
+                d::el("stack g-8", kids)
             })),
         );
 
-        let cats_section = crate::components::dom::el3(
-            "subbox stack g-8",
-            crate::components::dom::div_s("field-label", "Newznab / Torznab Categories"),
-            d::el(
-                "chip-bar",
-                STANDARD_CATEGORIES
-                    .iter()
-                    .map(|&(cat_id, label)| {
-                        d::chip_btn_dyn(
-                            Box::new(move || form.selected_cats.get().contains(&cat_id)),
-                            Box::new(move || label.to_string()),
-                            Box::new(move || {
-                                form.selected_cats.update(|cats| {
-                                    if let Some(pos) = cats.iter().position(|&c| c == cat_id) {
-                                        cats.remove(pos);
-                                    } else {
-                                        cats.push(cat_id);
-                                    }
-                                });
-                            }),
-                        )
-                    })
-                    .collect(),
+        let essential_section = crate::components::dom::el3(
+            "subbox stack g-10",
+            crate::components::dom::el2(
+                "two-col sensitive-text",
+                d::field_input_ty("Name", "text", "e.g. BroadcasTheNet (BTN)", form.name),
+                crate::components::dom::el2(
+                    "stack g-4",
+                    d::field_input_ty("Base URL", "url", "https://tracker.example.org", form.url),
+                    d::dyn_v_boxed(Box::new(move || {
+                        if form.editing_id.get().is_some() && form.url_redacted.get() {
+                            let pv = form.url_redacted_preview.get();
+                            d::div_t(
+                                "field-hint sensitive-text",
+                                crate::api::fmt_wrap(
+                                    "Stored URL contains redacted secret (",
+                                    &pv,
+                                    "). Leave blank to keep unchanged, or enter a full replacement URL.",
+                                ),
+                            )
+                        } else {
+                            d::empty()
+                        }
+                    })),
+                ),
             ),
-            d::field_input_ty(
-                "Custom Category IDs (CSV)",
-                "text",
-                "e.g. 2040, 2045, 5040",
-                form.custom_cats_csv,
+            creds_section,
+            d::checkbox_row(
+                "check-row",
+                "Enabled for automated search & RSS",
+                form.enabled,
             ),
         );
 
-        let rate_section = d::details_box(
+        let cats_box = move || {
+            crate::components::dom::el3(
+                "subbox stack g-8",
+                crate::components::dom::div_s("field-label", "Categories"),
+                d::el(
+                    "chip-bar",
+                    STANDARD_CATEGORIES
+                        .iter()
+                        .map(|&(cat_id, label)| {
+                            d::chip_btn_dyn(
+                                Box::new(move || form.selected_cats.get().contains(&cat_id)),
+                                Box::new(move || label.to_string()),
+                                Box::new(move || {
+                                    form.selected_cats.update(|cats| {
+                                        if let Some(pos) = cats.iter().position(|&c| c == cat_id) {
+                                            cats.remove(pos);
+                                        } else {
+                                            cats.push(cat_id);
+                                        }
+                                    });
+                                }),
+                            )
+                        })
+                        .collect(),
+                ),
+                d::field_input_ty(
+                    "Custom Category IDs (CSV)",
+                    "text",
+                    "e.g. 2040, 2045, 5040",
+                    form.custom_cats_csv,
+                ),
+            )
+        };
+
+        let visible_cats = d::dyn_v_boxed(Box::new(move || {
+            if is_nab_kind(&form.kind.get()) {
+                cats_box()
+            } else {
+                d::empty()
+            }
+        }));
+
+        let advanced_section = d::details_box(
             "subbox",
             "field-label ptr nosel",
-            d::text("Rate Limits, Automation & Seeding Goals"),
+            d::text("Advanced settings"),
             vec![d::el(
                 "stack g-10 mt-10",
                 vec![
+                    d::dyn_v_boxed(Box::new(move || {
+                        if !is_nab_kind(&form.kind.get()) {
+                            cats_box()
+                        } else {
+                            d::empty()
+                        }
+                    })),
+                    crate::components::dom::el3(
+                        "three-col",
+                        crate::components::dom::el2(
+                            "field",
+                            d::label_for("idx-adapter-kind", "Adapter Kind".to_string()),
+                            d::select_ex(
+                                "idx-adapter-kind",
+                                "",
+                                "",
+                                Box::new(move || form.kind.get()),
+                                Box::new(move |raw| {
+                                    let next_k = normalize_kind_str(&raw);
+                                    form.kind.set(next_k.clone());
+                                    let cur_pid = form.preset_id.get_untracked();
+                                    if !cur_pid.is_empty() {
+                                        let matches_preset =
+                                            presets.get_untracked().iter().any(|p| {
+                                                s_field(p, &["id"]).eq_ignore_ascii_case(&cur_pid)
+                                                    && normalize_kind_str(s_field(p, &["kind"]))
+                                                        == next_k
+                                            });
+                                        if !matches_preset {
+                                            form.preset_id.set(String::new());
+                                        }
+                                    }
+                                    if matches!(next_k.as_str(), "btn_json_rpc" | "ptp") {
+                                        form.flaresolverr_enabled.set(false);
+                                    }
+                                }),
+                                Box::new(move || {
+                                    let mut opts: Vec<(String, String)> = ADAPTER_KINDS
+                                        .iter()
+                                        .map(|&(v, lbl)| (v.to_string(), lbl.to_string()))
+                                        .collect();
+                                    if form.kind.get() == "cardigann" {
+                                        opts.push((
+                                            "cardigann".to_string(),
+                                            "Cardigann".to_string(),
+                                        ));
+                                    }
+                                    opts
+                                }),
+                            ),
+                        ),
+                        d::field_select(
+                            "Privacy",
+                            form.privacy,
+                            &[
+                                ("private", "private"),
+                                ("semi-private", "semi-private"),
+                                ("public", "public"),
+                            ],
+                        ),
+                        d::num_field("Priority (1 = highest)", "", "", "", form.priority),
+                    ),
                     crate::components::dom::el2(
                         "two-col",
                         d::num_field("Requests / Minute", "1", "", "", form.rpm),
@@ -2004,7 +2246,9 @@ fn render_indexer_modal(
                             }),
                         )];
                         if forbidden {
-                            fs_kids.push(crate::components::dom::el1("banner warn p-7-10 fs-xs", d::span_kids(
+                            fs_kids.push(crate::components::dom::el1(
+                                "banner warn p-7-10 fs-xs",
+                                d::span_kids(
                                     "",
                                     vec![
                                         crate::components::dom::strong_s("Compliance Block: "),
@@ -2012,7 +2256,8 @@ fn render_indexer_modal(
                                             "FlareSolverr is strictly forbidden on BroadcasTheNet (BTN) and PassThePopcorn (PTP).",
                                         ),
                                     ],
-                                )));
+                                ),
+                            ));
                         }
                         d::el("stack g-4", fs_kids)
                     })),
@@ -2054,28 +2299,52 @@ fn render_indexer_modal(
         }));
 
         vec![
-            preset_picker,
             preset_banner,
-            identity_section,
-            creds_section,
-            cats_section,
-            rate_section,
+            essential_section,
+            visible_cats,
+            advanced_section,
             err_banner,
             verify_banner,
         ]
     });
 
     let foot = Box::new(move || {
-        vec![
+        let is_edit = form.editing_id.get().is_some();
+        if !is_edit && form.step.get() == 0 {
+            return vec![crate::components::dom::el2(
+                "flex wrap g-8 w-full jc-sb ai-c",
+                d::btn_boxed(
+                    "btn",
+                    "Cancel".to_string(),
+                    false,
+                    Box::new(move || {
+                        form.clear_secret_inputs();
+                        form.open.set(false);
+                    }),
+                ),
+                d::empty(),
+            )];
+        }
+        let left = if is_edit {
             d::btn_boxed(
                 "btn",
-                "Close".to_string(),
+                "Cancel".to_string(),
                 false,
                 Box::new(move || {
                     form.clear_secret_inputs();
                     form.open.set(false);
                 }),
-            ),
+            )
+        } else {
+            d::btn_boxed(
+                "btn",
+                "← Back".to_string(),
+                false,
+                Box::new(move || form.step.set(0)),
+            )
+        };
+        let right = crate::components::dom::el2(
+            "flex wrap g-8",
             d::btn_busy_lbl(
                 "btn",
                 "Save",
@@ -2090,16 +2359,15 @@ fn render_indexer_modal(
                 Box::new(move || form.saving.get()),
                 Box::new(move || submit_indexer(app, form, presets.get_untracked(), true)),
             ),
-        ]
+        );
+        vec![crate::components::dom::el2(
+            "flex wrap g-8 w-full jc-sb ai-c",
+            left,
+            right,
+        )]
     });
 
-    d::modal_wide(
-        form.open,
-        "Native Indexer Configuration",
-        head_left,
-        body,
-        foot,
-    )
+    d::modal_wide(form.open, "Add Search Source", head_left, body, foot)
 }
 
 fn evaluate_scorer_lab(
@@ -2426,7 +2694,7 @@ pub fn indexers_workspace() -> AnyView {
                 "flex wrap",
                 d::btn_boxed(
                     "btn primary",
-                    "Add indexer".to_string(),
+                    "Add Search Source".to_string(),
                     false,
                     Box::new(move || form.open_add()),
                 ),
@@ -2531,7 +2799,7 @@ pub fn indexers_workspace() -> AnyView {
                     crate::components::dom::h3_s("card-title", "Connect your first indexer"),
                     crate::components::dom::p_s(
                         "workspace-description",
-                        "Choose Add indexer for a preset or a custom Torznab or Newznab feed.",
+                        "Choose Add Search Source for a preset or a custom Torznab or Newznab feed.",
                     ),
                     crate::components::dom::p_s(
                         "workspace-description",
@@ -2618,6 +2886,100 @@ pub fn indexers_workspace() -> AnyView {
             }
         })),
         crate::components::dom::el2("stack", grid, advanced),
-        render_indexer_modal(app, form, presets, preset_groups, secrets),
+        render_indexer_modal(app, form, presets, preset_groups, secrets, indexers),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn conditional_categories_only_visible_for_nab_kinds() {
+        assert!(is_nab_kind("torznab"));
+        assert!(is_nab_kind("newznab"));
+        assert!(is_nab_kind("TORZNAB"));
+        for native in [
+            "btn_json_rpc",
+            "ptp",
+            "unit3d",
+            "gazelle",
+            "hdbits",
+            "beyond_hd",
+            "file_list",
+            "avistaz",
+            "torrent_rss",
+            "nyaa",
+        ] {
+            assert!(!is_nab_kind(native), "{native} should tuck categories");
+        }
+    }
+
+    #[test]
+    fn preset_added_detection_matches_id_and_domain_only_for_specific_presets() {
+        let btn = json!({
+            "id": "btn",
+            "name": "BroadcasTheNet (BTN)",
+            "default_url": "https://api.broadcasthe.net"
+        });
+        let ptp = json!({
+            "id": "ptp",
+            "name": "PassThePopcorn (PTP)",
+            "default_url": "https://passthepopcorn.me"
+        });
+        let generic = json!({
+            "id": "torznab-generic",
+            "name": "Generic Torznab",
+            "default_url": "http://localhost:9696"
+        });
+        let existing = vec![
+            json!({"id": "btn-rpc", "preset_id": "btn", "url": "https://api.broadcasthe.net"}),
+            json!({"id": "ptp-1", "preset_id": "", "domain": "https://passthepopcorn.me/torrents.php"}),
+            json!({"id": "custom-1", "preset_id": "torznab-generic", "url": "http://localhost:9696"}),
+        ];
+        assert!(preset_is_added(&btn, &existing));
+        assert!(preset_is_added(&ptp, &existing));
+        assert!(!preset_is_added(&generic, &existing));
+        let hdb = json!({
+            "id": "hdbits",
+            "name": "HDBits",
+            "default_url": "https://hdbits.org/api/torrents"
+        });
+        assert!(!preset_is_added(&hdb, &existing));
+    }
+
+    #[test]
+    fn two_step_form_flow_transitions_cleanly() {
+        let form = IndexerForm::new();
+        form.open_add();
+        assert_eq!(form.step.get_untracked(), 0);
+        assert!(form.open.get_untracked());
+
+        let p = json!({
+            "id": "btn",
+            "name": "BroadcasTheNet (BTN)",
+            "kind": "btn_json_rpc",
+            "default_url": "https://api.broadcasthe.net",
+            "privacy": "private",
+            "default_categories": [5000]
+        });
+        form.apply_preset_and_advance(&p);
+        assert_eq!(form.step.get_untracked(), 1);
+        assert_eq!(form.preset_id.get_untracked(), "btn");
+        assert_eq!(form.kind.get_untracked(), "btn_json_rpc");
+
+        form.open_custom_source();
+        assert_eq!(form.step.get_untracked(), 1);
+        assert_eq!(form.preset_id.get_untracked(), "");
+        assert_eq!(form.kind.get_untracked(), "torznab");
+
+        form.open_edit(&json!({
+            "id": "ptp-1",
+            "name": "PTP",
+            "kind": "ptp",
+            "url": "https://passthepopcorn.me"
+        }));
+        assert_eq!(form.step.get_untracked(), 1);
+        assert_eq!(form.editing_id.get_untracked().as_deref(), Some("ptp-1"));
+    }
 }
