@@ -48,6 +48,7 @@ fn step(id: &str) -> Step {
         keep: format!("{id}-720"),
         name: format!("Example {id}"),
         fingerprint: "seen".into(),
+        same_resolution: false,
         bytes: 10,
         subtitles: 0,
     }
@@ -344,5 +345,70 @@ async fn cleanup_lists_every_match_with_its_reason_and_takes_no_shortcuts() -> R
             .await?;
         assert!(v["job"].is_null());
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn same_resolution_tv_pairs_pick_smaller_exclude_triples_and_bind_digest() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let mut cfg = MonarrConfig::default();
+    cfg.general.data_dir = tmp.path().to_owned();
+    cfg.general.db_path = Some(tmp.path().join("test.db"));
+    cfg.modules.media_tv = true;
+    cfg.modules.media_movies = false;
+    cfg.modules.bt_external = false;
+    let rt = MonarrRuntime::build_for_inspection(cfg).await?;
+    rt.db.with_conn(|c| c.execute_batch(r#"
+        INSERT INTO catalog_items(id,kind,title,root_path,created_at,updated_at) VALUES
+            ('tv','tv','Example','/tv','1','1');
+        INSERT INTO catalog_nodes(id,catalog_item_id,node_kind,index_number,secondary_index,title,created_at,updated_at) VALUES
+            ('ep1','tv','episode',1,1,'One','1','1'),
+            ('ep2','tv','episode',1,2,'Two','1','1'),
+            ('ep3','tv','episode',1,3,'Three','1','1');
+        INSERT INTO media_files(id,catalog_item_id,path,size_bytes,dev,ino,imported_at,quality_label) VALUES
+            ('b720','tv','/tv/1.bluray.720p.mkv',200,1,1,'2020-01-01','720p'),
+            ('s720','tv','/tv/1.web.720p.mkv',100,1,2,'2020-01-01','720p'),
+            ('b1080','tv','/tv/2.bluray.1080p.mkv',400,1,3,'2020-01-01','1080p'),
+            ('s1080','tv','/tv/2.web.1080p.mkv',250,1,4,'2020-01-01','1080p'),
+            ('t1','tv','/tv/3a.720p.mkv',300,1,5,'2020-01-01','720p'),
+            ('t2','tv','/tv/3b.720p.mkv',200,1,6,'2020-01-01','720p'),
+            ('t3','tv','/tv/3c.480p.mkv',100,1,7,'2020-01-01','480p');
+        INSERT INTO media_file_details(media_file_id,node_ids_json,languages_json,updated_at) VALUES
+            ('b720','["ep1"]','["English"]','1'),('s720','["ep1"]','["English"]','1'),
+            ('b1080','["ep2"]','["English"]','1'),('s1080','["ep2"]','["English"]','1'),
+            ('t1','["ep3"]','["English"]','1'),('t2','["ep3"]','["English"]','1'),
+            ('t3','["ep3"]','["English"]','1');
+    "#).map_err(db_err)).await?;
+
+    let v = rt.library_cleanup("A", None).await?;
+    let files = v["files"].as_array().unwrap();
+    assert_eq!(files.len(), 2);
+    let p720 = files.iter().find(|f| f["id"] == "b720").unwrap();
+    assert_eq!(p720["keep"]["id"], "s720");
+    assert_eq!(p720["match_kind"], "same_resolution");
+    let p1080 = files.iter().find(|f| f["id"] == "b1080").unwrap();
+    assert_eq!(p1080["keep"]["id"], "s1080");
+    assert_eq!(p1080["match_kind"], "same_resolution");
+    assert!(!files.iter().any(|f| matches!(
+        f["id"].as_str(),
+        Some("s720" | "s1080" | "t1" | "t2" | "t3")
+    )));
+
+    // Trying to review the smaller copy must be skipped.
+    let swap = rt
+        .library_cleanup("A", Some(json!({"action":"review","file_ids":["s720"]})))
+        .await?;
+    assert_eq!(swap["files"], 0);
+    assert_eq!(swap["skipped"][0]["id"], "s720");
+    assert_eq!(swap["skipped"][0]["reason"], "No longer in this list.");
+
+    // Digest must bind `same_resolution` so target and same-res plans cannot swap.
+    let policy = StoragePolicy::default();
+    let now = Utc::now();
+    let p_target = Plan(vec![(None, vec![step("b720")])]);
+    let mut s_same = step("b720");
+    s_same.same_resolution = true;
+    let p_same = Plan(vec![(None, vec![s_same])]);
+    assert_ne!(p_target.digest(&policy, now), p_same.digest(&policy, now));
     Ok(())
 }

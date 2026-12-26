@@ -2341,6 +2341,110 @@ pub(crate) async fn api_plex_scan(
     json_control_result(res)
 }
 
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct PlexMatchesQuery {
+    title: Option<String>,
+    year: Option<u16>,
+    agent: Option<String>,
+}
+
+pub(crate) async fn api_plex_item_matches(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    AxumPath(rating_key): AxumPath<String>,
+    Query(q): Query<PlexMatchesQuery>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    json_control_result(
+        st.control
+            .plex_item_matches(&rating_key, q.title.as_deref(), q.year, q.agent.as_deref())
+            .await,
+    )
+}
+
+pub(crate) async fn api_plex_item_match_apply(
+    State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
+    headers: HeaderMap,
+    AxumPath(rating_key): AxumPath<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let res = st.control.plex_item_match_apply(&rating_key, body).await;
+    if res.is_ok() {
+        cache.invalidate_library_and_wanted().await;
+    }
+    json_control_result(res)
+}
+
+pub(crate) async fn api_plex_item_refresh(
+    State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
+    headers: HeaderMap,
+    AxumPath(rating_key): AxumPath<String>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let res = st.control.plex_item_refresh(&rating_key).await;
+    if res.is_ok() {
+        cache.invalidate_plex_drift().await;
+    }
+    json_control_result(res)
+}
+
+pub(crate) async fn api_plex_drift_link(
+    State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let res = st.control.plex_drift_link(body).await;
+    if res.is_ok() {
+        cache.invalidate_library_and_wanted().await;
+    }
+    json_control_result(res)
+}
+
+pub(crate) async fn api_plex_drift_ignore(
+    State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let res = st.control.plex_drift_ignore(body).await;
+    if res.is_ok() {
+        cache.invalidate_plex_drift().await;
+    }
+    json_control_result(res)
+}
+
+pub(crate) async fn api_plex_section_empty_trash(
+    State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
+    headers: HeaderMap,
+    AxumPath(section_key): AxumPath<String>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let res = st.control.plex_section_empty_trash(&section_key).await;
+    if res.is_ok() {
+        cache.invalidate_plex_drift().await;
+    }
+    json_control_result(res)
+}
+
 pub(crate) async fn api_plex_test(
     State(st): State<WebAppState>,
     headers: HeaderMap,

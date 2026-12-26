@@ -46,6 +46,8 @@ def parse_args(argv):
                       help="Check transfer queue interactions and removal previews with mocked clients.")
     mode.add_argument("--screens", action="store_true",
                       help="Check the Library wall, the seeding rule and the Calendar with mocked data.")
+    mode.add_argument("--automation", action="store_true",
+                      help="Check Manage -> Automation HFE rebuild, CSP, responsive layout and workflows with mocked data.")
     args = parser.parse_args(argv)
     if not args.self_test and not args.binary:
         parser.error("--binary is required unless --self-test is specified")
@@ -339,7 +341,15 @@ def main(argv=None):
         for race in ("manual", "search"):
             run_catalog_ui_fixture(binary, assets_dir=assets_dir, race=race)
     else:
-        screen = "activity" if args.activity else "screens" if args.screens else None
+        screen = (
+            "activity"
+            if args.activity
+            else "screens"
+            if args.screens
+            else "automation"
+            if args.automation
+            else None
+        )
         run_catalog_ui_fixture(binary, assets_dir=assets_dir, screen=screen)
     return 0
 

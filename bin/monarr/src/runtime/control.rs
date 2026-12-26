@@ -2463,6 +2463,12 @@ impl ControlPlane for MonarrRuntime {
     }
 
     #[cfg(feature = "live-tv")]
+    async fn livetv_list_epg_channels(&self, query: Value) -> Result<Value> {
+        self.gate(ModuleId::LiveTv)?;
+        self.livetv.livetv_list_epg_channels(query).await
+    }
+
+    #[cfg(feature = "live-tv")]
     async fn livetv_epg_guide(&self, query: Value) -> Result<Value> {
         self.gate(ModuleId::LiveTv)?;
         self.livetv.livetv_epg_guide(query).await
@@ -4800,6 +4806,7 @@ impl ControlPlane for MonarrRuntime {
             "count": snap.active_sessions.len(),
             "transcode_count": snap.active_sessions.iter().filter(|s| s.is_transcode).count(),
             "defer_maintenance": self.plex.should_defer_maintenance(),
+            "defer_maintenance_during_streams": snap.defer_maintenance_during_streams,
             "completed_direct_play": self.plex.completed_direct_play(),
             "sessions": snap.active_sessions,
         }))
@@ -4860,6 +4867,128 @@ impl ControlPlane for MonarrRuntime {
             .map(ToOwned::to_owned);
         let entry = self.plex.scan_path_now(section_key, path, dry_run).await?;
         serde_json::to_value(entry).map_err(|e| MonarrError::Internal(e.to_string()))
+    }
+
+    #[cfg(feature = "plex")]
+    async fn plex_item_matches(
+        &self,
+        rating_key: &str,
+        title: Option<&str>,
+        year: Option<u16>,
+        agent: Option<&str>,
+    ) -> Result<Value> {
+        self.gate(ModuleId::Plex)?;
+        self.plex
+            .search_item_matches(rating_key, title, year, agent)
+            .await
+    }
+
+    #[cfg(feature = "plex")]
+    async fn plex_item_match_apply(&self, rating_key: &str, req: Value) -> Result<Value> {
+        self.gate(ModuleId::Plex)?;
+        self.ensure_mutations_allowed("plex_item_match_apply")
+            .await?;
+        let _guard = self.try_acquire_transition_read_gate("plex_item_match_apply")?;
+        let Some(obj) = req.as_object() else {
+            return Err(MonarrError::Parse("expected JSON object".into()));
+        };
+        let guid = obj
+            .get("guid")
+            .and_then(Value::as_str)
+            .ok_or_else(|| MonarrError::Parse("guid is required".into()))?;
+        let name = obj
+            .get("name")
+            .and_then(Value::as_str)
+            .ok_or_else(|| MonarrError::Parse("name is required".into()))?;
+        let year = match obj.get("year") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(
+                v.as_u64()
+                    .and_then(|y| u16::try_from(y).ok())
+                    .ok_or_else(|| MonarrError::Parse("invalid year".into()))?,
+            ),
+        };
+        let res = self
+            .plex
+            .apply_item_match(rating_key, guid, name, year)
+            .await?;
+        self.artwork_enrichment_cache.invalidate();
+        Ok(res)
+    }
+
+    #[cfg(feature = "plex")]
+    async fn plex_item_refresh(&self, rating_key: &str) -> Result<Value> {
+        self.gate(ModuleId::Plex)?;
+        self.ensure_mutations_allowed("plex_item_refresh").await?;
+        let _guard = self.try_acquire_transition_read_gate("plex_item_refresh")?;
+        self.plex.refresh_item_metadata(rating_key).await
+    }
+
+    #[cfg(feature = "plex")]
+    async fn plex_drift_link(&self, req: Value) -> Result<Value> {
+        self.gate(ModuleId::Plex)?;
+        self.ensure_mutations_allowed("plex_drift_link").await?;
+        let _guard = self.try_acquire_transition_read_gate("plex_drift_link")?;
+        let Some(obj) = req.as_object() else {
+            return Err(MonarrError::Parse("expected JSON object".into()));
+        };
+        let rating_key = obj
+            .get("rating_key")
+            .and_then(Value::as_str)
+            .ok_or_else(|| MonarrError::Parse("rating_key is required".into()))?;
+        let catalog_item_id = match obj.get("catalog_item_id") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => {
+                let t = s.trim();
+                (!t.is_empty()).then_some(t)
+            }
+            Some(_) => return Err(MonarrError::Parse("invalid catalog_item_id".into())),
+        };
+        let accept_local_agent = match obj.get("accept_local_agent") {
+            None | Some(Value::Null) => true,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => return Err(MonarrError::Parse("invalid accept_local_agent".into())),
+        };
+        let res = self
+            .plex
+            .set_drift_link(rating_key, catalog_item_id, accept_local_agent)
+            .await?;
+        self.artwork_enrichment_cache.invalidate();
+        Ok(res)
+    }
+
+    #[cfg(feature = "plex")]
+    async fn plex_drift_ignore(&self, req: Value) -> Result<Value> {
+        self.gate(ModuleId::Plex)?;
+        self.ensure_mutations_allowed("plex_drift_ignore").await?;
+        let _guard = self.try_acquire_transition_read_gate("plex_drift_ignore")?;
+        let Some(obj) = req.as_object() else {
+            return Err(MonarrError::Parse("expected JSON object".into()));
+        };
+        let key = obj
+            .get("key")
+            .and_then(Value::as_str)
+            .ok_or_else(|| MonarrError::Parse("key is required".into()))?;
+        let ignore = match obj.get("ignore") {
+            None | Some(Value::Null) => true,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => return Err(MonarrError::Parse("invalid ignore flag".into())),
+        };
+        let note = match obj.get("note") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(s.as_str()),
+            Some(_) => return Err(MonarrError::Parse("invalid note".into())),
+        };
+        self.plex.set_drift_ignore(key, ignore, note).await
+    }
+
+    #[cfg(feature = "plex")]
+    async fn plex_section_empty_trash(&self, section_key: &str) -> Result<Value> {
+        self.gate(ModuleId::Plex)?;
+        self.ensure_mutations_allowed("plex_section_empty_trash")
+            .await?;
+        let _guard = self.try_acquire_transition_read_gate("plex_section_empty_trash")?;
+        self.plex.empty_section_trash(section_key).await
     }
 
     #[cfg(feature = "plex")]
@@ -6268,7 +6397,13 @@ impl ControlPlane for MonarrRuntime {
             0,
         )
         .await?;
-        Ok(json!({ "count": jobs.len(), "jobs": jobs }))
+        let counts = monarr_postprocess::count_visible_postprocess_jobs(&self.db).await?;
+        Ok(json!({
+            "count": jobs.len(),
+            "total": counts.total,
+            "counts": counts,
+            "jobs": jobs,
+        }))
     }
 
     #[cfg(any(
@@ -6473,7 +6608,7 @@ impl ControlPlane for MonarrRuntime {
             Some(_) => {
                 return Err(MonarrError::Parse(format!(
                     "'idempotency_key' must be a non-empty string of at most {MAX_IDEMPOTENCY_KEY_BYTES} bytes"
-                )))
+                )));
             }
         };
         let user_id = req
@@ -7396,9 +7531,7 @@ impl ControlPlane for MonarrRuntime {
                         .cloned()
                         .ok_or_else(|| MonarrError::Parse("missing 'available' array".into()))?,
                 )
-                .map_err(|e| {
-                    MonarrError::Parse(format!("invalid 'available' candidates: {e}"))
-                })?;
+                .map_err(|e| MonarrError::Parse(format!("invalid 'available' candidates: {e}")))?;
                 let satisfied = request_is_satisfied_by_available(&target, &available);
                 let results: Vec<Value> = available
                     .iter()

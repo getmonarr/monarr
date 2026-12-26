@@ -1,17 +1,18 @@
-//! Find, sort and delete originals that a verified copy has replaced. The
-//! server reviews one exact list, then works through it without this page.
+//! Find, group, sort and delete off-target and same-resolution duplicate files.
+//! The server reviews one exact list, then works through it without this page.
 use super::storage::size;
 use crate::api::{
     arr_field, b_field, document_is_visible, fmt_bytes, s_field, spawn_req_res, ApiError,
 };
 use crate::components::dom::*;
 use crate::json_lite::{json, Value};
-use crate::state::{AppState, FetchSeq};
+use crate::state::{AppState, FetchSeq, LibraryTab, Route};
 use leptos::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 
 const ENDPOINT: &str = "/api/v1/library/cleanup";
 const PAGE_SIZE: usize = 50;
+const SHOW_PAGE_SIZE: usize = 25;
 
 #[derive(Clone, Copy)]
 struct Cleanup {
@@ -20,9 +21,15 @@ struct Cleanup {
     job: RwSignal<Value>,
     error: RwSignal<String>,
     show: RwSignal<String>,
+    pair_filter: RwSignal<String>,
     search: RwSignal<String>,
     sort: RwSignal<String>,
+    group_view: RwSignal<String>,
     offset: RwSignal<usize>,
+    open_shows: RwSignal<BTreeSet<String>>,
+    closed_single: RwSignal<BTreeSet<String>>,
+    show_pages: RwSignal<BTreeMap<String, usize>>,
+    handed_off: RwSignal<bool>,
     selected: RwSignal<BTreeSet<String>>,
     /// The reviewed plan, or null while the server prepares one.
     plan: RwSignal<Value>,
@@ -36,18 +43,63 @@ struct Cleanup {
 }
 
 fn files(count: usize) -> String {
-    format!("{count} {}", if count == 1 { "file" } else { "files" })
+    crate::api::sbuf!(count, if count == 1 { " file" } else { " files" })
 }
 
 fn subtitles(count: usize) -> String {
-    format!(
-        "{count} subtitle {}",
-        if count == 1 { "file" } else { "files" }
+    crate::api::sbuf!(
+        count,
+        if count == 1 {
+            " subtitle file"
+        } else {
+            " subtitle files"
+        }
     )
 }
 
 fn number(row: &Value, key: &str) -> usize {
     row[key].as_u64().unwrap_or_default() as usize
+}
+
+fn is_same_res(row: &Value) -> bool {
+    s_field(row, &["match_kind"]) == "same_resolution"
+}
+
+fn pair_key(row: &Value) -> String {
+    let orig = s_field(row, &["resolution"]);
+    let keep = s_field(&row["keep"], &["resolution"]);
+    if is_same_res(row) {
+        crate::api::sbuf!(orig, "+", keep)
+    } else {
+        crate::api::sbuf!(orig, "→", keep)
+    }
+}
+
+fn pair_label(key: &str) -> String {
+    if let Some((a, b)) = key.split_once('→') {
+        crate::api::sbuf!(a, " → ", b)
+    } else if let Some((a, b)) = key.split_once('+') {
+        crate::api::sbuf!(a, " + ", b)
+    } else {
+        key.to_string()
+    }
+}
+
+fn pair_counts(rows: &[Value]) -> Vec<(String, usize, usize)> {
+    let mut map = BTreeMap::<String, (usize, usize)>::new();
+    for r in rows {
+        let entry = map.entry(pair_key(r)).or_default();
+        entry.0 += 1;
+        if b_field(r, &["ready"]) {
+            entry.1 += 1;
+        }
+    }
+    let mut out: Vec<_> = map
+        .into_iter()
+        .map(|(key, (total, ready))| (key, total, ready))
+        .collect();
+    out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    out
 }
 
 fn name(row: &Value) -> String {
@@ -59,17 +111,51 @@ fn name(row: &Value) -> String {
         .join(" · ")
 }
 
-fn total(rows: &[&Value]) -> String {
-    fmt_bytes(rows.iter().fold(0u64, |sum, r| {
+fn total_bytes(rows: &[&Value]) -> u64 {
+    rows.iter().fold(0u64, |sum, r| {
         sum.saturating_add(r["bytes"].as_u64().unwrap_or_default())
-    }))
+    })
+}
+
+fn total(rows: &[&Value]) -> String {
+    fmt_bytes(total_bytes(rows))
 }
 
 fn active(job: &Value) -> bool {
     ["running", "waiting", "stopping"].contains(&s_field(job, &["state"]))
 }
 
-fn listed<'a>(rows: &'a [Value], show: &str, search: &str, sort: &str) -> Vec<&'a Value> {
+fn show_pick_aria_label(incognito: bool, title: &str, ready_count: usize) -> String {
+    let what = crate::api::sbuf!(
+        ready_count,
+        if ready_count == 1 {
+            " ready file"
+        } else {
+            " ready files"
+        }
+    );
+    if incognito {
+        crate::api::fmt_wrap("Select ", &what, " in this show")
+    } else {
+        crate::api::sbuf!("Select ", what, " in ", title)
+    }
+}
+
+fn episode_pick_aria_label(incognito: bool, title: &str) -> String {
+    if incognito {
+        "Select duplicate file for deletion".to_string()
+    } else {
+        crate::api::fmt_wrap("Select ", title, " for deletion")
+    }
+}
+
+fn listed<'a>(
+    rows: &'a [Value],
+    show: &str,
+    pair: &str,
+    search: &str,
+    sort: &str,
+) -> Vec<&'a Value> {
     let mut rows: Vec<_> = rows
         .iter()
         .filter(|r| match show {
@@ -77,6 +163,7 @@ fn listed<'a>(rows: &'a [Value], show: &str, search: &str, sort: &str) -> Vec<&'
             "held" => !b_field(r, &["ready"]),
             _ => true,
         })
+        .filter(|r| pair.is_empty() || pair_key(r) == pair)
         .filter(|r| {
             search.is_empty()
                 || name(r).to_lowercase().contains(search)
@@ -91,6 +178,97 @@ fn listed<'a>(rows: &'a [Value], show: &str, search: &str, sort: &str) -> Vec<&'
         _ => rows.sort_by_cached_key(|r| (largest("bytes", r), title(r))),
     }
     rows
+}
+
+struct ShowGroup<'a> {
+    key: String,
+    title: String,
+    rows: Vec<&'a Value>,
+    ready_ids: Vec<String>,
+    ready_bytes: u64,
+    total_bytes: u64,
+    held_count: usize,
+    max_age: u64,
+    pairs: Vec<(String, usize)>,
+}
+
+fn grouped_shows<'a>(rows: &[&'a Value], sort: &str) -> Vec<ShowGroup<'a>> {
+    let mut map = BTreeMap::<String, (String, Vec<&'a Value>)>::new();
+    for &row in rows {
+        let item_id = s_field(row, &["item_id"]);
+        let title = s_field(row, &["title"]);
+        let title = if title.is_empty() { "Unknown" } else { title };
+        let key = if item_id.is_empty() {
+            title.to_string()
+        } else {
+            item_id.to_string()
+        };
+        map.entry(key)
+            .or_insert_with(|| (title.to_string(), Vec::new()))
+            .1
+            .push(row);
+    }
+    let mut groups: Vec<_> = map
+        .into_iter()
+        .map(|(key, (title, group_rows))| {
+            let mut ready_ids = Vec::new();
+            let mut ready_bytes = 0u64;
+            let mut total_bytes = 0u64;
+            let mut held_count = 0usize;
+            let mut max_age = 0u64;
+            let mut pair_map = BTreeMap::<String, usize>::new();
+            for &r in &group_rows {
+                let bytes = r["bytes"].as_u64().unwrap_or_default();
+                total_bytes = total_bytes.saturating_add(bytes);
+                max_age = max_age.max(r["age_days"].as_u64().unwrap_or_default());
+                *pair_map.entry(pair_key(r)).or_default() += 1;
+                if b_field(r, &["ready"]) {
+                    ready_ids.push(s_field(r, &["id"]).to_string());
+                    ready_bytes = ready_bytes.saturating_add(bytes);
+                } else {
+                    held_count += 1;
+                }
+            }
+            let mut pairs: Vec<_> = pair_map.into_iter().collect();
+            pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            ShowGroup {
+                key,
+                title,
+                rows: group_rows,
+                ready_ids,
+                ready_bytes,
+                total_bytes,
+                held_count,
+                max_age,
+                pairs,
+            }
+        })
+        .collect();
+    match sort {
+        "title" => groups.sort_by_cached_key(|g| (g.title.to_lowercase(), g.key.clone())),
+        "count" => groups.sort_by_cached_key(|g| {
+            (
+                std::cmp::Reverse(g.rows.len()),
+                std::cmp::Reverse(g.total_bytes),
+                g.title.to_lowercase(),
+            )
+        }),
+        "age" => groups.sort_by_cached_key(|g| {
+            (
+                std::cmp::Reverse(g.max_age),
+                std::cmp::Reverse(g.total_bytes),
+                g.title.to_lowercase(),
+            )
+        }),
+        _ => groups.sort_by_cached_key(|g| {
+            (
+                std::cmp::Reverse(g.ready_bytes),
+                std::cmp::Reverse(g.total_bytes),
+                g.title.to_lowercase(),
+            )
+        }),
+    }
+    groups
 }
 
 /// Most common reason first.
@@ -114,9 +292,10 @@ fn reason_list(rows: &[&Value]) -> AnyView {
         reasons(rows)
             .into_iter()
             .map(|(reason, n)| {
-                el(
+                crate::components::dom::el2(
                     "",
-                    vec![strong_t(files(n)), span_t("sensitive-text", reason)],
+                    strong_t(files(n)),
+                    span_t("sensitive-text", reason),
                 )
             })
             .collect(),
@@ -125,30 +304,57 @@ fn reason_list(rows: &[&Value]) -> AnyView {
 
 fn job_line(job: &Value) -> String {
     let (deleted, count) = (number(job, "deleted"), number(job, "files"));
-    let done = format!(
-        "{deleted} of {} deleted · {}",
+    let done = crate::api::sbuf!(
+        deleted,
+        " of ",
         files(count),
+        " deleted · ",
         size(job, "freed_bytes")
     );
     match s_field(job, &["state"]) {
-        "waiting" => format!("Paused while something is playing · {done}"),
-        "stopping" => format!("Stopping after this file · {done}"),
-        "stopped" => format!("Stopped · {done}"),
-        "done" => format!("Finished · {done}"),
-        _ => format!("Deleting · {done}"),
+        "waiting" => crate::api::fmt_pre("Paused while something is playing · ", &done),
+        "stopping" => crate::api::fmt_pre("Stopping after this file · ", &done),
+        "stopped" => crate::api::fmt_pre("Stopped · ", &done),
+        "done" => crate::api::fmt_pre("Finished · ", &done),
+        _ => crate::api::fmt_pre("Deleting · ", &done),
     }
 }
 
+pub(in crate::views) fn workspace(app: AppState) -> AnyView {
+    crate::components::dom::el2(
+        "page-wrap library-storage library-duplicates",
+        crate::components::dom::el2(
+            "workspace-heading",
+            h2_cls("workspace-title", vec![text("Duplicates & cleanup")]),
+            btn("btn", "Storage & seeding rules", move || {
+                app.navigate(Route::Library(LibraryTab::Storage))
+            }),
+        ),
+        panel(app),
+    )
+}
+
 pub(super) fn panel(app: AppState) -> AnyView {
+    let seed_search = app.duplicates_search.get_untracked().trim().to_string();
+    let has_handoff = !seed_search.is_empty();
+    if has_handoff {
+        app.duplicates_search.set(String::new());
+    }
     let this = Cleanup {
         app,
         report: sig_null(),
         job: sig_null(),
         error: sig_str(""),
         show: sig_str("ready"),
-        search: sig_str(""),
+        pair_filter: sig_str(""),
+        search: sig_str(&seed_search),
         sort: sig_str(""),
+        group_view: sig_str("shows"),
         offset: RwSignal::new(0),
+        open_shows: RwSignal::new(BTreeSet::new()),
+        closed_single: RwSignal::new(BTreeSet::new()),
+        show_pages: RwSignal::new(BTreeMap::new()),
+        handed_off: sig_bool(has_handoff),
         selected: RwSignal::new(BTreeSet::new()),
         plan: sig_null(),
         note: sig_str(""),
@@ -165,9 +371,12 @@ pub(super) fn panel(app: AppState) -> AnyView {
     });
     Effect::new(move |_| {
         this.show.track();
+        this.pair_filter.track();
         this.search.track();
         this.sort.track();
+        this.group_view.track();
         this.offset.set(0);
+        this.show_pages.update(BTreeMap::clear);
     });
     if let Ok(timer) = set_interval_with_handle(
         move || {
@@ -179,36 +388,34 @@ pub(super) fn panel(app: AppState) -> AnyView {
     ) {
         on_cleanup(move || timer.clear());
     }
-    el(
+    crate::components::dom::el3(
         "card cleanup-panel",
-        vec![
-            dyn_v(move || this.progress()),
-            dyn_v(move || {
-                if !this.error.get().is_empty() {
-                    return el_role(
-                        "banner danger",
-                        "alert",
-                        String::new(),
-                        false,
-                        vec![
-                            span_t("sensitive-text", this.error.get()),
-                            btn("btn", "Retry", move || this.load()),
-                        ],
-                    );
-                }
-                if this.report.with(Value::is_null) {
-                    return el_role(
-                        "",
-                        "status",
-                        String::new(),
-                        false,
-                        vec![text("Looking for files with a verified smaller copy…")],
-                    );
-                }
-                this.report.with_untracked(|v| this.finder(v))
-            }),
-            this.review_dialog(),
-        ],
+        dyn_v(move || this.progress()),
+        dyn_v(move || {
+            if !this.error.get().is_empty() {
+                return el_role(
+                    "banner danger",
+                    "alert",
+                    String::new(),
+                    false,
+                    vec![
+                        span_t("sensitive-text", this.error.get()),
+                        btn("btn", "Retry", move || this.load()),
+                    ],
+                );
+            }
+            if this.report.with(Value::is_null) {
+                return el_role(
+                    "",
+                    "status",
+                    String::new(),
+                    false,
+                    vec![text("Scanning duplicate files across your library…")],
+                );
+            }
+            this.report.with_untracked(|v| this.finder(v))
+        }),
+        this.review_dialog(),
     )
 }
 
@@ -226,13 +433,28 @@ impl Cleanup {
                 }
                 match result {
                     Ok(v) if v["files"].is_array() => {
-                        let ready: BTreeSet<_> = arr_field(&v, &["files"])
+                        let all = arr_field(&v, &["files"]);
+                        let ready: BTreeSet<_> = all
                             .iter()
                             .filter(|f| b_field(f, &["ready"]))
                             .map(|f| s_field(f, &["id"]).to_string())
                             .collect();
                         self.selected.update(|s| s.retain(|id| ready.contains(id)));
-                        if ready.is_empty() && self.report.with_untracked(Value::is_null) {
+                        let current_pair = self.pair_filter.get_untracked();
+                        if !current_pair.is_empty()
+                            && !all.iter().any(|r| pair_key(r) == current_pair)
+                        {
+                            self.pair_filter.set(String::new());
+                        }
+                        if self.handed_off.get_untracked() {
+                            self.handed_off.set(false);
+                            let q = self.search.get_untracked().trim().to_lowercase();
+                            let matching = listed(all, "all", "", &q, "");
+                            let matching_ready = matching.iter().any(|r| b_field(r, &["ready"]));
+                            if !matching.is_empty() && !matching_ready {
+                                self.show.set("all".into());
+                            }
+                        } else if ready.is_empty() && self.report.with_untracked(Value::is_null) {
                             self.show.set("held".into());
                         }
                         self.job.set(v["job"].clone());
@@ -240,7 +462,7 @@ impl Cleanup {
                     }
                     Ok(_) => self
                         .error
-                        .set("The list of matched files is incomplete.".into()),
+                        .set("The list of duplicate files is incomplete.".into()),
                     Err(e) => self.error.set(e.message),
                 }
             }),
@@ -272,27 +494,25 @@ impl Cleanup {
             let running = active(job);
             let settled = number(job, "deleted") + number(job, "kept");
             let count = number(job, "files");
-            let mut body = vec![el(
+            let mut body = vec![crate::components::dom::el2(
                 "workspace-heading",
-                vec![
-                    el_role(
-                        "",
-                        "status",
-                        String::new(),
-                        false,
-                        vec![strong_t(job_line(job))],
-                    ),
-                    if running {
-                        btn_dis(
-                            "btn",
-                            "Stop after this file".into(),
-                            s_field(job, &["state"]) == "stopping",
-                            move || self.post_job("stop"),
-                        )
-                    } else {
-                        empty()
-                    },
-                ],
+                el_role(
+                    "",
+                    "status",
+                    String::new(),
+                    false,
+                    vec![strong_t(job_line(job))],
+                ),
+                if running {
+                    btn_dis(
+                        "btn",
+                        "Stop after this file".into(),
+                        s_field(job, &["state"]) == "stopping",
+                        move || self.post_job("stop"),
+                    )
+                } else {
+                    empty()
+                },
             )];
             if running {
                 body.push(progress_bar(
@@ -306,12 +526,16 @@ impl Cleanup {
                 if !current.is_empty() {
                     body.push(div_t(
                         "field-hint sensitive-text",
-                        format!("Checking {current}. Large files take a few minutes."),
+                        crate::api::fmt_wrap(
+                            "Checking ",
+                            current,
+                            ". Large files take a few minutes.",
+                        ),
                     ));
                 }
-                body.push(div_t(
+                body.push(crate::components::dom::div_s(
                     "field-hint",
-                    "You can leave this page. The server keeps going.".into(),
+                    "You can leave this page. The server keeps going.",
                 ));
             }
             let problems = arr_field(job, &["problems"]);
@@ -321,7 +545,7 @@ impl Cleanup {
                     "cleanup-details",
                     "",
                     text_s(if kept > 0 {
-                        format!("{} kept. See why", files(kept))
+                        crate::api::fmt_suf(&files(kept), " kept. See why")
                     } else {
                         "Why it stopped".into()
                     }),
@@ -330,42 +554,131 @@ impl Cleanup {
                         .map(|p| {
                             div_t(
                                 "field-hint sensitive-text",
-                                format!("{} {}", s_field(p, &["name"]), s_field(p, &["reason"]))
-                                    .trim()
-                                    .to_string(),
+                                crate::api::sbuf!(
+                                    s_field(p, &["name"]),
+                                    " ",
+                                    s_field(p, &["reason"])
+                                )
+                                .trim()
+                                .to_string(),
                             )
                         })
                         .collect(),
                 ));
             }
-            el(
+            crate::components::dom::el1(
                 if running {
                     "banner info cleanup-job"
                 } else {
                     "banner cleanup-job"
                 },
-                vec![el("stack", body)],
+                el("stack", body),
             )
         })
+    }
+
+    fn summary_strip(self, all: &[Value], px: u64) -> AnyView {
+        let ready: Vec<_> = all.iter().filter(|r| b_field(r, &["ready"])).collect();
+        let held: Vec<_> = all.iter().filter(|r| !b_field(r, &["ready"])).collect();
+        let target_total = all.iter().filter(|r| !is_same_res(r)).count();
+        let target_ready = ready.iter().filter(|r| !is_same_res(r)).count();
+        let same_total = all.len() - target_total;
+        let same_ready = ready.len() - target_ready;
+        crate::components::dom::el4(
+            "storage-totals",
+            crate::components::dom::el2(
+                "",
+                text("Can be deleted"),
+                strong_t(crate::api::sbuf!(files(ready.len()), " · ", total(&ready))),
+            ),
+            crate::components::dom::el2(
+                "",
+                text_s(crate::api::fmt_wrap("Higher-res → ", &px, "p")),
+                strong_t(crate::api::sbuf!(
+                    target_ready,
+                    " ready / ",
+                    target_total,
+                    " total"
+                )),
+            ),
+            crate::components::dom::el2(
+                "",
+                text("Same-res (keep smaller)"),
+                strong_t(crate::api::sbuf!(
+                    same_ready,
+                    " ready / ",
+                    same_total,
+                    " total"
+                )),
+            ),
+            crate::components::dom::el2(
+                "",
+                text("Kept for now"),
+                strong_t(crate::api::sbuf!(files(held.len()), " · ", total(&held))),
+            ),
+        )
+    }
+
+    fn pair_chips(self, all: &[Value]) -> AnyView {
+        let pairs = pair_counts(all);
+        if pairs.is_empty() {
+            return empty();
+        }
+        let all_count = all.len();
+        let mut chips = vec![btn_pressed_dyn(
+            "chip",
+            "chip active",
+            Box::new(move || self.pair_filter.get().is_empty()),
+            crate::api::fmt_wrap("All pairs (", &all_count, ")"),
+            Box::new(move || self.pair_filter.set(String::new())),
+        )];
+        for (key, total_n, ready_n) in pairs {
+            let k_cmp = key.clone();
+            let k_set = key.clone();
+            let label = if ready_n > 0 {
+                crate::api::sbuf!(pair_label(&key), " (", ready_n, "/", total_n, " ready)")
+            } else {
+                crate::api::sbuf!(pair_label(&key), " (", total_n, ")")
+            };
+            chips.push(btn_pressed_dyn(
+                "chip",
+                "chip active",
+                Box::new(move || self.pair_filter.get() == k_cmp),
+                label,
+                Box::new(move || self.pair_filter.set(k_set.clone())),
+            ));
+        }
+        el_role(
+            "cleanup-pairs chip-bar",
+            "group",
+            "Filter by resolution pair".into(),
+            false,
+            chips,
+        )
     }
 
     fn finder(self, data: &Value) -> AnyView {
         let px = data["target_resolution"].as_u64().unwrap_or(720);
         let all = arr_field(data, &["files"]);
-        let ready = listed(all, "ready", "", "");
-        let held = all.len() - ready.len();
         let hold = s_field(data, &["hold"]).to_string();
         let mut head = vec![
-            h3_t("", format!("Files replaced by a verified {px}p copy")),
+            h3_t(
+                "",
+                crate::api::fmt_wrap("Duplicate cleanup · ", &px, "p target"),
+            ),
             p_t(
                 "field-hint",
                 if all.is_empty() {
-                    format!("No larger file has a {px}p copy of the same episode yet.")
+                    crate::api::fmt_wrap(
+                        "No higher-resolution files with a ",
+                        &px,
+                        "p copy or exact same-resolution TV duplicate pairs remain.",
+                    )
                 } else {
-                    format!(
-                        "{} can be deleted · {} · {held} kept for now",
-                        files(ready.len()),
-                        total(&ready)
+                    crate::api::fmt_wrap(
+                        "Higher-resolution copies keep your ",
+                        &px,
+                        "p version. Same-resolution TV duplicates always keep the smaller file.",
                     )
                 },
             ),
@@ -376,47 +689,69 @@ impl Cleanup {
         if all.is_empty() {
             return el("stack", head);
         }
-        let (show, search, sort, offset) = (self.show, self.search, self.sort, self.offset);
-        head.push(el(
+        head.push(self.summary_strip(all, px));
+        head.push(self.pair_chips(all));
+        let (show, search, sort, group_view) = (self.show, self.search, self.sort, self.group_view);
+        head.push(crate::components::dom::el4(
             "library-filters",
-            vec![
-                input_aria(
-                    "search",
-                    "sensitive-text",
-                    "Title, episode or path",
-                    "Search replaced files",
-                    search,
-                    None,
-                ),
-                select_static(
-                    "",
-                    "Show",
-                    show,
-                    &[
-                        ("ready", "Can be deleted"),
-                        ("held", "Kept for now"),
-                        ("all", "All matches"),
-                    ],
-                ),
-                select_static(
-                    "",
-                    "Sort replaced files",
-                    sort,
-                    &[
-                        ("", "Largest first"),
-                        ("title", "Title A–Z"),
-                        ("age", "Oldest first"),
-                    ],
-                ),
-            ],
+            input_aria(
+                "search",
+                "sensitive-text",
+                "Title, episode or path",
+                "Search duplicate files",
+                search,
+                None,
+            ),
+            select_static(
+                "",
+                "Show",
+                show,
+                &[
+                    ("ready", "Can be deleted"),
+                    ("held", "Kept for now"),
+                    ("all", "All matches"),
+                ],
+            ),
+            select_static(
+                "",
+                "Sort duplicates",
+                sort,
+                &[
+                    ("", "Largest first"),
+                    ("count", "Most files"),
+                    ("title", "Title A–Z"),
+                    ("age", "Oldest first"),
+                ],
+            ),
+            segmented_cb(
+                vec![("shows", "By show"), ("flat", "Flat list")],
+                group_view,
+                move |mode| group_view.set(mode.to_string()),
+            ),
         ));
         head.push(dyn_v(move || {
-            let (filter, query, order) =
-                (show.get(), search.get().trim().to_lowercase(), sort.get());
+            let (filter, pair, query, order, mode) = (
+                show.get(),
+                self.pair_filter.get(),
+                search.get().trim().to_lowercase(),
+                sort.get(),
+                group_view.get(),
+            );
             self.report.with(|data| {
-                let rows = listed(arr_field(data, &["files"]), &filter, &query, &order);
+                let rows = listed(arr_field(data, &["files"]), &filter, &pair, &query, &order);
                 if rows.is_empty() {
-                    return div_t("field-hint", "No files match these filters.".into());
+                    return crate::components::dom::el2(
+                        "flex wrap",
+                        crate::components::dom::span_s(
+                            "field-hint",
+                            "No files match these filters.",
+                        ),
+                        btn("btn sm", "Reset filters", move || {
+                            self.show.set("all".into());
+                            self.pair_filter.set(String::new());
+                            self.search.set(String::new());
+                        }),
+                    );
                 }
                 let ids: BTreeSet<_> = rows
                     .iter()
@@ -430,29 +765,32 @@ impl Cleanup {
                 if filter == "held" {
                     body.push(reason_list(&rows));
                 }
-                let count = rows.len();
-                let start = offset.get().min((count - 1) / PAGE_SIZE * PAGE_SIZE);
-                let end = (start + PAGE_SIZE).min(count);
                 let torrents = arr_field(data, &["torrents"]);
-                body.extend(rows[start..end].iter().map(|r| self.row(r, torrents)));
-                if count > PAGE_SIZE {
-                    body.push(el(
-                        "workspace-heading",
-                        vec![
-                            span_t("field-hint", format!("{}–{end} of {count}", start + 1)),
-                            el(
-                                "flex",
-                                vec![
-                                    btn_dis("btn", "Previous".into(), start == 0, move || {
-                                        offset.set(start.saturating_sub(PAGE_SIZE))
-                                    }),
-                                    btn_dis("btn", "Next".into(), end == count, move || {
-                                        offset.set(end)
-                                    }),
-                                ],
-                            ),
-                        ],
-                    ));
+                if mode == "shows" {
+                    let groups = grouped_shows(&rows, &order);
+                    let single = groups.len() == 1;
+                    let count = groups.len();
+                    let start = self
+                        .offset
+                        .get()
+                        .min((count - 1) / SHOW_PAGE_SIZE * SHOW_PAGE_SIZE);
+                    let end = (start + SHOW_PAGE_SIZE).min(count);
+                    body.extend(
+                        groups[start..end]
+                            .iter()
+                            .map(|g| self.show_card(g, torrents, single)),
+                    );
+                    if count > SHOW_PAGE_SIZE {
+                        body.push(self.pager(start, end, count, SHOW_PAGE_SIZE, "shows"));
+                    }
+                } else {
+                    let count = rows.len();
+                    let start = self.offset.get().min((count - 1) / PAGE_SIZE * PAGE_SIZE);
+                    let end = (start + PAGE_SIZE).min(count);
+                    body.extend(rows[start..end].iter().map(|r| self.row(r, torrents)));
+                    if count > PAGE_SIZE {
+                        body.push(self.pager(start, end, count, PAGE_SIZE, "files"));
+                    }
                 }
                 el("stack", body)
             })
@@ -460,63 +798,290 @@ impl Cleanup {
         el("stack", head)
     }
 
+    fn pager(
+        self,
+        start: usize,
+        end: usize,
+        count: usize,
+        step: usize,
+        unit: &'static str,
+    ) -> AnyView {
+        crate::components::dom::el2(
+            "workspace-heading",
+            span_t(
+                "field-hint",
+                crate::api::sbuf!(start + 1, "–", end, " of ", count, " ", unit),
+            ),
+            crate::components::dom::el2(
+                "flex",
+                btn_dis("btn", "Previous".into(), start == 0, move || {
+                    self.offset.set(start.saturating_sub(step))
+                }),
+                btn_dis("btn", "Next".into(), end == count, move || {
+                    self.offset.set(end)
+                }),
+            ),
+        )
+    }
+
     fn selection_bar(self, shown: BTreeSet<String>) -> AnyView {
         let count = shown.len();
-        el(
+        crate::components::dom::el2(
             "workspace-heading cleanup-bar",
-            vec![
-                el(
-                    "flex wrap",
-                    vec![
-                        btn_s("btn", format!("Select all {count}"), move || {
-                            self.selected.update(|s| s.extend(shown.iter().cloned()))
-                        }),
-                        btn_dis_fn(
-                            "btn",
-                            "Clear",
-                            Box::new(move || self.selected.with(BTreeSet::is_empty)),
-                            "",
-                            Box::new(move || self.selected.update(BTreeSet::clear)),
-                        ),
-                    ],
+            crate::components::dom::el2(
+                "flex wrap",
+                btn_s(
+                    "btn",
+                    crate::api::fmt_pre("Select all ", &count),
+                    move || self.selected.update(|s| s.extend(shown.iter().cloned())),
                 ),
-                el(
-                    "flex wrap",
-                    vec![
-                        view! {
-                            <span role="status">{move || self.selected.with(|s| {
+                btn_dis_fn(
+                    "btn",
+                    "Clear",
+                    Box::new(move || self.selected.with(BTreeSet::is_empty)),
+                    "",
+                    Box::new(move || self.selected.update(BTreeSet::clear)),
+                ),
+            ),
+            crate::components::dom::el2(
+                "flex wrap",
+                el_role(
+                    "",
+                    "status",
+                    String::new(),
+                    false,
+                    vec![span_dyn(
+                        "",
+                        Box::new(move || {
+                            self.selected.with(|s| {
                                 self.report.with(|v| {
-                                    let rows: Vec<_> = arr_field(v, &["files"]).iter()
-                                        .filter(|r| s.contains(s_field(r, &["id"]))).collect();
-                                    format!("{} selected · {}", rows.len(), total(&rows))
+                                    let rows: Vec<_> = arr_field(v, &["files"])
+                                        .iter()
+                                        .filter(|r| s.contains(s_field(r, &["id"])))
+                                        .collect();
+                                    crate::api::sbuf!(rows.len(), " selected · ", total(&rows))
                                 })
-                            })}</span>
-                        }
-                        .into_any(),
-                        btn_dis_fn(
-                            "btn danger",
-                            "Review deletion",
-                            Box::new(move || {
-                                self.selected.with(BTreeSet::is_empty) || self.job.with(active)
-                            }),
-                            "",
-                            Box::new(move || self.open()),
-                        ),
-                    ],
+                            })
+                        }),
+                    )],
                 ),
-            ],
+                btn_dis_fn(
+                    "btn danger",
+                    "Review deletion",
+                    Box::new(move || {
+                        self.selected.with(BTreeSet::is_empty) || self.job.with(active)
+                    }),
+                    "",
+                    Box::new(move || self.open()),
+                ),
+            ),
+        )
+    }
+
+    fn show_card(self, group: &ShowGroup<'_>, torrents: &[Value], single: bool) -> AnyView {
+        let show_key = group.key.clone();
+        let key_toggle = show_key.clone();
+        let key_open = show_key.clone();
+        let key_body = show_key.clone();
+        let key_page = show_key.clone();
+        let ready_ids = group.ready_ids.clone();
+        let ready_count = ready_ids.len();
+        let has_ready = ready_count > 0;
+        let all_ids_chk = ready_ids.clone();
+        let all_ids_ind = ready_ids.clone();
+        let all_ids_set = ready_ids.clone();
+        let all_ids_btn = ready_ids.clone();
+        let all_ids_clr = ready_ids.clone();
+        let title_aria = group.title.clone();
+        let app = self.app;
+
+        let is_open = move || {
+            if single {
+                !self.closed_single.with(|s| s.contains(&key_open))
+            } else {
+                self.open_shows.with(|s| s.contains(&key_open))
+            }
+        };
+        let toggle_open = move || {
+            if single {
+                self.closed_single.update(|s| {
+                    if !s.insert(key_toggle.clone()) {
+                        s.remove(&key_toggle);
+                    }
+                });
+            } else {
+                self.open_shows.update(|s| {
+                    if !s.insert(key_toggle.clone()) {
+                        s.remove(&key_toggle);
+                    }
+                });
+            }
+        };
+
+        let checkbox = if has_ready {
+            view! {
+                <label class="cleanup-show-check">
+                    <input type="checkbox"
+                        aria-label=move || show_pick_aria_label(app.incognito.get(), &title_aria, ready_count)
+                        prop:checked=move || self.selected.with(|s| all_ids_chk.iter().all(|id| s.contains(id)))
+                        prop:indeterminate=move || self.selected.with(|s| {
+                            let hit = all_ids_ind.iter().filter(|id| s.contains(*id)).count();
+                            hit > 0 && hit < all_ids_ind.len()
+                        })
+                        on:change=move |ev| {
+                            let on = event_target_checked(&ev);
+                            self.selected.update(|s| {
+                                if on {
+                                    s.extend(all_ids_set.iter().cloned());
+                                } else {
+                                    for id in &all_ids_set {
+                                        s.remove(id);
+                                    }
+                                }
+                            });
+                        } />
+                </label>
+            }
+            .into_any()
+        } else {
+            empty()
+        };
+
+        let mut pair_badges: Vec<AnyView> = group
+            .pairs
+            .iter()
+            .map(|(k, n)| span_t("badge", crate::api::sbuf!(pair_label(k), " (", n, ")")))
+            .collect();
+        if has_ready {
+            pair_badges.push(span_t(
+                "badge ok",
+                crate::api::sbuf!(ready_count, " ready · ", fmt_bytes(group.ready_bytes)),
+            ));
+        }
+        if group.held_count > 0 {
+            pair_badges.push(span_t(
+                "badge warn",
+                crate::api::fmt_suf(&group.held_count, " kept"),
+            ));
+        }
+
+        let head = crate::components::dom::el2(
+            "cleanup-show-head",
+            checkbox,
+            btn_expanded_kids(
+                "cleanup-show-toggle",
+                Box::new(is_open.clone()),
+                Box::new(toggle_open),
+                vec![
+                    strong_cls("sensitive-text", group.title.clone()),
+                    span_kids("cleanup-show-meta flex wrap", pair_badges),
+                ],
+            ),
+        );
+
+        let ep_rows: Vec<Value> = group.rows.iter().map(|&r| r.clone()).collect();
+        let torrents_owned = torrents.to_vec();
+        let body = show_if(is_open, move || {
+            let mut inner = vec![];
+            if has_ready {
+                let ids_for_sel = all_ids_btn.clone();
+                let ids_for_clr = all_ids_clr.clone();
+                inner.push(crate::components::dom::el2(
+                    "flex wrap cleanup-show-actions",
+                    btn_s(
+                        "btn sm",
+                        crate::api::fmt_wrap("Select all ", &ready_count, " ready"),
+                        move || {
+                            self.selected
+                                .update(|s| s.extend(ids_for_sel.iter().cloned()))
+                        },
+                    ),
+                    btn("btn sm", "Clear show", move || {
+                        self.selected.update(|s| {
+                            for id in &ids_for_clr {
+                                s.remove(id);
+                            }
+                        })
+                    }),
+                ));
+            }
+            let kp = key_page.clone();
+            let kp_prev = key_page.clone();
+            let kp_next = key_page.clone();
+            let total_eps = ep_rows.len();
+            let page_start = self
+                .show_pages
+                .with(|m| m.get(&kp).copied().unwrap_or(0))
+                .min(total_eps.saturating_sub(1) / PAGE_SIZE * PAGE_SIZE);
+            let page_end = (page_start + PAGE_SIZE).min(total_eps);
+            inner.extend(
+                ep_rows[page_start..page_end]
+                    .iter()
+                    .map(|r| self.row(r, &torrents_owned)),
+            );
+            if total_eps > PAGE_SIZE {
+                inner.push(crate::components::dom::el2(
+                    "workspace-heading",
+                    span_t(
+                        "field-hint",
+                        crate::api::sbuf!(
+                            page_start + 1,
+                            "–",
+                            page_end,
+                            " of ",
+                            total_eps,
+                            " files"
+                        ),
+                    ),
+                    crate::components::dom::el2(
+                        "flex",
+                        btn_dis("btn sm", "Previous".into(), page_start == 0, move || {
+                            self.show_pages.update(|m| {
+                                m.insert(kp_prev.clone(), page_start.saturating_sub(PAGE_SIZE));
+                            })
+                        }),
+                        btn_dis("btn sm", "Next".into(), page_end == total_eps, move || {
+                            self.show_pages.update(|m| {
+                                m.insert(kp_next.clone(), page_end);
+                            })
+                        }),
+                    ),
+                ));
+            }
+            el("cleanup-show-body stack", inner)
+        });
+
+        let has_selected_here = move || {
+            self.selected
+                .with(|s| ready_ids.iter().any(|id| s.contains(id)))
+        };
+        let _ = key_body;
+        el_cls_dyn(
+            move || {
+                if has_selected_here() {
+                    "cleanup-show has-selected"
+                } else {
+                    "cleanup-show"
+                }
+            },
+            vec![head, body],
         )
     }
 
     fn row(self, row: &Value, torrents: &[Value]) -> AnyView {
         let title = name(row);
         let ready = b_field(row, &["ready"]);
+        let same_res = is_same_res(row);
         let heading = if ready {
             let id = s_field(row, &["id"]).to_string();
             let picked = id.clone();
+            let aria_title = title.clone();
+            let app = self.app;
             view! {
                 <label class="dup-pick">
-                    <input type="checkbox" prop:checked=move || self.selected.with(|s| s.contains(&picked))
+                    <input type="checkbox"
+                        aria-label=move || episode_pick_aria_label(app.incognito.get(), &aria_title)
+                        prop:checked=move || self.selected.with(|s| s.contains(&picked))
                         on:change=move |ev| self.selected.update(|s| {
                             if event_target_checked(&ev) { s.insert(id.clone()); } else { s.remove(&id); }
                         }) />
@@ -533,55 +1098,56 @@ impl Cleanup {
         let own = arr_field(row, &["subtitles"]).len();
         let mut note = match seed {
             _ if !ready => s_field(row, &["reason"]).to_string(),
-            Some(seed) => format!("Stops seeding {}", s_field(seed, &["name"])),
+            Some(seed) => crate::api::fmt_pre("Stops seeding ", s_field(seed, &["name"])),
             None => "Not in a torrent".into(),
         };
         if ready && own > 0 {
-            note = format!("{note} · Also deletes {}", subtitles(own));
+            note = crate::api::sbuf!(note, " · Also deletes ", subtitles(own));
         }
         let keep = &row["keep"];
+        let keep_label = if same_res {
+            crate::api::sbuf!(
+                "Keep smaller · ",
+                s_field(keep, &["resolution"]),
+                " · ",
+                size(keep, "bytes")
+            )
+        } else {
+            crate::api::sbuf!(
+                "Keep ",
+                s_field(keep, &["resolution"]),
+                " · ",
+                size(keep, "bytes")
+            )
+        };
         article(
             "storage-entry",
-            vec![el(
+            vec![crate::components::dom::el3(
                 "storage-line",
-                vec![
-                    el(
-                        "sensitive-text",
-                        vec![
-                            heading,
-                            div_t("field-hint", s_field(row, &["path"]).to_string()),
-                        ],
-                    ),
-                    el(
-                        "",
-                        vec![
-                            strong_t(format!(
-                                "{} · {}",
-                                s_field(row, &["resolution"]),
-                                size(row, "bytes")
-                            )),
-                            div_t(
-                                "field-hint",
-                                format!(
-                                    "Keeps {} · {}",
-                                    s_field(keep, &["resolution"]),
-                                    size(keep, "bytes")
-                                ),
-                            ),
-                        ],
-                    ),
-                    el(
-                        "",
-                        vec![
-                            if ready {
-                                span_t("badge ok", "Can be deleted".into())
-                            } else {
-                                span_t("badge warn", "Kept for now".into())
-                            },
-                            div_t("field-hint sensitive-text", note),
-                        ],
-                    ),
-                ],
+                crate::components::dom::el2(
+                    "sensitive-text",
+                    heading,
+                    div_t("field-hint", s_field(row, &["path"]).to_string()),
+                ),
+                crate::components::dom::el2(
+                    "",
+                    strong_t(crate::api::sbuf!(
+                        "Delete ",
+                        s_field(row, &["resolution"]),
+                        " · ",
+                        size(row, "bytes")
+                    )),
+                    div_t("field-hint", keep_label),
+                ),
+                crate::components::dom::el2(
+                    "",
+                    if ready {
+                        crate::components::dom::span_s("badge ok", "Can be deleted")
+                    } else {
+                        crate::components::dom::span_s("badge warn", "Kept for now")
+                    },
+                    div_t("field-hint sensitive-text", note),
+                ),
             )],
         )
     }
@@ -701,12 +1267,12 @@ impl Cleanup {
                         body.push(el_role("dup-note sensitive-text", "status", String::new(), false, vec![text_s(note)]));
                     }
                     let foot = if self.app.incognito.get() {
-                        body.push(div_t("dup-note", "Privacy mask is on. Turn it off to check these files before deleting them.".into()));
+                        body.push(crate::components::dom::div_s("dup-note", "Privacy mask is on. Turn it off to check these files before deleting them."));
                         empty()
                     } else {
                         self.plan.with(|plan| self.plan_view(plan, &mut body))
                     };
-                    vec![el("modal-body", body), el("modal-foot", vec![foot])].into_any()
+                    vec![el("modal-body", body), crate::components::dom::el1("modal-foot", foot)].into_any()
                 })}
             </dialog>
         }
@@ -731,44 +1297,82 @@ impl Cleanup {
             });
         }
         let count = number(plan, "files");
+        let same_res_count = number(plan, "same_resolution_files");
+        let target_count = count.saturating_sub(same_res_count);
         let px = number(plan, "target_resolution");
         let torrents = arr_field(plan, &["torrents"]);
         let skipped: Vec<_> = arr_field(plan, &["skipped"]).iter().collect();
         if count == 0 {
-            body.push(strong_t("None of these files can be deleted now.".into()));
+            body.push(crate::components::dom::strong_s(
+                "None of these files can be deleted now.",
+            ));
         } else {
-            body.push(strong_t(format!(
-                "{} · {} will be permanently deleted",
+            body.push(strong_t(crate::api::sbuf!(
                 files(count),
-                size(plan, "bytes")
+                " · ",
+                size(plan, "bytes"),
+                " will be permanently deleted"
             )));
             let own = number(plan, "subtitles");
             if own > 0 {
+                let sub_note = if same_res_count == 0 {
+                    crate::api::fmt_wrap(
+                        "Each ",
+                        &px,
+                        "p copy has subtitles in the same languages.",
+                    )
+                } else if target_count == 0 {
+                    "Each smaller copy kept has subtitles in the same languages.".to_string()
+                } else {
+                    "Each copy kept has subtitles in the same languages.".to_string()
+                };
                 body.push(p_t(
                     "field-hint",
-                    format!(
-                        "{} saved for them will be deleted too. Each {px}p copy has subtitles in the same languages.",
-                        subtitles(own)
+                    crate::api::sbuf!(
+                        subtitles(own),
+                        " saved for them will be deleted too. ",
+                        sub_note
                     ),
                 ));
             }
-            body.push(p_t("field-hint", format!("The verified {px}p copies stay. Monarr checks both files again before each deletion and waits while anything is playing. Snapshots may delay the space you regain.")));
+            let keep_note = if same_res_count == 0 {
+                crate::api::fmt_wrap("The verified ", &px, "p copies stay.")
+            } else if target_count == 0 {
+                "The smaller copies stay (matching resolution, duration and audio languages)."
+                    .to_string()
+            } else {
+                crate::api::fmt_wrap(
+                    "The verified ",
+                    &px,
+                    "p copies and smaller same-resolution copies stay.",
+                )
+            };
+            body.push(p_t(
+                "field-hint",
+                crate::api::fmt_suf(
+                    &keep_note,
+                    " Monarr checks both files again before each deletion and waits while anything is playing. Snapshots may delay the space you regain.",
+                ),
+            ));
         }
         if !torrents.is_empty() {
             let word = if torrents.len() == 1 {
-                "torrent stops"
+                " torrent stops seeding"
             } else {
-                "torrents stop"
+                " torrents stop seeding"
             };
-            body.push(h3_t("", format!("{} {word} seeding", torrents.len())));
-            body.push(p_t(
+            body.push(h3_t("", crate::api::sbuf!(torrents.len(), word)));
+            body.push(crate::components::dom::p_s(
                 "field-hint",
-                "Each one has met its seeding goals and has enough other seeders.".into(),
+                "Each one has met its seeding goals and has enough other seeders.",
             ));
             body.extend(torrents.iter().map(torrent));
         }
         if !skipped.is_empty() {
-            body.push(h3_t("", format!("{} will be kept", files(skipped.len()))));
+            body.push(h3_t(
+                "",
+                crate::api::fmt_suf(&files(skipped.len()), " will be kept"),
+            ));
             body.push(reason_list(&skipped));
         }
         if count == 0 {
@@ -777,7 +1381,7 @@ impl Cleanup {
         let kept: BTreeSet<_> = skipped.iter().map(|r| s_field(r, &["id"])).collect();
         let paths = self.selected.with_untracked(|s| {
             self.report.with_untracked(|v| {
-                listed(arr_field(v, &["files"]), "ready", "", "title")
+                listed(arr_field(v, &["files"]), "ready", "", "", "title")
                     .into_iter()
                     .filter(|r| {
                         let id = s_field(r, &["id"]);
@@ -794,7 +1398,10 @@ impl Cleanup {
         body.push(details_box(
             "cleanup-details sensitive-text",
             "",
-            text_s(format!("Show {}", files(count + number(plan, "subtitles")))),
+            text_s(crate::api::fmt_pre(
+                "Show ",
+                &files(count + number(plan, "subtitles")),
+            )),
             paths,
         ));
         let ack = if torrents.is_empty() {
@@ -827,7 +1434,7 @@ impl Cleanup {
                     if self.busy.get() {
                         "Starting…".into()
                     } else {
-                        format!("Permanently delete {}", files(count))
+                        crate::api::fmt_pre("Permanently delete ", &files(count))
                     }
                 },
                 move || self.apply(),
@@ -844,10 +1451,11 @@ fn torrent(row: &Value) -> AnyView {
         strong_cls("sensitive-text", s_field(seed, &["name"]).to_string()),
         div_t(
             "field-hint sensitive-text",
-            format!(
-                "{} · {} deleted · {}",
+            crate::api::sbuf!(
                 s_field(seed, &["tracker_domain"]),
+                " · ",
                 files(number(row, "files")),
+                " deleted · ",
                 size(row, "bytes")
             ),
         ),
@@ -856,17 +1464,18 @@ fn torrent(row: &Value) -> AnyView {
         body.push(details_box(
             "cleanup-details",
             "",
-            text_s(format!(
-                "{} from this torrent {} in your library without seeding",
+            text_s(crate::api::sbuf!(
                 files(staying.len()),
-                if staying.len() == 1 { "stays" } else { "stay" }
+                " from this torrent ",
+                if staying.len() == 1 { "stays" } else { "stay" },
+                " in your library without seeding"
             )),
             staying
                 .iter()
                 .map(|f| {
                     div_t(
                         "field-hint sensitive-text",
-                        format!("{} · {}", name(f), s_field(f, &["resolution"])),
+                        crate::api::sbuf!(name(f), " · ", s_field(f, &["resolution"])),
                     )
                 })
                 .collect(),
@@ -880,28 +1489,83 @@ mod tests {
     use super::*;
 
     #[test]
-    fn files_can_be_found_and_sorted_without_offering_held_ones() {
+    fn files_can_be_found_filtered_by_pair_and_sorted_without_offering_held_ones() {
         let rows = [
-            json!({"id":"a","title":"Beta","episode":"S01E02","bytes":10,"age_days":5,"ready":true}),
-            json!({"id":"b","title":"Alpha","episode":"S01E01","bytes":30,"age_days":1,"ready":true,"path":"/tv/One"}),
-            json!({"id":"c","title":"Alpha","episode":"S01E02","bytes":90,"age_days":9,"ready":false,"reason":"Seeding"}),
-            json!({"id":"d","title":"Gamma","bytes":1,"ready":false,"reason":"Not verified"}),
-            json!({"id":"e","title":"Gamma","bytes":1,"ready":false,"reason":"Seeding"}),
+            json!({"id":"a","item_id":"s2","title":"Beta","episode":"S01E02","resolution":"1080p","keep":{"resolution":"720p"},"match_kind":"target","bytes":10,"age_days":5,"ready":true}),
+            json!({"id":"b","item_id":"s1","title":"Alpha","episode":"S01E01","resolution":"720p","keep":{"resolution":"720p"},"match_kind":"same_resolution","bytes":30,"age_days":1,"ready":true,"path":"/tv/One"}),
+            json!({"id":"c","item_id":"s1","title":"Alpha","episode":"S01E02","resolution":"1080p","keep":{"resolution":"720p"},"match_kind":"target","bytes":90,"age_days":9,"ready":false,"reason":"Seeding"}),
+            json!({"id":"d","item_id":"s3","title":"Gamma","resolution":"720p","keep":{"resolution":"720p"},"match_kind":"same_resolution","bytes":1,"ready":false,"reason":"Not verified"}),
+            json!({"id":"e","item_id":"s3","title":"Gamma","resolution":"720p","keep":{"resolution":"720p"},"match_kind":"same_resolution","bytes":1,"ready":false,"reason":"Seeding"}),
         ];
-        let ids = |show, search, sort| {
-            listed(&rows, show, search, sort)
+        let ids = |show, pair, search, sort| {
+            listed(&rows, show, pair, search, sort)
                 .iter()
                 .map(|r| s_field(r, &["id"]))
                 .collect::<String>()
         };
-        assert_eq!(ids("ready", "", ""), "ba");
-        assert_eq!(ids("ready", "", "age"), "ab");
-        assert_eq!(ids("all", "", "title"), "bcade");
-        assert_eq!(ids("all", "s01e02", ""), "ca");
-        assert_eq!(ids("ready", "/tv/one", ""), "b");
+        assert_eq!(ids("ready", "", "", ""), "ba");
+        assert_eq!(ids("ready", "720p+720p", "", ""), "b");
+        assert_eq!(ids("ready", "1080p→720p", "", ""), "a");
+        assert_eq!(ids("ready", "", "", "age"), "ab");
+        assert_eq!(ids("all", "", "", "title"), "bcade");
+        assert_eq!(ids("all", "", "s01e02", ""), "ca");
+        assert_eq!(ids("ready", "", "/tv/one", ""), "b");
         assert_eq!(
-            reasons(&listed(&rows, "held", "", "")),
+            pair_counts(&rows),
+            [("720p+720p".into(), 3, 1), ("1080p→720p".into(), 2, 1),]
+        );
+        assert_eq!(
+            reasons(&listed(&rows, "held", "", "", "")),
             [("Seeding".into(), 2), ("Not verified".into(), 1)]
+        );
+    }
+
+    #[test]
+    fn grouped_shows_sorts_and_scopes_ready_ids_and_redacts_aria() {
+        let rows = [
+            json!({"id":"a1","item_id":"alpha","title":"Alpha","resolution":"1080p","keep":{"resolution":"720p"},"match_kind":"target","bytes":40,"age_days":2,"ready":true}),
+            json!({"id":"a2","item_id":"alpha","title":"Alpha","resolution":"720p","keep":{"resolution":"720p"},"match_kind":"same_resolution","bytes":100,"age_days":8,"ready":false}),
+            json!({"id":"b1","item_id":"beta","title":"Beta","resolution":"720p","keep":{"resolution":"720p"},"match_kind":"same_resolution","bytes":80,"age_days":4,"ready":true}),
+            json!({"id":"g1","item_id":"gamma","title":"Gamma","resolution":"1080p","keep":{"resolution":"720p"},"match_kind":"target","bytes":10,"age_days":1,"ready":true}),
+            json!({"id":"g2","item_id":"gamma","title":"Gamma","resolution":"1080p","keep":{"resolution":"720p"},"match_kind":"target","bytes":10,"age_days":1,"ready":true}),
+            json!({"id":"g3","item_id":"gamma","title":"Gamma","resolution":"1080p","keep":{"resolution":"720p"},"match_kind":"target","bytes":10,"age_days":1,"ready":true}),
+        ];
+        let all = listed(&rows, "all", "", "", "");
+        let by_bytes = grouped_shows(&all, "");
+        assert_eq!(
+            by_bytes
+                .iter()
+                .map(|g| g.title.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Beta", "Alpha", "Gamma"]
+        );
+        assert_eq!(by_bytes[1].ready_ids, vec!["a1"]);
+        assert_eq!(by_bytes[1].held_count, 1);
+        let by_count = grouped_shows(&all, "count");
+        assert_eq!(by_count[0].title, "Gamma");
+        let by_title = grouped_shows(&all, "title");
+        assert_eq!(by_title[0].title, "Alpha");
+        let by_age = grouped_shows(&all, "age");
+        assert_eq!(by_age[0].title, "Alpha");
+        assert_eq!(
+            show_pick_aria_label(false, "Alpha", 1),
+            "Select 1 ready file in Alpha"
+        );
+        assert_eq!(
+            show_pick_aria_label(false, "Alpha", 2),
+            "Select 2 ready files in Alpha"
+        );
+        assert_eq!(
+            show_pick_aria_label(true, "Alpha", 1),
+            "Select 1 ready file in this show"
+        );
+        assert_eq!(
+            episode_pick_aria_label(false, "Alpha · S01E01"),
+            "Select Alpha · S01E01 for deletion"
+        );
+        assert_eq!(
+            episode_pick_aria_label(true, "Alpha · S01E01"),
+            "Select duplicate file for deletion"
         );
     }
 

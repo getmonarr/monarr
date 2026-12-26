@@ -116,7 +116,7 @@ runWithBrowserSession(async ({ page, base, errors }) => {
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
   console.log('PASS Library phone filters behind one button');
 
-  // The rule is set by moving a line. Nothing is saved until it is asked for.
+  // Seeding protection explains its purpose, shows live posture, edits inline, and confirms weaker rules.
   const entry = (n, hours, ratio) => ({
     info_hash: String(n).repeat(40), name: 'Example.' + n, tracker_domain: 'tracker.example',
     seed_time_hours: hours, ratio, classification: 'protected_hn_r', recommended_action: 'keep_hnr',
@@ -124,70 +124,124 @@ runWithBrowserSession(async ({ page, base, errors }) => {
   });
   const entries = [entry(1, 10, 0.1), entry(2, 60, 0.1), entry(3, 60, 2), entry(4, 100, 0), entry(5, 900, 0)];
   await mock('guardian/audit', () => ({
-    generated_at: '2026-12-23T00:00:00Z', hydration_degraded: false, total_transfers: entries.length, entries,
+    generated_at: '2026-12-23T00:00:00Z', hydration_degraded: false, hnr_enforced: true,
+    dry_run_default: true, auto_prune_enabled: false, total_transfers: entries.length,
+    protected_hnr_count: 5, entries,
   }));
-  await mock('guardian/rules', () => ({ tracker_rules: [rule], share_limit_rules: [], automation_rules: [] }));
+  await mock('guardian/rules', () => ({
+    tracker_rules: [rule],
+    share_limit_rules: [],
+    automation_rules: [{
+      id: 'auto-1', name: 'tag_nohardlinks', rule_kind: 'no_hardlinks', enabled: true, priority: 10,
+      matcher: { categories: ['tv-sonarr'], exclude_categories: [], exclude_tags: [] },
+      action: { add_tag: 'noHL', remove_tag_when_unmatched: true, set_category: null },
+      updated_at: '2026-12-04T00:00:00Z',
+    }],
+  }));
   await mock('guardian/history', () => ({ entries: [] }));
   await mock('guardian/orphans?limit=500', () => ({ items: [], total: 0 }));
   await mock('guardian/btn-account', () => ({ account: null }));
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.goto(base + '/ops/guardian');
-  const chart = page.getByRole('region', { name: 'How long to keep sharing' });
-  const hours = chart.getByRole('spinbutton', { name: 'Least hours to share' });
-  const told = chart.getByRole('status');
-  const save = chart.getByRole('button', { name: 'Save rule' });
-  await told.getByText('2 still owe time.').waitFor();
+
+  // Purpose copy, live posture strip, and unified tracker rule card.
+  await page.getByText('Protects private-tracker seeding obligations, bonus-point permaseeds, and shared library hardlinks').waitFor();
+  await page.locator('.guard-posture').getByText('HnR protection active').waitFor();
+  await page.locator('.guard-posture').getByText('Manual approval only').waitFor();
+  await page.locator('.guard-posture').getByText('Preview by default').waitFor();
+  const card = page.locator('.guard-rule-card', { hasText: 'tracker.example' });
+  await card.getByText(/3 days \(72h\) or ratio ≥ 1\.00/).waitFor();
+  await card.getByText('Keep seeding (Permaseed)').waitFor();
+  await card.getByText('2 under minimum · 3 met minimum (kept by Permaseed)').waitFor();
+
+  // Inline edit opens live impact preview + 6-bucket distribution with zero CSP errors.
+  await card.getByRole('button', { name: 'Edit' }).click();
+  const editor = card.getByRole('region', { name: 'Edit tracker protection rule' });
+  const hours = editor.getByRole('spinbutton', { name: 'Minimum seed hours' });
+  const told = editor.getByRole('status');
+  const save = editor.getByRole('button', { name: 'Save Changes' });
+  await told.getByText('2 still under minimum.').waitFor();
   assert.equal(await hours.inputValue(), '72');
-  assert.equal(await save.isVisible(), false);
-  const line = chart.getByRole('slider', { name: 'Least time to share' });
+  assert.equal(await save.isVisible(), true);
+  assert.equal(await save.isDisabled(), true);
+  assert.equal(await editor.locator('.guard-bucket').count(), 6);
+  const barHeights = await editor.locator('.guard-bucket-bar').evaluateAll(all =>
+    all.map(el => Math.round(el.getBoundingClientRect().height)));
+  assert.ok(barHeights.some(h => h > 0), 'expected non-zero seed-age bars: ' + barHeights);
+
+  // Keyboard stepping on slider and Reset leave saved rules untouched.
+  const line = editor.getByRole('slider', { name: 'Minimum seed time' });
   await line.focus();
   await page.keyboard.press('ArrowRight');
   assert.equal(await hours.inputValue(), '84');
   assert.equal(await line.getAttribute('aria-valuetext'), '3 days 12 hours');
-  await chart.getByRole('button', { name: 'Put it back' }).click();
+  await editor.getByRole('button', { name: 'Reset' }).click();
   assert.equal(await hours.inputValue(), '72');
   assert.deepEqual(saved, []);
-  const across = selector => chart.locator(selector).evaluateAll(all =>
-    all.map(el => Math.round(el.getBoundingClientRect().left)));
-  const posters = await across('.rule-dots i');
-  assert.equal(posters.length, entries.length);
-  assert.equal(new Set(posters).size, 4, 'posters stand where their time puts them: ' + posters);
-  const names = await across('.rule-ticks span');
-  assert.ok(names.length > 1 && names.every((x, n) => !n || x > names[n - 1]), 'time labels in order: ' + names);
-  console.log('PASS seeding rule preview by keyboard, with nothing saved');
 
-  // Asking for more is saved at once. Asking for less has to be confirmed.
+  // Tightening saves immediately and updates summary card.
   await hours.fill('120');
-  await hours.press('Enter');
-  await told.getByText('1 more than today would be held.').waitFor();
+  await told.getByText('1 more transfer would be held.').waitFor();
   await save.click();
-  await told.getByText('3 still owe time.').waitFor();
+  await editor.waitFor({ state: 'detached' });
+  await card.getByText(/5 days \(120h\) or ratio ≥ 1\.00/).waitFor();
   assert.equal(saved.length, 1);
   assert.equal(saved[0].min_seed_hours, 120);
   assert.equal(saved[0].delete_policy, 'safe_hardlink');
-  assert.equal(await save.isVisible(), false);
+
+  // Weakening requires 2-phase confirmation with acknowledgement checkbox.
+  await card.getByRole('button', { name: 'Edit' }).click();
   await hours.fill('24');
-  await hours.press('Enter');
-  await told.getByText('2 fewer than today would be held.').waitFor();
-  await save.click();
+  await told.getByText('2 fewer transfers would be held.').waitFor();
+  await editor.getByRole('button', { name: 'Save Changes' }).click();
   const confirm = page.locator('.confirm-layer');
-  await confirm.getByText('Share for less time?').waitFor();
+  await confirm.getByText('Weaken seeding protection?').waitFor();
+  assert.equal(await confirm.getByText(/DeletePolicy|safe_hardlink|Removal policy/i).count(), 0);
   assert.equal(saved.length, 1);
   const submit = confirm.getByRole('button', { name: 'Save rule' });
   assert.ok(await submit.isDisabled());
   await confirm.getByRole('button', { name: 'Cancel' }).click();
   assert.equal(saved.length, 1);
   assert.equal(await hours.inputValue(), '24');
-  await save.click();
+  await editor.getByRole('button', { name: 'Save Changes' }).click();
   await confirm.getByRole('checkbox').check();
   await submit.click();
-  await told.getByText('1 still owes time.').waitFor();
+  await told.getByText('1 still under minimum.').waitFor();
   assert.equal(saved.length, 2);
   assert.equal(saved[1].min_seed_hours, 24);
-  await page.setViewportSize({ width: 390, height: 844 });
-  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  assert.equal(saved[1].delete_policy, 'safe_hardlink');
+  await editor.getByRole('button', { name: 'Cancel' }).click();
+
+  // View transfers jumps directly to Transfer audit pre-filtered to this tracker.
+  await card.getByRole('button', { name: 'View transfers' }).click();
+  const searchBox = page.getByRole('searchbox', { name: 'Filter transfers' });
+  await searchBox.waitFor();
+  assert.equal(await searchBox.inputValue(), 'tracker.example');
+
+  // Return to Seeding rules and verify separated cards + create presets.
+  await page.getByRole('tab', { name: /Seeding rules/ }).click();
+  await page.getByText('Share Limit Rules', { exact: true }).waitFor();
+  await page.getByText('Tag Automation Rules', { exact: true }).waitFor();
+  await page.getByRole('button', { name: 'Preview Tag Automation' }).waitFor();
+  await page.getByRole('button', { name: 'Add Tracker Rule' }).click();
+  await page.getByRole('group', { name: 'Tracker presets' }).getByRole('button', { name: 'BTN (landof.tv)' }).waitFor();
+  await page.getByRole('button', { name: 'Close Form' }).click();
+
+  // Light & Dark themes + Desktop & Mobile containment, stacked tables, and touch targets.
+  for (const theme of ['dark', 'light']) {
+    await page.evaluate(t => { document.documentElement.dataset.theme = t; }, theme);
+    await page.setViewportSize({ width: 1440, height: 900 });
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `desktop overflow in ${theme}`);
+    await page.setViewportSize({ width: 390, height: 844 });
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `mobile overflow in ${theme}`);
+    const editBox = await card.getByRole('button', { name: 'Edit' }).boundingBox();
+    assert.ok(editBox && editBox.height >= 44, `mobile Edit touch target in ${theme}: ${JSON.stringify(editBox)}`);
+    const tagDel = await page.locator('.guard-simple-table tbody tr').first().getByRole('button', { name: 'Delete' }).boundingBox();
+    assert.ok(tagDel && tagDel.x + tagDel.width <= 390, `mobile tag row Delete clipped in ${theme}: ${JSON.stringify(tagDel)}`);
+  }
+  await page.evaluate(() => { document.documentElement.dataset.theme = 'dark'; });
   assert.deepEqual(errors, []);
-  console.log('PASS seeding rule saves more protection at once and confirms less');
+  console.log('PASS Seeding protection posture, unified rule editor, presets, jump, themes and mobile');
 
   // Each release is its poster with the part and the time under its name.
   const now = new Date();
@@ -209,4 +263,90 @@ runWithBrowserSession(async ({ page, base, errors }) => {
   await page.locator('.cal-pill').waitFor({ state: 'detached' });
   assert.deepEqual(errors, []);
   console.log('PASS Calendar posters, headline and views');
+
+  // Plex active playback explains automatic deferral and toggles it without losing safety copy.
+  let deferMaintenance = true;
+  const configPatches = [];
+  await mock('modules', () => ({ modules: ['plex', 'guardian', 'media-tv', 'media-movies', 'bt-external']
+    .map(id => ({ id, compiled: true, enabled: true, state: 'running' })) }));
+  await mock('plex/status', () => ({
+    configured: true,
+    enabled: true,
+    url: 'http://127.0.0.1:32400',
+    artwork_mode: 'fallback',
+    defer_maintenance_during_streams: deferMaintenance,
+    health: { state: 'connected', version: '1.43.5.11029', friendly_name: 'MediaBox', latency_ms: 4 },
+    sections: [],
+    last_sync: null,
+  }));
+  await mock('plex/sessions', () => ({
+    count: 1,
+    transcode_count: 0,
+    defer_maintenance: deferMaintenance ? 'deferred: 1 active Plex stream(s) (0 transcoding)' : null,
+    defer_maintenance_during_streams: deferMaintenance,
+    completed_direct_play: false,
+    sessions: [{
+      title: 'Spider-Man: No Way Home',
+      user: 'S.Cody',
+      player: 'LivingRoomHub',
+      platform: 'Tizen',
+      state: 'playing',
+      decision: 'direct_play',
+      is_transcode: false,
+      progress_pct: 58,
+      bitrate_kbps: 4578,
+    }],
+  }));
+  await mock('plex/drift', () => ({
+    counts: { total_matched: 10, missing_in_plex: 0, unmatched_in_plex: 0, plex_only: 0, stale_in_plex: 0 },
+    missing_in_plex: [],
+    unmatched_in_plex: [],
+    plex_only: [],
+    stale_in_plex: [],
+  }));
+  await page.route(base + '/api/v1/config', async route => {
+    const request = route.request();
+    if (request.method() === 'PATCH') {
+      const body = request.postDataJSON();
+      configPatches.push(body);
+      if (body && body.plex && typeof body.plex.defer_maintenance_during_streams === 'boolean') {
+        deferMaintenance = body.plex.defer_maintenance_during_streams;
+      }
+      return route.fulfill({ json: { plex: { defer_maintenance_during_streams: deferMaintenance } } });
+    }
+    return route.fallback();
+  });
+
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto(base + '/ops/plex');
+  const pausedCallout = page.locator('.ops-callout.info', { hasText: 'Routine Maintenance Paused During Playback' });
+  await pausedCallout.waitFor();
+  assert.equal(await page.locator('.ops-callout.warn', { hasText: 'Maintenance' }).count(), 0);
+  await pausedCallout.getByText('No action needed').waitFor();
+  await pausedCallout.getByText('1 active stream, 0 transcoding').waitFor();
+  await pausedCallout.getByRole('button', { name: 'Allow During Playback' }).click();
+
+  const allowedCallout = page.locator('.ops-callout.info', { hasText: 'Routine Maintenance Allowed During Playback' });
+  await allowedCallout.waitFor();
+  assert.equal(configPatches.length, 1);
+  assert.deepEqual(configPatches[0], { plex: { defer_maintenance_during_streams: false } });
+
+  await page.getByRole('button', { name: 'Connection Settings' }).click();
+  const deferChk = page.getByRole('checkbox', { name: 'Pause routine maintenance during active Plex playback' });
+  await deferChk.waitFor();
+  assert.equal(await deferChk.isChecked(), false);
+  await deferChk.check();
+  await page.getByRole('button', { name: 'Save', exact: true }).click();
+  await pausedCallout.waitFor();
+  assert.equal(configPatches.length, 2);
+  assert.equal(configPatches[1].plex.defer_maintenance_during_streams, true);
+  await page.getByRole('button', { name: 'Collapse' }).click();
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  await pausedCallout.waitFor();
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  const toggleBox = await pausedCallout.getByRole('button', { name: 'Allow During Playback' }).boundingBox();
+  assert.ok(toggleBox && toggleBox.height >= 44, 'mobile touch target height: ' + JSON.stringify(toggleBox));
+  assert.deepEqual(errors, []);
+  console.log('PASS Plex active-playback deferral info callout, toggle, settings sync and mobile layout');
 });

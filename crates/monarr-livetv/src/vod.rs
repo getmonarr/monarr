@@ -154,9 +154,17 @@ impl LiveTvEngine {
     pub async fn livetv_vod_categories(&self, query: Value) -> Result<Value> {
         let source_id = opt_nonempty_str(query.get("source_id"));
         let vod_kind = opt_nonempty_str(query.get("vod_kind"));
+        let include_adult = query
+            .get("include_adult")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let items = self
             .db
-            .list_livetv_vod_categories(source_id.as_deref(), vod_kind.as_deref())
+            .list_livetv_vod_categories_filtered(
+                source_id.as_deref(),
+                vod_kind.as_deref(),
+                include_adult,
+            )
             .await?;
         Ok(json!({ "items": items }))
     }
@@ -197,12 +205,21 @@ impl LiveTvEngine {
         let info = raw.get("info").cloned().unwrap_or_else(|| json!({}));
         let seasons = raw.get("seasons").cloned().unwrap_or_else(|| json!([]));
         let episodes = normalize_episodes(raw.get("episodes"));
+        let poster_url = crate::protocols::m3u_out::extract_vod_poster_url(&mapping.metadata_json)
+            .map(|_| self.logos.signed_logo_path(&format!("vod_{}", mapping.id)));
+        let downloads = self
+            .db
+            .list_livetv_vod_downloads_for_mappings(std::slice::from_ref(&mapping.id))
+            .await
+            .unwrap_or_default();
 
         Ok(json!({
             "vod": mapping,
             "info": info,
             "seasons": seasons,
             "episodes": episodes,
+            "poster_url": poster_url,
+            "downloads": downloads,
         }))
     }
 

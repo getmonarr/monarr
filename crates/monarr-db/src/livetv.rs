@@ -377,8 +377,58 @@ pub struct LiveTvVodFilter {
     pub vod_kind: Option<String>,
     pub category_name: Option<String>,
     pub search: Option<String>,
+    pub sort: Option<String>,
+    pub year_min: Option<i64>,
+    pub year_max: Option<i64>,
+    pub starts_with: Option<String>,
+    pub container_ext: Option<String>,
+    pub library_status: Option<String>,
+    pub include_adult: bool,
     pub limit: usize,
     pub offset: usize,
+}
+
+const SQL_EXCLUDE_ADULT_VOD_CATEGORY: &str = "(category_name IS NULL OR (\
+    LOWER(category_name) NOT LIKE '%adult%' AND \
+    LOWER(category_name) NOT LIKE '%xxx%' AND \
+    LOWER(category_name) NOT LIKE '%18+%' AND \
+    LOWER(category_name) NOT LIKE '%nsfw%' AND \
+    LOWER(category_name) NOT LIKE '%porn%'))";
+
+fn vod_sort_order_by(sort: Option<&str>) -> &'static str {
+    match sort.map(str::trim).unwrap_or("title_asc") {
+        "year_desc" => "year DESC, title COLLATE NOCASE ASC, id ASC",
+        "year_asc" => {
+            "CASE WHEN year IS NULL THEN 1 ELSE 0 END ASC, year ASC, title COLLATE NOCASE ASC, id ASC"
+        }
+        "recent" => "updated_at DESC, id ASC",
+        "title_desc" => "title COLLATE NOCASE DESC, id DESC",
+        _ => "title COLLATE NOCASE ASC, id ASC",
+    }
+}
+
+fn normalize_vod_starts_with(raw: Option<&str>) -> Option<char> {
+    let trimmed = raw?.trim();
+    if trimmed.len() != 1 {
+        return None;
+    }
+    let ch = trimmed.chars().next()?;
+    if ch == '#' {
+        Some('#')
+    } else if ch.is_ascii_alphabetic() {
+        Some(ch.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+fn normalize_vod_container_ext(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim().trim_start_matches('.').to_ascii_lowercase();
+    if (1..=8).contains(&trimmed.len()) && trimmed.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        Some(trimmed)
+    } else {
+        None
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2256,6 +2306,121 @@ impl Database {
         .await
     }
 
+    pub async fn search_livetv_epg_channels(
+        &self,
+        epg_source_id: Option<&str>,
+        query: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<LiveTvEpgChannelRow>> {
+        let cap = limit.clamp(1, 200) as i64;
+        let source_filter = epg_source_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let q_pattern = query.map(str::trim).filter(|s| !s.is_empty()).map(|s| {
+            let lower = s.to_ascii_lowercase();
+            let mut escaped = String::with_capacity(lower.len() + 2);
+            escaped.push('%');
+            for ch in lower.chars() {
+                if matches!(ch, '\\' | '%' | '_') {
+                    escaped.push('\\');
+                }
+                escaped.push(ch);
+            }
+            escaped.push('%');
+            escaped
+        });
+        self.with_conn(move |conn| {
+            let mut clauses: Vec<String> = Vec::new();
+            let mut dyn_params: Vec<rusqlite::types::Value> = Vec::new();
+            if let Some(sid) = source_filter {
+                dyn_params.push(rusqlite::types::Value::Text(sid));
+                clauses.push(format!("epg_source_id = ?{}", dyn_params.len()));
+            }
+            if let Some(pat) = q_pattern {
+                dyn_params.push(rusqlite::types::Value::Text(pat));
+                let idx = dyn_params.len();
+                clauses.push(format!(
+                    "(LOWER(display_name) LIKE ?{idx} ESCAPE '\\' OR LOWER(xmltv_id) LIKE ?{idx} ESCAPE '\\' OR LOWER(normalized_name) LIKE ?{idx} ESCAPE '\\')"
+                ));
+            }
+            let where_sql = if clauses.is_empty() {
+                String::new()
+            } else {
+                format!(" WHERE {}", clauses.join(" AND "))
+            };
+            dyn_params.push(rusqlite::types::Value::Integer(cap));
+            let cap_idx = dyn_params.len();
+            let sql = format!(
+                "SELECT id, epg_source_id, xmltv_id, display_name, normalized_name, icon_url_hint
+                 FROM livetv_epg_channels{where_sql}
+                 ORDER BY display_name COLLATE NOCASE ASC
+                 LIMIT ?{cap_idx}"
+            );
+            let mut stmt = conn
+                .prepare(&sql)
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let rows = stmt
+                .query_map(
+                    rusqlite::params_from_iter(dyn_params.iter()),
+                    map_epg_channel,
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    pub async fn get_livetv_epg_channels_by_ids(
+        &self,
+        ids: &[String],
+    ) -> Result<HashMap<String, LiveTvEpgChannelRow>> {
+        let mut unique: Vec<String> = ids
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if unique.is_empty() {
+            return Ok(HashMap::new());
+        }
+        unique.sort();
+        unique.dedup();
+        self.with_conn(move |conn| {
+            let mut out = HashMap::with_capacity(unique.len());
+            for chunk in unique.chunks(400) {
+                let placeholders: Vec<String> =
+                    (1..=chunk.len()).map(|i| format!("?{i}")).collect();
+                let sql = format!(
+                    "SELECT id, epg_source_id, xmltv_id, display_name, normalized_name, icon_url_hint
+                     FROM livetv_epg_channels
+                     WHERE id IN ({})",
+                    placeholders.join(",")
+                );
+                let mut stmt = conn
+                    .prepare(&sql)
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let rows = stmt
+                    .query_map(
+                        rusqlite::params_from_iter(
+                            chunk.iter().map(|s| rusqlite::types::Value::Text(s.clone())),
+                        ),
+                        map_epg_channel,
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                for r in rows {
+                    let row = r.map_err(|e| MonarrError::Database(e.to_string()))?;
+                    out.insert(row.id.clone(), row);
+                }
+            }
+            Ok(out)
+        })
+        .await
+    }
+
     pub async fn upsert_livetv_epg_channels_batch(
         &self,
         channels: &[LiveTvEpgChannelRow],
@@ -3203,6 +3368,7 @@ impl Database {
             filter.limit.min(500)
         };
         let offset = filter.offset;
+        let order_by = vod_sort_order_by(filter.sort.as_deref());
         self.with_conn(move |conn| {
             let mut where_parts = vec!["enabled = 1".to_string()];
             let mut dyn_params: Vec<rusqlite::types::Value> = Vec::new();
@@ -3235,6 +3401,54 @@ impl Database {
                     "category_name = ?{} COLLATE NOCASE",
                     dyn_params.len()
                 ));
+            }
+            if !filter.include_adult {
+                where_parts.push(SQL_EXCLUDE_ADULT_VOD_CATEGORY.to_string());
+            }
+            if let Some(y_min) = filter.year_min.filter(|y| (1880..=2100).contains(y)) {
+                dyn_params.push(rusqlite::types::Value::Integer(y_min));
+                where_parts.push(format!("year >= ?{}", dyn_params.len()));
+            }
+            if let Some(y_max) = filter.year_max.filter(|y| (1880..=2100).contains(y)) {
+                dyn_params.push(rusqlite::types::Value::Integer(y_max));
+                where_parts.push(format!("year <= ?{}", dyn_params.len()));
+            }
+            if let Some(sw) = normalize_vod_starts_with(filter.starts_with.as_deref()) {
+                if sw == '#' {
+                    // SQLite COLLATE NOCASE folds 'A'..'Z' into 'a'..'z'; '{' is ASCII 'z' + 1.
+                    where_parts.push(
+                        "(title COLLATE NOCASE < 'a' OR title COLLATE NOCASE >= '{')".to_string(),
+                    );
+                } else {
+                    let next = (sw as u8 + 1) as char;
+                    dyn_params.push(rusqlite::types::Value::Text(sw.to_string()));
+                    let lo_idx = dyn_params.len();
+                    dyn_params.push(rusqlite::types::Value::Text(next.to_string()));
+                    let hi_idx = dyn_params.len();
+                    where_parts.push(format!(
+                        "(title COLLATE NOCASE >= ?{lo_idx} AND title COLLATE NOCASE < ?{hi_idx})"
+                    ));
+                }
+            }
+            if let Some(ext) = normalize_vod_container_ext(filter.container_ext.as_deref()) {
+                dyn_params.push(rusqlite::types::Value::Text(ext));
+                where_parts.push(format!(
+                    "LOWER(COALESCE(container_ext, '')) = ?{}",
+                    dyn_params.len()
+                ));
+            }
+            match filter.library_status.as_deref().map(str::trim) {
+                Some("in_library") => where_parts.push(
+                    "(catalog_item_id IS NOT NULL OR EXISTS (SELECT 1 FROM livetv_vod_downloads d \
+                     WHERE d.mapping_id = livetv_vod_mappings.id AND d.status = 'completed'))"
+                        .to_string(),
+                ),
+                Some("not_in_library") => where_parts.push(
+                    "(catalog_item_id IS NULL AND NOT EXISTS (SELECT 1 FROM livetv_vod_downloads d \
+                     WHERE d.mapping_id = livetv_vod_mappings.id AND d.status = 'completed'))"
+                        .to_string(),
+                ),
+                _ => {}
             }
             if let Some(q) = filter
                 .search
@@ -3271,7 +3485,7 @@ impl Database {
                             created_at, updated_at
                      FROM livetv_vod_mappings
                      WHERE {where_sql}
-                     ORDER BY title COLLATE NOCASE ASC, id ASC
+                     ORDER BY {order_by}
                      LIMIT ?{lim_idx} OFFSET ?{off_idx}"
                 ))
                 .map_err(|e| MonarrError::Database(e.to_string()))?;
@@ -3300,8 +3514,34 @@ impl Database {
         source_id: Option<&str>,
         vod_kind: Option<&str>,
     ) -> Result<Vec<LiveTvVodCategoryCount>> {
+        self.list_livetv_vod_categories_inner(source_id, vod_kind, true, false)
+            .await
+    }
+
+    pub async fn list_livetv_vod_categories_filtered(
+        &self,
+        source_id: Option<&str>,
+        vod_kind: Option<&str>,
+        include_adult: bool,
+    ) -> Result<Vec<LiveTvVodCategoryCount>> {
+        self.list_livetv_vod_categories_inner(source_id, vod_kind, include_adult, true)
+            .await
+    }
+
+    async fn list_livetv_vod_categories_inner(
+        &self,
+        source_id: Option<&str>,
+        vod_kind: Option<&str>,
+        include_adult: bool,
+        order_by_count: bool,
+    ) -> Result<Vec<LiveTvVodCategoryCount>> {
         let source_id = source_id.map(str::to_string);
         let vod_kind = vod_kind.map(str::to_string);
+        let order_sql = if order_by_count {
+            "COUNT(*) DESC, category_name COLLATE NOCASE ASC"
+        } else {
+            "category_name COLLATE NOCASE ASC"
+        };
         self.with_conn(move |conn| {
             let mut where_parts = vec![
                 "enabled = 1".to_string(),
@@ -3321,6 +3561,9 @@ impl Database {
                 dyn_params.push(rusqlite::types::Value::Text(k.to_string()));
                 where_parts.push(format!("vod_kind = ?{}", dyn_params.len()));
             }
+            if !include_adult {
+                where_parts.push(SQL_EXCLUDE_ADULT_VOD_CATEGORY.to_string());
+            }
             let where_sql = where_parts.join(" AND ");
             let mut stmt = conn
                 .prepare(&format!(
@@ -3328,7 +3571,7 @@ impl Database {
                      FROM livetv_vod_mappings
                      WHERE {where_sql}
                      GROUP BY category_name
-                     ORDER BY category_name COLLATE NOCASE ASC"
+                     ORDER BY {order_sql}"
                 ))
                 .map_err(|e| MonarrError::Database(e.to_string()))?;
             let rows = stmt
@@ -3704,6 +3947,54 @@ impl Database {
             ],
         )
         .await
+    }
+
+    /// Batch-fetch download rows for a page of VOD mapping IDs in chunked queries.
+    pub async fn list_livetv_vod_downloads_for_mappings(
+        &self,
+        mapping_ids: &[String],
+    ) -> Result<Vec<LiveTvVodDownloadRow>> {
+        let mut unique: Vec<String> = mapping_ids
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+        unique.sort();
+        unique.dedup();
+        if unique.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        for chunk in unique.chunks(400) {
+            let chunk_vec = chunk.to_vec();
+            let mut rows = self
+                .with_conn(move |conn| {
+                    let placeholders = (1..=chunk_vec.len())
+                        .map(|i| format!("?{i}"))
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    let mut stmt = conn
+                        .prepare_cached(&format!(
+                            "SELECT {VOD_DOWNLOAD_COLS} FROM livetv_vod_downloads \
+                             WHERE mapping_id IN ({placeholders}) \
+                             ORDER BY updated_at DESC, created_at DESC"
+                        ))
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    let params: Vec<rusqlite::types::Value> = chunk_vec
+                        .into_iter()
+                        .map(rusqlite::types::Value::Text)
+                        .collect();
+                    crate::collect_rows(
+                        &mut stmt,
+                        rusqlite::params_from_iter(params.iter()),
+                        map_vod_download,
+                    )
+                })
+                .await?;
+            out.append(&mut rows);
+        }
+        Ok(out)
     }
 
     async fn query_livetv_vod_downloads(
@@ -4978,5 +5269,283 @@ mod tests {
             .unwrap();
         assert_eq!(oldest.len(), 1);
         assert_eq!(oldest[0].id, "vdl-000");
+    }
+
+    #[tokio::test]
+    async fn vod_filter_facets_sort_starts_with_adult_exclusion_and_batch_downloads() {
+        let db = Database::open_in_memory().unwrap();
+        let now = Utc::now().to_rfc3339();
+        db.with_conn({
+            let now = now.clone();
+            move |conn| {
+                conn.execute(
+                    "INSERT INTO livetv_sources (id, name, kind, created_at, updated_at)
+                     VALUES ('src-v', 'XC', 'xtream', ?1, ?1)",
+                    params![now],
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+                Ok(())
+            }
+        })
+        .await
+        .unwrap();
+
+        let mk = |id: &str,
+                  ext: &str,
+                  title: &str,
+                  year: Option<i64>,
+                  cat: &str,
+                  c_ext: &str,
+                  updated: &str| LiveTvVodMappingRow {
+            id: id.into(),
+            source_id: "src-v".into(),
+            stream_id: None,
+            vod_kind: "movie".into(),
+            external_id: ext.into(),
+            title: title.into(),
+            year,
+            tmdb_id: None,
+            catalog_item_id: None,
+            category_name: Some(cat.into()),
+            container_ext: Some(c_ext.into()),
+            metadata_json: "{}".into(),
+            enabled: true,
+            created_at: now.clone(),
+            updated_at: updated.into(),
+        };
+        db.upsert_livetv_vod_mappings_batch(&[
+            mk(
+                "m-bang",
+                "1",
+                "!W.A.R.",
+                Some(2010),
+                "Documentary",
+                "mkv",
+                "2026-01-01T00:00:00Z",
+            ),
+            mk(
+                "m-hash",
+                "2",
+                "#1 Camp",
+                Some(2010),
+                "Comedy",
+                "mkv",
+                "2026-01-02T00:00:00Z",
+            ),
+            mk(
+                "m-num",
+                "3",
+                "9 Lives",
+                Some(2016),
+                "Comedy",
+                "mp4",
+                "2026-01-03T00:00:00Z",
+            ),
+            mk(
+                "m-apple",
+                "4",
+                "Apple Pie",
+                Some(2024),
+                "Drama",
+                "mkv",
+                "2026-01-09T00:00:00Z",
+            ),
+            mk(
+                "m-a-lo",
+                "5",
+                "apple seed",
+                Some(2022),
+                "Drama",
+                "mkv",
+                "2026-01-05T00:00:00Z",
+            ),
+            mk(
+                "m-zebra",
+                "6",
+                "Zebra",
+                Some(1985),
+                "Drama",
+                "mp4",
+                "2026-01-04T00:00:00Z",
+            ),
+            mk(
+                "m-z-lo",
+                "7",
+                "zebra crossing",
+                Some(2025),
+                "Drama",
+                "mp4",
+                "2026-01-08T00:00:00Z",
+            ),
+            mk(
+                "m-tilde",
+                "8",
+                "~Tilde Film",
+                None,
+                "Comedy",
+                "ts",
+                "2026-01-06T00:00:00Z",
+            ),
+            mk(
+                "m-adult",
+                "9",
+                "Secret Late Night",
+                Some(2026),
+                "Adults 18+",
+                "mp4",
+                "2026-01-10T00:00:00Z",
+            ),
+        ])
+        .await
+        .unwrap();
+
+        db.insert_livetv_vod_download(&LiveTvVodDownloadRow {
+            id: "vdl-a".into(),
+            mapping_id: "m-apple".into(),
+            source_id: "src-v".into(),
+            vod_kind: "movie".into(),
+            external_id: "4".into(),
+            title: "Apple Pie".into(),
+            season_num: None,
+            episode_num: None,
+            container_ext: Some("mkv".into()),
+            status: "completed".into(),
+            bytes_downloaded: 100,
+            total_bytes: Some(100),
+            output_path: Some("/movies/Apple Pie.mkv".into()),
+            error_msg: None,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        })
+        .await
+        .unwrap();
+
+        let default_page = db
+            .list_livetv_vod_mappings_filtered(LiveTvVodFilter {
+                vod_kind: Some("movie".into()),
+                sort: Some("year_desc".into()),
+                limit: 50,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(default_page.total, 8);
+        assert_eq!(default_page.items[0].id, "m-z-lo");
+        assert_eq!(default_page.items.last().unwrap().id, "m-tilde");
+
+        let with_adult = db
+            .list_livetv_vod_mappings_filtered(LiveTvVodFilter {
+                vod_kind: Some("movie".into()),
+                sort: Some("year_desc".into()),
+                include_adult: true,
+                limit: 50,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(with_adult.total, 9);
+        assert_eq!(with_adult.items[0].id, "m-adult");
+
+        let hash_page = db
+            .list_livetv_vod_mappings_filtered(LiveTvVodFilter {
+                vod_kind: Some("movie".into()),
+                starts_with: Some("#".into()),
+                limit: 50,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let hash_ids: Vec<&str> = hash_page.items.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(hash_ids, vec!["m-bang", "m-hash", "m-num", "m-tilde"]);
+
+        let a_page = db
+            .list_livetv_vod_mappings_filtered(LiveTvVodFilter {
+                vod_kind: Some("movie".into()),
+                starts_with: Some("A".into()),
+                limit: 50,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(a_page.total, 2);
+        let z_page = db
+            .list_livetv_vod_mappings_filtered(LiveTvVodFilter {
+                vod_kind: Some("movie".into()),
+                starts_with: Some("Z".into()),
+                limit: 50,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(z_page.total, 2);
+
+        let recent = db
+            .list_livetv_vod_mappings_filtered(LiveTvVodFilter {
+                vod_kind: Some("movie".into()),
+                sort: Some("recent".into()),
+                year_min: Some(2020),
+                year_max: Some(2025),
+                container_ext: Some("MKV".into()),
+                limit: 50,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let recent_ids: Vec<&str> = recent.items.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(recent_ids, vec!["m-apple", "m-a-lo"]);
+
+        let oldest_first = db
+            .list_livetv_vod_mappings_filtered(LiveTvVodFilter {
+                vod_kind: Some("movie".into()),
+                sort: Some("year_asc".into()),
+                limit: 50,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(oldest_first.items[0].id, "m-zebra");
+        assert_eq!(oldest_first.items.last().unwrap().id, "m-tilde");
+
+        let in_lib = db
+            .list_livetv_vod_mappings_filtered(LiveTvVodFilter {
+                vod_kind: Some("movie".into()),
+                library_status: Some("in_library".into()),
+                limit: 50,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(in_lib.total, 1);
+        assert_eq!(in_lib.items[0].id, "m-apple");
+
+        let not_in_lib = db
+            .list_livetv_vod_mappings_filtered(LiveTvVodFilter {
+                vod_kind: Some("movie".into()),
+                library_status: Some("not_in_library".into()),
+                limit: 50,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(not_in_lib.total, 7);
+
+        let cats = db
+            .list_livetv_vod_categories_filtered(None, Some("movie"), false)
+            .await
+            .unwrap();
+        assert_eq!(cats[0].category_name, "Drama");
+        assert_eq!(cats[0].item_count, 4);
+        assert!(cats.iter().all(|c| !c.category_name.contains("18+")));
+
+        let dls = db
+            .list_livetv_vod_downloads_for_mappings(&[
+                "m-apple".into(),
+                "m-zebra".into(),
+                "m-apple".into(),
+            ])
+            .await
+            .unwrap();
+        assert_eq!(dls.len(), 1);
+        assert_eq!(dls[0].id, "vdl-a");
     }
 }

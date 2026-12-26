@@ -280,6 +280,27 @@ impl Frames {
             Some(false) => "A transfer stopped".to_string(),
             None => said.clone(),
         };
+        let dup_hint = {
+            let q = &item["video_quality"];
+            let groups = i_field(q, &["duplicate_groups"]);
+            let copies = i_field(q, &["duplicate_count"]);
+            if copies > 0 {
+                if groups > 0 && canonical_item_kind(item) == "tv" {
+                    format!(
+                        "{groups} duplicate episode{}",
+                        if groups == 1 { "" } else { "s" }
+                    )
+                } else {
+                    format!(
+                        "{copies} duplicate file{}",
+                        if copies == 1 { "" } else { "s" }
+                    )
+                }
+            } else {
+                String::new()
+            }
+        };
+        let has_dup_hint = !dup_hint.is_empty();
         let by_year = if year > 0 {
             format!("{year} · ")
         } else {
@@ -303,6 +324,9 @@ impl Frames {
                     <span class:wrong-text=move || wrong.get().is_some()>
                         {by_year}{caption}
                     </span>
+                    {has_dup_hint.then(|| view! {
+                        <span class="dup-hint" hidden=move || wrong.get().is_some()>{dup_hint.clone()}</span>
+                    })}
                 </span>
             </button>
         }

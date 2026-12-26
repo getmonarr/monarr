@@ -50,6 +50,51 @@ pub use torrent_archive::{
     inspect_archive_manifest, ArchiveManifestSelection, TorrentArchiveProcessor,
 };
 
+/// Resolve a single verified search target node from DB-recorded binding node IDs.
+/// Never guesses from filenames: returns a single matched node, or the shared parent
+/// season/special when every matched node belongs to the same season/special.
+pub fn resolve_search_node<'a>(
+    nodes: &'a [CatalogNode],
+    bound_node_ids: &[String],
+) -> Option<&'a CatalogNode> {
+    if bound_node_ids.is_empty() {
+        return None;
+    }
+    let id_set: HashSet<&str> = bound_node_ids
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if id_set.is_empty() {
+        return None;
+    }
+    let matched: Vec<&CatalogNode> = nodes
+        .iter()
+        .filter(|n| id_set.contains(n.id.as_str()))
+        .collect();
+    match matched.as_slice() {
+        [] => None,
+        [only] => Some(*only),
+        many => {
+            let parent_id = many[0].parent_node_id.as_deref()?;
+            if many
+                .iter()
+                .all(|n| n.parent_node_id.as_deref() == Some(parent_id))
+            {
+                nodes.iter().find(|n| {
+                    n.id == parent_id
+                        && matches!(
+                            n.node_kind,
+                            CatalogNodeKind::Season | CatalogNodeKind::Special
+                        )
+                })
+            } else {
+                None
+            }
+        }
+    }
+}
+
 fn resolve_executable_in_path(bin: &str) -> Option<PathBuf> {
     let trimmed = bin.trim();
     if trimmed.is_empty() {
@@ -3283,13 +3328,43 @@ impl MediaManager {
                     "hold": durable_hold,
                 }));
             }
-            items_json.push(serde_json::json!({
+            let item_nodes: Vec<CatalogNode> = node_meta
+                .values()
+                .filter(|n| n.catalog_item_id == b.catalog_item_id)
+                .cloned()
+                .collect();
+            let mut binding_json = serde_json::json!({
                 "binding": b,
                 "title": it.map(|i| i.title.as_str()),
                 "kind": it.map(|i| i.kind.as_str()),
                 "year": it.and_then(|i| i.year),
                 "hold": durable_hold,
-            }));
+            });
+            if let Some(node) = resolve_search_node(&item_nodes, &b.node_ids) {
+                if let Some(obj) = binding_json.as_object_mut() {
+                    obj.insert("search_node_id".to_owned(), serde_json::json!(node.id));
+                    obj.insert(
+                        "search_node_kind".to_owned(),
+                        serde_json::json!(node.node_kind.as_str()),
+                    );
+                    if let Some(idx) = node.index_number {
+                        obj.insert("search_node_index".to_owned(), serde_json::json!(idx));
+                    }
+                    if let Some(sec) = node.secondary_index {
+                        obj.insert(
+                            "search_node_secondary_index".to_owned(),
+                            serde_json::json!(sec),
+                        );
+                    }
+                    if !node.title.is_empty() {
+                        obj.insert(
+                            "search_node_title".to_owned(),
+                            serde_json::json!(node.title),
+                        );
+                    }
+                }
+            }
+            items_json.push(binding_json);
         }
 
         let mut payload = serde_json::json!({
@@ -16901,6 +16976,53 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, MonarrError::Policy(_)), "got {err}");
         Ok(())
+    }
+
+    #[test]
+    fn resolve_search_node_uses_only_verified_nodes_and_shared_season_parent() {
+        let now = Utc::now();
+        let node = |id: &str, parent: Option<&str>, kind: CatalogNodeKind, idx: i32| CatalogNode {
+            id: id.into(),
+            catalog_item_id: "show-1".into(),
+            parent_node_id: parent.map(str::to_owned),
+            node_kind: kind,
+            index_number: Some(idx),
+            secondary_index: None,
+            title: format!("Node {id}"),
+            monitored: true,
+            air_or_release_at: None,
+            status: NodeStatus::Wanted,
+            cutoff_met: false,
+            domain_meta: Value::Null,
+            created_at: now,
+            updated_at: now,
+        };
+        let nodes = vec![
+            node("s1", None, CatalogNodeKind::Season, 1),
+            node("s1e1", Some("s1"), CatalogNodeKind::Episode, 1),
+            node("s1e2", Some("s1"), CatalogNodeKind::Episode, 2),
+            node("s2", None, CatalogNodeKind::Season, 2),
+            node("s2e1", Some("s2"), CatalogNodeKind::Episode, 1),
+            node("sp0", None, CatalogNodeKind::Special, 0),
+            node("sp0e1", Some("sp0"), CatalogNodeKind::Episode, 1),
+            node("sp0e2", Some("sp0"), CatalogNodeKind::Episode, 2),
+        ];
+
+        assert_eq!(
+            resolve_search_node(&nodes, &["s1e1".into()]).map(|n| n.id.as_str()),
+            Some("s1e1")
+        );
+        assert_eq!(
+            resolve_search_node(&nodes, &["s1e1".into(), "s1e2".into()]).map(|n| n.id.as_str()),
+            Some("s1")
+        );
+        assert_eq!(
+            resolve_search_node(&nodes, &["sp0e1".into(), "sp0e2".into()]).map(|n| n.id.as_str()),
+            Some("sp0")
+        );
+        assert!(resolve_search_node(&nodes, &["s1e1".into(), "s2e1".into()]).is_none());
+        assert!(resolve_search_node(&nodes, &["unknown".into()]).is_none());
+        assert!(resolve_search_node(&nodes, &[]).is_none());
     }
 }
 

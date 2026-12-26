@@ -243,12 +243,10 @@ fn legend_filter_item(
 }
 
 fn legend_tag_item(tag: &'static str, desc: &'static str) -> AnyView {
-    el(
+    crate::components::dom::el2(
         "cal-legend-item",
-        vec![
-            span_t("cal-pill-tag cal-legend-tag", tag.to_string()),
-            span_t("", desc.to_string()),
-        ],
+        span_t("cal-pill-tag cal-legend-tag", tag.to_string()),
+        span_t("", desc.to_string()),
     )
 }
 
@@ -259,7 +257,7 @@ fn render_legend_groups(
     let lib_legend = el(
         "cal-legend-group",
         vec![
-            span_t("cal-legend-group-label", "Library:".to_string()),
+            crate::components::dom::span_s("cal-legend-group-label", "Library:"),
             legend_filter_item(
                 EventStatus::Missing,
                 "Missing",
@@ -300,7 +298,7 @@ fn render_legend_groups(
     let disc_legend = el(
         "cal-legend-group",
         vec![
-            span_t("cal-legend-group-label", "Discovery & Tags:".to_string()),
+            crate::components::dom::span_s("cal-legend-group-label", "Discovery & Tags:"),
             legend_filter_item(
                 EventStatus::Radar,
                 "Radar",
@@ -313,7 +311,7 @@ fn render_legend_groups(
             legend_tag_item("FIN", "= Finale"),
         ],
     );
-    el("cal-legend-groups", vec![lib_legend, disc_legend])
+    crate::components::dom::el2("cal-legend-groups", lib_legend, disc_legend)
 }
 
 /// What this stretch of the calendar holds, in one sentence.
@@ -355,7 +353,7 @@ pub fn schedule_view() -> AnyView {
         .as_deref()
         .and_then(CalDate::parse_iso)
         .unwrap_or(initial_today);
-    let day_panel = RwSignal::new(true);
+    let day_panel = crate::components::dom::sig_bool(true);
 
     let anchor = RwSignal::new(initial_day);
     let selected_day = RwSignal::new(initial_day);
@@ -394,23 +392,23 @@ pub fn schedule_view() -> AnyView {
     let events = RwSignal::new(Vec::<CalendarEvent>::new());
     let premieres = RwSignal::new(PremieresGroups::default());
     let fetch_state = RwSignal::new(FetchState::Loading);
-    let calendar_loaded = RwSignal::new(false);
-    let premieres_loaded = RwSignal::new(false);
-    let fetch_gen = RwSignal::new(0u64);
-    let retry_tick = RwSignal::new(0u64);
+    let calendar_loaded = crate::components::dom::sig_bool(false);
+    let premieres_loaded = crate::components::dom::sig_bool(false);
+    let fetch_gen = crate::components::dom::sig_u64(0);
+    let retry_tick = crate::components::dom::sig_u64(0);
 
     let conflict_count = RwSignal::new(0i64);
-    let horizon_conflicts = RwSignal::new(Vec::<Value>::new());
-    let horizon_recent = RwSignal::new(Vec::<Value>::new());
-    let curate_preview = RwSignal::new(Option::<Value>::None);
-    let radar_drawer_open = RwSignal::new(false);
+    let horizon_conflicts = crate::components::dom::sig_vals();
+    let horizon_recent = crate::components::dom::sig_vals();
+    let curate_preview = crate::components::dom::sig_opt_val();
+    let radar_drawer_open = crate::components::dom::sig_bool(false);
     let radar_tab = RwSignal::new("recent".to_string());
     let radar_filter = RwSignal::new("all".to_string());
-    let drawer_gen = RwSignal::new(0u64);
-    let recent_gen = RwSignal::new(0u64);
+    let drawer_gen = crate::components::dom::sig_u64(0);
+    let recent_gen = crate::components::dom::sig_u64(0);
 
-    let sync_busy = RwSignal::new(false);
-    let action_busy = RwSignal::new(Option::<String>::None);
+    let sync_busy = crate::components::dom::sig_bool(false);
+    let action_busy = crate::components::dom::sig_opt_str();
 
     // Close Radar Ops drawer when global Escape fires.
     let initial_esc = app.escape_tick.get_untracked();
@@ -926,9 +924,9 @@ pub fn schedule_view() -> AnyView {
                                 </button>
                             }.into_any()
                         } else if legend_open.get() {
-                            span_t("field-hint", "Click a status to filter".to_string())
+                            crate::components::dom::span_s("field-hint", "Click a status to filter")
                         } else {
-                            span_t("field-hint", "Missing · Today · Scheduled · Downloaded · Radar · NEW/RET/FIN".to_string())
+                            crate::components::dom::span_s("field-hint", "Missing · Today · Scheduled · Downloaded · Radar · NEW/RET/FIN")
                         }
                     }}
                 </div>

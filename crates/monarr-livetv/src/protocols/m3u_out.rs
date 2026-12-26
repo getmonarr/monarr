@@ -666,6 +666,19 @@ async fn serve_live_hls_segment(
     }
 }
 
+pub(crate) fn extract_vod_poster_url(metadata_json: &str) -> Option<String> {
+    let meta: serde_json::Value = serde_json::from_str(metadata_json).ok()?;
+    for key in ["stream_icon", "cover"] {
+        if let Some(raw) = meta.get(key).and_then(serde_json::Value::as_str) {
+            let trimmed = raw.trim();
+            if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
 async fn serve_signed_logo(
     State(engine): State<LiveTvEngine>,
     AxumPath((logo_sig, logo_id)): AxumPath<(String, String)>,
@@ -674,47 +687,73 @@ async fn serve_signed_logo(
         return (StatusCode::FORBIDDEN, "invalid logo signature").into_response();
     }
 
-    let Some(channel) = engine
-        .db()
-        .get_livetv_channel(&logo_id)
-        .await
-        .ok()
-        .flatten()
-    else {
-        return (StatusCode::NOT_FOUND, "logo not found").into_response();
-    };
-    let Some(logo_url) = channel
-        .logo_url_hint
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-    else {
-        return (StatusCode::NOT_FOUND, "channel has no logo").into_response();
-    };
-
-    // Determine whether the channel's primary source explicitly permits private IP fetches.
-    let allow_private = if let Ok(bound) = engine
-        .db()
-        .list_livetv_channel_bound_streams(&channel.id)
-        .await
-    {
-        if let Some(first) = bound.first() {
-            engine
-                .db()
-                .get_livetv_source(&first.stream.source_id)
-                .await
-                .ok()
-                .flatten()
-                .is_some_and(|s| s.allow_private_ip)
+    let (logo_url, allow_private) = if let Some(vod_id) = logo_id.strip_prefix("vod_") {
+        let Some(mapping) = engine
+            .db()
+            .get_livetv_vod_mapping(vod_id)
+            .await
+            .ok()
+            .flatten()
+            .filter(|m| m.enabled)
+        else {
+            return (StatusCode::NOT_FOUND, "poster not found").into_response();
+        };
+        let Some(url) = extract_vod_poster_url(&mapping.metadata_json) else {
+            return (StatusCode::NOT_FOUND, "vod item has no poster").into_response();
+        };
+        let allow_priv = engine
+            .db()
+            .get_livetv_source(&mapping.source_id)
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|s| s.allow_private_ip);
+        (url, allow_priv)
+    } else {
+        let Some(channel) = engine
+            .db()
+            .get_livetv_channel(&logo_id)
+            .await
+            .ok()
+            .flatten()
+        else {
+            return (StatusCode::NOT_FOUND, "logo not found").into_response();
+        };
+        let Some(url) = channel
+            .logo_url_hint
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+        else {
+            return (StatusCode::NOT_FOUND, "channel has no logo").into_response();
+        };
+        // Determine whether the channel's primary source explicitly permits private IP fetches.
+        let allow_priv = if let Ok(bound) = engine
+            .db()
+            .list_livetv_channel_bound_streams(&channel.id)
+            .await
+        {
+            if let Some(first) = bound.first() {
+                engine
+                    .db()
+                    .get_livetv_source(&first.stream.source_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|s| s.allow_private_ip)
+            } else {
+                false
+            }
         } else {
             false
-        }
-    } else {
-        false
+        };
+        (url, allow_priv)
     };
 
     match engine
         .logos()
-        .get_or_fetch_logo(&logo_id, logo_url, allow_private)
+        .get_or_fetch_logo(&logo_id, &logo_url, allow_private)
         .await
     {
         Ok((bytes, ct)) => {

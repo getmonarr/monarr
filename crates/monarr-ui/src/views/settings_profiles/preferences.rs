@@ -123,27 +123,24 @@ pub(super) fn pending(ctx: ProfilesCtx) -> Option<AnyView> {
         match state.get() {
             Some(error) if error.is_empty() => (),
             Some(error) => {
-                return Some(sk::el(
+                return Some(crate::components::dom::el3(
                     "card stack",
-                    vec![
-                        sk::h3_t("card-title", "Couldn’t load profile settings".into()),
-                        sk::p_t("workspace-description", error),
-                        sk::el(
-                            "flex wrap",
-                            vec![
-                                sk::btn("btn primary", "Retry", move || bump_local_tick(ctx)),
-                                sk::btn("btn", "Check modules", move || {
-                                    ctx.app.navigate(Route::Settings(SettingsTab::Setup))
-                                }),
-                            ],
-                        ),
-                    ],
+                    crate::components::dom::h3_s("card-title", "Couldn’t load profile settings"),
+                    sk::p_t("workspace-description", error),
+                    crate::components::dom::el2(
+                        "flex wrap",
+                        sk::btn("btn primary", "Retry", move || bump_local_tick(ctx)),
+                        sk::btn("btn", "Check modules", move || {
+                            ctx.app.navigate(Route::Settings(SettingsTab::Setup))
+                        }),
+                    ),
                 ))
             }
             None => loading = true,
         }
     }
-    loading.then(|| sk::p_t("workspace-description", "Loading quality profiles…".into()))
+    loading
+        .then(|| crate::components::dom::p_s("workspace-description", "Loading quality profiles…"))
 }
 
 pub(super) fn header(ctx: ProfilesCtx) -> AnyView {
@@ -169,19 +166,17 @@ pub(super) fn header(ctx: ProfilesCtx) -> AnyView {
                 "profile-import",
                 "btn",
                 sk::text("Import profiles"),
-                vec![sk::el(
+                vec![crate::components::dom::el2(
                     "card stack",
-                    vec![
-                        sk::btn("btn", "Sync TRaSH Guides", move || {
-                            ctx.trash_result.set(Value::Null);
-                            ctx.trash_open.set(true);
-                            reload_trash_bundles(ctx);
-                        }),
-                        sk::btn("btn", "Import Recyclarr YAML", move || {
-                            ctx.yaml_result.set(Value::Null);
-                            ctx.yaml_open.set(true);
-                        }),
-                    ],
+                    sk::btn("btn", "Sync TRaSH Guides", move || {
+                        ctx.trash_result.set(Value::Null);
+                        ctx.trash_open.set(true);
+                        reload_trash_bundles(ctx);
+                    }),
+                    sk::btn("btn", "Import Recyclarr YAML", move || {
+                        ctx.yaml_result.set(Value::Null);
+                        ctx.yaml_open.set(true);
+                    }),
                 )],
             )
         },
@@ -285,21 +280,22 @@ pub(super) fn starter(ctx: ProfilesCtx, existing: bool) -> AnyView {
         sk::el(
             "quality-preview",
             vec![
-                sk::el("quality-frame", vec![sk::strong_t(res.into())]),
-                sk::h3_t("", "What this allows".into()),
+                crate::components::dom::el1("quality-frame", sk::strong_t(res.into())),
+                crate::components::dom::h3_s("", "What this allows"),
                 sk::p_t("", allowed),
                 sk::p_t(
                     "",
                     crate::api::sbuf!("Stop upgrading at Blu-ray ", res, "."),
                 ),
-                sk::p_t(
+                crate::components::dom::p_s(
                     "field-hint",
-                    "Only titles you assign to this profile are affected.".into(),
+                    "Only titles you assign to this profile are affected.",
                 ),
             ],
         )
     });
-    let actions = sk::el("flex wrap", vec![save_button(ctx, true), customize, cancel]);
+    let actions =
+        crate::components::dom::el3("flex wrap", save_button(ctx, true), customize, cancel);
     view! {
         <div class="quality-builder card">
             <fieldset class="quality-form" disabled=move || q.saving.get()>

@@ -488,9 +488,9 @@ impl Boards {
         let board = Board::new();
         let again = RwSignal::new(());
         wall::on_resize(again);
-        let all = RwSignal::new(false);
-        let hidden = RwSignal::new(0usize);
-        let lit = RwSignal::new(BTreeSet::<String>::new());
+        let all = crate::components::dom::sig_bool(false);
+        let hidden = crate::components::dom::sig_usize(0);
+        let lit = crate::components::dom::sig_set_str();
         let light = move || {
             let now = self.rows.try_with_untracked(|rows| {
                 rows.iter()
@@ -681,7 +681,7 @@ impl Boards {
     ) -> AnyView {
         let audit = RwSignal::new(Option::<Result<Value, ()>>::None);
         // The last check failed, so what is shown is from an earlier one.
-        let old = RwSignal::new(false);
+        let old = crate::components::dom::sig_bool(false);
         let app = self.app;
         let busy = StoredValue::new(false);
         Effect::new(move |_| {
@@ -765,7 +765,7 @@ impl Boards {
         // Each choice remembers why it was made. When that no longer holds, or
         // the transfer has left the board, it is not chosen any more.
         let chosen = RwSignal::new(Chosen::new());
-        let dropped = RwSignal::new(0usize);
+        let dropped = crate::components::dom::sig_usize(0);
         let place = move |hash: &str| {
             known
                 .with_untracked(|k| k.as_ref().map(|k| k.get(hash).copied()))
@@ -799,8 +799,8 @@ impl Boards {
             .into_iter()
             .map(|loss| {
                 let board = Board::new();
-                let all = RwSignal::new(false);
-                let hidden = RwSignal::new(0usize);
+                let all = crate::components::dom::sig_bool(false);
+                let hidden = crate::components::dom::sig_usize(0);
                 let count = Memo::new(move |_| total(loss));
                 let draw = move || {
                     let Some(Some(Ok(wall))) = report.try_get_untracked() else {
@@ -920,12 +920,15 @@ impl Boards {
                 );
             }
             if known.with(Option::is_none) {
-                return d::p_t("field-hint", "Checking what each transfer shares…".into());
+                return crate::components::dom::p_s(
+                    "field-hint",
+                    "Checking what each transfer shares…",
+                );
             }
             if audit.with(|a| matches!(a, Some(Ok(a)) if b_field(a, &["hydration_degraded"]))) {
-                return d::p_t(
+                return crate::components::dom::p_s(
                     "field-hint",
-                    "Some files could not be checked, so nothing is offered as free space.".into(),
+                    "Some files could not be checked, so nothing is offered as free space.",
                 );
             }
             if old.get() {

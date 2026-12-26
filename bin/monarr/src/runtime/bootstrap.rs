@@ -1795,6 +1795,8 @@ impl MonarrRuntime {
             ))]
             postprocess_worker,
             #[cfg(feature = "plex")]
+            stream_defer_flag: Arc::clone(&stream_defer_flag),
+            #[cfg(feature = "plex")]
             plex,
             #[cfg(feature = "media-subtitles")]
             bazarr,

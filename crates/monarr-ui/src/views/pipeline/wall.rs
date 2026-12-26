@@ -672,7 +672,7 @@ pub(crate) fn home_wall(app: AppState) -> AnyView {
     let board = Board::new();
     let again = RwSignal::new(());
     on_resize(again);
-    let shown = RwSignal::new(0usize);
+    let shown = crate::components::dom::sig_usize(0);
     let inspector = expect_context::<Inspector>();
     Effect::new(move |_| {
         again.track();

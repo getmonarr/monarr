@@ -33,7 +33,7 @@ pub(super) fn tagged_language(tag: &str) -> Option<Language> {
     .then_some(language)
 }
 
-pub(super) fn audio_languages(report: &Value, catalog: &str) -> Option<HashSet<Language>> {
+pub(crate) fn audio_languages(report: &Value, catalog: &str) -> Option<HashSet<Language>> {
     let expected = local::languages(catalog)?;
     let tracks: Vec<_> = report["streams"]
         .as_array()?

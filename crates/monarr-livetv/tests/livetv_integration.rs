@@ -4713,3 +4713,340 @@ async fn studio_create_retries_conflicts_and_client_validation() {
             .unwrap();
     }
 }
+
+#[tokio::test]
+async fn logo_signed_path_enriched_on_channels_guide_and_epg_now() {
+    let dir = tempdir().unwrap();
+    let engine = build_test_engine(LiveTvModuleConfig::default(), dir.path());
+    engine
+        .livetv_upsert_channel(json!({
+            "id": "ch-with-logo",
+            "name": "Logo News",
+            "channel_number": 10,
+            "enabled": true,
+            "logo_url_hint": "https://cdn.example.invalid/logo.png",
+        }))
+        .await
+        .unwrap();
+    engine
+        .livetv_upsert_channel(json!({
+            "id": "ch-no-logo",
+            "name": "Plain TV",
+            "channel_number": 11,
+            "enabled": true,
+        }))
+        .await
+        .unwrap();
+
+    let is_valid_signed = |val: &str, ch_id: &str| {
+        let rest = val
+            .strip_prefix("/livetv/logo/")
+            .and_then(|s| s.strip_suffix(&format!("/{ch_id}")));
+        rest.is_some_and(|sig| sig.len() == 32 && sig.bytes().all(|b| b.is_ascii_hexdigit()))
+    };
+
+    let page = engine.livetv_list_channels_page(json!({})).await.unwrap();
+    let items = page["items"].as_array().unwrap();
+    let with_logo = items.iter().find(|c| c["id"] == "ch-with-logo").unwrap();
+    let no_logo = items.iter().find(|c| c["id"] == "ch-no-logo").unwrap();
+    assert!(is_valid_signed(
+        with_logo["logo_signed_path"].as_str().unwrap(),
+        "ch-with-logo"
+    ));
+    assert!(no_logo["logo_signed_path"].is_null());
+
+    let guide = engine.livetv_epg_guide(json!({})).await.unwrap();
+    let gch = guide["channels"].as_array().unwrap();
+    let g_with = gch.iter().find(|c| c["id"] == "ch-with-logo").unwrap();
+    let g_no = gch.iter().find(|c| c["id"] == "ch-no-logo").unwrap();
+    assert!(is_valid_signed(
+        g_with["logo_signed_path"].as_str().unwrap(),
+        "ch-with-logo"
+    ));
+    assert!(g_no["logo_signed_path"].is_null());
+
+    let now = engine.livetv_epg_now(json!({})).await.unwrap();
+    let nch = now["items"].as_array().unwrap();
+    let n_with = nch
+        .iter()
+        .find(|c| c["channel_id"] == "ch-with-logo")
+        .unwrap();
+    let n_no = nch
+        .iter()
+        .find(|c| c["channel_id"] == "ch-no-logo")
+        .unwrap();
+    assert!(is_valid_signed(
+        n_with["logo_signed_path"].as_str().unwrap(),
+        "ch-with-logo"
+    ));
+    assert!(n_no["logo_signed_path"].is_null());
+}
+
+#[tokio::test]
+async fn vod_signed_poster_proxy_enrichment_adult_exclusion_and_svg_rejection() {
+    let dir = tempdir().unwrap();
+    let cfg = LiveTvModuleConfig {
+        logo_cache_max_mb: 8,
+        ..Default::default()
+    };
+    let engine = build_test_engine(cfg, dir.path());
+
+    // Minimal valid 1x1 PNG + hostile SVG served over local loopback.
+    const TINY_PNG: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
+        0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00,
+        0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49,
+        0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let poster_server = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.contains("/poster.svg") {
+                    let body =
+                        b"<svg xmlns='http://www.w3.org/2000/svg'><script>alert(1)</script></svg>";
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: image/svg+xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    let _ = sock.write_all(body).await;
+                } else {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        TINY_PNG.len()
+                    );
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    let _ = sock.write_all(TINY_PNG).await;
+                }
+            });
+        }
+    });
+
+    let now = Utc::now().to_rfc3339();
+    engine
+        .db()
+        .upsert_livetv_source(&LiveTvSourceRow {
+            id: "xc-poster".into(),
+            name: "XC Poster".into(),
+            kind: "xtream".into(),
+            enabled: true,
+            priority: 10,
+            host_hint: Some("127.0.0.1".into()),
+            vault_secret_key: None,
+            user_agent: None,
+            max_connections: 2,
+            allow_private_ip: true,
+            refresh_interval_secs: 3600,
+            filter_groups_json: "[]".into(),
+            max_streams_cap: 100,
+            account_status: Some("Active".into()),
+            account_expires_at: None,
+            upstream_max_conns: Some(2),
+            last_sync_at: Some(now.clone()),
+            last_sync_streams: 0,
+            last_error: None,
+            sync_vod: true,
+            sync_series: true,
+            filter_vod_categories_json: "[]".into(),
+            filter_series_categories_json: "[]".into(),
+            dvr_preempt_live: false,
+            default_stream_format: "ts".into(),
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        })
+        .await
+        .unwrap();
+
+    let png_url = format!("http://{addr}/poster.png");
+    let svg_url = format!("http://{addr}/poster.svg");
+    engine
+        .db()
+        .upsert_livetv_vod_mappings_batch(&[
+            monarr_db::livetv::LiveTvVodMappingRow {
+                id: "vod-ok".into(),
+                source_id: "xc-poster".into(),
+                stream_id: None,
+                vod_kind: "movie".into(),
+                external_id: "101".into(),
+                title: "Harbor Lights (2025)".into(),
+                year: Some(2025),
+                tmdb_id: Some(999),
+                catalog_item_id: None,
+                category_name: Some("Drama".into()),
+                container_ext: Some("mkv".into()),
+                metadata_json: json!({
+                    "stream_icon": png_url,
+                    "rating": "8.4",
+                    "plot": "Quiet harbor mystery.",
+                    "genre": "Drama",
+                    "added": "1735000000"
+                })
+                .to_string(),
+                enabled: true,
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            },
+            monarr_db::livetv::LiveTvVodMappingRow {
+                id: "vod-svg".into(),
+                source_id: "xc-poster".into(),
+                stream_id: None,
+                vod_kind: "movie".into(),
+                external_id: "102".into(),
+                title: "Bad SVG Film (2024)".into(),
+                year: Some(2024),
+                tmdb_id: None,
+                catalog_item_id: None,
+                category_name: Some("Drama".into()),
+                container_ext: Some("mp4".into()),
+                metadata_json: json!({ "stream_icon": svg_url }).to_string(),
+                enabled: true,
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            },
+            monarr_db::livetv::LiveTvVodMappingRow {
+                id: "vod-off".into(),
+                source_id: "xc-poster".into(),
+                stream_id: None,
+                vod_kind: "movie".into(),
+                external_id: "103".into(),
+                title: "Disabled Film".into(),
+                year: Some(2023),
+                tmdb_id: None,
+                catalog_item_id: None,
+                category_name: Some("Drama".into()),
+                container_ext: Some("mp4".into()),
+                metadata_json: json!({ "stream_icon": png_url }).to_string(),
+                enabled: false,
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            },
+            monarr_db::livetv::LiveTvVodMappingRow {
+                id: "vod-xxx".into(),
+                source_id: "xc-poster".into(),
+                stream_id: None,
+                vod_kind: "movie".into(),
+                external_id: "104".into(),
+                title: "Hidden Adult".into(),
+                year: Some(2026),
+                tmdb_id: None,
+                catalog_item_id: None,
+                category_name: Some("XXX 18+".into()),
+                container_ext: Some("mp4".into()),
+                metadata_json: "{}".into(),
+                enabled: true,
+                created_at: now.clone(),
+                updated_at: now,
+            },
+        ])
+        .await
+        .unwrap();
+
+    // Enriched mappings omit raw provider URLs, return signed same-origin poster_url, and exclude adult by default.
+    let page = engine
+        .livetv_vod_mappings(json!({ "vod_kind": "movie", "sort": "year_desc" }))
+        .await
+        .unwrap();
+    assert_eq!(page["total"], 2);
+    let first = &page["items"][0];
+    assert_eq!(first["id"], "vod-ok");
+    let signed_poster = first["poster_url"].as_str().unwrap().to_string();
+    assert!(
+        signed_poster.starts_with("/livetv/logo/"),
+        "{signed_poster}"
+    );
+    assert!(signed_poster.ends_with("/vod_vod-ok"), "{signed_poster}");
+    assert_eq!(first["rating"], 8.4);
+    assert_eq!(first["plot"], "Quiet harbor mystery.");
+    assert_eq!(first["genre"], "Drama");
+    assert_eq!(first["added_at"], 1735000000);
+    assert_eq!(first["in_library"], false);
+
+    let cats = engine
+        .livetv_vod_categories(json!({ "vod_kind": "movie" }))
+        .await
+        .unwrap();
+    let cat_names: Vec<&str> = cats["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|c| c["category_name"].as_str())
+        .collect();
+    assert_eq!(cat_names, vec!["Drama"]);
+
+    let app = engine.protocol_router();
+    // Valid signature returns PNG with nosniff.
+    let ok_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(&signed_poster)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_resp.status(), StatusCode::OK);
+    assert_eq!(
+        ok_resp.headers().get(header::CONTENT_TYPE).unwrap(),
+        "image/png"
+    );
+    assert_eq!(
+        ok_resp
+            .headers()
+            .get(header::X_CONTENT_TYPE_OPTIONS)
+            .unwrap(),
+        "nosniff"
+    );
+
+    // Bad signature rejected fail-closed (403).
+    let bad_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/livetv/logo/00000000000000000000000000000000/vod_vod-ok")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_resp.status(), StatusCode::FORBIDDEN);
+
+    // Hostile SVG rejected (415).
+    let svg_signed = page["items"][1]["poster_url"].as_str().unwrap().to_string();
+    let svg_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(&svg_signed)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(svg_resp.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+
+    // Disabled mapping rejected (404).
+    let off_signed = engine.logos().signed_logo_path("vod_vod-off");
+    let off_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(&off_signed)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(off_resp.status(), StatusCode::NOT_FOUND);
+
+    poster_server.abort();
+}

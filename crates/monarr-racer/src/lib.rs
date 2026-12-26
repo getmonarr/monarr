@@ -138,6 +138,8 @@ impl RacerEngine {
             init_tel.insert(
                 net.name.clone(),
                 NetworkTelemetry {
+                    name: net.name.clone(),
+                    network_id: None,
                     connected: false,
                     tracker_preset: net
                         .tracker_preset
@@ -279,6 +281,78 @@ impl RacerEngine {
             .remove(&key);
     }
 
+    fn find_telemetry_mut<'a>(
+        tel: &'a mut HashMap<String, NetworkTelemetry>,
+        network: &str,
+    ) -> Option<&'a mut NetworkTelemetry> {
+        if tel.contains_key(network) {
+            return tel.get_mut(network);
+        }
+        let target_key = tel
+            .iter()
+            .find(|(k, t)| k.eq_ignore_ascii_case(network) || t.name.eq_ignore_ascii_case(network))
+            .map(|(k, _)| k.clone())?;
+        tel.get_mut(&target_key)
+    }
+
+    pub fn register_network(&self, spec: &SupervisedNetworkSpec) {
+        let mut tel = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
+        let preset = spec
+            .config
+            .tracker_preset
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| {
+                if !spec.definition_id.trim().is_empty() {
+                    spec.definition_id.clone()
+                } else {
+                    "generic".to_string()
+                }
+            });
+        let network_id = (!spec.network_id.trim().is_empty()).then(|| spec.network_id.clone());
+        if let Some(existing) = Self::find_telemetry_mut(&mut tel, &spec.config.name) {
+            existing.name = spec.config.name.clone();
+            existing.network_id = network_id;
+            existing.tracker_preset = preset;
+            existing.server = spec.config.server.clone();
+            existing.port = spec.config.port;
+            existing.nick = spec.config.nick.clone();
+            existing.join_on_invite_only = spec.config.join_on_invite_only;
+            existing.configured_channels = spec.config.channels.clone();
+        } else {
+            tel.insert(
+                spec.config.name.clone(),
+                NetworkTelemetry {
+                    name: spec.config.name.clone(),
+                    network_id,
+                    connected: false,
+                    tracker_preset: preset,
+                    server: spec.config.server.clone(),
+                    port: spec.config.port,
+                    nick: spec.config.nick.clone(),
+                    join_on_invite_only: spec.config.join_on_invite_only,
+                    configured_channels: spec.config.channels.clone(),
+                    ..Default::default()
+                },
+            );
+        }
+    }
+
+    pub fn unregister_network(&self, network_name: &str) {
+        if self
+            .cfg
+            .irc_networks
+            .iter()
+            .any(|n| n.name.eq_ignore_ascii_case(network_name))
+        {
+            return;
+        }
+        let mut tel = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
+        tel.retain(|k, t| {
+            !k.eq_ignore_ascii_case(network_name) && !t.name.eq_ignore_ascii_case(network_name)
+        });
+    }
+
     /// Scopes an outbound-proof violation or policy disconnect strictly to `network`
     /// without tripping the global `kill_switched` circuit across all other IRC networks.
     pub fn trigger_network_disconnect(&self, network: &str, reason: impl Into<String>) {
@@ -302,7 +376,7 @@ impl RacerEngine {
         }
         {
             let mut tel = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(t) = tel.get_mut(network) {
+            if let Some(t) = Self::find_telemetry_mut(&mut tel, network) {
                 t.connected = false;
                 t.joined_channels.clear();
                 t.last_error = Some(reason_str.clone());
@@ -575,7 +649,7 @@ impl RacerEngine {
         }
         {
             let mut tel = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(t) = tel.get_mut(network) {
+            if let Some(t) = Self::find_telemetry_mut(&mut tel, network) {
                 t.connected = false;
                 t.joined_channels.clear();
                 t.last_error = Some(reason_str.clone());
@@ -931,7 +1005,7 @@ impl RacerEngine {
         let now = Utc::now();
         {
             let mut tel = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(t) = tel.get_mut(network_name) {
+            if let Some(t) = Self::find_telemetry_mut(&mut tel, network_name) {
                 t.announces_seen += 1;
                 t.last_announce_at = Some(now);
             }
@@ -1659,7 +1733,7 @@ impl IrcHost for RacerEngine {
 
     fn set_connected(&self, network: &str, connected: bool, error: Option<String>) {
         let mut tel = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(t) = tel.get_mut(network) {
+        if let Some(t) = Self::find_telemetry_mut(&mut tel, network) {
             t.connected = connected;
             if connected {
                 t.last_connected_at = Some(Utc::now());
@@ -1670,7 +1744,7 @@ impl IrcHost for RacerEngine {
 
     fn set_channel_joined(&self, network: &str, channel: &str, joined: bool) {
         let mut tel = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(t) = tel.get_mut(network) {
+        if let Some(t) = Self::find_telemetry_mut(&mut tel, network) {
             if joined {
                 t.joined_channels.insert(channel.to_string());
             } else {
@@ -1682,7 +1756,7 @@ impl IrcHost for RacerEngine {
 
     fn record_reconnect(&self, network: &str, error: Option<String>) {
         let mut tel = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(t) = tel.get_mut(network) {
+        if let Some(t) = Self::find_telemetry_mut(&mut tel, network) {
             t.connected = false;
             t.joined_channels.clear();
             t.reconnect_count += 1;
@@ -1724,6 +1798,14 @@ impl IrcHost for RacerEngine {
 
     fn clear_network_kill_switch(&self, network: &str) {
         self.clear_network_kill_switch_flag(network);
+    }
+
+    fn register_network(&self, spec: &SupervisedNetworkSpec) {
+        self.register_network(spec);
+    }
+
+    fn unregister_network(&self, network_name: &str) {
+        self.unregister_network(network_name);
     }
 }
 
@@ -6027,5 +6109,71 @@ mod tests {
         assert!(eng.is_kill_switched());
         eng.kill_switched.store(false, Ordering::SeqCst);
         assert!(eng.process_announce(ann).is_some());
+    }
+
+    #[test]
+    fn db_supervised_network_registers_updates_and_unregisters_telemetry() {
+        let eng = RacerEngine::new(
+            RacerConfig {
+                irc_networks: vec![],
+                ..Default::default()
+            },
+            EventBus::default(),
+        );
+        let spec = SupervisedNetworkSpec {
+            network_id: "net-btn-1".into(),
+            config: monarr_core::config::IrcNetworkConfig {
+                name: "btn".into(),
+                server: "irc.broadcasthe.net".into(),
+                port: 6697,
+                nick: "tester".into(),
+                tracker_preset: Some("btn".into()),
+                channels: vec!["#btn-announce".into()],
+                ..Default::default()
+            },
+            definition_id: "btn".into(),
+            enabled: true,
+            sasl_mechanism: SaslMechanism::None,
+            server_password: None,
+            announce_bots: vec![],
+            allow_private_or_plaintext: false,
+        };
+
+        assert_eq!(
+            eng.status_snapshot()["networks"].as_array().unwrap().len(),
+            0
+        );
+        IrcHost::register_network(&eng, &spec);
+        IrcHost::set_connected(&eng, "btn", true, None);
+        IrcHost::set_channel_joined(&eng, "btn", "#btn-announce", true);
+        eng.record_observation(
+            "btn",
+            &IrcAnnounce {
+                tracker: "btn".into(),
+                title: "Telemetry.Check.S01E01.1080p.WEB-DL".into(),
+                download_url: "irc://btn/torrent/42".into(),
+                size_bytes: 512_000_000,
+                is_freeleech: true,
+                metadata: None,
+            },
+        );
+        // Re-registering metadata preserves live counters and joined channels.
+        IrcHost::register_network(&eng, &spec);
+
+        let snap = eng.status_snapshot();
+        let nets = snap["networks"].as_array().unwrap();
+        assert_eq!(nets.len(), 1);
+        assert_eq!(nets[0]["name"], "btn");
+        assert_eq!(nets[0]["network_id"], "net-btn-1");
+        assert_eq!(nets[0]["connected"], true);
+        assert_eq!(nets[0]["joined_channels"], json!(["#btn-announce"]));
+        assert_eq!(nets[0]["announces_seen"], 1);
+        assert!(nets[0]["last_announce_at"].is_string());
+
+        IrcHost::unregister_network(&eng, "BTN");
+        assert_eq!(
+            eng.status_snapshot()["networks"].as_array().unwrap().len(),
+            0
+        );
     }
 }

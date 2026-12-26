@@ -1607,6 +1607,48 @@ mod tests {
             ctx.delete_policy = dp;
             assert!(keeps(&t, &ctx));
         }
+
+        // With legacy_hnr_protected=true (as set at grab time on private torrents):
+        // BTN <10% progress + verified empty queue clears detach, while a non-BTN tracker
+        // with an unsatisfied HnR minimum remains hard-protected.
+        ctx.delete_policy = Some(DeletePolicy::TorrentOnly);
+        ctx.confirmed_never_started = true;
+        ctx.legacy_hnr_protected = true;
+        ctx.enforce_active_state_guard = false;
+        let btn_decision = evaluate_transfer_decision_with_context(&t, &ctx, now).0;
+        assert_eq!(
+            btn_decision.permissions.detach,
+            monarr_core::SafetyDisposition::KnownSafe,
+            "BTN <10% stopped empty-queue detach should clear legacy_hnr_protected: {:?}",
+            btn_decision.reasons
+        );
+
+        let mut cfg_other = cfg.clone();
+        cfg_other.tracker_rules = vec![monarr_core::config::TrackerGuardianRule {
+            tracker_domain: "other.example".into(),
+            min_seed_hours: 72.0,
+            min_ratio: 1.0,
+            max_seed_days: None,
+            bonus_point_keep: true,
+            delete_policy: None,
+            categories: vec![],
+        }];
+        let t_other = TransferInfo {
+            tracker_domain: Some("other.example".into()),
+            ..t
+        };
+        let mut ctx_other = TransferSafetyContext::for_guardian(&cfg_other, &rules, now);
+        ctx_other.instance_id = Some(t_other.instance_id.clone());
+        ctx_other.delete_policy = Some(DeletePolicy::TorrentOnly);
+        ctx_other.confirmed_never_started = true;
+        ctx_other.legacy_hnr_protected = true;
+        ctx_other.enforce_active_state_guard = false;
+        let other_decision = evaluate_transfer_decision_with_context(&t_other, &ctx_other, now).0;
+        assert_eq!(
+            other_decision.permissions.detach,
+            monarr_core::SafetyDisposition::Protected,
+            "non-BTN tracker with unsatisfied HnR must stay protected even when empty-queue verified"
+        );
     }
 
     #[test]

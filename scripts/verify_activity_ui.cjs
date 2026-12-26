@@ -31,6 +31,10 @@ runWithBrowserSession(async ({ page, base, errors }) => {
   await page.routeWebSocket(socket, ws => { stream = ws; });
   let pending;
   let delayDelete = true;
+  let allowPause = false;
+  let pausedOnce = false;
+  let dryRunBonusVeto = false;
+  let pauseAction = base + '/api/v1/transfers/' + 'b'.repeat(40) + '/control';
   // Never forward mutations, including malformed or unexpected batch requests.
   await page.route(base + '/**', async route => {
     const request = route.request();
@@ -39,9 +43,24 @@ runWithBrowserSession(async ({ page, base, errors }) => {
         request.postDataJSON().scope === 'events') {
       return route.fulfill({ json: { ticket: 'fixture' } });
     }
+    if (allowPause && request.url() === pauseAction && request.method() === 'POST' &&
+        request.postDataJSON().action === 'pause') {
+      pausedOnce = true;
+      dryRunBonusVeto = false;
+      audit = { entries: [{ info_hash: 'b'.repeat(40), name: 'Glass.Harbor.S01.720p.WEB',
+        classification: 'protected_bonus', hnr_protected: false }] };
+      return route.fulfill({ json: { ok: true } });
+    }
     if (request.url() === batch && request.method() === 'POST') {
       const body = request.postDataJSON();
       const policy = body.action?.delete_policy;
+      if (dryRunBonusVeto && body.dry_run === true && body.action?.action === 'remove' &&
+          body.hashes?.length === 1 && body.hashes[0] === 'b'.repeat(40) &&
+          policy === 'torrent_only') {
+        return route.fulfill({ status: 403, json: {
+          error: "protocol/policy violation: Removal blocked by the tracker's bonus-point retention rule.",
+        } });
+      }
       if (body.dry_run === true && body.action?.action === 'remove' &&
           body.hashes?.length === 1 && [rows()[0].info_hash, 'c'.repeat(40)].includes(body.hashes[0]) &&
           ['torrent_only', 'safe_hardlink'].includes(policy)) {
@@ -56,6 +75,17 @@ runWithBrowserSession(async ({ page, base, errors }) => {
           target_results: [{ permissions: { detach: 'known_safe' } }],
           unshared_files_to_delete: policy === 'safe_hardlink' ? 3 : 0,
           files_to_remove: policy === 'safe_hardlink' ? ['one.mkv', 'two.mkv', 'three.mkv'] : [],
+        } });
+      }
+      if (pausedOnce && body.dry_run === true && body.action?.action === 'remove' &&
+          body.hashes?.length === 1 && body.hashes[0] === 'b'.repeat(40) &&
+          policy === 'torrent_only') {
+        return route.fulfill({ json: {
+          review_digest: 'review-empty', policy_digest: 'example-policy',
+          ok: true, dry_run: true, delete_policy: policy, verified_empty_queue: true,
+          hashes: ['b'.repeat(40)], holds: [],
+          target_results: [{ info_hash: 'b'.repeat(40), permissions: { detach: 'known_safe' } }],
+          unshared_files_to_delete: 0, files_to_remove: [],
         } });
       }
     }
@@ -101,7 +131,9 @@ runWithBrowserSession(async ({ page, base, errors }) => {
   const report1 = 'transfers?summary=true&attention=true&frames=true';
   await mock(report1, () => ({
     total: 3, active: 1, blocked: 1, download_rate_bps: 900000, upload_rate_bps: 0,
-    attention: [{ ...stalled, state: 'Stalled' }],
+    attention: [{ ...stalled, state: 'Stalled', title: 'Glass Harbor', part: 'Season 1',
+      item_id: 'glass', item_kind: 'tv', search_node_id: 'glass-s1', search_node_kind: 'season',
+      is_private: true, tracker_domain: 'tracker.example' }],
   }));
   const poster = '/api/v1/artwork/glass?exp=9999999999&sig=example';
   await page.route(base + poster, route => route.fulfill({
@@ -121,11 +153,53 @@ runWithBrowserSession(async ({ page, base, errors }) => {
   }));
   await mock(stalledPath, () => ({ info: stalled, peers: [], trackers: [
     { url: 'https://tracker.example/announce', status: 'working', num_peers: 1, num_seeds: 1, num_leeches: -1 },
-  ] }));
+  ], provenance: { bindings: [{
+    binding: { catalog_item_id: 'glass', blocklisted: false },
+    title: 'Glass Harbor', kind: 'tv',
+    search_node_id: 'glass-s1', search_node_kind: 'season', search_node_index: 1,
+  }] } }));
   await mock(stalledPath + '/diagnose', () => ({ cause: 'zero_peers' }));
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto(base + '/overview');
   const alert = page.locator('.transfer-alert');
+  const cspErrors = [];
+  page.on('console', msg => {
+    if (/Content Security Policy/i.test(msg.text())) cspErrors.push(msg.text());
+  });
+  for (const label of ['Request peers', 'Find release', 'Remove', 'View trackers']) {
+    const b = alert.getByRole('button', { name: label, exact: true });
+    await b.waitFor();
+    assert.ok((await b.boundingBox()).height >= 44, `${label} must be >=44px on mobile`);
+  }
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  await alert.getByRole('button', { name: 'Find release', exact: true }).click();
+  const isearchDialog = page.locator('.isearch');
+  await isearchDialog.getByText(/Interactive Search/).waitFor();
+  await isearchDialog.getByText(/Glass Harbor Season 1/).waitFor();
+  await page.keyboard.press('Escape');
+  await isearchDialog.waitFor({ state: 'detached' });
+
+  // Active 0% private torrent blocked by bonus-point rule offers Pause and recheck,
+  // which verifies empty-queue detach and unlocks Remove and keep files.
+  allowPause = true;
+  dryRunBonusVeto = true;
+  audit = { entries: [{ info_hash: stalled.info_hash, name: stalled.name,
+    classification: 'active_downloading', hnr_protected: false }] };
+  await alert.getByRole('button', { name: 'Remove', exact: true }).click();
+  const rmDialog = page.locator('.confirm-layer');
+  await rmDialog.getByText(/Remove Transfer — Glass\.Harbor\.S01\.720p\.WEB/).waitFor();
+  await rmDialog.getByRole('button', { name: 'Pause and recheck', exact: true }).click();
+  await rmDialog.getByText(/This paused transfer has no data/).waitFor();
+  await rmDialog.getByRole('checkbox').check();
+  assert.ok(await rmDialog.getByRole('button', { name: 'Remove and keep files' }).isEnabled());
+  await rmDialog.getByRole('button', { name: 'Cancel' }).click();
+  await rmDialog.waitFor({ state: 'detached' });
+  allowPause = false;
+  dryRunBonusVeto = false;
+  pausedOnce = false;
+  audit = { entries: [] };
+  console.log('PASS Home card direct actions, Interactive Search scoping, and Pause-and-recheck recovery');
+
   const opener = alert.getByRole('button', { name: 'View trackers' });
   const homeUrl = page.url();
   await opener.click();
@@ -137,6 +211,10 @@ runWithBrowserSession(async ({ page, base, errors }) => {
   await report.getByText('0 peers connected').waitFor();
   await report.getByText('Working', { exact: true }).waitFor();
   await report.getByText(/Tracker list locked/).waitFor();
+  const notice = report.locator('.inspect-notice');
+  for (const label of ['Find another release', 'Blocklist', 'Remove', 'Open in Library']) {
+    await notice.getByRole('button', { name: label, exact: true }).waitFor();
+  }
   const stats = report.locator('.tracker-stats > div');
   assert.equal(await stats.filter({ hasText: 'Peers reported' }).locator('strong').innerText(), '1');
   assert.equal(await stats.filter({ hasText: 'Leechers' }).locator('strong').innerText(), '—');
@@ -146,8 +224,9 @@ runWithBrowserSession(async ({ page, base, errors }) => {
   await page.keyboard.press('Escape');
   await report.waitFor({ state: 'detached' });
   assert.ok(await opener.evaluate(el => el === document.activeElement));
+  assert.deepEqual(cspErrors, []);
   assert.deepEqual(errors, []);
-  console.log('PASS cold Home tracker inspection, private lock and focus restoration after refresh');
+  console.log('PASS cold Home tracker inspection, inline notice actions, private lock and focus restoration after refresh');
 
   // Home reuses the header's client snapshots. Only a lost interface belongs
   // there, ahead of the transfers it may have stopped.
@@ -206,7 +285,8 @@ runWithBrowserSession(async ({ page, base, errors }) => {
   const framed = { title: 'Glass Harbor', part: 'Season 1', poster_url: poster, progress: 0.62 };
   await mock(report1, () => ({
     total: 3, active: 1, blocked: 1, download_rate_bps: 900000, upload_rate_bps: 0, arriving_total: 1,
-    attention: [{ ...stalled, ...framed, state: 'Stalled' }],
+    attention: [{ ...stalled, ...framed, state: 'Stalled', item_id: 'glass', item_kind: 'tv',
+      search_node_id: 'glass-s1', search_node_kind: 'season', is_private: true, tracker_domain: 'tracker.example' }],
     arriving: [{ ...rows()[0], ...framed, title: 'Night Ferry', part: null, eta_secs: 120 }],
   }));
   await page.goto(base + '/overview');

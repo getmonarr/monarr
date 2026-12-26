@@ -1084,7 +1084,23 @@ impl LiveTvEngine {
                 .unwrap_or(0),
         };
         let page = self.db.list_livetv_channels_page(filter).await?;
-        serde_json::to_value(page).map_err(|e| MonarrError::Internal(e.to_string()))
+        let mut val =
+            serde_json::to_value(&page).map_err(|e| MonarrError::Internal(e.to_string()))?;
+        if let Some(items) = val.get_mut("items").and_then(Value::as_array_mut) {
+            for (ch, item) in page.items.iter().zip(items.iter_mut()) {
+                if let Some(obj) = item.as_object_mut() {
+                    let logo_signed_path = ch
+                        .logo_url_hint
+                        .as_ref()
+                        .map(|_| self.logos.signed_logo_path(&ch.id));
+                    obj.insert(
+                        "logo_signed_path".into(),
+                        logo_signed_path.map(Value::String).unwrap_or(Value::Null),
+                    );
+                }
+            }
+        }
+        Ok(val)
     }
 
     pub async fn livetv_get_channel(&self, id: &str) -> Result<Value> {
@@ -1129,6 +1145,20 @@ impl LiveTvEngine {
                 format!("{}-{}", slugify(&name), short)
             });
 
+        let epg_channel_id = if req.get("epg_channel_id").is_some() {
+            match opt_nonempty_str(req.get("epg_channel_id")) {
+                Some(raw_id) if !raw_id.starts_with("ec-") => {
+                    match self.db.find_livetv_epg_channel_by_xmltv_id(&raw_id).await? {
+                        Some(found) => Some(found.id),
+                        None => Some(raw_id),
+                    }
+                }
+                other => other,
+            }
+        } else {
+            existing.as_ref().and_then(|e| e.epg_channel_id.clone())
+        };
+
         let row = LiveTvChannelRow {
             id: id.clone(),
             xc_stream_id: req
@@ -1152,11 +1182,7 @@ impl LiveTvEngine {
                 existing.as_ref().and_then(|e| e.logo_url_hint.clone())
             },
             logo_cache_key: existing.as_ref().and_then(|e| e.logo_cache_key.clone()),
-            epg_channel_id: if req.get("epg_channel_id").is_some() {
-                opt_nonempty_str(req.get("epg_channel_id"))
-            } else {
-                existing.as_ref().and_then(|e| e.epg_channel_id.clone())
-            },
+            epg_channel_id,
             epg_match_mode: opt_nonempty_str(req.get("epg_match_mode"))
                 .or_else(|| existing.as_ref().map(|e| e.epg_match_mode.clone()))
                 .unwrap_or_else(|| "auto".into()),
@@ -1756,6 +1782,50 @@ impl LiveTvEngine {
         serde_json::to_value(summary).map_err(|e| MonarrError::Internal(e.to_string()))
     }
 
+    pub async fn livetv_list_epg_channels(&self, query: Value) -> Result<Value> {
+        let epg_source_id = opt_nonempty_str(query.get("epg_source_id"));
+        let q = opt_nonempty_str(query.get("q")).map(|s| s.chars().take(128).collect::<String>());
+        let limit = query
+            .get("limit")
+            .and_then(Value::as_u64)
+            .map(|v| v as usize)
+            .unwrap_or(50)
+            .clamp(1, 200);
+        let rows = self
+            .db
+            .search_livetv_epg_channels(epg_source_id.as_deref(), q.as_deref(), limit)
+            .await?;
+        let source_names: std::collections::HashMap<String, String> = self
+            .db
+            .list_livetv_epg_sources()
+            .await?
+            .into_iter()
+            .map(|s| (s.id, s.name))
+            .collect();
+        let epg_channels: Vec<Value> = rows
+            .into_iter()
+            .map(|r| {
+                let src_name = source_names
+                    .get(&r.epg_source_id)
+                    .cloned()
+                    .unwrap_or_default();
+                json!({
+                    "id": r.id,
+                    "epg_source_id": r.epg_source_id,
+                    "epg_source_name": src_name,
+                    "xmltv_id": r.xmltv_id,
+                    "display_name": r.display_name,
+                    "normalized_name": r.normalized_name,
+                })
+            })
+            .collect();
+        let total_returned = epg_channels.len();
+        Ok(json!({
+            "epg_channels": epg_channels,
+            "total_returned": total_returned,
+        }))
+    }
+
     pub async fn livetv_epg_guide(&self, query: Value) -> Result<Value> {
         let now_utc = Utc::now().timestamp();
         let start_utc = query
@@ -1815,6 +1885,12 @@ impl LiveTvEngine {
             })
             .collect();
 
+        let epg_ids: Vec<String> = channels
+            .iter()
+            .filter_map(|c| c.epg_channel_id.clone())
+            .filter(|id| !id.trim().is_empty())
+            .collect();
+        let epg_meta = self.db.get_livetv_epg_channels_by_ids(&epg_ids).await?;
         let (progs, playout_revs) = playout::resolve_epg_programmes_with_playout(
             self, &channels, start_utc, end_utc, limit,
         )
@@ -1829,9 +1905,25 @@ impl LiveTvEngine {
                         "programmes".into(),
                         serde_json::to_value(ch_progs).unwrap_or_else(|_| json!([])),
                     );
+                    if let Some(meta) = ch.epg_channel_id.as_deref().and_then(|id| epg_meta.get(id))
+                    {
+                        obj.insert("epg_channel_display_name".into(), json!(meta.display_name));
+                        obj.insert("epg_xmltv_id".into(), json!(meta.xmltv_id));
+                    } else {
+                        obj.insert("epg_channel_display_name".into(), Value::Null);
+                        obj.insert("epg_xmltv_id".into(), Value::Null);
+                    }
                     if let Some(rev) = playout_revs.get(&ch.id) {
                         obj.insert("playout_revision".into(), json!(rev));
                     }
+                    let logo_signed_path = ch
+                        .logo_url_hint
+                        .as_ref()
+                        .map(|_| self.logos.signed_logo_path(&ch.id));
+                    obj.insert(
+                        "logo_signed_path".into(),
+                        logo_signed_path.map(Value::String).unwrap_or(Value::Null),
+                    );
                 }
                 val
             })
@@ -1886,10 +1978,15 @@ impl LiveTvEngine {
                     .iter()
                     .find(|p| p.start_utc <= now_utc && p.stop_utc > now_utc);
                 let next_p = list.iter().find(|p| p.start_utc > now_utc);
+                let logo_signed_path = ch
+                    .logo_url_hint
+                    .as_ref()
+                    .map(|_| self.logos.signed_logo_path(&ch.id));
                 json!({
                     "channel_id": ch.id,
                     "channel_number": ch.channel_number,
                     "channel_name": ch.name,
+                    "logo_signed_path": logo_signed_path,
                     "playout_revision": playout_revs.get(&ch.id).copied(),
                     "now": now_p,
                     "next": next_p,
@@ -2271,6 +2368,12 @@ impl LiveTvEngine {
         let vod_kind = opt_nonempty_str(query.get("vod_kind"));
         let category_name = opt_nonempty_str(query.get("category_name"));
         let search = opt_nonempty_str(query.get("search"));
+        let sort = opt_nonempty_str(query.get("sort"));
+        let year_min = query.get("year_min").and_then(Value::as_i64);
+        let year_max = query.get("year_max").and_then(Value::as_i64);
+        let starts_with = opt_nonempty_str(query.get("starts_with"));
+        let container_ext = opt_nonempty_str(query.get("container_ext"));
+        let library_status = opt_nonempty_str(query.get("library_status"));
         let limit = query
             .get("limit")
             .and_then(Value::as_u64)
@@ -2285,22 +2388,158 @@ impl LiveTvEngine {
             .get("include_adult")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let mut page = self
+        let page = self
             .db
             .list_livetv_vod_mappings_filtered(LiveTvVodFilter {
                 source_id,
                 vod_kind,
                 category_name,
                 search,
+                sort,
+                year_min,
+                year_max,
+                starts_with,
+                container_ext,
+                library_status,
+                include_adult,
                 limit,
                 offset,
             })
             .await?;
-        if !include_adult {
-            page.items
-                .retain(|m| !m.category_name.as_deref().is_some_and(is_adult_group_name));
+        let mapping_ids: Vec<String> = page.items.iter().map(|m| m.id.clone()).collect();
+        let dl_rows = self
+            .db
+            .list_livetv_vod_downloads_for_mappings(&mapping_ids)
+            .await
+            .unwrap_or_default();
+        let status_rank = |s: &str| match s {
+            "downloading" => 6,
+            "importing" => 5,
+            "queued" => 4,
+            "failed" => 3,
+            "completed" => 2,
+            "cancelled" => 1,
+            _ => 0,
+        };
+        let mut best_dl: std::collections::HashMap<&str, &monarr_db::livetv::LiveTvVodDownloadRow> =
+            std::collections::HashMap::new();
+        for dl in &dl_rows {
+            best_dl
+                .entry(dl.mapping_id.as_str())
+                .and_modify(|cur| {
+                    if status_rank(&dl.status) > status_rank(&cur.status) {
+                        *cur = dl;
+                    }
+                })
+                .or_insert(dl);
         }
-        serde_json::to_value(page).map_err(|e| MonarrError::Internal(e.to_string()))
+        let mut enriched = Vec::with_capacity(page.items.len());
+        for row in &page.items {
+            if !include_adult
+                && row
+                    .category_name
+                    .as_deref()
+                    .is_some_and(is_adult_group_name)
+            {
+                continue;
+            }
+            let mut obj = match serde_json::to_value(row)
+                .map_err(|e| MonarrError::Internal(e.to_string()))?
+            {
+                Value::Object(m) => m,
+                _ => continue,
+            };
+            let poster_url = protocols::m3u_out::extract_vod_poster_url(&row.metadata_json)
+                .map(|_| self.logos.signed_logo_path(&format!("vod_{}", row.id)));
+            let meta_val: Value = serde_json::from_str(&row.metadata_json).unwrap_or(Value::Null);
+            let rating = meta_val.get("rating").and_then(|v| {
+                v.as_f64()
+                    .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+                    .filter(|n| n.is_finite() && *n > 0.0 && *n <= 10.0)
+            });
+            let opt_meta_str = |key: &str| -> Option<String> {
+                meta_val
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            };
+            let added_at = meta_val.get("added").and_then(|v| {
+                v.as_i64()
+                    .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+                    .filter(|n| *n > 0)
+            });
+            let dl_opt = best_dl.get(row.id.as_str()).copied();
+            let in_library = row.catalog_item_id.is_some()
+                || dl_rows
+                    .iter()
+                    .any(|d| d.mapping_id == row.id && d.status == "completed");
+            obj.insert(
+                "poster_url".into(),
+                poster_url.map(Value::String).unwrap_or(Value::Null),
+            );
+            obj.insert(
+                "rating".into(),
+                rating.map(|r| json!(r)).unwrap_or(Value::Null),
+            );
+            obj.insert(
+                "plot".into(),
+                opt_meta_str("plot")
+                    .map(Value::String)
+                    .unwrap_or(Value::Null),
+            );
+            obj.insert(
+                "genre".into(),
+                opt_meta_str("genre")
+                    .map(Value::String)
+                    .unwrap_or(Value::Null),
+            );
+            obj.insert(
+                "added_at".into(),
+                added_at.map(|n| json!(n)).unwrap_or(Value::Null),
+            );
+            obj.insert("in_library".into(), Value::Bool(in_library));
+            obj.insert(
+                "download_status".into(),
+                dl_opt
+                    .map(|d| Value::String(d.status.clone()))
+                    .unwrap_or(Value::Null),
+            );
+            obj.insert(
+                "download_id".into(),
+                dl_opt
+                    .map(|d| Value::String(d.id.clone()))
+                    .unwrap_or(Value::Null),
+            );
+            obj.insert(
+                "download_bytes".into(),
+                dl_opt
+                    .map(|d| json!(d.bytes_downloaded))
+                    .unwrap_or(Value::Null),
+            );
+            obj.insert(
+                "download_total_bytes".into(),
+                dl_opt
+                    .and_then(|d| d.total_bytes)
+                    .map(|n| json!(n))
+                    .unwrap_or(Value::Null),
+            );
+            obj.insert(
+                "download_error".into(),
+                dl_opt
+                    .and_then(|d| d.error_msg.clone())
+                    .map(Value::String)
+                    .unwrap_or(Value::Null),
+            );
+            enriched.push(Value::Object(obj));
+        }
+        Ok(json!({
+            "items": enriched,
+            "total": page.total,
+            "limit": page.limit,
+            "offset": page.offset,
+        }))
     }
 
     pub async fn livetv_vod_sync(&self, req: Value) -> Result<Value> {

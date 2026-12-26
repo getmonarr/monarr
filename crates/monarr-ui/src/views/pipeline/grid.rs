@@ -111,7 +111,7 @@ fn cell(row: &TransferRow, id: &'static str, incog: bool) -> AnyView {
                 title.push_str(job);
             }
             if has_job {
-                labels.push(d::span_t("queue-job", "ID".into()));
+                labels.push(crate::components::dom::span_s("queue-job", "ID"));
             }
             d::el("flex g-6", labels)
         }
@@ -138,9 +138,10 @@ fn cell(row: &TransferRow, id: &'static str, incog: bool) -> AnyView {
                 _ if row.pct >= 100.0 => "progress-fill ok",
                 _ => "progress-fill",
             };
-            d::el(
+            crate::components::dom::el2(
                 "flex g-6",
-                vec![d::progress_track(fill, row.pct), d::span_t("", text)],
+                d::progress_track(fill, row.pct),
+                d::span_t("", text),
             )
         }
         _ => {
@@ -205,29 +206,27 @@ impl Queue {
                 }),
             )
         });
-        d::el(
+        crate::components::dom::el3(
             "queue-controls",
-            vec![
-                pk::btn_stop(
-                    "btn sm",
-                    "Inspect",
-                    Box::new(|| false),
-                    Box::new(move || {
-                        self.focus.set(Some(key.clone()));
-                        self.inspector.open(inspect.clone(), "general");
-                    }),
-                ),
-                toggle,
-                pk::btn_stop(
-                    "btn sm",
-                    "Globe",
-                    Box::new(|| false),
-                    Box::new(move || {
-                        self.app.globe_hash_filter.set(Some(globe.clone()));
-                        self.app.navigate(Route::Globe);
-                    }),
-                ),
-            ],
+            pk::btn_stop(
+                "btn sm",
+                "Inspect",
+                Box::new(|| false),
+                Box::new(move || {
+                    self.focus.set(Some(key.clone()));
+                    self.inspector.open(inspect.clone(), "general");
+                }),
+            ),
+            toggle,
+            pk::btn_stop(
+                "btn sm",
+                "Globe",
+                Box::new(|| false),
+                Box::new(move || {
+                    self.app.globe_hash_filter.set(Some(globe.clone()));
+                    self.app.navigate(Route::Globe);
+                }),
+            ),
         )
     }
 
@@ -276,12 +275,10 @@ impl Queue {
                         ));
                     }
                     for job in row.jobs() {
-                        fields.push(d::el(
+                        fields.push(crate::components::dom::el2(
                             "queue-stat",
-                            vec![
-                                d::span_t("", "Job ID".into()),
-                                d::span_t("sensitive-text mono", job.into()),
-                            ],
+                            crate::components::dom::span_s("", "Job ID"),
+                            d::span_t("sensitive-text mono", job.into()),
                         ));
                     }
                     for id in [
@@ -301,12 +298,10 @@ impl Queue {
                     ] {
                         let value = cell_text(row, id);
                         if value != "—" {
-                            fields.push(d::el(
+                            fields.push(crate::components::dom::el2(
                                 "queue-stat",
-                                vec![
-                                    d::span_t("", columns::label(id).into()),
-                                    d::span_t("sensitive-text", value),
-                                ],
+                                d::span_t("", columns::label(id).into()),
+                                d::span_t("sensitive-text", value),
                             ));
                         }
                     }
@@ -360,16 +355,11 @@ impl Queue {
                         d::td_v("", render_transfer_progress_cell(r)),
                         d::td_v(
                             "queue-mobile-rates",
-                            d::el(
+                            crate::components::dom::el3(
                                 "flex",
-                                vec![
-                                    d::span_t("", fmt_bytes(r.total_bytes)),
-                                    d::span_t(
-                                        "queue-down",
-                                        crate::api::sbuf!("↓ ", fmt_speed(r.dl)),
-                                    ),
-                                    d::span_t("queue-up", crate::api::sbuf!("↑ ", fmt_speed(r.ul))),
-                                ],
+                                d::span_t("", fmt_bytes(r.total_bytes)),
+                                d::span_t("queue-down", crate::api::sbuf!("↓ ", fmt_speed(r.dl))),
+                                d::span_t("queue-up", crate::api::sbuf!("↑ ", fmt_speed(r.ul))),
                             ),
                         ),
                     ];

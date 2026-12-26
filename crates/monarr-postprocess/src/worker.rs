@@ -1158,7 +1158,13 @@ pub async fn list_postprocess_jobs_filtered(
     offset: usize,
 ) -> Result<Vec<PostProcessJobRecord>> {
     let mod_f = module_filter.map(str::to_string);
-    let st_f = status_filter.map(str::to_string);
+    let statuses = match status_filter {
+        Some(raw) => match parse_status_filter_tokens(raw) {
+            Some(tokens) => Some(tokens),
+            None => return Ok(Vec::new()),
+        },
+        None => None,
+    };
     let item_f = item_filter.map(str::to_string);
     let lim = i64::try_from(limit.clamp(1, 500)).unwrap_or(100);
     let off = i64::try_from(offset).unwrap_or(0);
@@ -1170,15 +1176,40 @@ pub async fn list_postprocess_jobs_filtered(
             clauses.push(format!("p.module_id = ?{}", bind.len() + 1));
             bind.push(m.into());
         }
-        if let Some(s) = st_f {
-            clauses.push(format!("p.status = ?{}", bind.len() + 1));
-            bind.push(s.into());
+        let attention_first = statuses.is_none();
+        if let Some(tokens) = statuses {
+            if tokens.len() == 1 {
+                clauses.push(format!("p.status = ?{}", bind.len() + 1));
+                bind.push(tokens[0].clone().into());
+            } else {
+                let mut ph = Vec::with_capacity(tokens.len());
+                for tok in tokens {
+                    ph.push(format!("?{}", bind.len() + 1));
+                    bind.push(tok.into());
+                }
+                clauses.push(format!("p.status IN ({})", ph.join(", ")));
+            }
         }
         if let Some(i) = item_f {
             clauses.push(format!("p.catalog_item_id = ?{}", bind.len() + 1));
             bind.push(i.into());
         }
         let where_sql = format!("WHERE {}", clauses.join(" AND "));
+        let order_sql = if attention_first {
+            "CASE p.status
+                 WHEN 'running' THEN 0
+                 WHEN 'retry_wait' THEN 1
+                 WHEN 'queued' THEN 2
+                 WHEN 'planned' THEN 3
+                 WHEN 'dead_letter' THEN 4
+                 WHEN 'blocked' THEN 5
+                 WHEN 'failed' THEN 6
+                 WHEN 'error' THEN 6
+                 ELSE 7
+             END ASC, p.priority DESC, p.updated_at DESC, p.created_at ASC"
+        } else {
+            "p.priority DESC, p.updated_at DESC, p.created_at ASC"
+        };
         let lim_idx = bind.len() + 1;
         let off_idx = bind.len() + 2;
         bind.push(lim.into());
@@ -1188,7 +1219,7 @@ pub async fn list_postprocess_jobs_filtered(
             "SELECT {SELECT_JOB_COLUMNS}
              FROM postprocess_jobs p
              {where_sql}
-             ORDER BY p.priority DESC, p.updated_at DESC, p.created_at ASC
+             ORDER BY {order_sql}
              LIMIT ?{lim_idx} OFFSET ?{off_idx}"
         );
         let mut stmt = conn
@@ -1205,6 +1236,86 @@ pub async fn list_postprocess_jobs_filtered(
             out.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
         }
         Ok(out)
+    })
+    .await
+}
+
+/// Aggregated counts of visible `postprocess_jobs` across all statuses.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PostProcessJobCounts {
+    pub total: usize,
+    pub running: usize,
+    pub queued: usize,
+    pub retry_wait: usize,
+    pub failed: usize,
+    pub dead_letter: usize,
+    pub blocked: usize,
+    pub done: usize,
+}
+
+fn parse_status_filter_tokens(raw: &str) -> Option<Vec<String>> {
+    let mut tokens = Vec::new();
+    for seg in raw.split(',') {
+        let tok = seg.trim().to_ascii_lowercase();
+        if tok.is_empty() {
+            continue;
+        }
+        if tok.len() > 32 || !tok.bytes().all(|b| b.is_ascii_lowercase() || b == b'_') {
+            return None;
+        }
+        if tokens.len() >= 8 {
+            return None;
+        }
+        tokens.push(tok);
+    }
+    if tokens.is_empty() {
+        None
+    } else {
+        Some(tokens)
+    }
+}
+
+pub async fn count_visible_postprocess_jobs(db: &Database) -> Result<PostProcessJobCounts> {
+    db.with_conn(|conn| {
+        let sql = format!(
+            "SELECT lower(trim(p.status)), COUNT(*)
+             FROM postprocess_jobs p
+             WHERE {VISIBLE_POSTPROCESS_JOB}
+             GROUP BY lower(trim(p.status))"
+        );
+        let mut stmt = conn
+            .prepare(&sql)
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+        let mut counts = PostProcessJobCounts::default();
+        for row in rows {
+            let (status, raw_n) = row.map_err(|e| MonarrError::Database(e.to_string()))?;
+            let n = usize::try_from(raw_n.max(0)).unwrap_or(0);
+            counts.total = counts.total.saturating_add(n);
+            match status.as_str() {
+                "running" => counts.running = counts.running.saturating_add(n),
+                "queued" | "planned" => counts.queued = counts.queued.saturating_add(n),
+                "retry_wait" => counts.retry_wait = counts.retry_wait.saturating_add(n),
+                "dead_letter" => {
+                    counts.dead_letter = counts.dead_letter.saturating_add(n);
+                    counts.failed = counts.failed.saturating_add(n);
+                }
+                "blocked" => {
+                    counts.blocked = counts.blocked.saturating_add(n);
+                    counts.failed = counts.failed.saturating_add(n);
+                }
+                "failed" | "error" => counts.failed = counts.failed.saturating_add(n),
+                "succeeded" | "done" | "completed" | "cancelled" | "canceled" => {
+                    counts.done = counts.done.saturating_add(n);
+                }
+                _ => counts.queued = counts.queued.saturating_add(n),
+            }
+        }
+        Ok(counts)
     })
     .await
 }
@@ -4760,6 +4871,125 @@ mod tests {
         )
         .await?;
         assert_eq!(recovered, 1);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn counts_and_attention_first_ordering_and_status_filters_exclude_restricted(
+    ) -> Result<()> {
+        let db = Database::open_in_memory()?;
+        let t_old = "2026-12-20T00:00:00Z";
+        let t_new = "2026-12-25T12:00:00Z";
+
+        db.with_conn(move |conn| {
+            for (cid, kind) in [("cat-pub", "movie"), ("cat-adult", "adult")] {
+                conn.execute(
+                    "INSERT INTO catalog_items (id, kind, title, year, external_id, monitored, quality_profile, root_path, status, metadata_json, created_at, updated_at)
+                     VALUES (?1, ?2, ?1, NULL, NULL, 1, 'default', '/tmp/media', 'available', '{}', ?3, ?3)",
+                    params![cid, kind, t_old],
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            }
+            conn.execute(
+                "INSERT INTO media_files (id, catalog_item_id, path, size_bytes, dev, ino, quality_label, score, source_info_hash, imported_at, superseded)
+                 VALUES ('file-adult', 'cat-adult', '/tmp/media/adult.mkv', 1024, 1, 1, '1080p', 0, NULL, ?1, 0)",
+                params![t_old],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+
+            let rows = [
+                ("j-succ-new", Some("cat-pub"), None, "succeeded", 99i32, t_new),
+                ("j-running", Some("cat-pub"), None, "running", 10, t_old),
+                ("j-retry", Some("cat-pub"), None, "retry_wait", 10, t_old),
+                ("j-queued", Some("cat-pub"), None, "queued", 10, t_old),
+                ("j-planned", Some("cat-pub"), None, "planned", 10, t_old),
+                ("j-dl", Some("cat-pub"), None, "dead_letter", 10, t_old),
+                ("j-blocked", Some("cat-pub"), None, "blocked", 10, t_old),
+                ("j-cancelled", Some("cat-pub"), None, "cancelled", 10, t_old),
+                ("j-restr-cat", Some("cat-adult"), None, "dead_letter", 99, t_new),
+                ("j-restr-file", None, Some("file-adult"), "blocked", 99, t_new),
+            ];
+            for (id, cid, fid, status, prio, ts) in rows {
+                conn.execute(
+                    "INSERT INTO postprocess_jobs (
+                        id, module_id, catalog_item_id, media_file_id, job_kind, status,
+                        priority, attempts, max_attempts, next_run_at,
+                        inode_lock_checked, dry_run, detail_json, result_json, created_at, updated_at
+                     ) VALUES (?1, 'subtitles', ?2, ?3, 'subtitle_fetch', ?4, ?5, 0, 5, ?6, 1, 0, '{}', '{}', ?6, ?6)",
+                    params![id, cid, fid, status, prio, ts],
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            }
+            Ok(())
+        })
+        .await?;
+
+        let counts = count_visible_postprocess_jobs(&db).await?;
+        assert_eq!(
+            counts,
+            PostProcessJobCounts {
+                total: 8,
+                running: 1,
+                queued: 2,
+                retry_wait: 1,
+                failed: 2,
+                dead_letter: 1,
+                blocked: 1,
+                done: 2,
+            }
+        );
+
+        let all = list_postprocess_jobs_filtered(&db, None, None, None, 50, 0).await?;
+        let all_ids: Vec<&str> = all.iter().map(|j| j.id.as_str()).collect();
+        assert_eq!(
+            all_ids,
+            vec![
+                "j-running",
+                "j-retry",
+                "j-queued",
+                "j-planned",
+                "j-dl",
+                "j-blocked",
+                "j-succ-new",
+                "j-cancelled",
+            ]
+        );
+
+        let failed = list_postprocess_jobs_filtered(
+            &db,
+            None,
+            Some("dead_letter,blocked,failed,error"),
+            None,
+            50,
+            0,
+        )
+        .await?;
+        let failed_ids: Vec<&str> = failed.iter().map(|j| j.id.as_str()).collect();
+        assert_eq!(failed_ids.len(), 2);
+        assert!(failed_ids.contains(&"j-dl"));
+        assert!(failed_ids.contains(&"j-blocked"));
+
+        assert!(list_postprocess_jobs_filtered(
+            &db,
+            None,
+            Some("dead_letter;DROP TABLE"),
+            None,
+            50,
+            0
+        )
+        .await?
+        .is_empty());
+        assert!(
+            list_postprocess_jobs_filtered(&db, None, Some("a,b,c,d,e,f,g,h,i"), None, 50, 0)
+                .await?
+                .is_empty()
+        );
+        assert!(
+            list_postprocess_jobs_filtered(&db, None, Some(" , "), None, 50, 0)
+                .await?
+                .is_empty()
+        );
 
         Ok(())
     }

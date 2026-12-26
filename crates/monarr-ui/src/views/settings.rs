@@ -18,45 +18,43 @@ const SETTINGS_SECTIONS: [(SettingsTab, &str); 7] = [
 #[inline(never)]
 pub fn settings_view(tab: Signal<SettingsTab>) -> AnyView {
     let app = expect_context::<AppState>();
-    sk::el(
+    crate::components::dom::el3(
         "",
-        vec![
-            super::ops::manage_nav(app),
-            sk::el(
-                "subnav-bar sections",
-                vec![sk::el_role(
-                    "subnav-tabs",
-                    "group",
-                    "Settings sections".into(),
-                    false,
-                    SETTINGS_SECTIONS
-                        .into_iter()
-                        .map(|(section, label)| {
-                            sk::subnav_tab(
-                                Box::new(move || tab.get() == section),
-                                label,
-                                Box::new(move || app.navigate(Route::Settings(section))),
-                            )
-                        })
-                        .collect(),
-                )],
+        super::ops::manage_nav(app),
+        crate::components::dom::el1(
+            "subnav-bar sections",
+            sk::el_role(
+                "subnav-tabs",
+                "group",
+                "Settings sections".into(),
+                false,
+                SETTINGS_SECTIONS
+                    .into_iter()
+                    .map(|(section, label)| {
+                        sk::subnav_tab(
+                            Box::new(move || tab.get() == section),
+                            label,
+                            Box::new(move || app.navigate(Route::Settings(section))),
+                        )
+                    })
+                    .collect(),
             ),
-            sk::dyn_v(move || match tab.get() {
-                SettingsTab::Indexers => crate::views::settings_indexers::indexers_workspace(),
-                SettingsTab::Profiles => crate::views::settings_profiles::profiles_workspace(),
-                SettingsTab::Vault => render_vault_workspace(app),
-                SettingsTab::Setup => crate::views::settings_setup::setup_workspace(),
-                SettingsTab::Notifications if app.auth.get().is_admin => sk::el(
-                    "page-wrap",
-                    vec![crate::views::requests::render_notifications_workspace(app)],
-                ),
-                SettingsTab::Notifications => {
-                    sk::div_t("banner warn", "Administrator access required.".into())
-                }
-                SettingsTab::Transition => crate::views::transition::transition_workspace(),
-                SettingsTab::System => crate::views::settings_system::system_workspace(),
-            }),
-        ],
+        ),
+        sk::dyn_v(move || match tab.get() {
+            SettingsTab::Indexers => crate::views::settings_indexers::indexers_workspace(),
+            SettingsTab::Profiles => crate::views::settings_profiles::profiles_workspace(),
+            SettingsTab::Vault => render_vault_workspace(app),
+            SettingsTab::Setup => crate::views::settings_setup::setup_workspace(),
+            SettingsTab::Notifications if app.auth.get().is_admin => crate::components::dom::el1(
+                "page-wrap",
+                crate::views::requests::render_notifications_workspace(app),
+            ),
+            SettingsTab::Notifications => {
+                crate::components::dom::div_s("banner warn", "Administrator access required.")
+            }
+            SettingsTab::Transition => crate::views::transition::transition_workspace(),
+            SettingsTab::System => crate::views::settings_system::system_workspace(),
+        }),
     )
 }
 
@@ -146,48 +144,46 @@ impl Vault {
     fn api_plan(self, entry: &Value) -> AnyView {
         let current = entry["api_plan"].as_str().unwrap_or("unknown").to_owned();
         let revision = entry["updated_at"].clone();
-        sk::el(
+        crate::components::dom::el3(
             "vault-plan",
-            vec![
-                sk::text("API plan (manual)"),
-                sk::select_ex(
-                    "",
-                    "",
-                    "OpenSubtitles API plan (manual)",
-                    Box::new(move || current.clone()),
-                    Box::new(move |plan| {
-                        if !self.busy.get_untracked().is_empty() {
-                            return;
+            sk::text("API plan (manual)"),
+            sk::select_ex(
+                "",
+                "",
+                "OpenSubtitles API plan (manual)",
+                Box::new(move || current.clone()),
+                Box::new(move |plan| {
+                    if !self.busy.get_untracked().is_empty() {
+                        return;
+                    }
+                    self.busy.set("plan".into());
+                    let body = json!({"action":"set_api_plan","api_plan":plan,"updated_at":revision.clone()});
+                    spawn_local(async move {
+                        let result =
+                            api_post("/api/v1/secrets/media.opensubtitles_api_key", body).await;
+                        self.busy.try_set(String::new());
+                        if result.is_err() {
+                            self.app.toast(
+                                "danger",
+                                "Could not confirm the API plan. Check the current key.",
+                            );
                         }
-                        self.busy.set("plan".into());
-                        let body = json!({"action":"set_api_plan","api_plan":plan,"updated_at":revision.clone()});
-                        spawn_local(async move {
-                            let result =
-                                api_post("/api/v1/secrets/media.opensubtitles_api_key", body).await;
-                            self.busy.try_set(String::new());
-                            if result.is_err() {
-                                self.app.toast(
-                                    "danger",
-                                    "Could not confirm the API plan. Check the current key.",
-                                );
-                            }
-                            self.app.trigger_refresh();
-                        });
-                    }),
-                    Box::new(|| {
-                        vec![
-                            ("unknown".into(), "Unspecified".into()),
-                            ("free".into(), "Free API".into()),
-                            ("paid".into(), "Paid API".into()),
-                        ]
-                    }),
-                ),
-                sk::ext_link(
-                    "",
-                    "https://www.opensubtitles.com/en/consumers".into(),
-                    "Check plan ↗",
-                ),
-            ],
+                        self.app.trigger_refresh();
+                    });
+                }),
+                Box::new(|| {
+                    vec![
+                        ("unknown".into(), "Unspecified".into()),
+                        ("free".into(), "Free API".into()),
+                        ("paid".into(), "Paid API".into()),
+                    ]
+                }),
+            ),
+            sk::ext_link(
+                "",
+                "https://www.opensubtitles.com/en/consumers".into(),
+                "Check plan ↗",
+            ),
         )
     }
 
@@ -257,15 +253,13 @@ impl Vault {
             .unwrap_or(&FILTERS[if set { 2 } else { 5 }]);
         let name = s_field(&entry, &["credential", "label", "key"]);
         let title = crate::api::sbuf!(s_field(&entry, &["service"]), " ", name);
-        let field = sk::el(
+        let field = crate::components::dom::el2(
             "vault-field",
-            vec![
-                sk::strong_cls("sensitive-text", name.to_string()),
-                sk::div_t("vault-key mono sensitive-text", k.clone()),
-            ],
+            sk::strong_cls("sensitive-text", name.to_string()),
+            sk::div_t("vault-key mono sensitive-text", k.clone()),
         );
         let mut status_items = vec![if testing {
-            sk::status_badge("info", "Checking…".into())
+            crate::components::dom::badge_s("info", "Checking…")
         } else {
             sk::status_badge(tone, label.to_string())
         }];
@@ -385,12 +379,10 @@ impl Vault {
             return sk::empty_state("Loading credentials…", "");
         }
         if self.failed.get() {
-            return sk::el(
+            return crate::components::dom::el2(
                 "banner warn",
-                vec![
-                    sk::text("Could not refresh the vault."),
-                    sk::btn("btn", "Retry", move || self.app.trigger_refresh()),
-                ],
+                sk::text("Could not refresh the vault."),
+                sk::btn("btn", "Retry", move || self.app.trigger_refresh()),
             );
         }
         let _busy = self.busy.get();
@@ -452,12 +444,10 @@ impl Vault {
                     groups.push(service_group(heading, std::mem::take(&mut rows)));
                 }
                 current = service.to_owned();
-                heading = sk::el(
+                heading = crate::components::dom::el2(
                     "vault-service",
-                    vec![
-                        sk::h3_t("sensitive-text", current.clone()),
-                        sk::span_t("", category.to_owned()),
-                    ],
+                    sk::h3_t("sensitive-text", current.clone()),
+                    sk::span_t("", category.to_owned()),
                 );
             }
             rows.push(self.row(entry));
@@ -481,36 +471,32 @@ impl Vault {
             })
             .collect();
         if groups.is_empty() {
-            groups.push(sk::el(
+            groups.push(crate::components::dom::el2(
                 "vault-empty",
-                vec![
-                    sk::text("No matching credentials"),
-                    sk::btn("btn", "Clear filters", move || self.reset()),
-                ],
+                sk::text("No matching credentials"),
+                sk::btn("btn", "Clear filters", move || self.reset()),
             ));
         }
-        sk::el(
+        crate::components::dom::el3(
             "vault-results",
-            vec![
-                sk::el("vault-filters", chips),
-                sk::el(
-                    "vault-columns",
-                    vec![
-                        sk::span_t("", "Service".into()),
-                        sk::span_t("", "Credential".into()),
-                        sk::span_t("", "Status".into()),
-                        sk::span_t("", "Details".into()),
-                        sk::span_t("", "Actions".into()),
-                    ],
-                ),
-                sk::el("vault-list", groups),
-            ],
+            sk::el("vault-filters", chips),
+            sk::el(
+                "vault-columns",
+                vec![
+                    crate::components::dom::span_s("", "Service"),
+                    crate::components::dom::span_s("", "Credential"),
+                    crate::components::dom::span_s("", "Status"),
+                    crate::components::dom::span_s("", "Details"),
+                    crate::components::dom::span_s("", "Actions"),
+                ],
+            ),
+            sk::el("vault-list", groups),
         )
     }
 }
 
 fn service_group(heading: AnyView, rows: Vec<AnyView>) -> AnyView {
-    sk::el("vault-group", vec![heading, sk::el("vault-fields", rows)])
+    crate::components::dom::el2("vault-group", heading, sk::el("vault-fields", rows))
 }
 
 #[inline(never)]
@@ -626,7 +612,7 @@ fn render_vault_workspace(app: AppState) -> AnyView {
             replace_existing.set(false);
         }
     });
-    let generation = RwSignal::new(0u64);
+    let generation = crate::components::dom::sig_u64(0);
     Effect::new(move |_| {
         let _tick = app.refresh_tick.get();
         let request = generation.get_untracked() + 1;
@@ -684,10 +670,7 @@ fn render_vault_workspace(app: AppState) -> AnyView {
                     }
                     .to_string(),
                 ),
-                sk::el("flex wrap",vec![
-                    save_button(v, key.clone(), edit_val, saving, true),
-                    save_button(v, key, edit_val, saving, false),
-                ]),
+                crate::components::dom::el2("flex wrap", save_button(v, key.clone(), edit_val, saving, true), save_button(v, key, edit_val, saving, false)),
             ],
         )
     });
@@ -749,106 +732,94 @@ fn render_vault_workspace(app: AppState) -> AnyView {
                 }
             });
         };
-        sk::el(
+        crate::components::dom::el4(
             "stack",
-            vec![
-                sk::checkbox_row("check-row", "Replace existing passkeys", replace_existing),
-                sk::btn_busy_dis(
-                    "btn",
-                    "Import from active transfers",
-                    "Importing...",
-                    Box::new(move || import_busy.get()),
-                    Box::new(move || import_busy.get()),
-                    Box::new(move || run(json!({"from_transfers":true}))),
-                ),
-                sk::input_aria(
-                    "password",
-                    "",
-                    "Or paste a tracker announce URL",
-                    "Tracker announce URL",
-                    announce_url,
-                    None,
-                ),
-                sk::btn_busy_dis(
-                    "btn primary",
-                    "Import from URL",
-                    "Importing...",
-                    Box::new(move || import_busy.get()),
-                    Box::new(move || import_busy.get()),
-                    Box::new(move || {
-                        let url = announce_url.get_untracked();
-                        if url.trim().is_empty() {
-                            app.toast("warn", "Enter a tracker announce URL first.");
-                            return;
-                        }
-                        run(json!({"announce_url":url}));
-                    }),
-                ),
-            ],
+            sk::checkbox_row("check-row", "Replace existing passkeys", replace_existing),
+            sk::btn_busy_dis(
+                "btn",
+                "Import from active transfers",
+                "Importing...",
+                Box::new(move || import_busy.get()),
+                Box::new(move || import_busy.get()),
+                Box::new(move || run(json!({"from_transfers":true}))),
+            ),
+            sk::input_aria(
+                "password",
+                "",
+                "Or paste a tracker announce URL",
+                "Tracker announce URL",
+                announce_url,
+                None,
+            ),
+            sk::btn_busy_dis(
+                "btn primary",
+                "Import from URL",
+                "Importing...",
+                Box::new(move || import_busy.get()),
+                Box::new(move || import_busy.get()),
+                Box::new(move || {
+                    let url = announce_url.get_untracked();
+                    if url.trim().is_empty() {
+                        app.toast("warn", "Enter a tracker announce URL first.");
+                        return;
+                    }
+                    run(json!({"announce_url":url}));
+                }),
+            ),
         )
     });
     sk::el(
         "page-wrap vault-page",
         vec![
-            sk::el(
+            crate::components::dom::el2(
                 "vault-head",
-                vec![
-                    sk::el(
-                        "",
-                        vec![
-                            sk::h2_cls("", vec![sk::text("Secrets Vault")]),
-                            sk::el(
-                                "vault-note",
-                                vec![
-                                    sk::icon(sk::IconKind::Lock, 14),
-                                    sk::text("Write-only · AES-256-GCM encryption"),
-                                ],
-                            ),
-                        ],
+                crate::components::dom::el2(
+                    "",
+                    sk::h2_cls("", vec![sk::text("Secrets Vault")]),
+                    crate::components::dom::el2(
+                        "vault-note",
+                        sk::icon(sk::IconKind::Lock, 14),
+                        sk::text("Write-only · AES-256-GCM encryption"),
                     ),
-                    sk::btn("btn", "Import passkeys", move || import_open.set(true)),
-                ],
+                ),
+                sk::btn("btn", "Import passkeys", move || import_open.set(true)),
             ),
-            sk::el(
+            crate::components::dom::el4(
                 "vault-search",
-                vec![
-                    sk::icon(sk::IconKind::Search, 18),
-                    sk::input_aria(
-                        "search",
-                        "",
-                        "Search by service, credential or key",
-                        "Search credentials",
-                        v.query,
-                        None,
-                    ),
-                    sk::select_ex(
-                        "",
-                        "vault-category",
-                        "Filter by category",
-                        Box::new(move || v.category.get()),
-                        Box::new(move |id| v.category.set(id)),
-                        Box::new(move || {
-                            v.entries.with(|entries| {
-                                let mut names: Vec<_> = entries
-                                    .iter()
-                                    .map(|s| s_field(s, &["category"]))
-                                    .filter(|s| !s.is_empty())
-                                    .collect();
-                                names.sort_unstable();
-                                names.dedup();
-                                let mut choices = vec![(String::new(), "All categories".into())];
-                                choices.extend(
-                                    names.into_iter().map(|s| (s.to_owned(), s.to_owned())),
-                                );
-                                choices
-                            })
-                        }),
-                    ),
-                    sk::show_if(
-                        move || !v.filter.get().is_empty() || !v.category.get().is_empty(),
-                        move || sk::btn("btn ghost", "Clear filters", move || v.reset()),
-                    ),
-                ],
+                sk::icon(sk::IconKind::Search, 18),
+                sk::input_aria(
+                    "search",
+                    "",
+                    "Search by service, credential or key",
+                    "Search credentials",
+                    v.query,
+                    None,
+                ),
+                sk::select_ex(
+                    "",
+                    "vault-category",
+                    "Filter by category",
+                    Box::new(move || v.category.get()),
+                    Box::new(move |id| v.category.set(id)),
+                    Box::new(move || {
+                        v.entries.with(|entries| {
+                            let mut names: Vec<_> = entries
+                                .iter()
+                                .map(|s| s_field(s, &["category"]))
+                                .filter(|s| !s.is_empty())
+                                .collect();
+                            names.sort_unstable();
+                            names.dedup();
+                            let mut choices = vec![(String::new(), "All categories".into())];
+                            choices.extend(names.into_iter().map(|s| (s.to_owned(), s.to_owned())));
+                            choices
+                        })
+                    }),
+                ),
+                sk::show_if(
+                    move || !v.filter.get().is_empty() || !v.category.get().is_empty(),
+                    move || sk::btn("btn ghost", "Clear filters", move || v.reset()),
+                ),
             ),
             view! { <span role="status" class="sr-only">{move || v.announce.get()}</span> }
                 .into_any(),

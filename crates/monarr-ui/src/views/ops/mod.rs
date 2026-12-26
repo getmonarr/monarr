@@ -1,5 +1,5 @@
 mod automation;
-mod cleanup;
+pub(super) mod cleanup;
 mod guardian;
 mod plex;
 mod rule;

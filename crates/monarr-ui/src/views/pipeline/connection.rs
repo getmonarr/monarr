@@ -34,7 +34,7 @@ pub(super) fn header(inspector: Inspector) -> AnyView {
     d::dyn_v(move || {
         inspector.data.with(|data| {
             let Some(info) = data.get("info") else {
-                return d::h3_t("", "Transfer details".into());
+                return crate::components::dom::h3_s("", "Transfer details");
             };
             let name = crate::views::overview::transfer_title(s_field(info, &["name"]));
             let mut line = Vec::new();
@@ -69,9 +69,10 @@ pub(super) fn header(inspector: Inspector) -> AnyView {
                 ));
             }
             let mut head = vec![
-                d::el(
+                crate::components::dom::el2(
                     "inspect-kicker",
-                    vec![d::icon(IconKind::Pipeline, 16), d::text("Transfer details")],
+                    d::icon(IconKind::Pipeline, 16),
+                    d::text("Transfer details"),
                 ),
                 d::h3_t("sensitive-text", name),
                 d::el("inspect-metrics", line),
@@ -198,7 +199,124 @@ fn notice(data: &Value, diag: &Value) -> Option<Notice> {
     })
 }
 
-pub(super) fn diagnosis(inspector: Inspector, hash: String) -> AnyView {
+#[derive(Clone)]
+pub(super) struct LinkedTitle {
+    pub item_id: String,
+    pub search: ISearchTarget,
+    pub blocklisted: bool,
+}
+
+impl PartialEq for LinkedTitle {
+    fn eq(&self, other: &Self) -> bool {
+        self.item_id == other.item_id
+            && self.blocklisted == other.blocklisted
+            && self.search.prefer_youtube == other.search.prefer_youtube
+            && self.search.youtube_target == other.search.youtube_target
+            && self.search.special_episode == other.search.special_episode
+            && self.search.item_id == other.search.item_id
+            && self.search.title == other.search.title
+            && self.search.query == other.search.query
+            && self.search.node_id == other.search.node_id
+    }
+}
+
+pub(super) fn linked_title(data: &Value) -> Option<LinkedTitle> {
+    let bindings = arr_field(data.get("provenance")?, &["bindings"]);
+    let mut matched = Vec::new();
+    let mut item_id: Option<&str> = None;
+    for entry in bindings {
+        let cid = s_field(&entry["binding"], &["catalog_item_id"]).trim();
+        if cid.is_empty() {
+            continue;
+        }
+        match item_id {
+            None => item_id = Some(cid),
+            Some(existing) if existing == cid => {}
+            Some(_) => return None,
+        }
+        matched.push(entry);
+    }
+    let cid = item_id?;
+    let first = matched[0];
+    let title = s_field(first, &["title"]).trim();
+    let kind = s_field(first, &["kind"]).trim();
+    let node_id = matched.iter().find_map(|b| {
+        b.get("search_node_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    });
+    let node_entry = node_id.as_deref().and_then(|nid| {
+        matched
+            .iter()
+            .find(|b| s_field(b, &["search_node_id"]) == nid)
+    });
+    let node_kind = node_entry
+        .map(|b| s_field(b, &["search_node_kind"]))
+        .unwrap_or("");
+    let node_idx = node_entry.and_then(|b| b.get("search_node_index").and_then(Value::as_i64));
+    let node_sec =
+        node_entry.and_then(|b| b.get("search_node_secondary_index").and_then(Value::as_i64));
+    let node_title = node_entry
+        .map(|b| s_field(b, &["search_node_title"]).trim())
+        .unwrap_or("");
+    let search_title = if let Some(entry) = node_entry {
+        let _ = entry;
+        let suffix = match (node_kind, node_idx, node_sec) {
+            ("season", Some(idx), _) => format!("Season {idx}"),
+            ("special", _, _) => "Specials".into(),
+            ("episode", Some(s), Some(e)) => format!("S{s:02}E{e:02}"),
+            ("episode", Some(e), None) => format!("Episode {e}"),
+            _ if !node_title.is_empty() => node_title.into(),
+            _ => String::new(),
+        };
+        if suffix.is_empty() {
+            title.to_string()
+        } else {
+            format!("{title} › {suffix}")
+        }
+    } else {
+        title.to_string()
+    };
+    let special_episode = node_kind == "episode" && node_idx == Some(0);
+    let blocklisted = matched
+        .iter()
+        .all(|b| b_field(&b["binding"], &["blocklisted"]));
+    Some(LinkedTitle {
+        item_id: cid.to_owned(),
+        search: ISearchTarget {
+            prefer_youtube: false,
+            youtube_target: crate::state::YouTubeTarget::for_item(kind, node_kind == "episode"),
+            special_episode,
+            item_id: cid.to_owned(),
+            title: search_title,
+            query: String::new(),
+            node_id,
+        },
+        blocklisted,
+    })
+}
+
+pub(super) fn blocklist_confirm(hash: String) -> crate::state::DangerConfirmReq {
+    crate::state::DangerConfirmReq {
+        title: "Blocklist release".to_string(),
+        subtitle: hash.clone(),
+        blast_summary:
+            "Monarr will block future grabs of this release and allow Interactive Search to approve another release of the same quality. The current transfer stays in the client and its files stay on disk."
+                .to_string(),
+        confirm_label: "Blocklist release".to_string(),
+        ack_label: Some(
+            "I understand that removing this transfer requires a separate review.".to_string(),
+        ),
+        endpoint: transfer_ep(&hash, "/blocklist"),
+        method: "POST".to_string(),
+        payload: json!({ "reason": "manual_blocklist" }),
+        on_done_msg: "Release blocklisted".to_string(),
+    }
+}
+
+pub(super) fn diagnosis(app: AppState, inspector: Inspector, hash: String) -> AnyView {
     let report = Memo::new(move |_| {
         inspector
             .data
@@ -212,6 +330,23 @@ pub(super) fn diagnosis(inspector: Inspector, hash: String) -> AnyView {
                 })
             })
     });
+    let linked = Memo::new(move |_| inspector.data.with(linked_title));
+    let remove_meta = Memo::new(move |_| {
+        inspector.data.with(|v| {
+            let inf = v.get("info")?;
+            let name = s_field(inf, &["name"]);
+            let label = if name.is_empty() {
+                s_field(inf, &["info_hash"]).to_string()
+            } else {
+                name.to_string()
+            };
+            Some((
+                label,
+                b_field(inf, &["is_private"]),
+                s_field(inf, &["tracker_domain", "tracker_host"]).to_string(),
+            ))
+        })
+    });
     let requests = inspector.requests;
     let request = requests.status(hash.clone());
     d::dyn_v(move || {
@@ -219,12 +354,23 @@ pub(super) fn diagnosis(inspector: Inspector, hash: String) -> AnyView {
         let tab = inspector.tab.get();
         let report = report.get();
         let stalled = report.as_ref().is_some_and(|n| n.request);
+        let is_problem = report.as_ref().is_some_and(|n| {
+            matches!(n.class, "inspect-notice fault" | "inspect-notice stalled")
+                && n.title != "Diagnosis unavailable"
+        });
+        let can_search = app.auth.with(|a| a.is_admin);
+        let lt = linked.get();
+        let writable = can_ask.get();
         let mut class = "inspect-notice";
+        let mut actions = Vec::new();
         if let Some(n) = report {
             class = n.class;
             let mut message = vec![d::strong_t(n.title)];
             if !n.hint.is_empty() {
                 message.push(d::div_t("sensitive-text", n.hint));
+            }
+            if stalled && writable && lt.as_ref().is_some_and(|l| !l.blocklisted) {
+                message.push(crate::components::dom::div_s("field-hint", "Blocklist this release first if you want Interactive Search to approve another release of the same quality."));
             }
             if class != "inspect-notice" {
                 body.push(d::icon(
@@ -238,20 +384,20 @@ pub(super) fn diagnosis(inspector: Inspector, hash: String) -> AnyView {
             }
             body.push(d::el("inspect-explanation", message));
             if let Some((label, target)) = n.link.filter(|(_, target)| *target != tab) {
-                body.push(d::btn("btn", label, move || {
+                actions.push(d::btn("btn", label, move || {
                     inspector.tab.set(target.into())
                 }));
             }
         }
-        if can_ask.get() && (stalled || tab == "trackers") && inspection::valid_hash(&hash) {
+        if writable && (stalled || tab == "trackers") && inspection::valid_hash(&hash) {
             let target = hash.clone();
             if body.is_empty() {
-                body.push(d::div_t(
+                body.push(crate::components::dom::div_s(
                     "inspect-explanation",
-                    "Ask the tracker for an updated peer list.".into(),
+                    "Ask the tracker for an updated peer list.",
                 ));
             }
-            body.push(d::btn_dyn_title(
+            actions.push(d::btn_dyn_title(
                 if stalled { "btn primary" } else { "btn" },
                 Box::new(move || matches!(request.get(), Some(Request::Sending | Request::Sent))),
                 Box::new(|| "Reannounce this transfer to its trackers"),
@@ -266,11 +412,62 @@ pub(super) fn diagnosis(inspector: Inspector, hash: String) -> AnyView {
                 }),
                 Box::new(move || requests.send(&target)),
             ));
+        }
+        if is_problem && inspection::valid_hash(&hash) {
+            if can_search {
+                if let Some(ref title) = lt {
+                    let search = title.search.clone();
+                    actions.push(d::btn("btn", "Find another release", move || {
+                        app.isearch_target.set(Some(search.clone()))
+                    }));
+                }
+            }
+            if writable {
+                if lt.as_ref().is_some_and(|l| l.blocklisted) {
+                    actions.push(crate::components::dom::badge_s("warn", "Blocklisted"));
+                } else {
+                    let h_b = hash.clone();
+                    actions.push(d::btn("btn", "Blocklist", move || {
+                        app.danger_confirm.set(Some(blocklist_confirm(h_b.clone())))
+                    }));
+                }
+                let h_r = hash.clone();
+                let meta = remove_meta.get();
+                actions.push(d::btn("btn danger", "Remove", move || {
+                    let (label, is_private, tracker) = meta
+                        .clone()
+                        .unwrap_or_else(|| (h_r.clone(), false, String::new()));
+                    app.transfer_remove_target.set(Some(TransferRemoveTarget {
+                        hashes: vec![h_r.clone()],
+                        label,
+                        is_private,
+                        tracker,
+                    }));
+                }));
+            }
+            if can_search {
+                if let Some(ref title) = lt {
+                    let item_id = title.item_id.clone();
+                    actions.push(d::btn("btn ghost", "Open in Library", move || {
+                        inspector.hash.set(None);
+                        app.detail_target.set(Some(DetailTarget {
+                            item_id: item_id.clone(),
+                            initial_tab: "overview".into(),
+                        }));
+                    }));
+                }
+            }
+            if !actions.is_empty() {
+                body.push(d::el("inspect-notice-actions", actions));
+            }
+        } else {
+            body.extend(actions);
+        }
+        if writable && (stalled || tab == "trackers") && inspection::valid_hash(&hash) {
             body.push(d::dyn_v(move || match request.get() {
-                Some(Request::Unconfirmed) => d::div_t(
+                Some(Request::Unconfirmed) => crate::components::dom::div_s(
                     "inspect-feedback",
-                    "Couldn’t confirm the request. Check the tracker response before retrying."
-                        .into(),
+                    "Couldn’t confirm the request. Check the tracker response before retrying.",
                 ),
                 _ => d::empty(),
             }));
@@ -284,15 +481,15 @@ pub(super) fn diagnosis(inspector: Inspector, hash: String) -> AnyView {
 }
 
 pub(super) fn tracker_heading(info: &Value, private: bool) -> AnyView {
-    let mut heading = vec![d::h3_t("", "Tracker reports".into())];
+    let mut heading = vec![crate::components::dom::h3_s("", "Tracker reports")];
     if b_field(info, &["has_tracker_error"]) {
-        heading.push(d::status_badge("danger", "Tracker error".into()));
+        heading.push(crate::components::dom::badge_s("danger", "Tracker error"));
     }
     if b_field(info, &["has_tracker_warning"]) {
-        heading.push(d::status_badge("warn", "Tracker warning".into()));
+        heading.push(crate::components::dom::badge_s("warn", "Tracker warning"));
     }
     if b_field(info, &["has_other_announce_error"]) {
-        heading.push(d::status_badge("warn", "Announce error".into()));
+        heading.push(crate::components::dom::badge_s("warn", "Announce error"));
     }
     if private {
         heading.push(d::span_kids(
@@ -343,24 +540,23 @@ pub(super) fn tracker_row(tr: &Value, actions: AnyView) -> AnyView {
         ("num_peers", "Peers reported"),
     ]
     .map(|(key, label)| {
-        d::el(
+        crate::components::dom::el2(
             "",
-            vec![d::span_t("", label.into()), d::strong_t(count(&tr[key]))],
+            d::span_t("", label.into()),
+            d::strong_t(count(&tr[key])),
         )
     });
     report.push(d::el("tracker-stats", stats.into()));
     if !url.is_empty() {
-        report.push(d::el(
+        report.push(crate::components::dom::el2(
             "tracker-tools",
-            vec![
-                d::details_box(
-                    "tracker-url",
-                    "",
-                    d::text("Tracker URL"),
-                    vec![d::div_t("mono sensitive-text", url.into())],
-                ),
-                actions,
-            ],
+            d::details_box(
+                "tracker-url",
+                "",
+                d::text("Tracker URL"),
+                vec![d::div_t("mono sensitive-text", url.into())],
+            ),
+            actions,
         ));
     }
     d::article("tracker-report", report)
@@ -394,5 +590,43 @@ mod tests {
             host("https://user:pass@example.test/REDACTED/announce?token=secret"),
             "example.test"
         );
+    }
+
+    #[test]
+    fn linked_title_resolves_unambiguous_binding_and_rejects_multi_title_or_missing() {
+        let season = json!({
+            "provenance": { "bindings": [{
+                "binding": { "catalog_item_id": "tv-1", "blocklisted": false },
+                "title": "Glass Harbor", "kind": "tv",
+                "search_node_id": "tv-1:s1", "search_node_kind": "season",
+                "search_node_index": 1
+            }] }
+        });
+        let lt = linked_title(&season).unwrap();
+        assert_eq!(lt.item_id, "tv-1");
+        assert!(!lt.blocklisted);
+        assert_eq!(lt.search.node_id.as_deref(), Some("tv-1:s1"));
+        assert_eq!(lt.search.title, "Glass Harbor › Season 1");
+
+        let ep = json!({
+            "provenance": { "bindings": [{
+                "binding": { "catalog_item_id": "tv-1", "blocklisted": true },
+                "title": "Glass Harbor", "kind": "tv",
+                "search_node_id": "tv-1:s1e2", "search_node_kind": "episode",
+                "search_node_index": 1, "search_node_secondary_index": 2
+            }] }
+        });
+        let ep_lt = linked_title(&ep).unwrap();
+        assert!(ep_lt.blocklisted);
+        assert_eq!(ep_lt.search.title, "Glass Harbor › S01E02");
+
+        let multi = json!({
+            "provenance": { "bindings": [
+                { "binding": { "catalog_item_id": "tv-1" }, "title": "One", "kind": "tv" },
+                { "binding": { "catalog_item_id": "tv-2" }, "title": "Two", "kind": "tv" }
+            ] }
+        });
+        assert!(linked_title(&multi).is_none());
+        assert!(linked_title(&json!({})).is_none());
     }
 }
