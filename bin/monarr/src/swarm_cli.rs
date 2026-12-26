@@ -27,11 +27,11 @@ pub struct MyceliumArgs {
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum MyceliumCommands {
-    /// Show Mycelium status, tri-clock freshness, PoS wake margin, and ignition bucket
+    /// Show local standing, lease and epoch expiry, catalog age, and transport availability
     Status,
     /// Show standing state, balance, clawback debt, and obligations
     Standing,
-    /// Show recursive cluster tree (depth 0..=4) and risk ratios
+    /// Show known membership tree edges and counts
     Tree,
     /// Search the local Mycelium catalog FTS5 index
     Search {
@@ -48,7 +48,7 @@ pub enum MyceliumCommands {
         /// Install a signed standing lease from stdin with --membership and --swarm-id.
         #[arg(long)]
         token_stdin: bool,
-        /// Local JSON with genesis, certificate, and public_ip. Only needed for enrollment.
+        /// Local JSON with genesis, certificate and witness-signed subnet_attestations. Only needed for enrollment.
         #[arg(long, requires = "token_stdin")]
         membership: Option<std::path::PathBuf>,
         /// Independently pinned genesis identifier for the standing lease.
@@ -82,8 +82,10 @@ pub enum MyceliumCommands {
     },
     /// Preview or toggle Cryo-Freeze preservation mode (dry-run by default)
     Cryo {
-        #[arg(long)]
+        #[arg(long, required_unless_present = "disable", conflicts_with = "disable")]
         enable: bool,
+        #[arg(long)]
+        disable: bool,
         #[arg(long)]
         reason: Option<String>,
         #[arg(long)]
@@ -109,7 +111,7 @@ pub enum MyceliumCommands {
         #[command(subcommand)]
         sub: VoucherCommands,
     },
-    /// Run Mycelium SQLite, 4-wall isolation, and runtime health diagnostics
+    /// Check Mycelium database integrity, journal modes, and catalog cache use
     Doctor,
 }
 
@@ -181,9 +183,11 @@ pub enum VoucherCommands {
 
 /// Reject any CLI argument containing a raw `scap1.`, `svch1.`, or `cap1.` bearer token
 /// to prevent process-table (`ps`) exposure.
-pub fn reject_cli_arg_tokens(raw_args: &[String]) -> Result<()> {
+pub fn reject_cli_arg_tokens(
+    raw_args: impl IntoIterator<Item = impl AsRef<std::ffi::OsStr>>,
+) -> Result<()> {
     for arg in raw_args {
-        let low = arg.to_ascii_lowercase();
+        let low = arg.as_ref().to_string_lossy().to_ascii_lowercase();
         if low.contains("scap1.") || low.contains("svch1.") || low.contains("cap1.") {
             bail!(
                 "refusing raw bearer token in CLI arguments (ps leak prevention); pass --token-stdin or --voucher-stdin"
@@ -202,6 +206,9 @@ pub fn read_secret_from_reader<R: Read>(mut reader: R) -> Result<String> {
     }
     let text = String::from_utf8(buf)?;
     let trimmed = text.trim().to_string();
+    if trimmed.len() > 16384 {
+        bail!("stdin secret exceeds maximum 16 KiB");
+    }
     if trimmed.is_empty() {
         bail!("stdin secret was empty");
     }
@@ -259,6 +266,7 @@ fn build_dispatch_request(action: &MyceliumCommands) -> (&'static str, Value) {
             enable,
             reason,
             execute,
+            ..
         } => (
             "cryo_freeze",
             json!({
@@ -344,9 +352,6 @@ fn build_dispatch_request(action: &MyceliumCommands) -> (&'static str, Value) {
 }
 
 pub async fn run_mycelium_cli(cfg: MonarrConfig, args: MyceliumArgs) -> Result<()> {
-    let raw_args: Vec<String> = std::env::args().collect();
-    reject_cli_arg_tokens(&raw_args)?;
-
     let stdin_secret = match &args.action {
         MyceliumCommands::Invite {
             token_stdin: true, ..
@@ -399,7 +404,8 @@ pub async fn run_mycelium_cli(cfg: MonarrConfig, args: MyceliumArgs) -> Result<(
     };
     rt.shutdown(Duration::from_secs(2)).await;
 
-    let value = result?;
+    let mut value = result?;
+    monarr_core::redact_json_secrets(&mut value);
     if args.json {
         println!("{}", serde_json::to_string_pretty(&value)?);
     } else if let Some(obj) = value.as_object() {
@@ -462,9 +468,22 @@ mod tests {
             "cap1.capability",
             "--note=scap1.inline",
         ] {
-            assert!(reject_cli_arg_tokens(&["monarr".into(), bad.into()]).is_err());
+            assert!(reject_cli_arg_tokens(["monarr", bad]).is_err());
         }
-        assert!(reject_cli_arg_tokens(&["monarr".into(), "myc".into(), "status".into()]).is_ok());
+        assert!(reject_cli_arg_tokens(["monarr", "myc", "status"]).is_ok());
+
+        for args in [vec!["--execute"], vec!["--enable", "--disable"]] {
+            assert!(
+                Wrapper::try_parse_from(["monarr", "myc", "cryo"].into_iter().chain(args)).is_err()
+            );
+        }
+        for (switch, enabled) in [("--enable", true), ("--disable", false)] {
+            let cmd = Wrapper::try_parse_from(["monarr", "myc", "cryo", switch]).unwrap();
+            let TestCmd::Mycelium(args) = cmd.cmd;
+            let (_, body) = build_dispatch_request(&args.action);
+            assert_eq!(body["enabled"], enabled);
+            assert_eq!(body["dry_run"], true);
+        }
 
         // Stdin reader trims valid input and rejects oversized payloads.
         let tok = read_secret_from_reader("  svch1.abc  \n".as_bytes()).unwrap();

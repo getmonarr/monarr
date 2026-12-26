@@ -3,11 +3,16 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use chrono::Duration;
 use monarr_swarm_crypto::{
     actions::{SubtreeFreezeOrder, SwarmAdoptionCert, SwarmInviteToken, DOMAIN_INVITE_TOKEN},
-    certs::{LeaseValidity, SwarmMemberCert, SwarmStandingLease, SwarmSupernodeCert},
+    certs::{
+        adaptive_witness_quorum, LeaseValidity, SwarmMemberCert, SwarmStandingLease,
+        SwarmSupernodeCert,
+    },
+    decode_ed25519_pubkey_b64,
     genesis::SwarmGenesis,
     SigEnvelope,
 };
 use monarr_swarm_econ::SubnetPrefix;
+use std::collections::BTreeSet;
 use zeroize::Zeroizing;
 
 pub(super) struct Member {
@@ -16,6 +21,7 @@ pub(super) struct Member {
     pub cluster: String,
     pub subnet: SubnetPrefix,
     pub active: bool,
+    pub cryo: bool,
     cert: SwarmMemberCert,
     roster: Vec<SwarmSupernodeCert>,
 }
@@ -34,6 +40,14 @@ fn signing_key(key: Option<&SecretString>, expected: &str) -> Result<SwarmSignin
 }
 
 impl Member {
+    pub(super) fn authorizes_fill(&self, original: &Self) -> bool {
+        self.active
+            && !self.cryo
+            && self.cert == original.cert
+            && self.subnet == original.subnet
+            && self.swarm == original.swarm
+    }
+
     pub(super) fn signer(&self, key: Option<&SecretString>) -> Result<SwarmSigningKey> {
         signing_key(key, &self.cert.member_ed25519_pubkey_b64)
     }
@@ -47,7 +61,64 @@ impl Member {
 struct Enrollment {
     genesis: SigEnvelope<SwarmGenesis>,
     certificate: SwarmMemberCert,
-    public_ip: std::net::IpAddr,
+    subnet_attestations: Vec<SigEnvelope<SubnetAttestation>>,
+}
+
+const DOMAIN_SUBNET: &str = "monarr.swarm.subnet_attestation.v1";
+
+#[derive(Deserialize, serde::Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct SubnetAttestation {
+    lease_id: Uuid,
+    member_cert_id: Uuid,
+    subnet: SubnetPrefix,
+}
+
+// Bind the anti-collusion prefix to one lease. No host address is accepted or stored.
+fn verified_subnet(
+    swarm: &str,
+    roster: &[SwarmSupernodeCert],
+    cert: &SwarmMemberCert,
+    lease_id: Uuid,
+    attestations: &[SigEnvelope<SubnetAttestation>],
+) -> Result<SubnetPrefix> {
+    let threshold = adaptive_witness_quorum(roster.len())
+        .map_err(|_| policy("insufficient subnet witnesses"))?
+        .threshold;
+    if attestations.len() < threshold || attestations.len() > roster.len() {
+        return Err(policy("invalid subnet witness count"));
+    }
+    let expected = &attestations[0].payload;
+    let network = match expected.subnet {
+        SubnetPrefix::V4([a, b, c]) => std::net::Ipv4Addr::new(a, b, c, 0).into(),
+        SubnetPrefix::V6([a, b, c]) => std::net::Ipv6Addr::new(a, b, c, 0, 0, 0, 0, 0).into(),
+    };
+    if expected.lease_id != lease_id
+        || expected.member_cert_id != cert.cert_id
+        || monarr_core::net::is_non_public_ip(network)
+    {
+        return Err(policy(
+            "subnet attestation does not match a public membership",
+        ));
+    }
+    let mut signers = BTreeSet::new();
+    for env in attestations {
+        let signer = roster
+            .iter()
+            .find(|sn| sn.ed25519_pubkey_b64 == env.signer_pubkey_b64)
+            .ok_or_else(|| policy("unknown subnet witness"))?;
+        let pk = decode_ed25519_pubkey_b64(&signer.ed25519_pubkey_b64)
+            .map_err(|_| policy("invalid subnet witness key"))?;
+        if signer.cert_id == cert.cluster_anchor_cert_id
+            || signer.cert_id == cert.parent_id
+            || !signers.insert(pk)
+            || &env.payload != expected
+            || env.verify(&pk, DOMAIN_SUBNET, swarm).is_err()
+        {
+            return Err(policy("invalid or duplicate subnet attestation"));
+        }
+    }
+    Ok(expected.subnet.clone())
 }
 
 impl SwarmDb {
@@ -70,11 +141,8 @@ impl SwarmDb {
         g.validate().map_err(|_| policy("invalid genesis"))?;
         let actual = SwarmGenesis::verify_genesis_envelope(&enroll.genesis)
             .map_err(|_| policy("invalid genesis signature"))?;
-        if swarm != hex::encode(actual)
-            || g.not_before_utc > now
-            || monarr_core::net::is_non_public_ip(enroll.public_ip)
-        {
-            return Err(policy("invalid enrollment pin, date or public IP"));
+        if swarm != hex::encode(actual) || g.not_before_utc > now {
+            return Err(policy("invalid enrollment pin or date"));
         }
         let roster: Vec<_> = g
             .supernodes
@@ -124,7 +192,17 @@ impl SwarmDb {
             .genesis
             .to_bounded_json()
             .map_err(|_| policy("genesis exceeds limit"))?;
-        let subnet = json!(SubnetPrefix::from_ip(enroll.public_ip)).to_string();
+        let subnet = json!(verified_subnet(
+            &swarm,
+            &roster,
+            &cert,
+            lease.lease_id,
+            &enroll.subnet_attestations
+        )?)
+        .to_string();
+        let capabilities =
+            json!({"can_invite":cert.can_invite, "subnet_attestations":enroll.subnet_attestations})
+                .to_string();
         let standing = json!(lease.standing_state);
         self.call_conn(move |c|{
             let tx=c.transaction().map_err(db_err)?;
@@ -149,7 +227,7 @@ impl SwarmDb {
                 tx.execute("UPDATE swarm_standing_leases SET revoked_at=?1 WHERE revoked_at IS NULL",[&stamp]).map_err(db_err)?;
                 // Keep a fingerprint, never the raw bearer or a sealed PSK.
                 tx.execute("INSERT INTO swarm_standing_leases(lease_id,member_id,standing,capabilities_json,witness_sigs_json,raw_token,issued_at,expires_at)
-                    VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",params![lease.lease_id.to_string(),id,standing.as_str(),json!({"can_invite":cert.can_invite}).to_string(),json!(lease.witness_sigs).to_string(),digest,issued,expires]).map_err(db_err)?;
+                    VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",params![lease.lease_id.to_string(),id,standing.as_str(),capabilities,json!(lease.witness_sigs).to_string(),digest,issued,expires]).map_err(db_err)?;
                 tx.commit().map_err(db_err)?;
             }
             Ok(json!({"dry_run":dry,"enrolled":!dry,"expires_at":expires,"standing":standing}))
@@ -160,18 +238,28 @@ impl SwarmDb {
         self.call_conn(|c|{
             let row=c.query_row("SELECT i.member_id,i.swarm_id,i.cluster_supernode_id,s.subnet_json,s.member_cert_json,
                 (SELECT supernode_roster_json FROM swarm_governance_epochs ORDER BY epoch_num DESC LIMIT 1),
-                EXISTS(SELECT 1 FROM swarm_standing_leases l WHERE l.member_id=i.member_id AND l.revoked_at IS NULL AND l.standing='ACTIVE' AND unixepoch(l.expires_at)>unixepoch() AND unixepoch(l.issued_at)<=unixepoch())
-                AND NOT EXISTS(SELECT 1 FROM swarm_revocation_deltas WHERE target_id IN(i.member_id,i.cluster_supernode_id))
-                FROM swarm_identity i JOIN swarm_controls s USING(singleton)",[],
-                |r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?,r.get::<_,bool>(6)?))).optional().map_err(db_err)?;
-            let Some((id,swarm,cluster,net,raw,roster,active))=row else{return Ok(None)};
+                l.lease_id,json_extract(l.capabilities_json,'$.subnet_attestations'),s.cryo
+                FROM swarm_identity i JOIN swarm_controls s USING(singleton)
+                LEFT JOIN swarm_standing_leases l ON l.member_id=i.member_id AND l.revoked_at IS NULL
+                AND l.standing='ACTIVE' AND unixepoch(l.expires_at)>unixepoch() AND unixepoch(l.issued_at)<=unixepoch()
+                AND NOT EXISTS(SELECT 1 FROM swarm_revocation_deltas WHERE target_id IN(i.member_id,i.cluster_supernode_id,l.lease_id))",[],
+                |r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?,r.get::<_,Option<String>>(6)?,r.get::<_,Option<String>>(7)?,r.get::<_,bool>(8)?))).optional().map_err(db_err)?;
+            let Some((id,swarm,cluster,net,raw,roster,lease,proof,cryo))=row else{return Ok(None)};
             let cert:SwarmMemberCert=serde_json::from_str(&raw).map_err(|_|policy("invalid local certificate"))?;
             let roster:Vec<SwarmSupernodeCert>=serde_json::from_str(&roster).map_err(|_|policy("invalid roster"))?;
             let now=Utc::now();
             for sn in &roster{sn.validate(now).map_err(|_|policy("roster needs renewal"))?;}
             let subnet=serde_json::from_str(&net).map_err(|_|policy("missing subnet"))?;
-            let active=active&&cert.cert_id.to_string()==id&&cert.cluster_anchor_cert_id.to_string()==cluster&&cert.verify(&swarm,&roster,now).is_ok();
-            Ok(Some(Member{id,swarm,cluster,cert,subnet,roster,active}))
+            let active = if let (Some(lease), Some(proof)) = (lease, proof) {
+                let lease_id = Uuid::parse_str(&lease).map_err(|_|policy("invalid local lease ID"))?;
+                let attestations: Vec<_> = serde_json::from_str(&proof).map_err(|_|policy("invalid stored subnet proof"))?;
+                cert.cert_id.to_string()==id && cert.cluster_anchor_cert_id.to_string()==cluster
+                    && cert.verify(&swarm,&roster,now).is_ok()
+                    && verified_subnet(&swarm,&roster,&cert,lease_id,&attestations)? == subnet
+            } else {
+                false
+            };
+            Ok(Some(Member{id,swarm,cluster,cert,subnet,roster,active,cryo}))
         }).await
     }
 

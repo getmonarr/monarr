@@ -110,8 +110,8 @@ impl SwarmDb {
             let raw:String=conn.query_row(
                 "SELECT json_object(
                 'member_id',i.member_id,
-                'lease_ttl_secs',(SELECT max(0,unixepoch(expires_at)-?1) FROM swarm_standing_leases WHERE member_id=i.member_id AND revoked_at IS NULL AND unixepoch(issued_at)<=?1 ORDER BY julianday(issued_at) DESC LIMIT 1),
-                'lease_standing',(SELECT standing FROM swarm_standing_leases WHERE member_id=i.member_id AND revoked_at IS NULL AND unixepoch(issued_at)<=?1 ORDER BY julianday(issued_at) DESC LIMIT 1),
+                'lease_ttl_secs',(SELECT max(0,unixepoch(expires_at)-?1) FROM swarm_standing_leases l WHERE member_id=i.member_id AND revoked_at IS NULL AND unixepoch(issued_at)<=?1 AND NOT EXISTS(SELECT 1 FROM swarm_revocation_deltas WHERE target_id IN(i.member_id,i.cluster_supernode_id,l.lease_id)) ORDER BY julianday(issued_at) DESC LIMIT 1),
+                'lease_standing',(SELECT standing FROM swarm_standing_leases l WHERE member_id=i.member_id AND revoked_at IS NULL AND unixepoch(issued_at)<=?1 AND NOT EXISTS(SELECT 1 FROM swarm_revocation_deltas WHERE target_id IN(i.member_id,i.cluster_supernode_id,l.lease_id)) ORDER BY julianday(issued_at) DESC LIMIT 1),
                 'psk_ttl_secs',(SELECT max(0,unixepoch(expires_at)-?1) FROM swarm_operational_epochs WHERE unixepoch(starts_at)<=?1 ORDER BY epoch_day DESC LIMIT 1),
                 'pos_wake_margin_ms',(SELECT 15000-phase1_wake_ms FROM swarm_pos_journal WHERE seeder_id=i.member_id ORDER BY julianday(created_at) DESC LIMIT 1),
                 'balance_mbp',(SELECT coalesce(sum(delta_mbp),0) FROM swarm_ledger_legs WHERE account_id='USER:'||i.member_id),
@@ -224,11 +224,11 @@ impl SwarmModule {
             "ignition"=>return self.ignition().await,
             _=>{}
         }
-        let (cryo, mut p) = db.controls(None, None, true).await?;
         if matches!(
             action,
             "status" | "standing" | "ingest_policy" | "ingest_preview"
         ) {
+            let (cryo, mut p) = db.controls(None, None, true).await?;
             let mut v = db.standing(ts).await?;
             let pause = if cryo {
                 Some("cryo_freeze".to_owned())
@@ -294,7 +294,7 @@ impl SwarmModule {
         if matches!(action, "adopt" | "subtree_freeze") {
             return db.governance(action, &body, member, now, dry).await;
         }
-        if cryo || !member.active {
+        if member.cryo || !member.active {
             return Err(policy(
                 "active standing lease required and Cryo-Freeze must be off",
             ));
@@ -381,7 +381,7 @@ impl SwarmModule {
                     json!({"dry_run":false,"hnr_obligations_waived":out.hnr_obligations_waived,"self_retract_count_90d":out.self_retract_count_90d}),
                 )
             }
-            "bounty_fill" => backend.fill(&body, member, &sign, ts, dry).await,
+            "bounty_fill" => backend.fill(&body, member, &sign, dry).await,
             _ => Err(MonarrError::NotFound("unknown Mycelium action".into())),
         }
     }
@@ -417,7 +417,6 @@ impl MonarrSwarmBackend {
         body: &Value,
         member: Member,
         signer: &SwarmSigningKey,
-        ts: i64,
         dry: bool,
     ) -> Result<Value> {
         let request_id = required(body, "request_id")?.to_owned();
@@ -436,10 +435,6 @@ impl MonarrSwarmBackend {
             return Err(policy("fill requires a matching local signed release"));
         }
         let svc = SwarmRequestService::new(self.swarm_db().clone());
-        let request = svc
-            .get_request(&request_id)
-            .await?
-            .ok_or_else(|| policy("unknown request"))?;
         let names: Vec<_> = release.files.iter().map(|f| f.rel_path.clone()).collect();
         let seeds = self.paths().seeds_dir();
         let info = hash.clone();
@@ -467,6 +462,18 @@ impl MonarrSwarmBackend {
         })
         .await
         .map_err(|_| policy("seed verification stopped"))??;
+        // Hashing an entire release may outlast the lease or a request's open window.
+        let lookup = hash.clone();
+        let active: bool = self.catalog_db().call_conn(move|c| c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM catalog_releases WHERE info_hash_v1=?1 AND manifest_json=?2 AND quarantined_state='active')",
+            params![lookup, raw], |r|r.get(0)).map_err(db_err)).await?;
+        if !active {
+            return Err(policy("release changed during verification"));
+        }
+        let mut request = svc
+            .get_request(&request_id)
+            .await?
+            .ok_or_else(|| policy("unknown request"))?;
         if !request
             .quality_contract
             .verify_probe(&probe, release.total_bytes, &names)
@@ -474,7 +481,20 @@ impl MonarrSwarmBackend {
         {
             return Err(policy("release does not meet request quality contract"));
         }
+        if !self
+            .swarm_db()
+            .member()
+            .await?
+            .is_some_and(|current| current.authorizes_fill(&member))
+        {
+            return Err(policy("fill authorization changed during verification"));
+        }
+        let ts = Utc::now().timestamp();
         if dry {
+            request
+                .econ
+                .submit_fulfillment(monarr_swarm_econ::MemberId::new(&member.id), true, ts)
+                .map_err(crate::requests::map_econ_err)?;
             return Ok(json!({"dry_run":true,"request_id":request_id,"info_hash_v1":hash}));
         }
         let r = svc
@@ -509,7 +529,7 @@ mod tests {
         certs::{StandingState, SwarmMemberCert, SwarmStandingLease, SwarmSupernodeCert},
         generate_x25519_pubkey_b64,
         genesis::{GenesisSupernode, SwarmGenesis},
-        AlgId,
+        AlgId, SigEnvelope,
     };
 
     #[tokio::test]
@@ -673,7 +693,38 @@ mod tests {
         );
         let key = SecretString::new(STANDARD.encode(node.pkcs8_der()));
         let tok = SecretString::new(lease.encode().unwrap());
-        let enrollment = json!({"dry_run":false,"membership":{"genesis":g.sign_genesis(&root).unwrap(),"certificate":cert,"public_ip":"8.8.8.8"},"swarm_id":swarm});
+        let attest = |index: usize, lease_id: Uuid| {
+            SigEnvelope::sign(
+                &witnesses[index].0,
+                "monarr.swarm.subnet_attestation.v1",
+                &swarm,
+                json!({"member_cert_id":id,"lease_id":lease_id,"subnet":{"V4":[8,8,8]}}),
+            )
+            .unwrap()
+        };
+        let a = attest(1, lease.lease_id);
+        let b = attest(2, lease.lease_id);
+        let enrollment = json!({"dry_run":false,"membership":{"genesis":g.sign_genesis(&root).unwrap(),"certificate":cert,"subnet_attestations":[a,b]},"swarm_id":swarm});
+        let mut tampered = json!([a, b]);
+        for proof in tampered.as_array_mut().unwrap() {
+            proof["payload"]["subnet"] = json!({"V4":[1,1,1]});
+        }
+        let other = Uuid::new_v4();
+        for invalid in [
+            json!([]),
+            json!([a]),
+            json!([a, a]),
+            json!([a, attest(0, lease.lease_id)]),
+            json!([attest(1, other), attest(2, other)]),
+            tampered,
+        ] {
+            let mut bad = enrollment.clone();
+            bad["membership"]["subnet_attestations"] = invalid;
+            assert!(module
+                .dispatch("invites", bad, Some(&tok), Some(&key))
+                .await
+                .is_err());
+        }
         let install = |key| module.dispatch("invites", enrollment.clone(), Some(&tok), Some(key));
         let wrong = SecretString::new(STANDARD.encode(generate().pkcs8_der()));
         assert!(install(&wrong).await.is_err());
@@ -717,6 +768,27 @@ mod tests {
         );
         execute("invites", json!({"dry_run":false})).await.unwrap();
         assert!(execute("invites", json!({"dry_run":false})).await.is_err());
+        let before = db.member().await.unwrap().unwrap();
+        assert!(before.active);
+        execute("cryo_freeze", json!({"dry_run":false, "enabled":true}))
+            .await
+            .unwrap();
+        assert!(!db.member().await.unwrap().unwrap().authorizes_fill(&before));
+        execute("cryo_freeze", json!({"dry_run":false, "enabled":false}))
+            .await
+            .unwrap();
+        db.call_conn(move |c| c.execute(
+            "INSERT INTO swarm_revocation_deltas(seq,target_kind,target_id,action,reason_code,evidence_hash,quorum_sigs_json,created_at)
+             VALUES(1,'lease',?1,'revoke','test','test','[]',?2)",
+            params![lease.lease_id.to_string(),now.to_rfc3339()]).map_err(db_err)).await.unwrap();
+        assert!(!db.member().await.unwrap().unwrap().active);
+        assert!(execute("standing", json!({})).await.unwrap()["lease_ttl_secs"].is_null());
+        assert!(execute(
+            "request_create",
+            json!({"dry_run":false,"title":"Revoked","escrow_mbp":1_000_000})
+        )
+        .await
+        .is_err());
     }
 
     #[cfg(unix)]

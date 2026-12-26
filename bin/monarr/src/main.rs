@@ -1136,6 +1136,14 @@ fn configured_worker_threads(constrained_256m: bool) -> usize {
 }
 
 fn main() -> Result<()> {
+    // Reject raw Mycelium credentials before clap can echo an unexpected argument.
+    #[cfg(feature = "swarm")]
+    if std::env::args_os()
+        .skip(1)
+        .any(|a| matches!(a.to_str(), Some("mycelium" | "myc" | "swarm")))
+    {
+        swarm_cli::reject_cli_arg_tokens(std::env::args_os().skip(1))?;
+    }
     let cli = Cli::parse();
     // Keep confined codecs out of the Tokio runtime, settings, vault and DB.
     #[cfg(all(unix, feature = "archive"))]
