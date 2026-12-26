@@ -1883,14 +1883,16 @@ fn numeric_id_str(v: Option<&Value>) -> Option<String> {
     }
 }
 
+type PreviewCandidate = (String, String, MediaKind, String, Option<u16>);
+
 fn parse_import_preview_candidates(
     provider: &str,
     default_kind: MediaKind,
     bytes: &[u8],
-) -> std::result::Result<Vec<(String, String, MediaKind, String, Option<u16>)>, String> {
+) -> std::result::Result<Vec<PreviewCandidate>, String> {
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    let push = |out: &mut Vec<(String, String, MediaKind, String, Option<u16>)>,
+    let push = |out: &mut Vec<PreviewCandidate>,
                 seen: &mut std::collections::HashSet<(String, String)>,
                 scheme: &str,
                 ext: String,
