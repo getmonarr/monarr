@@ -32,6 +32,9 @@ pub(super) struct VaultDescriptor<'a> {
     /// Human-readable auth scheme without exposing credentials.
     pub auth_scheme: &'static str,
     pub companion: Option<&'static str>,
+    pub pair_id: Option<&'static str>,
+    pub pair_label: Option<&'static str>,
+    pub pair_role: Option<&'static str>,
     /// For announce passkeys, sibling live API key that can verify account access without HTML crawling.
     pub sibling_api_key: Option<&'static str>,
 }
@@ -76,6 +79,9 @@ pub(super) fn vault_descriptor<'a>(key: &str, custom_label: &'a str) -> VaultDes
             settings_route,
             auth_scheme,
             companion: None,
+            pair_id: None,
+            pair_label: None,
+            pair_role: None,
             sibling_api_key: None,
         }
     }
@@ -91,6 +97,9 @@ pub(super) fn vault_descriptor<'a>(key: &str, custom_label: &'a str) -> VaultDes
         ),
         OS_USER => VaultDescriptor {
             companion: Some(OS_PASS),
+            pair_id: Some("opensubtitles.account"),
+            pair_label: Some("Account login"),
+            pair_role: Some("primary"),
             ..d(
                 "OpenSubtitles",
                 "Subtitles",
@@ -102,6 +111,9 @@ pub(super) fn vault_descriptor<'a>(key: &str, custom_label: &'a str) -> VaultDes
         },
         OS_PASS => VaultDescriptor {
             companion: Some(OS_USER),
+            pair_id: Some("opensubtitles.account"),
+            pair_label: Some("Account login"),
+            pair_role: Some("secondary"),
             ..d(
                 "OpenSubtitles",
                 "Subtitles",
@@ -119,38 +131,62 @@ pub(super) fn vault_descriptor<'a>(key: &str, custom_label: &'a str) -> VaultDes
             "settings/profiles?tab=subtitles",
             "Query: api_key",
         ),
-        "media.addic7ed_username" => d(
-            "Addic7ed",
-            "Subtitles",
-            "Username",
-            "local",
-            "settings/profiles?tab=subtitles",
-            "Form login",
-        ),
-        "media.addic7ed_password" => d(
-            "Addic7ed",
-            "Subtitles",
-            "Password",
-            "local",
-            "settings/profiles?tab=subtitles",
-            "Form login",
-        ),
-        "media.podnapisi_username" => d(
-            "Podnapisi",
-            "Subtitles",
-            "Username",
-            "local",
-            "settings/profiles?tab=subtitles",
-            "Form login",
-        ),
-        "media.podnapisi_password" => d(
-            "Podnapisi",
-            "Subtitles",
-            "Password",
-            "local",
-            "settings/profiles?tab=subtitles",
-            "Form login",
-        ),
+        "media.addic7ed_username" => VaultDescriptor {
+            companion: Some("media.addic7ed_password"),
+            pair_id: Some("addic7ed.account"),
+            pair_label: Some("Account login"),
+            pair_role: Some("primary"),
+            ..d(
+                "Addic7ed",
+                "Subtitles",
+                "Username",
+                "local",
+                "settings/profiles?tab=subtitles",
+                "Form login",
+            )
+        },
+        "media.addic7ed_password" => VaultDescriptor {
+            companion: Some("media.addic7ed_username"),
+            pair_id: Some("addic7ed.account"),
+            pair_label: Some("Account login"),
+            pair_role: Some("secondary"),
+            ..d(
+                "Addic7ed",
+                "Subtitles",
+                "Password",
+                "local",
+                "settings/profiles?tab=subtitles",
+                "Form login",
+            )
+        },
+        "media.podnapisi_username" => VaultDescriptor {
+            companion: Some("media.podnapisi_password"),
+            pair_id: Some("podnapisi.account"),
+            pair_label: Some("Account login"),
+            pair_role: Some("primary"),
+            ..d(
+                "Podnapisi",
+                "Subtitles",
+                "Username",
+                "local",
+                "settings/profiles?tab=subtitles",
+                "Form login",
+            )
+        },
+        "media.podnapisi_password" => VaultDescriptor {
+            companion: Some("media.podnapisi_username"),
+            pair_id: Some("podnapisi.account"),
+            pair_label: Some("Account login"),
+            pair_role: Some("secondary"),
+            ..d(
+                "Podnapisi",
+                "Subtitles",
+                "Password",
+                "local",
+                "settings/profiles?tab=subtitles",
+                "Form login",
+            )
+        },
         "media.tmdb_api_key" => d(
             "TMDB",
             "Metadata",
@@ -207,6 +243,9 @@ pub(super) fn vault_descriptor<'a>(key: &str, custom_label: &'a str) -> VaultDes
         },
         "ptp.api_user" => VaultDescriptor {
             companion: Some("ptp.api_key"),
+            pair_id: Some("ptp.api"),
+            pair_label: Some("API credentials"),
+            pair_role: Some("primary"),
             ..d(
                 "PassThePopcorn",
                 "Indexers",
@@ -218,6 +257,9 @@ pub(super) fn vault_descriptor<'a>(key: &str, custom_label: &'a str) -> VaultDes
         },
         "ptp.api_key" => VaultDescriptor {
             companion: Some("ptp.api_user"),
+            pair_id: Some("ptp.api"),
+            pair_label: Some("API credentials"),
+            pair_role: Some("secondary"),
             ..d(
                 "PassThePopcorn",
                 "Indexers",
@@ -339,6 +381,9 @@ pub(super) fn vault_descriptor<'a>(key: &str, custom_label: &'a str) -> VaultDes
         ),
         "hdbits.username" => VaultDescriptor {
             companion: Some("hdbits.passkey"),
+            pair_id: Some("hdbits.api"),
+            pair_label: Some("API login"),
+            pair_role: Some("primary"),
             ..d(
                 "HDBits",
                 "Indexers",
@@ -350,6 +395,9 @@ pub(super) fn vault_descriptor<'a>(key: &str, custom_label: &'a str) -> VaultDes
         },
         "hdbits.passkey" => VaultDescriptor {
             companion: Some("hdbits.username"),
+            pair_id: Some("hdbits.api"),
+            pair_label: Some("API login"),
+            pair_role: Some("secondary"),
             ..d(
                 "HDBits",
                 "Indexers",
@@ -361,6 +409,9 @@ pub(super) fn vault_descriptor<'a>(key: &str, custom_label: &'a str) -> VaultDes
         },
         "filelist.username" => VaultDescriptor {
             companion: Some("filelist.passkey"),
+            pair_id: Some("filelist.api"),
+            pair_label: Some("API login"),
+            pair_role: Some("primary"),
             ..d(
                 "FileList",
                 "Indexers",
@@ -372,6 +423,9 @@ pub(super) fn vault_descriptor<'a>(key: &str, custom_label: &'a str) -> VaultDes
         },
         "filelist.passkey" => VaultDescriptor {
             companion: Some("filelist.username"),
+            pair_id: Some("filelist.api"),
+            pair_label: Some("API login"),
+            pair_role: Some("secondary"),
             ..d(
                 "FileList",
                 "Indexers",
@@ -1912,6 +1966,18 @@ impl MonarrRuntime {
             row["settings_route"] = desc.settings_route.into();
             row["auth_scheme"] = desc.auth_scheme.into();
             row["endpoint_preview"] = endpoint_preview_for(cfg, key).into();
+            if let Some(c) = desc.companion {
+                row["companion_key"] = c.into();
+            }
+            if let Some(pid) = desc.pair_id {
+                row["pair_id"] = pid.into();
+            }
+            if let Some(pl) = desc.pair_label {
+                row["pair_label"] = pl.into();
+            }
+            if let Some(pr) = desc.pair_role {
+                row["pair_role"] = pr.into();
+            }
             if let Some(sib) = desc.sibling_api_key {
                 row["sibling_api_key"] = sib.into();
             }
@@ -2327,5 +2393,49 @@ mod tests {
             "Powers TMDB metadata."
         );
         assert_ne!(optional_detail("custom.opt", ""), "No value saved.");
+    }
+
+    #[test]
+    fn paired_descriptors_are_symmetric_and_expose_pair_metadata() {
+        let pairs = [
+            (OS_USER, OS_PASS, "opensubtitles.account", "Account login"),
+            ("ptp.api_user", "ptp.api_key", "ptp.api", "API credentials"),
+            (
+                "hdbits.username",
+                "hdbits.passkey",
+                "hdbits.api",
+                "API login",
+            ),
+            (
+                "filelist.username",
+                "filelist.passkey",
+                "filelist.api",
+                "API login",
+            ),
+            (
+                "media.addic7ed_username",
+                "media.addic7ed_password",
+                "addic7ed.account",
+                "Account login",
+            ),
+            (
+                "media.podnapisi_username",
+                "media.podnapisi_password",
+                "podnapisi.account",
+                "Account login",
+            ),
+        ];
+        for (a_key, b_key, pair_id, pair_label) in pairs {
+            let a = vault_descriptor(a_key, "");
+            let b = vault_descriptor(b_key, "");
+            assert_eq!(a.companion, Some(b_key), "{a_key}");
+            assert_eq!(b.companion, Some(a_key), "{b_key}");
+            assert_eq!(a.pair_id, Some(pair_id), "{a_key}");
+            assert_eq!(b.pair_id, Some(pair_id), "{b_key}");
+            assert_eq!(a.pair_label, Some(pair_label), "{a_key}");
+            assert_eq!(b.pair_label, Some(pair_label), "{b_key}");
+            assert_eq!(a.pair_role, Some("primary"), "{a_key}");
+            assert_eq!(b.pair_role, Some("secondary"), "{b_key}");
+        }
     }
 }
