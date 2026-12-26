@@ -1348,73 +1348,7 @@ button.live-rate-pill.alt-on {
   flex-direction: column;
   gap: 4px;
 }
-.vault-head-actions {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-}
-.vault-service .vault-service-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-.vault-service .vault-service-link {
-  font-size: var(--text-xs);
-  white-space: nowrap;
-  padding-inline: 8px;
-}
-.vault-row .vault-key,
-.vault-field .vault-key,
-.vault-modal-key {
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  overflow-wrap: normal;
-  max-width: 100%;
-}
-.vault-inspect {
-  margin-top: 6px;
-  font-size: var(--text-xs);
-  color: var(--ink-2);
-}
-.vault-inspect > summary {
-  cursor: pointer;
-  font-weight: 600;
-  color: var(--accent-fg);
-  user-select: none;
-  display: inline-flex;
-  align-items: center;
-  min-height: 28px;
-}
-.vault-inspect-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
-  gap: 6px 10px;
-  margin-top: 6px;
-  padding: 8px 10px;
-  border-radius: var(--radius-sm);
-  border: 1px solid var(--border);
-  background: var(--bg-inset);
-}
-.vault-inspect-k {
-  font-size: 0.6875rem;
-  font-weight: 600;
-  color: var(--ink-3);
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
-}
-.vault-inspect-v {
-  font-family: var(--font-mono);
-  font-size: var(--text-xs);
-  color: var(--ink-1);
-  overflow-wrap: anywhere;
-}
 @media (max-width: 900px), (pointer: coarse) {
-  .vault-service .vault-service-link,
-  .vault-inspect > summary,
   .provider-card {
     min-height: 44px;
   }

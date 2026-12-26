@@ -78,6 +78,66 @@ fn push_hint_lines(items: &mut Vec<AnyView>, message: &str, desc: &str, hint: &s
     }
 }
 
+fn remove_confirm_btn(
+    app: AppState,
+    entry: &Value,
+    key: String,
+    title: String,
+    disabled: bool,
+    on_open: Option<RwSignal<bool>>,
+) -> AnyView {
+    let archive = archive_password_slot(&key);
+    let retired = s_field(entry, &["manage_mode"]) == "retired";
+    let (btn_lbl, aria, req_title, blast, confirm_lbl, ack, done) = if archive {
+        (
+            "Forget",
+            crate::api::sbuf!("Forget ZIP password for ", title),
+            "Forget ZIP password?",
+            "Reprocessing this archive will require the password again.",
+            "Forget password",
+            "I no longer need this saved password.",
+            "ZIP password removed",
+        )
+    } else {
+        (
+            "Remove",
+            crate::api::sbuf!("Remove ", title),
+            "Remove saved credential?",
+            if retired {
+                "Removes this retired Prowlarr key from the Vault. Native indexers are unaffected."
+            } else {
+                "Removes the encrypted value from the Vault. Any integration using this slot will stop authenticating until replaced."
+            },
+            "Remove credential",
+            "I understand this saved credential will be removed.",
+            "Credential removed",
+        )
+    };
+    sk::btn_aria(
+        "btn xs danger",
+        btn_lbl.into(),
+        aria,
+        String::new(),
+        disabled,
+        move || {
+            if let Some(open) = on_open {
+                open.set(false);
+            }
+            app.danger_confirm.set(Some(crate::state::DangerConfirmReq {
+                title: req_title.into(),
+                subtitle: key.clone(),
+                blast_summary: blast.into(),
+                confirm_label: confirm_lbl.into(),
+                ack_label: Some(ack.into()),
+                endpoint: crate::api::fmt_pre("/api/v1/secrets/", &url_encode(&key)),
+                method: "DELETE".into(),
+                payload: Value::Null,
+                on_done_msg: done.into(),
+            }));
+        },
+    )
+}
+
 const OS_KEY: &str = "media.opensubtitles_api_key";
 const OS_USER: &str = "media.opensubtitles_username";
 const OS_PASS: &str = "media.opensubtitles_password";
@@ -87,6 +147,9 @@ fn entry_check_kind(entry: &Value) -> &str {
     if !ck.is_empty() {
         return ck;
     }
+    if s_field(entry, &["key"]).ends_with(".passkey") {
+        return "announce_key";
+    }
     match s_field(entry, &["test_kind"]) {
         "service" => "live",
         "runtime" => "inbound_token",
@@ -94,36 +157,569 @@ fn entry_check_kind(entry: &Value) -> &str {
     }
 }
 
-fn test_labels(entry: &Value) -> (&'static str, &'static str) {
-    match entry_check_kind(entry) {
-        "inbound_token" => ("Auth Usage", "Save & inspect usage"),
-        "announce_key" => ("Test via API", "Save"),
-        "live" if matches!(s_field(entry, &["key"]), OS_USER | OS_PASS) => {
-            ("Test Live", "Save & test login")
-        }
-        "live" => ("Test Live", "Save & test live"),
-        _ => ("Verify Format", "Save & verify format"),
+fn clamp_past_age(age: String, local_display: String, full_date: String) -> (String, String) {
+    if matches!(age.as_str(), "in <1m" | "in 1m" | "in 2m") {
+        ("just now".into(), full_date)
+    } else if age.starts_with("in ") {
+        (local_display, full_date)
+    } else {
+        (age, full_date)
     }
 }
 
-fn status_badge_spec(entry: &Value) -> (&'static str, &'static str) {
-    let kind = entry_check_kind(entry);
-    let status = s_field(entry, &["status"]);
-    let set = b_field(entry, &["configured"]);
-    match kind {
-        "inbound_token" if status == "attention" => ("warn", "Needs Attention"),
-        "inbound_token" => ("info", "Inbound Key"),
-        "announce_key" if status == "attention" => ("warn", "Needs Attention"),
-        "announce_key" => ("violet", "Announce Passkey"),
-        _ => match status {
-            "verified" => ("ok", "Live Verified"),
-            "attention" => ("warn", "Needs Attention"),
-            "not_needed" => ("", "Not needed"),
-            "optional" => ("", "Optional"),
-            "untested" => ("info", "Untested"),
-            _ if set => ("info", "Untested"),
-            _ => ("", "Optional"),
+fn format_past_age(raw: &str) -> (String, String) {
+    if raw.is_empty() {
+        return (String::new(), String::new());
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let (age, local, full) = crate::api::format_local_time_parts(raw);
+        clamp_past_age(age, local, full)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        clamp_past_age("just now".into(), raw.to_string(), raw.to_string())
+    }
+}
+
+#[derive(Clone)]
+struct VaultItem {
+    primary: Value,
+    secondary: Option<Value>,
+    pair_id: String,
+    pair_label: String,
+}
+
+impl VaultItem {
+    fn is_paired(&self) -> bool {
+        self.secondary.is_some()
+    }
+
+    fn key(&self) -> &str {
+        s_field(&self.primary, &["key"])
+    }
+
+    fn secondary_key(&self) -> Option<&str> {
+        self.secondary.as_ref().map(|v| s_field(v, &["key"]))
+    }
+
+    fn display_name(&self) -> &str {
+        if self.is_paired() && !self.pair_label.is_empty() {
+            &self.pair_label
+        } else {
+            s_field(&self.primary, &["credential", "label", "key"])
+        }
+    }
+
+    fn service(&self) -> &str {
+        s_field(&self.primary, &["service", "label", "key"])
+    }
+
+    fn category(&self) -> &str {
+        s_field(&self.primary, &["category"])
+    }
+
+    fn settings_route(&self) -> &str {
+        s_field(&self.primary, &["settings_route"])
+    }
+
+    fn check_kind(&self) -> &str {
+        entry_check_kind(&self.primary)
+    }
+
+    fn primary_configured(&self) -> bool {
+        b_field(&self.primary, &["configured"])
+    }
+
+    fn secondary_configured(&self) -> bool {
+        self.secondary
+            .as_ref()
+            .is_some_and(|v| b_field(v, &["configured"]))
+    }
+
+    fn both_configured(&self) -> bool {
+        self.primary_configured() && (self.secondary.is_none() || self.secondary_configured())
+    }
+
+    fn any_configured(&self) -> bool {
+        self.primary_configured() || self.secondary_configured()
+    }
+
+    fn is_partial(&self) -> bool {
+        self.is_paired() && self.primary_configured() != self.secondary_configured()
+    }
+
+    fn is_os_login(&self) -> bool {
+        self.pair_id == "opensubtitles.account" || matches!(self.key(), OS_USER | OS_PASS)
+    }
+
+    fn test_blocked(&self) -> bool {
+        if self.is_paired() {
+            !self.both_configured()
+                || b_field(&self.primary, &["test_blocked"])
+                || self
+                    .secondary
+                    .as_ref()
+                    .is_some_and(|s| b_field(s, &["test_blocked"]))
+        } else {
+            b_field(&self.primary, &["test_blocked"])
+        }
+    }
+
+    fn effective_status(&self) -> &str {
+        let p = s_field(&self.primary, &["status"]);
+        if let Some(sec) = &self.secondary {
+            let s = s_field(sec, &["status"]);
+            if self.is_partial() {
+                "attention"
+            } else if self.both_configured() {
+                if p == "attention" || s == "attention" {
+                    "attention"
+                } else if p == "verified" && s == "verified" {
+                    "verified"
+                } else if p == "local" && s == "local" {
+                    "local"
+                } else if p == "not_needed" || s == "not_needed" {
+                    "not_needed"
+                } else {
+                    "untested"
+                }
+            } else if p == "attention" || s == "attention" {
+                "attention"
+            } else if p == "not_needed" && s == "not_needed" {
+                "not_needed"
+            } else {
+                "optional"
+            }
+        } else if !p.is_empty() {
+            p
+        } else if self.primary_configured() {
+            "untested"
+        } else {
+            "optional"
+        }
+    }
+
+    fn tested_at(&self) -> &str {
+        let p = s_field(&self.primary, &["tested_at"]);
+        if !p.is_empty() {
+            p
+        } else {
+            self.secondary
+                .as_ref()
+                .map(|v| s_field(v, &["tested_at"]))
+                .unwrap_or("")
+        }
+    }
+
+    fn evidence(&self) -> Option<&Value> {
+        self.primary
+            .get("evidence")
+            .filter(|v| v.is_object())
+            .or_else(|| {
+                self.secondary
+                    .as_ref()
+                    .and_then(|s| s.get("evidence"))
+                    .filter(|v| v.is_object())
+            })
+    }
+
+    fn status_detail(&self) -> &str {
+        if let Some(sec) = &self.secondary {
+            if self.is_partial() {
+                return if !self.primary_configured() {
+                    s_field(&self.primary, &["status_detail"])
+                } else {
+                    s_field(sec, &["status_detail"])
+                };
+            }
+            if s_field(&self.primary, &["status"]) == "attention" {
+                let d = s_field(&self.primary, &["status_detail"]);
+                if !d.is_empty() {
+                    return d;
+                }
+            }
+            if s_field(sec, &["status"]) == "attention" {
+                let d = s_field(sec, &["status_detail"]);
+                if !d.is_empty() {
+                    return d;
+                }
+            }
+        }
+        let d = s_field(&self.primary, &["status_detail"]);
+        if !d.is_empty() {
+            d
+        } else {
+            self.secondary
+                .as_ref()
+                .map(|s| s_field(s, &["status_detail"]))
+                .unwrap_or("")
+        }
+    }
+
+    fn account_vip_val(&self) -> Option<bool> {
+        self.primary["account_vip"].as_bool().or_else(|| {
+            self.secondary
+                .as_ref()
+                .and_then(|s| s["account_vip"].as_bool())
+        })
+    }
+
+    fn allowed_downloads(&self) -> Option<u64> {
+        self.primary["allowed_downloads"].as_u64().or_else(|| {
+            self.secondary
+                .as_ref()
+                .and_then(|s| s["allowed_downloads"].as_u64())
+        })
+    }
+
+    fn matches_busy(&self, busy: &str) -> bool {
+        !busy.is_empty() && (busy == self.key() || self.secondary_key() == Some(busy))
+    }
+
+    fn matches_query(&self, query: &str, spec_label: &str) -> bool {
+        if query.is_empty() {
+            return true;
+        }
+        let sec_key = self.secondary_key().unwrap_or("");
+        let sec_lbl = self
+            .secondary
+            .as_ref()
+            .map(|s| s_field(s, &["credential", "label"]))
+            .unwrap_or("");
+        let mem = match self.account_vip_val() {
+            Some(true) => "VIP member",
+            Some(false) => "Standard member",
+            None => "",
+        };
+        let hay = crate::api::sbuf!(
+            self.service(),
+            " ",
+            self.category(),
+            " ",
+            self.pair_label,
+            " ",
+            s_field(&self.primary, &["credential", "label"]),
+            " ",
+            self.key(),
+            " ",
+            sec_lbl,
+            " ",
+            sec_key,
+            " ",
+            mem,
+            " ",
+            api_access(&self.primary),
+            " ",
+            s_field(&self.primary, &["api_plan"]),
+            " ",
+            spec_label
+        )
+        .to_ascii_lowercase();
+        query.split_ascii_whitespace().all(|p| hay.contains(p))
+    }
+}
+
+fn build_vault_items(entries: &[Value]) -> Vec<VaultItem> {
+    let mut consumed = BTreeSet::new();
+    let mut items = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let key = s_field(entry, &["key"]);
+        if key.is_empty() || consumed.contains(key) {
+            continue;
+        }
+        let pid = s_field(entry, &["pair_id"]);
+        let comp_key = s_field(entry, &["companion_key"]);
+        if !pid.is_empty() && !comp_key.is_empty() && !consumed.contains(comp_key) {
+            if let Some(comp) = entries.iter().find(|e| s_field(e, &["key"]) == comp_key) {
+                consumed.insert(key.to_owned());
+                consumed.insert(comp_key.to_owned());
+                let (primary, secondary) = if s_field(comp, &["pair_role"]) == "primary" {
+                    (comp.clone(), entry.clone())
+                } else {
+                    (entry.clone(), comp.clone())
+                };
+                let pair_label = s_field(&primary, &["pair_label"]).to_owned();
+                items.push(VaultItem {
+                    primary,
+                    secondary: Some(secondary),
+                    pair_id: pid.to_owned(),
+                    pair_label,
+                });
+                continue;
+            }
+        }
+        consumed.insert(key.to_owned());
+        items.push(VaultItem {
+            primary: entry.clone(),
+            secondary: None,
+            pair_id: String::new(),
+            pair_label: String::new(),
+        });
+    }
+    items
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VerifyBucket {
+    Verified,
+    Attention,
+    Untested,
+    Local,
+    Muted,
+}
+
+struct VerifySpec {
+    bucket: VerifyBucket,
+    state_attr: &'static str,
+    badge_cls: &'static str,
+    icon: sk::IconKind,
+    label: &'static str,
+    proof_sub: String,
+    proof_title: String,
+}
+
+fn vspec(
+    bucket: VerifyBucket,
+    state_attr: &'static str,
+    badge_cls: &'static str,
+    icon: sk::IconKind,
+    label: &'static str,
+    proof_sub: String,
+    proof_title: String,
+) -> VerifySpec {
+    VerifySpec {
+        bucket,
+        state_attr,
+        badge_cls,
+        icon,
+        label,
+        proof_sub,
+        proof_title,
+    }
+}
+
+fn verify_spec(item: &VaultItem, testing: bool) -> VerifySpec {
+    let kind = item.check_kind();
+    let local_kind = matches!(kind, "announce_key" | "local");
+    if testing {
+        return vspec(
+            VerifyBucket::Untested,
+            "testing",
+            "vault-vbadge v-testing",
+            sk::IconKind::Refresh,
+            "Testing…",
+            if local_kind {
+                "Checking format…"
+            } else {
+                "Running live check…"
+            }
+            .into(),
+            String::new(),
+        );
+    }
+    if item.is_partial() {
+        return vspec(
+            VerifyBucket::Attention,
+            "warn",
+            "vault-vbadge v-warn",
+            sk::IconKind::Warn,
+            "Incomplete",
+            "1 of 2 fields saved".into(),
+            String::new(),
+        );
+    }
+    let status = item.effective_status();
+    let tested = item.tested_at();
+    let (age, full_date) = format_past_age(tested);
+    let ev = item.evidence();
+    let has_err = ev.is_some_and(|e| !s_field(e, &["error"]).is_empty());
+    let http_code = ev
+        .and_then(|e| e.get("status_code"))
+        .and_then(Value::as_u64);
+    let latency = ev.and_then(|e| e.get("latency_ms")).and_then(Value::as_u64);
+    let both = item.both_configured();
+    let any = item.any_configured();
+
+    if any && status == "attention" && (!tested.is_empty() || has_err) {
+        let proof_sub = match (http_code, age.is_empty()) {
+            (Some(c), false) => crate::api::sbuf!("HTTP ", c, " · ", age),
+            (Some(c), true) => crate::api::fmt_pre("HTTP ", &c),
+            (None, false) => crate::api::fmt_pre("Failed · ", &age),
+            (None, true) => "Check failed".into(),
+        };
+        return vspec(
+            VerifyBucket::Attention,
+            "failed",
+            "vault-vbadge v-failed",
+            sk::IconKind::Alert,
+            "Check failed",
+            proof_sub,
+            full_date,
+        );
+    }
+    if !any && status == "attention" {
+        return vspec(
+            VerifyBucket::Attention,
+            "warn",
+            "vault-vbadge v-warn",
+            sk::IconKind::Warn,
+            "Required",
+            "Not configured".into(),
+            String::new(),
+        );
+    }
+    if any && status == "attention" {
+        return vspec(
+            VerifyBucket::Attention,
+            "warn",
+            "vault-vbadge v-warn",
+            sk::IconKind::Warn,
+            "Needs setup",
+            "Action required".into(),
+            String::new(),
+        );
+    }
+    if both && status == "verified" {
+        let mut parts: Vec<String> = Vec::with_capacity(3);
+        if !age.is_empty() {
+            parts.push(age);
+        }
+        if kind != "inbound_token" {
+            if let Some(c) = http_code {
+                parts.push(c.to_string());
+            }
+        }
+        if let Some(ms) = latency {
+            parts.push(crate::api::fmt_suf(&ms, "ms"));
+        }
+        return vspec(
+            VerifyBucket::Verified,
+            "verified",
+            "vault-vbadge v-verified",
+            sk::IconKind::Verified,
+            if kind == "inbound_token" {
+                "Active"
+            } else {
+                "Verified"
+            },
+            parts.join(" · "),
+            full_date,
+        );
+    }
+    if both && local_kind {
+        let announce = kind == "announce_key";
+        let icon = if announce {
+            sk::IconKind::Shield
+        } else {
+            sk::IconKind::Lock
+        };
+        return if status == "local" {
+            let prefix = if announce { "No HTTP probe" } else { "Local" };
+            let proof_sub = if age.is_empty() {
+                prefix.into()
+            } else {
+                crate::api::sbuf!(prefix, " · ", age)
+            };
+            vspec(
+                VerifyBucket::Local,
+                "local",
+                "vault-vbadge v-local",
+                icon,
+                "Format OK",
+                proof_sub,
+                full_date,
+            )
+        } else {
+            vspec(
+                VerifyBucket::Local,
+                "local",
+                "vault-vbadge v-local-idle",
+                icon,
+                if announce {
+                    "Announce key"
+                } else {
+                    "Saved locally"
+                },
+                if announce {
+                    "No HTTP probe"
+                } else {
+                    "Format unchecked"
+                }
+                .into(),
+                String::new(),
+            )
+        };
+    }
+    if both {
+        let proof_sub = if item.test_blocked() {
+            "Needs API key first"
+        } else if kind == "inbound_token" {
+            "Runtime unchecked"
+        } else {
+            "Not yet tested"
+        };
+        return vspec(
+            VerifyBucket::Untested,
+            "untested",
+            "vault-vbadge v-untested",
+            sk::IconKind::Clock,
+            "Untested",
+            proof_sub.into(),
+            String::new(),
+        );
+    }
+    vspec(
+        VerifyBucket::Muted,
+        "muted",
+        "vault-vbadge v-muted",
+        sk::IconKind::Info,
+        if status == "not_needed" {
+            "Not needed"
+        } else {
+            "Optional"
         },
+        String::new(),
+        String::new(),
+    )
+}
+
+fn collect_live_test_targets(entries: &[Value]) -> Vec<(String, Option<String>)> {
+    build_vault_items(entries)
+        .into_iter()
+        .filter(|it| it.both_configured() && it.check_kind() == "live" && !it.test_blocked())
+        .map(|it| {
+            (
+                it.key().to_owned(),
+                it.secondary_key().map(ToOwned::to_owned),
+            )
+        })
+        .filter(|(k, _)| !k.is_empty())
+        .collect()
+}
+
+fn test_button_label(item: &VaultItem) -> &'static str {
+    match item.check_kind() {
+        "inbound_token" => "Check active",
+        "announce_key" => {
+            if !s_field(&item.primary, &["sibling_api_key"]).is_empty() {
+                "Test API"
+            } else {
+                "Check format"
+            }
+        }
+        "live" if item.is_os_login() || item.pair_id.ends_with(".account") => "Test login",
+        "live" => "Test",
+        _ => "Verify",
+    }
+}
+
+fn save_test_label(item: &VaultItem) -> &'static str {
+    match item.check_kind() {
+        "inbound_token" => "Save & check active",
+        "live" if item.is_os_login() || item.pair_id.ends_with(".account") => "Save & test login",
+        "live" => "Save & test",
+        _ => "Save & verify",
     }
 }
 
@@ -143,7 +739,6 @@ fn navigate_settings_route(app: AppState, raw: &str) {
         "ops/automation" => Route::Ops(OpsTab::Automation),
         "ops/plex" => Route::Ops(OpsTab::Plex),
         "ops/livetv" => Route::Ops(OpsTab::LiveTv(LiveTvSubTab::Dashboard)),
-        "library/youtube" => Route::Library(LibraryTab::Youtube),
         _ => Route::Settings(SettingsTab::Vault),
     };
     app.navigate(target);
@@ -188,23 +783,91 @@ pub(super) fn opensubtitles_badges(entry: &Value) -> AnyView {
     )
 }
 
-const TABS: &[(&str, &str)] = &[
-    ("active_attention", "Active & Needs Attention"),
+const HEALTH_CARDS: &[(&str, &str, &str)] = &[
+    ("verified", "Verified", "v-ok"),
+    ("attention", "Needs attention", "v-attn"),
+    ("untested", "Untested", "v-untested"),
+    ("local", "Local & announce", "v-local"),
+];
+
+const SCOPE_CHIPS: &[(&str, &str)] = &[
+    ("active_attention", "Active & Attention"),
     ("active", "Active"),
-    ("attention", "Needs Attention"),
-    ("inbound", "Inbound Access Keys"),
+    ("inbound", "Inbound Keys"),
     ("all", "All Slots"),
 ];
 
-fn matches_tab(tab: &str, entry: &Value) -> bool {
-    let set = b_field(entry, &["configured"]);
-    let status = s_field(entry, &["status"]);
+fn matches_filter(tab: &str, item: &VaultItem, bucket: VerifyBucket) -> bool {
     match tab {
-        "active_attention" => set || status == "attention",
-        "active" => set,
-        "attention" => status == "attention",
-        "inbound" => entry_check_kind(entry) == "inbound_token",
+        "verified" => bucket == VerifyBucket::Verified,
+        "attention" => bucket == VerifyBucket::Attention,
+        "untested" => bucket == VerifyBucket::Untested,
+        "local" => bucket == VerifyBucket::Local,
+        "active_attention" => item.any_configured() || bucket == VerifyBucket::Attention,
+        "active" => item.any_configured(),
+        "inbound" => item.check_kind() == "inbound_token",
         _ => true,
+    }
+}
+
+fn compact_pair_key_display(primary: &str, secondary: &str) -> String {
+    let p_prefix = primary
+        .rsplit_once('_')
+        .or_else(|| primary.rsplit_once('.'));
+    let s_prefix = secondary
+        .rsplit_once('_')
+        .or_else(|| secondary.rsplit_once('.'));
+    match (p_prefix, s_prefix) {
+        (Some((pa, _)), Some((sa, sb))) if pa == sa => crate::api::sbuf!(primary, " · ", sb),
+        _ => crate::api::sbuf!(primary, " · ", secondary),
+    }
+}
+
+fn short_slot_label(entry: &Value) -> &str {
+    let raw = s_field(entry, &["credential", "label", "key"]);
+    if let Some(rest) = raw.strip_prefix("Account ") {
+        if rest == "username" {
+            return "Username";
+        }
+        if rest == "password" {
+            return "Password";
+        }
+    }
+    raw
+}
+
+fn apply_test_response(list: &mut [Value], key: &str, companion: Option<&str>, v: &Value) {
+    let vr = v.get("verify_result");
+    let ev = v
+        .get("evidence")
+        .filter(|e| e.is_object())
+        .or_else(|| vr.and_then(|r| r.get("evidence")).filter(|e| e.is_object()));
+    for s in list.iter_mut() {
+        let sk = s_field(s, &["key"]);
+        if sk != key && companion != Some(sk) {
+            continue;
+        }
+        if v["status"].is_string() {
+            s["status"] = v["status"].clone();
+        }
+        if v["status_detail"].is_string() {
+            s["status_detail"] = v["status_detail"].clone();
+        }
+        if v["tested_at"].is_string() {
+            s["tested_at"] = v["tested_at"].clone();
+        }
+        if let Some(e) = ev {
+            s["evidence"] = e.clone();
+        }
+        for f in ["account_vip", "consumer_vip", "allowed_downloads"] {
+            if let Some(val) = v
+                .get(f)
+                .filter(|x| !x.is_null())
+                .or_else(|| vr.and_then(|r| r.get(f)).filter(|x| !x.is_null()))
+            {
+                s[f] = val.clone();
+            }
+        }
     }
 }
 
@@ -217,12 +880,74 @@ struct Vault {
     busy: RwSignal<String>,
     batch_progress: RwSignal<Option<(usize, usize)>>,
     announce: RwSignal<String>,
-    editing: RwSignal<Value>,
+    editing: RwSignal<Option<VaultItem>>,
     edit_open: RwSignal<bool>,
     filter: RwSignal<&'static str>,
     query: RwSignal<String>,
     category: RwSignal<String>,
     open_inspect: RwSignal<BTreeSet<String>>,
+}
+
+fn mark_incomplete(list: &mut [Value], key: &str, companion: Option<&str>) {
+    for s in list.iter_mut() {
+        let sk = s_field(s, &["key"]);
+        if sk == key || companion == Some(sk) {
+            s["status"] = json!("attention");
+            s["status_detail"] = json!("Test incomplete. Check the connection and retry.");
+            s["tested_at"] = Value::Null;
+        }
+    }
+}
+
+#[inline(never)]
+fn vault_input(
+    ty: &'static str,
+    cls: &'static str,
+    aria: String,
+    ph: String,
+    ac: &'static str,
+    sig: RwSignal<String>,
+    autofocus: bool,
+) -> AnyView {
+    view! {
+        <input
+            type=ty
+            class=cls
+            aria-label=aria
+            placeholder=ph
+            autocomplete=ac
+            autocapitalize="off"
+            spellcheck="false"
+            autofocus=autofocus
+            prop:value=move || sig.get()
+            on:input=move |ev| sig.set(event_target_value(&ev))
+        />
+    }
+    .into_any()
+}
+
+#[inline(never)]
+fn vault_health_btn(
+    active: bool,
+    dot_cls: &'static str,
+    label: &'static str,
+    count: usize,
+    filter: RwSignal<&'static str>,
+    next: &'static str,
+) -> AnyView {
+    let cls = if active {
+        "vault-health-card active"
+    } else {
+        "vault-health-card"
+    };
+    view! {
+        <button type="button" class=cls aria-pressed=active.to_string() on:click=move |_| filter.set(next)>
+            <span class=dot_cls aria-hidden="true"></span>
+            <span class="vault-health-label">{label}</span>
+            <span class="vault-health-count num">{count}</span>
+        </button>
+    }
+    .into_any()
 }
 
 impl Vault {
@@ -287,7 +1012,7 @@ impl Vault {
         });
     }
 
-    fn test(self, key: String) {
+    fn test(self, key: String, companion: Option<String>) {
         if !self.busy.get_untracked().is_empty() {
             return;
         }
@@ -306,29 +1031,15 @@ impl Vault {
                         " ",
                         s_field(&v, &["status_detail", "error"])
                     ));
-                    self.entries.update(|list| {
-                        if let Some(s) = list.iter_mut().find(|s| s_field(s, &["key"]) == key) {
-                            s["status"] = v["status"].clone();
-                            s["status_detail"] = v["status_detail"].clone();
-                            s["tested_at"] = v["tested_at"].clone();
-                            if v["evidence"].is_object() {
-                                s["evidence"] = v["evidence"].clone();
-                            }
-                        }
-                    });
+                    self.entries
+                        .update(|list| apply_test_response(list, &key, companion.as_deref(), &v));
                     self.app.trigger_refresh();
                 }
                 _ => {
                     self.announce
                         .set("Test incomplete. Check the connection and retry.".into());
-                    self.entries.update(|list| {
-                        if let Some(s) = list.iter_mut().find(|s| s_field(s, &["key"]) == key) {
-                            s["status"] = json!("attention");
-                            s["status_detail"] =
-                                json!("Test incomplete. Check the connection and retry.");
-                            s["tested_at"] = Value::Null;
-                        }
-                    });
+                    self.entries
+                        .update(|list| mark_incomplete(list, &key, companion.as_deref()));
                 }
             }
         });
@@ -338,18 +1049,7 @@ impl Vault {
         if !self.busy.get_untracked().is_empty() {
             return;
         }
-        let targets: Vec<String> = self
-            .entries
-            .get_untracked()
-            .into_iter()
-            .filter(|e| {
-                b_field(e, &["configured"])
-                    && entry_check_kind(e) == "live"
-                    && !b_field(e, &["test_blocked"])
-            })
-            .map(|e| s_field(&e, &["key"]).to_owned())
-            .filter(|k| !k.is_empty())
-            .collect();
+        let targets = collect_live_test_targets(&self.entries.get_untracked());
         if targets.is_empty() {
             self.app
                 .toast("info", "No configured live credentials to test.");
@@ -357,13 +1057,14 @@ impl Vault {
         }
         let total = targets.len();
         self.batch_progress.set(Some((0, total)));
-        self.busy.set("__batch__".into());
+        self.busy.set(targets[0].0.clone());
         spawn_local(async move {
             let mut ok_count = 0usize;
-            for (idx, key) in targets.into_iter().enumerate() {
+            for (idx, (key, companion)) in targets.into_iter().enumerate() {
                 if self.busy.is_disposed() {
                     return;
                 }
+                self.busy.set(key.clone());
                 self.batch_progress.set(Some((idx + 1, total)));
                 let path = crate::api::fmt_wrap("/api/v1/secrets/", &url_encode(&key), "/test");
                 match api_post(&path, json!({})).await {
@@ -372,30 +1073,12 @@ impl Vault {
                             ok_count += 1;
                         }
                         let _ = self.entries.try_update(|list| {
-                            if let Some(s) = list.iter_mut().find(|s| s_field(s, &["key"]) == key) {
-                                if v["status"].is_string() {
-                                    s["status"] = v["status"].clone();
-                                }
-                                if v["status_detail"].is_string() {
-                                    s["status_detail"] = v["status_detail"].clone();
-                                }
-                                if v["tested_at"].is_string() {
-                                    s["tested_at"] = v["tested_at"].clone();
-                                }
-                                if v["evidence"].is_object() {
-                                    s["evidence"] = v["evidence"].clone();
-                                }
-                            }
+                            apply_test_response(list, &key, companion.as_deref(), &v);
                         });
                     }
                     Err(_) => {
                         let _ = self.entries.try_update(|list| {
-                            if let Some(s) = list.iter_mut().find(|s| s_field(s, &["key"]) == key) {
-                                s["status"] = json!("attention");
-                                s["status_detail"] =
-                                    json!("Test incomplete. Check the connection and retry.");
-                                s["tested_at"] = Value::Null;
-                            }
+                            mark_incomplete(list, &key, companion.as_deref());
                         });
                     }
                 }
@@ -411,16 +1094,16 @@ impl Vault {
     }
 
     #[inline(never)]
-    fn inspect_drawer(self, entry: &Value, key: String) -> AnyView {
-        let ev = entry.get("evidence");
+    fn inspect_drawer(self, item: &VaultItem, key: String) -> AnyView {
+        let ev = item.evidence();
         let ep = ev
             .map(|e| s_field(e, &["endpoint_preview"]))
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| s_field(entry, &["endpoint_preview"]));
+            .unwrap_or_else(|| s_field(&item.primary, &["endpoint_preview"]));
         let auth = ev
             .map(|e| s_field(e, &["auth_scheme"]))
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| s_field(entry, &["auth_scheme"]));
+            .unwrap_or_else(|| s_field(&item.primary, &["auth_scheme"]));
         let http_code = ev
             .and_then(|e| e.get("status_code"))
             .and_then(Value::as_u64)
@@ -434,12 +1117,12 @@ impl Vault {
         let summary = ev
             .map(|e| s_field(e, &["summary"]))
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| s_field(entry, &["status_detail"]));
-        let tested = s_field(entry, &["tested_at"]);
+            .unwrap_or_else(|| item.status_detail());
+        let tested = item.tested_at();
         let tested_txt = if tested.is_empty() {
             "Never".into()
         } else {
-            let (age, _, date) = crate::api::format_local_time_parts(tested);
+            let (age, date) = format_past_age(tested);
             crate::api::sbuf!(date, " (", age, ")")
         };
         let err_txt = ev.map(|e| s_field(e, &["error"])).unwrap_or("");
@@ -480,6 +1163,10 @@ impl Vault {
             ),
             kv("Last Tested", tested_txt),
         ];
+        if let Some(sec_key) = item.secondary_key() {
+            cells.push(kv("Primary slot", item.key().into()));
+            cells.push(kv("Secondary slot", sec_key.into()));
+        }
         if !err_txt.is_empty() {
             cells.push(kv("Error", err_txt.into()));
         }
@@ -493,7 +1180,7 @@ impl Vault {
                 <summary on:click=move |ev| {
                     ev.prevent_default();
                     self.toggle_inspect(&k_toggle);
-                }>"Inspect API"</summary>
+                }>"Inspect probe"</summary>
                 <div class="vault-inspect-grid">{cells}</div>
             </details>
         }
@@ -501,204 +1188,226 @@ impl Vault {
     }
 
     #[inline(never)]
-    fn row(self, entry: Value) -> AnyView {
-        let k = s_field(&entry, &["key"]).to_owned();
-        let set = b_field(&entry, &["configured"]);
+    fn row(self, item: VaultItem, spec: VerifySpec) -> AnyView {
+        let k = item.key().to_owned();
+        let sec_k = item.secondary_key().map(ToOwned::to_owned);
         let busy = self.busy.get_untracked();
-        let testing = busy == k;
-        let kind = entry_check_kind(&entry).to_owned();
-        let (tone, badge_label) = status_badge_spec(&entry);
-        let name = s_field(&entry, &["credential", "label", "key"]);
-        let title = crate::api::sbuf!(s_field(&entry, &["service"]), " ", name);
-        let field = sk::el2(
-            "vault-field",
-            sk::strong_cls("sensitive-text", name.to_string()),
-            sk::div_t_title("vault-key mono sensitive-text", k.clone(), k.clone()),
-        );
-        let mut status_items = vec![if testing {
-            sk::badge_s("info", "Testing…")
+        let testing = item.matches_busy(&busy);
+        let kind = item.check_kind().to_owned();
+        let name = item.display_name().to_owned();
+        let title = crate::api::sbuf!(item.service(), " ", name);
+
+        let mut field_kids = vec![sk::strong_cls("sensitive-text", name)];
+        if let Some(sec) = &item.secondary {
+            let p_saved = item.primary_configured();
+            let s_saved = item.secondary_configured();
+            let slot_pill = |entry: &Value, saved: bool| {
+                let lbl = short_slot_label(entry);
+                let txt = crate::api::sbuf!(lbl, " · ", if saved { "Saved" } else { "Missing" });
+                sk::span_t(
+                    if saved {
+                        "vault-slot-pill is-saved"
+                    } else {
+                        "vault-slot-pill is-missing"
+                    },
+                    txt,
+                )
+            };
+            field_kids.push(sk::el2(
+                "vault-pair-slots",
+                slot_pill(&item.primary, p_saved),
+                slot_pill(sec, s_saved),
+            ));
+            let s_key = s_field(sec, &["key"]);
+            let compact = compact_pair_key_display(&k, s_key);
+            let full = crate::api::sbuf!(k, " + ", s_key);
+            field_kids.push(sk::div_t_title(
+                "vault-key mono sensitive-text",
+                full,
+                compact,
+            ));
         } else {
-            sk::status_badge(tone, badge_label.to_string())
-        }];
-        let tested = s_field(&entry, &["tested_at"]);
-        if !tested.is_empty() && !testing {
-            let (age, _, date) = crate::api::format_local_time_parts(tested);
-            status_items.push(sk::span_t_title("vault-date", date, age));
+            field_kids.push(sk::div_t_title(
+                "vault-key mono sensitive-text",
+                k.clone(),
+                k.clone(),
+            ));
         }
-        let status_val = s_field(&entry, &["status"]);
-        let message = s_field(&entry, &["status_detail"]).to_owned();
-        let desc = s_field(&entry, &["description"]);
-        let setup_hint = s_field(&entry, &["setup_hint"]);
+        let field = sk::el("vault-field", field_kids);
+
+        let mut status_items = vec![vault_vbadge(&spec)];
+        if !spec.proof_sub.is_empty() {
+            status_items.push(sk::span_t_title(
+                "vault-proof",
+                spec.proof_title.clone(),
+                spec.proof_sub.clone(),
+            ));
+        }
+
+        let message = item.status_detail().to_owned();
+        let desc = s_field(&item.primary, &["description"]);
+        let setup_hint = s_field(&item.primary, &["setup_hint"]);
         let mut detail_kids = Vec::new();
-        if set && (k == OS_KEY || k == OS_USER) {
+        let is_os_key = k == OS_KEY;
+        let is_os_login = item.is_os_login();
+        if spec.state_attr == "failed" && !testing {
+            detail_kids.push(sk::div_t(
+                "vault-detail vault-detail-fail sensitive-text",
+                message.clone(),
+            ));
+            if let Some(hint) = item
+                .evidence()
+                .map(|e| s_field(e, &["recovery_hint"]))
+                .filter(|s| !s.is_empty())
+            {
+                detail_kids.push(sk::div_t("vault-recovery-hint", hint.into()));
+            }
+            push_hint_lines(&mut detail_kids, &message, desc, setup_hint);
+        } else if item.both_configured() && (is_os_key || is_os_login) {
             let mut items = Vec::new();
             let mut shown_msg = "";
-            if status_val == "verified" && !testing {
-                let lbl = if k == OS_KEY {
-                    api_access(&entry)
+            if spec.state_attr == "verified" && !testing {
+                let lbl = if is_os_key {
+                    api_access(&item.primary)
                 } else {
-                    membership(&entry)
+                    match item.account_vip_val() {
+                        Some(true) => "VIP member",
+                        Some(false) => "Standard member",
+                        None => "",
+                    }
                 };
                 let text = if !lbl.is_empty() {
                     lbl
-                } else if k == OS_KEY {
+                } else if is_os_key {
                     "API tier unreported"
                 } else {
                     "Membership unreported"
                 };
-                items.push(sk::span_t(
-                    if lbl.is_empty() {
-                        "badge"
-                    } else {
-                        "badge info"
-                    },
-                    text.into(),
-                ));
-                if let Some(n) = entry["allowed_downloads"].as_u64() {
-                    items.push(sk::span_t("", crate::api::sbuf!(n, " downloads/day")));
+                items.push(sk::span_t("vault-meta-tag", text.into()));
+                if let Some(n) = item.allowed_downloads() {
+                    items.push(sk::span_t(
+                        "vault-meta-quota",
+                        crate::api::sbuf!(n, " downloads/day"),
+                    ));
+                }
+                if is_os_login && !message.is_empty() {
+                    shown_msg = message.as_str();
+                    items.push(sk::div_t(
+                        "vault-detail-note sensitive-text",
+                        message.clone(),
+                    ));
                 }
             } else if !testing {
                 shown_msg = message.as_str();
-                items.push(sk::span_t("", message.clone()));
+                items.push(sk::span_t("vault-detail-note", message.clone()));
             }
-            if k == OS_KEY && busy.is_empty() {
-                items.push(self.api_plan(&entry));
+            if is_os_key && busy.is_empty() {
+                items.push(self.api_plan(&item.primary));
             }
             push_hint_lines(&mut items, shown_msg, desc, setup_hint);
             detail_kids.push(sk::el("vault-detail vault-access", items));
         } else {
-            let mut items = vec![sk::div_t("sensitive-text", message.clone())];
+            let mut items = vec![sk::div_t("vault-detail sensitive-text", message.clone())];
             push_hint_lines(&mut items, &message, desc, setup_hint);
-            detail_kids.push(sk::el("vault-detail", items));
+            detail_kids.push(sk::el("mw-0", items));
         }
-        detail_kids.push(self.inspect_drawer(&entry, k.clone()));
+        if item.evidence().is_some()
+            || !s_field(&item.primary, &["endpoint_preview"]).is_empty()
+            || !s_field(&item.primary, &["auth_scheme"]).is_empty()
+        {
+            detail_kids.push(self.inspect_drawer(&item, k.clone()));
+        }
         let detail = sk::el("mw-0", detail_kids);
 
-        let (check_lbl, _) = test_labels(&entry);
-        let blocked = b_field(&entry, &["test_blocked"]);
-        let edit = if set { "Replace" } else { "Add" };
-        let sibling = s_field(&entry, &["sibling_api_key"]).to_owned();
+        let check_lbl = test_button_label(&item);
+        let blocked = item.test_blocked();
+        let edit_lbl = if item.is_partial() {
+            "Complete"
+        } else if item.both_configured() {
+            "Replace"
+        } else {
+            "Add"
+        };
+        let sibling = s_field(&item.primary, &["sibling_api_key"]).to_owned();
         let act_key = k.clone();
+        let act_sec = sec_k;
         let hint = if kind == "inbound_token" {
-            "Inspect endpoint and auth header usage"
+            "Verify this token matches the active Monarr runtime"
         } else if kind == "announce_key" {
             "Never probed over HTML; jump to tracker API key test"
+        } else if item.is_partial() {
+            "Save both fields before testing sign-in"
         } else if blocked {
             "Sign-in requires the API key, username and password"
-        } else if !set {
+        } else if !item.both_configured() {
             "Save a value first"
         } else {
-            "Run a live verification probe"
+            "Run verification check"
         };
-        let removable = b_field(&entry, &["removable"]);
-        let retired = s_field(&entry, &["manage_mode"]) == "retired";
-        let primary_btn = if kind == "inbound_token" {
+        let primary_btn = if kind == "announce_key" && !sibling.is_empty() {
             sk::btn_aria(
                 "btn",
                 check_lbl.into(),
                 crate::api::sbuf!(check_lbl, " · ", title),
                 hint.to_string(),
-                false,
-                move || self.toggle_inspect(&act_key),
-            )
-        } else if kind == "announce_key" {
-            sk::btn_aria(
-                "btn",
-                check_lbl.into(),
-                crate::api::sbuf!(check_lbl, " · ", title),
-                hint.to_string(),
-                !busy.is_empty() && sibling.is_empty(),
+                !busy.is_empty(),
                 move || {
-                    if !sibling.is_empty() {
-                        self.filter.set("all");
-                        self.query.set(sibling.clone());
-                        self.app.toast(
-                            "info",
-                            crate::api::fmt_wrap("Use ", &sibling, " for live API verification."),
-                        );
-                    } else {
-                        self.test(act_key.clone());
-                    }
+                    self.filter.set("all");
+                    self.query.set(sibling.clone());
+                    self.app.toast(
+                        "info",
+                        crate::api::fmt_wrap("Use ", &sibling, " for live API verification."),
+                    );
                 },
             )
         } else {
+            let disabled = !item.both_configured() || blocked || !busy.is_empty();
             sk::btn_aria(
                 "btn",
                 check_lbl.into(),
                 crate::api::sbuf!(check_lbl, " · ", title),
                 hint.to_string(),
-                !set || blocked || !busy.is_empty(),
-                move || self.test(act_key.clone()),
+                disabled,
+                move || self.test(act_key.clone(), act_sec.clone()),
             )
         };
+        let edit_item = item.clone();
         let mut btns = vec![
             primary_btn,
             sk::btn_aria(
                 "btn vault-edit",
-                edit.to_string(),
-                crate::api::sbuf!(edit, " ", title),
+                edit_lbl.to_string(),
+                crate::api::sbuf!(edit_lbl, " ", title),
                 String::new(),
                 !busy.is_empty(),
                 move || {
-                    self.editing.set(entry.clone());
+                    self.editing.set(Some(edit_item.clone()));
                     self.edit_open.set(true);
                 },
             ),
         ];
-        let app = self.app;
-        if removable {
-            let key = k.clone();
-            let archive = archive_password_slot(&k);
-            let (btn_lbl, aria, req_title, blast, confirm_lbl, ack, done) = if archive {
-                (
-                    "Forget",
-                    crate::api::sbuf!("Forget ZIP password for ", title),
-                    "Forget ZIP password?",
-                    "Reprocessing this archive will require the password again.",
-                    "Forget password",
-                    "I no longer need this saved password.",
-                    "ZIP password removed",
-                )
-            } else {
-                (
-                    "Remove",
-                    crate::api::sbuf!("Remove ", title),
-                    "Remove saved credential?",
-                    if retired {
-                        "Removes this retired Prowlarr key from the Vault. Native indexers are unaffected."
-                    } else {
-                        "Removes the encrypted value from the Vault. Any integration using this slot will stop authenticating until replaced."
-                    },
-                    "Remove credential",
-                    "I understand this saved credential will be removed.",
-                    "Credential removed",
-                )
-            };
-            btns.push(sk::btn_aria(
-                "btn xs danger",
-                btn_lbl.into(),
-                aria,
-                String::new(),
+        if !item.is_paired() && b_field(&item.primary, &["removable"]) {
+            btns.push(remove_confirm_btn(
+                self.app,
+                &item.primary,
+                k.clone(),
+                title,
                 !busy.is_empty(),
-                move || {
-                    app.danger_confirm.set(Some(crate::state::DangerConfirmReq {
-                        title: req_title.into(),
-                        subtitle: key.clone(),
-                        blast_summary: blast.into(),
-                        confirm_label: confirm_lbl.into(),
-                        ack_label: Some(ack.into()),
-                        endpoint: crate::api::fmt_pre("/api/v1/secrets/", &url_encode(&key)),
-                        method: "DELETE".into(),
-                        payload: Value::Null,
-                        on_done_msg: done.into(),
-                    }));
-                },
+                None,
             ));
         }
         let status = sk::el("vault-state", status_items);
         let actions = sk::el("vault-actions", btns);
-        view! { <div class="vault-row" data-key=k>{field}{status}{detail}{actions}</div> }
-            .into_any()
+        let row_cls = match spec.state_attr {
+            "verified" => "vault-row is-verified",
+            "failed" => "vault-row is-failed",
+            "warn" => "vault-row is-warn",
+            "untested" => "vault-row is-untested",
+            "local" => "vault-row is-local",
+            "testing" => "vault-row is-testing",
+            _ => "vault-row",
+        };
+        sk::el4(row_cls, field, status, detail, actions)
     }
 
     #[inline(never)]
@@ -713,17 +1422,69 @@ impl Vault {
                 sk::btn("btn", "Retry", move || self.app.trigger_refresh()),
             );
         }
-        let _busy = self.busy.get();
+        let busy = self.busy.get();
         let filter = self.filter.get();
         let query = self.query.get().to_ascii_lowercase();
         let selected = self.category.get();
         let entries = self.entries.get();
+        let all_items = build_vault_items(&entries);
+
+        let mut verified_n = 0usize;
+        let mut attention_n = 0usize;
+        let mut untested_n = 0usize;
+        let mut local_n = 0usize;
+        let mut scope_counts = [0usize; SCOPE_CHIPS.len()];
+
         let mut groups = Vec::new();
-        let mut counts = [0usize; TABS.len()];
         let mut current = String::new();
-        let mut rows = Vec::new();
-        let mut heading = sk::empty();
-        let make_heading = |app: AppState, svc: String, cat: String, route: String| {
+        let mut current_meta = (String::new(), String::new());
+        let mut rows: Vec<(VerifyBucket, AnyView)> = Vec::new();
+
+        let flush_group = |groups: &mut Vec<AnyView>,
+                           svc: String,
+                           cat: String,
+                           route: String,
+                           rows: Vec<(VerifyBucket, AnyView)>| {
+            let mut svc_ok = 0usize;
+            let mut svc_attn = 0usize;
+            let mut svc_untested = 0usize;
+            let mut svc_local = 0usize;
+            let mut row_views = Vec::with_capacity(rows.len());
+            for (b, view) in rows {
+                match b {
+                    VerifyBucket::Verified => svc_ok += 1,
+                    VerifyBucket::Attention => svc_attn += 1,
+                    VerifyBucket::Untested => svc_untested += 1,
+                    VerifyBucket::Local => svc_local += 1,
+                    VerifyBucket::Muted => {}
+                }
+                row_views.push(view);
+            }
+            let tracked = svc_ok + svc_attn + svc_untested;
+            let health_el = if svc_attn > 0 {
+                sk::span_t(
+                    "vault-service-health is-warn",
+                    crate::api::fmt_suf(&svc_attn, " needs attention"),
+                )
+            } else if tracked > 0 && svc_ok == tracked {
+                sk::span_t(
+                    "vault-service-health is-ok",
+                    crate::api::sbuf!(svc_ok, "/", tracked, " verified"),
+                )
+            } else if svc_untested > 0 {
+                sk::span_t(
+                    "vault-service-health is-untested",
+                    crate::api::fmt_suf(&svc_untested, " untested"),
+                )
+            } else if svc_local > 0 {
+                sk::span_t(
+                    "vault-service-health is-local",
+                    crate::api::fmt_suf(&svc_local, " local"),
+                )
+            } else {
+                sk::empty()
+            };
+            let app = self.app;
             let link = if !route.is_empty() && route != "settings/vault" {
                 sk::btn_aria(
                     "btn ghost vault-service-link",
@@ -736,90 +1497,106 @@ impl Vault {
             } else {
                 sk::empty()
             };
-            sk::el2(
+            let heading = sk::el3(
                 "vault-service",
                 sk::el2("vault-service-head", sk::h3_t("sensitive-text", svc), link),
-                sk::span_t("", cat),
-            )
+                sk::span_t("vault-service-cat", cat),
+                health_el,
+            );
+            groups.push(service_group(heading, row_views));
         };
-        for entry in entries {
-            let key = s_field(&entry, &["key"]);
-            let service = s_field(&entry, &["service", "label", "key"]);
-            let category = s_field(&entry, &["category"]);
-            let route = s_field(&entry, &["settings_route"]);
-            if !selected.is_empty() && selected != category {
+
+        for item in all_items {
+            if !selected.is_empty() && selected != item.category() {
                 continue;
             }
-            let label = s_field(&entry, &["label"]);
-            let field = s_field(&entry, &["credential"]);
-            let haystack = crate::api::sbuf!(
-                service,
-                " ",
-                category,
-                " ",
-                label,
-                " ",
-                field,
-                " ",
-                key,
-                " ",
-                s_field(&entry, &["description"]),
-                " ",
-                s_field(&entry, &["setup_hint"]),
-                " ",
-                membership(&entry),
-                " ",
-                api_access(&entry),
-                " ",
-                s_field(&entry, &["api_plan"])
-            )
-            .to_ascii_lowercase();
-            if !query
-                .split_ascii_whitespace()
-                .all(|part| haystack.contains(part))
-            {
+            let base_spec = verify_spec(&item, false);
+            if !item.matches_query(&query, base_spec.label) {
                 continue;
             }
-            for (idx, &(tab_id, _)) in TABS.iter().enumerate() {
-                if matches_tab(tab_id, &entry) {
-                    counts[idx] += 1;
+            match base_spec.bucket {
+                VerifyBucket::Verified => verified_n += 1,
+                VerifyBucket::Attention => attention_n += 1,
+                VerifyBucket::Untested => untested_n += 1,
+                VerifyBucket::Local => local_n += 1,
+                VerifyBucket::Muted => {}
+            }
+            for (idx, &(tab_id, _)) in SCOPE_CHIPS.iter().enumerate() {
+                if matches_filter(tab_id, &item, base_spec.bucket) {
+                    scope_counts[idx] += 1;
                 }
             }
-            if !matches_tab(filter, &entry) {
+            if !matches_filter(filter, &item, base_spec.bucket) {
                 continue;
             }
-            if current != service {
+            let svc = item.service().to_owned();
+            if current != svc {
                 if !rows.is_empty() {
-                    groups.push(service_group(heading, std::mem::take(&mut rows)));
+                    let (cat, route) = std::mem::take(&mut current_meta);
+                    flush_group(
+                        &mut groups,
+                        std::mem::take(&mut current),
+                        cat,
+                        route,
+                        std::mem::take(&mut rows),
+                    );
                 }
-                current = service.to_owned();
-                heading = make_heading(
-                    self.app,
-                    current.clone(),
-                    category.to_owned(),
-                    route.to_owned(),
-                );
+                current = svc;
+                current_meta = (item.category().to_owned(), item.settings_route().to_owned());
             }
-            rows.push(self.row(entry));
+            let testing = item.matches_busy(&busy);
+            let display_spec = if testing {
+                verify_spec(&item, true)
+            } else {
+                base_spec
+            };
+            let bucket = if testing {
+                verify_spec(&item, false).bucket
+            } else {
+                display_spec.bucket
+            };
+            rows.push((bucket, self.row(item, display_spec)));
         }
         if !rows.is_empty() {
-            groups.push(service_group(heading, rows));
+            let (cat, route) = current_meta;
+            flush_group(&mut groups, current, cat, route, rows);
         }
-        let chips = TABS
+
+        let health_counts = [verified_n, attention_n, untested_n, local_n];
+        let health_strip = sk::el(
+            "vault-health-strip",
+            HEALTH_CARDS
+                .iter()
+                .zip(health_counts)
+                .map(|(&(id, label, tone), count)| {
+                    let active = filter == id;
+                    let dot_cls = match tone {
+                        "v-ok" => "vault-health-dot is-ok",
+                        "v-attn" => "vault-health-dot is-attn",
+                        "v-untested" => "vault-health-dot is-untested",
+                        _ => "vault-health-dot is-local",
+                    };
+                    let next = if active { "active_attention" } else { id };
+                    vault_health_btn(active, dot_cls, label, count, self.filter, next)
+                })
+                .collect(),
+        );
+
+        let chips = SCOPE_CHIPS
             .iter()
-            .zip(counts)
+            .zip(scope_counts)
             .map(|(&(id, label), n)| {
-                let selected = filter == id;
-                let class = if selected { "chip active" } else { "chip" };
-                view! {
-                    <button type="button" class=class aria-pressed=selected.to_string()
-                        on:click=move |_| self.filter.set(id)>
-                        {label}" "<span class="num">{n}</span>
-                    </button>
-                }
-                .into_any()
+                let is_sel = filter == id;
+                sk::btn_pressed_dyn(
+                    "chip",
+                    "chip active",
+                    Box::new(move || is_sel),
+                    crate::api::sbuf!(label, " ", n),
+                    Box::new(move || self.filter.set(id)),
+                )
             })
             .collect();
+
         if groups.is_empty() {
             groups.push(sk::el2(
                 "vault-empty",
@@ -827,15 +1604,17 @@ impl Vault {
                 sk::btn("btn", "Show All Slots", move || self.reset()),
             ));
         }
-        sk::el3(
+
+        sk::el4(
             "vault-results",
+            health_strip,
             sk::el("vault-filters", chips),
             sk::el(
                 "vault-columns",
                 vec![
                     sk::span_s("", "Service"),
                     sk::span_s("", "Credential"),
-                    sk::span_s("", "Status"),
+                    sk::span_s("", "Verification"),
                     sk::span_s("", "Details"),
                     sk::span_s("", "Actions"),
                 ],
@@ -845,81 +1624,184 @@ impl Vault {
     }
 }
 
+#[inline(never)]
+fn vault_vbadge(spec: &VerifySpec) -> AnyView {
+    sk::el2(
+        spec.badge_cls,
+        sk::icon(spec.icon, 13),
+        sk::span_s("", spec.label),
+    )
+}
+
 fn service_group(heading: AnyView, rows: Vec<AnyView>) -> AnyView {
     sk::el2("vault-group", heading, sk::el("vault-fields", rows))
 }
 
 #[inline(never)]
-fn save_button(
+fn save_item_button(
     v: Vault,
-    key: String,
-    value: RwSignal<String>,
+    item: VaultItem,
+    val1: RwSignal<String>,
+    val2: RwSignal<String>,
     saving: RwSignal<bool>,
-    test: bool,
+    run_test: bool,
 ) -> AnyView {
-    let archive = archive_password_slot(&key);
-    let (blocked, skip_test, save_test) = v.editing.with_untracked(|entry| {
-        (
-            b_field(entry, &["test_blocked"]),
-            entry_check_kind(entry) == "announce_key",
-            test_labels(entry).1,
-        )
-    });
-    if test && (blocked || skip_test) {
+    let primary_key = item.key().to_owned();
+    let archive = !item.is_paired() && archive_password_slot(&primary_key);
+    let skip_test = item.check_kind() == "announce_key";
+    let os_key_present = !item.is_os_login()
+        || v.entries.with_untracked(|list| {
+            list.iter()
+                .any(|e| s_field(e, &["key"]) == OS_KEY && b_field(e, &["configured"]))
+        });
+    if run_test && (skip_test || !os_key_present) {
         return sk::empty();
     }
+    let sec_key = item.secondary_key().map(ToOwned::to_owned);
+    let p_cfg = item.primary_configured();
+    let s_cfg = item.secondary_configured();
+    let is_paired = item.is_paired();
+    let p_lbl = short_slot_label(&item.primary).to_owned();
+    let s_lbl = item
+        .secondary
+        .as_ref()
+        .map(|s| short_slot_label(s).to_owned())
+        .unwrap_or_default();
+    let label = if run_test {
+        save_test_label(&item)
+    } else {
+        "Save"
+    };
+    let cls = if run_test || skip_test || !os_key_present {
+        "btn primary"
+    } else {
+        "btn"
+    };
     sk::btn_dis_fn(
-        if test || blocked || skip_test {
-            "btn primary"
-        } else {
-            "btn"
-        },
-        if test { save_test } else { "Save" },
+        cls,
+        label,
         Box::new(move || {
-            saving.get()
-                || !v.busy.get().is_empty()
-                || value.with(|s| {
-                    if archive {
-                        s.is_empty()
-                    } else {
-                        s.trim().is_empty()
-                    }
-                })
+            if saving.get() || !v.busy.get().is_empty() {
+                return true;
+            }
+            let has1 = val1.with(|s| {
+                if archive {
+                    !s.is_empty()
+                } else {
+                    !s.trim().is_empty()
+                }
+            });
+            let has2 = is_paired && val2.with(|s| !s.trim().is_empty());
+            if !has1 && !has2 {
+                return true;
+            }
+            if run_test && is_paired {
+                let will_have_1 = p_cfg || has1;
+                let will_have_2 = s_cfg || has2;
+                if !will_have_1 || !will_have_2 {
+                    return true;
+                }
+            }
+            false
         }),
         "",
         Box::new(move || {
-            let raw = value.get_untracked();
-            let val = if archive { raw } else { raw.trim().to_owned() };
-            if val.is_empty() || saving.get_untracked() {
+            if saving.get_untracked() {
                 return;
             }
-            let k = key.clone();
+            let raw1 = val1.get_untracked();
+            let v1 = if archive {
+                raw1
+            } else {
+                raw1.trim().to_owned()
+            };
+            let v2 = if is_paired {
+                val2.get_untracked().trim().to_owned()
+            } else {
+                String::new()
+            };
+            if v1.is_empty() && v2.is_empty() {
+                return;
+            }
+            let k1 = primary_key.clone();
+            let k2 = sec_key.clone();
+            let lbl1 = p_lbl.clone();
+            let lbl2 = s_lbl.clone();
             saving.set(true);
-            value.set(String::new());
+            val1.set(String::new());
+            val2.set(String::new());
             spawn_local(async move {
-                let res = api_post(
-                    &crate::api::fmt_pre("/api/v1/secrets/", &url_encode(&k)),
-                    json!({"value":val}),
-                )
-                .await;
+                let mut saved_first = false;
+                if !v1.is_empty() {
+                    let res1 = api_post(
+                        &crate::api::fmt_pre("/api/v1/secrets/", &url_encode(&k1)),
+                        json!({"value": v1}),
+                    )
+                    .await;
+                    if res1.is_err() {
+                        v.app.trigger_refresh();
+                        if !saving.is_disposed() {
+                            saving.set(false);
+                        }
+                        v.app.toast(
+                            "danger",
+                            "Save could not be confirmed. Check the vault before retrying.",
+                        );
+                        return;
+                    }
+                    saved_first = true;
+                }
+                if let Some(ref key2) = k2 {
+                    if !v2.is_empty() {
+                        let res2 = api_post(
+                            &crate::api::fmt_pre("/api/v1/secrets/", &url_encode(key2)),
+                            json!({"value": v2}),
+                        )
+                        .await;
+                        if res2.is_err() {
+                            v.app.trigger_refresh();
+                            if !saving.is_disposed() {
+                                saving.set(false);
+                            }
+                            let msg = if saved_first {
+                                crate::api::sbuf!(
+                                    "Saved ",
+                                    lbl1,
+                                    ", but could not save ",
+                                    lbl2,
+                                    ". Retry."
+                                )
+                            } else {
+                                "Save could not be confirmed. Check the vault before retrying."
+                                    .into()
+                            };
+                            v.app.toast("danger", msg);
+                            return;
+                        }
+                    }
+                }
                 v.app.trigger_refresh();
                 if saving.is_disposed() {
                     return;
                 }
                 saving.set(false);
-                if res.is_ok() {
-                    if s_field(&v.editing.get_untracked(), &["key"]) == k {
-                        v.edit_open.set(false);
-                    }
-                    if test {
-                        v.test(k);
-                    } else {
-                        v.app.toast("ok", "Credential saved.");
-                    }
+                if v.editing
+                    .get_untracked()
+                    .as_ref()
+                    .is_some_and(|e| e.key() == k1)
+                {
+                    v.edit_open.set(false);
+                }
+                if run_test {
+                    v.test(k1, k2);
                 } else {
                     v.app.toast(
-                        "danger",
-                        "Save could not be confirmed. Check the vault before retrying.",
+                        "ok",
+                        if k2.is_some() {
+                            "Credentials saved."
+                        } else {
+                            "Credential saved."
+                        },
                     );
                 }
             });
@@ -943,7 +1825,7 @@ fn render_vault_workspace(app: AppState) -> AnyView {
         busy: sk::sig_str(""),
         batch_progress: RwSignal::new(None),
         announce: sk::sig_str(""),
-        editing: sk::sig_null(),
+        editing: RwSignal::new(None),
         edit_open: sk::sig_bool(false),
         filter: RwSignal::new(initial_filter),
         query: RwSignal::new(initial_query),
@@ -959,11 +1841,13 @@ fn render_vault_workspace(app: AppState) -> AnyView {
         import_open.set(false);
     });
     let edit_val = sk::sig_str("");
+    let edit_val2 = sk::sig_str("");
     let saving = sk::sig_bool(false);
     let announce_url = sk::sig_str("");
     Effect::new(move |_| {
         if !v.edit_open.get() {
             edit_val.set(String::new());
+            edit_val2.set(String::new());
         }
         if !import_open.get() {
             announce_url.set(String::new());
@@ -1002,21 +1886,118 @@ fn render_vault_workspace(app: AppState) -> AnyView {
             }
         });
     });
+
     let seal_modal = sk::modal_narrow(v.edit_open, "Save credential", move || {
-        let entry = v.editing.get_untracked();
-        let key = s_field(&entry, &["key"]).to_string();
+        let Some(item) = v.editing.get_untracked() else {
+            return sk::empty();
+        };
+        if let Some(sec) = &item.secondary {
+            let k1 = item.key().to_owned();
+            let k2 = s_field(sec, &["key"]).to_owned();
+            let l1 = short_slot_label(&item.primary).to_owned();
+            let l2 = short_slot_label(sec).to_owned();
+            let c1 = item.primary_configured();
+            let c2 = item.secondary_configured();
+            let ph1 = if c1 {
+                "Leave blank to keep saved value".into()
+            } else {
+                crate::api::fmt_pre("Enter ", &l1)
+            };
+            let ph2 = if c2 {
+                "Leave blank to keep saved value".into()
+            } else {
+                crate::api::fmt_pre("Enter ", &l2)
+            };
+            let is_text1 = k1.ends_with("username");
+            let input1 = vault_input(
+                if is_text1 { "text" } else { "password" },
+                if is_text1 { "sensitive-text" } else { "" },
+                l1.clone(),
+                ph1,
+                if is_text1 { "off" } else { "new-password" },
+                edit_val,
+                true,
+            );
+            let input2 = vault_input(
+                "password",
+                "",
+                l2.clone(),
+                ph2,
+                "new-password",
+                edit_val2,
+                false,
+            );
+            let slot_head = |entry: &Value, lbl: String, saved: bool, key: String| {
+                let mut right = vec![sk::span_t_title(
+                    "vault-key vault-modal-key mono",
+                    key.clone(),
+                    key.clone(),
+                )];
+                if b_field(entry, &["removable"]) {
+                    let full_title = crate::api::sbuf!(item.service(), " ", lbl);
+                    right.push(remove_confirm_btn(
+                        app,
+                        entry,
+                        key,
+                        full_title,
+                        !v.busy.get_untracked().is_empty(),
+                        Some(v.edit_open),
+                    ));
+                }
+                sk::el2(
+                    "vault-modal-field-head",
+                    sk::el2(
+                        "flex g-6",
+                        sk::strong_t(lbl),
+                        sk::span_t(
+                            if saved {
+                                "vault-slot-pill is-saved"
+                            } else {
+                                "vault-slot-pill is-missing"
+                            },
+                            if saved { "Saved" } else { "Missing" }.into(),
+                        ),
+                    ),
+                    sk::el("flex g-6", right),
+                )
+            };
+            let heading = crate::api::sbuf!(item.service(), " · ", item.display_name());
+            return sk::el(
+                "stack",
+                vec![
+                    sk::strong_t(heading),
+                    sk::div_t("field-hint", s_field(&item.primary, &["setup_hint"]).to_string()),
+                    sk::el2(
+                        "vault-modal-slot",
+                        slot_head(&item.primary, l1, c1, k1),
+                        input1,
+                    ),
+                    sk::el2("vault-modal-slot", slot_head(sec, l2, c2, k2), input2),
+                    sk::div_s(
+                        "field-hint",
+                        "Write-only AES-256-GCM encryption. Saving either field clears the previous test receipt.",
+                    ),
+                    sk::el2(
+                        "flex wrap",
+                        save_item_button(v, item.clone(), edit_val, edit_val2, saving, true),
+                        save_item_button(v, item, edit_val, edit_val2, saving, false),
+                    ),
+                ],
+            );
+        }
+        let key = item.key().to_owned();
         let archive = archive_password_slot(&key);
-        let desc = s_field(&entry, &["description"]);
-        let setup_hint = s_field(&entry, &["setup_hint"]);
-        let label = s_field(&entry, &["label"]);
+        let desc = s_field(&item.primary, &["description"]);
+        let setup_hint = s_field(&item.primary, &["setup_hint"]);
+        let label = s_field(&item.primary, &["label"]);
         let heading = if label.is_empty() || label == key {
-            s_field(&entry, &["credential", "label", "key"])
+            s_field(&item.primary, &["credential", "label", "key"])
         } else {
             label
         };
         let mut kids = vec![
             sk::strong_t(heading.to_string()),
-            sk::div_t_title("vault-key vault-modal-key mono", key.clone(), key.clone()),
+            sk::div_t_title("vault-key vault-modal-key mono", key.clone(), key),
         ];
         if !desc.is_empty() {
             kids.push(sk::div_t("", desc.to_owned()));
@@ -1024,7 +2005,7 @@ fn render_vault_workspace(app: AppState) -> AnyView {
         if !setup_hint.is_empty() && setup_hint != desc {
             kids.push(sk::div_t("field-hint", setup_hint.to_owned()));
         }
-        match s_field(&entry, &["manage_mode"]) {
+        match s_field(&item.primary, &["manage_mode"]) {
             "oauth_managed" => {
                 kids.push(sk::div_t(
                     "banner info",
@@ -1049,19 +2030,20 @@ fn render_vault_workspace(app: AppState) -> AnyView {
             }
             _ => {}
         }
-        kids.push(
-            view! {
-                <input type="password" aria-label="New credential value" placeholder="New value"
-                    autocomplete="new-password" autocapitalize="off" spellcheck="false" autofocus
-                    prop:value=move || edit_val.get() on:input=move |ev| edit_val.set(event_target_value(&ev)) />
-            }
-            .into_any(),
-        );
+        kids.push(vault_input(
+            "password",
+            "",
+            "New credential value".into(),
+            "New value".into(),
+            "new-password",
+            edit_val,
+            true,
+        ));
         kids.push(sk::div_t(
             "field-hint",
             if archive {
                 "Spaces are preserved. Resume the transfer after saving."
-            } else if b_field(&entry, &["configured"]) {
+            } else if item.primary_configured() {
                 "Saving replaces the current value and clears its test result."
             } else {
                 "Monarr encrypts this value. You can replace it later."
@@ -1070,11 +2052,12 @@ fn render_vault_workspace(app: AppState) -> AnyView {
         ));
         kids.push(sk::el2(
             "flex wrap",
-            save_button(v, key.clone(), edit_val, saving, true),
-            save_button(v, key, edit_val, saving, false),
+            save_item_button(v, item.clone(), edit_val, edit_val2, saving, true),
+            save_item_button(v, item, edit_val, edit_val2, saving, false),
         ));
         sk::el("stack", kids)
     });
+
     let import_busy = sk::sig_bool(false);
     let importer = sk::modal_narrow(import_open, "Import tracker passkeys", move || {
         let run = move |mut body: Value| {
@@ -1169,6 +2152,7 @@ fn render_vault_workspace(app: AppState) -> AnyView {
             ),
         )
     });
+
     let head_actions = sk::el2(
         "vault-head-actions",
         sk::dyn_v(move || {
@@ -1189,6 +2173,21 @@ fn render_vault_workspace(app: AppState) -> AnyView {
         }),
         sk::btn("btn", "Import passkeys", move || import_open.set(true)),
     );
+
+    let batch_bar = sk::dyn_v(move || match v.batch_progress.get() {
+        Some((done, total)) => {
+            let txt = crate::api::sbuf!("Testing live credentials: ", done, " of ", total, "…");
+            view! {
+                <div class="vault-batch-bar" role="status">
+                    <span class="vault-batch-text">{txt}</span>
+                    <progress class="vault-progress" value=done.to_string() max=total.max(1).to_string()></progress>
+                </div>
+            }
+            .into_any()
+        }
+        None => sk::empty(),
+    });
+
     sk::el(
         "page-wrap vault-page",
         vec![
@@ -1205,6 +2204,7 @@ fn render_vault_workspace(app: AppState) -> AnyView {
                 ),
                 head_actions,
             ),
+            batch_bar,
             sk::el4(
                 "vault-search",
                 sk::icon(sk::IconKind::Search, 18),
@@ -1246,11 +2246,193 @@ fn render_vault_workspace(app: AppState) -> AnyView {
                     move || sk::btn("btn ghost", "Clear filters", move || v.reset()),
                 ),
             ),
-            view! { <span role="status" class="sr-only">{move || v.announce.get()}</span> }
-                .into_any(),
+            sk::el_role(
+                "sr-only",
+                "status",
+                String::new(),
+                false,
+                vec![sk::span_dyn("", Box::new(move || v.announce.get()))],
+            ),
             sk::dyn_v(move || v.catalog()),
             seal_modal,
             importer,
         ],
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn os_pair(
+        user_cfg: bool,
+        pass_cfg: bool,
+        user_status: &str,
+        pass_status: &str,
+        tested_at: Option<&str>,
+    ) -> Vec<Value> {
+        let mut u = json!({
+            "key": OS_USER,
+            "service": "OpenSubtitles",
+            "category": "Subtitles",
+            "credential": "Account username",
+            "check_kind": "live",
+            "configured": user_cfg,
+            "status": user_status,
+            "companion_key": OS_PASS,
+            "pair_id": "opensubtitles.account",
+            "pair_label": "Account login",
+            "pair_role": "primary",
+        });
+        let mut p = json!({
+            "key": OS_PASS,
+            "service": "OpenSubtitles",
+            "category": "Subtitles",
+            "credential": "Account password",
+            "check_kind": "live",
+            "configured": pass_cfg,
+            "status": pass_status,
+            "companion_key": OS_USER,
+            "pair_id": "opensubtitles.account",
+            "pair_label": "Account login",
+            "pair_role": "secondary",
+        });
+        if let Some(t) = tested_at {
+            u["tested_at"] = json!(t);
+            p["tested_at"] = json!(t);
+        }
+        vec![p, u]
+    }
+
+    #[test]
+    fn build_vault_items_folds_pairs_in_role_order_and_falls_back_cleanly() {
+        let entries = os_pair(
+            true,
+            true,
+            "verified",
+            "verified",
+            Some("2026-12-26T12:00:00Z"),
+        );
+        let items = build_vault_items(&entries);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].key(), OS_USER);
+        assert_eq!(items[0].secondary_key(), Some(OS_PASS));
+        assert_eq!(items[0].display_name(), "Account login");
+        assert!(items[0].both_configured());
+        assert!(!items[0].is_partial());
+
+        let single_only = vec![entries[1].clone()];
+        let fallback = build_vault_items(&single_only);
+        assert_eq!(fallback.len(), 1);
+        assert!(!fallback[0].is_paired());
+    }
+
+    #[test]
+    fn verify_spec_distinguishes_all_states() {
+        let verified = build_vault_items(&os_pair(
+            true,
+            true,
+            "verified",
+            "verified",
+            Some("2026-12-26T12:00:00Z"),
+        ));
+        let vs = verify_spec(&verified[0], false);
+        assert_eq!(vs.state_attr, "verified");
+        assert_eq!(vs.label, "Verified");
+        assert!(matches!(vs.bucket, VerifyBucket::Verified));
+
+        let partial = build_vault_items(&os_pair(true, false, "untested", "attention", None));
+        let ps = verify_spec(&partial[0], false);
+        assert_eq!(ps.state_attr, "warn");
+        assert_eq!(ps.label, "Incomplete");
+        assert!(matches!(ps.bucket, VerifyBucket::Attention));
+
+        let failed = build_vault_items(&os_pair(
+            true,
+            true,
+            "attention",
+            "attention",
+            Some("2026-12-26T12:00:00Z"),
+        ));
+        let fs = verify_spec(&failed[0], false);
+        assert_eq!(fs.state_attr, "failed");
+        assert_eq!(fs.label, "Check failed");
+        assert!(matches!(fs.bucket, VerifyBucket::Attention));
+
+        let required = build_vault_items(&[json!({
+            "key": "btn.api_key",
+            "service": "BTN",
+            "check_kind": "live",
+            "configured": false,
+            "status": "attention",
+        })]);
+        let rs = verify_spec(&required[0], false);
+        assert_eq!(rs.state_attr, "warn");
+        assert_eq!(rs.label, "Required");
+
+        let untested = build_vault_items(&os_pair(true, true, "untested", "untested", None));
+        let us = verify_spec(&untested[0], false);
+        assert_eq!(us.state_attr, "untested");
+        assert_eq!(us.label, "Untested");
+        assert!(matches!(us.bucket, VerifyBucket::Untested));
+
+        let local_ok = build_vault_items(&[json!({
+            "key": "btn.passkey",
+            "service": "BTN",
+            "check_kind": "announce_key",
+            "configured": true,
+            "status": "local",
+            "tested_at": "2026-12-26T12:00:00Z",
+        })]);
+        let ls = verify_spec(&local_ok[0], false);
+        assert_eq!(ls.state_attr, "local");
+        assert_eq!(ls.label, "Format OK");
+        assert!(matches!(ls.bucket, VerifyBucket::Local));
+
+        let muted = build_vault_items(&[json!({
+            "key": "policy.github_token",
+            "service": "GitHub",
+            "check_kind": "live",
+            "configured": false,
+            "status": "optional",
+        })]);
+        let ms = verify_spec(&muted[0], false);
+        assert_eq!(ms.state_attr, "muted");
+        assert_eq!(ms.label, "Optional");
+        assert!(matches!(ms.bucket, VerifyBucket::Muted));
+    }
+
+    #[test]
+    fn collect_live_test_targets_deduplicates_pairs() {
+        let mut entries = os_pair(true, true, "untested", "untested", None);
+        entries.push(json!({
+            "key": OS_KEY,
+            "service": "OpenSubtitles",
+            "check_kind": "live",
+            "configured": true,
+            "status": "verified",
+        }));
+        entries.push(json!({
+            "key": "btn.passkey",
+            "service": "BTN",
+            "check_kind": "announce_key",
+            "configured": true,
+            "status": "local",
+        }));
+        let targets = collect_live_test_targets(&entries);
+        assert_eq!(targets.len(), 2);
+        assert_eq!(targets[0], (OS_USER.to_string(), Some(OS_PASS.to_string())));
+        assert_eq!(targets[1], (OS_KEY.to_string(), None));
+    }
+
+    #[test]
+    fn clamp_past_age_prevents_future_tense_skew() {
+        let (age, tip) = clamp_past_age("in <1m".into(), "Dec 26, 08:35 AM".into(), "full".into());
+        assert_eq!(age, "just now");
+        assert_eq!(tip, "full");
+        let (age2, _) = clamp_past_age("in 12m".into(), "Dec 26, 08:47 AM".into(), "full".into());
+        assert_eq!(age2, "Dec 26, 08:47 AM");
+        let (age3, _) = clamp_past_age("5d ago".into(), "Dec 21, 08:35 AM".into(), "full".into());
+        assert_eq!(age3, "5d ago");
+    }
 }

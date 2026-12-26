@@ -4695,7 +4695,7 @@ impl ControlPlane for MonarrRuntime {
             .get("ok")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        Ok(json!({
+        let mut resp = json!({
             "key": key,
             "ok": ok,
             "status": verify_result["status"],
@@ -4704,7 +4704,29 @@ impl ControlPlane for MonarrRuntime {
             "message": verify_result.get("message").cloned().unwrap_or(Value::Null),
             "error": verify_result.get("error").cloned().unwrap_or(Value::Null),
             "verify_result": verify_result,
-        }))
+        });
+        if let Some(ev) = resp["verify_result"]
+            .get("evidence")
+            .filter(|v| v.is_object())
+            .cloned()
+        {
+            resp["evidence"] = ev;
+        }
+        for field in [
+            "check_kind",
+            "account_vip",
+            "consumer_vip",
+            "allowed_downloads",
+        ] {
+            if let Some(val) = resp["verify_result"]
+                .get(field)
+                .filter(|v| !v.is_null())
+                .cloned()
+            {
+                resp[field] = val;
+            }
+        }
+        Ok(resp)
     }
 
     async fn secrets_visibility_set(&self, req: Value) -> Result<Value> {

@@ -172,7 +172,9 @@ pub(super) fn admin_and_settings_functions<'a>(
                 let is_settings_closure = is_closure
                     && (module == Some("settings")
                         || (module == Some("settings_setup") && item == Some("setup_workspace")));
-                if is_settings_module || is_settings_closure {
+                let is_settings_deferred = module == Some("settings")
+                    && !matches!(item, Some("open_vault" | "settings_view"));
+                if is_settings_module || is_settings_closure || is_settings_deferred {
                     settings_names.push(name);
                     continue;
                 }
