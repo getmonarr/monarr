@@ -4,7 +4,7 @@
 mod compat_bulk;
 mod history;
 mod newznab;
-mod parity_ext;
+pub mod parity_ext;
 
 use crate::{
     check_auth, err_status, json_control_result, json_err, monarr_err_response, WebAppState,

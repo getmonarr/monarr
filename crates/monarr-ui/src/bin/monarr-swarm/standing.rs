@@ -15,12 +15,13 @@ pub(crate) fn load(st: Rc<RefCell<SwarmState>>, epoch: u64) {
     spawn_local(async move {
         let standing = api_json("GET", "/api/v1/swarm/standing", None).await;
         let ignition = api_json("GET", "/api/v1/swarm/ignition", None).await;
+        let status = api_json("GET", "/api/v1/swarm/status", None).await;
         if !is_live(&st, epoch) {
             return;
         }
         match standing {
             Ok(data) => {
-                let _ = render(&st, &data, ignition.ok().as_ref());
+                let _ = render(&st, &data, ignition.ok().as_ref(), status.ok().as_ref());
                 set_status(&st, &now_hhmm());
             }
             Err(e) => set_error(&st, &format!("Could not load standing: {e}")),
@@ -45,6 +46,7 @@ fn render(
     st: &Rc<RefCell<SwarmState>>,
     data: &JsValue,
     ignition: Option<&JsValue>,
+    status: Option<&JsValue>,
 ) -> Result<(), JsValue> {
     let doc = st.borrow().doc.clone();
     let body = st.borrow().body.clone();
@@ -71,6 +73,18 @@ fn render(
 
     let head = el(&doc, "div", "flex wrap ai-c")?;
     add(&head, &badge(&doc, tone, sym, &standing_lbl)?)?;
+    let p2p_online = status
+        .and_then(|v| get_val(v, "peer_transport_available").as_bool())
+        .or_else(|| get_val(data, "peer_transport_available").as_bool())
+        .unwrap_or(false);
+    if p2p_online {
+        add(&head, &badge(&doc, "is-ok", "●", "Live P2P Active")?)?;
+    } else {
+        add(
+            &head,
+            &badge(&doc, "is-warn", "▲", "Local Staging Only (P2P Offline)")?,
+        )?;
+    }
     if get_bool(data, "cryo_active") {
         add(&head, &badge(&doc, "is-info", "❄", "Cryo-Freeze Active")?)?;
     }
@@ -304,6 +318,39 @@ fn render(
             let p = js_sys::Object::new();
             obj_set(&p, "voucher", JsValue::from_str(trimmed));
             request_two_phase(Rc::clone(&st_v), "/api/v1/swarm/vouchers/redeem", p);
+        })?,
+    )?;
+    let pending_nullifier = {
+        let s = get_str(data, "pending_voucher_nullifier");
+        if s.is_empty() {
+            status
+                .map(|v| get_str(v, "pending_voucher_nullifier"))
+                .unwrap_or_default()
+        } else {
+            s
+        }
+    };
+    if !pending_nullifier.is_empty() {
+        add(
+            &v_card,
+            &badge(&doc, "is-warn", "▲", "Pending voucher reconciliation")?,
+        )?;
+        let masked_hint = if pending_nullifier.len() > 12 {
+            format!("Pending ref: {}…", &pending_nullifier[..12])
+        } else {
+            format!("Pending ref: {pending_nullifier}")
+        };
+        add(
+            &v_card,
+            &el_text(&doc, "p", "field-hint sensitive-text", &masked_hint)?,
+        )?;
+    }
+    let st_rec = Rc::clone(st);
+    add(
+        &v_card,
+        &btn_click(&doc, "btn sm", "Reconcile Pending Voucher", move || {
+            let p = js_sys::Object::new();
+            request_two_phase(Rc::clone(&st_rec), "/api/v1/swarm/vouchers/reconcile", p);
         })?,
     )?;
     add(&actions, &v_card)?;

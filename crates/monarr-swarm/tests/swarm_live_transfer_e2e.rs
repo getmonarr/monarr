@@ -1,0 +1,782 @@
+#![forbid(unsafe_code)]
+
+use chrono::{Duration, Utc};
+use monarr_bt::swarm_noise::{accept_swarm_noise, connect_swarm_noise, StaticSwarmTrustVerifier};
+use monarr_core::{
+    AddTransferRequest, DeletePolicy, EventBus, TransferAction, TransferBackend, TransferSource,
+    TransferState,
+};
+use monarr_maker::build_swarm_torrent;
+use monarr_metainfo::metainfo::TorrentMetainfo;
+use monarr_swarm::peer_transport::{
+    read_transport_frame, write_transport_frame, SwarmPeerTransport, SwarmTransportIdentity,
+    TransportFrame,
+};
+use monarr_swarm::pos::SwapReceiptVerifier;
+use monarr_swarm::requests::{
+    CreateRequestInput, PosHoldEvaluation, QualityContract, SubmitFillInput, SwarmRequestService,
+};
+use monarr_swarm::{LedgerLegInput, LedgerTxInput, SwarmConfig, SwarmModule, SwarmPaths};
+use monarr_swarm_crypto::certs::{StandingState, SwarmStandingLease, SwarmSupernodeCert};
+use monarr_swarm_crypto::{generate_x25519_pubkey_b64, AlgId, SwarmSigningKey};
+use monarr_swarm_econ::SubnetPrefix;
+use serde_json::json;
+use std::fs;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration as StdDuration;
+use tokio::net::{TcpListener, TcpStream};
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+const PAYLOAD_BYTES: usize = 160 * 1024; // 10 pieces at 16 KiB piece length
+const SECS_PER_HOUR: i64 = 3600;
+
+struct TestNode {
+    member_id: String,
+    signer: SwarmSigningKey,
+    lease_id: Uuid,
+    lease_b64: String,
+    paths: SwarmPaths,
+    cfg: SwarmConfig,
+    module: SwarmModule,
+}
+
+fn make_roster(count: usize) -> Vec<(SwarmSigningKey, SwarmSupernodeCert)> {
+    let start = Utc::now() - Duration::hours(1);
+    (0..count)
+        .map(|i| {
+            let sk = SwarmSigningKey::generate().unwrap();
+            let cert = SwarmSupernodeCert::new_uniform(
+                Uuid::new_v4(),
+                sk.public_key_b64(),
+                generate_x25519_pubkey_b64().unwrap(),
+                hex::encode([i as u8 + 1; 32]),
+                10,
+                start,
+            );
+            (sk, cert)
+        })
+        .collect()
+}
+
+fn mint_lease(
+    swarm_id_hex: &str,
+    member_uuid: Uuid,
+    standing_state: StandingState,
+    witnesses: &[(SwarmSigningKey, SwarmSupernodeCert)],
+) -> (Uuid, String) {
+    let now = Utc::now() - Duration::seconds(5);
+    let lease_id = Uuid::new_v4();
+    let mut lease = SwarmStandingLease {
+        proto_epoch: 1,
+        alg: AlgId::Ed25519V1,
+        swarm_id_hex: swarm_id_hex.to_string(),
+        lease_id,
+        member_cert_id: member_uuid,
+        cluster_anchor_cert_id: witnesses[0].1.cert_id,
+        sponsor_cert_id: Some(witnesses[0].1.cert_id),
+        standing_state,
+        issued_at: now,
+        expires_at: now + Duration::hours(4),
+        operational_epoch_day: now.timestamp().div_euclid(86_400) as u64,
+        operational_epoch_rev: 0,
+        sealed_epoch_psk_b64: None,
+        witness_sigs: Vec::new(),
+    };
+    let refs: Vec<&(SwarmSigningKey, SwarmSupernodeCert)> = witnesses[1..3].iter().collect();
+    lease.sign_witnesses(&refs).unwrap();
+    (lease_id, lease.encode().unwrap())
+}
+
+async fn make_node(
+    dir: &std::path::Path,
+    swarm_id_hex: &str,
+    standing_state: StandingState,
+    witnesses: &[(SwarmSigningKey, SwarmSupernodeCert)],
+) -> TestNode {
+    let member_uuid = Uuid::new_v4();
+    let member_id = member_uuid.to_string();
+    let signer = SwarmSigningKey::generate().unwrap();
+    let (lease_id, lease_b64) = mint_lease(swarm_id_hex, member_uuid, standing_state, witnesses);
+    let cfg = SwarmConfig {
+        enabled: true,
+        data_dir: dir.join("swarm-data"),
+        listen_addr: "127.0.0.1:0".to_string(),
+        ..SwarmConfig::default()
+    };
+    let module = SwarmModule::new(cfg.clone(), EventBus::new(8));
+    let backend = module.ensure_opened().await.unwrap();
+    let paths = backend.paths().clone();
+    drop(backend);
+    TestNode {
+        member_id,
+        signer,
+        lease_id,
+        lease_b64,
+        paths,
+        cfg,
+        module,
+    }
+}
+
+fn make_identity(
+    swarm_id: [u8; 32],
+    node: &TestNode,
+    epoch_day: u64,
+    epoch_psk: [u8; 32],
+    witness_roster: &[SwarmSupernodeCert],
+) -> SwarmTransportIdentity {
+    SwarmTransportIdentity {
+        swarm_id,
+        member_id: node.member_id.clone(),
+        local_signer: node.signer.clone(),
+        standing_lease_b64: node.lease_b64.clone(),
+        epoch_psk,
+        prev_epoch_psk: None,
+        epoch_day,
+        witness_roster: witness_roster.to_vec(),
+        revocation_delta_seq: 1,
+        sunset_policy: None,
+        handshake_timeout: StdDuration::from_secs(3),
+        is_revoked: None,
+    }
+}
+
+fn deterministic_payload(len: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(len);
+    let mut state: u64 = 0x5EED_CAFE_BABE_1234;
+    for _ in 0..len {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        out.push((state >> 33) as u8);
+    }
+    out
+}
+
+#[tokio::test]
+async fn live_authenticated_swarm_transfer_receipts_pos_and_settlement() {
+    let tmp = tempfile::tempdir().unwrap();
+    let swarm_id = [0x7Au8; 32];
+    let swarm_id_hex = hex::encode(swarm_id);
+    let swarm_id_short = &swarm_id_hex[..16];
+    let epoch_day = Utc::now().timestamp().div_euclid(86_400) as u64;
+    let epoch_psk = [0x33u8; 32];
+    let wrong_psk = [0x99u8; 32];
+    let witnesses = make_roster(4);
+    let roster: Vec<SwarmSupernodeCert> = witnesses.iter().map(|(_, c)| c.clone()).collect();
+
+    // Build a real BEP-52 Hybrid private .torrent (10 pieces x 16 KiB).
+    let source_dir = tmp.path().join("src");
+    fs::create_dir_all(&source_dir).unwrap();
+    let payload_path = source_dir.join("sample-release.mkv");
+    let payload = deterministic_payload(PAYLOAD_BYTES);
+    fs::write(&payload_path, &payload).unwrap();
+    let built = build_swarm_torrent(
+        payload_path.clone(),
+        swarm_id_short,
+        "Monarr-Swarm/1.0".to_string(),
+    )
+    .unwrap();
+    let meta = TorrentMetainfo::from_bytes(&built.bytes).unwrap();
+    assert_eq!(meta.pieces_v1.len(), 10);
+    let info_hash_v1 = meta.info_hash_v1_hex.clone();
+
+    // Spin up enrolled nodes A (seeder), B (leecher), C (bad PSK / wrong swarm), D (revoked), E (SEED_ONLY).
+    let node_a = make_node(
+        &tmp.path().join("node-a"),
+        &swarm_id_hex,
+        StandingState::Active,
+        &witnesses,
+    )
+    .await;
+    let node_b = make_node(
+        &tmp.path().join("node-b"),
+        &swarm_id_hex,
+        StandingState::Active,
+        &witnesses,
+    )
+    .await;
+    let node_c_psk = make_node(
+        &tmp.path().join("node-c-psk"),
+        &swarm_id_hex,
+        StandingState::Active,
+        &witnesses,
+    )
+    .await;
+    let wrong_swarm = [0x55u8; 32];
+    let wrong_swarm_hex = hex::encode(wrong_swarm);
+    let node_c_swarm = make_node(
+        &tmp.path().join("node-c-swarm"),
+        &wrong_swarm_hex,
+        StandingState::Active,
+        &witnesses,
+    )
+    .await;
+    let node_d = make_node(
+        &tmp.path().join("node-d"),
+        &swarm_id_hex,
+        StandingState::Active,
+        &witnesses,
+    )
+    .await;
+    let node_e = make_node(
+        &tmp.path().join("node-e"),
+        &swarm_id_hex,
+        StandingState::SeedOnly,
+        &witnesses,
+    )
+    .await;
+
+    // Seed Node A's isolated seeds/<info_hash_v1>/ directory and stage torrent.
+    let a_seed_dir = node_a.paths.seeds_dir().join(&info_hash_v1);
+    fs::create_dir_all(&a_seed_dir).unwrap();
+    fs::write(a_seed_dir.join("sample-release.mkv"), &payload).unwrap();
+
+    // Revoke Node D's lease via SwarmTransportIdentity.is_revoked callback on Node A.
+    let revoked_lease_str = node_d.lease_id.to_string();
+    let revoked_member = node_d.member_id.to_ascii_lowercase();
+    let revoked_lease_lc = revoked_lease_str.to_ascii_lowercase();
+    let mut id_a = make_identity(swarm_id, &node_a, epoch_day, epoch_psk, &roster);
+    id_a.is_revoked = Some(Arc::new(move |member_id, lease_id| {
+        member_id == revoked_member || lease_id == revoked_lease_lc
+    }));
+
+    let backend_a = node_a.module.ensure_opened().await.unwrap();
+    let transport_a = Arc::new(
+        SwarmPeerTransport::new(
+            id_a,
+            node_a.paths.clone(),
+            &node_a.cfg,
+            backend_a.swarm_db().clone(),
+            backend_a.catalog_db().clone(),
+        )
+        .unwrap(),
+    );
+    transport_a
+        .register_peer_pubkey(&node_b.member_id, node_b.signer.public_key_bytes())
+        .await
+        .unwrap();
+    transport_a
+        .register_peer_pubkey(&node_c_psk.member_id, node_c_psk.signer.public_key_bytes())
+        .await
+        .unwrap();
+    transport_a
+        .register_peer_pubkey(
+            &node_c_swarm.member_id,
+            node_c_swarm.signer.public_key_bytes(),
+        )
+        .await
+        .unwrap();
+    transport_a
+        .register_peer_pubkey(&node_d.member_id, node_d.signer.public_key_bytes())
+        .await
+        .unwrap();
+    transport_a
+        .register_peer_pubkey(&node_e.member_id, node_e.signer.public_key_bytes())
+        .await
+        .unwrap();
+
+    let addr_a: SocketAddr = transport_a
+        .bind("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    assert!(!backend_a.has_live_transport());
+    assert!(!backend_a.client_version().await.unwrap().reachable);
+    assert_eq!(
+        node_a
+            .module
+            .dispatch("status", json!({}), None, None)
+            .await
+            .unwrap()["peer_transport_available"],
+        false
+    );
+    backend_a
+        .attach_live_transport(Arc::clone(&transport_a))
+        .await;
+    assert!(backend_a.has_live_transport());
+    assert!(backend_a.client_version().await.unwrap().reachable);
+    assert_eq!(
+        node_a
+            .module
+            .dispatch("status", json!({}), None, None)
+            .await
+            .unwrap()["peer_transport_available"],
+        true
+    );
+
+    // Stage and recheck torrent on Node A so it moves directly to Seeding.
+    let mut add_a =
+        AddTransferRequest::from_source(TransferSource::TorrentBytes(built.bytes.clone()));
+    add_a.paused = true;
+    backend_a.add_transfer(add_a).await.unwrap();
+    backend_a
+        .control_transfer(
+            &info_hash_v1,
+            TransferAction::Recheck,
+            DeletePolicy::TorrentOnly,
+        )
+        .await
+        .unwrap();
+    let info_a = backend_a
+        .get_transfer(&info_hash_v1)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(info_a.state, TransferState::Seeding);
+    assert_eq!(info_a.progress, 1.0);
+
+    let cancel_a = CancellationToken::new();
+    let accept_task = {
+        let t = Arc::clone(&transport_a);
+        let c = cancel_a.clone();
+        tokio::spawn(async move { t.run_accept_loop(c).await })
+    };
+
+    // 1. Node C (bad PSK) and Node C (wrong swarm_id) MUST fail at SwarmNoise handshake.
+    let trust_client = {
+        let mut t = StaticSwarmTrustVerifier::new(roster.clone());
+        t.bind_member(&node_a.member_id, node_a.signer.public_key_bytes());
+        t
+    };
+    let bad_psk_cfg =
+        make_identity(swarm_id, &node_c_psk, epoch_day, wrong_psk, &roster).to_noise_config();
+    let sock_c1 = TcpStream::connect(addr_a).await.unwrap();
+    assert!(
+        connect_swarm_noise(sock_c1, false, &bad_psk_cfg, &trust_client, Utc::now())
+            .await
+            .is_err(),
+        "bad PSK must fail at SwarmNoise handshake"
+    );
+
+    let wrong_swarm_cfg =
+        make_identity(wrong_swarm, &node_c_swarm, epoch_day, epoch_psk, &roster).to_noise_config();
+    let sock_c2 = TcpStream::connect(addr_a).await.unwrap();
+    assert!(
+        connect_swarm_noise(sock_c2, false, &wrong_swarm_cfg, &trust_client, Utc::now())
+            .await
+            .is_err(),
+        "wrong swarm_id must fail at SwarmNoise handshake"
+    );
+
+    // 2. Node D (revoked lease) MUST fail at SwarmNoise handshake before any piece frame.
+    let revoked_cfg =
+        make_identity(swarm_id, &node_d, epoch_day, epoch_psk, &roster).to_noise_config();
+    let sock_d = TcpStream::connect(addr_a).await.unwrap();
+    assert!(
+        connect_swarm_noise(sock_d, false, &revoked_cfg, &trust_client, Utc::now())
+            .await
+            .is_err(),
+        "revoked lease must fail at SwarmNoise handshake"
+    );
+
+    // 3. Node E (SEED_ONLY) MUST be refused on RequestPiece before receiving any piece bytes.
+    let seed_only_cfg =
+        make_identity(swarm_id, &node_e, epoch_day, epoch_psk, &roster).to_noise_config();
+    let sock_e = TcpStream::connect(addr_a).await.unwrap();
+    let mut stream_e =
+        connect_swarm_noise(sock_e, false, &seed_only_cfg, &trust_client, Utc::now())
+            .await
+            .unwrap();
+    write_transport_frame(
+        &mut stream_e,
+        &TransportFrame::RequestPiece {
+            info_hash_v1: info_hash_v1.clone(),
+            piece_index: 0,
+        },
+    )
+    .await
+    .unwrap();
+    match read_transport_frame(&mut stream_e).await.unwrap() {
+        TransportFrame::Error { code, .. } => {
+            assert!(
+                code.contains("QUARANTINED") || code.contains("SEED_ONLY"),
+                "unexpected SEED_ONLY refusal code: {code}"
+            );
+        }
+        other => panic!("expected Error refusing SEED_ONLY download, got {other:?}"),
+    }
+    drop(stream_e);
+
+    // 4. Node B stages paused, shuts down, reopens, and proves Paused survived restart.
+    let backend_b_pre = node_b.module.ensure_opened().await.unwrap();
+    assert!(!backend_b_pre.has_live_transport());
+    assert!(backend_b_pre
+        .control_transfer(
+            &info_hash_v1,
+            TransferAction::Resume,
+            DeletePolicy::TorrentOnly
+        )
+        .await
+        .is_err());
+    let mut add_b =
+        AddTransferRequest::from_source(TransferSource::TorrentBytes(built.bytes.clone()));
+    add_b.paused = true;
+    let staged_b = backend_b_pre.add_transfer(add_b).await.unwrap();
+    assert_eq!(staged_b.state, TransferState::Paused);
+    assert_eq!(staged_b.progress, 0.0);
+    drop(backend_b_pre);
+
+    node_b
+        .module
+        .shutdown_graceful(StdDuration::from_secs(2))
+        .await;
+    let backend_b = node_b.module.ensure_opened().await.unwrap();
+    let persisted_b = backend_b
+        .get_transfer(&info_hash_v1)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(persisted_b.state, TransferState::Paused);
+    assert_eq!(persisted_b.info_hash, info_hash_v1);
+
+    let transport_b = Arc::new(
+        SwarmPeerTransport::new(
+            make_identity(swarm_id, &node_b, epoch_day, epoch_psk, &roster),
+            node_b.paths.clone(),
+            &node_b.cfg,
+            backend_b.swarm_db().clone(),
+            backend_b.catalog_db().clone(),
+        )
+        .unwrap(),
+    );
+    transport_b
+        .register_peer_pubkey(&node_a.member_id, node_a.signer.public_key_bytes())
+        .await
+        .unwrap();
+
+    // 5. Tampered piece rejection: rogue authenticated peer flips 1 byte in PieceData.
+    let rogue_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let rogue_addr = rogue_listener.local_addr().unwrap();
+    let rogue_cfg =
+        make_identity(swarm_id, &node_a, epoch_day, epoch_psk, &roster).to_noise_config();
+    let mut rogue_trust = StaticSwarmTrustVerifier::new(roster.clone());
+    rogue_trust.bind_member(&node_b.member_id, node_b.signer.public_key_bytes());
+    let rogue_ih = info_hash_v1.clone();
+    let rogue_piece0 = payload[..16 * 1024].to_vec();
+    let rogue_task = tokio::spawn(async move {
+        let (sock, _) = rogue_listener.accept().await.unwrap();
+        let mut s = accept_swarm_noise(sock, false, &rogue_cfg, &rogue_trust, Utc::now())
+            .await
+            .unwrap();
+        let _ = read_transport_frame(&mut s).await.unwrap(); // RequestBitfield
+        write_transport_frame(
+            &mut s,
+            &TransportFrame::HaveBitfield {
+                info_hash_v1: rogue_ih.clone(),
+                piece_count: 10,
+                bitfield_b64: base64::Engine::encode(
+                    &base64::engine::general_purpose::STANDARD,
+                    [0xFFu8, 0xC0u8],
+                ),
+            },
+        )
+        .await
+        .unwrap();
+        let _ = read_transport_frame(&mut s).await.unwrap(); // RequestPiece(0)
+        let mut bad = rogue_piece0;
+        bad[42] ^= 0x01;
+        write_transport_frame(
+            &mut s,
+            &TransportFrame::PieceData {
+                info_hash_v1: rogue_ih,
+                piece_index: 0,
+                data: bad,
+            },
+        )
+        .await
+        .unwrap();
+    });
+
+    backend_b
+        .attach_live_transport(Arc::clone(&transport_b))
+        .await;
+    // Mark downloading temporarily to exercise download_torrent_from_peer against rogue peer.
+    backend_b
+        .control_transfer(
+            &info_hash_v1,
+            TransferAction::Resume,
+            DeletePolicy::TorrentOnly,
+        )
+        .await
+        .unwrap();
+    let tamper_err = transport_b
+        .download_torrent_from_peer(rogue_addr, &info_hash_v1, &built.bytes)
+        .await;
+    assert!(tamper_err.is_err(), "tampered piece MUST be rejected");
+    rogue_task.await.unwrap();
+    assert!(
+        !node_b
+            .paths
+            .seeds_dir()
+            .join(&info_hash_v1)
+            .join("sample-release.mkv")
+            .exists(),
+        "corrupt piece must never produce a seed file"
+    );
+
+    // 6. Real multi-piece download from Node A -> Node B via Resume, verifying byte-exact file & Seeding state.
+    transport_b.register_peer_addr(addr_a).await;
+    backend_b
+        .control_transfer(
+            &info_hash_v1,
+            TransferAction::Resume,
+            DeletePolicy::TorrentOnly,
+        )
+        .await
+        .unwrap();
+    let done_b = backend_b
+        .get_transfer(&info_hash_v1)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(done_b.state, TransferState::Seeding);
+    assert_eq!(done_b.progress, 1.0);
+    assert_eq!(done_b.downloaded_bytes, PAYLOAD_BYTES as u64);
+    assert!(done_b.error_message.is_none());
+
+    let downloaded_bytes = fs::read(
+        node_b
+            .paths
+            .seeds_dir()
+            .join(&info_hash_v1)
+            .join("sample-release.mkv"),
+    )
+    .unwrap();
+    assert_eq!(
+        downloaded_bytes, payload,
+        "downloaded file must be byte-exact"
+    );
+
+    // 7. Verify uploaded bytes & cross-session 1.05x SwapReceipt credit cap on Node A.
+    let cap_bytes = SwapReceiptVerifier::credit_cap_bytes(PAYLOAD_BYTES as u64);
+    let info_a_after = backend_a
+        .get_transfer(&info_hash_v1)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(info_a_after.uploaded_bytes, PAYLOAD_BYTES as u64);
+    assert!(cap_bytes >= PAYLOAD_BYTES as u64);
+
+    // Also attempt an inflated SwapReceipt from Node B exceeding 1.05x cap and verify clamping.
+    let sock_cap = TcpStream::connect(addr_a).await.unwrap();
+    let cfg_b = make_identity(swarm_id, &node_b, epoch_day, epoch_psk, &roster).to_noise_config();
+    let mut s_cap = connect_swarm_noise(sock_cap, false, &cfg_b, &trust_client, Utc::now())
+        .await
+        .unwrap();
+    let inflated_receipt = monarr_swarm::pos::SwapReceiptRecord::sign(
+        &swarm_id_hex,
+        meta.info_hash_v2.unwrap(),
+        epoch_day,
+        &node_a.member_id,
+        &node_b.member_id,
+        (PAYLOAD_BYTES as u64) * 3,
+        "aa".repeat(32),
+        [0xEFu8; 32],
+        &node_b.signer,
+    )
+    .unwrap();
+    write_transport_frame(
+        &mut s_cap,
+        &TransportFrame::SwapReceiptNotice {
+            receipt_json: serde_json::to_string(&inflated_receipt).unwrap(),
+        },
+    )
+    .await
+    .unwrap();
+    match read_transport_frame(&mut s_cap).await.unwrap() {
+        TransportFrame::SwapReceiptAck {
+            accepted,
+            credited_bytes,
+            ..
+        } => {
+            assert!(accepted);
+            let max_extra = cap_bytes - PAYLOAD_BYTES as u64;
+            assert_eq!(
+                credited_bytes, max_extra,
+                "cross-session credits MUST cap strictly at 1.05x total_bytes"
+            );
+        }
+        other => panic!("expected SwapReceiptAck, got {other:?}"),
+    }
+    drop(s_cap);
+
+    // 8. Create an escrowed request on Node B, fill it as Node A, run a REAL 2-phase BEP-52 PoS
+    //    challenge over SwarmNoise writing into Node B's swarm_pos_journal, then settle!
+    let req_svc = SwarmRequestService::new(backend_b.swarm_db().clone());
+    backend_b
+        .swarm_db()
+        .commit_ledger_tx(LedgerTxInput {
+            tx_id: "mint-b".into(),
+            idem_key: "mint-b".into(),
+            epoch_day: epoch_day as i64,
+            kind: "MINT".into(),
+            ref_id: None,
+            quorum_sigs_json: None,
+            legs: vec![
+                LedgerLegInput {
+                    account_id: "SYS:TREASURY_MINT".into(),
+                    delta_mbp: -2_000_000,
+                },
+                LedgerLegInput {
+                    account_id: format!("USER:{}", node_b.member_id),
+                    delta_mbp: 2_000_000,
+                },
+            ],
+        })
+        .await
+        .unwrap();
+    let t0 = Utc::now().timestamp();
+    let req = req_svc
+        .create_request(
+            CreateRequestInput {
+                request_id: "req-live-pos".into(),
+                requester_id: node_b.member_id.clone(),
+                requester_subtree: "sub-b".into(),
+                requester_subnet: SubnetPrefix::v4(198, 51, 100),
+                requester_is_vanguard: false,
+                media_kind: "movie".into(),
+                imdb_id: None,
+                tmdb_id: None,
+                tvdb_id: None,
+                season: None,
+                episode: None,
+                title: "Live Swarm Transfer Test Release".into(),
+                peer_notes: None,
+                quality_contract: QualityContract::default(),
+                amount_mbp: 1_000_000,
+            },
+            t0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(req.status, "open");
+    req_svc
+        .submit_fill(
+            SubmitFillInput {
+                request_id: "req-live-pos".into(),
+                fulfiller_id: node_a.member_id.clone(),
+                fulfiller_subtree: "sub-a".into(),
+                fulfiller_subnet: SubnetPrefix::v4(203, 0, 113),
+                info_hash_v1: info_hash_v1.clone(),
+                probe_json: json!({
+                    "streams": [
+                        { "codec_type": "video", "codec_name": "hevc", "width": 1920, "height": 1080 },
+                        { "codec_type": "audio", "codec_name": "flac", "channels": 2 }
+                    ]
+                }),
+                total_bytes: PAYLOAD_BYTES as u64,
+                file_names: vec!["sample-release.mkv".into()],
+                authority_guard: None,
+            },
+            t0,
+        )
+        .await
+        .unwrap();
+
+    // Execute real 2-phase BEP-52 PoS over SwarmNoise against Node A (8 distinct pieces).
+    let pos_outcome = transport_b
+        .issue_pos_challenge_with_metainfo(
+            addr_a,
+            &meta,
+            vec![0, 1, 2, 3, 4, 5, 6, 7],
+            5_000,
+            &witnesses[1].0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(pos_outcome.outcome, "pass");
+    assert_eq!(pos_outcome.seeder_id, node_a.member_id);
+    assert!(!pos_outcome.witness_sig_b64.is_empty());
+
+    // Settle the escrowed bounty at t0 + 72h using the real swarm_pos_journal row!
+    match req_svc
+        .evaluate_pos_hold("req-live-pos", t0 + 72 * SECS_PER_HOUR)
+        .await
+        .unwrap()
+    {
+        PosHoldEvaluation::Settled {
+            pos_passed,
+            pos_total,
+            ..
+        } => {
+            assert_eq!(pos_passed, 1);
+            assert_eq!(pos_total, 1);
+        }
+        other => panic!("expected Settled after real PoS pass, got {other:?}"),
+    }
+    assert_eq!(
+        req_svc.ledger_residual_mbp().await.unwrap(),
+        0,
+        "ledger SUM(delta_mbp) must remain strictly 0"
+    );
+
+    cancel_a.cancel();
+    let _ = accept_task.await;
+
+    // Release all DB actor clones so EXCLUSIVE locks drop before reopening with rusqlite directly.
+    drop(req_svc);
+    drop(transport_a);
+    drop(transport_b);
+    drop(backend_a);
+    drop(backend_b);
+
+    // Close DBs cleanly, then inspect persisted SQLite rows directly (zero lock contention!).
+    node_a
+        .module
+        .shutdown_graceful(StdDuration::from_secs(2))
+        .await;
+    node_b
+        .module
+        .shutdown_graceful(StdDuration::from_secs(2))
+        .await;
+
+    // Confirm zero lingering *-shm files under both nodes right after graceful shutdown.
+    for path in [&node_a.paths, &node_b.paths] {
+        for entry in fs::read_dir(path.root()).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().to_string();
+            assert!(!name.ends_with("-shm"), "unexpected -shm file: {name}");
+        }
+    }
+
+    let conn_a = rusqlite::Connection::open(node_a.paths.swarm_db_path()).unwrap();
+    conn_a
+        .execute_batch("PRAGMA locking_mode = EXCLUSIVE;")
+        .unwrap();
+    let (receipt_count, total_credited, subnet_bucket): (i64, i64, String) = conn_a
+        .query_row(
+            "SELECT COUNT(*), COALESCE(SUM(credited_bytes), 0), MIN(subnet_bucket) \
+             FROM swarm_swap_receipts WHERE info_hash_v1=?1 AND uploader_id=?2 AND downloader_id=?3",
+            rusqlite::params![info_hash_v1, node_a.member_id, node_b.member_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(receipt_count, 2);
+    assert_eq!(total_credited as u64, cap_bytes);
+    assert_eq!(subnet_bucket, "127.0.0.0/24");
+
+    let conn_b = rusqlite::Connection::open(node_b.paths.swarm_db_path()).unwrap();
+    conn_b
+        .execute_batch("PRAGMA locking_mode = EXCLUSIVE;")
+        .unwrap();
+    let (pos_outcome_db, pos_sig_db): (String, String) = conn_b
+        .query_row(
+            "SELECT outcome, witness_sig_b64 FROM swarm_pos_journal WHERE challenge_id=?1",
+            [pos_outcome.challenge_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(pos_outcome_db, "pass");
+    assert_eq!(pos_sig_db, pos_outcome.witness_sig_b64);
+    drop(conn_a);
+    drop(conn_b);
+
+    // Still zero *-shm files after EXCLUSIVE readback.
+    for path in [&node_a.paths, &node_b.paths] {
+        for entry in fs::read_dir(path.root()).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().to_string();
+            assert!(!name.ends_with("-shm"), "unexpected -shm file: {name}");
+        }
+    }
+}

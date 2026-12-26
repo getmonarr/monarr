@@ -132,13 +132,11 @@ pub(crate) fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "monarr_swarm_voucher_redeem",
-            "description": "2-phase preview for Mycelium voucher redemption. Raw svch1./scap1. voucher tokens are unconditionally rejected in MCP args; redeem via `monarr mycelium voucher redeem --voucher-stdin`.",
+            "description": "Disabled in MCP: voucher redemption requires masked stdin intake via `monarr mycelium voucher redeem --voucher-stdin` (and `monarr mycelium voucher reconcile` after uncertain outcomes).",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {
-                    "voucher_ref": { "type": "string" },
-                    "voucher": { "type": "string" },
                     "dry_run": { "type": "boolean" },
                     "confirm_token": { "type": "string" }
                 }
@@ -252,6 +250,11 @@ impl McpServer {
         }
         self.require_operator()?;
         self.check_read_only(name, name).await?;
+        if name == "monarr_swarm_voucher_redeem" {
+            return Err(MonarrError::Policy(
+                "Voucher redemption requires masked stdin intake via `monarr mycelium voucher redeem --voucher-stdin` (and `monarr mycelium voucher reconcile` after uncertain outcomes); MCP never handles voucher credentials.".into(),
+            ));
+        }
         let action = match name {
             "monarr_swarm_invite" => "invites",
             "monarr_swarm_request_create" => "request_create",
@@ -437,6 +440,34 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(bad["result"]["isError"], true);
+        }
+
+        // Voucher redeem fails closed on both dry_run=true and dry_run=false and exposes no voucher properties.
+        let defs = tool_definitions();
+        let voucher_def = defs
+            .iter()
+            .find(|d| d["name"] == "monarr_swarm_voucher_redeem")
+            .unwrap();
+        let props = voucher_def["inputSchema"]["properties"]
+            .as_object()
+            .unwrap();
+        assert!(!props.contains_key("voucher"));
+        assert!(!props.contains_key("voucher_ref"));
+        for dry in [true, false] {
+            let denied = mcp
+                .handle_jsonrpc(json!({
+                    "jsonrpc": "2.0",
+                    "id": 20,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "monarr_swarm_voucher_redeem",
+                        "arguments": { "dry_run": dry }
+                    }
+                }))
+                .await
+                .unwrap();
+            assert_eq!(denied["result"]["isError"], true);
+            assert!(denied.to_string().contains("--voucher-stdin"));
         }
 
         // Dry-run preview returns confirm_token; dry_run=false without token fails closed.

@@ -483,26 +483,10 @@ pub fn cmd_palette() -> AnyView {
         if is_admin && app.module_active("swarm") {
             for (title, sub, panel) in [
                 ("Mycelium: Open Mycelium", "Private swarm console", ""),
-                (
-                    "Mycelium: Standing",
-                    "Tri-clock freshness, PoS wake margin, cryo-freeze & vouchers",
-                    "standing",
-                ),
-                (
-                    "Mycelium: Tree",
-                    "Recursive cluster tree & zero-content risk telemetry",
-                    "tree",
-                ),
-                (
-                    "Mycelium: Bounties",
-                    "Requests & escrow bounties (2-phase dry-run)",
-                    "bounties",
-                ),
-                (
-                    "Mycelium: Ingest Policy",
-                    "4-wall isolation lock, dry-run batch preview & circuit breaker",
-                    "ingest",
-                ),
+                ("Mycelium: Standing", "Clocks, cryo & vouchers", "standing"),
+                ("Mycelium: Tree", "Cluster tree & risk", "tree"),
+                ("Mycelium: Bounties", "Requests & escrow", "bounties"),
+                ("Mycelium: Ingest Policy", "4-wall lock & preview", "ingest"),
             ] {
                 all.push(CmdEntry {
                     group: "Mycelium",

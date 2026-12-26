@@ -217,7 +217,18 @@ impl SwarmModule {
                 required(&body,"title")?;
                 return Ok(json!({"dry_run":true,"cost_preview":SwarmRequestService::preview_create(amount,false)?}));
             }
-            "voucher_redeem"=>return self.redeem(db,secret,key,dry,now).await,
+            "voucher_redeem" => return self.redeem(db, secret, key, dry, now).await,
+            "voucher_reconcile" => return self.voucher_reconcile(db, key, dry, now).await,
+            "billing_activate_seat" => {
+                return self
+                    .billing_activate_seat(db, secret, key, dry, now)
+                    .await
+            }
+            "billing_confirm_activation" => {
+                return self
+                    .billing_confirm_activation(db, secret, key, dry, now)
+                    .await
+            }
             "invites"=>if let Some(token)=secret{
                 return db.install_lease(&body,token.expose_secret(),key,now,dry).await;
             },
@@ -280,7 +291,7 @@ impl SwarmModule {
             if action == "status" {
                 v.as_object_mut().unwrap().remove("obligations");
             }
-            let extra = json!({"module":"swarm","compiled":true,"enabled":true,"opened":true,"peer_transport_available":false,"standing_state":level,"standing_label":label,"urgent_count":usize::from(level==2),
+            let extra = json!({"module":"swarm","compiled":true,"enabled":true,"opened":true,"peer_transport_available":backend.has_live_transport(),"standing_state":level,"standing_label":label,"urgent_count":usize::from(level==2),
                 "auto_ingest_paused_reason":pause,"catalog_sync_age_secs":sync,"cryo_active":cryo,"private_swarm_peers":peers,"observed_at":now});
             v.as_object_mut()
                 .unwrap()
@@ -385,6 +396,164 @@ impl SwarmModule {
             _ => Err(MonarrError::NotFound("unknown Mycelium action".into())),
         }
     }
+
+    /// Runtime bridge facade: returns `(enabled_and_open, log_seq, last_synced_at)`.
+    /// Returns `(false, 0, None)` cleanly when disabled or not yet opened.
+    pub async fn catalog_status(&self) -> Result<(bool, u64, Option<String>)> {
+        if !self.config().enabled {
+            return Ok((false, 0, None));
+        }
+        let Some(backend) = self.backend_if_open().await else {
+            return Ok((false, 0, None));
+        };
+        let row: Option<(i64, String)> = backend
+            .catalog_db()
+            .call_conn(|c| {
+                c.query_row(
+                    "SELECT log_seq, last_synced_at FROM catalog_sync_state WHERE singleton = 1",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
+                .map_err(db_err)
+            })
+            .await?;
+        if let Some((seq, ts)) = row {
+            return Ok((true, u64::try_from(seq.max(0)).unwrap_or(0), Some(ts)));
+        }
+        let max_seq: i64 = backend
+            .catalog_db()
+            .call_conn(|c| {
+                c.query_row(
+                    "SELECT COALESCE(MAX(log_seq), 0) FROM catalog_releases",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(db_err)
+            })
+            .await?;
+        Ok((true, u64::try_from(max_seq.max(0)).unwrap_or(0), None))
+    }
+
+    /// Runtime bridge facade: verify `quarantined_state = 'active'` before returning cached
+    /// `.torrent` bytes for `raw_info_sha256` (fails closed when disabled, unopened, or quarantined).
+    pub async fn fetch_active_torrent(&self, raw_info_sha256: &str) -> Result<Vec<u8>> {
+        if !self.config().enabled {
+            return Err(policy("Mycelium disabled"));
+        }
+        let Some(backend) = self.backend_if_open().await else {
+            return Err(policy("Mycelium not opened"));
+        };
+        let key = raw_info_sha256.trim().to_ascii_lowercase();
+        if key.len() != 64 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(policy("invalid raw_info_sha256"));
+        }
+        let lookup = key.clone();
+        let active: bool = backend
+            .catalog_db()
+            .call_conn(move |c| {
+                c.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM catalog_releases \
+                     WHERE raw_info_sha256 = ?1 AND quarantined_state = 'active')",
+                    [lookup],
+                    |r| r.get(0),
+                )
+                .map_err(db_err)
+            })
+            .await?;
+        if !active {
+            return Err(policy("release unavailable or quarantined"));
+        }
+        backend
+            .catalog_db()
+            .get_cached_torrent(key, None)
+            .await?
+            .ok_or_else(|| MonarrError::NotFound("torrent not present in catalog cache".into()))
+    }
+
+    /// Runtime bridge facade: evaluate an imported media candidate against the persisted
+    /// `SwarmIngestPolicy` and `cryo` state. Returns `Ok(None)` when disabled, unopened,
+    /// `auto_publish_enabled == false`, or `cryo == true`; returns `Err(...)` when the
+    /// auto-ingest circuit breaker is tripped so callers can emit `SwarmAlert`.
+    pub async fn auto_ingest_candidate(
+        &self,
+        candidate_json: Value,
+        node_key: Option<&SecretString>,
+    ) -> Result<Option<String>> {
+        if !self.config().enabled {
+            return Ok(None);
+        }
+        let backend = self.ensure_opened().await?;
+        let db = backend.swarm_db();
+        let catalog = backend.catalog_db();
+        let (cryo, policy_cfg) = db.controls(None, None, true).await?;
+        if !policy_cfg.auto_publish_enabled || cryo {
+            return Ok(None);
+        }
+        let member = db
+            .member()
+            .await?
+            .ok_or_else(|| policy("Mycelium enrollment required for auto-ingest"))?;
+        if member.cryo || !member.active {
+            return Err(policy(
+                "active standing lease required and Cryo-Freeze must be off",
+            ));
+        }
+        let signer = member.signer(node_key)?;
+        let candidate: ingest::IngestCandidate = serde_json::from_value(candidate_json)
+            .map_err(|_| policy("invalid auto-ingest candidate payload"))?;
+        let short_len = member.swarm.len().min(16);
+        let swarm_id_short = member.swarm[..short_len].to_string();
+        let svc = ingest::SwarmIngestService::new(
+            self.paths().clone(),
+            self.config(),
+            db.clone(),
+            catalog.clone(),
+            member.swarm.clone(),
+            swarm_id_short,
+            member.id.clone(),
+        )?;
+        let next_log_seq: i64 = catalog
+            .call_conn(|c| {
+                c.query_row(
+                    "SELECT COALESCE(MAX(log_seq), 0) + 1 FROM catalog_releases",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(db_err)
+            })
+            .await?;
+        let outcome = svc
+            .ingest_candidate(
+                &policy_cfg,
+                &candidate,
+                &signer,
+                u64::try_from(next_log_seq.max(1)).unwrap_or(1),
+                Utc::now(),
+            )
+            .await?;
+        match outcome.disposition {
+            ingest::IngestDisposition::BlockedCircuitBreaker => Err(policy(&outcome.reason)),
+            ingest::IngestDisposition::Publish => {
+                if let (Some(manifest), Some(torrent_path)) =
+                    (&outcome.manifest, &outcome.torrent_path)
+                {
+                    if let Ok(bytes) = tokio::fs::read(torrent_path).await {
+                        let _ = catalog
+                            .put_cached_torrent(
+                                manifest.payload().raw_info_sha256.clone(),
+                                bytes,
+                                None,
+                            )
+                            .await;
+                    }
+                }
+                Ok(outcome.matched_info_hash)
+            }
+            ingest::IngestDisposition::CrossSeed => Ok(outcome.matched_info_hash),
+            _ => Ok(None),
+        }
+    }
 }
 
 impl MonarrSwarmBackend {
@@ -464,9 +633,10 @@ impl MonarrSwarmBackend {
         .map_err(|_| policy("seed verification stopped"))??;
         // Hashing an entire release may outlast the lease or a request's open window.
         let lookup = hash.clone();
+        let raw_check = raw.clone();
         let active: bool = self.catalog_db().call_conn(move|c| c.query_row(
             "SELECT EXISTS(SELECT 1 FROM catalog_releases WHERE info_hash_v1=?1 AND manifest_json=?2 AND quarantined_state='active')",
-            params![lookup, raw], |r|r.get(0)).map_err(db_err)).await?;
+            params![lookup, raw_check], |r|r.get(0)).map_err(db_err)).await?;
         if !active {
             return Err(policy("release changed during verification"));
         }
@@ -497,6 +667,15 @@ impl MonarrSwarmBackend {
                 .map_err(crate::requests::map_econ_err)?;
             return Ok(json!({"dry_run":true,"request_id":request_id,"info_hash_v1":hash}));
         }
+        let lease_id = member
+            .lease_id
+            .ok_or_else(|| policy("active standing lease required"))?;
+        let authority_guard = crate::requests::FillAuthorityGuard {
+            expected_member_id: member.id.clone(),
+            expected_lease_id: lease_id.to_string(),
+            expected_cert_json: member.cert_json,
+            expected_subnet_json: member.subnet_json,
+        };
         let r = svc
             .submit_fill(
                 crate::requests::SubmitFillInput {
@@ -504,14 +683,29 @@ impl MonarrSwarmBackend {
                     fulfiller_id: member.id,
                     fulfiller_subtree: member.cluster,
                     fulfiller_subnet: member.subnet,
-                    info_hash_v1: hash,
+                    info_hash_v1: hash.clone(),
                     probe_json: probe,
                     total_bytes: release.total_bytes,
                     file_names: names,
+                    authority_guard: Some(authority_guard),
                 },
                 ts,
             )
             .await?;
+        let still_active: bool = self
+            .catalog_db()
+            .call_conn(move |c| {
+                c.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM catalog_releases WHERE info_hash_v1=?1 AND manifest_json=?2 AND quarantined_state='active')",
+                    params![hash, raw],
+                    |r| r.get(0),
+                )
+                .map_err(db_err)
+            })
+            .await?;
+        if !still_active {
+            return Err(policy("release changed during fill commit"));
+        }
         Ok(
             json!({"dry_run":false,"request_id":r.request_id,"status":r.status,"pos_hold_until":r.pos_hold_until}),
         )
@@ -789,6 +983,304 @@ mod tests {
         )
         .await
         .is_err());
+    }
+
+    #[tokio::test]
+    async fn membership_renewal_allows_attested_subnet_change_adopt_and_epoch_rotation() {
+        use monarr_swarm_crypto::actions::SwarmAdoptionCert;
+        use monarr_swarm_crypto::governance::{GovernanceEpochCheckpoint, DOMAIN_GOV_CHECKPOINT};
+
+        let now = Utc::now() - Duration::seconds(10);
+        let start = DateTime::from_timestamp(now.timestamp() / 3600 * 3600, 0).unwrap();
+        let root = SwarmSigningKey::generate().unwrap();
+        let node = SwarmSigningKey::generate().unwrap();
+        let mut seeds = Vec::new();
+        let mut witnesses = Vec::new();
+        for _ in 0..4 {
+            let k = SwarmSigningKey::generate().unwrap();
+            let n = GenesisSupernode {
+                cert_id: Uuid::new_v4(),
+                ed25519_pubkey_b64: k.public_key_b64(),
+                x25519_pubkey_b64: generate_x25519_pubkey_b64().unwrap(),
+                capmail_commitment: "ab".repeat(32),
+                invite_quota: 5,
+            };
+            witnesses.push((
+                k,
+                SwarmSupernodeCert::new_uniform(
+                    n.cert_id,
+                    n.ed25519_pubkey_b64.clone(),
+                    n.x25519_pubkey_b64.clone(),
+                    n.capmail_commitment.clone(),
+                    5,
+                    start,
+                ),
+            ));
+            seeds.push(n);
+        }
+        let anchor0 = seeds[0].cert_id;
+        let anchor1 = seeds[1].cert_id;
+        let g = SwarmGenesis::new(root.public_key_b64(), "ab".repeat(32), start, seeds, vec![])
+            .unwrap();
+        let g_env = g.sign_genesis(&root).unwrap();
+        let swarm = g.swarm_id_hex().unwrap();
+        let id = Uuid::new_v4();
+        let key = SecretString::new(STANDARD.encode(node.pkcs8_der()));
+
+        let make_cert = |anchor: Uuid,
+                         issued: DateTime<Utc>,
+                         roster: &[(SwarmSigningKey, SwarmSupernodeCert)]| {
+            let mut cert = SwarmMemberCert {
+                cert_id: id,
+                tree_depth: 1,
+                cluster_anchor_cert_id: anchor,
+                parent_id: anchor,
+                lineage_path: vec![anchor],
+                member_ed25519_pubkey_b64: node.public_key_b64(),
+                capmail_commitment: "cd".repeat(32),
+                can_invite: true,
+                invite_quota: 1,
+                issued_at: issued,
+                expires_at: issued + Duration::days(30),
+                witness_sigs: vec![],
+            };
+            let w: Vec<_> = roster
+                .iter()
+                .filter(|(_, sn)| sn.cert_id != anchor)
+                .take(2)
+                .cloned()
+                .collect();
+            cert.sign_witnesses(&swarm, &w).unwrap();
+            cert
+        };
+        let make_lease =
+            |anchor: Uuid,
+             issued: DateTime<Utc>,
+             roster: &[(SwarmSigningKey, SwarmSupernodeCert)]| {
+                let mut lease = SwarmStandingLease {
+                    proto_epoch: 1,
+                    alg: AlgId::Ed25519V1,
+                    swarm_id_hex: swarm.clone(),
+                    lease_id: Uuid::new_v4(),
+                    member_cert_id: id,
+                    cluster_anchor_cert_id: anchor,
+                    sponsor_cert_id: Some(anchor),
+                    standing_state: StandingState::Active,
+                    issued_at: issued,
+                    expires_at: issued + Duration::hours(3),
+                    operational_epoch_day: (issued.timestamp() / 86400) as u64,
+                    operational_epoch_rev: 0,
+                    sealed_epoch_psk_b64: None,
+                    witness_sigs: vec![],
+                };
+                let refs: Vec<_> = roster
+                    .iter()
+                    .filter(|(_, sn)| sn.cert_id != anchor)
+                    .take(2)
+                    .collect();
+                lease.sign_witnesses(&refs).unwrap();
+                lease
+            };
+        let attest_for =
+            |lease_id: Uuid,
+             anchor: Uuid,
+             subnet: Value,
+             roster: &[(SwarmSigningKey, SwarmSupernodeCert)]| {
+                roster
+                    .iter()
+                    .filter(|(_, sn)| sn.cert_id != anchor)
+                    .take(2)
+                    .map(|(sk, _)| {
+                        SigEnvelope::sign(
+                            sk,
+                            "monarr.swarm.subnet_attestation.v1",
+                            &swarm,
+                            json!({"member_cert_id": id, "lease_id": lease_id, "subnet": subnet}),
+                        )
+                        .unwrap()
+                    })
+                    .collect::<Vec<_>>()
+            };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let module = SwarmModule::new(
+            SwarmConfig {
+                enabled: true,
+                data_dir: tmp.path().to_owned(),
+                ..Default::default()
+            },
+            EventBus::new(8),
+        );
+        let t1 = now - Duration::seconds(6);
+        let cert1 = make_cert(anchor0, t1, &witnesses);
+        let lease1 = make_lease(anchor0, t1, &witnesses);
+        let att1 = attest_for(
+            lease1.lease_id,
+            anchor0,
+            json!({"V4": [8, 8, 8]}),
+            &witnesses,
+        );
+        let tok1 = SecretString::new(lease1.encode().unwrap());
+        let env1 = json!({
+            "dry_run": false,
+            "swarm_id": swarm,
+            "membership": {"genesis": g_env, "certificate": cert1, "subnet_attestations": att1}
+        });
+        module
+            .dispatch("invites", env1, Some(&tok1), Some(&key))
+            .await
+            .unwrap();
+
+        // (a) Legitimate DHCP subnet change fails without valid attestations and succeeds with K-of-N attestations.
+        let t2 = now - Duration::seconds(4);
+        let lease2 = make_lease(anchor0, t2, &witnesses);
+        let tok2 = SecretString::new(lease2.encode().unwrap());
+        let bad_env2 = json!({
+            "dry_run": false,
+            "swarm_id": swarm,
+            "membership": {"genesis": g_env, "certificate": cert1, "subnet_attestations": []}
+        });
+        assert!(module
+            .dispatch("invites", bad_env2, Some(&tok2), Some(&key))
+            .await
+            .is_err());
+        let att2 = attest_for(
+            lease2.lease_id,
+            anchor0,
+            json!({"V4": [1, 1, 1]}),
+            &witnesses,
+        );
+        let env2 = json!({
+            "dry_run": false,
+            "swarm_id": swarm,
+            "membership": {"genesis": g_env, "certificate": cert1, "subnet_attestations": att2}
+        });
+        module
+            .dispatch("invites", env2, Some(&tok2), Some(&key))
+            .await
+            .unwrap();
+        let db = module.ensure_opened().await.unwrap().swarm_db().clone();
+        assert_eq!(
+            db.member().await.unwrap().unwrap().subnet,
+            monarr_swarm_econ::SubnetPrefix::v4(1, 1, 1)
+        );
+
+        // (b) Renewal after adopt with updated cluster cert succeeds.
+        let t_adopt = now - Duration::seconds(3);
+        let mut adopt_cert = SwarmAdoptionCert {
+            adopted_member_cert_id: id,
+            adopted_member_pubkey_b64: node.public_key_b64(),
+            new_supernode_cert_id: anchor1,
+            new_tree_depth: 1,
+            new_lineage_path: vec![anchor1],
+            issued_at: t_adopt,
+            witness_sigs: vec![],
+        };
+        adopt_cert
+            .sign_witnesses(&swarm, &[&witnesses[2], &witnesses[3]])
+            .unwrap();
+        module
+            .dispatch(
+                "adopt",
+                json!({
+                    "dry_run": false,
+                    "member_id": id.to_string(),
+                    "new_parent_id": anchor1.to_string(),
+                    "certificate": adopt_cert,
+                }),
+                None,
+                Some(&key),
+            )
+            .await
+            .unwrap();
+        assert!(!db.member().await.unwrap().unwrap().active);
+
+        let t3 = now - Duration::seconds(2);
+        let cert3 = make_cert(anchor1, t3, &witnesses);
+        let lease3 = make_lease(anchor1, t3, &witnesses);
+        let att3 = attest_for(
+            lease3.lease_id,
+            anchor1,
+            json!({"V4": [1, 1, 1]}),
+            &witnesses,
+        );
+        let tok3 = SecretString::new(lease3.encode().unwrap());
+        let env3 = json!({
+            "dry_run": false,
+            "swarm_id": swarm,
+            "membership": {"genesis": g_env, "certificate": cert3, "subnet_attestations": att3}
+        });
+        module
+            .dispatch("invites", env3, Some(&tok3), Some(&key))
+            .await
+            .unwrap();
+        let after_adopt = db.member().await.unwrap().unwrap();
+        assert!(after_adopt.active);
+        assert_eq!(after_adopt.cluster, anchor1.to_string());
+
+        // (c) Renewal after governance epoch 1 checkpoint succeeds using epoch 1 roster
+        // (even with a newly rotated supernode key not present in genesis).
+        let replacement_k = SwarmSigningKey::generate().unwrap();
+        let replacement_sn = SwarmSupernodeCert::new_uniform(
+            Uuid::new_v4(),
+            replacement_k.public_key_b64(),
+            generate_x25519_pubkey_b64().unwrap(),
+            "ef".repeat(32),
+            5,
+            start,
+        );
+        let epoch1_witnesses = vec![
+            witnesses[0].clone(),
+            witnesses[1].clone(),
+            witnesses[2].clone(),
+            (replacement_k, replacement_sn),
+        ];
+        let epoch1_roster: Vec<_> = epoch1_witnesses.iter().map(|(_, sn)| sn.clone()).collect();
+        let cp = GovernanceEpochCheckpoint {
+            generation: 1,
+            epoch_month: now.format("%Y-%m").to_string(),
+            issued_at: now - Duration::seconds(1),
+            active_root_pubkey_b64: root.public_key_b64(),
+            active_supernode_cert_ids: epoch1_roster.iter().map(|s| s.cert_id).collect(),
+            min_alg: AlgId::Ed25519V1,
+            min_protocol_version: "1.0.0".into(),
+            previous_min_protocol_version: None,
+            announced_utc: None,
+            sunset_utc: None,
+            urgent_cve: false,
+            urgent_cve_cosigs: vec![],
+            trusted_zk_relay_domains: vec![],
+        };
+        let cp_env = SigEnvelope::sign(&root, DOMAIN_GOV_CHECKPOINT, &swarm, cp).unwrap();
+        db.install_governance_checkpoint(&cp_env, &epoch1_roster, now)
+            .await
+            .unwrap();
+
+        let lease4 = make_lease(anchor1, now, &epoch1_witnesses);
+        let cert4 = make_cert(anchor1, now, &epoch1_witnesses);
+        let att4 = attest_for(
+            lease4.lease_id,
+            anchor1,
+            json!({"V4": [9, 9, 9]}),
+            &epoch1_witnesses,
+        );
+        let tok4 = SecretString::new(lease4.encode().unwrap());
+        let env4 = json!({
+            "dry_run": false,
+            "swarm_id": swarm,
+            "membership": {"genesis": g_env, "certificate": cert4, "subnet_attestations": att4}
+        });
+        module
+            .dispatch("invites", env4, Some(&tok4), Some(&key))
+            .await
+            .unwrap();
+        let after_epoch1 = db.member().await.unwrap().unwrap();
+        assert!(after_epoch1.active);
+        assert_eq!(
+            after_epoch1.subnet,
+            monarr_swarm_econ::SubnetPrefix::v4(9, 9, 9)
+        );
+        assert!(after_epoch1.lease_id == Some(lease4.lease_id));
     }
 
     #[cfg(unix)]

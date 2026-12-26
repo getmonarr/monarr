@@ -141,6 +141,8 @@ mod release_names;
 mod retained;
 mod shutdown;
 mod subtitle_checks;
+#[cfg(feature = "swarm")]
+mod swarm_bridge;
 mod tasks;
 #[cfg(all(test, feature = "indexers"))]
 mod tests;

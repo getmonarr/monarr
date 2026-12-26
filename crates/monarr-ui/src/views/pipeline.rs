@@ -1640,30 +1640,45 @@ fn swarm_host(app: AppState) -> AnyView {
             let _ = unmount.call0(&JsValue::UNDEFINED);
         }
     });
-    view! {
-        <div class="page-wrap swarm-page">
-            <Show
-                when=move || app.module_active("swarm")
-                fallback=|| view! {
-                    <div class="card stack">
-                        <h2 class="section-title">"Monarr Mycelium"</h2>
-                        <p class="field-hint">"The private swarm module is disabled or not compiled."</p>
-                    </div>
-                }
-            >
-                <div id="monarr-swarm-root" class="swarm-host" role="region" aria-label="Monarr Mycelium">
-                    <p class="field-hint" role="status">"Loading Monarr Mycelium…"</p>
-                </div>
-                {move || err.get().map(|msg| view! {
-                    <div class="banner danger" role="alert">
-                        <span class="f-1">{msg}</span>
-                        <button class="btn sm" type="button" on:click=move |_| attempt.update(|n| *n += 1)>"Retry"</button>
-                    </div>
-                })}
-            </Show>
-        </div>
-    }
-    .into_any()
+    k::div(
+        "page-wrap swarm-page",
+        vec![k::dyn_v(Box::new(move || {
+            if !app.module_active("swarm") {
+                return k::div(
+                    "card stack",
+                    vec![
+                        d::h2_cls("section-title", vec![d::text("Monarr Mycelium")]),
+                        d::p_s(
+                            "field-hint",
+                            "The private swarm module is disabled or not compiled.",
+                        ),
+                    ],
+                );
+            }
+            let host = leptos::html::div()
+                .id("monarr-swarm-root")
+                .attr("class", "swarm-host")
+                .attr("role", "region")
+                .attr("aria-label", "Monarr Mycelium")
+                .child(d::p_s("field-hint", "Loading Monarr Mycelium…"))
+                .into_any();
+            let err_view = k::dyn_v(Box::new(move || {
+                err.get().map_or_else(d::empty, |msg| {
+                    d::el_role(
+                        "banner danger",
+                        "alert",
+                        String::new(),
+                        false,
+                        vec![
+                            d::span_t("f-1", msg),
+                            d::btn("btn sm", "Retry", move || attempt.update(|n| *n += 1)),
+                        ],
+                    )
+                })
+            }));
+            d::el2("", host, err_view)
+        }))],
+    )
 }
 
 #[component]

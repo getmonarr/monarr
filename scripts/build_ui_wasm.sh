@@ -156,6 +156,9 @@ echo "==> Concatenating & minifying CSS token stylesheets"
     "$UI_CRATE/styles/13-livetv.css" \
     "$UI_CRATE/styles/07-responsive.css" \
     "$DIST_DIR/monarr_ui.css"
+  "$CSS_TOOL" \
+    "$UI_CRATE/styles/13-swarm.css" \
+    "$DIST_DIR/monarr_swarm.css"
 )
 
 cat > "$DIST_DIR/monarr_boot.js" << 'EOF'
@@ -213,6 +216,16 @@ D.addEventListener('click', async e => {
       ]);
     };
     window.monarrLoadSwarm = async (sel) => {
+      if (!D.getElementById('swarm-css')) {
+        await new Promise(r => {
+          const l = D.createElement('link');
+          l.id = 'swarm-css';
+          l.rel = 'stylesheet';
+          l.href = '/assets/monarr-swarm.css?v=__SWARM_CSS_V__';
+          l.onload = l.onerror = r;
+          D.head.append(l);
+        });
+      }
       if (!window.__monarrSwarmMod) {
         window.__monarrSwarmMod = (async () => {
           const m = await import('/assets/monarr-swarm.js?v=__SWARM_JS_V__');
@@ -374,9 +387,10 @@ GZ_TOTAL=$((GZ_WASM + GZ_JS + GZ_CSS + GZ_BOOT))
 
 GZ_GEOMETRY=$(gzip -9 -c "$DIST_DIR/monarr_globe.js" "$DIST_DIR/monarr_globe_bg.wasm" | wc -c | tr -d ' ')
 GZ_LAZY_GLOBE=$((GZ_GLOBE + GZ_GEOMETRY))
+GZ_SWARM_CSS=$(gzip -9 -c "$DIST_DIR/monarr_swarm.css" | wc -c | tr -d ' ')
 GZ_SWARM_JS=$(gzip -9 -c "$DIST_DIR/monarr_swarm.js" | wc -c | tr -d ' ')
 GZ_SWARM_WASM=$(gzip -9 -c "$DIST_DIR/monarr_swarm_bg.wasm" | wc -c | tr -d ' ')
-GZ_LAZY_SWARM=$((GZ_SWARM_JS + GZ_SWARM_WASM))
+GZ_LAZY_SWARM=$((GZ_SWARM_CSS + GZ_SWARM_JS + GZ_SWARM_WASM))
 
 echo "==> Pre-embed shell gzip -9 estimate (NON-AUTHORITATIVE — build.rs uses ui_bundle::compress_gzip + ETag substitution):"
 echo "    monarr_ui_bg.wasm.gz : ${GZ_WASM} B"
@@ -384,7 +398,7 @@ echo "    monarr_ui.js.gz      : ${GZ_JS} B"
 echo "    monarr_ui.css.gz     : ${GZ_CSS} B"
 echo "    monarr_boot.js.gz    : ${GZ_BOOT} B"
 echo "    On-demand globe.min.js.gz: ${GZ_GLOBE} B"
-echo "    On-demand monarr_swarm.{js,wasm}.gz: ${GZ_SWARM_JS} + ${GZ_SWARM_WASM} = ${GZ_LAZY_SWARM} B / 131072 B"
+echo "    On-demand monarr_swarm.{css,js,wasm}.gz: ${GZ_SWARM_CSS} + ${GZ_SWARM_JS} + ${GZ_SWARM_WASM} = ${GZ_LAZY_SWARM} B / 131072 B"
 echo "    TOTAL                : ${GZ_TOTAL} B / 1048576 B"
 
 if [[ "$GZ_TOTAL" -gt 921600 ]]; then

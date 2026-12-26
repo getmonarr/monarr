@@ -53,6 +53,8 @@ pub(crate) const GEOMETRY_JS_GZ: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/monarr_globe.js.gz"));
 pub(crate) const GEOMETRY_WASM_GZ: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/monarr_globe_bg.wasm.gz"));
+pub(crate) const MONARR_SWARM_CSS_GZ: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/monarr_swarm.css.gz"));
 pub(crate) const MONARR_SWARM_JS_GZ: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/monarr_swarm.js.gz"));
 pub(crate) const MONARR_SWARM_WASM_GZ: &[u8] =
@@ -104,6 +106,16 @@ pub(crate) async fn workflows_js(
         WORKFLOWS_JS_GZ,
         "application/javascript; charset=utf-8",
         WORKFLOWS_JS_ETAG,
+    )
+}
+
+pub(crate) async fn swarm_css(headers: HeaderMap, Query(q): Query<AssetVersionQuery>) -> Response {
+    serve_versioned_asset(
+        &headers,
+        &q,
+        MONARR_SWARM_CSS_GZ,
+        "text/css; charset=utf-8",
+        MONARR_SWARM_CSS_ETAG,
     )
 }
 
@@ -308,15 +320,21 @@ mod tests {
 
     #[tokio::test]
     async fn on_demand_swarm_assets_serve_gzip_plain_immutable_and_not_modified() {
-        for (is_wasm, expected_etag, expected_gz, expected_ct) in [
+        for (kind, expected_etag, expected_gz, expected_ct) in [
             (
-                false,
+                "css",
+                MONARR_SWARM_CSS_ETAG,
+                MONARR_SWARM_CSS_GZ,
+                "text/css; charset=utf-8",
+            ),
+            (
+                "js",
                 MONARR_SWARM_JS_ETAG,
                 MONARR_SWARM_JS_GZ,
                 "application/javascript; charset=utf-8",
             ),
             (
-                true,
+                "wasm",
                 MONARR_SWARM_WASM_ETAG,
                 MONARR_SWARM_WASM_GZ,
                 "application/wasm",
@@ -324,10 +342,10 @@ mod tests {
         ] {
             let mut gzip_headers = HeaderMap::new();
             gzip_headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip"));
-            let gz_resp = if is_wasm {
-                swarm_wasm(gzip_headers, Query(AssetVersionQuery::default())).await
-            } else {
-                swarm_js(gzip_headers, Query(AssetVersionQuery::default())).await
+            let gz_resp = match kind {
+                "css" => swarm_css(gzip_headers, Query(AssetVersionQuery::default())).await,
+                "wasm" => swarm_wasm(gzip_headers, Query(AssetVersionQuery::default())).await,
+                _ => swarm_js(gzip_headers, Query(AssetVersionQuery::default())).await,
             };
             assert_eq!(gz_resp.status(), StatusCode::OK);
             assert_eq!(
@@ -356,18 +374,21 @@ mod tests {
                 .unwrap();
             assert_eq!(gz_body.as_ref(), expected_gz);
 
-            let plain_resp = if is_wasm {
-                swarm_wasm(HeaderMap::new(), Query(AssetVersionQuery::default())).await
-            } else {
-                swarm_js(HeaderMap::new(), Query(AssetVersionQuery::default())).await
+            let plain_resp = match kind {
+                "css" => swarm_css(HeaderMap::new(), Query(AssetVersionQuery::default())).await,
+                "wasm" => swarm_wasm(HeaderMap::new(), Query(AssetVersionQuery::default())).await,
+                _ => swarm_js(HeaderMap::new(), Query(AssetVersionQuery::default())).await,
             };
             assert_eq!(plain_resp.status(), StatusCode::OK);
             assert!(plain_resp.headers().get(header::CONTENT_ENCODING).is_none());
             let plain_body = axum::body::to_bytes(plain_resp.into_body(), 1024 * 1024)
                 .await
                 .unwrap();
-            if is_wasm {
+            if kind == "wasm" {
                 assert!(plain_body.starts_with(b"\0asm"));
+            } else if kind == "css" {
+                let s = std::str::from_utf8(&plain_body).unwrap();
+                assert!(s.contains(".swarm-shell"));
             } else {
                 let s = std::str::from_utf8(&plain_body).unwrap();
                 assert!(s.contains("mount_swarm"));
@@ -376,10 +397,10 @@ mod tests {
             let ver_q = Query(AssetVersionQuery {
                 v: Some(expected_etag.trim_matches('"').to_string()),
             });
-            let ver_resp = if is_wasm {
-                swarm_wasm(HeaderMap::new(), ver_q).await
-            } else {
-                swarm_js(HeaderMap::new(), ver_q).await
+            let ver_resp = match kind {
+                "css" => swarm_css(HeaderMap::new(), ver_q).await,
+                "wasm" => swarm_wasm(HeaderMap::new(), ver_q).await,
+                _ => swarm_js(HeaderMap::new(), ver_q).await,
             };
             assert_eq!(
                 ver_resp
@@ -394,10 +415,10 @@ mod tests {
                 header::IF_NONE_MATCH,
                 HeaderValue::from_str(expected_etag).unwrap(),
             );
-            let not_mod = if is_wasm {
-                swarm_wasm(etag_headers, Query(AssetVersionQuery::default())).await
-            } else {
-                swarm_js(etag_headers, Query(AssetVersionQuery::default())).await
+            let not_mod = match kind {
+                "css" => swarm_css(etag_headers, Query(AssetVersionQuery::default())).await,
+                "wasm" => swarm_wasm(etag_headers, Query(AssetVersionQuery::default())).await,
+                _ => swarm_js(etag_headers, Query(AssetVersionQuery::default())).await,
             };
             assert_eq!(not_mod.status(), StatusCode::NOT_MODIFIED);
         }

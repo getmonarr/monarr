@@ -11,8 +11,8 @@ use std::{
 #[path = "../../../crates/monarr-web/ui_bundle.rs"]
 mod ui_bundle;
 use ui_bundle::{
-    compress_gzip, ensure_on_demand_modules_lazy, ensure_swarm_module_lazy, render_boot_with_swarm,
-    render_globe, short_hash,
+    compress_gzip, ensure_on_demand_modules_lazy, ensure_swarm_module_lazy,
+    render_boot_with_swarm_css, render_globe, short_hash,
 };
 
 type Sizes = BTreeMap<&'static str, usize>;
@@ -129,15 +129,17 @@ fn sizes(ui: &Path, dist: &Path) -> Result<BundleMetrics> {
     ] {
         lazy_js.insert(name, compress_gzip(bytes).len());
     }
+    let swarm_css_v = asset(&mut lazy_swarm, "monarr_swarm.css")?;
     let swarm_js_v = asset(&mut lazy_swarm, "monarr_swarm.js")?;
     let swarm_wasm_v = asset(&mut lazy_swarm, "monarr_swarm_bg.wasm")?;
-    let rendered = render_boot_with_swarm(
+    let rendered = render_boot_with_swarm_css(
         &boot,
         &js,
         &short_hash(&player),
         &short_hash(&reader),
         &short_hash(&backlog),
         &short_hash(&workflows),
+        &swarm_css_v,
         &swarm_js_v,
         &swarm_wasm_v,
         &wasm,
@@ -817,6 +819,7 @@ mod tests {
         .unwrap();
         fs::write(dist.join("monarr_globe.js"), "export function g(){}").unwrap();
         fs::write(dist.join("monarr_globe_bg.wasm"), b"\0asm\x01\0\0\0g").unwrap();
+        fs::write(dist.join("monarr_swarm.css"), ".swarm-shell{gap:1rem}").unwrap();
         fs::write(
             dist.join("monarr_swarm.js"),
             "export function mount_swarm(){} export function unmount_swarm(){}",
@@ -841,7 +844,7 @@ mod tests {
              else if('workflow'in e)await import('/assets/monarr-workflows.js?v=__WORKFLOWS_V__');\
              else await import('/assets/monarr-backlog.js?v=__BACKLOG_V__');\
              },!0);\
-             window.monarrLoadSwarm=async s=>{const m=await import('/assets/monarr-swarm.js?v=__SWARM_JS_V__');await m.default({module_or_path:'/assets/monarr-swarm.wasm?v=__SWARM_WASM_V__'});m.mount_swarm(s);};\
+             window.monarrLoadSwarm=async s=>{const c='/assets/monarr-swarm.css?v=__SWARM_CSS_V__';void c;const m=await import('/assets/monarr-swarm.js?v=__SWARM_JS_V__');await m.default({module_or_path:'/assets/monarr-swarm.wasm?v=__SWARM_WASM_V__'});m.mount_swarm(s);};\
              i('/assets/monarr-ui.wasm?v=__WASM_V__');",
         )
         .unwrap();
@@ -875,13 +878,14 @@ mod tests {
         assert_eq!(metrics.lazy_js.len(), 4);
 
         let dist = ui.join("dist");
-        let expected_boot = render_boot_with_swarm(
+        let expected_boot = render_boot_with_swarm_css(
             &fs::read_to_string(dist.join("monarr_boot.js")).unwrap(),
             &short_hash(&fs::read(dist.join("monarr_ui.js")).unwrap()),
             &short_hash(&fs::read(ui.join("player.js")).unwrap()),
             &short_hash(&fs::read(ui.join("reader.js")).unwrap()),
             &short_hash(&fs::read(ui.join("backlog.js")).unwrap()),
             &short_hash(&fs::read(ui.join("workflows.js")).unwrap()),
+            &short_hash(&fs::read(dist.join("monarr_swarm.css")).unwrap()),
             &short_hash(&fs::read(dist.join("monarr_swarm.js")).unwrap()),
             &short_hash(&fs::read(dist.join("monarr_swarm_bg.wasm")).unwrap()),
             &short_hash(&fs::read(dist.join("monarr_ui_bg.wasm")).unwrap()),
@@ -1134,11 +1138,15 @@ mod tests {
         assert!(err.to_string().contains("Swarm_Root_SK"), "{err}");
         assert!(ensure_swarm_module_lazy("import '/assets/monarr-swarm.js?v=1';").is_err());
         assert!(ensure_swarm_module_lazy(
-            "window.monarrLoadSwarm=async s=>{const m=await import('/assets/monarr-swarm.js?v=1');await m.default({module_or_path:'/assets/monarr-swarm.wasm?v=2'});};"
+            "const l='/assets/monarr-swarm.css?v=0';window.monarrLoadSwarm=async s=>{const m=await import('/assets/monarr-swarm.js?v=1');await m.default({module_or_path:'/assets/monarr-swarm.wasm?v=2'});};"
+        )
+        .is_err());
+        assert!(ensure_swarm_module_lazy(
+            "window.monarrLoadSwarm=async s=>{const c='/assets/monarr-swarm.css?v=0';const m=await import('/assets/monarr-swarm.js?v=1');await m.default({module_or_path:'/assets/monarr-swarm.wasm?v=2'});};"
         )
         .is_ok());
         assert!(ensure_swarm_module_lazy(
-            "window.monarrLoadSwarm=(async s=>{const m=await import('/assets/monarr-swarm.js?v=1');await m.default({module_or_path:'/assets/monarr-swarm.wasm?v=2'});})();"
+            "window.monarrLoadSwarm=(async s=>{const c='/assets/monarr-swarm.css?v=0';const m=await import('/assets/monarr-swarm.js?v=1');await m.default({module_or_path:'/assets/monarr-swarm.wasm?v=2'});})();"
         )
         .is_err());
         let _ = fs::remove_dir_all(&ui);

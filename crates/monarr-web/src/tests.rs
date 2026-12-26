@@ -17957,15 +17957,16 @@ async fn p17b_served_boot_asset_matches_ui_bundle_and_fits_1mib_budget() {
         .read_to_string(&mut served_boot)
         .expect("gunzip served /assets/monarr-boot.js");
 
-    // 3. Exact byte parity with ui_bundle::render_boot_with_swarm and zero unresolved __*_V__ tokens.
+    // 3. Exact byte parity with ui_bundle::render_boot_with_swarm_css and zero unresolved __*_V__ tokens.
     let raw_boot = include_str!("ui/dist/monarr_boot.js");
-    let expected_boot = p17b_ui_bundle::render_boot_with_swarm(
+    let expected_boot = p17b_ui_bundle::render_boot_with_swarm_css(
         raw_boot,
         assets::MONARR_UI_JS_ETAG.trim_matches('"'),
         assets::PLAYER_JS_ETAG.trim_matches('"'),
         assets::READER_JS_ETAG.trim_matches('"'),
         assets::BACKLOG_JS_ETAG.trim_matches('"'),
         assets::WORKFLOWS_JS_ETAG.trim_matches('"'),
+        assets::MONARR_SWARM_CSS_ETAG.trim_matches('"'),
         assets::MONARR_SWARM_JS_ETAG.trim_matches('"'),
         assets::MONARR_SWARM_WASM_ETAG.trim_matches('"'),
         assets::MONARR_UI_WASM_ETAG.trim_matches('"'),
@@ -17985,6 +17986,7 @@ async fn p17b_served_boot_asset_matches_ui_bundle_and_fits_1mib_budget() {
         "__READER_V__",
         "__BACKLOG_V__",
         "__WORKFLOWS_V__",
+        "__SWARM_CSS_V__",
         "__SWARM_JS_V__",
         "__SWARM_WASM_V__",
         "__WASM_V__",

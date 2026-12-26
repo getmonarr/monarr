@@ -633,6 +633,16 @@ pub struct CreateRequestInput {
     pub amount_mbp: i64,
 }
 
+/// Atomic authority snapshot verified inside `submit_fill`'s `BEGIN IMMEDIATE` transaction
+/// before mutating `swarm_requests` (eliminates TOCTOU against concurrent cryo/revocation/subnet updates).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FillAuthorityGuard {
+    pub expected_member_id: String,
+    pub expected_lease_id: String,
+    pub expected_cert_json: String,
+    pub expected_subnet_json: String,
+}
+
 /// Input parameters for submitting a request fulfillment after local `monarr-probe` inspection.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SubmitFillInput {
@@ -644,6 +654,8 @@ pub struct SubmitFillInput {
     pub probe_json: Value,
     pub total_bytes: u64,
     pub file_names: Vec<String>,
+    #[serde(default)]
+    pub authority_guard: Option<FillAuthorityGuard>,
 }
 
 /// Input parameters for opening a dispute against a `pending_hold` fulfillment.
@@ -1060,11 +1072,61 @@ impl SwarmRequestService {
         )?;
         let req_id = input.request_id.clone();
 
+        if let Some(guard) = input.authority_guard.as_ref() {
+            if guard.expected_member_id != input.fulfiller_id {
+                return Err(MonarrError::Policy(
+                    "fill authority member_id mismatch".into(),
+                ));
+            }
+        }
+
         self.swarm_db
             .call_conn(move |conn| {
                 let tx = conn
                     .transaction_with_behavior(TransactionBehavior::Immediate)
                     .map_err(|e| MonarrError::Database(format!("req fill begin: {e}")))?;
+                if let Some(guard) = input.authority_guard.as_ref() {
+                    let authorized: bool = tx
+                        .query_row(
+                            "SELECT EXISTS(
+                                SELECT 1
+                                FROM swarm_controls c
+                                JOIN swarm_identity i ON i.singleton = c.singleton
+                                JOIN swarm_standing_leases l ON l.member_id = i.member_id
+                                WHERE c.singleton = 1
+                                  AND c.cryo = 0
+                                  AND c.member_cert_json = ?2
+                                  AND c.subnet_json = ?3
+                                  AND i.member_id = ?1
+                                  AND l.lease_id = ?4
+                                  AND l.member_id = ?1
+                                  AND l.revoked_at IS NULL
+                                  AND l.standing = 'ACTIVE'
+                                  AND unixepoch(l.expires_at) > ?5
+                                  AND unixepoch(l.issued_at) <= ?5
+                                  AND NOT EXISTS(
+                                      SELECT 1 FROM swarm_revocation_deltas d
+                                      WHERE d.target_id IN (i.member_id, i.cluster_supernode_id, l.lease_id)
+                                  )
+                            )",
+                            params![
+                                guard.expected_member_id,
+                                guard.expected_cert_json,
+                                guard.expected_subnet_json,
+                                guard.expected_lease_id,
+                                now_secs,
+                            ],
+                            |r| r.get(0),
+                        )
+                        .map_err(|e| {
+                            MonarrError::Database(format!("req fill authority check: {e}"))
+                        })?;
+                    if !authorized {
+                        return Err(MonarrError::Policy(
+                            "fill authority changed or revoked before commit".into(),
+                        ));
+                    }
+                }
                 let mut row = load_request_row(&tx, &req_id)?;
                 let check = row.quality_contract.verify_probe(
                     &input.probe_json,
@@ -2521,6 +2583,7 @@ mod tests {
                     probe_json: bad_probe,
                     total_bytes: 50_000_000_000,
                     file_names: vec!["movie.mkv".to_string()],
+                    authority_guard: None,
                 },
                 t0 + 5,
             )
@@ -2538,6 +2601,7 @@ mod tests {
                     probe_json: sample_probe_2160p_dv(),
                     total_bytes: 50_000_000_000,
                     file_names: vec!["movie.mkv".to_string()],
+                    authority_guard: None,
                 },
                 t0 + 10,
             )
@@ -2652,6 +2716,7 @@ mod tests {
                 probe_json: sample_probe_2160p_dv(),
                 total_bytes: 1_000_000,
                 file_names: vec!["ok.mkv".to_string()],
+                authority_guard: None,
             },
             t0 + 10,
         )
@@ -2785,6 +2850,7 @@ mod tests {
                 probe_json: sample_probe_2160p_dv(),
                 total_bytes: 1_000_000,
                 file_names: vec!["movie.mkv".into()],
+                authority_guard: None,
             },
             created + 1,
         )
@@ -2865,6 +2931,7 @@ mod tests {
                 probe_json: sample_probe_2160p_dv(),
                 total_bytes: 1_000_000,
                 file_names: vec!["movie.mkv".to_string()],
+                authority_guard: None,
             },
             t0 + 5,
         )
@@ -2925,6 +2992,7 @@ mod tests {
                 probe_json: sample_probe_2160p_dv(),
                 total_bytes: 1_000_000,
                 file_names: vec!["movie.mkv".to_string()],
+                authority_guard: None,
             },
             t0 + 20,
         )
@@ -3018,6 +3086,168 @@ mod tests {
         );
         assert_eq!(svc.ledger_residual_mbp().await.unwrap(), 0);
         assert_db_invariants(dir.path(), &db);
+    }
+
+    #[tokio::test]
+    async fn submit_fill_authority_guard_blocks_cryo_revocation_and_subnet_toctou() {
+        let (_dir, db) = open_test_db();
+        let svc = SwarmRequestService::new(db.clone());
+        let t0 = 1_750_000_000_i64;
+        mint_bp(&db, "reqr", 5_000, "init").await;
+        svc.create_request(
+            CreateRequestInput {
+                request_id: "req-toctou".to_string(),
+                requester_id: "reqr".to_string(),
+                requester_subtree: "st_a".to_string(),
+                requester_subnet: SubnetPrefix::v4(8, 8, 8),
+                requester_is_vanguard: false,
+                media_kind: "movie".to_string(),
+                imdb_id: None,
+                tmdb_id: None,
+                tvdb_id: None,
+                season: None,
+                episode: None,
+                title: "TOCTOU Guard".to_string(),
+                peer_notes: None,
+                quality_contract: QualityContract::default(),
+                amount_mbp: 1_000 * MBP_PER_BP,
+            },
+            t0,
+        )
+        .await
+        .unwrap();
+
+        let issued_rfc = secs_to_rfc3339(t0 - 60).unwrap();
+        let expires_rfc = secs_to_rfc3339(t0 + 3600).unwrap();
+        let cert_json = "{\"cert\":\"v1\"}".to_string();
+        let subnet_json = "{\"V4\":[8,8,8]}".to_string();
+        let lease_id = "lease-1".to_string();
+        db.call_conn({
+            let issued_rfc = issued_rfc.clone();
+            let cert_json = cert_json.clone();
+            let subnet_json = subnet_json.clone();
+            let lease_id = lease_id.clone();
+            move |c| {
+                c.execute(
+                    "INSERT INTO swarm_identity(singleton,swarm_id,member_id,node_pubkey_b64,role,sponsor_cert_id,tree_depth,cluster_supernode_id,min_protocol_version,updated_at) \
+                     VALUES(1,'swarm','filler','pk','member','parent',1,'cluster','1.0.0',?1)",
+                    [&issued_rfc],
+                ).unwrap();
+                c.execute(
+                    "UPDATE swarm_controls SET cryo=0, member_cert_json=?1, subnet_json=?2 WHERE singleton=1",
+                    params![cert_json, subnet_json],
+                ).unwrap();
+                c.execute(
+                    "INSERT INTO swarm_standing_leases(lease_id,member_id,standing,capabilities_json,witness_sigs_json,raw_token,issued_at,expires_at) \
+                     VALUES(?1,'filler','ACTIVE','{}','[]','hash',?2,?3)",
+                    params![lease_id, issued_rfc, expires_rfc],
+                ).unwrap();
+                Ok(())
+            }
+        })
+        .await
+        .unwrap();
+
+        let guard = FillAuthorityGuard {
+            expected_member_id: "filler".to_string(),
+            expected_lease_id: lease_id.clone(),
+            expected_cert_json: cert_json,
+            expected_subnet_json: subnet_json,
+        };
+        let mk_input = || SubmitFillInput {
+            request_id: "req-toctou".to_string(),
+            fulfiller_id: "filler".to_string(),
+            fulfiller_subtree: "cluster".to_string(),
+            fulfiller_subnet: SubnetPrefix::v4(8, 8, 8),
+            info_hash_v1: "e".repeat(40),
+            probe_json: sample_probe_2160p_dv(),
+            total_bytes: 1_000_000,
+            file_names: vec!["ok.mkv".to_string()],
+            authority_guard: Some(guard.clone()),
+        };
+
+        // 1. Cryo flip blocks fill with zero mutation.
+        db.call_conn(|c| {
+            c.execute("UPDATE swarm_controls SET cryo=1 WHERE singleton=1", [])
+                .unwrap();
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert!(svc.submit_fill(mk_input(), t0 + 1).await.is_err());
+        assert_eq!(
+            svc.get_request("req-toctou").await.unwrap().unwrap().status,
+            "open"
+        );
+        db.call_conn(|c| {
+            c.execute("UPDATE swarm_controls SET cryo=0 WHERE singleton=1", [])
+                .unwrap();
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        // 2. Subnet drift blocks fill with zero mutation.
+        db.call_conn(|c| {
+            c.execute(
+                "UPDATE swarm_controls SET subnet_json='{\"V4\":[1,1,1]}' WHERE singleton=1",
+                [],
+            )
+            .unwrap();
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert!(svc.submit_fill(mk_input(), t0 + 2).await.is_err());
+        assert_eq!(
+            svc.get_request("req-toctou").await.unwrap().unwrap().status,
+            "open"
+        );
+        db.call_conn(|c| {
+            c.execute(
+                "UPDATE swarm_controls SET subnet_json='{\"V4\":[8,8,8]}' WHERE singleton=1",
+                [],
+            )
+            .unwrap();
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        // 3. Lease revocation blocks fill with zero mutation.
+        db.call_conn({
+            let lid = lease_id.clone();
+            let rev = issued_rfc.clone();
+            move |c| {
+                c.execute(
+                    "UPDATE swarm_standing_leases SET revoked_at=?2 WHERE lease_id=?1",
+                    params![lid, rev],
+                )
+                .unwrap();
+                Ok(())
+            }
+        })
+        .await
+        .unwrap();
+        assert!(svc.submit_fill(mk_input(), t0 + 3).await.is_err());
+        assert_eq!(
+            svc.get_request("req-toctou").await.unwrap().unwrap().status,
+            "open"
+        );
+
+        // 4. Restored matching authority allows commit cleanly.
+        db.call_conn(move |c| {
+            c.execute(
+                "UPDATE swarm_standing_leases SET revoked_at=NULL WHERE lease_id=?1",
+                params![lease_id],
+            )
+            .unwrap();
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let filled = svc.submit_fill(mk_input(), t0 + 4).await.unwrap();
+        assert_eq!(filled.status, "pending_hold");
     }
 
     #[test]

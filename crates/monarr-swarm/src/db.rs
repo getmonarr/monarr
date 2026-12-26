@@ -24,7 +24,7 @@ use tokio::sync::{mpsc, oneshot};
 use tracing::{info, warn};
 
 /// Current `PRAGMA user_version` for `swarm.db`.
-pub const SWARM_DB_SCHEMA_VERSION: i64 = 2;
+pub const SWARM_DB_SCHEMA_VERSION: i64 = 3;
 /// Current `PRAGMA user_version` for `swarm_catalog.db`.
 pub const SWARM_CATALOG_SCHEMA_VERSION: i64 = 1;
 
@@ -904,6 +904,24 @@ pub(crate) fn migrate_swarm_db(
         )
         .map_err(|e| MonarrError::Database(format!("swarm.db v2 migration failed: {e}")))?;
         conn.execute("INSERT INTO swarm_schema_migrations VALUES(2, ?1)", [&now])
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+    }
+    if from_version < 3 && target_version >= 3 {
+        conn.execute_batch(
+            "
+            ALTER TABLE swarm_member_state ADD COLUMN pending_voucher_nullifier TEXT;
+            ALTER TABLE swarm_member_state ADD COLUMN pending_voucher_prev_claimed_at TEXT;
+            ALTER TABLE swarm_member_state ADD COLUMN hosted_seat_id TEXT;
+            ALTER TABLE swarm_staged_torrents ADD COLUMN state TEXT NOT NULL DEFAULT 'paused';
+            ALTER TABLE swarm_staged_torrents ADD COLUMN downloaded_bytes INTEGER NOT NULL DEFAULT 0;
+            ALTER TABLE swarm_staged_torrents ADD COLUMN uploaded_bytes INTEGER NOT NULL DEFAULT 0;
+            ALTER TABLE swarm_staged_torrents ADD COLUMN verified_pieces INTEGER NOT NULL DEFAULT 0;
+            ALTER TABLE swarm_staged_torrents ADD COLUMN total_pieces INTEGER NOT NULL DEFAULT 0;
+            ALTER TABLE swarm_staged_torrents ADD COLUMN peer_count INTEGER NOT NULL DEFAULT 0;
+            ALTER TABLE swarm_staged_torrents ADD COLUMN last_error TEXT;",
+        )
+        .map_err(|e| MonarrError::Database(format!("swarm.db v3 migration failed: {e}")))?;
+        conn.execute("INSERT INTO swarm_schema_migrations VALUES(3, ?1)", [&now])
             .map_err(|e| MonarrError::Database(e.to_string()))?;
     }
     Ok(())

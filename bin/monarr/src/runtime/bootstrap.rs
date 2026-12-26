@@ -807,6 +807,26 @@ impl MonarrRuntime {
             }
             swarm_mod
         };
+        #[cfg(feature = "swarm")]
+        let swarm_adapter = {
+            let open_now = swarm.backend_if_open().await.is_some();
+            let adapter = Arc::new(swarm_bridge::SwarmCatalogRuntimeAdapter::new(
+                Arc::clone(&swarm),
+                open_now,
+            ));
+            if open_now {
+                adapter.refresh_status().await;
+            }
+            #[cfg(feature = "indexers")]
+            indexers
+                .set_swarm_catalog_provider(Some(
+                    Arc::clone(&adapter) as Arc<dyn monarr_indexers::swarm::SwarmCatalogProvider>
+                ))
+                .await;
+            #[cfg(not(any(feature = "indexers", feature = "web")))]
+            let _ = &adapter;
+            adapter
+        };
 
         let hmac_secret = db.ensure_vault_sealed_artwork_hmac_secret(&vault).await?;
         let art_max_mb = cfg
@@ -2082,6 +2102,9 @@ impl MonarrRuntime {
             )
             .with_livetv_router(livetv_router)
             .with_listener(web_listener);
+            #[cfg(feature = "swarm")]
+            let web_mod = web_mod.with_swarm_torznab_provider(Some(Arc::clone(&swarm_adapter)
+                as Arc<dyn monarr_web::prowlarr_routes::parity_ext::SwarmTorznabProvider>));
             registry
                 .register_with_policy(
                     Arc::new(web_mod),
@@ -2145,6 +2168,17 @@ impl MonarrRuntime {
                 // Background Swarm Globe snapshot warmer & privacy-preserving flow history collector (zero IPs stored).
                 // Note: initial WAN home detection is already spawned as tracked task `globe_wan_detect`.
                 runtime.spawn_globe_collector_task(local_secrets, &mut core_tasks);
+                #[cfg(feature = "swarm")]
+                if !local_secrets {
+                    let handle = swarm_bridge::spawn_auto_ingest_listener(
+                        Arc::clone(&runtime.swarm),
+                        runtime.db.clone(),
+                        runtime.vault.clone(),
+                        runtime.events.clone(),
+                        runtime.core_cancel.child_token(),
+                    );
+                    core_tasks.push(("swarm_auto_ingest", handle));
+                }
             }
         }
 

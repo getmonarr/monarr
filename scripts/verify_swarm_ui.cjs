@@ -39,6 +39,7 @@ function buildAssets() {
   const globeJsRaw = readDist('globe.min.js').toString('utf8');
   const geoJs = readDist('monarr_globe.js');
   const geoWasm = readDist('monarr_globe_bg.wasm');
+  const swarmCss = readDist('monarr_swarm.css');
   const swarmJs = readDist('monarr_swarm.js');
   const swarmWasm = readDist('monarr_swarm_bg.wasm');
   const player = readUi('player.js');
@@ -63,6 +64,7 @@ function buildAssets() {
       .replaceAll('__READER_V__', shortHash(reader))
       .replaceAll('__BACKLOG_V__', shortHash(backlog))
       .replaceAll('__WORKFLOWS_V__', shortHash(workflows))
+      .replaceAll('__SWARM_CSS_V__', shortHash(swarmCss))
       .replaceAll('__SWARM_JS_V__', shortHash(swarmJs))
       .replaceAll('__SWARM_WASM_V__', shortHash(swarmWasm))
       .replaceAll('__WASM_V__', shortHash(uiWasm)),
@@ -87,6 +89,7 @@ function buildAssets() {
     ['/assets/globe.js', { body: globeJs, ct: 'application/javascript; charset=utf-8' }],
     ['/assets/monarr-globe.js', { body: geoJs, ct: 'application/javascript; charset=utf-8' }],
     ['/assets/monarr-globe.wasm', { body: geoWasm, ct: 'application/wasm' }],
+    ['/assets/monarr-swarm.css', { body: swarmCss, ct: 'text/css; charset=utf-8' }],
     ['/assets/monarr-swarm.js', { body: swarmJs, ct: 'application/javascript; charset=utf-8' }],
     ['/assets/monarr-swarm.wasm', { body: swarmWasm, ct: 'application/wasm' }],
     ['/assets/monarr-player.js', { body: player, ct: 'application/javascript; charset=utf-8' }],
@@ -257,6 +260,7 @@ function startServer(assets, state) {
         compiled: true,
         enabled: true,
         opened: true,
+        peer_transport_available: false,
         urgent_count: state.urgentCount,
         standing_state: state.urgentCount > 0 ? 2 : 0,
         standing_label: state.urgentCount > 0 ? 'Urgent Action Required' : 'Good Standing',
@@ -285,6 +289,7 @@ function startServer(assets, state) {
         activation_proof_claimed: true,
         self_retract_count_90d: 0,
         cryo_active: false,
+        pending_voucher_nullifier: 'nullifier_demo_0123456789',
         obligations: [
           {
             info_hash_v1: 'a'.repeat(40),
@@ -533,20 +538,31 @@ async function main() {
     await page.waitForSelector('.swarm-shell');
     await page.waitForSelector('.swarm-clock');
     assert.ok(
-      state.swarmAssetRequests.some(u => u.includes('monarr-swarm.js')) &&
+      state.swarmAssetRequests.some(u => u.includes('monarr-swarm.css')) &&
+        state.swarmAssetRequests.some(u => u.includes('monarr-swarm.js')) &&
         state.swarmAssetRequests.some(u => u.includes('monarr-swarm.wasm')),
-      'lazy swarm assets must load on /pipeline/swarm',
+      'lazy swarm assets (css/js/wasm) must load on /pipeline/swarm',
     );
     await checkForbiddenText(page);
     await checkNoCsp(page);
 
-    // Standing screenshot + Voucher input clears after preview
+    // Standing screenshot + honest P2P status + Voucher input clears + Reconcile dry-run preview
+    const standingTxt = await page.locator('.swarm-shell').innerText();
+    assert.ok(
+      standingTxt.includes('Local Staging Only (P2P Offline)'),
+      'standing panel must honestly display offline P2P transport status',
+    );
     await setPrefs(page, 'dark', 'comfortable', false);
     await page.screenshot({ path: path.join(SHOT_DIR, 'swarm_desktop_dark_standing.png'), fullPage: true });
     await page.locator('input[type="password"]').fill('svch1.test-voucher-value');
     await page.getByRole('button', { name: 'Preview Voucher' }).click();
     await page.waitForSelector('.swarm-confirm');
     assert.equal(await page.locator('input[type="password"]').inputValue(), '', 'voucher input must clear after preview');
+    await page.getByRole('button', { name: 'Cancel' }).click();
+    await page.getByRole('button', { name: 'Reconcile Pending Voucher' }).click();
+    await page.waitForSelector('.swarm-confirm');
+    const recTxt = await page.locator('.swarm-confirm').innerText();
+    assert.ok(recTxt.includes('vouchers/reconcile'), 'reconcile button must trigger 2-phase voucher reconcile preview');
     await page.getByRole('button', { name: 'Cancel' }).click();
 
     // Cluster Tree panel (light theme screenshot) + 2-phase confirm

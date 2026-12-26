@@ -23,6 +23,7 @@
 //!   directory descriptors to detach shared inodes before a piece rewrite.
 
 use crate::db::{ensure_dir_0700, set_permissions_mode, SwarmCatalogDb, SwarmDb};
+use crate::peer_transport::SwarmPeerTransport;
 use async_trait::async_trait;
 use chrono::Utc;
 use monarr_bt::config::{BtNativeConfig, PrivateTrackerMode};
@@ -37,6 +38,7 @@ use rusqlite::params;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
 
 /// Canonical URI scheme reserved exclusively for Monarr Mycelium manifests.
 pub const SWARM_MANIFEST_SCHEME: &str = "monarr-swarm+https://";
@@ -444,6 +446,7 @@ pub struct MonarrSwarmBackend {
     bt_cfg: BtNativeConfig,
     swarm_db: SwarmDb,
     catalog_db: SwarmCatalogDb,
+    live_transport: RwLock<Option<Arc<SwarmPeerTransport>>>,
 }
 
 impl MonarrSwarmBackend {
@@ -460,7 +463,30 @@ impl MonarrSwarmBackend {
             bt_cfg,
             swarm_db,
             catalog_db,
+            live_transport: RwLock::new(None),
         })
+    }
+
+    /// Attach a live authenticated [`SwarmPeerTransport`] (`SwarmNoise` over TCP).
+    pub async fn attach_live_transport(&self, transport: Arc<SwarmPeerTransport>) {
+        if let Ok(mut guard) = self.live_transport.write() {
+            *guard = Some(transport);
+        }
+    }
+
+    /// Returns `true` only when a live authenticated [`SwarmPeerTransport`] is attached.
+    pub fn has_live_transport(&self) -> bool {
+        self.live_transport
+            .read()
+            .ok()
+            .is_some_and(|guard| guard.is_some())
+    }
+
+    fn current_transport(&self) -> Option<Arc<SwarmPeerTransport>> {
+        self.live_transport
+            .read()
+            .ok()
+            .and_then(|guard| guard.clone())
     }
 
     pub fn paths(&self) -> &SwarmPaths {
@@ -482,34 +508,77 @@ impl MonarrSwarmBackend {
     // No user-provided names, labels, paths, credentials or URIs enter the queue.
     async fn staged(&self, hash: Option<String>) -> Result<Vec<TransferInfo>> {
         let seeds = self.paths.seeds_dir();
+        let live = self.has_live_transport();
         self.swarm_db
             .call_conn(move |conn| {
                 let mut stmt = conn
                     .prepare(
-                        "SELECT info_hash_v1, info_hash_v2, total_bytes, added_at
-                 FROM swarm_staged_torrents WHERE ?1 IS NULL OR info_hash_v1=?1
-                 ORDER BY added_at, info_hash_v1",
+                        "SELECT info_hash_v1, info_hash_v2, total_bytes, added_at,
+                                state, downloaded_bytes, uploaded_bytes,
+                                verified_pieces, total_pieces, peer_count, last_error
+                         FROM swarm_staged_torrents WHERE ?1 IS NULL OR info_hash_v1=?1
+                         ORDER BY added_at, info_hash_v1",
                     )
                     .map_err(stage_db_error)?;
                 let rows = stmt
                     .query_map([hash], |row| {
                         let hash: String = row.get(0)?;
+                        let total_bytes: u64 = row.get(2)?;
                         let ts: i64 = row.get(3)?;
+                        let raw_state: String = row.get(4)?;
+                        let downloaded_bytes: u64 = row.get::<_, i64>(5)?.max(0) as u64;
+                        let uploaded_bytes: u64 = row.get::<_, i64>(6)?.max(0) as u64;
+                        let verified_pieces: i64 = row.get(7)?;
+                        let total_pieces: i64 = row.get(8)?;
+                        let peer_count: i64 = row.get(9)?;
+                        let last_error: Option<String> = row.get(10)?;
                         let added_at = chrono::DateTime::from_timestamp(ts, 0)
                             .ok_or(rusqlite::Error::IntegralValueOutOfRange(3, ts))?;
+                        let (state, client_state, error_message) = if live {
+                            let st = match raw_state.as_str() {
+                                "seeding" => TransferState::Seeding,
+                                "downloading" => TransferState::Downloading,
+                                _ => TransferState::Paused,
+                            };
+                            (st, Some(raw_state), last_error)
+                        } else {
+                            // Fail-closed: never report active or seeding without a live transport.
+                            (
+                                TransferState::Paused,
+                                Some("staged_transport_unavailable".into()),
+                                Some(NO_TRANSPORT.into()),
+                            )
+                        };
+                        let progress = if total_pieces > 0 {
+                            (verified_pieces.max(0) as f64 / total_pieces as f64).clamp(0.0, 1.0)
+                        } else if state == TransferState::Seeding {
+                            1.0
+                        } else {
+                            0.0
+                        };
+                        let ratio = if total_bytes > 0 {
+                            uploaded_bytes as f64 / total_bytes as f64
+                        } else {
+                            0.0
+                        };
                         Ok(TransferInfo {
                             id: hash.clone(),
                             name: format!("Staged private torrent {hash}"),
                             info_hash: hash,
                             info_hash_v2: Some(row.get(1)?),
-                            total_bytes: row.get(2)?,
+                            total_bytes,
+                            downloaded_bytes,
+                            uploaded_bytes,
+                            progress,
+                            ratio,
+                            num_seeds: (peer_count > 0).then_some(peer_count),
                             added_at,
                             save_path: seeds.clone(),
                             backend: TransferBackendKind::MonarrSwarm,
                             instance_id: "monarr_swarm".into(),
-                            state: TransferState::Paused,
-                            client_state: Some("staged_transport_unavailable".into()),
-                            error_message: Some(NO_TRANSPORT.into()),
+                            state,
+                            client_state,
+                            error_message,
                             is_private: true,
                             ..TransferInfo::default()
                         })
@@ -519,6 +588,50 @@ impl MonarrSwarmBackend {
                     .map_err(stage_db_error)
             })
             .await
+    }
+
+    async fn drive_download(&self, transport: &SwarmPeerTransport, info_hash: &str) -> Result<()> {
+        let torrent_path = self
+            .paths
+            .torrents_dir()
+            .join(format!("{info_hash}.torrent"));
+        let torrent_bytes =
+            tokio::fs::read(&torrent_path)
+                .await
+                .map_err(|e| MonarrError::Transfer {
+                    backend: "monarr_swarm".into(),
+                    message: format!("failed reading staged torrent: {e}"),
+                })?;
+        let peers = transport.peer_addrs().await;
+        if peers.is_empty() {
+            let ih = info_hash.to_string();
+            let _ = self
+                .swarm_db
+                .call_conn(move |conn| {
+                    conn.execute(
+                        "UPDATE swarm_staged_torrents SET state='downloading', last_error=?2 WHERE info_hash_v1=?1",
+                        params![ih, "awaiting reachable authenticated peer"],
+                    )
+                    .map_err(stage_db_error)?;
+                    Ok(())
+                })
+                .await;
+            return Ok(());
+        }
+        let mut last_err = None;
+        for addr in peers {
+            match transport
+                .download_torrent_from_peer(addr, info_hash, &torrent_bytes)
+                .await
+            {
+                Ok(_) => return Ok(()),
+                Err(e) => last_err = Some(e),
+            }
+        }
+        if let Some(err) = last_err {
+            return Err(err);
+        }
+        Ok(())
     }
 }
 
@@ -549,7 +662,8 @@ impl TransferBackend for MonarrSwarmBackend {
 
     async fn add_transfer(&self, req: AddTransferRequest) -> Result<TransferInfo> {
         let meta = validate_swarm_request(&req, &self.bt_cfg)?.ok_or_else(transport_unavailable)?;
-        if !req.paused {
+        let transport = self.current_transport();
+        if !req.paused && transport.is_none() {
             return Err(transport_unavailable());
         }
         let TransferSource::TorrentBytes(raw) = req.source else {
@@ -559,22 +673,45 @@ impl TransferBackend for MonarrSwarmBackend {
         let hash_v2 = meta
             .info_hash_v2_hex
             .ok_or_else(|| MonarrError::Policy("missing v2 info hash".into()))?;
+        let total_pieces = i64::try_from(meta.pieces_v1.len()).unwrap_or(0);
+        let initial_state = if req.paused { "paused" } else { "downloading" };
         let dir = self.paths.torrents_dir();
         let key = hash.clone();
-        self.swarm_db.call_conn(move |conn| {
-            let tx = conn.transaction().map_err(stage_db_error)?;
-            let inserted = tx.execute(
-                "INSERT INTO swarm_staged_torrents(info_hash_v1, info_hash_v2, total_bytes, added_at)
-                 SELECT ?1,?2,?3,?4 FROM swarm_controls WHERE singleton=1 AND cryo=0
-                 ON CONFLICT DO NOTHING",
-                params![key, hash_v2, meta.total_size, Utc::now().timestamp()],
-            ).map_err(stage_db_error)?;
-            if inserted != 1 {
-                return Err(MonarrError::Policy("staging paused or torrent already staged".into()));
+        self.swarm_db
+            .call_conn(move |conn| {
+                let tx = conn.transaction().map_err(stage_db_error)?;
+                let inserted = tx
+                    .execute(
+                        "INSERT INTO swarm_staged_torrents(
+                            info_hash_v1, info_hash_v2, total_bytes, added_at,
+                            state, total_pieces
+                         )
+                         SELECT ?1,?2,?3,?4,?5,?6 FROM swarm_controls WHERE singleton=1 AND cryo=0
+                         ON CONFLICT DO NOTHING",
+                        params![
+                            key,
+                            hash_v2,
+                            meta.total_size,
+                            Utc::now().timestamp(),
+                            initial_state,
+                            total_pieces,
+                        ],
+                    )
+                    .map_err(stage_db_error)?;
+                if inserted != 1 {
+                    return Err(MonarrError::Policy(
+                        "staging paused or torrent already staged".into(),
+                    ));
+                }
+                persist_torrent_0600(&dir, &key, &raw)?;
+                tx.commit().map_err(stage_db_error)
+            })
+            .await?;
+        if !req.paused {
+            if let Some(t) = transport {
+                self.drive_download(&t, &hash).await?;
             }
-            persist_torrent_0600(&dir, &key, &raw)?;
-            tx.commit().map_err(stage_db_error)
-        }).await?;
+        }
         self.get_transfer(&hash)
             .await?
             .ok_or_else(|| MonarrError::NotFound("staged torrent removed".into()))
@@ -602,8 +739,79 @@ impl TransferBackend for MonarrSwarmBackend {
     ) -> Result<()> {
         let key = info_hash.trim().to_ascii_lowercase();
         let found = match action {
-            TransferAction::Pause => self.get_transfer(&key).await?.is_some(),
-            TransferAction::Resume | TransferAction::Recheck => return Err(transport_unavailable()),
+            TransferAction::Pause => {
+                self.swarm_db
+                    .call_conn(move |conn| {
+                        conn.execute(
+                            "UPDATE swarm_staged_torrents SET state='paused' WHERE info_hash_v1=?1",
+                            [key],
+                        )
+                        .map(|n| n == 1)
+                        .map_err(stage_db_error)
+                    })
+                    .await?
+            }
+            TransferAction::Resume => {
+                let Some(transport) = self.current_transport() else {
+                    return Err(transport_unavailable());
+                };
+                let lookup = key.clone();
+                let counts: Option<(i64, i64)> = self
+                    .swarm_db
+                    .call_conn(move |conn| {
+                        let row = conn
+                            .query_row(
+                                "SELECT verified_pieces, total_pieces FROM swarm_staged_torrents WHERE info_hash_v1=?1",
+                                [lookup],
+                                |r| Ok((r.get(0)?, r.get(1)?)),
+                            );
+                        match row {
+                            Ok(v) => Ok(Some(v)),
+                            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+                            Err(e) => Err(stage_db_error(e)),
+                        }
+                    })
+                    .await?;
+                let Some((verified, total)) = counts else {
+                    return Err(MonarrError::NotFound(
+                        "staged swarm torrent not found".into(),
+                    ));
+                };
+                if total > 0 && verified >= total {
+                    let done_key = key.clone();
+                    self.swarm_db
+                        .call_conn(move |conn| {
+                            conn.execute(
+                                "UPDATE swarm_staged_torrents SET state='seeding', last_error=NULL WHERE info_hash_v1=?1",
+                                [done_key],
+                            )
+                            .map_err(stage_db_error)?;
+                            Ok(())
+                        })
+                        .await?;
+                } else {
+                    let dl_key = key.clone();
+                    self.swarm_db
+                        .call_conn(move |conn| {
+                            conn.execute(
+                                "UPDATE swarm_staged_torrents SET state='downloading', last_error=NULL WHERE info_hash_v1=?1",
+                                [dl_key],
+                            )
+                            .map_err(stage_db_error)?;
+                            Ok(())
+                        })
+                        .await?;
+                    self.drive_download(&transport, &key).await?;
+                }
+                true
+            }
+            TransferAction::Recheck => {
+                let Some(transport) = self.current_transport() else {
+                    return Err(transport_unavailable());
+                };
+                transport.recheck_torrent(&key).await?;
+                true
+            }
             TransferAction::Remove => {
                 if delete_policy != DeletePolicy::TorrentOnly {
                     return Err(MonarrError::Policy(
@@ -648,6 +856,7 @@ impl TransferBackend for MonarrSwarmBackend {
     }
 
     async fn client_version(&self) -> Option<ClientVersionInfo> {
+        let reachable = self.has_live_transport();
         Some(ClientVersionInfo {
             backend: TransferBackendKind::MonarrSwarm,
             instance_id: "monarr_swarm".to_string(),
@@ -656,8 +865,8 @@ impl TransferBackend for MonarrSwarmBackend {
             api_version: Some("swarm-v1".to_string()),
             engine_version: None,
             read_only: false,
-            reachable: false,
-            error: Some(NO_TRANSPORT.into()),
+            reachable,
+            error: (!reachable).then(|| NO_TRANSPORT.into()),
         })
     }
 }

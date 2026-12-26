@@ -380,6 +380,7 @@ async fn premigration_backup_snapshot_created_on_upgrade() {
     let tmp = TempDir::new().unwrap();
     let db_path = tmp.path().join("swarm.db");
 
+    // Step 1: seed v1 database with pre-existing row.
     {
         let v1 = SwarmDb::open_with_migration(&db_path, 1, crate::db::migrate_swarm_db).unwrap();
         assert!(v1
@@ -397,43 +398,103 @@ async fn premigration_backup_snapshot_created_on_upgrade() {
         v1.checkpoint_truncate().await.unwrap();
     }
 
-    let v2 = SwarmDb::open(&db_path).unwrap();
-    assert!(!v2
+    // Step 2: upgrade v1 -> v2 (creates 0600 pre-v2.bak) and seed a staged torrent row.
+    {
+        let v2 = SwarmDb::open_with_migration(&db_path, 2, crate::db::migrate_swarm_db).unwrap();
+        assert_eq!(v2.pragma_snapshot().await.unwrap().user_version, 2);
+        v2.call_conn(|conn| {
+            conn.execute(
+                "INSERT INTO swarm_staged_torrents(info_hash_v1, info_hash_v2, total_bytes, added_at) \
+                 VALUES(?1, ?2, 4096, 1767225600)",
+                rusqlite::params!["a".repeat(40), "b".repeat(64)],
+            )
+            .unwrap();
+            Ok(())
+        })
+        .await
+        .unwrap();
+        v2.checkpoint_truncate().await.unwrap();
+    }
+
+    let bak_v2 = tmp.path().join("swarm.db.pre-v2.bak");
+    assert!(bak_v2.exists(), "expected automatic swarm.db.pre-v2.bak");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&bak_v2).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "pre-v2 backup must be 0600");
+    }
+
+    // Step 3: upgrade v2 -> v3 (creates 0600 pre-v3.bak) and verify row preservation + new columns.
+    let v3 = SwarmDb::open(&db_path).unwrap();
+    assert!(!v3
         .claim_activation_proof_once("pre-upgrade-member".into())
         .await
         .unwrap());
-    let pragmas = v2.pragma_snapshot().await.unwrap();
-    assert_eq!(pragmas.user_version, 2);
-    assert_eq!(v2.integrity_check().await.unwrap(), "ok");
-    v2.call_conn(|conn| {
+    let pragmas = v3.pragma_snapshot().await.unwrap();
+    assert_eq!(pragmas.user_version, 3);
+    assert_eq!(v3.integrity_check().await.unwrap(), "ok");
+    v3.call_conn(|conn| {
         let prior: (i64, i64) = conn
             .query_row(
                 "SELECT retract_count, retracted_at FROM swarm_self_retracts
-             WHERE member_id='pre-upgrade-member' AND info_hash_v1 IS NULL",
+                 WHERE member_id='pre-upgrade-member' AND info_hash_v1 IS NULL",
                 [],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .unwrap();
         assert_eq!(prior, (2, 1_767_225_600));
+
+        let member_cols: (Option<String>, Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT pending_voucher_nullifier, pending_voucher_prev_claimed_at, hosted_seat_id \
+                 FROM swarm_member_state WHERE member_id='pre-upgrade-member'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(member_cols, (None, None, None));
+
+        let staged: (i64, String, i64, i64, i64, i64, i64, Option<String>) = conn
+            .query_row(
+                "SELECT total_bytes, state, downloaded_bytes, uploaded_bytes, verified_pieces, \
+                        total_pieces, peer_count, last_error \
+                 FROM swarm_staged_torrents WHERE info_hash_v1=?1",
+                rusqlite::params!["a".repeat(40)],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(staged, (4096, "paused".to_string(), 0, 0, 0, 0, 0, None));
         Ok(())
     })
     .await
     .unwrap();
 
-    let bak_path = tmp.path().join("swarm.db.pre-v2.bak");
-    assert!(bak_path.exists(), "expected automatic swarm.db.pre-v2.bak");
+    let bak_path = tmp.path().join("swarm.db.pre-v3.bak");
+    assert!(bak_path.exists(), "expected automatic swarm.db.pre-v3.bak");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let mode = fs::metadata(&bak_path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600, "backup must be 0600");
+        assert_eq!(mode, 0o600, "pre-v3 backup must be 0600");
     }
 
     let bak_conn = rusqlite::Connection::open(&bak_path).unwrap();
     let bak_ver: i64 = bak_conn
         .query_row("PRAGMA user_version;", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(bak_ver, 1);
+    assert_eq!(bak_ver, 2);
     let claimed: i64 = bak_conn
         .query_row(
             "SELECT activation_proof_claimed FROM swarm_member_state WHERE member_id = 'pre-upgrade-member'",
@@ -446,6 +507,12 @@ async fn premigration_backup_snapshot_created_on_upgrade() {
         .query_row("PRAGMA integrity_check;", [], |r| r.get(0))
         .unwrap();
     assert_eq!(bak_ok, "ok");
+
+    let bak_v2_conn = rusqlite::Connection::open(&bak_v2).unwrap();
+    let bak_v2_ver: i64 = bak_v2_conn
+        .query_row("PRAGMA user_version;", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(bak_v2_ver, 1);
     assert_no_shm_files(tmp.path());
 }
 

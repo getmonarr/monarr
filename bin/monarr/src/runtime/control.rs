@@ -8549,6 +8549,51 @@ impl ControlPlane for MonarrRuntime {
 }
 
 #[cfg(feature = "swarm")]
+fn append_tracker_domain_hint(input: &mut Value, raw_domain: Option<&str>) {
+    let Some(domain) = raw_domain.map(str::trim).filter(|s| !s.is_empty()) else {
+        return;
+    };
+    let Some(obj) = input.as_object_mut() else {
+        return;
+    };
+    let entry = obj
+        .entry("source_announce_urls")
+        .or_insert_with(|| json!([]));
+    if let Some(arr) = entry.as_array_mut() {
+        arr.push(json!(domain));
+    } else {
+        *entry = json!([domain]);
+    }
+}
+
+#[cfg(all(test, feature = "swarm"))]
+mod swarm_hint_tests {
+    use super::*;
+
+    #[test]
+    fn append_tracker_domain_hint_preserves_existing_urls_and_ignores_blank() {
+        let mut input = json!({"source_announce_urls": ["https://tracker.example/announce"]});
+        append_tracker_domain_hint(&mut input, Some("   "));
+        append_tracker_domain_hint(&mut input, Some(""));
+        append_tracker_domain_hint(&mut input, None);
+        assert_eq!(
+            input["source_announce_urls"],
+            json!(["https://tracker.example/announce"])
+        );
+
+        append_tracker_domain_hint(&mut input, Some("  hint.example  "));
+        assert_eq!(
+            input["source_announce_urls"],
+            json!(["https://tracker.example/announce", "hint.example"])
+        );
+
+        let mut empty = json!({});
+        append_tracker_domain_hint(&mut empty, Some("first.example"));
+        assert_eq!(empty["source_announce_urls"], json!(["first.example"]));
+    }
+}
+
+#[cfg(feature = "swarm")]
 impl MonarrRuntime {
     async fn cp_swarm_dispatch(
         &self,
@@ -8556,14 +8601,16 @@ impl MonarrRuntime {
         mut payload: Value,
         _actor: &str,
     ) -> Result<Value> {
-        let secret = if action == "voucher_redeem" {
-            match payload.get_mut("voucher").map(Value::take) {
-                Some(Value::String(raw)) => Some(SecretString::new(raw)),
-                _ => None,
-            }
-        } else {
-            None
+        let secret_field = match action {
+            "voucher_redeem" => Some("voucher"),
+            "billing_activate_seat" => Some("ticket"),
+            "billing_confirm_activation" => Some("proof"),
+            _ => None,
         };
+        let secret = secret_field.and_then(|field| match payload.get_mut(field).map(Value::take) {
+            Some(Value::String(raw)) => Some(SecretString::new(raw)),
+            _ => None,
+        });
         self.dispatch_mycelium(action, payload, secret.as_ref())
             .await
     }
@@ -8582,10 +8629,9 @@ impl MonarrRuntime {
             let file_id = payload["media_file_id"].as_str().map(str::to_owned);
             let mut inputs = self.db.ingest_preview_candidates(file_id).await?;
             // Supplemental tracker hints may only restrict the authoritative DB provenance.
+            let hint_domain = payload["source_tracker_domain"].as_str().map(str::to_owned);
             for input in &mut inputs {
-                if let Some(domain) = payload["source_tracker_domain"].as_str() {
-                    input["source_announce_urls"] = json!([domain]);
-                }
+                append_tracker_domain_hint(input, hint_domain.as_deref());
                 if payload["source_backend"]
                     .as_str()
                     .is_some_and(|s| input["source_backend"] != s)
@@ -8596,7 +8642,10 @@ impl MonarrRuntime {
             payload = json!({"dry_run":true,"candidates":inputs});
         }
         let slot = match action {
-            "voucher_redeem" => Some("swarm.billing_token"),
+            "voucher_redeem"
+            | "voucher_reconcile"
+            | "billing_activate_seat"
+            | "billing_confirm_activation" => Some("swarm.billing_token"),
             "invites" | "flag_submit" | "bounty_fill" | "retract" | "request_create" => {
                 Some("swarm.node_ed25519_pkcs8")
             }

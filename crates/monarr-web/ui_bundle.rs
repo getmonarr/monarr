@@ -96,6 +96,36 @@ pub fn render_boot_with_swarm(
     .replace("__SWARM_WASM_V__", swarm_wasm_v)
 }
 
+/// Render `monarr_boot.js` with cache-busting hashes including the lazy `monarr-swarm` WASM module and CSS.
+#[allow(dead_code, clippy::too_many_arguments)]
+pub fn render_boot_with_swarm_css(
+    boot_raw: &str,
+    wasm_js_v: &str,
+    player_v: &str,
+    reader_v: &str,
+    backlog_v: &str,
+    workflows_v: &str,
+    swarm_css_v: &str,
+    swarm_js_v: &str,
+    swarm_wasm_v: &str,
+    wasm_v: &str,
+) -> String {
+    render_boot_with_swarm(
+        boot_raw,
+        wasm_js_v,
+        player_v,
+        reader_v,
+        backlog_v,
+        workflows_v,
+        swarm_js_v,
+        swarm_wasm_v,
+        wasm_v,
+    )
+    .replace("__SWARM_CSS_V__", swarm_css_v)
+}
+
+#[allow(dead_code)]
+pub const ON_DEMAND_SWARM_CSS: &str = "/assets/monarr-swarm.css";
 #[allow(dead_code)]
 pub const ON_DEMAND_SWARM_JS: &str = "/assets/monarr-swarm.js";
 #[allow(dead_code)]
@@ -405,6 +435,7 @@ pub fn ensure_swarm_module_lazy(boot_js: &str) -> Result<(), String> {
         idx += 1;
     }
 
+    let mut css_count = 0usize;
     let mut js_count = 0usize;
     let mut wasm_count = 0usize;
     for (ti, tok) in toks.iter().enumerate() {
@@ -418,6 +449,18 @@ pub fn ensure_swarm_module_lazy(boot_js: &str) -> Result<(), String> {
             continue;
         };
         let literal = &boot_js[inner_start..inner_end];
+        if literal.contains(ON_DEMAND_SWARM_CSS) {
+            css_count += 1;
+            let inside_loader = loader_bodies
+                .iter()
+                .any(|&(b_start, b_end)| b_start < start && end <= b_end);
+            if !inside_loader {
+                return Err(
+                    "eager startup reference to '/assets/monarr-swarm.css' outside window.monarrLoadSwarm is forbidden"
+                        .to_string(),
+                );
+            }
+        }
         if literal.contains(ON_DEMAND_SWARM_JS) {
             js_count += 1;
             let preceded_by_dynamic_import = ti >= 2
@@ -454,9 +497,9 @@ pub fn ensure_swarm_module_lazy(boot_js: &str) -> Result<(), String> {
         }
     }
 
-    if js_count == 0 || wasm_count == 0 {
+    if css_count == 0 || js_count == 0 || wasm_count == 0 {
         return Err(
-            "missing lazy window.monarrLoadSwarm reference to '/assets/monarr-swarm.{js,wasm}'"
+            "missing lazy window.monarrLoadSwarm reference to '/assets/monarr-swarm.{css,js,wasm}'"
                 .to_string(),
         );
     }

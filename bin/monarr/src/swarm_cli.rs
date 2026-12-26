@@ -106,10 +106,15 @@ pub enum MyceliumCommands {
         #[command(subcommand)]
         sub: IngestCommands,
     },
-    /// Preview or redeem a voucher via stdin only (`--voucher-stdin`)
+    /// Preview or redeem/reconcile a voucher via stdin only (`--voucher-stdin`)
     Voucher {
         #[command(subcommand)]
         sub: VoucherCommands,
+    },
+    /// Activate or confirm a hosted billing seat via stdin only (`--ticket-stdin` / `--proof-stdin`)
+    Billing {
+        #[command(subcommand)]
+        sub: BillingCommands,
     },
     /// Check Mycelium database integrity, journal modes, and catalog cache use
     Doctor,
@@ -179,6 +184,31 @@ pub enum VoucherCommands {
         #[arg(long)]
         execute: bool,
     },
+    /// Reconcile an uncertain prior voucher redemption outcome
+    Reconcile {
+        #[arg(long)]
+        execute: bool,
+    },
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum BillingCommands {
+    /// Activate a hosted billing seat using a signed CohortLaunchTicket via stdin
+    ActivateSeat {
+        /// Read CohortLaunchTicket (`svch1.*`) strictly from stdin (never CLI args)
+        #[arg(long, required = true)]
+        ticket_stdin: bool,
+        #[arg(long)]
+        execute: bool,
+    },
+    /// Confirm activation of a hosted billing seat using an ActivationProofToken via stdin
+    ConfirmActivation {
+        /// Read ActivationProofToken (`svch1.*`) strictly from stdin (never CLI args)
+        #[arg(long, required = true)]
+        proof_stdin: bool,
+        #[arg(long)]
+        execute: bool,
+    },
 }
 
 /// Reject any CLI argument containing a raw `scap1.`, `svch1.`, or `cap1.` bearer token
@@ -190,7 +220,7 @@ pub fn reject_cli_arg_tokens(
         let low = arg.as_ref().to_string_lossy().to_ascii_lowercase();
         if low.contains("scap1.") || low.contains("svch1.") || low.contains("cap1.") {
             bail!(
-                "refusing raw bearer token in CLI arguments (ps leak prevention); pass --token-stdin or --voucher-stdin"
+                "refusing raw bearer token in CLI arguments (ps leak prevention); pass --token-stdin, --voucher-stdin, --ticket-stdin, or --proof-stdin"
             );
         }
     }
@@ -346,6 +376,18 @@ fn build_dispatch_request(action: &MyceliumCommands) -> (&'static str, Value) {
                 let body = json!({ "dry_run": !*execute });
                 ("voucher_redeem", body)
             }
+            VoucherCommands::Reconcile { execute } => {
+                ("voucher_reconcile", json!({ "dry_run": !*execute }))
+            }
+        },
+        MyceliumCommands::Billing { sub } => match sub {
+            BillingCommands::ActivateSeat { execute, .. } => {
+                ("billing_activate_seat", json!({ "dry_run": !*execute }))
+            }
+            BillingCommands::ConfirmActivation { execute, .. } => (
+                "billing_confirm_activation",
+                json!({ "dry_run": !*execute }),
+            ),
         },
         MyceliumCommands::Doctor => ("diagnostics", json!({})),
     }
@@ -361,6 +403,18 @@ pub async fn run_mycelium_cli(cfg: MonarrConfig, args: MyceliumArgs) -> Result<(
                 VoucherCommands::Redeem {
                     voucher_stdin: true,
                     ..
+                },
+        } => Some(read_secret_from_reader(std::io::stdin())?),
+        MyceliumCommands::Billing {
+            sub:
+                BillingCommands::ActivateSeat {
+                    ticket_stdin: true, ..
+                },
+        } => Some(read_secret_from_reader(std::io::stdin())?),
+        MyceliumCommands::Billing {
+            sub:
+                BillingCommands::ConfirmActivation {
+                    proof_stdin: true, ..
                 },
         } => Some(read_secret_from_reader(std::io::stdin())?),
         _ => None,
@@ -491,5 +545,52 @@ mod tests {
         let huge = vec![b'a'; 17000];
         assert!(read_secret_from_reader(huge.as_slice()).is_err());
         assert!(read_secret_from_reader("   \n".as_bytes()).is_err());
+
+        // New voucher reconcile + billing stdin commands default to dry_run=true.
+        for (argv, expected_act, expected_dry) in [
+            (
+                vec!["monarr", "myc", "voucher", "reconcile"],
+                "voucher_reconcile",
+                true,
+            ),
+            (
+                vec!["monarr", "myc", "voucher", "reconcile", "--execute"],
+                "voucher_reconcile",
+                false,
+            ),
+            (
+                vec![
+                    "monarr",
+                    "myc",
+                    "billing",
+                    "activate-seat",
+                    "--ticket-stdin",
+                ],
+                "billing_activate_seat",
+                true,
+            ),
+            (
+                vec![
+                    "monarr",
+                    "myc",
+                    "billing",
+                    "confirm-activation",
+                    "--proof-stdin",
+                    "--execute",
+                ],
+                "billing_confirm_activation",
+                false,
+            ),
+        ] {
+            let parsed = Wrapper::try_parse_from(argv).unwrap();
+            let TestCmd::Mycelium(args) = parsed.cmd;
+            let (act, body) = build_dispatch_request(&args.action);
+            assert_eq!(act, expected_act);
+            assert_eq!(body["dry_run"], expected_dry);
+        }
+        assert!(Wrapper::try_parse_from(["monarr", "myc", "billing", "activate-seat"]).is_err());
+        assert!(
+            Wrapper::try_parse_from(["monarr", "myc", "billing", "confirm-activation"]).is_err()
+        );
     }
 }

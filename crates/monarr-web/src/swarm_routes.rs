@@ -408,6 +408,12 @@ swarm_post_handler!(post_retract, "retract");
 swarm_post_handler!(post_ingest_policy, "ingest_policy_set");
 swarm_post_handler!(post_ingest_preview, "ingest_preview");
 swarm_post_handler!(post_vouchers_redeem, "voucher_redeem");
+swarm_post_handler!(post_vouchers_reconcile, "voucher_reconcile");
+swarm_post_handler!(post_billing_activate_seat, "billing_activate_seat");
+swarm_post_handler!(
+    post_billing_confirm_activation,
+    "billing_confirm_activation"
+);
 
 pub(crate) fn router(state: WebAppState) -> Router<WebAppState> {
     Router::new()
@@ -434,6 +440,18 @@ pub(crate) fn router(state: WebAppState) -> Router<WebAppState> {
         .route("/api/v1/swarm/cryo-freeze", post(post_cryo_freeze))
         .route("/api/v1/swarm/retract", post(post_retract))
         .route("/api/v1/swarm/vouchers/redeem", post(post_vouchers_redeem))
+        .route(
+            "/api/v1/swarm/vouchers/reconcile",
+            post(post_vouchers_reconcile),
+        )
+        .route(
+            "/api/v1/swarm/billing/activate-seat",
+            post(post_billing_activate_seat),
+        )
+        .route(
+            "/api/v1/swarm/billing/confirm-activation",
+            post(post_billing_confirm_activation),
+        )
         .route_layer(middleware::from_fn_with_state(
             state,
             swarm_admin_only_middleware,
@@ -719,6 +737,7 @@ mod tests {
         assert!(!String::from_utf8_lossy(&exec_bytes).contains("cap1."));
 
         let replay = app
+            .clone()
             .oneshot(
                 HttpRequest::builder()
                     .method("POST")
@@ -733,5 +752,68 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(replay.status(), StatusCode::CONFLICT);
+
+        // 4. New voucher reconcile + hosted billing activation routes enforce auth and 2-phase confirm.
+        for (uri, payload) in [
+            ("/api/v1/swarm/vouchers/reconcile", json!({"dry_run":true})),
+            (
+                "/api/v1/swarm/billing/activate-seat",
+                json!({"dry_run":true,"ticket":"svch1.secret"}),
+            ),
+            (
+                "/api/v1/swarm/billing/confirm-activation",
+                json!({"dry_run":true,"proof":"svch1.proof"}),
+            ),
+        ] {
+            let unauth = app
+                .clone()
+                .oneshot(
+                    HttpRequest::builder()
+                        .method("POST")
+                        .uri(uri)
+                        .header("Content-Type", "application/json")
+                        .body(Body::from(payload.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED, "{uri}");
+
+            let forbidden = app
+                .clone()
+                .oneshot(
+                    HttpRequest::builder()
+                        .method("POST")
+                        .uri(uri)
+                        .header("Cookie", "monarr_session=req-sess")
+                        .header("Content-Type", "application/json")
+                        .body(Body::from(payload.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(forbidden.status(), StatusCode::FORBIDDEN, "{uri}");
+
+            let prev = app
+                .clone()
+                .oneshot(
+                    HttpRequest::builder()
+                        .method("POST")
+                        .uri(uri)
+                        .header("Authorization", "Bearer admin-tok")
+                        .header("Content-Type", "application/json")
+                        .body(Body::from(payload.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(prev.status(), StatusCode::OK, "{uri}");
+            let bytes = axum::body::to_bytes(prev.into_body(), 64 * 1024)
+                .await
+                .unwrap();
+            let text = String::from_utf8_lossy(&bytes);
+            assert!(!text.contains("svch1."), "{uri}");
+            assert!(!text.contains("cap1."), "{uri}");
+        }
     }
 }

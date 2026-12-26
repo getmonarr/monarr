@@ -281,6 +281,9 @@ pub struct NotificationsEngine {
     vault: SecretVault,
     email_adapter: Option<Arc<dyn EmailDeliveryAdapter>>,
     dedup: Arc<StdMutex<LruCache<String, DateTime<Utc>>>>,
+    routed_swarm_alerts: Arc<StdMutex<LruCache<String, DateTime<Utc>>>>,
+    swarm_tactical_queue: Arc<StdMutex<Vec<SwarmQueuedItem>>>,
+    swarm_digest_queue: Arc<StdMutex<Vec<SwarmQueuedItem>>>,
     channel_guards: Arc<StdMutex<HashMap<String, (TokenBucket, CircuitBreaker)>>>,
     queue_tx: mpsc::Sender<OutboundNotification>,
     queue_rx: Arc<Mutex<Option<mpsc::Receiver<OutboundNotification>>>>,
@@ -298,6 +301,9 @@ impl NotificationsEngine {
             vault: SecretVault::ephemeral(),
             email_adapter: None,
             dedup: Arc::new(StdMutex::new(LruCache::new(MAX_DEDUP_KEYS))),
+            routed_swarm_alerts: Arc::new(StdMutex::new(LruCache::new(MAX_DEDUP_KEYS))),
+            swarm_tactical_queue: Arc::new(StdMutex::new(Vec::new())),
+            swarm_digest_queue: Arc::new(StdMutex::new(Vec::new())),
             channel_guards: Arc::new(StdMutex::new(HashMap::new())),
             queue_tx,
             queue_rx: Arc::new(Mutex::new(Some(queue_rx))),
@@ -319,6 +325,29 @@ impl NotificationsEngine {
     pub fn with_retry_base_delay(mut self, delay: Duration) -> Self {
         self.retry_base_delay = delay;
         self
+    }
+
+    pub fn swarm_alert_router(&self) -> SwarmAlertRouter {
+        SwarmAlertRouter::new(self.clone(), self.events.clone())
+    }
+
+    fn record_routed_swarm_alert(&self, fingerprint: String, at: DateTime<Utc>) {
+        self.routed_swarm_alerts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(fingerprint, at);
+    }
+
+    fn take_routed_swarm_alert(&self, fingerprint: &str) -> bool {
+        let mut g = self
+            .routed_swarm_alerts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(ts) = g.remove(&fingerprint.to_string()) {
+            (Utc::now() - ts).num_seconds().abs() <= 300
+        } else {
+            false
+        }
     }
 
     /// Apply a live `[arr.notifications]` change to later deliveries.
@@ -3236,9 +3265,55 @@ impl Module for NotificationsEngine {
                 }
                 recv = rx.recv() => {
                     match recv {
-                        // The router delivers these synchronously with the caller's dry-run
-                        // choice. The broadcast is for local activity observers only.
-                        Ok(MonarrEvent::SwarmAlert { .. }) => {},
+                        Ok(MonarrEvent::SwarmAlert {
+                            tier,
+                            severity,
+                            category,
+                            title,
+                            message,
+                            info_hash,
+                            dedup_key,
+                            at,
+                        }) => {
+                            let fp = swarm_alert_fingerprint(
+                                tier,
+                                severity,
+                                &category,
+                                &title,
+                                &message,
+                                info_hash.as_deref(),
+                                dedup_key.as_deref(),
+                                at,
+                            );
+                            if !self.take_routed_swarm_alert(&fp) {
+                                let permit_res = tokio::select! {
+                                    _ = cancel.cancelled() => break,
+                                    res = Arc::clone(&sem).acquire_owned() => res,
+                                };
+                                if let Ok(permit) = permit_res {
+                                    let router = self.swarm_alert_router();
+                                    tokio::spawn(async move {
+                                        let _permit = permit;
+                                        if let Err(err) = router
+                                            .dispatch_alert_inner(
+                                                tier,
+                                                severity,
+                                                &category,
+                                                &title,
+                                                &message,
+                                                info_hash,
+                                                dedup_key,
+                                                None,
+                                                false,
+                                            )
+                                            .await
+                                        {
+                                            warn!(error = %err, "swarm alert routing failed");
+                                        }
+                                    });
+                                }
+                            }
+                        }
                         Ok(MonarrEvent::FileImported { media_file_id: Some(_), .. }) => wake.notify_one(),
                         Ok(MonarrEvent::MediaRequestUpdated { actor: Some(ref actor), .. })
                             if actor == "availability_sync" => avail_wake.notify_one(),
@@ -5895,14 +5970,56 @@ pub struct SwarmAlertRouter {
     digest_queue: Arc<StdMutex<Vec<SwarmQueuedItem>>>,
 }
 
+#[allow(clippy::too_many_arguments)]
+fn swarm_alert_fingerprint(
+    tier: SwarmAlertTier,
+    severity: NotificationSeverity,
+    category: &str,
+    title: &str,
+    message: &str,
+    info_hash: Option<&str>,
+    dedup_key: Option<&str>,
+    at: DateTime<Utc>,
+) -> String {
+    let mut h = Sha256::new();
+    h.update(tier.as_str().as_bytes());
+    h.update([0]);
+    h.update(format!("{severity:?}").as_bytes());
+    h.update([0]);
+    h.update(sanitize_untrusted_notification_text(category).as_bytes());
+    h.update([0]);
+    h.update(sanitize_untrusted_notification_text(title).as_bytes());
+    h.update([0]);
+    h.update(sanitize_untrusted_notification_text(message).as_bytes());
+    h.update([0]);
+    h.update(
+        info_hash
+            .map(sanitize_untrusted_notification_text)
+            .unwrap_or_default()
+            .as_bytes(),
+    );
+    h.update([0]);
+    h.update(
+        dedup_key
+            .map(sanitize_untrusted_notification_text)
+            .unwrap_or_default()
+            .as_bytes(),
+    );
+    h.update([0]);
+    h.update(at.to_rfc3339().as_bytes());
+    hex::encode(h.finalize())
+}
+
 impl SwarmAlertRouter {
     pub fn new(engine: NotificationsEngine, events: EventBus) -> Self {
+        let tactical_queue = Arc::clone(&engine.swarm_tactical_queue);
+        let digest_queue = Arc::clone(&engine.swarm_digest_queue);
         Self {
             engine,
             events,
             capmail: None,
-            tactical_queue: Arc::new(StdMutex::new(Vec::new())),
-            digest_queue: Arc::new(StdMutex::new(Vec::new())),
+            tactical_queue,
+            digest_queue,
         }
     }
 
@@ -5937,6 +6054,25 @@ impl SwarmAlertRouter {
         dedup_key: Option<String>,
         dry_run: Option<bool>,
     ) -> Result<bool> {
+        self.dispatch_alert_inner(
+            tier, severity, category, title, message, info_hash, dedup_key, dry_run, true,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn dispatch_alert_inner(
+        &self,
+        tier: SwarmAlertTier,
+        severity: NotificationSeverity,
+        category: &str,
+        title: &str,
+        message: &str,
+        info_hash: Option<String>,
+        dedup_key: Option<String>,
+        dry_run: Option<bool>,
+        publish_event: bool,
+    ) -> Result<bool> {
         let now = Utc::now();
         let preview = dry_run.unwrap_or_else(|| self.engine.cfg().dry_run);
         if preview && tier != SwarmAlertTier::Urgent {
@@ -5960,7 +6096,18 @@ impl SwarmAlertRouter {
         };
         match tier {
             SwarmAlertTier::Urgent => {
-                if !preview {
+                if publish_event && !preview {
+                    let fp = swarm_alert_fingerprint(
+                        tier,
+                        severity,
+                        &clean_cat,
+                        &clean_title,
+                        &clean_msg,
+                        clean_hash.as_deref(),
+                        dedup_key.as_deref(),
+                        now,
+                    );
+                    self.engine.record_routed_swarm_alert(fp, now);
                     self.events.publish(MonarrEvent::SwarmAlert {
                         tier,
                         severity,
@@ -6557,5 +6704,144 @@ pub(crate) mod swarm_tests {
         assert_eq!(router.flush_digest(Some(false)).await.unwrap(), 1);
         assert_eq!(router.digest_pending(), 0);
         assert_eq!(cards.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn event_bus_swarm_alert_dispatches_through_engine_with_cloud_redaction() {
+        struct RecordingEmail {
+            seen: Arc<StdMutex<Vec<(String, String)>>>,
+        }
+        #[async_trait]
+        impl EmailDeliveryAdapter for RecordingEmail {
+            async fn auto_email_enabled(&self) -> bool {
+                true
+            }
+            async fn send_notification(
+                &self,
+                req: &EmailNotificationRequest,
+            ) -> std::result::Result<(), String> {
+                assert!(req.event.is_none());
+                assert!(req.fields.is_empty());
+                self.seen
+                    .lock()
+                    .unwrap()
+                    .push((req.title.clone(), req.message.clone()));
+                Ok(())
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("notif-swarm-bus.db")).unwrap();
+        let bus = EventBus::default();
+        let seen = Arc::new(StdMutex::new(Vec::new()));
+        let engine = NotificationsEngine::new(
+            NotificationsModuleConfig {
+                dry_run: false,
+                ..NotificationsModuleConfig::default()
+            },
+            db,
+            bus.clone(),
+        )
+        .with_email_adapter(Arc::new(RecordingEmail {
+            seen: Arc::clone(&seen),
+        }));
+        let mut rx = bus.subscribe();
+        let cancel = CancellationToken::new();
+        let eng_run = engine.clone();
+        let c_run = cancel.clone();
+        let handle = tokio::spawn(async move { eng_run.run(c_run).await });
+        tokio::time::sleep(Duration::from_millis(25)).await;
+
+        // Publish directly onto EventBus (as runtime swarm_bridge does).
+        bus.publish(MonarrEvent::SwarmAlert {
+            tier: SwarmAlertTier::Urgent,
+            severity: NotificationSeverity::Warning,
+            category: "auto_ingest_circuit_breaker".into(),
+            title: "Sensitive Release Title svch1.secret".into(),
+            message: "Paused due to private flag cap1.token".into(),
+            info_hash: Some("deadbeefcafebabe".into()),
+            dedup_key: Some("bus-alert-1".into()),
+            at: Utc::now(),
+        });
+
+        let mut dispatched = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline {
+            if !seen.lock().unwrap().is_empty() {
+                dispatched = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(
+            dispatched,
+            "EventBus SwarmAlert must dispatch via NotificationsEngine"
+        );
+        {
+            let guard = seen.lock().unwrap();
+            assert_eq!(guard.len(), 1);
+            let (title, msg) = &guard[0];
+            assert!(!title.contains("Sensitive Release"));
+            assert!(!title.contains("svch1."));
+            assert!(!msg.contains("cap1."));
+            assert!(msg.contains("Redacted payload"));
+        }
+
+        // Duplicate tactical/digest published directly enqueue onto shared router queues.
+        bus.publish(MonarrEvent::SwarmAlert {
+            tier: SwarmAlertTier::Tactical,
+            severity: NotificationSeverity::Warning,
+            category: "flag".into(),
+            title: "Tactical item".into(),
+            message: "details".into(),
+            info_hash: None,
+            dedup_key: None,
+            at: Utc::now(),
+        });
+        let router = engine.swarm_alert_router();
+        let mut saw_tactical = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline {
+            if router.tactical_pending() == 1 {
+                saw_tactical = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(
+            saw_tactical,
+            "EventBus tactical SwarmAlert must enter router queue"
+        );
+
+        // Ensure router.route_alert does NOT double-deliver via EventBus listener.
+        let mut saw_notif = 0usize;
+        while let Ok(ev) = rx.try_recv() {
+            if matches!(ev, MonarrEvent::NotificationDispatched { .. }) {
+                saw_notif += 1;
+            }
+        }
+        assert_eq!(saw_notif, 1);
+
+        let _ = router
+            .route_alert(
+                SwarmAlertTier::Urgent,
+                NotificationSeverity::Error,
+                "sync_check",
+                "Distinct alert",
+                "ok",
+                None,
+                Some("sync-dedup-1".into()),
+                Some(false),
+            )
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            2,
+            "SwarmAlertRouter::route_alert must dispatch exactly once (no EventBus echo)"
+        );
+
+        cancel.cancel();
+        let _ = handle.await;
     }
 }

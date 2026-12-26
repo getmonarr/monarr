@@ -13,6 +13,7 @@ pub mod db;
 pub mod flagging;
 pub mod ingest;
 pub mod mirror;
+pub mod peer_transport;
 pub mod pos;
 pub mod quorum;
 pub mod requests;
@@ -27,6 +28,10 @@ pub use db::{
     LedgerCommitOutcome, LedgerLegInput, LedgerTxInput, SwarmCatalogDb, SwarmDb,
     DEFAULT_TORRENT_CACHE_MAX_BYTES, SWARM_CATALOG_APPLICATION_ID, SWARM_CATALOG_SCHEMA_VERSION,
     SWARM_DB_APPLICATION_ID, SWARM_DB_SCHEMA_VERSION,
+};
+pub use peer_transport::{
+    DownloadReport, PosChallengeOutcome, SwarmPeerTransport, SwarmTransportIdentity,
+    TransportFrame, MAX_TRANSPORT_FRAME_BYTES,
 };
 
 use async_trait::async_trait;
@@ -211,7 +216,11 @@ impl Module for SwarmModule {
             return Ok("disabled".to_string());
         };
         backend.health_check().await?;
-        Ok("storage ready, peer transport unavailable".to_string())
+        if backend.has_live_transport() {
+            Ok("storage and peer transport ready".to_string())
+        } else {
+            Ok("storage ready, peer transport unavailable".to_string())
+        }
     }
 }
 
