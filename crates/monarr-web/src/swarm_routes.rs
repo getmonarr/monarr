@@ -414,6 +414,10 @@ swarm_post_handler!(
     post_billing_confirm_activation,
     "billing_confirm_activation"
 );
+swarm_post_handler!(post_capmail_sync, "capmail_sync");
+swarm_post_handler!(post_capmail_ping, "capmail_ping");
+swarm_post_handler!(post_capmail_announce, "capmail_announce");
+swarm_post_handler!(post_epoch_install, "epoch_install");
 
 pub(crate) fn router(state: WebAppState) -> Router<WebAppState> {
     Router::new()
@@ -452,6 +456,13 @@ pub(crate) fn router(state: WebAppState) -> Router<WebAppState> {
             "/api/v1/swarm/billing/confirm-activation",
             post(post_billing_confirm_activation),
         )
+        .route("/api/v1/swarm/capmail/sync", post(post_capmail_sync))
+        .route("/api/v1/swarm/capmail/ping", post(post_capmail_ping))
+        .route(
+            "/api/v1/swarm/capmail/announce",
+            post(post_capmail_announce),
+        )
+        .route("/api/v1/swarm/epoch/install", post(post_epoch_install))
         .route_layer(middleware::from_fn_with_state(
             state,
             swarm_admin_only_middleware,

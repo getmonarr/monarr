@@ -24,7 +24,7 @@ use tokio::sync::{mpsc, oneshot};
 use tracing::{info, warn};
 
 /// Current `PRAGMA user_version` for `swarm.db`.
-pub const SWARM_DB_SCHEMA_VERSION: i64 = 3;
+pub const SWARM_DB_SCHEMA_VERSION: i64 = 4;
 /// Current `PRAGMA user_version` for `swarm_catalog.db`.
 pub const SWARM_CATALOG_SCHEMA_VERSION: i64 = 1;
 
@@ -922,6 +922,40 @@ pub(crate) fn migrate_swarm_db(
         )
         .map_err(|e| MonarrError::Database(format!("swarm.db v3 migration failed: {e}")))?;
         conn.execute("INSERT INTO swarm_schema_migrations VALUES(3, ?1)", [&now])
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+    }
+    if from_version < 4 && target_version >= 4 {
+        conn.execute_batch(
+            "
+            CREATE TABLE swarm_capmail_peers (
+                member_id TEXT PRIMARY KEY,
+                capmail_address TEXT NOT NULL,
+                node_pubkey_b64 TEXT NOT NULL,
+                p2p_addr TEXT,
+                last_beacon_at TEXT,
+                last_ping_sent_at TEXT,
+                last_pong_rtt_ms INTEGER,
+                last_seen_at TEXT NOT NULL
+            );
+            CREATE TABLE swarm_capmail_state (
+                singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+                server_url TEXT,
+                server_domain TEXT,
+                server_pubkey_b64 TEXT,
+                last_poll_at TEXT,
+                last_beacon_at TEXT,
+                last_error TEXT
+            );
+            INSERT OR IGNORE INTO swarm_capmail_state(singleton) VALUES(1);
+            CREATE TABLE swarm_member_keys (
+                member_id TEXT PRIMARY KEY,
+                node_pubkey_b64 TEXT NOT NULL,
+                cert_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );",
+        )
+        .map_err(|e| MonarrError::Database(format!("swarm.db v4 migration failed: {e}")))?;
+        conn.execute("INSERT INTO swarm_schema_migrations VALUES(4, ?1)", [&now])
             .map_err(|e| MonarrError::Database(e.to_string()))?;
     }
     Ok(())

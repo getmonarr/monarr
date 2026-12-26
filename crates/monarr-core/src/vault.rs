@@ -359,6 +359,20 @@ pub const KNOWN_SECRETS: &[KnownSecretSpec] = &[
         setup_hint: "Generated locally inside the vault; never transmitted or logged.",
         verifies_live: false,
     },
+    KnownSecretSpec {
+        key: "swarm.standing_lease",
+        label: "Monarr Mycelium Standing Lease",
+        description: "Quorum-signed scap1 standing lease authorizing peer handshakes for Monarr Mycelium.",
+        setup_hint: "Store the active scap1.<b64url> standing lease issued by independent witnesses.",
+        verifies_live: false,
+    },
+    KnownSecretSpec {
+        key: "swarm.epoch_psk",
+        label: "Monarr Mycelium Operational Epoch PSK",
+        description: "Daily 32-byte SwarmEpochPSK_e secret for Noise_NNpsk0 peer transport authentication.",
+        setup_hint: "Store the 32-byte key as 64 hex characters or base64 (rotated per operational epoch).",
+        verifies_live: false,
+    },
 ];
 
 pub fn lookup_known_secret(key: &str) -> Option<&'static KnownSecretSpec> {
@@ -1461,6 +1475,8 @@ mod tests {
             "swarm.capmail_token",
             "swarm.billing_token",
             "swarm.voucher_blinding_seed",
+            "swarm.standing_lease",
+            "swarm.epoch_psk",
         ] {
             assert!(
                 lookup_known_secret(key).is_some(),

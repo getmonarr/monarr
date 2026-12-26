@@ -494,6 +494,56 @@ pub(crate) fn spawn_auto_ingest_listener(
     })
 }
 
+async fn open_vault_slot(db: &Database, vault: &SecretVault, slot: &str) -> Option<SecretString> {
+    match db.get_vault_secret_blob(slot).await {
+        Ok(Some(blob)) => match vault.open(slot, &blob.ciphertext, &blob.nonce) {
+            Ok(secret) => Some(secret),
+            Err(err) => {
+                warn!(slot, error = %err, "failed opening swarm secret from vault");
+                None
+            }
+        },
+        Ok(None) => None,
+        Err(err) => {
+            warn!(slot, error = %err, "failed reading swarm secret from vault");
+            None
+        }
+    }
+}
+
+/// Attempt to start live `SwarmPeerTransport` and `SwarmCapmailBridge` from Vault secrets
+/// when enrolled and configured. Fails softly without blocking node boot.
+pub(crate) async fn try_start_swarm_live_services(
+    swarm: &SwarmModule,
+    db: &Database,
+    vault: &SecretVault,
+    cancel: CancellationToken,
+) {
+    if !swarm.config().enabled {
+        return;
+    }
+    let node_key = open_vault_slot(db, vault, NODE_KEY_VAULT_SLOT).await;
+    let capmail_token = open_vault_slot(db, vault, "swarm.capmail_token").await;
+    let standing_lease = open_vault_slot(db, vault, "swarm.standing_lease").await;
+    let epoch_psk = open_vault_slot(db, vault, "swarm.epoch_psk").await;
+    match swarm
+        .try_start_live_services(
+            node_key.as_ref(),
+            capmail_token.as_ref(),
+            standing_lease.as_ref(),
+            epoch_psk.as_ref(),
+            cancel,
+        )
+        .await
+    {
+        Ok(true) => {}
+        Ok(false) => {
+            debug!("swarm live transport/CAPMail deferred (unenrolled or missing vault slots)")
+        }
+        Err(err) => warn!(error = %err, "failed starting swarm live transport/CAPMail"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

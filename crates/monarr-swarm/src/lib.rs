@@ -7,6 +7,7 @@
 //! files are created on disk.
 
 pub mod backend;
+pub mod capmail_bridge;
 pub mod catalog;
 mod control;
 pub mod db;
@@ -23,6 +24,10 @@ pub use backend::{
     validate_swarm_request, MonarrSwarmBackend, SwarmConfig, SwarmPaths, DEFAULT_SWARM_LISTEN_ADDR,
     DEFAULT_SWARM_SHUTDOWN_DRAIN_SECS, SWARM_INFO_SOURCE_PREFIX, SWARM_MANIFEST_SCHEME,
 };
+pub use capmail_bridge::{
+    CapmailPeerSnapshot, CapmailStatusSnapshot, SwarmCapmailBridge, SwarmCapmailConfig,
+    CAPMAIL_ENVELOPE_PREFIX, DOMAIN_SWARM_CAPMAIL,
+};
 pub use db::{
     CatalogFileInput, CatalogReleaseInput, CatalogSearchResult, DbPragmaSnapshot,
     LedgerCommitOutcome, LedgerLegInput, LedgerTxInput, SwarmCatalogDb, SwarmDb,
@@ -35,18 +40,22 @@ pub use peer_transport::{
 };
 
 use async_trait::async_trait;
-use monarr_core::{EventBus, Module, ModuleId, Result, TransferBackend};
+use base64::Engine as _;
+use monarr_core::{EventBus, Module, ModuleId, Result, SecretString, TransferBackend};
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
+use zeroize::Zeroizing;
 
 struct SwarmOpenState {
     stop: CancellationToken,
     swarm_db: SwarmDb,
     catalog_db: SwarmCatalogDb,
     backend: Arc<MonarrSwarmBackend>,
+    capmail: RwLock<Option<Arc<SwarmCapmailBridge>>>,
 }
 
 /// Lifecycle controller for `ModuleId::Swarm`.
@@ -110,6 +119,7 @@ impl SwarmModule {
             swarm_db,
             catalog_db,
             backend: Arc::clone(&backend),
+            capmail: RwLock::new(None),
         });
         Ok(backend)
     }
@@ -121,6 +131,257 @@ impl SwarmModule {
             .await
             .as_ref()
             .map(|s| Arc::clone(&s.backend))
+    }
+
+    /// Returns the attached CAPMail bridge if active.
+    pub async fn capmail_bridge_if_open(&self) -> Option<Arc<SwarmCapmailBridge>> {
+        let guard = self.state.read().await;
+        let state = guard.as_ref()?;
+        let bridge = state.capmail.read().await.clone();
+        bridge
+    }
+
+    /// Attach a [`SwarmCapmailBridge`] to the opened module state.
+    pub async fn attach_capmail_bridge(&self, bridge: Arc<SwarmCapmailBridge>) {
+        if let Some(state) = self.state.read().await.as_ref() {
+            *state.capmail.write().await = Some(bridge);
+        }
+    }
+
+    /// Attempt to start live `SwarmPeerTransport` and `SwarmCapmailBridge` from persisted
+    /// enrollment state and Vault credentials. Fails softly (`Ok(false)`) when the node is
+    /// disabled, not enrolled, missing an operational epoch, or missing required Vault slots.
+    pub async fn try_start_live_services(
+        &self,
+        node_key: Option<&SecretString>,
+        capmail_token: Option<&SecretString>,
+        standing_lease: Option<&SecretString>,
+        epoch_psk: Option<&SecretString>,
+        cancel: CancellationToken,
+    ) -> Result<bool> {
+        if !self.config().enabled {
+            return Ok(false);
+        }
+        let backend = self.ensure_opened().await?;
+        let (stop, db, catalog_db, already_capmail) = {
+            let guard = self.state.read().await;
+            let Some(state) = guard.as_ref() else {
+                return Ok(false);
+            };
+            let has_capmail = state.capmail.read().await.is_some();
+            (
+                state.stop.clone(),
+                state.swarm_db.clone(),
+                state.catalog_db.clone(),
+                has_capmail,
+            )
+        };
+        let (Some(node_key_s), Some(lease_s), Some(psk_s)) = (node_key, standing_lease, epoch_psk)
+        else {
+            return Ok(false);
+        };
+        let identity_opt = db
+            .call_conn(|conn| {
+                use rusqlite::OptionalExtension;
+                let row: Option<(String, String, String)> = conn
+                    .query_row(
+                        "SELECT swarm_id, member_id, node_pubkey_b64 FROM swarm_identity WHERE singleton=1",
+                        [],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .optional()
+                    .map_err(|e| monarr_core::MonarrError::Database(e.to_string()))?;
+                let Some((swarm_id_hex, member_id, node_pub_b64)) = row else {
+                    return Ok(None);
+                };
+                let roster_json: Option<String> = conn
+                    .query_row(
+                        "SELECT supernode_roster_json FROM swarm_governance_epochs ORDER BY epoch_num DESC LIMIT 1",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| monarr_core::MonarrError::Database(e.to_string()))?;
+                let epoch_day: Option<i64> = conn
+                    .query_row(
+                        "SELECT MAX(epoch_day) FROM swarm_operational_epochs",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| monarr_core::MonarrError::Database(e.to_string()))?
+                    .flatten();
+                let rev_seq: i64 = conn
+                    .query_row(
+                        "SELECT COALESCE(MAX(seq), 0) FROM swarm_revocation_deltas",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .map_err(|e| monarr_core::MonarrError::Database(e.to_string()))?;
+                let known_peers: Vec<(String, String, Option<String>)> = {
+                    let mut stmt = conn
+                        .prepare(
+                            "SELECT mk.member_id, mk.node_pubkey_b64, cp.p2p_addr \
+                             FROM swarm_member_keys mk \
+                             LEFT JOIN swarm_capmail_peers cp ON cp.member_id = mk.member_id",
+                        )
+                        .map_err(|e| monarr_core::MonarrError::Database(e.to_string()))?;
+                    let rows = stmt
+                        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                        .map_err(|e| monarr_core::MonarrError::Database(e.to_string()))?
+                        .collect::<std::result::Result<Vec<_>, _>>()
+                        .map_err(|e| monarr_core::MonarrError::Database(e.to_string()))?;
+                    rows
+                };
+                Ok(Some((
+                    swarm_id_hex,
+                    member_id,
+                    node_pub_b64,
+                    roster_json,
+                    epoch_day,
+                    rev_seq,
+                    known_peers,
+                )))
+            })
+            .await?;
+        let Some((
+            swarm_id_hex,
+            member_id,
+            node_pub_b64,
+            Some(roster_json),
+            Some(epoch_day),
+            rev_seq,
+            known_peers,
+        )) = identity_opt
+        else {
+            return Ok(false);
+        };
+        let swarm_id_vec = hex::decode(&swarm_id_hex)
+            .map_err(|_| monarr_core::MonarrError::Policy("invalid stored swarm_id hex".into()))?;
+        let swarm_id: [u8; 32] = swarm_id_vec.try_into().map_err(|_| {
+            monarr_core::MonarrError::Policy("stored swarm_id must be 32 bytes".into())
+        })?;
+        let der = base64::engine::general_purpose::STANDARD
+            .decode(node_key_s.expose_secret().trim())
+            .map_err(|_| {
+                monarr_core::MonarrError::Policy("invalid base64 node PKCS#8 key".into())
+            })?;
+        let signer = monarr_swarm_crypto::SwarmSigningKey::from_pkcs8_der(Zeroizing::new(der))
+            .map_err(|_| monarr_core::MonarrError::Policy("invalid Ed25519 node key".into()))?;
+        if signer.public_key_b64() != node_pub_b64 {
+            return Err(monarr_core::MonarrError::Policy(
+                "vault node key does not match enrolled membership".into(),
+            ));
+        }
+        let lease_raw = lease_s.expose_secret().trim().to_string();
+        let lease =
+            monarr_swarm_crypto::certs::SwarmStandingLease::decode(&lease_raw).map_err(|_| {
+                monarr_core::MonarrError::Policy("invalid stored scap1 standing lease".into())
+            })?;
+        if lease.swarm_id_hex != swarm_id_hex
+            || !lease
+                .member_cert_id
+                .to_string()
+                .eq_ignore_ascii_case(&member_id)
+        {
+            return Err(monarr_core::MonarrError::Policy(
+                "vault standing lease does not match enrolled membership".into(),
+            ));
+        }
+        let epoch_psk_bytes = decode_psk_32(psk_s.expose_secret().trim())?;
+        let witness_roster: Vec<monarr_swarm_crypto::certs::SwarmSupernodeCert> =
+            serde_json::from_str(&roster_json).map_err(|_| {
+                monarr_core::MonarrError::Policy("invalid stored witness roster".into())
+            })?;
+
+        let mut started_any = false;
+        let transport_opt = if backend.has_live_transport() {
+            backend.live_transport_arc()
+        } else {
+            let listen_addr: SocketAddr = self.config().listen_addr.parse().map_err(|_| {
+                monarr_core::MonarrError::Policy("invalid Swarm listen_addr".into())
+            })?;
+            let id = SwarmTransportIdentity {
+                swarm_id,
+                member_id: member_id.clone(),
+                local_signer: signer.clone(),
+                standing_lease_b64: lease_raw,
+                epoch_psk: *epoch_psk_bytes,
+                prev_epoch_psk: None,
+                epoch_day: u64::try_from(epoch_day.max(0)).unwrap_or(0),
+                witness_roster,
+                revocation_delta_seq: u64::try_from(rev_seq.max(0)).unwrap_or(0),
+                sunset_policy: None,
+                handshake_timeout: peer_transport::DEFAULT_HANDSHAKE_TIMEOUT,
+                is_revoked: None,
+            };
+            let transport = Arc::new(SwarmPeerTransport::new(
+                id,
+                self.paths().clone(),
+                self.config(),
+                db.clone(),
+                catalog_db.clone(),
+            )?);
+            let bound = transport.bind(listen_addr).await?;
+            for (pm_id, pk_b64, p2p_opt) in &known_peers {
+                if let Ok(pk) = monarr_swarm_crypto::decode_ed25519_pubkey_b64(pk_b64) {
+                    let _ = transport.register_peer_pubkey(pm_id, pk).await;
+                }
+                if let Some(raw_addr) = p2p_opt.as_deref() {
+                    if let Ok(sock) = raw_addr.parse::<SocketAddr>() {
+                        transport.register_peer_addr(sock).await;
+                    } else if let Ok(Ok(addrs)) = tokio::time::timeout(
+                        Duration::from_secs(3),
+                        tokio::net::lookup_host(raw_addr),
+                    )
+                    .await
+                    {
+                        for sock in addrs {
+                            transport.register_peer_addr(sock).await;
+                        }
+                    }
+                }
+            }
+            backend.attach_live_transport(Arc::clone(&transport)).await;
+            let loop_cancel = child_cancel_pair(&stop, &cancel);
+            let loop_transport = Arc::clone(&transport);
+            tokio::spawn(async move {
+                if let Err(err) = loop_transport.run_accept_loop(loop_cancel).await {
+                    warn!(error = %err, "SwarmPeerTransport accept loop exited with error");
+                }
+            });
+            info!(listen = %bound, "Monarr Mycelium live SwarmPeerTransport started");
+            started_any = true;
+            Some(transport)
+        };
+
+        if !already_capmail {
+            if let (Some(cm_cfg), Some(cm_tok)) = (SwarmCapmailConfig::from_env(), capmail_token) {
+                let bridge = Arc::new(SwarmCapmailBridge::new(
+                    cm_cfg,
+                    swarm_id_hex,
+                    member_id,
+                    signer,
+                    cm_tok.clone(),
+                    db,
+                    catalog_db,
+                    self.paths(),
+                    self.config(),
+                )?);
+                if let Some(t) = transport_opt {
+                    bridge.attach_transport(t);
+                }
+                self.attach_capmail_bridge(Arc::clone(&bridge)).await;
+                let loop_cancel = child_cancel_pair(&stop, &cancel);
+                let loop_bridge = Arc::clone(&bridge);
+                tokio::spawn(async move {
+                    loop_bridge.run_loop(loop_cancel).await;
+                });
+                info!("Monarr Mycelium CAPMail bridge started");
+                started_any = true;
+            }
+        }
+        Ok(started_any)
     }
 
     /// Gracefully drain and checkpoint both SQLite DBs within `timeout` (capped at `8s`).
@@ -222,6 +483,44 @@ impl Module for SwarmModule {
             Ok("storage ready, peer transport unavailable".to_string())
         }
     }
+}
+
+fn child_cancel_pair(stop: &CancellationToken, parent: &CancellationToken) -> CancellationToken {
+    let combined = CancellationToken::new();
+    let s = stop.clone();
+    let p = parent.clone();
+    let c = combined.clone();
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = s.cancelled() => c.cancel(),
+            _ = p.cancelled() => c.cancel(),
+            _ = c.cancelled() => {}
+        }
+    });
+    combined
+}
+
+fn decode_psk_32(raw: &str) -> Result<Zeroizing<[u8; 32]>> {
+    if raw.len() == 64 && raw.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let bytes = hex::decode(raw)
+            .map_err(|_| monarr_core::MonarrError::Policy("invalid hex epoch PSK".into()))?;
+        let arr: [u8; 32] = bytes
+            .try_into()
+            .map_err(|_| monarr_core::MonarrError::Policy("epoch PSK must be 32 bytes".into()))?;
+        return Ok(Zeroizing::new(arr));
+    }
+    let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(raw)
+        .or_else(|_| base64::engine::general_purpose::STANDARD.decode(raw))
+        .map_err(|_| {
+            monarr_core::MonarrError::Policy(
+                "epoch PSK must be 64 hex chars or base64-encoded 32 bytes".into(),
+            )
+        })?;
+    let arr: [u8; 32] = decoded.try_into().map_err(|_| {
+        monarr_core::MonarrError::Policy("epoch PSK must decode to 32 bytes".into())
+    })?;
+    Ok(Zeroizing::new(arr))
 }
 
 #[cfg(test)]

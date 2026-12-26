@@ -771,9 +771,15 @@ impl MonarrRuntime {
         #[cfg(feature = "swarm")]
         let swarm = {
             let swarm_enabled = !local_secrets && cfg.modules.is_enabled(ModuleId::Swarm);
+            let listen_addr = std::env::var("MONARR_SWARM_LISTEN_ADDR")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| monarr_swarm::DEFAULT_SWARM_LISTEN_ADDR.to_string());
             let swarm_cfg = monarr_swarm::SwarmConfig {
                 enabled: swarm_enabled,
                 data_dir: cfg.general.data_dir.join("swarm-data"),
+                listen_addr,
                 ..monarr_swarm::SwarmConfig::default()
             };
             let swarm_mod = Arc::new(monarr_swarm::SwarmModule::new(swarm_cfg, events.clone()));
@@ -2178,6 +2184,13 @@ impl MonarrRuntime {
                         runtime.core_cancel.child_token(),
                     );
                     core_tasks.push(("swarm_auto_ingest", handle));
+                    swarm_bridge::try_start_swarm_live_services(
+                        &runtime.swarm,
+                        &runtime.db,
+                        &runtime.vault,
+                        runtime.core_cancel.child_token(),
+                    )
+                    .await;
                 }
             }
         }

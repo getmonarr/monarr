@@ -8605,6 +8605,7 @@ impl MonarrRuntime {
             "voucher_redeem" => Some("voucher"),
             "billing_activate_seat" => Some("ticket"),
             "billing_confirm_activation" => Some("proof"),
+            "invites" => Some("lease"),
             _ => None,
         };
         let secret = secret_field.and_then(|field| match payload.get_mut(field).map(Value::take) {

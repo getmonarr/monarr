@@ -6905,6 +6905,8 @@ mod tests {
                     | "swarm.billing_token"
                     | "swarm.capmail_token"
                     | "swarm.voucher_blinding_seed"
+                    | "swarm.standing_lease"
+                    | "swarm.epoch_psk"
             ) {
                 assert!(
                     !is_allowed_transition_secret_key(spec.key),

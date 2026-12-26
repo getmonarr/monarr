@@ -206,11 +206,136 @@ impl SwarmModule {
                 let sw=db.pragma_snapshot().await?;
                 let cat=catalog.pragma_snapshot().await?;
                 let valid=|p:&crate::DbPragmaSnapshot|p.synchronous==2 && p.locking_mode.eq_ignore_ascii_case("exclusive") && p.journal_mode.eq_ignore_ascii_case("wal");
-                return Ok(json!({"swarm_db_integrity":db.integrity_check().await?,"catalog_db_integrity":catalog.integrity_check().await?,
+                let capmail_snap=if let Some(bridge)=self.capmail_bridge_if_open().await{
+                    bridge.status_snapshot().await?
+                }else{
+                    let cfg_addr=crate::SwarmCapmailConfig::from_env().map(|c|c.address);
+                    crate::capmail_bridge::load_capmail_status_from_db(db,cfg_addr,false).await?
+                };
+                let mut out=json!({"swarm_db_integrity":db.integrity_check().await?,"catalog_db_integrity":catalog.integrity_check().await?,
                     "swarm_db_journal_mode":sw.journal_mode,"catalog_db_journal_mode":cat.journal_mode,
                     "swarm_db_locking_mode":sw.locking_mode,"catalog_db_locking_mode":cat.locking_mode,
                     "cache_total_bytes":catalog.cache_total_bytes().await?,"cache_max_bytes":self.config().catalog_cache_max_bytes,
-                    "data_dir_exists":self.paths().root().exists(),"checks":[{"name":"swarm_db_exclusive_wal_full","ok":valid(&sw)},{"name":"catalog_db_exclusive_wal_full","ok":valid(&cat)}]}));
+                    "data_dir_exists":self.paths().root().exists(),
+                    "peer_transport_available":backend.has_live_transport(),
+                    "checks":[{"name":"swarm_db_exclusive_wal_full","ok":valid(&sw)},{"name":"catalog_db_exclusive_wal_full","ok":valid(&cat)}]});
+                let cm_val=json!(capmail_snap);
+                if let (Some(dst),Some(src))=(out.as_object_mut(),cm_val.as_object()){
+                    dst.extend(src.clone());
+                }
+                return Ok(out);
+            }
+            "capmail_sync"=>{
+                let bridge=self.capmail_bridge_if_open().await.ok_or_else(||policy("CAPMail bridge not active"))?;
+                if dry{
+                    let snap=bridge.status_snapshot().await?;
+                    return Ok(json!({"dry_run":true,"address":snap.capmail_address,"configured_peers":bridge.config().peers,"known_peers":snap.capmail_peer_count}));
+                }
+                let (domain,pubkey)=bridge.discover_server().await?;
+                let beacons_sent=bridge.broadcast_beacon().await?;
+                let processed=bridge.poll_inbox_once().await?;
+                let snap=bridge.status_snapshot().await?;
+                return Ok(json!({"dry_run":false,"server_domain":domain,"server_pubkey":pubkey,"beacons_sent":beacons_sent,"messages_processed":processed,"capmail_peer_count":snap.capmail_peer_count}));
+            }
+            "capmail_ping"=>{
+                let bridge=self.capmail_bridge_if_open().await.ok_or_else(||policy("CAPMail bridge not active"))?;
+                let targets:Vec<String>=if let Some(to)=body.get("to").and_then(Value::as_str).map(str::trim).filter(|s|!s.is_empty()){
+                    vec![to.to_ascii_lowercase()]
+                }else{
+                    let snap=bridge.status_snapshot().await?;
+                    if snap.capmail_peers.is_empty(){
+                        bridge.config().peers.clone()
+                    }else{
+                        snap.capmail_peers.into_iter().map(|p|p.capmail_address).collect()
+                    }
+                };
+                if targets.is_empty(){
+                    return Err(policy("no CAPMail ping target configured or discovered"));
+                }
+                if dry{
+                    return Ok(json!({"dry_run":true,"targets":targets}));
+                }
+                let mut ping_ids=Vec::with_capacity(targets.len());
+                for t in &targets{
+                    ping_ids.push(json!({"to":t,"ping_id":bridge.ping_peer(t).await?}));
+                }
+                return Ok(json!({"dry_run":false,"pings":ping_ids}));
+            }
+            "capmail_announce"=>{
+                let bridge=self.capmail_bridge_if_open().await.ok_or_else(||policy("CAPMail bridge not active"))?;
+                let hash_opt=body.get("info_hash_v1").and_then(Value::as_str).map(str::trim).filter(|s|!s.is_empty());
+                if let Some(raw_manifest)=body.get("manifest").filter(|v|!v.is_null()){
+                    let manifest_bytes=match raw_manifest{
+                        Value::String(s)=>s.as_bytes().to_vec(),
+                        other=>serde_json::to_vec(other).map_err(|_|policy("invalid manifest JSON"))?,
+                    };
+                    let manifest=crate::catalog::ReleaseManifest::from_bounded_json(&manifest_bytes)?;
+                    let (local_swarm,local_member,local_pk_b64):(String,String,String)=db.call_conn(|c|{
+                        c.query_row("SELECT swarm_id,member_id,node_pubkey_b64 FROM swarm_identity WHERE singleton=1",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).map_err(db_err)
+                    }).await?;
+                    let local_pk=monarr_swarm_crypto::decode_ed25519_pubkey_b64(&local_pk_b64).map_err(|_|policy("invalid local node pubkey"))?;
+                    manifest.verify(&local_pk,&local_swarm)?;
+                    let payload=manifest.payload();
+                    if !payload.uploader_id.eq_ignore_ascii_case(&local_member){
+                        return Err(policy("manifest uploader_id does not match enrolled local member"));
+                    }
+                    if let Some(h)=hash_opt{
+                        crate::requests::validate_hex40(h,"info_hash_v1")?;
+                        if !payload.info_hash_v1.eq_ignore_ascii_case(h){
+                            return Err(policy("manifest info_hash_v1 does not match request"));
+                        }
+                    }
+                    let ih=payload.info_hash_v1.clone();
+                    if dry{
+                        return Ok(json!({"dry_run":true,"info_hash_v1":ih,"title":payload.title,"will_upsert":true}));
+                    }
+                    let manifest_json=String::from_utf8(manifest.to_bounded_json()?).map_err(|_|policy("non-UTF8 manifest JSON"))?;
+                    let mut rel_input=payload.to_catalog_release_input(manifest_json,manifest.publisher_sig_b64().to_string())?;
+                    let resolved_seq:i64=catalog.call_conn({
+                        let ih_c=ih.clone();
+                        let desired=rel_input.log_seq;
+                        move |c|{
+                            let conflict:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM catalog_releases WHERE log_seq=?1 AND info_hash_v1<>?2)",params![desired,ih_c],|r|r.get(0)).map_err(db_err)?;
+                            if !conflict{return Ok(desired);}
+                            c.query_row("SELECT COALESCE(MAX(log_seq),0)+1 FROM catalog_releases",[],|r|r.get(0)).map_err(db_err)
+                        }
+                    }).await?;
+                    rel_input.log_seq=resolved_seq;
+                    let head=payload.raw_info_sha256.clone();
+                    let stamp=now.to_rfc3339();
+                    catalog.upsert_release(rel_input).await?;
+                    catalog.call_conn(move |c|{
+                        c.execute("INSERT INTO catalog_sync_state(singleton,merkle_head_hex,log_seq,last_synced_at,last_peer_id) VALUES(1,?1,?2,?3,?4) \
+                            ON CONFLICT(singleton) DO UPDATE SET merkle_head_hex=excluded.merkle_head_hex,log_seq=MAX(catalog_sync_state.log_seq,excluded.log_seq),last_synced_at=excluded.last_synced_at,last_peer_id=excluded.last_peer_id",
+                            params![head,resolved_seq,stamp,local_member]).map_err(db_err)?;
+                        Ok(())
+                    }).await?;
+                    let sent=bridge.announce_release(&ih).await?;
+                    return Ok(json!({"dry_run":false,"info_hash_v1":ih,"upserted":true,"sent_to":sent}));
+                }
+                let hash=required(&body,"info_hash_v1")?;
+                crate::requests::validate_hex40(hash,"info_hash_v1")?;
+                if dry{
+                    return Ok(json!({"dry_run":true,"info_hash_v1":hash}));
+                }
+                let sent=bridge.announce_release(hash).await?;
+                return Ok(json!({"dry_run":false,"info_hash_v1":hash,"sent_to":sent}));
+            }
+            "epoch_install"=>{
+                let summary:monarr_swarm_crypto::certs::SwarmOperationalEpochSummary=
+                    serde_json::from_value(body["summary"].clone()).map_err(|_|policy("valid operational epoch summary required"))?;
+                let starts_at:DateTime<Utc>=body["starts_at"].as_str()
+                    .ok_or_else(||policy("starts_at RFC3339 required"))
+                    .and_then(|s|DateTime::parse_from_rfc3339(s).map(|dt|dt.with_timezone(&Utc)).map_err(|_|policy("invalid starts_at")))?;
+                let expires_at:DateTime<Utc>=body["expires_at"].as_str()
+                    .ok_or_else(||policy("expires_at RFC3339 required"))
+                    .and_then(|s|DateTime::parse_from_rfc3339(s).map(|dt|dt.with_timezone(&Utc)).map_err(|_|policy("invalid expires_at")))?;
+                let psk_vault_ref=body["psk_vault_ref"].as_str().unwrap_or("swarm.epoch_psk");
+                if dry{
+                    return Ok(json!({"dry_run":true,"epoch_day":summary.day,"psk_vault_ref":psk_vault_ref,"starts_at":starts_at,"expires_at":expires_at}));
+                }
+                db.install_operational_epoch(&summary,psk_vault_ref,starts_at,expires_at).await?;
+                return Ok(json!({"dry_run":false,"installed":true,"epoch_day":summary.day,"expires_at":expires_at}));
             }
             "request_create" if dry=>{
                 let amount=body["escrow_mbp"].as_i64().ok_or_else(||policy("escrow_mbp required"))?;
@@ -291,11 +416,21 @@ impl SwarmModule {
             if action == "status" {
                 v.as_object_mut().unwrap().remove("obligations");
             }
+            let capmail_snap = if let Some(bridge) = self.capmail_bridge_if_open().await {
+                bridge.status_snapshot().await?
+            } else {
+                let cfg_addr = crate::SwarmCapmailConfig::from_env().map(|c| c.address);
+                crate::capmail_bridge::load_capmail_status_from_db(db, cfg_addr, false).await?
+            };
             let extra = json!({"module":"swarm","compiled":true,"enabled":true,"opened":true,"peer_transport_available":backend.has_live_transport(),"standing_state":level,"standing_label":label,"urgent_count":usize::from(level==2),
                 "auto_ingest_paused_reason":pause,"catalog_sync_age_secs":sync,"cryo_active":cryo,"private_swarm_peers":peers,"observed_at":now});
             v.as_object_mut()
                 .unwrap()
                 .extend(extra.as_object().unwrap().clone());
+            let cm_val = json!(capmail_snap);
+            if let (Some(dst), Some(src)) = (v.as_object_mut(), cm_val.as_object()) {
+                dst.extend(src.clone());
+            }
             return Ok(v);
         }
         let member = db

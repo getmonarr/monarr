@@ -482,6 +482,10 @@ impl MonarrSwarmBackend {
             .is_some_and(|guard| guard.is_some())
     }
 
+    pub(crate) fn live_transport_arc(&self) -> Option<Arc<SwarmPeerTransport>> {
+        self.current_transport()
+    }
+
     fn current_transport(&self) -> Option<Arc<SwarmPeerTransport>> {
         self.live_transport
             .read()
