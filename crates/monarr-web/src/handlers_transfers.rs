@@ -136,6 +136,13 @@ pub(crate) fn derive_web_principal(
 pub(crate) fn review_conflict_or_err(err: &MonarrError) -> Response {
     if let MonarrError::Policy(msg) = err {
         let low = msg.to_ascii_lowercase();
+        if low.contains("pause this incomplete transfer") {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "error": msg, "code": "pause_required" })),
+            )
+                .into_response();
+        }
         if low.contains("review_digest")
             || low.contains("policy_digest")
             || low.contains("principal")
@@ -1104,7 +1111,7 @@ pub(crate) async fn api_transfer_control(
         return match st.control.transfer_batch_control(req).await {
             Ok(v) => {
                 if !dry_run {
-                    cache.invalidate_transfers().await;
+                    cache.invalidate_guardian_and_transfers().await;
                 }
                 Json(v).into_response()
             }
@@ -1127,9 +1134,23 @@ pub(crate) async fn api_transfer_control(
     };
     match result {
         Ok(()) => {
-            cache.invalidate_transfers().await;
+            cache.invalidate_guardian_and_transfers().await;
             Json(json!({ "ok": true })).into_response()
         }
+        Err(e) => monarr_err_response(&e),
+    }
+}
+
+pub(crate) async fn api_transfer_attempts(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    AxumPath(hash): AxumPath<String>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match st.control.transfer_attempts(&hash).await {
+        Ok(attempts) => Json(json!({ "attempts": attempts })).into_response(),
         Err(e) => monarr_err_response(&e),
     }
 }
@@ -1792,6 +1813,8 @@ mod w02_handler_tests {
         prune_live_calls: AtomicUsize,
         prune_preview_calls: AtomicUsize,
         prune_dry_runs: Mutex<Vec<bool>>,
+        audit_calls: AtomicUsize,
+        control_calls: AtomicUsize,
     }
 
     #[async_trait]
@@ -1814,6 +1837,18 @@ mod w02_handler_tests {
         }
         async fn patch_config(&self, _patch: Value) -> CoreResult<Value> {
             Ok(json!({}))
+        }
+        async fn transfer_attempts(
+            &self,
+            hash: &str,
+        ) -> CoreResult<Vec<monarr_core::TransferAttemptRef>> {
+            Ok(vec![monarr_core::TransferAttemptRef {
+                job_id: "job-gen2".into(),
+                generation: 2,
+                instance_id: "qbit".into(),
+                driver: monarr_core::TransferBackendKind::Qbittorrent,
+                info_hash: hash.to_ascii_lowercase(),
+            }])
         }
         async fn transfer_batch_control(&self, req: Value) -> CoreResult<Value> {
             self.batch_reqs.lock().unwrap().push(req.clone());
@@ -1843,6 +1878,19 @@ mod w02_handler_tests {
                 "review_digest": "live-transfer-digest",
                 "policy_digest": "live-policy-digest",
             }))
+        }
+        async fn control_transfer(
+            &self,
+            _info_hash: &str,
+            _action: monarr_core::TransferAction,
+            _delete_policy: monarr_core::DeletePolicy,
+        ) -> CoreResult<()> {
+            self.control_calls.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+        async fn guardian_audit(&self) -> CoreResult<Value> {
+            let n = self.audit_calls.fetch_add(1, Ordering::Relaxed) + 1;
+            Ok(json!({ "entries": [], "seq": n }))
         }
         async fn guardian_prune_selected_reviewed(
             &self,
@@ -2143,5 +2191,134 @@ mod w02_handler_tests {
         .await;
         assert_eq!(st_held, StatusCode::CONFLICT);
         assert_eq!(b_held["code"], json!("staging_receipt_held"));
+    }
+
+    #[test]
+    fn review_conflict_maps_pause_required_with_clean_message() {
+        let msg = "Pause this incomplete transfer before removing it so Monarr can verify partial files safely.";
+        let resp = super::review_conflict_or_err(&MonarrError::Policy(msg.into()));
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let bytes = rt
+            .block_on(axum::body::to_bytes(resp.into_body(), 4096))
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["code"], json!("pause_required"));
+        assert_eq!(body["error"], json!(msg));
+        assert!(!body["error"]
+            .as_str()
+            .unwrap()
+            .contains("protocol/policy violation:"));
+    }
+
+    #[tokio::test]
+    async fn pause_control_invalidates_guardian_audit_cache() {
+        let ctrl = Arc::new(W02HandlerControl::default());
+        let app = build_router(
+            WebAppState {
+                cfg: WebConfig {
+                    auth_token: Some(SecretString::new("test-tok")),
+                    ..Default::default()
+                },
+                control: ctrl.clone(),
+                mcp: None,
+                events: EventBus::default(),
+            },
+            None,
+        );
+
+        let get_audit = || async {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("GET")
+                        .uri("/api/v1/guardian/audit")
+                        .header(header::AUTHORIZATION, "Bearer test-tok")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+            serde_json::from_slice::<Value>(&bytes).unwrap()
+        };
+
+        let first = get_audit().await;
+        assert_eq!(first["seq"], json!(1));
+        assert_eq!(ctrl.audit_calls.load(Ordering::Relaxed), 1);
+
+        // Cached within TTL before mutation.
+        let cached = get_audit().await;
+        assert_eq!(cached["seq"], json!(1));
+        assert_eq!(ctrl.audit_calls.load(Ordering::Relaxed), 1);
+
+        // Pausing a transfer invalidates guardian_audit_json immediately.
+        let (st_pause, b_pause) = send_json(
+            &app,
+            "/api/v1/transfers/deadbeef/control",
+            json!({ "action": "pause" }),
+        )
+        .await;
+        assert_eq!(st_pause, StatusCode::OK);
+        assert_eq!(b_pause["ok"], json!(true));
+        assert_eq!(ctrl.control_calls.load(Ordering::Relaxed), 1);
+
+        let refreshed = get_audit().await;
+        assert_eq!(refreshed["seq"], json!(2));
+        assert_eq!(ctrl.audit_calls.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test]
+    async fn transfer_attempts_endpoint_requires_auth_and_returns_refs() {
+        let ctrl = Arc::new(W02HandlerControl::default());
+        let app = build_router(
+            WebAppState {
+                cfg: WebConfig {
+                    auth_token: Some(SecretString::new("test-tok")),
+                    ..Default::default()
+                },
+                control: ctrl,
+                mcp: None,
+                events: EventBus::default(),
+            },
+            None,
+        );
+
+        let unauth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/v1/transfers/DEADBEEF/attempts")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        let authed = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/v1/transfers/DEADBEEF/attempts")
+                    .header(header::AUTHORIZATION, "Bearer test-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(authed.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(authed.into_body(), 4096)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["attempts"][0]["job_id"], json!("job-gen2"));
+        assert_eq!(body["attempts"][0]["generation"], json!(2));
+        assert_eq!(body["attempts"][0]["info_hash"], json!("deadbeef"));
     }
 }

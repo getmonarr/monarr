@@ -288,6 +288,21 @@ pub fn is_never_completed_download(t: &TransferInfo) -> bool {
     t.completed_at.is_none() && t.progress < 0.9999 && t.seed_time_secs == 0
 }
 
+/// Returns `true` only when a transfer has strictly never downloaded or uploaded
+/// any payload data (0% progress, 0 downloaded/uploaded bytes, 0 pieces, 0 seed time,
+/// never completed). Private trackers do not assess HnR on a 0-byte dead snatch.
+pub fn is_zero_byte_unstarted(t: &TransferInfo) -> bool {
+    t.completed_at.is_none()
+        && t.progress == 0.0
+        && t.downloaded_bytes == 0
+        && t.uploaded_bytes == 0
+        && t.seed_time_secs == 0
+        && t.pieces_have.is_none_or(|p| p == 0)
+        && t.total_wasted.is_none_or(|w| w == 0)
+        && t.amount_left.is_none_or(|left| left >= t.total_bytes)
+        && !matches!(t.state, TransferState::Seeding | TransferState::Completed)
+}
+
 impl ResolvedTrackerPolicy {
     /// Single owner invariant for bonus-point retention: never blocks never-completed downloads.
     pub(crate) fn effective_bonus_protection(&self, t: &TransferInfo) -> bool {
@@ -401,6 +416,10 @@ fn evaluate_hnr_obligation(
         // explicitly satisfied; keep rem_secs >= 1 so callers don't treat partial-pack traps as 0s remaining.
         let _ = now;
         return (false, rem_secs.max(1));
+    }
+
+    if is_zero_byte_unstarted(t) {
+        return (true, 0);
     }
 
     let time_ok = seed_hours >= policy.min_seed_hours;
@@ -1756,12 +1775,36 @@ mod tests {
         let other_decision = evaluate_transfer_decision_with_context(&t_other, &ctx_other, now).0;
         assert_eq!(
             other_decision.permissions.detach,
-            monarr_core::SafetyDisposition::Protected,
-            "non-BTN tracker with unsatisfied HnR must stay protected even when empty-queue verified"
+            monarr_core::SafetyDisposition::KnownSafe,
+            "strictly zero-byte unstarted transfer on non-BTN tracker must clear HnR and bonus retention: {:?}",
+            other_decision.reasons
         );
         assert!(
             !other_decision.facts.tracker_rule.unwrap().bonus_point_keep,
-            "non-BTN incomplete transfer is blocked by HnR, not bonus-point retention"
+            "zero-byte unstarted transfer must not be held by bonus-point retention"
+        );
+
+        let t_other_partial = TransferInfo {
+            progress: 0.05,
+            downloaded_bytes: 50_000,
+            amount_left: Some(950_000),
+            pieces_have: Some(1),
+            ..t_other
+        };
+        let partial_decision =
+            evaluate_transfer_decision_with_context(&t_other_partial, &ctx_other, now).0;
+        assert_eq!(
+            partial_decision.permissions.detach,
+            monarr_core::SafetyDisposition::Protected,
+            "non-BTN tracker with downloaded bytes and unsatisfied HnR must stay protected"
+        );
+        assert!(
+            !partial_decision
+                .facts
+                .tracker_rule
+                .unwrap()
+                .bonus_point_keep,
+            "non-BTN partial transfer is blocked by HnR, not bonus-point retention"
         );
     }
 

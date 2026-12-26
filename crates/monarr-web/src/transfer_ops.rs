@@ -416,7 +416,7 @@ async fn api_transfers_batch(
     match st.control.transfer_batch_control(normalized).await {
         Ok(v) => {
             if !dry_run {
-                cache.invalidate_transfers().await;
+                cache.invalidate_guardian_and_transfers().await;
             }
             Json(v).into_response()
         }

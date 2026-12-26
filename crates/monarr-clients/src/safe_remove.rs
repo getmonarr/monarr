@@ -68,15 +68,19 @@ impl ScopedTransfer {
     /// the immediate client command is torrent-only. Check it here too.
     async fn seed_routes(&self, policy: DeletePolicy) -> Result<Vec<String>> {
         let row = &self.info;
+        let is_incomplete_non_seeder = row.progress.is_finite()
+            && (0.0..0.9999).contains(&row.progress)
+            && row.completed_at.is_none()
+            && row.seed_time_secs == 0
+            && !matches!(
+                row.state,
+                monarr_core::TransferState::Seeding | monarr_core::TransferState::Completed
+            );
         if row.backend == monarr_core::TransferBackendKind::Usenet
-            || (policy == DeletePolicy::TorrentOnly
-                && row.progress < 1.
-                && row.completed_at.is_none()
-                && row.seed_time_secs == 0
-                && !matches!(
-                    row.state,
-                    monarr_core::TransferState::Seeding | monarr_core::TransferState::Completed
-                ))
+            || (matches!(
+                policy,
+                DeletePolicy::TorrentOnly | DeletePolicy::SafeHardlink
+            ) && is_incomplete_non_seeder)
         {
             return Ok(Vec::new());
         }
@@ -1657,8 +1661,10 @@ impl TransferRouter {
             // qBittorrent omits the current tracker when all announces fail.
             // Reconstruct it only from live, unanimous routes for this exact
             // generation. Never copy a domain from the approval itself.
-            if policy == DeletePolicy::TorrentOnly
-                && target.info.tracker_domain.is_none()
+            if matches!(
+                policy,
+                DeletePolicy::TorrentOnly | DeletePolicy::SafeHardlink
+            ) && target.info.tracker_domain.is_none()
                 && target.info.backend == monarr_core::TransferBackendKind::Qbittorrent
                 && target_facts
                     .and_then(|m| m.get(key))
@@ -5070,5 +5076,329 @@ mod tests {
             .unwrap();
         assert_eq!(a2.deleted_files, 0);
         assert_eq!(a2.target_results[0].detach_outcome, "detached_confirmed");
+    }
+
+    #[tokio::test]
+    async fn incomplete_stalled_zero_seeder_safe_hardlink_preview_and_apply_succeeds() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("dl");
+        let lib = tmp.path().join("lib");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&lib).unwrap();
+
+        let partial = root.join("ep1.mkv.!qB");
+        std::fs::write(&partial, b"partial-bytes").unwrap();
+        let shared = root.join("shared.mkv");
+        let lib_file = lib.join("shared.mkv");
+        std::fs::write(&lib_file, b"shared-bytes").unwrap();
+        std::fs::hard_link(&lib_file, &shared).unwrap();
+
+        let now = Utc::now();
+        let storage = StorageEngine::new(monarr_db::Database::open_in_memory().unwrap());
+
+        let base_facts = |hash: &str, total_bytes: u64| SafetyEvidenceFacts {
+            instance_id: Some("qb".into()),
+            info_hash: hash.into(),
+            delete_policy: Some(DeletePolicy::SafeHardlink),
+            file_list_present: true,
+            total_bytes,
+            is_private_metainfo: Some(true),
+            tracker_rule: Some(TrackerRuleEvidence {
+                tracker_domain: Some("landof.tv".into()),
+                matched_rule: Some("btn".into()),
+                rule_verified: true,
+                duty_satisfied: true,
+                remaining_seed_secs: 0,
+                bonus_point_keep: false,
+                min_seed_hours: 120.0,
+                min_ratio: 1.0,
+                max_seed_days: None,
+            }),
+            active_readers: ActiveReaderEvidence {
+                check_available: true,
+                ..Default::default()
+            },
+            writer_lease: WriterLeaseEvidence::default(),
+            guardian_enabled: true,
+            guardian_healthy: true,
+            target_present: true,
+            evidence_timestamp: Some(now),
+            ..Default::default()
+        };
+
+        // (a) 0% unallocated paused BTN transfer with 0 seeders.
+        let hash_a = "1111111111111111111111111111111111111111";
+        let row_a = TransferInfo {
+            id: hash_a.into(),
+            info_hash: hash_a.into(),
+            instance_id: "qb".into(),
+            backend: TransferBackendKind::Qbittorrent,
+            name: "Love.Undercover.S01.1080p".into(),
+            state: monarr_core::TransferState::Paused,
+            client_state: Some("stoppedDL".into()),
+            is_private: true,
+            tracker_domain: Some("landof.tv".into()),
+            save_path: root.clone(),
+            total_bytes: 500,
+            progress: 0.0,
+            completed_at: None,
+            seed_time_secs: 0,
+            added_at: now,
+            files: vec![TransferFile {
+                index: 0,
+                path: root.join("unalloc.mkv"),
+                size_bytes: 500,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let router_a = TransferRouter::new(monarr_core::config::ExternalClientsConfig::default());
+        router_a
+            .register_backend(Arc::new(RemovalClient {
+                row: row_a,
+                replaced: AtomicBool::new(false),
+                seeders: AtomicUsize::new(0),
+                acknowledged: AtomicBool::new(false),
+                after_remove: AfterRemove::Absent,
+                link_on_detach: None,
+            }))
+            .await;
+        let mut tf_a = HashMap::new();
+        tf_a.insert(hash_a.to_string(), base_facts(hash_a, 500));
+        let p_a = router_a
+            .remove_transfers_for_principal(
+                &storage,
+                Some("qb"),
+                &[hash_a.to_string()],
+                DeletePolicy::SafeHardlink,
+                true,
+                "admin",
+                None,
+                None,
+                &tf_a,
+                None,
+                true,
+                None,
+                |_| Ok(()),
+                |_| async { Ok(()) },
+            )
+            .await
+            .unwrap();
+        assert_eq!(p_a.unshared_files_to_delete, 0);
+        let a_a = router_a
+            .remove_transfers_for_principal(
+                &storage,
+                Some("qb"),
+                &[hash_a.to_string()],
+                DeletePolicy::SafeHardlink,
+                false,
+                "admin",
+                Some(&p_a.review_digest),
+                Some(&p_a.policy_digest),
+                &tf_a,
+                None,
+                true,
+                None,
+                |_| Ok(()),
+                |_| async { Ok(()) },
+            )
+            .await
+            .unwrap();
+        assert_eq!(a_a.deleted_files, 0);
+        assert_eq!(a_a.target_results[0].detach_outcome, "detached_confirmed");
+
+        // (b) 4% paused BTN transfer with .!qB partial and nlink==2 hardlink, 0 seeders.
+        let hash_b = "2222222222222222222222222222222222222222";
+        let row_b = TransferInfo {
+            id: hash_b.into(),
+            info_hash: hash_b.into(),
+            instance_id: "qb".into(),
+            backend: TransferBackendKind::Qbittorrent,
+            name: "Partial.S01.1080p".into(),
+            state: monarr_core::TransferState::Paused,
+            client_state: Some("pausedDL".into()),
+            is_private: true,
+            tracker_domain: Some("landof.tv".into()),
+            save_path: root.clone(),
+            total_bytes: 25,
+            progress: 0.04,
+            completed_at: None,
+            seed_time_secs: 0,
+            added_at: now,
+            files: vec![
+                TransferFile {
+                    index: 0,
+                    path: root.join("ep1.mkv"),
+                    size_bytes: 13,
+                    ..Default::default()
+                },
+                TransferFile {
+                    index: 1,
+                    path: shared.clone(),
+                    size_bytes: 12,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let router_b = TransferRouter::new(monarr_core::config::ExternalClientsConfig::default());
+        router_b
+            .register_backend(Arc::new(RemovalClient {
+                row: row_b,
+                replaced: AtomicBool::new(false),
+                seeders: AtomicUsize::new(0),
+                acknowledged: AtomicBool::new(false),
+                after_remove: AfterRemove::Absent,
+                link_on_detach: None,
+            }))
+            .await;
+        let mut tf_b = HashMap::new();
+        tf_b.insert(hash_b.to_string(), base_facts(hash_b, 25));
+        let p_b = router_b
+            .remove_transfers_for_principal(
+                &storage,
+                Some("qb"),
+                &[hash_b.to_string()],
+                DeletePolicy::SafeHardlink,
+                true,
+                "admin",
+                None,
+                None,
+                &tf_b,
+                None,
+                true,
+                None,
+                |_| Ok(()),
+                |_| async { Ok(()) },
+            )
+            .await
+            .unwrap();
+        assert_eq!(p_b.unshared_files_to_delete, 1);
+        assert_eq!(p_b.hardlinks_preserved, 1);
+        let a_b = router_b
+            .remove_transfers_for_principal(
+                &storage,
+                Some("qb"),
+                &[hash_b.to_string()],
+                DeletePolicy::SafeHardlink,
+                false,
+                "admin",
+                Some(&p_b.review_digest),
+                Some(&p_b.policy_digest),
+                &tf_b,
+                None,
+                true,
+                None,
+                |_| Ok(()),
+                |_| async { Ok(()) },
+            )
+            .await
+            .unwrap();
+        assert_eq!(a_b.deleted_files, 1);
+        assert!(!partial.exists(), ".!qB partial must be deleted");
+        assert!(shared.exists(), "shared hardlink must be preserved");
+        assert!(lib_file.exists(), "library file must be preserved");
+    }
+
+    #[tokio::test]
+    async fn completed_zero_seeder_safe_hardlink_still_blocked_by_seeder_floor() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("dl");
+        std::fs::create_dir_all(&root).unwrap();
+        let ep = root.join("ep.mkv");
+        std::fs::write(&ep, b"done").unwrap();
+
+        let hash = "3333333333333333333333333333333333333333";
+        let now = Utc::now();
+        let row = TransferInfo {
+            id: hash.into(),
+            info_hash: hash.into(),
+            instance_id: "qb".into(),
+            backend: TransferBackendKind::Qbittorrent,
+            name: "Completed.S01.1080p".into(),
+            state: monarr_core::TransferState::Seeding,
+            client_state: Some("stalledUP".into()),
+            is_private: true,
+            tracker_domain: Some("landof.tv".into()),
+            save_path: root,
+            total_bytes: 4,
+            progress: 1.0,
+            completed_at: Some(now),
+            seed_time_secs: 3600,
+            added_at: now,
+            files: vec![TransferFile {
+                index: 0,
+                path: ep.clone(),
+                size_bytes: 4,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let router = TransferRouter::new(monarr_core::config::ExternalClientsConfig::default());
+        router
+            .register_backend(Arc::new(RemovalClient {
+                row,
+                replaced: AtomicBool::new(false),
+                seeders: AtomicUsize::new(0),
+                acknowledged: AtomicBool::new(false),
+                after_remove: AfterRemove::Absent,
+                link_on_detach: None,
+            }))
+            .await;
+        let storage = StorageEngine::new(monarr_db::Database::open_in_memory().unwrap());
+        let mut tf = HashMap::new();
+        tf.insert(
+            hash.to_string(),
+            SafetyEvidenceFacts {
+                instance_id: Some("qb".into()),
+                info_hash: hash.into(),
+                delete_policy: Some(DeletePolicy::SafeHardlink),
+                file_list_present: true,
+                total_bytes: 4,
+                is_private_metainfo: Some(true),
+                tracker_rule: Some(TrackerRuleEvidence {
+                    tracker_domain: Some("landof.tv".into()),
+                    matched_rule: Some("btn".into()),
+                    rule_verified: true,
+                    duty_satisfied: true,
+                    remaining_seed_secs: 0,
+                    bonus_point_keep: false,
+                    min_seed_hours: 120.0,
+                    min_ratio: 1.0,
+                    max_seed_days: None,
+                }),
+                active_readers: ActiveReaderEvidence {
+                    check_available: true,
+                    ..Default::default()
+                },
+                writer_lease: WriterLeaseEvidence::default(),
+                guardian_enabled: true,
+                guardian_healthy: true,
+                target_present: true,
+                evidence_timestamp: Some(now),
+                ..Default::default()
+            },
+        );
+        let err = router
+            .remove_transfers_for_principal(
+                &storage,
+                Some("qb"),
+                &[hash.to_string()],
+                DeletePolicy::SafeHardlink,
+                true,
+                "admin",
+                None,
+                None,
+                &tf,
+                None,
+                true,
+                None,
+                |_| Ok(()),
+                |_| async { Ok(()) },
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("5 other seeders"), "{err}");
+        assert!(ep.exists());
     }
 }

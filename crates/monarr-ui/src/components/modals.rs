@@ -23,6 +23,7 @@ mod interactive_search;
 mod removal;
 mod search_reasons;
 mod title_info;
+mod transfer_removal;
 
 fn count_duplicate_groups(kind: &str, files: &[Value]) -> usize {
     if !matches!(kind, "tv" | "movie") {
@@ -64,7 +65,7 @@ pub fn global_modals() -> AnyView {
         help_assistant_modal(app),
         pr_merge_modal(app),
         removal::dialog(app),
-        transfer_remove_modal(app),
+        transfer_removal::dialog(app),
     ]
     .into_any()
 }
@@ -132,46 +133,6 @@ fn input_ph_str(ph: String, sig: RwSignal<String>) -> AnyView {
         on_input: Box::new(move |v| sig.set(v)),
         on_enter: None,
     })
-}
-
-fn radio_row(
-    name: &'static str,
-    val: &'static str,
-    sig: RwSignal<String>,
-    label: Vec<AnyView>,
-) -> AnyView {
-    view! {
-        <label class="check-row">
-            <input
-                type="radio"
-                name=name
-                value=val
-                prop:checked=move || sig.get() == val
-                on:change=move |_| sig.set(val.to_string())
-            />
-            <span>{label}</span>
-        </label>
-    }
-    .into_any()
-}
-
-fn check_dyn(
-    sig: RwSignal<bool>,
-    disabled: impl Fn() -> bool + Send + Sync + 'static,
-    label: Box<dyn Fn() -> String + Send + Sync>,
-) -> AnyView {
-    view! {
-        <label class="check-row">
-            <input
-                type="checkbox"
-                disabled=disabled
-                prop:checked=move || sig.get()
-                on:change=move |ev| sig.set(event_target_checked(&ev))
-            />
-            <span>{move || label()}</span>
-        </label>
-    }
-    .into_any()
 }
 
 fn opt_i_field(v: &Value, keys: &[&str]) -> Option<i64> {
@@ -690,7 +651,12 @@ fn reviewed_empty_transfer(rows: &[Value], preview: &Value) -> bool {
     let Some(hash) = hash.as_str().filter(|h| !h.trim().is_empty()) else {
         return false;
     };
-    removal_hold(row) == Some(RemovalHold::Bonus)
+    let empty_eligible_class = removal_hold(row) == Some(RemovalHold::Bonus)
+        || matches!(
+            s_field(row, &["classification"]),
+            "active_downloading" | "unregistered" | "pending_reannounce"
+        );
+    empty_eligible_class
         && !b_field(row, &["hnr_protected"])
         && hash.eq_ignore_ascii_case(s_field(row, &["info_hash", "hash"]))
         && hash.eq_ignore_ascii_case(s_field(target, &["info_hash"]))
@@ -805,6 +771,25 @@ fn parse_transfer_remove_safety(
     let dr_note = s_field(dry_run, &["summary", "message"]);
     let review_digest = s_field(dry_run, &["review_digest"]).trim().to_string();
     let policy_digest = s_field(dry_run, &["policy_digest"]).trim().to_string();
+
+    let missing_mount_for_delete = matches!(
+        s_field(dry_run, &["delete_policy"]),
+        "safe_hardlink" | "force_delete"
+    ) && arr_field(dry_run, &["decisions"])
+        .iter()
+        .any(|d| d.pointer("/facts/mount/exists").and_then(Value::as_bool) == Some(false));
+    if missing_mount_for_delete {
+        return TransferRemoveSafetyUi {
+            kind: SafetyVerdictKind::Protected,
+            hold_count,
+            hardlink_files,
+            hl_torrents,
+            remove_blocked: true,
+            review_digest: String::new(),
+            policy_digest: String::new(),
+            unknown_reason: "Safety Protected: The save folder is not mounted or does not exist on disk yet. Choose “Keep all files on disk” to remove only the transfer entry, or check your storage mount.".into(),
+        };
+    }
 
     let targets = arr_field(dry_run, &["target_results"]);
     let unsafe_target = targets.iter().any(|target| {
@@ -4691,9 +4676,15 @@ fn pr_merge_modal(app: AppState) -> AnyView {
 
 fn mentions_seeding_policy(text: &str) -> bool {
     let low = text.to_ascii_lowercase();
-    ["hnr", "bonus", "seeding", "protected tag"]
+    ["hnr", "bonus", "seeding", "seeder", "protected tag"]
         .iter()
         .any(|needle| low.contains(needle))
+}
+
+fn is_pause_required_err(dry_run_err: &str) -> bool {
+    dry_run_err
+        .to_ascii_lowercase()
+        .contains("pause this incomplete transfer")
 }
 
 fn can_pause_for_incomplete_review(
@@ -4703,668 +4694,68 @@ fn can_pause_for_incomplete_review(
     audit_rows: &[Value],
     dry_run_err: &str,
 ) -> bool {
+    if hashes.is_empty() || !matches!(delete_policy, "torrent_only" | "safe_hardlink") {
+        return false;
+    }
+    if is_pause_required_err(dry_run_err) {
+        return true;
+    }
     let low = dry_run_err.to_ascii_lowercase();
     hashes.len() == 1
         && is_private
-        && matches!(delete_policy, "torrent_only" | "safe_hardlink")
         && audit_rows
             .iter()
             .any(|r| s_field(r, &["classification"]) == "active_downloading")
-        && (low.contains("bonus-point") || low.contains("pause this incomplete transfer"))
+        && low.contains("bonus-point")
 }
 
-fn transfer_remove_modal(app: AppState) -> AnyView {
-    let delete_policy = dom::sig_str("torrent_only");
-    let ack = dom::sig_bool(false);
-    let busy = dom::sig_bool(false);
-    let pausing = dom::sig_bool(false);
-    let recheck_tick = RwSignal::new(0u64);
-    let audit_loading = dom::sig_bool(false);
-    let audit_err = dom::sig_str("");
-    let audit_matches = dom::sig_vals();
-    let dry_run_preview = dom::sig_null();
-    let dry_run_err = dom::sig_str("");
-    let dry_run_busy = dom::sig_bool(false);
-    let review_digest = dom::sig_str("");
-    let policy_digest = dom::sig_str("");
-    let remove_blocked = dom::sig_bool(true);
-    let audit_epoch = RwSignal::new(0u64);
-    let preview_epoch = RwSignal::new(0u64);
-    let unavailable = move || {
-        busy.get()
-            || pausing.get()
-            || audit_loading.get()
-            || dry_run_busy.get()
-            || remove_blocked.get()
-    };
-
-    k::effect(Box::new(move || {
-        let rows = audit_matches.get();
-        let dr = dry_run_preview.get();
-        let a_err = audit_err.get();
-        let dr_err = dry_run_err.get();
-        let loading = audit_loading.get() || dry_run_busy.get();
-        remove_blocked
-            .set(parse_transfer_remove_safety(&rows, &a_err, &dr, &dr_err, loading).remove_blocked);
-    }));
-
-    k::effect(Box::new(move || {
-        let _ = recheck_tick.get();
-        audit_epoch.update(|n| *n = n.wrapping_add(1));
-        let epoch = audit_epoch.get_untracked();
-        if let Some(target) = app.transfer_remove_target.get() {
-            delete_policy.set("torrent_only".to_string());
-            ack.set(false);
-            pausing.set(false);
-            audit_err.set(String::new());
-            dry_run_err.set(String::new());
-            review_digest.set(String::new());
-            audit_matches.set(Vec::new());
-            audit_loading.set(true);
-            let hashes = target.hashes.clone();
-            spawn_req_res(
-                "GET",
-                "/api/v1/guardian/audit".to_string(),
-                None,
-                Box::new(move |res| {
-                    if audit_epoch.try_get_untracked() != Some(epoch) {
-                        return;
-                    }
-                    let _ = audit_loading.try_set(false);
-                    match res {
-                        Ok(v) => {
-                            let _ = audit_err.try_set(String::new());
-                            let entries = arr_field(&v, &["entries", "items", "transfers"]);
-                            let matched: Vec<Value> = entries
-                                .iter()
-                                .filter(|e| {
-                                    let h = s_field(e, &["info_hash", "hash"]);
-                                    hashes.iter().any(|t| t.eq_ignore_ascii_case(h))
-                                })
-                                .cloned()
-                                .collect();
-                            let _ = audit_matches.try_set(matched);
-                        }
-                        Err(e) => {
-                            let _ = audit_err.try_set(e.to_string());
-                            let _ = audit_matches.try_set(Vec::new());
-                        }
-                    }
-                }),
-            );
+fn humanize_removal_error(raw: &str) -> String {
+    const PREFIXES: &[&str] = &[
+        "safety protected:",
+        "safety unknown:",
+        "safety: protected —",
+        "safety: unknown —",
+        "safety: protected -",
+        "safety: unknown -",
+        "http 400:",
+        "http 403:",
+        "http 409:",
+        "http 500:",
+        "http 502:",
+        "http 503:",
+        "protocol/policy violation:",
+    ];
+    let mut s = raw.trim();
+    loop {
+        let low = s.to_ascii_lowercase();
+        let mut stripped = None;
+        for prefix in PREFIXES {
+            if low.starts_with(prefix) {
+                stripped = Some(s[prefix.len()..].trim());
+                break;
+            }
         }
-    }));
-
-    k::effect(Box::new(move || {
-        // Consent belongs to a single completed preview, even for A → B → A.
-        let _ = recheck_tick.get();
-        preview_epoch.update(|n| *n = n.wrapping_add(1));
-        let epoch = preview_epoch.get_untracked();
-        ack.set(false);
-        remove_blocked.set(true);
-        dry_run_preview.set(Value::Null);
-        let pol = delete_policy.get();
-        let Some(target) = app.transfer_remove_target.get() else {
-            dry_run_preview.set(Value::Null);
-            dry_run_err.set(String::new());
-            review_digest.set(String::new());
-            policy_digest.set(String::new());
-            return;
-        };
-        let hashes = target.hashes;
-        if hashes.is_empty() {
-            dry_run_preview.set(Value::Null);
-            dry_run_err.set("No target transfer hashes specified.".to_string());
-            review_digest.set(String::new());
-            policy_digest.set(String::new());
-            return;
+        match stripped {
+            Some(next) => s = next,
+            None => break,
         }
-        dry_run_busy.set(true);
-        dry_run_err.set(String::new());
-        review_digest.set(String::new());
-        policy_digest.set(String::new());
-        spawn_req_res(
-            "POST",
-            "/api/v1/transfers/batch".to_string(),
-            Some(json!({
-                "hashes": hashes,
-                "action": { "action": "remove", "delete_policy": pol },
-                "dry_run": true
-            })),
-            Box::new(move |res| {
-                if preview_epoch.try_get_untracked() != Some(epoch) {
-                    return;
-                }
-                let _ = dry_run_busy.try_set(false);
-                match res {
-                    Ok(v) => {
-                        let deleting = pol == "safe_hardlink";
-                        let files = v.get("unshared_files_to_delete").and_then(Value::as_u64);
-                        let wrong_target = b_field(&v, &["verified_empty_queue"])
-                            && !matches!(hashes.as_slice(), [hash] if v.pointer("/hashes/0")
-                                .and_then(Value::as_str).is_some_and(|h| h.eq_ignore_ascii_case(hash)));
-                        if wrong_target
-                            || v.get("delete_policy")
-                                .is_some_and(|p| p.as_str() != Some(pol.as_str()))
-                            || v.get("dry_run").is_some_and(|p| p.as_bool() != Some(true))
-                            || (deleting && files.is_none())
-                            || (!deleting && files.unwrap_or(0) != 0)
-                            || v.get("files_to_remove").is_some_and(|names| {
-                                names.as_array().map(|a| a.len() as u64) != files
-                            })
-                        {
-                            let _ = dry_run_err.try_set(
-                                "File impact could not be verified. Reopen the preview.".into(),
-                            );
-                            return;
-                        }
-                        let _ = dry_run_err.try_set(String::new());
-                        let _ = review_digest
-                            .try_set(s_field(&v, &["review_digest"]).trim().to_string());
-                        let _ = policy_digest
-                            .try_set(s_field(&v, &["policy_digest"]).trim().to_string());
-                        let _ = dry_run_preview.try_set(v);
-                    }
-                    Err(e) => {
-                        let _ = dry_run_err.try_set(e.to_string());
-                        let _ = review_digest.try_set(String::new());
-                        let _ = policy_digest.try_set(String::new());
-                        let _ = dry_run_preview.try_set(Value::Null);
-                    }
-                }
-            }),
-        );
-    }));
-
-    k::show_if(
-        Box::new(move || app.transfer_remove_target.get().is_some()),
-        Box::new(move || {
-            k::dyn_v(Box::new(move || {
-                let Some(target) = app.transfer_remove_target.get() else {
-                    return sk::empty();
-                };
-                let hashes = target.hashes.clone();
-                let label = target.label.clone();
-                let tracker = target.tracker.clone();
-                let is_private = target.is_private;
-                let count = hashes.len();
-                let safety_hashes = hashes.clone();
-
-                let safety_ctx = k::dyn_v(Box::new(move || {
-                    if audit_loading.get() || dry_run_busy.get() {
-                        return k::div_text(
-                            "subbox field-hint",
-                            "Checking seeding requirements and shared files…".to_string(),
-                        );
-                    }
-                    let mut rows = audit_matches.get();
-                    let dr = dry_run_preview.get();
-                    let a_err = audit_err.get();
-                    let dr_err = dry_run_err.get();
-                    let safety = parse_transfer_remove_safety(&rows, &a_err, &dr, &dr_err, false);
-                    let empty_queue =
-                        !safety.remove_blocked && b_field(&dr, &["verified_empty_queue"]);
-                    let hold_count = safety.hold_count;
-                    let hardlink_files = safety.hardlink_files;
-                    let hl_torrents = safety.hl_torrents;
-
-                    let mut kids = Vec::new();
-                    if safety.kind == SafetyVerdictKind::Unknown {
-                        kids.push(div_role(
-                            "banner danger",
-                            "alert",
-                            vec![
-                                sk::status_badge("danger", "Safety: Unknown".to_string()),
-                                k::span("sensitive-text", safety.unknown_reason.clone()),
-                            ],
-                        ));
-                    } else if safety.kind == SafetyVerdictKind::Protected
-                        && !safety.unknown_reason.is_empty()
-                    {
-                        kids.push(div_role(
-                            "banner danger",
-                            "alert",
-                            vec![
-                                sk::status_badge("danger", "Safety: Protected".to_string()),
-                                k::span("sensitive-text", safety.unknown_reason.clone()),
-                            ],
-                        ));
-                    }
-                    if safety.remove_blocked
-                        && can_pause_for_incomplete_review(
-                            &safety_hashes,
-                            is_private,
-                            &delete_policy.get(),
-                            &rows,
-                            &dr_err,
-                        )
-                    {
-                        let h_pause = safety_hashes[0].clone();
-                        let pause_path = crate::api::fmt_wrap(
-                            "/api/v1/transfers/",
-                            &url_encode(&h_pause),
-                            "/control",
-                        );
-                        kids.push(div_role(
-                            "banner warn",
-                            "status",
-                            vec![
-                                dom::el(
-                                    "f-1 mw-0",
-                                    vec![
-                                        k::strong("Pause first to verify incomplete removal".into()),
-                                        k::div_text(
-                                            "field-hint",
-                                            "Pause this incomplete transfer before Monarr verifies partial files and allows reviewed removal.".into(),
-                                        ),
-                                    ],
-                                ),
-                                dom::btn_busy_lbl(
-                                    "btn sm primary",
-                                    "Pause and recheck",
-                                    "Pausing…",
-                                    Box::new(move || pausing.get()),
-                                    Box::new(move || {
-                                        if pausing.get_untracked() {
-                                            return;
-                                        }
-                                        pausing.set(true);
-                                        spawn_req_res(
-                                            "POST",
-                                            pause_path.clone(),
-                                            Some(json!({ "action": "pause" })),
-                                            Box::new(move |res| match res {
-                                                Ok(_) => {
-                                                    set_timeout(
-                                                        move || {
-                                                            let _ = pausing.try_set(false);
-                                                            let _ = recheck_tick
-                                                                .try_update(|n| *n += 1);
-                                                            app.trigger_refresh();
-                                                        },
-                                                        std::time::Duration::from_millis(1000),
-                                                    );
-                                                }
-                                                Err(e) => {
-                                                    let _ = pausing.try_set(false);
-                                                    app.toast(
-                                                        "danger",
-                                                        format!("Pause failed: {e}"),
-                                                    );
-                                                }
-                                            }),
-                                        );
-                                    }),
-                                ),
-                            ],
-                        ));
-                    }
-                    if safety.remove_blocked
-                        && (hold_count > 0 || mentions_seeding_policy(&safety.unknown_reason))
-                    {
-                        kids.push(dom::el(
-                            "flex wrap",
-                            vec![k::btn(
-                                "btn sm",
-                                "Review seeding rules",
-                                Box::new(move || {
-                                    app.transfer_remove_target.set(None);
-                                    app.escape_tick.update(|n| *n += 1);
-                                    app.navigate(crate::state::Route::Ops(
-                                        crate::state::OpsTab::Guardian,
-                                    ));
-                                }),
-                            )],
-                        ));
-                    }
-                    if hold_count > 0 {
-                        // Surface every reason even if the affected row is outside the first six.
-                        for (hold, label, reason) in [
-                            (RemovalHold::Seeding, "Seeding protected", "Keep seeding until the tracker’s hit-and-run (HnR) requirements are met."),
-                            (RemovalHold::Tag, "Tag protection", "A protected tag or category blocks removal."),
-                            (RemovalHold::Bonus, "Bonus points protected", "The tracker’s bonus-point retention rule keeps this transfer seeding."),
-                        ] {
-                            let matches = rows.iter().filter(|row| removal_hold(row) == Some(hold)).count();
-                            if matches > 0 {
-                                kids.push(div_role(
-                                    "banner danger",
-                                    "alert",
-                                    vec![
-                                        sk::status_badge("danger", format!("{label} ({matches})")),
-                                        k::span("", reason.to_string()),
-                                    ],
-                                ));
-                            }
-                        }
-                        crate::api::sort_slice_by_key(&mut rows, |row| removal_hold(row).is_none());
-                    }
-                    if hardlink_files > 0 || hl_torrents > 0 {
-                        kids.push(div_role(
-                            "banner warn",
-                            "status",
-                            vec![
-                                sk::status_badge(
-                                    "warn",
-                                    format!("Shared files ({hardlink_files})"),
-                                ),
-                                k::span(
-                                    "",
-                                    "Shared files remain on disk for your library and other transfers.".to_string(),
-                                ),
-                            ],
-                        ));
-                    }
-                    if !empty_queue && !rows.is_empty() {
-                        let mut verdict_kids = vec![k::div_text(
-                            "field-label",
-                            "Guardian Safety Verdict".to_string(),
-                        )];
-                        for r in rows.into_iter().take(6) {
-                            let nm = s_field(&r, &["name"]).to_string();
-                            let cls = s_field(&r, &["classification"]).to_string();
-                            let reason = s_field(&r, &["reason"]).to_string();
-                            let hl = i_field(&r, &["shared_hardlinks"]).max(0);
-                            let (tone, label) = match removal_hold(&r) {
-                                Some(RemovalHold::Seeding) => ("danger", "Seeding required"),
-                                Some(RemovalHold::Tag) => ("danger", "Protected tag or category"),
-                                Some(RemovalHold::Bonus) => ("danger", "Bonus point retention"),
-                                None => match cls.as_str() {
-                                    "protected_hardlink" => ("warn", "Shared files"),
-                                    "pending_reannounce" => ("info", "Waiting for tracker"),
-                                    "unregistered" => ("warn", "Unregistered"),
-                                    "eligible_for_prune" => ("info", "Eligible for review"),
-                                    "active_downloading" => {
-                                        ("info", "Downloading (excluded from automatic pruning)")
-                                    }
-                                    _ => ("info", "Review required"),
-                                },
-                            };
-                            verdict_kids.push(dom::el(
-                                "row fs-12",
-                                vec![
-                                    dom::div_t("sensitive-text trunc f-1", nm),
-                                    dom::status_badge(
-                                        tone,
-                                        if hl > 0 {
-                                            format!("{label} · {hl} shared")
-                                        } else {
-                                            label.into()
-                                        },
-                                    ),
-                                ],
-                            ));
-                            if !reason.is_empty() {
-                                verdict_kids.push(k::div_text("field-hint sensitive-text", reason));
-                            }
-                        }
-                        kids.push(dom::el("subbox stack g-4", verdict_kids));
-                    }
-                    if !empty_queue
-                        && safety.kind == SafetyVerdictKind::VerifiedSafe
-                        && hold_count == 0
-                        && hardlink_files == 0
-                        && hl_torrents == 0
-                    {
-                        kids.push(k::div_text(
-                            "subbox field-hint",
-                            "Checks passed. No outstanding seeding obligations or shared files reported.".to_string(),
-                        ));
-                    }
-                    if hold_count == 0 && !dr.is_null() {
-                        let preserved = i_field(
-                            &dr,
-                            &["hardlinks_preserved", "preserved_files", "shared_hardlinks"],
-                        )
-                        .max(0);
-                        let unshared = i_field(
-                            &dr,
-                            &[
-                                "unshared_files_to_delete",
-                                "unshared_files",
-                                "files_to_delete",
-                            ],
-                        )
-                        .max(0);
-                        let deleting = delete_policy.get() == "safe_hardlink";
-                        let impact = if deleting {
-                            let files = if unshared == 1 { "file" } else { "files" };
-                            format!("{unshared} unshared {files} to delete · {preserved} shared hardlinks preserved")
-                        } else if empty_queue {
-                            "This paused transfer has no data. Only the queue entry will be removed. All files stay on disk.".into()
-                        } else {
-                            "All files stay on disk. Seeding stops.".into()
-                        };
-                        kids.push(div_role(
-                            if safety.remove_blocked || deleting {
-                                "banner warn"
-                            } else {
-                                "banner info"
-                            },
-                            "status",
-                            vec![k::strong(impact)],
-                        ));
-                        let note = s_field(&dr, &["summary", "message"]);
-                        if !note.is_empty() {
-                            kids.push(k::div_text("field-hint sensitive-text", note.into()));
-                        }
-                        let names = arr_field(&dr, &["files_to_remove"]);
-                        if deleting && !names.is_empty() {
-                            kids.push(dom::details_box(
-                                "removal-files",
-                                "",
-                                dom::text("Review files to delete"),
-                                names
-                                    .iter()
-                                    .filter_map(Value::as_str)
-                                    .map(|name| k::div_text("sensitive-text", name.into()))
-                                    .collect(),
-                            ));
-                        }
-                    }
-                    if !safety.review_digest.is_empty() {
-                        let mut txt = crate::api::fmt_pre("review: ", &safety.review_digest);
-                        if !safety.policy_digest.is_empty() {
-                            txt.push_str(" · policy: ");
-                            txt.push_str(&safety.policy_digest);
-                        }
-                        kids.push(dom::details_box(
-                            "removal-files",
-                            "",
-                            dom::text("Review receipt"),
-                            vec![k::div_text("mono field-hint", txt)],
-                        ));
-                    }
-                    dom::el("stack g-8", kids)
-                }));
-
-                let policy_box = dom::el(
-                    "subbox stack g-8",
-                    vec![
-                        k::div_text(
-                            "field-label",
-                            "What should happen to the files?".to_string(),
-                        ),
-                        radio_row(
-                            "transfer_remove_policy",
-                            "torrent_only",
-                            delete_policy,
-                            vec![k::strong("Keep all files on disk".into())],
-                        ),
-                        radio_row(
-                            "transfer_remove_policy",
-                            "safe_hardlink",
-                            delete_policy,
-                            vec![k::strong("Delete unshared files only".into())],
-                        ),
-                    ],
-                );
-
-                let phase2 = check_dyn(
-                    ack,
-                    unavailable,
-                    Box::new(move || {
-                        let noun = if count == 1 { "transfer" } else { "transfers" };
-                        if delete_policy.get() == "safe_hardlink" {
-                            format!("I reviewed which files will be deleted when removing {count} {noun}.")
-                        } else {
-                            format!("Remove {count} {noun} and keep all files on disk.")
-                        }
-                    }),
-                );
-
-                let foot = vec![
-                    k::btn_dis(
-                        "btn",
-                        "Cancel",
-                        Box::new(move || busy.get()),
-                        "",
-                        Box::new(move || {
-                            if !busy.get_untracked() {
-                                app.transfer_remove_target.set(None);
-                            }
-                        }),
-                    ),
-                    dom::btn_dyn_boxed(
-                        Box::new(|| "btn danger"),
-                        Box::new(move || !ack.get() || unavailable()),
-                        Box::new(move || {
-                            if busy.get() {
-                                "Removing…".into()
-                            } else if delete_policy.get() == "torrent_only" {
-                                "Remove and keep files".into()
-                            } else if let Some(n) = dry_run_preview.with(|v| {
-                                opt_i_field(
-                                    v,
-                                    &[
-                                        "unshared_files_to_delete",
-                                        "unshared_files",
-                                        "files_to_delete",
-                                    ],
-                                )
-                            }) {
-                                if n == 1 {
-                                    "Remove and delete 1 file".into()
-                                } else {
-                                    format!("Remove and delete {n} files")
-                                }
-                            } else {
-                                "Remove and delete unshared files".into()
-                            }
-                        }),
-                        Box::new(move || {
-                            if !ack.get_untracked() || untrack(unavailable) {
-                                return;
-                            }
-                            let epoch = preview_epoch.get_untracked();
-                            ack.set(false);
-                            let list = hashes.clone();
-                            let cnt = list.len();
-                            let pol = delete_policy.get_untracked();
-
-                            let rd = review_digest.get_untracked();
-                            let pd = policy_digest.get_untracked();
-                            if rd.is_empty() || pd.is_empty() {
-                                return;
-                            }
-                            let mut payload = json!({
-                                "hashes": list,
-                                "action": { "action": "remove", "delete_policy": pol },
-                                "dry_run": false
-                            });
-                            if let Some(obj) = payload.as_object_mut() {
-                                if !rd.is_empty() {
-                                    obj.set_str("review_digest", &rd);
-                                }
-                                if !pd.is_empty() {
-                                    obj.set_str("policy_digest", &pd);
-                                }
-                            }
-                            spawn_req_cb(
-                                app,
-                                "POST",
-                                "/api/v1/transfers/batch".to_string(),
-                                Some(payload),
-                                Some(busy),
-                                "Remove failed",
-                                Box::new(move |result| {
-                                    if preview_epoch.try_get_untracked() == Some(epoch) {
-                                        app.transfer_remove_target.set(None);
-                                        app.escape_tick.update(|n| *n += 1);
-                                    }
-                                    let held = !arr_field(&result, &["holds"]).is_empty()
-                                        || result.get("ok").and_then(Value::as_bool) == Some(false);
-                                    if held {
-                                        app.toast("warn", "Removal incomplete. Review the transfer and remaining files.");
-                                    } else {
-                                        let n = i_field(&result, &["deleted_files"]);
-                                        let noun = if cnt == 1 { "transfer" } else { "transfers" };
-                                        let files = if n == 1 { "file" } else { "files" };
-                                        app.toast(
-                                            "ok",
-                                            format!("Removed {cnt} {noun} · {n} {files} deleted"),
-                                        );
-                                    }
-                                    app.trigger_refresh();
-                                }),
-                            );
-                        }),
-                    ),
-                ];
-
-                modal_shell(
-                    "backdrop confirm-layer",
-                    "modal-card narrow",
-                    "Remove Transfer Confirmation",
-                    Box::new(move || {
-                        if !busy.get_untracked() {
-                            app.transfer_remove_target.set(None);
-                        }
-                    }),
-                    vec![
-                        dom::el(
-                            "mw-0",
-                            vec![
-                                h3_el(
-                                    "sensitive-text trunc",
-                                    crate::api::fmt_pre("Remove Transfer — ", &(label)),
-                                ),
-                                k::div_text(
-                                    "card-sub sensitive-text",
-                                    crate::api::sbuf!(
-                                        count,
-                                        if count == 1 {
-                                            " transfer · "
-                                        } else {
-                                            " transfers · "
-                                        },
-                                        tracker,
-                                        if is_private {
-                                            " · Private Tracker"
-                                        } else {
-                                            ""
-                                        }
-                                    ),
-                                ),
-                            ],
-                        ),
-                        k::btn_dis(
-                            "btn sm",
-                            "Close",
-                            Box::new(move || busy.get()),
-                            "",
-                            Box::new(move || {
-                                if !busy.get_untracked() {
-                                    app.transfer_remove_target.set(None);
-                                }
-                            }),
-                        ),
-                    ],
-                    vec![policy_box, safety_ctx, phase2],
-                    Some(foot),
-                )
-            }))
-        }),
-    )
+    }
+    let low = s.to_ascii_lowercase();
+    if low.starts_with("removal blocked for ") {
+        if let Some((_, tail)) = s.split_once(": ") {
+            s = tail.trim();
+        }
+    }
+    if s.to_ascii_lowercase()
+        .contains("active reader claim blocks operation")
+    {
+        return "A media stream or playback session is currently active. Wait until playback ends, then check again.".into();
+    }
+    if s.is_empty() {
+        "Monarr couldn’t verify this transfer right now.".into()
+    } else {
+        s.to_string()
+    }
 }
 
 #[cfg(test)]
@@ -5936,9 +5327,26 @@ mod provenance_verdict_tests {
             );
         }
         for audit in [
+            vec![
+                json!({"classification":"active_downloading","info_hash":"abc","hnr_protected":false}),
+            ],
+            vec![json!({"classification":"unregistered","info_hash":"abc","hnr_protected":false})],
+            vec![
+                json!({"classification":"pending_reannounce","info_hash":"abc","hnr_protected":false}),
+            ],
+        ] {
+            let ok = parse_transfer_remove_safety(&audit, "", &review, "", false);
+            assert_eq!(ok.kind, SafetyVerdictKind::VerifiedSafe);
+            assert!(!ok.remove_blocked && ok.hold_count == 0);
+        }
+        for audit in [
             vec![],
             vec![row.clone(), row.clone()],
             vec![json!({"classification":"protected_tag","info_hash":"abc"})],
+            vec![json!({"classification":"protected_hn_r","info_hash":"abc"})],
+            vec![
+                json!({"classification":"active_downloading","info_hash":"abc","hnr_protected":true}),
+            ],
             vec![
                 json!({"classification":"protected_bonus","info_hash":"abc","hnr_protected":true}),
             ],
@@ -6088,19 +5496,86 @@ mod provenance_verdict_tests {
         assert!(!safe_dr.remove_blocked);
         assert_eq!(safe_dr.review_digest, "digest-tr-9");
         assert_eq!(safe_dr.policy_digest, "policy-tr-1");
+
+        let missing_mount_del = parse_transfer_remove_safety(
+            &[],
+            "",
+            &json!({
+                "ok": true,
+                "delete_policy": "safe_hardlink",
+                "review_digest": "digest-mm-1",
+                "policy_digest": "policy-mm-1",
+                "target_results": [{"permissions": {"detach": "known_safe"}}],
+                "decisions": [{"facts": {"mount": {"exists": false}}}]
+            }),
+            "",
+            false,
+        );
+        assert_eq!(missing_mount_del.kind, SafetyVerdictKind::Protected);
+        assert!(missing_mount_del.remove_blocked);
+        assert!(missing_mount_del
+            .unknown_reason
+            .contains("Keep all files on disk"));
+
+        let missing_mount_keep = parse_transfer_remove_safety(
+            &[],
+            "",
+            &json!({
+                "ok": true,
+                "delete_policy": "torrent_only",
+                "review_digest": "digest-mm-2",
+                "policy_digest": "policy-mm-2",
+                "target_results": [{"permissions": {"detach": "known_safe"}}],
+                "decisions": [{"facts": {"mount": {"exists": false}}}]
+            }),
+            "",
+            false,
+        );
+        assert_eq!(missing_mount_keep.kind, SafetyVerdictKind::VerifiedSafe);
+        assert!(!missing_mount_keep.remove_blocked);
     }
 
     #[test]
     fn policy_recovery_helpers_match_only_seeding_holds_and_active_private_bonus_veto() {
-        use super::{can_pause_for_incomplete_review, mentions_seeding_policy};
+        use super::{
+            can_pause_for_incomplete_review, humanize_removal_error, mentions_seeding_policy,
+        };
         assert!(mentions_seeding_policy("HnR obligation active"));
         assert!(mentions_seeding_policy("bonus-point retention rule"));
         assert!(mentions_seeding_policy("Keep seeding until met"));
         assert!(mentions_seeding_policy("Protected tag blocks removal"));
+        assert!(mentions_seeding_policy(
+            "Each tracker must confirm at least 5 other seeders."
+        ));
         assert!(!mentions_seeding_policy("timeout"));
 
+        assert_eq!(
+            humanize_removal_error(
+                "Safety Protected: HTTP 403: protocol/policy violation: Pause this incomplete transfer before removing it so Monarr can verify partial files safely."
+            ),
+            "Pause this incomplete transfer before removing it so Monarr can verify partial files safely."
+        );
+        assert_eq!(
+            humanize_removal_error("Safety Unknown: HTTP 502: Bad Gateway"),
+            "Bad Gateway"
+        );
+        assert_eq!(
+            humanize_removal_error(
+                "HTTP 403: protocol/policy violation: removal blocked for 'abc' on 'qb': active reader claim blocks operation (plex)"
+            ),
+            "A media stream or playback session is currently active. Wait until playback ends, then check again."
+        );
+        assert_eq!(
+            humanize_removal_error(
+                "protocol/policy violation: removal blocked for 'abc' on 'qb': HnR obligation active (3600s remaining)"
+            ),
+            "HnR obligation active (3600s remaining)"
+        );
+
         let h = vec!["a".repeat(40)];
+        let batch = vec!["a".repeat(40), "b".repeat(40)];
         let active = vec![json!({"classification": "active_downloading"})];
+        let lagged = vec![json!({"classification": "pending_reannounce"})];
         let veto = "protocol/policy violation: Removal blocked by the tracker's bonus-point retention rule.";
         let pause_veto = "Pause this incomplete transfer before removing it so Monarr can verify partial files safely.";
         assert!(can_pause_for_incomplete_review(
@@ -6117,6 +5592,27 @@ mod provenance_verdict_tests {
             &active,
             pause_veto
         ));
+        assert!(can_pause_for_incomplete_review(
+            &batch,
+            true,
+            "safe_hardlink",
+            &lagged,
+            pause_veto
+        ));
+        assert!(can_pause_for_incomplete_review(
+            &h,
+            false,
+            "torrent_only",
+            &[],
+            pause_veto
+        ));
+        assert!(!can_pause_for_incomplete_review(
+            &[],
+            true,
+            "torrent_only",
+            &active,
+            pause_veto
+        ));
         assert!(!can_pause_for_incomplete_review(
             &h,
             false,
@@ -6125,7 +5621,7 @@ mod provenance_verdict_tests {
             veto
         ));
         assert!(!can_pause_for_incomplete_review(
-            &["a".repeat(40), "b".repeat(40)],
+            &batch,
             true,
             "torrent_only",
             &active,

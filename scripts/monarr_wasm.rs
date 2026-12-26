@@ -174,7 +174,26 @@ pub(super) fn admin_and_settings_functions<'a>(
                         || (module == Some("settings_setup") && item == Some("setup_workspace")));
                 let is_settings_deferred = module == Some("settings")
                     && !matches!(item, Some("open_vault" | "settings_view"));
-                if is_settings_module || is_settings_closure || is_settings_deferred {
+                let is_settings_setup_deferred = module == Some("settings_setup")
+                    && matches!(
+                        item,
+                        Some(
+                            "render_readiness_section"
+                                | "render_qbit_fleet_card"
+                                | "render_qbit_test_result"
+                                | "render_port_summary"
+                                | "render_arr_app_card"
+                                | "render_module_card"
+                                | "build_ecosystem_groups"
+                                | "save_qbit_vault_secret"
+                                | "setup_workspace"
+                        )
+                    );
+                if is_settings_module
+                    || is_settings_closure
+                    || is_settings_deferred
+                    || is_settings_setup_deferred
+                {
                     settings_names.push(name);
                     continue;
                 }

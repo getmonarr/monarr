@@ -34,6 +34,9 @@ runWithBrowserSession(async ({ page, base, errors }) => {
   let allowPause = false;
   let pausedOnce = false;
   let dryRunBonusVeto = false;
+  let missingMountOnDelete = false;
+  let requireAttemptOnce = false;
+  let attemptResolved = false;
   let pauseAction = base + '/api/v1/transfers/' + 'b'.repeat(40) + '/control';
   // Never forward mutations, including malformed or unexpected batch requests.
   await page.route(base + '/**', async route => {
@@ -48,7 +51,9 @@ runWithBrowserSession(async ({ page, base, errors }) => {
       pausedOnce = true;
       dryRunBonusVeto = false;
       audit = { entries: [{ info_hash: 'b'.repeat(40), name: 'Glass.Harbor.S01.720p.WEB',
-        classification: 'protected_bonus', hnr_protected: false }] };
+        classification: 'active_downloading',
+        reason: 'transfer is Paused at 0.0%; never pruned while incomplete',
+        hnr_protected: false }] };
       return route.fulfill({ json: { ok: true } });
     }
     if (request.url() === batch && request.method() === 'POST') {
@@ -56,9 +61,10 @@ runWithBrowserSession(async ({ page, base, errors }) => {
       const policy = body.action?.delete_policy;
       if (dryRunBonusVeto && body.dry_run === true && body.action?.action === 'remove' &&
           body.hashes?.length === 1 && body.hashes[0] === 'b'.repeat(40) &&
-          policy === 'torrent_only') {
+          ['torrent_only', 'safe_hardlink'].includes(policy)) {
         return route.fulfill({ status: 403, json: {
-          error: "protocol/policy violation: Removal blocked by the tracker's bonus-point retention rule.",
+          error: 'Pause this incomplete transfer before removing it so Monarr can verify partial files safely.',
+          code: 'pause_required',
         } });
       }
       if (body.dry_run === true && body.action?.action === 'remove' &&
@@ -79,7 +85,34 @@ runWithBrowserSession(async ({ page, base, errors }) => {
       }
       if (pausedOnce && body.dry_run === true && body.action?.action === 'remove' &&
           body.hashes?.length === 1 && body.hashes[0] === 'b'.repeat(40) &&
-          policy === 'torrent_only') {
+          ['torrent_only', 'safe_hardlink'].includes(policy)) {
+        if (requireAttemptOnce && !body.attempt) {
+          return route.fulfill({ status: 403, json: {
+            error: 'removal requires a current attempt reference',
+          } });
+        }
+        if (body.attempt?.generation === 2) {
+          attemptResolved = true;
+        }
+        if (missingMountOnDelete && policy === 'safe_hardlink') {
+          return route.fulfill({ json: {
+            review_digest: 'review-mm', policy_digest: 'example-policy',
+            ok: true, dry_run: true, delete_policy: policy,
+            hashes: ['b'.repeat(40)], holds: [],
+            target_results: [{ info_hash: 'b'.repeat(40), permissions: { detach: 'known_safe' } }],
+            decisions: [{ facts: { mount: { exists: false } } }],
+            unshared_files_to_delete: 0, files_to_remove: [],
+          } });
+        }
+        if (policy === 'safe_hardlink') {
+          return route.fulfill({ json: {
+            review_digest: 'review-partial', policy_digest: 'example-policy',
+            ok: true, dry_run: true, delete_policy: policy,
+            hashes: ['b'.repeat(40)], holds: [],
+            target_results: [{ info_hash: 'b'.repeat(40), permissions: { detach: 'known_safe' } }],
+            unshared_files_to_delete: 0, files_to_remove: [],
+          } });
+        }
         return route.fulfill({ json: {
           review_digest: 'review-empty', policy_digest: 'example-policy',
           ok: true, dry_run: true, delete_policy: policy, verified_empty_queue: true,
@@ -112,6 +145,12 @@ runWithBrowserSession(async ({ page, base, errors }) => {
   }));
   let audit = { entries: [] };
   await mock('guardian/audit', () => audit);
+  await mock(`transfers/${'b'.repeat(40)}/attempts`, () => ({
+    attempts: [{
+      job_id: 'job-gen2', generation: 2, instance_id: 'demo',
+      driver: 'qbittorrent', info_hash: 'b'.repeat(40),
+    }],
+  }));
 
   // The inspector must load its deferred code even when Activity has never
   // been visited. A working tracker can report peers with no live connection.
@@ -179,26 +218,66 @@ runWithBrowserSession(async ({ page, base, errors }) => {
   await page.keyboard.press('Escape');
   await isearchDialog.waitFor({ state: 'detached' });
 
-  // Active 0% private torrent blocked by bonus-point rule offers Pause and recheck,
-  // which verifies empty-queue detach and unlocks Remove and keep files.
+  // Active 0% private torrent needing pause offers Pause and continue with no dead checkbox
+  // or raw HTTP 403 / protocol text, preserves selected policy across pause, and unlocks both
+  // safe_hardlink and torrent_only (verified_empty_queue with real active_downloading audit).
   allowPause = true;
   dryRunBonusVeto = true;
   audit = { entries: [{ info_hash: stalled.info_hash, name: stalled.name,
     classification: 'active_downloading', hnr_protected: false }] };
   await alert.getByRole('button', { name: 'Remove', exact: true }).click();
   const rmDialog = page.locator('.confirm-layer');
-  await rmDialog.getByText(/Remove Transfer — Glass\.Harbor\.S01\.720p\.WEB/).waitFor();
-  await rmDialog.getByRole('button', { name: 'Pause and recheck', exact: true }).click();
-  await rmDialog.getByText(/This paused transfer has no data/).waitFor();
+  await rmDialog.getByRole('heading', { name: 'Remove transfer', exact: true }).waitFor();
+  await rmDialog.getByText('Glass.Harbor.S01.720p.WEB', { exact: true }).waitFor();
+  const pauseBtn = rmDialog.getByRole('button', { name: 'Pause and continue', exact: true });
+  await pauseBtn.waitFor();
+  const rmText = await rmDialog.innerText();
+  assert.ok(!/HTTP 403|protocol\/policy violation/i.test(rmText), `unexpected raw error: ${rmText}`);
+  assert.equal(await rmDialog.getByRole('checkbox').count(), 0, 'no dead checkbox in NeedsPause');
+  assert.ok((await pauseBtn.boundingBox()).height >= 44, 'Pause and continue must be >=44px on mobile');
+  await rmDialog.locator('[value=safe_hardlink]').check();
+  await pauseBtn.waitFor();
+  await pauseBtn.click();
+  await rmDialog.getByText(/No unshared files to delete/).waitFor();
+  assert.ok(await rmDialog.locator('[value=safe_hardlink]').isChecked(), 'policy preserved across pause');
   await rmDialog.getByRole('checkbox').check();
-  assert.ok(await rmDialog.getByRole('button', { name: 'Remove and keep files' }).isEnabled());
+  assert.ok(await rmDialog.getByRole('button', { name: 'Remove transfer', exact: true }).isEnabled());
+  await rmDialog.locator('[value=torrent_only]').check();
+  await rmDialog.getByText(/This paused transfer has no data/).waitFor();
+  const rmKeepAck = rmDialog.getByRole('checkbox');
+  assert.ok(!await rmKeepAck.isChecked() && await rmKeepAck.isEnabled());
+  await rmKeepAck.check();
+  assert.ok(await rmDialog.getByRole('button', { name: 'Remove and keep files', exact: true }).isEnabled());
   await rmDialog.getByRole('button', { name: 'Cancel' }).click();
   await rmDialog.waitFor({ state: 'detached' });
+
+  // Missing save_path flags honestly on safe_hardlink and lets user switch to torrent_only;
+  // generation>1 automatically fetches /attempts and binds it on retry.
+  missingMountOnDelete = true;
+  requireAttemptOnce = true;
+  attemptResolved = false;
+  pausedOnce = true;
+  audit = { entries: [{ info_hash: stalled.info_hash, name: stalled.name,
+    classification: 'active_downloading', hnr_protected: false }] };
+  await alert.getByRole('button', { name: 'Remove', exact: true }).click();
+  await rmDialog.getByText(/This paused transfer has no data/).waitFor();
+  assert.ok(attemptResolved, 'generation>1 attempt must auto-resolve and bind on retry');
+  await rmDialog.locator('[value=safe_hardlink]').check();
+  await rmDialog.getByText(/save folder is not mounted/i).waitFor();
+  assert.equal(await rmDialog.getByRole('checkbox').count(), 0, 'no dead checkbox on missing mount');
+  await rmDialog.locator('[value=torrent_only]').check();
+  await rmDialog.getByText(/This paused transfer has no data/).waitFor();
+  await rmDialog.getByRole('checkbox').check();
+  assert.ok(await rmDialog.getByRole('button', { name: 'Remove and keep files', exact: true }).isEnabled());
+  await rmDialog.getByRole('button', { name: 'Cancel' }).click();
+  await rmDialog.waitFor({ state: 'detached' });
+  missingMountOnDelete = false;
+  requireAttemptOnce = false;
   allowPause = false;
   dryRunBonusVeto = false;
   pausedOnce = false;
   audit = { entries: [] };
-  console.log('PASS Home card direct actions, Interactive Search scoping, and Pause-and-recheck recovery');
+  console.log('PASS Home card direct actions, Interactive Search scoping, Pause-and-continue, attempt resolution, and missing mount UX');
 
   const opener = alert.getByRole('button', { name: 'View trackers' });
   const homeUrl = page.url();

@@ -1,6 +1,20 @@
 #[allow(unused_imports)]
 use super::*;
 
+#[cfg(feature = "guardian")]
+fn is_unplayable_incomplete(tr: &TransferInfo) -> bool {
+    monarr_guardian::share_limits::is_never_completed_download(tr)
+        && !matches!(
+            tr.state,
+            monarr_core::TransferState::Seeding | monarr_core::TransferState::Completed
+        )
+        && (!tr.files.is_empty() || (tr.progress == 0.0 && tr.downloaded_bytes == 0))
+        && tr
+            .files
+            .iter()
+            .all(|f| std::fs::symlink_metadata(&f.path).is_err())
+}
+
 impl MonarrRuntime {
     #[cfg(feature = "bt-external")]
     pub(super) fn configured_transmissions(
@@ -503,6 +517,8 @@ impl MonarrRuntime {
         let mut empty_detach = None;
         #[cfg(feature = "guardian")]
         let mut incomplete_paused_hashes = std::collections::HashSet::new();
+        #[cfg(feature = "guardian")]
+        let mut unplayable_incomplete_hashes = std::collections::HashSet::new();
         let mut legacy_hnr_hashes = std::collections::HashSet::new();
         let mut mixed_binding_hashes = std::collections::HashSet::new();
         for raw in hashes {
@@ -722,13 +738,25 @@ impl MonarrRuntime {
                 for file in &mut tr.files {
                     file.path = backend.translate_remote_to_local(&file.path)?;
                 }
-                let mut reader_sources = active_stream_sources.clone();
+                #[cfg(feature = "guardian")]
+                let unplayable_incomplete = is_unplayable_incomplete(&tr);
+                #[cfg(feature = "guardian")]
+                if unplayable_incomplete {
+                    unplayable_incomplete_hashes.insert(key.clone());
+                }
+                #[cfg(not(feature = "guardian"))]
+                let unplayable_incomplete = false;
+                let mut reader_sources = if unplayable_incomplete {
+                    Vec::new()
+                } else {
+                    active_stream_sources.clone()
+                };
                 let db_claimed = claimed_reader_hashes.contains(&key);
                 if db_claimed {
                     reader_sources.push("reader_deliveries:claimed".into());
                 }
                 #[cfg(feature = "guardian")]
-                if self.guardian.is_transfer_actively_read(&tr) {
+                if !unplayable_incomplete && self.guardian.is_transfer_actively_read(&tr) {
                     reader_sources.push("guardian_active_reader".into());
                 }
 
@@ -817,9 +845,16 @@ impl MonarrRuntime {
                     false
                 }
             };
-            std::sync::Arc::new(move |_path, dev, ino| {
+            std::sync::Arc::new(move |path, dev, ino| {
                 if claimed_inodes.contains(&(dev, ino)) {
                     return true;
+                }
+                let is_partial_temp = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.ends_with(".!qB") || n.ends_with(".part"));
+                if is_partial_temp {
+                    return false;
                 }
                 #[cfg(feature = "guardian")]
                 if playback_hold.as_ref().is_some_and(|check| check()) {
@@ -904,6 +939,8 @@ impl MonarrRuntime {
                     let guardian_policy = &guardian_policy;
                     #[cfg(feature = "guardian")]
                     let recheck_empty = empty_detach.as_ref() == Some(&key);
+                    #[cfg(feature = "guardian")]
+                    let skip_global_stream = unplayable_incomplete_hashes.contains(&key);
                     async move {
                         self.ensure_mutations_allowed("transfer_remove_authority_recheck")
                             .await?;
@@ -913,6 +950,27 @@ impl MonarrRuntime {
                         }
                         #[cfg(feature = "guardian")]
                         {
+                            let still_unplayable = if skip_global_stream {
+                                if let Some(backend) =
+                                    self.transfers.backend_for_instance(&t.instance_id).await
+                                {
+                                    let mut local_t = t.clone();
+                                    let mapped_ok = local_t.files.iter_mut().all(|f| match backend
+                                        .translate_remote_to_local(&f.path)
+                                    {
+                                        Ok(p) => {
+                                            f.path = p;
+                                            true
+                                        }
+                                        Err(_) => false,
+                                    });
+                                    mapped_ok && is_unplayable_incomplete(&local_t)
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            };
                             let current = serde_json::to_vec(&(
                                 self.guardian.config(),
                                 self.guardian.store().load_rule_set().await?,
@@ -921,7 +979,8 @@ impl MonarrRuntime {
                             if !self.removal_guardian_healthy().await
                                 || &current != guardian_policy
                                 || !self.guardian.is_hnr_satisfied(&t, chrono::Utc::now())
-                                || self.guardian.is_transfer_actively_read(&t)
+                                || (!still_unplayable
+                                    && self.guardian.is_transfer_actively_read(&t))
                             {
                                 return Err(MonarrError::Policy(
                                     "Guardian authority changed during removal".into(),
@@ -6890,5 +6949,247 @@ mod tests {
         let _ = rt.shutdown(std::time::Duration::from_secs(2)).await;
         drop(rt);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(all(feature = "bt-external", feature = "guardian"))]
+    #[tokio::test]
+    async fn global_stream_hold_exempts_unplayable_incomplete_but_blocks_completed_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let dl_root = root.join("downloads");
+        std::fs::create_dir_all(&dl_root).unwrap();
+
+        let partial = dl_root.join("part.mkv.!qB");
+        let done_file = dl_root.join("done.mkv");
+        std::fs::write(&partial, b"partial").unwrap();
+        std::fs::write(&done_file, b"complete").unwrap();
+
+        let mut cfg = MonarrConfig::default();
+        cfg.general.data_dir = root.clone();
+        cfg.general.db_path = Some(root.join("monarr.db"));
+        cfg.storage.download_roots = vec![dl_root.clone()];
+        let rt = MonarrRuntime::build(cfg).await.expect("build runtime");
+        rt.guardian
+            .set_active_reader_check(Some(Arc::new(|_| true)));
+        #[cfg(feature = "plex")]
+        {
+            let mut plex_cfg = rt.config.read().await.clone();
+            plex_cfg.plex.enabled = true;
+            rt.config.write().await.plex.enabled = true;
+            rt.plex.update_config(&plex_cfg);
+            assert!(rt.plex.retention_stream_hold());
+        }
+
+        struct StreamHoldBackend {
+            transfers: tokio::sync::Mutex<Vec<TransferInfo>>,
+            removed: tokio::sync::Mutex<Vec<String>>,
+        }
+        #[async_trait]
+        impl monarr_core::TransferBackend for StreamHoldBackend {
+            fn kind(&self) -> monarr_core::TransferBackendKind {
+                monarr_core::TransferBackendKind::Qbittorrent
+            }
+            fn name(&self) -> &str {
+                "stream-qbit"
+            }
+            async fn list_transfers(&self) -> Result<Vec<TransferInfo>> {
+                Ok(self.transfers.lock().await.clone())
+            }
+            async fn get_transfer(&self, info_hash: &str) -> Result<Option<TransferInfo>> {
+                Ok(self
+                    .transfers
+                    .lock()
+                    .await
+                    .iter()
+                    .find(|t| t.info_hash.eq_ignore_ascii_case(info_hash))
+                    .cloned())
+            }
+            async fn inspect_transfer(
+                &self,
+                hash: &str,
+            ) -> Result<monarr_core::TransferDetailView> {
+                let mut info = self
+                    .get_transfer(hash)
+                    .await?
+                    .ok_or_else(|| MonarrError::NotFound("missing".into()))?;
+                info.instance_id = self.instance_id().to_owned();
+                let url = format!(
+                    "https://{}/announce",
+                    info.tracker_domain.as_deref().unwrap_or("tracker.example")
+                );
+                Ok(monarr_core::TransferDetailView {
+                    info,
+                    trackers: vec![monarr_core::TransferTrackerInfo {
+                        url,
+                        status: "working".into(),
+                        num_seeds: Some(6),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                })
+            }
+            async fn add_transfer(&self, _req: AddTransferRequest) -> Result<TransferInfo> {
+                unreachable!()
+            }
+            async fn control_transfer(
+                &self,
+                info_hash: &str,
+                action: TransferAction,
+                _delete_policy: DeletePolicy,
+            ) -> Result<()> {
+                if action == TransferAction::Remove {
+                    self.removed.lock().await.push(info_hash.to_string());
+                    self.transfers
+                        .lock()
+                        .await
+                        .retain(|t| !t.info_hash.eq_ignore_ascii_case(info_hash));
+                }
+                Ok(())
+            }
+            async fn health_check(&self) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let now = chrono::Utc::now();
+        let h_zero = "1".repeat(40);
+        let h_part = "2".repeat(40);
+        let h_done = "3".repeat(40);
+        let backend = Arc::new(StreamHoldBackend {
+            transfers: tokio::sync::Mutex::new(vec![
+                TransferInfo {
+                    id: h_zero.clone(),
+                    info_hash: h_zero.clone(),
+                    name: "Zero.Unalloc".into(),
+                    backend: monarr_core::TransferBackendKind::Qbittorrent,
+                    instance_id: "stream-qbit".into(),
+                    state: monarr_core::TransferState::Paused,
+                    client_state: Some("stoppedDL".into()),
+                    save_path: dl_root.clone(),
+                    total_bytes: 100,
+                    amount_left: Some(100),
+                    progress: 0.0,
+                    added_at: now,
+                    files: vec![monarr_core::TransferFile {
+                        index: 0,
+                        path: dl_root.join("unalloc.mkv"),
+                        size_bytes: 100,
+                        ..Default::default()
+                    }],
+                    ..TransferInfo::default()
+                },
+                TransferInfo {
+                    id: h_part.clone(),
+                    info_hash: h_part.clone(),
+                    name: "Partial.Only".into(),
+                    backend: monarr_core::TransferBackendKind::Qbittorrent,
+                    instance_id: "stream-qbit".into(),
+                    state: monarr_core::TransferState::Paused,
+                    client_state: Some("pausedDL".into()),
+                    save_path: dl_root.clone(),
+                    total_bytes: 200,
+                    amount_left: Some(193),
+                    downloaded_bytes: 7,
+                    progress: 0.04,
+                    added_at: now,
+                    files: vec![monarr_core::TransferFile {
+                        index: 0,
+                        path: dl_root.join("part.mkv"),
+                        size_bytes: 200,
+                        ..Default::default()
+                    }],
+                    ..TransferInfo::default()
+                },
+                TransferInfo {
+                    id: h_done.clone(),
+                    info_hash: h_done.clone(),
+                    name: "Done.Movie".into(),
+                    backend: monarr_core::TransferBackendKind::Qbittorrent,
+                    instance_id: "stream-qbit".into(),
+                    state: monarr_core::TransferState::Seeding,
+                    save_path: dl_root.clone(),
+                    total_bytes: 8,
+                    downloaded_bytes: 8,
+                    progress: 1.0,
+                    completed_at: Some(now - chrono::Duration::hours(10)),
+                    seed_time_secs: 10 * 3600,
+                    added_at: now - chrono::Duration::hours(12),
+                    files: vec![monarr_core::TransferFile {
+                        index: 0,
+                        path: done_file.clone(),
+                        size_bytes: 8,
+                        progress: 1.0,
+                        ..Default::default()
+                    }],
+                    ..TransferInfo::default()
+                },
+            ]),
+            removed: tokio::sync::Mutex::new(Vec::new()),
+        });
+        rt.transfers.register_backend(backend.clone()).await;
+
+        // 0% unallocated transfer passes TorrentOnly preview+apply during active stream hold.
+        let p_zero = rt
+            .cp_transfer_batch_control(json!({
+                "hashes": [&h_zero],
+                "instance_id": "stream-qbit",
+                "action": { "action": "remove", "delete_policy": "torrent_only" },
+                "principal": "bearer:alice",
+            }))
+            .await
+            .expect("zero unalloc torrent_only preview");
+        rt.cp_transfer_batch_control(json!({
+            "hashes": [&h_zero],
+            "instance_id": "stream-qbit",
+            "action": { "action": "remove", "delete_policy": "torrent_only" },
+            "dry_run": false,
+            "principal": "bearer:alice",
+            "review_digest": p_zero["review_digest"],
+            "policy_digest": p_zero["policy_digest"],
+        }))
+        .await
+        .expect("zero unalloc torrent_only apply");
+
+        // 4% partial-only (.!qB) transfer passes SafeHardlink preview+apply during active stream hold.
+        let p_part = rt
+            .cp_transfer_batch_control(json!({
+                "hashes": [&h_part],
+                "instance_id": "stream-qbit",
+                "action": { "action": "remove", "delete_policy": "safe_hardlink" },
+                "principal": "bearer:alice",
+            }))
+            .await
+            .expect("partial safe_hardlink preview");
+        assert_eq!(p_part["unshared_files_to_delete"], json!(1));
+        rt.cp_transfer_batch_control(json!({
+            "hashes": [&h_part],
+            "instance_id": "stream-qbit",
+            "action": { "action": "remove", "delete_policy": "safe_hardlink" },
+            "dry_run": false,
+            "principal": "bearer:alice",
+            "review_digest": p_part["review_digest"],
+            "policy_digest": p_part["policy_digest"],
+        }))
+        .await
+        .expect("partial safe_hardlink apply");
+        assert!(!partial.exists());
+
+        // Completed transfer with final .mkv on disk stays strictly blocked during active stream hold.
+        let err_done = rt
+            .cp_transfer_batch_control(json!({
+                "hashes": [&h_done],
+                "instance_id": "stream-qbit",
+                "action": { "action": "remove", "delete_policy": "safe_hardlink" },
+                "principal": "bearer:alice",
+            }))
+            .await
+            .unwrap_err();
+        assert!(
+            err_done.to_string().to_ascii_lowercase().contains("reader"),
+            "{err_done}"
+        );
+        assert!(done_file.exists());
+
+        let _ = rt.shutdown(std::time::Duration::from_secs(2)).await;
     }
 }
