@@ -2088,10 +2088,10 @@
   border: 1px solid var(--border-subtle);
 }
 
-/* Credentials stay aligned across services. Long instance IDs wrap in full. */
+/* Credentials stay aligned across services. Long keys truncate cleanly with hover title. */
 .vault-page {
   --service-col: minmax(10rem, 18%);
-  --fields: minmax(0, 1fr) 10.5rem minmax(0, 1.1fr) 14.5rem;
+  --fields: minmax(0, 1fr) 10.5rem minmax(0, 1.1fr) 16rem;
   max-width: 1450px;
   padding-bottom: 3rem;
   container-type: inline-size;
@@ -2142,8 +2142,12 @@
 .vault-row + .vault-row { border-top: 1px solid var(--border-subtle); border-top-left-radius: 0; border-top-right-radius: 0; }
 .vault-row:hover, .vault-row:focus-within { background: var(--bg-hover); }
 .vault-field strong { font-weight: 550; font-size: 1rem; }
-.vault-key, .vault-date { margin-top: .2rem; color: var(--ink-3); font-size: var(--text-xs); overflow-wrap: anywhere; display: block; }
+.vault-key, .vault-date { margin-top: .2rem; color: var(--ink-3); font-size: var(--text-xs); display: block; }
+.vault-key { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
+.vault-date { overflow-wrap: anywhere; }
 .vault-detail { color: var(--ink-2); font-size: var(--text-sm); }
+.vault-hint { color: var(--ink-3); font-size: var(--text-xs); margin-top: .25rem; line-height: 1.4; overflow-wrap: break-word; }
+.vault-access .vault-hint { flex-basis: 100%; }
 .vault-access, .vault-plan { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem .6rem; }
 .vault-plan { width: 100%; color: var(--ink-2); font-size: var(--text-xs); }
 .vault-plan select { width: auto; min-width: 0; max-width: 100%; min-height: 2rem; font-size: var(--text-sm); }
@@ -2164,7 +2168,7 @@
   .vault-row > * { padding: 0; }
   .vault-state { text-align: right; }
   .vault-detail, .vault-actions { grid-column: 1 / -1; }
-  .vault-actions .btn { flex: 1; min-height: 44px; min-width: 44px; }
+  .vault-actions .btn { flex: 1 0 auto; white-space: nowrap; min-height: 44px; min-width: 44px; }
   .vault-search { flex-wrap: wrap; }
   .vault-search input[type=search] { flex-basis: 100%; }
   .vault-search svg { top: 1.35rem; }

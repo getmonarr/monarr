@@ -381,13 +381,13 @@ pub(super) fn vault_descriptor<'a>(key: &str, custom_label: &'a str) -> VaultDes
                 "Query: username + passkey",
             )
         },
-        "prowlarr.api_key" => d(
-            "Prowlarr",
-            "Indexers",
-            "API key",
-            "live",
-            "settings/indexers",
-            "Header: X-Api-Key",
+        k if is_retired_prowlarr_key(k) => d(
+            "Prowlarr (Retired)",
+            "Legacy",
+            "Retired API key",
+            "local",
+            "settings/vault",
+            "Retired slot (unused)",
         ),
         "policy.github_token" => d(
             "GitHub",
@@ -493,6 +493,14 @@ pub(super) fn vault_descriptor<'a>(key: &str, custom_label: &'a str) -> VaultDes
             "settings/system",
             "Header: X-Api-Key",
         ),
+        "web.torznab_api_key" => d(
+            "Monarr",
+            "Access",
+            custom_label,
+            "inbound_token",
+            "settings/system",
+            "Query: apikey",
+        ),
         "email.password" => d(
             "Email",
             "Notifications",
@@ -552,6 +560,22 @@ pub(super) fn vault_descriptor<'a>(key: &str, custom_label: &'a str) -> VaultDes
             "settings/setup",
             "HTTP Basic + X-Transmission-Session-Id",
         ),
+        k if k.starts_with("clients.nzbget.") => d(
+            "NZBGet",
+            "Downloads",
+            custom_label,
+            "local",
+            "settings/setup",
+            "NZBGet ControlPassword",
+        ),
+        k if k.starts_with("youtube.oauth.") => d(
+            "YouTube",
+            "Sources",
+            "OAuth tokens",
+            "local",
+            "library/youtube",
+            "OAuth 2.0 tokens",
+        ),
         k if k.starts_with("irc.") => d(
             "IRC",
             "Announcements",
@@ -559,6 +583,14 @@ pub(super) fn vault_descriptor<'a>(key: &str, custom_label: &'a str) -> VaultDes
             "live",
             "ops/automation?tab=irc",
             "IRC NickServ / SASL",
+        ),
+        k if k.starts_with("racer.") => d(
+            "IRC",
+            "Announcements",
+            custom_label,
+            "local",
+            "ops/automation?tab=irc",
+            "IRC bridge credential",
         ),
         k if k.starts_with("livetv.source.") => d(
             "Live TV",
@@ -583,6 +615,51 @@ pub(super) fn vault_descriptor<'a>(key: &str, custom_label: &'a str) -> VaultDes
             "local",
             "settings/setup",
             "WinZip AES password",
+        ),
+        k if k.starts_with("usenet.") => d(
+            "Usenet",
+            "Downloads",
+            custom_label,
+            "local",
+            "settings/setup",
+            "NNTP credential",
+        ),
+        k if k.starts_with("email.") => d(
+            "Email",
+            "Notifications",
+            custom_label,
+            "local",
+            "settings/notifications",
+            "Email credential",
+        ),
+        k if k.starts_with("notif.")
+            || k.starts_with("notifications.")
+            || k.starts_with("notifiarr.") =>
+        {
+            d(
+                "Notifications",
+                "Notifications",
+                custom_label,
+                "local",
+                "settings/notifications",
+                "Webhook / notification key",
+            )
+        }
+        k if k.starts_with("native_idx.") => d(
+            "Indexers",
+            "Indexers",
+            custom_label,
+            if k.ends_with(".passkey") {
+                "announce_key"
+            } else {
+                "local"
+            },
+            "settings/indexers",
+            if k.ends_with(".passkey") {
+                "Announce URL passkey"
+            } else {
+                "Indexer credential"
+            },
         ),
         k if k.starts_with("indexer.") => d(
             "Other indexers",
@@ -621,6 +698,90 @@ pub(super) fn vault_descriptor<'a>(key: &str, custom_label: &'a str) -> VaultDes
 
 fn companion(key: &str) -> Option<&'static str> {
     vault_descriptor(key, "").companion
+}
+
+fn is_retired_prowlarr_key(key: &str) -> bool {
+    key == "prowlarr.api_key" || key.starts_with("arr_sync.prowlarr.")
+}
+
+fn is_removable_entry(key: &str, updated_at: Option<&str>) -> bool {
+    updated_at.is_some() && key != "artwork.hmac_secret" && key != "web.auth_token"
+}
+
+fn manage_mode(key: &str) -> &'static str {
+    if is_retired_prowlarr_key(key) {
+        "retired"
+    } else if key.starts_with("youtube.oauth.") {
+        "oauth_managed"
+    } else if key == "plex.token" {
+        "oauth_or_token"
+    } else if key.ends_with(".passkey") {
+        "passkey_import"
+    } else if key.starts_with("livetv.source.")
+        || key.starts_with("irc.")
+        || key.starts_with("racer.")
+        || key.starts_with("email.")
+        || key.starts_with("clients.")
+        || key.starts_with("indexer.")
+        || key.starts_with("native_idx.")
+        || key.starts_with("notif.")
+        || key.starts_with("notifications.")
+        || key.starts_with("notifiarr.")
+    {
+        "settings_managed"
+    } else {
+        "vault_direct"
+    }
+}
+
+fn manage_route(key: &str) -> &'static str {
+    if is_retired_prowlarr_key(key) {
+        "/settings/vault"
+    } else if key.starts_with("youtube.oauth.") {
+        "/library/youtube"
+    } else if key == "plex.token" {
+        "/ops/plex"
+    } else if key.starts_with("livetv.") {
+        "/ops/livetv"
+    } else if key.starts_with("irc.") || key.starts_with("racer.") {
+        "/ops/automation"
+    } else if key.ends_with(".passkey")
+        || key.starts_with("btn.")
+        || key.starts_with("ptp.")
+        || key.starts_with("bhd.")
+        || key.starts_with("hdbits.")
+        || key.starts_with("filelist.")
+        || key.starts_with("indexer.")
+        || key.starts_with("native_idx.")
+    {
+        "/settings/indexers"
+    } else if key.starts_with("media.") || key == "policy.github_token" {
+        "/settings/profiles"
+    } else if key.starts_with("email.")
+        || key.starts_with("notif.")
+        || key.starts_with("notifications.")
+        || key.starts_with("notifiarr.")
+    {
+        "/settings/notifications"
+    } else if key.starts_with("clients.") || key.starts_with("qbit.") || key.starts_with("usenet.")
+    {
+        "/settings/setup"
+    } else if key.starts_with("web.") || key.starts_with("mcp.") {
+        "/settings/system"
+    } else {
+        "/settings/vault"
+    }
+}
+
+fn optional_detail<'a>(key: &str, description: &'a str) -> &'a str {
+    match key {
+        OS_KEY => "Add a free or paid application key. VIP membership is separate.",
+        "bhd.rss_key" => "Only used for RSS downloads.",
+        "policy.github_token" => "Raises the rate limit for guide updates.",
+        "web.seerr_compat_api_key" => "Uses the web token unless you add a separate key.",
+        _ if !description.trim().is_empty() => description,
+        _ => "Optional credential slot.",
+    }
 }
 
 fn check_kind(key: &str) -> &'static str {
@@ -773,9 +934,7 @@ fn endpoint_preview_for(cfg: &MonarrConfig, key: &str) -> String {
         "hdbits.username" | "hdbits.passkey" => "https://hdbits.org/api/torrents".to_string(),
         "bhd.api_key" => "https://beyond-hd.me/api/torrents/{key}".to_string(),
         "filelist.username" | "filelist.passkey" => "https://filelist.io/api.php".to_string(),
-        "prowlarr.api_key" => prowlarr_vault_target(cfg)
-            .map(|s| format!("{}/api/v1/system/status", s.url.trim_end_matches('/')))
-            .unwrap_or_else(|| "Prowlarr (not configured)".to_string()),
+        k if is_retired_prowlarr_key(k) => "Retired — native indexers used instead".to_string(),
         k if k.starts_with("clients.qbittorrent.") || k.starts_with("qbit.") => {
             qbit_vault_target(cfg, k)
                 .map(|q| format!("{}/api/v2/app/version", q.url.trim_end_matches('/')))
@@ -917,7 +1076,6 @@ fn version(
     }
     match key {
         "plex.token" => add(cfg.effective_plex_config().url.as_deref().unwrap_or("")),
-        "prowlarr.api_key" => add(prowlarr_vault_target(cfg).map_or("", |s| s.url.as_str())),
         "media.tmdb_api_key" => add(cfg.media.tmdb_base_url.as_deref().unwrap_or("")),
         CAPMAIL_TOKEN | MUDDLEMAIL_TOKEN => {
             add(cfg.email.muddlemail_mcp_url.as_deref().unwrap_or(""));
@@ -1197,6 +1355,11 @@ impl MonarrRuntime {
     async fn probe_credential(&self, key: &str) -> Result<Value> {
         let desc = vault_descriptor(key, key);
         match key {
+            k if is_retired_prowlarr_key(k) => Ok(json!({
+                "ok": false,
+                "not_needed": true,
+                "message": "Monarr replaces Prowlarr natively. You can safely remove this retired key.",
+            })),
             OS_KEY | OS_USER | OS_PASS | SUBDL => self.verify_subtitle_credential(key).await,
             "media.tvdb_api_key" | "policy.github_token" => self.test_api_token(key).await,
             CAPMAIL_TOKEN | MUDDLEMAIL_TOKEN => self.probe_capmail_token(key).await,
@@ -1751,6 +1914,9 @@ impl MonarrRuntime {
             if let Some(sib) = desc.sibling_api_key {
                 row["sibling_api_key"] = sib.into();
             }
+            row["manage_mode"] = manage_mode(key).into();
+            row["manage_route"] = manage_route(key).into();
+            row["removable"] = is_removable_entry(key, e.updated_at.as_deref()).into();
             // Retain old names in the API for compatibility, but show only real
             // stored legacy values alongside the preferred primary slots.
             row["alias_only"] =
@@ -1788,7 +1954,16 @@ impl MonarrRuntime {
                     _ => "unknown".into(),
                 };
             }
-            let (status, detail) = if current && record["status"].is_string() {
+            let (status, detail) = if is_retired_prowlarr_key(key) {
+                (
+                    "not_needed",
+                    if !e.description.is_empty() {
+                        e.description.as_str()
+                    } else {
+                        "External Prowlarr integration is retired — Monarr runs native indexers and Prowlarr-compatible routes built in."
+                    },
+                )
+            } else if current && record["status"].is_string() {
                 row["tested_at"] = record["tested_at"].clone();
                 if record["evidence"].is_object() {
                     row["evidence"] = record["evidence"].clone();
@@ -1835,25 +2010,13 @@ impl MonarrRuntime {
                     "This provider works without account credentials.",
                 )
             } else if !saved
-                && (key == "prowlarr.api_key" && prowlarr_vault_target(cfg).is_none()
-                    || key.starts_with("clients.qbittorrent.")
-                        && qbit_vault_target(cfg, key).is_none()
+                && (key.starts_with("clients.qbittorrent.")
+                    && qbit_vault_target(cfg, key).is_none()
                     || key == "web.usenet_compat.api_key" && !cfg.web.usenet_compat.enabled)
             {
                 ("not_needed", "This integration is not configured.")
             } else if !saved {
-                (
-                    "optional",
-                    match key {
-                        OS_KEY => "Add a free or paid application key. VIP membership is separate.",
-                        "bhd.rss_key" => "Only used for RSS downloads.",
-                        "policy.github_token" => "Raises the rate limit for guide updates.",
-                        "web.seerr_compat_api_key" => {
-                            "Uses the web token unless you add a separate key."
-                        }
-                        _ => "No value saved.",
-                    },
-                )
+                ("optional", optional_detail(key, e.description.as_str()))
             } else if desc.companion.is_some() && !paired {
                 ("attention", "Add the missing credential to test this pair.")
             } else {
@@ -1948,11 +2111,71 @@ mod tests {
             "web.sonarr_compat_api_key",
             "web.radarr_compat_api_key",
             "web.lidarr_compat_api_key",
+            "web.torznab_api_key",
         ] {
             let d = vault_descriptor(key, "");
             assert_eq!(d.check_kind, "inbound_token", "{key}");
             assert_eq!(d.legacy_test_kind, "runtime", "{key}");
             assert_eq!(d.settings_route, "settings/system", "{key}");
+        }
+    }
+
+    #[test]
+    fn known_and_dynamic_slots_map_to_specific_services() {
+        for spec in monarr_core::vault::KNOWN_SECRETS {
+            let d = vault_descriptor(spec.key, spec.label);
+            assert_ne!(
+                d.service, "Other credentials",
+                "known secret {} fell into Other credentials",
+                spec.key
+            );
+            assert_ne!(
+                d.category, "Custom",
+                "known secret {} fell into Custom category",
+                spec.key
+            );
+        }
+        for (key, expected_service, expected_category) in [
+            ("ptp.passkey", "PassThePopcorn", "Indexers"),
+            ("bhd.passkey", "BeyondHD", "Indexers"),
+            ("blu.passkey", "Blutopia", "Indexers"),
+            ("aither.passkey", "Aither", "Indexers"),
+            ("red.passkey", "Redacted", "Indexers"),
+            ("ops.passkey", "Orpheus", "Indexers"),
+            ("mtv.passkey", "MoreThanTV", "Indexers"),
+            ("tl.passkey", "TorrentLeech", "Indexers"),
+            ("ipt.passkey", "IPTorrents", "Indexers"),
+            ("ant.passkey", "Anthelion", "Indexers"),
+            ("ggn.passkey", "GazelleGames", "Indexers"),
+            ("mam.passkey", "MyAnonamouse", "Indexers"),
+            ("youtube.oauth.tokens.yt-primary", "YouTube", "Sources"),
+            ("native_idx.btn-1.api_key", "Indexers", "Indexers"),
+            ("notif.discord.webhook", "Notifications", "Notifications"),
+            (
+                "notifications.smtp.password",
+                "Notifications",
+                "Notifications",
+            ),
+            ("notifiarr.api_key", "Notifications", "Notifications"),
+            ("clients.nzbget.password", "NZBGet", "Downloads"),
+            ("web.sonarr_compat_api_key", "Monarr", "Access"),
+            ("web.radarr_compat_api_key", "Monarr", "Access"),
+            ("web.lidarr_compat_api_key", "Monarr", "Access"),
+            ("web.torznab_api_key", "Monarr", "Access"),
+            ("email.capmail_provision_token", "Email", "Notifications"),
+            ("email.muddlemail_provision_token", "Email", "Notifications"),
+            ("livetv.source.src-1", "Live TV", "Sources"),
+            ("irc.ann-1.nickserv_password", "IRC", "Announcements"),
+            ("racer.irc_bridge.password", "IRC", "Announcements"),
+            ("usenet.archive.job-1", "Usenet archives", "Downloads"),
+            ("usenet.backup.password", "Usenet", "Downloads"),
+        ] {
+            let d = vault_descriptor(key, "Fallback label");
+            assert_eq!(
+                (d.service, d.category),
+                (expected_service, expected_category),
+                "unexpected grouping for {key}"
+            );
         }
     }
 
@@ -2031,5 +2254,77 @@ mod tests {
         assert_eq!(res["status"], "local");
         assert!(res["message"].as_str().unwrap().contains("No tracker HTTP"));
         assert!(!res.to_string().contains("0123456789abcdef0123456789abcdef"));
+    }
+
+    #[test]
+    fn prowlarr_is_retired_and_anti_lockout_slots_are_not_removable() {
+        for key in ["prowlarr.api_key", "arr_sync.prowlarr.legacy.api_key"] {
+            let d = vault_descriptor(key, "Old label");
+            assert_eq!(
+                (d.service, d.category, d.label),
+                ("Prowlarr (Retired)", "Legacy", "Retired API key")
+            );
+            assert_eq!(manage_mode(key), "retired");
+            assert_eq!(check_kind(key), "local");
+            assert!(is_removable_entry(key, Some("2026-12-25T00:00:00Z")));
+            assert!(!is_removable_entry(key, None));
+        }
+        assert!(!is_removable_entry(
+            "web.auth_token",
+            Some("2026-12-25T00:00:00Z")
+        ));
+        assert!(!is_removable_entry(
+            "artwork.hmac_secret",
+            Some("2026-12-25T00:00:00Z")
+        ));
+        assert!(is_removable_entry(
+            "media.opensubtitles_username",
+            Some("2026-12-25T00:00:00Z")
+        ));
+        assert!(!is_removable_entry("media.opensubtitles_username", None));
+    }
+
+    #[test]
+    fn manage_metadata_and_optional_details_are_descriptive() {
+        assert_eq!(
+            manage_mode("youtube.oauth.tokens.yt-primary"),
+            "oauth_managed"
+        );
+        assert_eq!(
+            manage_route("youtube.oauth.tokens.yt-primary"),
+            "/library/youtube"
+        );
+        assert_eq!(manage_mode("plex.token"), "oauth_or_token");
+        assert_eq!(manage_route("plex.token"), "/ops/plex");
+        assert_eq!(manage_mode("ptp.passkey"), "passkey_import");
+        assert_eq!(manage_route("ptp.passkey"), "/settings/indexers");
+        assert_eq!(manage_mode("livetv.source.src-1"), "settings_managed");
+        assert_eq!(manage_route("livetv.source.src-1"), "/ops/livetv");
+        assert_eq!(
+            manage_mode("irc.ann-1.nickserv_password"),
+            "settings_managed"
+        );
+        assert_eq!(
+            manage_route("irc.ann-1.nickserv_password"),
+            "/ops/automation"
+        );
+        assert_eq!(
+            manage_mode("email.capmail_provision_token"),
+            "settings_managed"
+        );
+        assert_eq!(
+            manage_route("email.capmail_provision_token"),
+            "/settings/notifications"
+        );
+        assert_eq!(manage_mode("clients.nzbget.password"), "settings_managed");
+        assert_eq!(manage_route("clients.nzbget.password"), "/settings/setup");
+        assert_eq!(manage_mode("media.tmdb_api_key"), "vault_direct");
+        assert_eq!(manage_route("media.tmdb_api_key"), "/settings/profiles");
+        assert_eq!(manage_route("web.auth_token"), "/settings/system");
+        assert_eq!(
+            optional_detail("media.tmdb_api_key", "Powers TMDB metadata."),
+            "Powers TMDB metadata."
+        );
+        assert_ne!(optional_detail("custom.opt", ""), "No value saved.");
     }
 }
