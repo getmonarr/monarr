@@ -37,6 +37,14 @@ pub fn torznab_router() -> Router<WebAppState> {
     Router::new()
         .route("/torznab", get(torznab_all_api))
         .route("/torznab/all/api", get(torznab_all_api))
+        .route(
+            "/torznab/swarm/api",
+            get(parity_ext::swarm_torznab_api_handler),
+        )
+        .route(
+            "/torznab/swarm/download/{token}",
+            get(parity_ext::swarm_torznab_download_handler),
+        )
         .route("/torznab/{indexer_id}/api", get(torznab_indexer_api))
         .route(
             "/torznab/api/v2.0/indexers/{indexer_id}/results/torznab",

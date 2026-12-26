@@ -8,7 +8,9 @@ use super::compat_bulk::{
 use super::*;
 use axum::body::Bytes;
 use monarr_core::secret::redact_json_secrets;
+use serde::Serialize;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
 const APP_PROFILES_SCOPE: &str = "app_profiles";
 const CONFIG_UI_SCOPE: &str = "config_ui";
@@ -2364,6 +2366,428 @@ pub(super) async fn nzbhydra_download_handler(
 }
 
 // ---------------------------------------------------------------------------
+// 8. Monarr Mycelium Local Swarm Torznab Endpoints (`/torznab/swarm/*`)
+// ---------------------------------------------------------------------------
+
+const SWARM_TORZNAB_TOKEN_CAP: usize = 4_096;
+const SWARM_TORZNAB_TOKEN_TTL_MINS: i64 = 15;
+const SWARM_TORZNAB_MAX_ITEMS: usize = 250;
+const SWARM_TORZNAB_MAX_TORRENT_BYTES: usize = 16 * 1024 * 1024;
+
+/// Normalized search query passed to an attached [`SwarmTorznabProvider`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SwarmTorznabQuery {
+    pub mode: String,
+    pub q: Option<String>,
+    pub imdb_id: Option<String>,
+    pub tmdb_id: Option<u64>,
+    pub tvdb_id: Option<u64>,
+    pub season: Option<u32>,
+    pub episode: Option<u32>,
+    pub categories: Vec<u32>,
+    pub limit: usize,
+    pub offset: usize,
+}
+
+/// Sanitized catalog release row exposed over `/torznab/swarm/api`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SwarmTorznabItem {
+    pub info_hash_v1: String,
+    pub raw_info_sha256: String,
+    pub title: String,
+    pub size_bytes: u64,
+    pub seeders: Option<u32>,
+    pub leechers: Option<u32>,
+    pub is_freeleech: bool,
+    pub upload_volume_factor: f64,
+    pub published_at: Option<String>,
+    pub quarantined_state: String,
+}
+
+/// Trait implemented by the swarm runtime to back `/torznab/swarm/api` and `/torznab/swarm/download/{token}`.
+///
+/// Attached via `axum::Extension<Arc<dyn SwarmTorznabProvider>>`. When absent or disabled,
+/// handlers fail closed with `503 Service Unavailable` XML.
+#[async_trait::async_trait]
+pub trait SwarmTorznabProvider: Send + Sync {
+    fn is_enabled(&self) -> bool {
+        true
+    }
+    async fn search(&self, query: &SwarmTorznabQuery)
+        -> monarr_core::Result<Vec<SwarmTorznabItem>>;
+    async fn fetch_torrent(&self, raw_info_sha256: &str) -> monarr_core::Result<Vec<u8>>;
+}
+
+type SwarmTokenEntry = (String, chrono::DateTime<chrono::Utc>);
+type SwarmTokenCacheInner = Arc<std::sync::Mutex<monarr_kernel::LruCache<String, SwarmTokenEntry>>>;
+
+/// Bounded 4,096-entry, 15-minute TTL token store keeping passkeys/hashes opaque on `/torznab/swarm/*`.
+#[derive(Clone)]
+pub struct SwarmTorznabTokenStore {
+    inner: SwarmTokenCacheInner,
+}
+
+impl Default for SwarmTorznabTokenStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SwarmTorznabTokenStore {
+    pub fn new() -> Self {
+        Self {
+            inner: Arc::new(std::sync::Mutex::new(monarr_kernel::LruCache::new(
+                SWARM_TORZNAB_TOKEN_CAP,
+            ))),
+        }
+    }
+
+    pub fn issue(&self, raw_info_sha256: &str) -> String {
+        let tok = uuid::Uuid::new_v4().simple().to_string();
+        let exp = chrono::Utc::now() + chrono::Duration::minutes(SWARM_TORZNAB_TOKEN_TTL_MINS);
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.insert(tok.clone(), (raw_info_sha256.to_ascii_lowercase(), exp));
+        tok
+    }
+
+    pub fn resolve(&self, token: &str) -> Option<String> {
+        let key = token.trim().to_string();
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let (sha, exp) = g.get(&key)?.clone();
+        if chrono::Utc::now() >= exp {
+            g.remove(&key);
+            return None;
+        }
+        Some(sha)
+    }
+}
+
+fn swarm_xml_escape(raw: &str) -> String {
+    monarr_core::strip_invalid_xml_chars(raw)
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+fn swarm_torznab_caps_xml() -> String {
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+<caps>\
+<server title=\"Monarr Mycelium\"/>\
+<limits max=\"250\" default=\"100\"/>\
+<searching>\
+<search available=\"yes\" supportedParams=\"q\"/>\
+<tv-search available=\"yes\" supportedParams=\"q,tvdbid,imdbid,tmdbid,season,ep\"/>\
+<movie-search available=\"yes\" supportedParams=\"q,imdbid,tmdbid\"/>\
+<music-search available=\"yes\" supportedParams=\"q\"/>\
+<book-search available=\"yes\" supportedParams=\"q\"/>\
+</searching>\
+</caps>"
+        .to_string()
+}
+
+fn swarm_torznab_rss_xml(items: &[SwarmTorznabItem], tokens: &SwarmTorznabTokenStore) -> String {
+    let mut xml = String::with_capacity(2048);
+    xml.push_str(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+<rss version=\"2.0\" xmlns:torznab=\"http://torznab.com/schemas/2015/feed\"><channel>\
+<title>Monarr Mycelium</title>\
+<description>Monarr Mycelium Local Swarm Catalog</description>",
+    );
+    for item in items.iter().take(SWARM_TORZNAB_MAX_ITEMS) {
+        if item.quarantined_state != "active" {
+            continue;
+        }
+        let sha = item.raw_info_sha256.trim().to_ascii_lowercase();
+        if sha.len() != 64
+            || !sha
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            continue;
+        }
+        let tok = tokens.issue(&sha);
+        let dl_path = format!("/torznab/swarm/download/{tok}");
+        xml.push_str("<item><title>");
+        xml.push_str(&swarm_xml_escape(&item.title));
+        xml.push_str("</title><guid isPermaLink=\"false\">");
+        xml.push_str(&swarm_xml_escape(&sha));
+        xml.push_str("</guid><link>");
+        xml.push_str(&dl_path);
+        xml.push_str("</link><size>");
+        xml.push_str(&item.size_bytes.to_string());
+        xml.push_str("</size>");
+        if let Some(ref pub_at) = item.published_at {
+            xml.push_str("<pubDate>");
+            xml.push_str(&swarm_xml_escape(pub_at));
+            xml.push_str("</pubDate>");
+        }
+        xml.push_str("<enclosure url=\"");
+        xml.push_str(&dl_path);
+        xml.push_str("\" length=\"");
+        xml.push_str(&item.size_bytes.to_string());
+        xml.push_str("\" type=\"application/x-bittorrent\"/>");
+        xml.push_str("<torznab:attr name=\"infohash\" value=\"");
+        xml.push_str(&swarm_xml_escape(&item.info_hash_v1.to_ascii_lowercase()));
+        xml.push_str("\"/>");
+        if let Some(s) = item.seeders {
+            xml.push_str("<torznab:attr name=\"seeders\" value=\"");
+            xml.push_str(&s.to_string());
+            xml.push_str("\"/>");
+        }
+        if let Some(l) = item.leechers {
+            xml.push_str("<torznab:attr name=\"peers\" value=\"");
+            xml.push_str(&l.to_string());
+            xml.push_str("\"/>");
+        }
+        xml.push_str("<torznab:attr name=\"downloadvolumefactor\" value=\"");
+        xml.push_str(if item.is_freeleech { "0" } else { "1" });
+        xml.push_str("\"/>");
+        let ul_factor = if item.upload_volume_factor.is_finite() && item.upload_volume_factor > 0.0
+        {
+            item.upload_volume_factor
+        } else {
+            1.0
+        };
+        xml.push_str("<torznab:attr name=\"uploadvolumefactor\" value=\"");
+        xml.push_str(&ul_factor.to_string());
+        xml.push_str("\"/></item>");
+    }
+    xml.push_str("</channel></rss>");
+    xml
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn swarm_torznab_api_handler(
+    State(st): State<WebAppState>,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+    gate_verified: Option<Extension<crate::TorznabGateVerified>>,
+    live: Option<Extension<crate::EffectiveWebConfig>>,
+    provider: Option<Extension<Arc<dyn SwarmTorznabProvider>>>,
+    token_store: Option<Extension<SwarmTorznabTokenStore>>,
+    headers: HeaderMap,
+    Query(params): Query<BTreeMap<String, String>>,
+) -> Response {
+    let cfg = live
+        .as_ref()
+        .map(|Extension(c)| c.0.as_ref())
+        .unwrap_or(&st.cfg);
+    if gate_verified.is_none()
+        && crate::validate_torznab_api_key(
+            cfg,
+            &st.control,
+            &headers,
+            params.get("apikey").map(String::as_str),
+            connect_info.map(|Extension(ConnectInfo(sa))| sa),
+        )
+        .await
+        .is_none()
+    {
+        return torznab_unauth_xml();
+    }
+    let Some(Extension(prov)) = provider else {
+        return nzbhydra_xml_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            500,
+            "Monarr Mycelium swarm catalog disabled or unavailable",
+        );
+    };
+    if !prov.is_enabled() {
+        return nzbhydra_xml_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            500,
+            "Monarr Mycelium swarm catalog is disabled",
+        );
+    }
+
+    let mode = params
+        .get("t")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    if mode == "caps" {
+        return (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "application/xml; charset=utf-8")],
+            swarm_torznab_caps_xml(),
+        )
+            .into_response();
+    }
+    let canonical_mode = match mode.as_str() {
+        "search" | "tvsearch" | "movie" | "music" | "book" => mode,
+        _ => {
+            return nzbhydra_xml_error(
+                StatusCode::BAD_REQUEST,
+                202,
+                "Unsupported Torznab function",
+            );
+        }
+    };
+
+    let categories = match params
+        .get("cat")
+        .map(String::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
+        Some(raw) => match raw
+            .split(',')
+            .map(|c| c.trim().parse::<u32>().ok().filter(|n| *n > 0))
+            .collect::<Option<Vec<_>>>()
+        {
+            Some(v) => v,
+            None => return nzbhydra_xml_error(StatusCode::BAD_REQUEST, 201, "Invalid categories"),
+        },
+        None => Vec::new(),
+    };
+    let limit = params
+        .get("limit")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(100)
+        .clamp(1, SWARM_TORZNAB_MAX_ITEMS);
+    let offset = params
+        .get("offset")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(0)
+        .min(100_000);
+    let query = SwarmTorznabQuery {
+        mode: canonical_mode,
+        q: params
+            .get("q")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+        imdb_id: params
+            .get("imdbid")
+            .map(|s| {
+                let t = s.trim();
+                if t.starts_with("tt") {
+                    t.to_string()
+                } else {
+                    format!("tt{t}")
+                }
+            })
+            .filter(|s| s.len() > 2),
+        tmdb_id: params.get("tmdbid").and_then(|s| s.trim().parse().ok()),
+        tvdb_id: params.get("tvdbid").and_then(|s| s.trim().parse().ok()),
+        season: params.get("season").and_then(|s| s.trim().parse().ok()),
+        episode: params.get("ep").and_then(|s| s.trim().parse().ok()),
+        categories,
+        limit,
+        offset,
+    };
+
+    let tokens = token_store
+        .map(|Extension(ts)| ts)
+        .unwrap_or_else(default_swarm_torznab_tokens);
+    match prov.search(&query).await {
+        Ok(items) => (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "application/rss+xml; charset=utf-8")],
+            swarm_torznab_rss_xml(&items, &tokens),
+        )
+            .into_response(),
+        Err(e) => {
+            if e.is_module_unavailable() {
+                nzbhydra_xml_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    500,
+                    "Monarr Mycelium swarm catalog unavailable",
+                )
+            } else {
+                nzbhydra_xml_error(StatusCode::BAD_GATEWAY, 500, "Swarm catalog query failed")
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn swarm_torznab_download_handler(
+    State(st): State<WebAppState>,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+    gate_verified: Option<Extension<crate::TorznabGateVerified>>,
+    live: Option<Extension<crate::EffectiveWebConfig>>,
+    provider: Option<Extension<Arc<dyn SwarmTorznabProvider>>>,
+    token_store: Option<Extension<SwarmTorznabTokenStore>>,
+    headers: HeaderMap,
+    AxumPath(token): AxumPath<String>,
+    Query(q): Query<NzbHydraDownloadQuery>,
+) -> Response {
+    let cfg = live
+        .as_ref()
+        .map(|Extension(c)| c.0.as_ref())
+        .unwrap_or(&st.cfg);
+    if gate_verified.is_none()
+        && crate::validate_torznab_api_key(
+            cfg,
+            &st.control,
+            &headers,
+            q.apikey.as_deref(),
+            connect_info.map(|Extension(ConnectInfo(sa))| sa),
+        )
+        .await
+        .is_none()
+    {
+        return torznab_unauth_xml();
+    }
+    let Some(Extension(prov)) = provider else {
+        return nzbhydra_xml_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            500,
+            "Monarr Mycelium swarm catalog disabled or unavailable",
+        );
+    };
+    if !prov.is_enabled() {
+        return nzbhydra_xml_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            500,
+            "Monarr Mycelium swarm catalog is disabled",
+        );
+    }
+    let tok = token.trim();
+    if tok.is_empty() || tok.len() > 64 || !tok.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return nzbhydra_xml_error(StatusCode::BAD_REQUEST, 201, "Invalid swarm download token");
+    }
+    let tokens = token_store
+        .map(|Extension(ts)| ts)
+        .unwrap_or_else(default_swarm_torznab_tokens);
+    let Some(raw_sha) = tokens.resolve(tok) else {
+        return nzbhydra_xml_error(
+            StatusCode::NOT_FOUND,
+            203,
+            "Swarm download token expired or unknown",
+        );
+    };
+    match prov.fetch_torrent(&raw_sha).await {
+        Ok(bytes) => {
+            if bytes.is_empty() || bytes.len() > SWARM_TORZNAB_MAX_TORRENT_BYTES {
+                return nzbhydra_xml_error(
+                    StatusCode::BAD_GATEWAY,
+                    500,
+                    "Swarm torrent payload size invalid",
+                );
+            }
+            if bytes.first() != Some(&b'd') || bytes.last() != Some(&b'e') {
+                return nzbhydra_xml_error(
+                    StatusCode::BAD_GATEWAY,
+                    500,
+                    "Swarm torrent payload is not valid bencode",
+                );
+            }
+            attachment_response(
+                bytes,
+                "application/x-bittorrent".to_string(),
+                format!("{}.torrent", &raw_sha[..16]),
+            )
+        }
+        Err(_) => nzbhydra_xml_error(StatusCode::NOT_FOUND, 203, "Swarm torrent unavailable"),
+    }
+}
+
+fn default_swarm_torznab_tokens() -> SwarmTorznabTokenStore {
+    static STORE: std::sync::OnceLock<SwarmTorznabTokenStore> = std::sync::OnceLock::new();
+    STORE.get_or_init(SwarmTorznabTokenStore::new).clone()
+}
+
+// ---------------------------------------------------------------------------
 // Unit Tests
 // ---------------------------------------------------------------------------
 
@@ -3339,5 +3763,202 @@ mod tests {
             ctrl.torznab_downloads.lock().unwrap().as_slice(),
             &[("idx-enabled".to_string(), "tok-valid".to_string())]
         );
+    }
+
+    struct MockSwarmTorznab {
+        enabled: bool,
+        items: Vec<SwarmTorznabItem>,
+        torrent: Vec<u8>,
+    }
+
+    #[async_trait]
+    impl SwarmTorznabProvider for MockSwarmTorznab {
+        fn is_enabled(&self) -> bool {
+            self.enabled
+        }
+
+        async fn search(
+            &self,
+            _query: &SwarmTorznabQuery,
+        ) -> monarr_core::Result<Vec<SwarmTorznabItem>> {
+            Ok(self.items.clone())
+        }
+
+        async fn fetch_torrent(&self, _raw_info_sha256: &str) -> monarr_core::Result<Vec<u8>> {
+            Ok(self.torrent.clone())
+        }
+    }
+
+    #[tokio::test]
+    async fn swarm_torznab_fails_closed_when_absent_or_disabled_and_emits_zero_passkeys() {
+        let ctrl = Arc::new(ExtMockControl::default());
+
+        // 1. Absent provider -> fail-closed 503.
+        let r_absent = hydra_app(Arc::clone(&ctrl))
+            .oneshot(
+                Request::builder()
+                    .uri("/torznab/swarm/api?t=caps&apikey=hydra-key")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_absent.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        // 2. Disabled provider -> fail-closed 503.
+        let disabled_prov: Arc<dyn SwarmTorznabProvider> = Arc::new(MockSwarmTorznab {
+            enabled: false,
+            items: vec![],
+            torrent: vec![],
+        });
+        let r_disabled = hydra_app(Arc::clone(&ctrl))
+            .layer(Extension(disabled_prov))
+            .oneshot(
+                Request::builder()
+                    .uri("/torznab/swarm/api?t=search&q=dune&apikey=hydra-key")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_disabled.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        // 3. Wrong API key -> 401.
+        let active_sha = "d".repeat(64);
+        let tokens = SwarmTorznabTokenStore::new();
+        let active_prov: Arc<dyn SwarmTorznabProvider> = Arc::new(MockSwarmTorznab {
+            enabled: true,
+            items: vec![
+                SwarmTorznabItem {
+                    info_hash_v1: "a".repeat(40),
+                    raw_info_sha256: active_sha.clone(),
+                    title: "Dune.2024.2160p.DV-MYC".into(),
+                    size_bytes: 1_234_567,
+                    seeders: Some(9),
+                    leechers: Some(2),
+                    is_freeleech: true,
+                    upload_volume_factor: 2.0,
+                    published_at: Some("Sat, 26 Dec 2026 00:00:00 +0000".into()),
+                    quarantined_state: "active".into(),
+                },
+                SwarmTorznabItem {
+                    info_hash_v1: "b".repeat(40),
+                    raw_info_sha256: "e".repeat(64),
+                    title: "Hidden.Quarantined".into(),
+                    size_bytes: 100,
+                    seeders: Some(1),
+                    leechers: Some(0),
+                    is_freeleech: false,
+                    upload_volume_factor: 1.0,
+                    published_at: None,
+                    quarantined_state: "soft_quarantined".into(),
+                },
+            ],
+            torrent: b"d4:infod1:ai1eee".to_vec(),
+        });
+        let app = hydra_app(Arc::clone(&ctrl))
+            .layer(Extension(active_prov))
+            .layer(Extension(tokens));
+
+        let r_unauth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/torznab/swarm/api?t=caps&apikey=wrong")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // 4. All modes (caps, search, tvsearch, movie, music, book) succeed.
+        for mode in ["caps", "search", "tvsearch", "movie", "music", "book"] {
+            let r = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("/torznab/swarm/api?t={mode}&apikey=hydra-key"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::OK, "mode={mode}");
+        }
+
+        // 5. XML emits opaque download token, hides quarantined, leaks zero passkeys/apikeys.
+        let r_search = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/torznab/swarm/api?t=search&q=dune&apikey=hydra-key")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = String::from_utf8(
+            axum::body::to_bytes(r_search.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(body.contains("Dune.2024.2160p.DV-MYC"));
+        assert!(!body.contains("Hidden.Quarantined"));
+        assert!(!body.contains("passkey"));
+        assert!(!body.contains("hydra-key"));
+        let tok = body
+            .split_once("/torznab/swarm/download/")
+            .unwrap()
+            .1
+            .split(['<', '"'])
+            .next()
+            .unwrap();
+
+        // 6. Opaque token downloads verified bencoded .torrent; bad token returns 400/404.
+        let r_dl = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/torznab/swarm/download/{tok}?apikey=hydra-key"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_dl.status(), StatusCode::OK);
+        assert_eq!(
+            r_dl.headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/x-bittorrent")
+        );
+
+        let r_bad_tok = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/torznab/swarm/download/not-hex!token?apikey=hydra-key")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_bad_tok.status(), StatusCode::BAD_REQUEST);
+
+        let r_unknown_tok = app
+            .oneshot(
+                Request::builder()
+                    .uri(
+                        "/torznab/swarm/download/0123456789abcdef0123456789abcdef?apikey=hydra-key",
+                    )
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_unknown_tok.status(), StatusCode::NOT_FOUND);
     }
 }

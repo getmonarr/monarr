@@ -20,6 +20,7 @@ mod proxy_tests;
 pub mod ptp;
 pub mod rss;
 mod search_pages;
+pub mod swarm;
 pub mod telemetry;
 pub mod torznab;
 
@@ -316,6 +317,33 @@ pub fn validate_indexer_url_for_kind(
     kind: IndexerKind,
 ) -> Result<url::Url> {
     let trimmed = raw.trim();
+    if kind == IndexerKind::MonarrSwarm {
+        let candidate = if trimmed.is_empty() {
+            "monarr-swarm+https://swarm.local/"
+        } else {
+            trimmed
+        };
+        let stripped = candidate
+            .strip_prefix("monarr-swarm+https://")
+            .or_else(|| candidate.strip_prefix("MONARR-SWARM+HTTPS://"))
+            .ok_or_else(|| {
+                MonarrError::Policy(format!(
+                    "MonarrSwarm indexer '{indexer_id}' URL must use monarr-swarm+https:// scheme"
+                ))
+            })?;
+        let http_probe = format!("https://{stripped}");
+        let parsed = url::Url::parse(&http_probe).map_err(|e| {
+            MonarrError::Config(format!(
+                "invalid MonarrSwarm indexer '{indexer_id}' url: {e}"
+            ))
+        })?;
+        if parsed.host_str().is_some_and(is_btn_domain) || is_btn_domain(&http_probe) {
+            return Err(MonarrError::Policy(format!(
+                "MonarrSwarm indexer '{indexer_id}' cannot target BTN domain"
+            )));
+        }
+        return Ok(parsed);
+    }
     if kind == IndexerKind::BtnJsonRpc && trimmed.is_empty() {
         return url::Url::parse("https://api.broadcasthe.net/")
             .map_err(|e| MonarrError::Internal(format!("invalid default BTN URL: {e}")));
@@ -3363,6 +3391,10 @@ impl IndexerHub {
                 IndexerKind::Nyaa => {
                     Arc::new(rss::NyaaAdapter::new(cfg.clone(), active_http.clone()))
                 }
+                IndexerKind::MonarrSwarm => Arc::new(swarm::SwarmIndexer::disabled(
+                    cfg.id.clone(),
+                    cfg.name.clone(),
+                )),
             }
         };
         let supported_kinds = infer_supported_kinds(&cfg.categories);
@@ -3373,7 +3405,7 @@ impl IndexerHub {
                 IndexerKind::BeyondHd => {
                     vec![ExternalIdScheme::Imdb, ExternalIdScheme::Tmdb]
                 }
-                IndexerKind::Unit3d => {
+                IndexerKind::Unit3d | IndexerKind::MonarrSwarm => {
                     vec![
                         ExternalIdScheme::Imdb,
                         ExternalIdScheme::Tmdb,
@@ -3499,7 +3531,8 @@ impl IndexerHub {
             | IndexerKind::FileList
             | IndexerKind::Avistaz
             | IndexerKind::Unit3d
-            | IndexerKind::Gazelle => Some("private".to_string()),
+            | IndexerKind::Gazelle
+            | IndexerKind::MonarrSwarm => Some("private".to_string()),
             IndexerKind::TorrentRss | IndexerKind::Nyaa => Some("public".to_string()),
             IndexerKind::Torznab | IndexerKind::Newznab => None,
         };
@@ -3512,6 +3545,7 @@ impl IndexerHub {
             IndexerKind::Avistaz => Some("AvistaZ".to_string()),
             IndexerKind::Unit3d => Some("UNIT3D".to_string()),
             IndexerKind::Gazelle => Some("Gazelle".to_string()),
+            IndexerKind::MonarrSwarm => Some("MonarrSwarm".to_string()),
             _ => None,
         };
         let categories_count = cfg.categories.len();

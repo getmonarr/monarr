@@ -1685,6 +1685,8 @@ pub enum IndexerKind {
     Avistaz,
     TorrentRss,
     Nyaa,
+    #[serde(alias = "mycelium")]
+    MonarrSwarm,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

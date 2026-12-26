@@ -13,6 +13,7 @@ workspace = true
 
 [dependencies]
 async-trait.workspace = true
+axum.workspace = true
 base64.workspace = true
 blake3.workspace = true
 chrono.workspace = true
@@ -43,5 +44,4 @@ uuid.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
-axum.workspace = true
 tempfile.workspace = true

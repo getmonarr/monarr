@@ -7,7 +7,11 @@
 //! files are created on disk.
 
 pub mod backend;
+pub mod catalog;
 pub mod db;
+pub mod mirror;
+pub mod pos;
+pub mod quorum;
 
 pub use backend::{
     is_swarm_manifest_uri, open_seed_nofollow, strict_swarm_bt_config, validate_swarm_metainfo,

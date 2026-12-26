@@ -1613,4 +1613,14 @@ impl SwarmCatalogDb {
             })
             .await
     }
+
+    /// Crate-internal access to the dedicated single-writer `swarm_catalog.db` actor
+    /// so `catalog.rs` reuses the same `EXCLUSIVE` connection without reopening the file.
+    pub(crate) async fn call_conn<T, F>(&self, op: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Connection) -> Result<T> + Send + 'static,
+    {
+        self.handle.call(op).await
+    }
 }
