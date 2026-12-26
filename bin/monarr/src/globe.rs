@@ -464,6 +464,9 @@ impl GlobeService {
         let mut backends_out: Vec<GlobeBackendSummary> = Vec::new();
         let mut backend_idx: HashMap<(String, String), usize> = HashMap::new();
         for c in clients {
+            if c.backend == TransferBackendKind::MonarrSwarm {
+                continue;
+            }
             let inst_raw = c.instance_id.trim();
             let inst_key = inst_raw.to_ascii_lowercase();
             let k = (backend_key(c.backend).to_string(), inst_key);
@@ -491,6 +494,11 @@ impl GlobeService {
         let prev_live = self.prev_live.lock().map(|g| g.clone()).unwrap_or_default();
 
         for batch in batches {
+            if batch.backend == TransferBackendKind::MonarrSwarm {
+                stats.private_swarm_peers =
+                    stats.private_swarm_peers.saturating_add(batch.peers.len());
+                continue;
+            }
             let inst_raw = batch.instance_id.trim();
             let bk_key = (
                 backend_key(batch.backend).to_string(),
@@ -696,7 +704,7 @@ impl GlobeService {
             home: self.home_anchor(cfg),
             atlas: self.atlas_status(),
             stats,
-            active_backend: backend_filter,
+            active_backend: backend_filter.filter(|b| *b != TransferBackendKind::MonarrSwarm),
             backends: backends_out,
             torrents,
             peers: peers_out,
@@ -713,6 +721,9 @@ impl GlobeService {
         let mut answered = HashSet::new();
 
         for batch in batches {
+            if batch.backend == TransferBackendKind::MonarrSwarm {
+                continue;
+            }
             let hash_low = batch.info_hash.to_ascii_lowercase();
             let client = format!(
                 "{}:{}",
@@ -1332,6 +1343,32 @@ mod tests {
                 .iter()
                 .fold((0, 0), |(i, o), r| (i + r.bytes_in, o + r.bytes_out))
         };
+        let mut private = batch("private-client", "private-hash", "9.9.9.9", 500, 20);
+        private.backend = TransferBackendKind::MonarrSwarm;
+        for down in [500, 600] {
+            private.peers[0].downloaded_bytes = down;
+            let batches = std::slice::from_ref(&private);
+            let snapshot = globe.build_snapshot(
+                &MonarrConfig::default(),
+                batches,
+                &[],
+                None,
+                Some(private.backend),
+                None,
+            );
+            assert_eq!(snapshot.stats.private_swarm_peers, 1);
+            assert_eq!(snapshot.stats.total_peers, 0);
+            assert_eq!(snapshot.stats.total_dl_bps, 0);
+            assert!(snapshot.active_backend.is_none() && snapshot.backends.is_empty());
+            assert!(
+                snapshot.peers.is_empty()
+                    && snapshot.torrents.is_empty()
+                    && snapshot.pulses.is_empty()
+            );
+            assert_eq!(read(batches), (0, 0));
+        }
+        assert!(globe.prev_live.lock().unwrap().is_empty());
+        assert!(globe.prev_history.lock().unwrap().peers.is_empty());
         // Connected before this start: earlier traffic may already be recorded.
         assert_eq!(read(&[batch("a", "h1", "8.8.8.8", 5_000, 700)]), (0, 0));
         assert_eq!(read(&[batch("a", "h1", "8.8.8.8", 5_100, 750)]), (100, 50));

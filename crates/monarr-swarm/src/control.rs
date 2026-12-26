@@ -1,0 +1,741 @@
+//! Shared operator surface. Identity and privileges come from verified local state,
+//! never from HTTP, MCP or CLI request fields.
+use crate::{
+    flagging::{SubmitFlagInput, SwarmFlaggingService},
+    ingest::{self, SwarmIngestPolicy},
+    requests::{CreateRequestInput, SwarmRequestService},
+    MonarrSwarmBackend, SwarmDb, SwarmModule,
+};
+use chrono::{DateTime, Utc};
+use monarr_core::{MonarrError, Result, SecretString, TransferBackend};
+use monarr_swarm_crypto::SwarmSigningKey;
+use monarr_swarm_econ::{flagging::FlagEvidence, Rank};
+use rusqlite::{params, OptionalExtension};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use uuid::Uuid;
+
+mod billing;
+mod membership;
+use membership::Member;
+
+fn policy(msg: &str) -> MonarrError {
+    MonarrError::Policy(msg.into())
+}
+fn db_err(e: rusqlite::Error) -> MonarrError {
+    MonarrError::Database(e.to_string())
+}
+fn required<'a>(body: &'a Value, field: &str) -> Result<&'a str> {
+    body[field]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| MonarrError::Parse(format!("{field} required")))
+}
+fn sql_rows(conn: &rusqlite::Connection, query: &str, now: i64) -> Result<Vec<Value>> {
+    let mut stmt = conn.prepare(query).map_err(db_err)?;
+    let rows = stmt
+        .query_map([now], |row| row.get::<_, String>(0))
+        .map_err(db_err)?;
+    rows.map(|r| {
+        serde_json::from_str(&r.map_err(db_err)?).map_err(|_| policy("invalid persisted row"))
+    })
+    .collect()
+}
+
+#[derive(Deserialize, Default)]
+struct PolicyUpdate {
+    auto_publish_enabled: Option<bool>,
+    auto_cross_seed_enabled: Option<bool>,
+    max_auto_publishes_per_hour: Option<u32>,
+    require_probe_ok: Option<bool>,
+    min_height_px: Option<u32>,
+}
+
+impl SwarmDb {
+    async fn controls(
+        &self,
+        update: Option<PolicyUpdate>,
+        cryo: Option<bool>,
+        dry: bool,
+    ) -> Result<(bool, SwarmIngestPolicy)> {
+        self.call_conn(move |conn| {
+            let (active, raw): (bool, Option<String>) = conn
+                .query_row(
+                    "SELECT cryo,policy_json FROM swarm_controls WHERE singleton=1",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .map_err(db_err)?;
+            let mut p: SwarmIngestPolicy = raw
+                .as_deref()
+                .map(serde_json::from_str)
+                .transpose()
+                .map_err(|_| policy("invalid stored ingest policy"))?
+                .unwrap_or_default();
+            let write = update.is_some() || cryo.is_some();
+            if let Some(patch) = update {
+                if let Some(v) = patch.auto_publish_enabled {
+                    p.auto_publish_enabled = v;
+                }
+                if let Some(v) = patch.auto_cross_seed_enabled {
+                    p.auto_cross_seed_enabled = v;
+                }
+                if let Some(v) = patch.min_height_px {
+                    p.min_height_px = (v > 0).then_some(v);
+                }
+                if let Some(v) = patch.require_probe_ok {
+                    p.require_probe_ok = v;
+                }
+                if let Some(v) = patch.max_auto_publishes_per_hour {
+                    p.max_auto_publishes_per_hour = v.min(ingest::HARD_MAX_AUTO_PUBLISHES_PER_HOUR);
+                }
+            }
+            let active = cryo.unwrap_or(active);
+            if write && !dry {
+                let val = serde_json::to_string(&p).map_err(|_| policy("invalid ingest policy"))?;
+                conn.execute(
+                    "UPDATE swarm_controls SET cryo=?1, policy_json=?2 WHERE singleton=1",
+                    params![active, val],
+                )
+                .map_err(db_err)?;
+            }
+            Ok((active, p))
+        })
+        .await
+    }
+
+    async fn standing(&self, now: i64) -> Result<Value> {
+        self.call_conn(move |conn|{
+            let raw:String=conn.query_row(
+                "SELECT json_object(
+                'member_id',i.member_id,
+                'lease_ttl_secs',(SELECT max(0,unixepoch(expires_at)-?1) FROM swarm_standing_leases WHERE member_id=i.member_id AND revoked_at IS NULL AND unixepoch(issued_at)<=?1 ORDER BY julianday(issued_at) DESC LIMIT 1),
+                'lease_standing',(SELECT standing FROM swarm_standing_leases WHERE member_id=i.member_id AND revoked_at IS NULL AND unixepoch(issued_at)<=?1 ORDER BY julianday(issued_at) DESC LIMIT 1),
+                'psk_ttl_secs',(SELECT max(0,unixepoch(expires_at)-?1) FROM swarm_operational_epochs WHERE unixepoch(starts_at)<=?1 ORDER BY epoch_day DESC LIMIT 1),
+                'pos_wake_margin_ms',(SELECT 15000-phase1_wake_ms FROM swarm_pos_journal WHERE seeder_id=i.member_id ORDER BY julianday(created_at) DESC LIMIT 1),
+                'balance_mbp',(SELECT coalesce(sum(delta_mbp),0) FROM swarm_ledger_legs WHERE account_id='USER:'||i.member_id),
+                'unpaid_clawback_debt_mbp',coalesce(m.unpaid_clawback_debt_mbp,0),
+                'self_retract_count_90d',coalesce((SELECT sum(retract_count) FROM swarm_self_retracts sr WHERE sr.member_id=m.member_id AND sr.retracted_at>=?1-7776000),0),
+                'auto_ingest_paused_reason',m.auto_ingest_paused_reason,
+                'activation_proof_claimed',coalesce(m.activation_proof_claimed,0))
+                FROM swarm_controls c LEFT JOIN swarm_identity i ON i.singleton=c.singleton LEFT JOIN swarm_member_state m ON i.member_id=m.member_id", [now], |r|r.get(0)).map_err(db_err)?;
+            let mut v:Value=serde_json::from_str(&raw).map_err(|_| policy("invalid standing"))?;
+            v["activation_proof_claimed"]=json!(v["activation_proof_claimed"]==1);
+            v["obligations"]=json!(sql_rows(conn,"SELECT json_object('info_hash_v1',info_hash_v1,'release_title',release_title,'status',status,'required_seed_secs',required_seed_secs,'verified_seed_secs',verified_seed_secs,'window_deadline_at',window_deadline_at,'remaining_secs',unixepoch(window_deadline_at)-?1,'last_pos_wake_ms',last_pos_wake_ms,'last_pos_burst_ms',last_pos_burst_ms) FROM swarm_obligations ORDER BY window_deadline_at LIMIT 500",now)?);
+            Ok(v)
+        }).await
+    }
+
+    async fn tree(&self, now: i64) -> Result<Value> {
+        self.call_conn(move |conn|{
+            let edges=sql_rows(conn,"WITH RECURSIVE frozen(cert_id) AS (
+                SELECT target FROM swarm_invite_freezes WHERE expires_at>?1
+                UNION SELECT t.cert_id FROM swarm_tree_edges t JOIN frozen p ON t.parent_id=p.cert_id)
+                SELECT json_object('member_id',member_id,'parent_id',parent_id,'tree_depth',tree_depth,
+                    'standing',standing,'bv_exclusion_until',bv_exclusion_until,'invites_frozen',json(CASE WHEN cert_id IN frozen THEN 'true' ELSE 'false' END))
+                    FROM swarm_tree_edges ORDER BY tree_depth,member_id LIMIT 1000",now)?;
+            let frozen=edges.iter().filter(|v|v["invites_frozen"]==true).count();
+            Ok(json!({"max_depth":4,"summary":{"node_count":edges.len(),"frozen_count":frozen},"edges":edges}))
+        }).await
+    }
+}
+
+impl SwarmModule {
+    /// Secret arguments are passed out of band only by the local CLI.
+    pub async fn dispatch(
+        &self,
+        action: &str,
+        body: Value,
+        secret: Option<&SecretString>,
+        key: Option<&SecretString>,
+    ) -> Result<Value> {
+        if !self.config().enabled {
+            return Err(policy("Mycelium disabled"));
+        }
+        let backend = self.ensure_opened().await?;
+        let db = backend.swarm_db();
+        let catalog = backend.catalog_db();
+        let now = Utc::now();
+        let ts = now.timestamp();
+        let dry = match body.get("dry_run") {
+            None => true,
+            Some(Value::Bool(v)) => *v,
+            _ => return Err(policy("dry_run must be boolean")),
+        };
+        let requests = SwarmRequestService::new(db.clone());
+        match action {
+            "cryo_freeze"=>{
+                let enabled=body["enabled"].as_bool().ok_or_else(||policy("enabled must be boolean"))?;
+                db.controls(None,Some(enabled),dry).await?;
+                return Ok(json!({"dry_run":dry,"cryo_active":enabled,"applied":!dry}));
+            }
+            "ingest_policy_set"=>{
+                let patch:PolicyUpdate=serde_json::from_value(body).map_err(|_|policy("invalid ingest policy update"))?;
+                let (_,p)=db.controls(Some(patch),None,dry).await?;
+                return Ok(json!({"dry_run":dry,"applied":!dry,"policy":p}));
+            }
+            "tree"=>return db.tree(ts).await,
+            "search"=>{
+                let q=required(&body,"query")?;
+                let limit=body["limit"].as_u64().unwrap_or(20).clamp(1,100) as usize;
+                let hits=catalog.search_fts(q.into(),limit).await?;
+                let rows: Vec<_>=hits.into_iter().map(|h|json!({"info_hash_v1":h.info_hash_v1,"raw_info_sha256":h.raw_info_sha256,"title":h.title,"release_group":h.release_group,"edition":h.edition,"quarantined_state":h.quarantined_state})).collect();
+                return Ok(json!({"query":q,"count":rows.len(),"results":rows}));
+            }
+            "requests"=>{
+                let rows: Vec<_>=requests.list_open_requests().await?.into_iter().map(|r|json!({
+                    "request_id":r.request_id,"requester_id":r.requester_id,"media_kind":r.media_kind,"title":r.title,
+                    "fenced_peer_notes":r.fenced_peer_notes,"escrow_mbp":r.escrow_mbp,"burn_mbp":r.burn_mbp,
+                    "status":r.status,"filled_info_hash":r.filled_info_hash,"filler_id":r.filler_id,"expires_at":r.expires_at
+                })).collect();
+                return Ok(json!({"requests":rows}));
+            }
+            "bounties"=>return catalog.call_conn(move |c|{
+                let rows=sql_rows(c,"SELECT json_object('info_hash_v1',info_hash_v1,'title',title,'bounty_multiplier',bounty_multiplier,'effective_seeders_subnets',effective_seeders_subnets,'fulfills_request_id',fulfills_request_id,'quarantined_state',quarantined_state,'is_freeleech',json(CASE WHEN is_freeleech=1 THEN 'true' ELSE 'false' END)) FROM catalog_releases WHERE quarantined_state='active' AND unixepoch(published_at)<=?1 ORDER BY bounty_multiplier DESC,log_seq DESC LIMIT 50",ts)?;
+                Ok(json!({"bounties":rows}))
+            }).await,
+            "flags"=>{
+                let flags=db.call_conn(move |c|sql_rows(c,"SELECT json_object('flag_id',flag_id,'info_hash_v1',info_hash_v1,'reason_code',reason_code,'severity_class',severity_class,'bond_mbp',bond_mbp,'status',status,'created_at',created_at) FROM swarm_flags WHERE unixepoch(created_at)<=?1 ORDER BY created_at DESC LIMIT 500",ts)).await?;
+                let state=if let Some(member)=db.member().await? {
+                    Some(SwarmFlaggingService::new(db.clone(),catalog.clone(),member.swarm).member_state(&member.id,ts).await?)
+                }else{None};
+                return Ok(json!({"flags":flags,"member_state":state}));
+            }
+            "diagnostics"=>{
+                let sw=db.pragma_snapshot().await?;
+                let cat=catalog.pragma_snapshot().await?;
+                let valid=|p:&crate::DbPragmaSnapshot|p.synchronous==2 && p.locking_mode.eq_ignore_ascii_case("exclusive") && p.journal_mode.eq_ignore_ascii_case("wal");
+                return Ok(json!({"swarm_db_integrity":db.integrity_check().await?,"catalog_db_integrity":catalog.integrity_check().await?,
+                    "swarm_db_journal_mode":sw.journal_mode,"catalog_db_journal_mode":cat.journal_mode,
+                    "swarm_db_locking_mode":sw.locking_mode,"catalog_db_locking_mode":cat.locking_mode,
+                    "cache_total_bytes":catalog.cache_total_bytes().await?,"cache_max_bytes":self.config().catalog_cache_max_bytes,
+                    "data_dir_exists":self.paths().root().exists(),"checks":[{"name":"swarm_db_exclusive_wal_full","ok":valid(&sw)},{"name":"catalog_db_exclusive_wal_full","ok":valid(&cat)}]}));
+            }
+            "request_create" if dry=>{
+                let amount=body["escrow_mbp"].as_i64().ok_or_else(||policy("escrow_mbp required"))?;
+                required(&body,"title")?;
+                return Ok(json!({"dry_run":true,"cost_preview":SwarmRequestService::preview_create(amount,false)?}));
+            }
+            "voucher_redeem"=>return self.redeem(db,secret,key,dry,now).await,
+            "invites"=>if let Some(token)=secret{
+                return db.install_lease(&body,token.expose_secret(),key,now,dry).await;
+            },
+            "ignition"=>return self.ignition().await,
+            _=>{}
+        }
+        let (cryo, mut p) = db.controls(None, None, true).await?;
+        if matches!(
+            action,
+            "status" | "standing" | "ingest_policy" | "ingest_preview"
+        ) {
+            let mut v = db.standing(ts).await?;
+            let pause = if cryo {
+                Some("cryo_freeze".to_owned())
+            } else {
+                ingest::query_active_auto_publish_flag_reason(db)
+                    .await?
+                    .or_else(|| v["auto_ingest_paused_reason"].as_str().map(str::to_owned))
+            };
+            p.circuit_breaker_paused_reason = pause.clone();
+            if action == "ingest_policy" {
+                let mut val = json!(p);
+                val["recent_auto_publishes_1h"] =
+                    json!(ingest::count_recent_auto_publishes(db, now).await?);
+                val["hard_max_auto_publishes_per_hour"] =
+                    json!(ingest::HARD_MAX_AUTO_PUBLISHES_PER_HOUR);
+                val["walls"] = json!([
+                    "Tracker isolation",
+                    "Separate egress and identity",
+                    "Private hybrid metainfo",
+                    "No-follow copy-on-write seeds"
+                ]);
+                return Ok(val);
+            }
+            if action == "ingest_preview" {
+                return backend
+                    .preview(&p, &body, v["member_id"].as_str().unwrap_or_default(), now)
+                    .await;
+            }
+            let (level, label) = if v["member_id"].is_null() {
+                (1, "Not enrolled")
+            } else if v["unpaid_clawback_debt_mbp"].as_i64().unwrap_or(0) > 0 {
+                (2, "Debt outstanding")
+            } else if v["lease_ttl_secs"].as_i64().unwrap_or_default() <= 0
+                || v["lease_standing"] != "ACTIVE"
+            {
+                (1, "No active lease")
+            } else if pause.is_some() {
+                (1, "Paused")
+            } else if v["psk_ttl_secs"].as_i64().unwrap_or_default() <= 0 {
+                (1, "Epoch key unavailable")
+            } else {
+                (0, "Healthy")
+            };
+            let sync:Option<i64>=catalog.call_conn(move |c| c.query_row("SELECT max(0,?1-unixepoch(last_synced_at)) FROM catalog_sync_state WHERE singleton=1",[ts],|r|r.get(0)).optional().map_err(db_err)).await?;
+            let peers = backend.list_transfers().await?.iter().fold(0i64, |n, t| {
+                n.saturating_add(t.num_seeds.unwrap_or(0).max(0))
+                    .saturating_add(t.num_leechs.unwrap_or(0).max(0))
+            });
+            if action == "status" {
+                v.as_object_mut().unwrap().remove("obligations");
+            }
+            let extra = json!({"module":"swarm","compiled":true,"enabled":true,"opened":true,"peer_transport_available":false,"standing_state":level,"standing_label":label,"urgent_count":usize::from(level==2),
+                "auto_ingest_paused_reason":pause,"catalog_sync_age_secs":sync,"cryo_active":cryo,"private_swarm_peers":peers,"observed_at":now});
+            v.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            return Ok(v);
+        }
+        let member = db
+            .member()
+            .await?
+            .ok_or_else(|| policy("Mycelium enrollment required"))?;
+        if matches!(action, "adopt" | "subtree_freeze") {
+            return db.governance(action, &body, member, now, dry).await;
+        }
+        if cryo || !member.active {
+            return Err(policy(
+                "active standing lease required and Cryo-Freeze must be off",
+            ));
+        }
+        let sign = member.signer(key)?;
+        let flags = SwarmFlaggingService::new(db.clone(), catalog.clone(), member.swarm.clone());
+        match action {
+            "invites" => db.invite(member, &body, sign, now, dry).await,
+            "request_create" => {
+                let input = CreateRequestInput {
+                    request_id: Uuid::new_v4().to_string(),
+                    requester_id: member.id,
+                    requester_subtree: member.cluster,
+                    requester_subnet: member.subnet,
+                    requester_is_vanguard: false,
+                    title: required(&body, "title")?.to_owned(),
+                    media_kind: body["media_kind"].as_str().unwrap_or("movie").to_owned(),
+                    imdb_id: None,
+                    tmdb_id: None,
+                    tvdb_id: None,
+                    season: None,
+                    episode: None,
+                    peer_notes: body["notes"].as_str().map(str::to_owned),
+                    quality_contract: Default::default(),
+                    amount_mbp: body["escrow_mbp"]
+                        .as_i64()
+                        .ok_or_else(|| policy("escrow_mbp required"))?,
+                };
+                SwarmRequestService::preview_create(input.amount_mbp, false)?;
+                let r = requests.create_request(input, ts).await?;
+                Ok(
+                    json!({"dry_run":false,"request_id":r.request_id,"escrow_mbp":r.escrow_mbp,"status":r.status}),
+                )
+            }
+            "flag_submit" => {
+                let hash = required(&body, "info_hash_v1")?;
+                crate::requests::validate_hex40(hash, "info_hash_v1")?;
+                let reason = required(&body, "reason_code")?;
+                if !matches!(
+                    body["severity_class"].as_str(),
+                    None | Some("quality" | "subjective")
+                ) {
+                    return Err(policy("mechanical flags require verified evidence"));
+                }
+                if dry {
+                    return Ok(
+                        json!({"dry_run":true,"bond_mbp":SwarmFlaggingService::snatcher_flag_bond_mbp()}),
+                    );
+                }
+                let id = Uuid::new_v4().to_string();
+                let out = flags
+                    .submit_flag(
+                        SubmitFlagInput {
+                            flag_id: id.clone(),
+                            info_hash_v1: hash.into(),
+                            reporter_id: member.id,
+                            reporter_sponsor_id: member.cluster,
+                            reporter_subnet: member.subnet,
+                            reporter_rank: Rank::Initiate,
+                            reporter_is_supernode: false,
+                            reason_code: reason.into(),
+                            evidence: FlagEvidence::Subjective,
+                            mismatch_proof: None,
+                            malware_proof: None,
+                        },
+                        ts,
+                        Some(&sign),
+                    )
+                    .await?;
+                Ok(
+                    json!({"dry_run":false,"flag_id":id,"catalog_state":out.catalog_state,"swap_receipt_bps":out.swap_receipt_bps}),
+                )
+            }
+            "retract" => {
+                let hash = required(&body, "info_hash_v1")?;
+                crate::requests::validate_hex40(hash, "info_hash_v1")?;
+                if dry {
+                    return Ok(json!({"dry_run":true,"info_hash_v1":hash}));
+                }
+                let out = flags
+                    .self_retract(hash, &member.id, ts, Some(&sign))
+                    .await?;
+                Ok(
+                    json!({"dry_run":false,"hnr_obligations_waived":out.hnr_obligations_waived,"self_retract_count_90d":out.self_retract_count_90d}),
+                )
+            }
+            "bounty_fill" => backend.fill(&body, member, &sign, ts, dry).await,
+            _ => Err(MonarrError::NotFound("unknown Mycelium action".into())),
+        }
+    }
+}
+
+impl MonarrSwarmBackend {
+    async fn preview(
+        &self,
+        policy_cfg: &SwarmIngestPolicy,
+        body: &Value,
+        member: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Value> {
+        let candidates: Vec<ingest::IngestCandidate> =
+            serde_json::from_value(body["candidates"].clone())
+                .map_err(|_| policy("invalid imported media"))?;
+        let items = ingest::preview_ingest_batch_with_db(
+            policy_cfg,
+            self.swarm_db(),
+            self.catalog_db(),
+            member,
+            now,
+            &candidates,
+        )
+        .await?;
+        Ok(
+            json!({"dry_run":true,"items":items,"disposition":items.first().map(|v|v.disposition),"count":items.len()}),
+        )
+    }
+
+    async fn fill(
+        &self,
+        body: &Value,
+        member: Member,
+        signer: &SwarmSigningKey,
+        ts: i64,
+        dry: bool,
+    ) -> Result<Value> {
+        let request_id = required(body, "request_id")?.to_owned();
+        let hash = required(body, "info_hash_v1")?.to_owned();
+        crate::requests::validate_hex40(&hash, "info_hash_v1")?;
+        let lookup = hash.clone();
+        let raw:String=self.catalog_db().call_conn(move|c|c.query_row("SELECT manifest_json FROM catalog_releases WHERE info_hash_v1=?1 AND quarantined_state='active'",[lookup],|r|r.get(0)).map_err(db_err)).await?;
+        let manifest = crate::catalog::ReleaseManifest::from_bounded_json(raw.as_bytes())?;
+        manifest.verify(&signer.public_key_bytes(), &member.swarm)?;
+        let release = manifest.payload();
+        if release.info_hash_v1 != hash
+            || release.uploader_id != member.id
+            || release.fulfills_request_id.as_ref() != Some(&request_id)
+            || release.files.is_empty()
+        {
+            return Err(policy("fill requires a matching local signed release"));
+        }
+        let svc = SwarmRequestService::new(self.swarm_db().clone());
+        let request = svc
+            .get_request(&request_id)
+            .await?
+            .ok_or_else(|| policy("unknown request"))?;
+        let names: Vec<_> = release.files.iter().map(|f| f.rel_path.clone()).collect();
+        let seeds = self.paths().seeds_dir();
+        let info = hash.clone();
+        let files = release.files.clone();
+        let pl = release.piece_length;
+        let probe = tokio::task::spawn_blocking(move || -> Result<Value> {
+            let mut best = None;
+            let mut largest = 0;
+            for f in files {
+                let path = std::path::Path::new(&info).join(&f.rel_path);
+                let mut fd = crate::open_seed_nofollow(&seeds, &path)?;
+                if fd.metadata()?.len() != f.length {
+                    return Err(policy("seed length mismatch"));
+                }
+                if f.length > largest {
+                    best = monarr_probe::probe_verified_header(&mut fd)?.partial;
+                    largest = f.length;
+                }
+                let (root, len) = ingest::hash_seed_descriptor(fd, &path, Some(pl))?;
+                if root != f.pieces_root || len != f.length {
+                    return Err(policy("seed content differs from signed release"));
+                }
+            }
+            best.ok_or_else(|| policy("no verified media probe for this release"))
+        })
+        .await
+        .map_err(|_| policy("seed verification stopped"))??;
+        if !request
+            .quality_contract
+            .verify_probe(&probe, release.total_bytes, &names)
+            .passed
+        {
+            return Err(policy("release does not meet request quality contract"));
+        }
+        if dry {
+            return Ok(json!({"dry_run":true,"request_id":request_id,"info_hash_v1":hash}));
+        }
+        let r = svc
+            .submit_fill(
+                crate::requests::SubmitFillInput {
+                    request_id,
+                    fulfiller_id: member.id,
+                    fulfiller_subtree: member.cluster,
+                    fulfiller_subnet: member.subnet,
+                    info_hash_v1: hash,
+                    probe_json: probe,
+                    total_bytes: release.total_bytes,
+                    file_names: names,
+                },
+                ts,
+            )
+            .await?;
+        Ok(
+            json!({"dry_run":false,"request_id":r.request_id,"status":r.status,"pos_hold_until":r.pos_hold_until}),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{LedgerLegInput, LedgerTxInput, SwarmConfig};
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use chrono::Duration;
+    use monarr_core::EventBus;
+    use monarr_swarm_crypto::{
+        certs::{StandingState, SwarmMemberCert, SwarmStandingLease, SwarmSupernodeCert},
+        generate_x25519_pubkey_b64,
+        genesis::{GenesisSupernode, SwarmGenesis},
+        AlgId,
+    };
+
+    #[tokio::test]
+    async fn operator_controls_survive_reopen_and_do_not_pretend_to_be_enrolled() {
+        let tmp = tempfile::tempdir().unwrap();
+        let module = SwarmModule::new(
+            SwarmConfig {
+                enabled: true,
+                data_dir: tmp.path().join("swarm-data"),
+                ..Default::default()
+            },
+            EventBus::new(4),
+        );
+        let read = |action| module.dispatch(action, json!({}), None, None);
+        for action in [
+            "status",
+            "standing",
+            "tree",
+            "ingest_policy",
+            "flags",
+            "bounties",
+            "requests",
+            "diagnostics",
+        ] {
+            read(action).await.unwrap();
+        }
+        assert_eq!(read("status").await.unwrap()["lease_ttl_secs"], Value::Null);
+        let mut update = json!({"auto_publish_enabled":true,"max_auto_publishes_per_hour":17,"min_height_px":1080});
+        let preview = module
+            .dispatch("ingest_policy_set", update.clone(), None, None)
+            .await
+            .unwrap();
+        assert_eq!(preview["policy"]["max_auto_publishes_per_hour"], 10);
+        assert_eq!(
+            read("ingest_policy").await.unwrap()["auto_publish_enabled"],
+            false
+        );
+        update["dry_run"] = json!(false);
+        module
+            .dispatch("ingest_policy_set", update, None, None)
+            .await
+            .unwrap();
+        module
+            .dispatch(
+                "cryo_freeze",
+                json!({"dry_run":false,"enabled":true}),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        module
+            .shutdown_graceful(std::time::Duration::from_secs(1))
+            .await;
+        assert_eq!(read("standing").await.unwrap()["cryo_active"], true);
+        assert_eq!(read("ingest_policy").await.unwrap()["min_height_px"], 1080);
+        for action in [
+            "invites",
+            "adopt",
+            "subtree_freeze",
+            "request_create",
+            "bounty_fill",
+            "flag_submit",
+            "retract",
+            "voucher_redeem",
+        ] {
+            assert!(
+                module
+                    .dispatch(
+                        action,
+                        json!({"dry_run":false,"member_id":"forged","escrow_mbp":1000000}),
+                        None,
+                        None
+                    )
+                    .await
+                    .is_err(),
+                "{action}"
+            );
+        }
+        assert!(!tmp.path().join("monarr.db").exists());
+    }
+
+    #[tokio::test]
+    async fn verified_lease_is_bound_to_vault_key_and_escrow_uses_local_account() {
+        let now = Utc::now() - Duration::seconds(2);
+        let start = DateTime::from_timestamp(now.timestamp() / 3600 * 3600, 0).unwrap();
+        let generate = || SwarmSigningKey::generate().unwrap();
+        let root = generate();
+        let node = generate();
+        let mut seeds = Vec::new();
+        let mut witnesses = Vec::new();
+        for _ in 0..4 {
+            let k = generate();
+            let n = GenesisSupernode {
+                cert_id: Uuid::new_v4(),
+                ed25519_pubkey_b64: k.public_key_b64(),
+                x25519_pubkey_b64: generate_x25519_pubkey_b64().unwrap(),
+                capmail_commitment: "ab".repeat(32),
+                invite_quota: 5,
+            };
+            witnesses.push((
+                k,
+                SwarmSupernodeCert::new_uniform(
+                    n.cert_id,
+                    n.ed25519_pubkey_b64.clone(),
+                    n.x25519_pubkey_b64.clone(),
+                    n.capmail_commitment.clone(),
+                    5,
+                    start,
+                ),
+            ));
+            seeds.push(n);
+        }
+        let anchor = seeds[0].cert_id;
+        let g = SwarmGenesis::new(root.public_key_b64(), "ab".repeat(32), start, seeds, vec![])
+            .unwrap();
+        let swarm = g.swarm_id_hex().unwrap();
+        let id = Uuid::new_v4();
+        let mut cert = SwarmMemberCert {
+            cert_id: id,
+            tree_depth: 1,
+            cluster_anchor_cert_id: anchor,
+            parent_id: anchor,
+            lineage_path: vec![anchor],
+            member_ed25519_pubkey_b64: node.public_key_b64(),
+            capmail_commitment: "cd".repeat(32),
+            can_invite: true,
+            invite_quota: 1,
+            issued_at: now,
+            expires_at: now + Duration::days(30),
+            witness_sigs: vec![],
+        };
+        cert.sign_witnesses(&swarm, &witnesses[1..3]).unwrap();
+        let mut lease = SwarmStandingLease {
+            proto_epoch: 1,
+            alg: AlgId::Ed25519V1,
+            swarm_id_hex: swarm.clone(),
+            lease_id: Uuid::new_v4(),
+            member_cert_id: id,
+            cluster_anchor_cert_id: anchor,
+            sponsor_cert_id: Some(anchor),
+            standing_state: StandingState::Active,
+            issued_at: now,
+            expires_at: now + Duration::hours(3),
+            operational_epoch_day: (now.timestamp() / 86400) as u64,
+            operational_epoch_rev: 0,
+            sealed_epoch_psk_b64: None,
+            witness_sigs: vec![],
+        };
+        lease
+            .sign_witnesses(&[&witnesses[1], &witnesses[2]])
+            .unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let module = SwarmModule::new(
+            SwarmConfig {
+                enabled: true,
+                data_dir: tmp.path().to_owned(),
+                ..Default::default()
+            },
+            EventBus::new(8),
+        );
+        let key = SecretString::new(STANDARD.encode(node.pkcs8_der()));
+        let tok = SecretString::new(lease.encode().unwrap());
+        let enrollment = json!({"dry_run":false,"membership":{"genesis":g.sign_genesis(&root).unwrap(),"certificate":cert,"public_ip":"8.8.8.8"},"swarm_id":swarm});
+        let install = |key| module.dispatch("invites", enrollment.clone(), Some(&tok), Some(key));
+        let wrong = SecretString::new(STANDARD.encode(generate().pkcs8_der()));
+        assert!(install(&wrong).await.is_err());
+        let result = install(&key).await.unwrap();
+        assert!(!result.to_string().contains("scap1."));
+        assert!(install(&key).await.is_err());
+        let backend = module.ensure_opened().await.unwrap();
+        let db = backend.swarm_db();
+        let account = format!("USER:{id}");
+        db.commit_ledger_tx(LedgerTxInput {
+            tx_id: "mint-1".into(),
+            idem_key: "mint-1".into(),
+            epoch_day: 1,
+            kind: "MINT".into(),
+            ref_id: None,
+            quorum_sigs_json: None,
+            legs: vec![
+                LedgerLegInput {
+                    account_id: "SYS:TREASURY_MINT".into(),
+                    delta_mbp: -2_000_000,
+                },
+                LedgerLegInput {
+                    account_id: account,
+                    delta_mbp: 2_000_000,
+                },
+            ],
+        })
+        .await
+        .unwrap();
+        let execute = |name, body| module.dispatch(name, body, None, Some(&key));
+        let r=execute("request_create",json!({"dry_run":false,"title":"Test release","requester_id":"someone else","escrow_mbp":1_000_000})).await.unwrap();
+        let read = execute("requests", json!({})).await.unwrap();
+        assert_eq!(read["requests"][0]["request_id"], r["request_id"]);
+        assert_eq!(read["requests"][0]["requester_id"], id.to_string());
+        let standing = execute("standing", json!({})).await.unwrap();
+        assert_eq!(standing["balance_mbp"], 1_000_000);
+        assert!(standing["lease_ttl_secs"].as_i64().unwrap() > 10_000);
+        assert_eq!(
+            execute("tree", json!({})).await.unwrap()["summary"]["node_count"],
+            1
+        );
+        execute("invites", json!({"dry_run":false})).await.unwrap();
+        assert!(execute("invites", json!({"dry_run":false})).await.is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_db_and_journal_are_rejected_before_open() {
+        let tmp = tempfile::tempdir().unwrap();
+        let victim = tmp.path().join("library");
+        std::fs::write(&victim, b"unchanged").unwrap();
+        for name in [
+            "swarm.db",
+            "swarm.db-journal",
+            "swarm.db-wal",
+            "swarm.db-shm",
+        ] {
+            let link = tmp.path().join(name);
+            std::fs::hard_link(&victim, &link).unwrap();
+            assert!(SwarmDb::open(&tmp.path().join("swarm.db")).is_err());
+            std::fs::remove_file(link).unwrap();
+        }
+        assert_eq!(std::fs::read(victim).unwrap(), b"unchanged");
+    }
+}

@@ -1,0 +1,278 @@
+use super::*;
+use base64::{engine::general_purpose::STANDARD, Engine};
+use chrono::Duration;
+use monarr_swarm_crypto::{
+    actions::{SubtreeFreezeOrder, SwarmAdoptionCert, SwarmInviteToken, DOMAIN_INVITE_TOKEN},
+    certs::{LeaseValidity, SwarmMemberCert, SwarmStandingLease, SwarmSupernodeCert},
+    genesis::SwarmGenesis,
+    SigEnvelope,
+};
+use monarr_swarm_econ::SubnetPrefix;
+use zeroize::Zeroizing;
+
+pub(super) struct Member {
+    pub id: String,
+    pub swarm: String,
+    pub cluster: String,
+    pub subnet: SubnetPrefix,
+    pub active: bool,
+    cert: SwarmMemberCert,
+    roster: Vec<SwarmSupernodeCert>,
+}
+
+fn signing_key(key: Option<&SecretString>, expected: &str) -> Result<SwarmSigningKey> {
+    let key = key.ok_or_else(|| policy("set the local node PKCS#8 vault entry first"))?;
+    let der = STANDARD
+        .decode(key.expose_secret())
+        .map_err(|_| policy("expected base64 PKCS#8 node key"))?;
+    let signer = SwarmSigningKey::from_pkcs8_der(Zeroizing::new(der))
+        .map_err(|_| policy("invalid node key"))?;
+    if signer.public_key_b64() != expected {
+        return Err(policy("node key does not match membership"));
+    }
+    Ok(signer)
+}
+
+impl Member {
+    pub(super) fn signer(&self, key: Option<&SecretString>) -> Result<SwarmSigningKey> {
+        signing_key(key, &self.cert.member_ed25519_pubkey_b64)
+    }
+    pub(super) fn roster(&self) -> &[SwarmSupernodeCert] {
+        &self.roster
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Enrollment {
+    genesis: SigEnvelope<SwarmGenesis>,
+    certificate: SwarmMemberCert,
+    public_ip: std::net::IpAddr,
+}
+
+impl SwarmDb {
+    // A local pin is required independently of the enrollment document. A bearer
+    // lease cannot establish its own root of trust or supply an unsigned identity.
+    pub(super) async fn install_lease(
+        &self,
+        body: &Value,
+        raw: &str,
+        key: Option<&SecretString>,
+        now: DateTime<Utc>,
+        dry: bool,
+    ) -> Result<Value> {
+        let lease = SwarmStandingLease::decode(raw)
+            .map_err(|_| policy("expected a valid scap1 standing lease"))?;
+        let swarm = required(body, "swarm_id")?.to_owned();
+        let enroll: Enrollment = serde_json::from_value(body["membership"].clone())
+            .map_err(|_| policy("signed enrollment bundle required"))?;
+        let g = &enroll.genesis.payload;
+        g.validate().map_err(|_| policy("invalid genesis"))?;
+        let actual = SwarmGenesis::verify_genesis_envelope(&enroll.genesis)
+            .map_err(|_| policy("invalid genesis signature"))?;
+        if swarm != hex::encode(actual)
+            || g.not_before_utc > now
+            || monarr_core::net::is_non_public_ip(enroll.public_ip)
+        {
+            return Err(policy("invalid enrollment pin, date or public IP"));
+        }
+        let roster: Vec<_> = g
+            .supernodes
+            .iter()
+            .map(|n| {
+                SwarmSupernodeCert::new_uniform(
+                    n.cert_id,
+                    n.ed25519_pubkey_b64.clone(),
+                    n.x25519_pubkey_b64.clone(),
+                    n.capmail_commitment.clone(),
+                    n.invite_quota,
+                    g.not_before_utc,
+                )
+            })
+            .collect();
+        for sn in &roster {
+            sn.validate(now)
+                .map_err(|_| policy("invalid or expired genesis roster"))?;
+        }
+        let cert = enroll.certificate;
+        cert.verify(&swarm, &roster, now)
+            .map_err(|_| policy("invalid membership certificate"))?;
+        signing_key(key, &cert.member_ed25519_pubkey_b64)?;
+        if !roster
+            .iter()
+            .any(|s| s.cert_id == cert.cluster_anchor_cert_id)
+            || lease.member_cert_id != cert.cert_id
+            || lease.cluster_anchor_cert_id != cert.cluster_anchor_cert_id
+            || lease.sponsor_cert_id != Some(cert.parent_id)
+            || lease.issued_at > now
+            || lease.expires_at <= now
+            || !matches!(
+                lease.verify(&swarm, &roster, now),
+                Ok(LeaseValidity::Active)
+            )
+        {
+            return Err(policy("lease is not valid for this membership"));
+        }
+        let id = cert.cert_id.to_string();
+        let cluster = cert.cluster_anchor_cert_id.to_string();
+        let parent = cert.parent_id.to_string();
+        let issued = lease.issued_at.to_rfc3339();
+        let expires = lease.expires_at.to_rfc3339();
+        let stamp = now.to_rfc3339();
+        let digest = blake3::hash(raw.as_bytes()).to_hex().to_string();
+        let genesis = enroll
+            .genesis
+            .to_bounded_json()
+            .map_err(|_| policy("genesis exceeds limit"))?;
+        let subnet = json!(SubnetPrefix::from_ip(enroll.public_ip)).to_string();
+        let standing = json!(lease.standing_state);
+        self.call_conn(move |c|{
+            let tx=c.transaction().map_err(db_err)?;
+            let invalid:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM swarm_identity WHERE swarm_id<>?1 OR member_id<>?2 OR node_pubkey_b64<>?3 OR cluster_supernode_id<>?4)
+                OR EXISTS(SELECT 1 FROM swarm_standing_leases WHERE lease_id=?5 OR julianday(issued_at)>=julianday(?6))
+                OR EXISTS(SELECT 1 FROM swarm_revocation_deltas WHERE target_id IN (?2,?4,?5))
+                OR EXISTS(SELECT 1 FROM swarm_governance_epochs WHERE epoch_num>0)
+                OR EXISTS(SELECT 1 FROM swarm_root_state WHERE root_generation>0 OR active_root_pk_b64<>?7)
+                OR EXISTS(SELECT 1 FROM swarm_controls WHERE subnet_json<>?8)",
+                params![swarm,id,cert.member_ed25519_pubkey_b64,cluster,lease.lease_id.to_string(),issued,enroll.genesis.payload.root_pubkey_b64,subnet],|r|r.get(0)).map_err(db_err)?;
+            if invalid{return Err(policy("stale, revoked, conflicting or replayed enrollment"));}
+            if !dry{
+                tx.execute("INSERT OR IGNORE INTO swarm_governance_epochs(epoch_num,checkpoint_sha256,root_pubkey_b64,min_protocol_version,supernode_roster_json,signed_blob,verified_at) VALUES(0,?1,?2,'1.0.0',?3,?4,?5)",
+                    params![hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&genesis)),enroll.genesis.payload.root_pubkey_b64,json!(roster).to_string(),genesis,stamp]).map_err(db_err)?;
+                tx.execute("INSERT INTO swarm_identity(singleton,swarm_id,member_id,node_pubkey_b64,role,sponsor_cert_id,tree_depth,cluster_supernode_id,min_protocol_version,updated_at) VALUES(1,?1,?2,?3,'member',?4,?5,?6,'1.0.0',?7)
+                    ON CONFLICT(singleton) DO UPDATE SET sponsor_cert_id=excluded.sponsor_cert_id,tree_depth=excluded.tree_depth,updated_at=excluded.updated_at",
+                    params![swarm,id,cert.member_ed25519_pubkey_b64,parent,cert.tree_depth,cluster,stamp]).map_err(db_err)?;
+                tx.execute("UPDATE swarm_controls SET member_cert_json=?1,subnet_json=?2 WHERE singleton=1",params![json!(cert).to_string(),subnet]).map_err(db_err)?;
+                tx.execute("INSERT INTO swarm_tree_edges(member_id,parent_id,cluster_supernode_id,tree_depth,cert_id,standing,updated_at) VALUES(?1,?2,?3,?4,?1,?5,?6)
+                    ON CONFLICT(member_id) DO UPDATE SET parent_id=excluded.parent_id,tree_depth=excluded.tree_depth,standing=excluded.standing,updated_at=excluded.updated_at",
+                    params![id,parent,cluster,cert.tree_depth,standing.as_str(),stamp]).map_err(db_err)?;
+                tx.execute("UPDATE swarm_standing_leases SET revoked_at=?1 WHERE revoked_at IS NULL",[&stamp]).map_err(db_err)?;
+                // Keep a fingerprint, never the raw bearer or a sealed PSK.
+                tx.execute("INSERT INTO swarm_standing_leases(lease_id,member_id,standing,capabilities_json,witness_sigs_json,raw_token,issued_at,expires_at)
+                    VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",params![lease.lease_id.to_string(),id,standing.as_str(),json!({"can_invite":cert.can_invite}).to_string(),json!(lease.witness_sigs).to_string(),digest,issued,expires]).map_err(db_err)?;
+                tx.commit().map_err(db_err)?;
+            }
+            Ok(json!({"dry_run":dry,"enrolled":!dry,"expires_at":expires,"standing":standing}))
+        }).await
+    }
+
+    pub(super) async fn member(&self) -> Result<Option<Member>> {
+        self.call_conn(|c|{
+            let row=c.query_row("SELECT i.member_id,i.swarm_id,i.cluster_supernode_id,s.subnet_json,s.member_cert_json,
+                (SELECT supernode_roster_json FROM swarm_governance_epochs ORDER BY epoch_num DESC LIMIT 1),
+                EXISTS(SELECT 1 FROM swarm_standing_leases l WHERE l.member_id=i.member_id AND l.revoked_at IS NULL AND l.standing='ACTIVE' AND unixepoch(l.expires_at)>unixepoch() AND unixepoch(l.issued_at)<=unixepoch())
+                AND NOT EXISTS(SELECT 1 FROM swarm_revocation_deltas WHERE target_id IN(i.member_id,i.cluster_supernode_id))
+                FROM swarm_identity i JOIN swarm_controls s USING(singleton)",[],
+                |r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?,r.get::<_,bool>(6)?))).optional().map_err(db_err)?;
+            let Some((id,swarm,cluster,net,raw,roster,active))=row else{return Ok(None)};
+            let cert:SwarmMemberCert=serde_json::from_str(&raw).map_err(|_|policy("invalid local certificate"))?;
+            let roster:Vec<SwarmSupernodeCert>=serde_json::from_str(&roster).map_err(|_|policy("invalid roster"))?;
+            let now=Utc::now();
+            for sn in &roster{sn.validate(now).map_err(|_|policy("roster needs renewal"))?;}
+            let subnet=serde_json::from_str(&net).map_err(|_|policy("missing subnet"))?;
+            let active=active&&cert.cert_id.to_string()==id&&cert.cluster_anchor_cert_id.to_string()==cluster&&cert.verify(&swarm,&roster,now).is_ok();
+            Ok(Some(Member{id,swarm,cluster,cert,subnet,roster,active}))
+        }).await
+    }
+
+    pub(super) async fn invite(
+        &self,
+        m: Member,
+        body: &Value,
+        key: SwarmSigningKey,
+        now: DateTime<Utc>,
+        dry: bool,
+    ) -> Result<Value> {
+        if !m.cert.can_invite
+            || m.cert.tree_depth >= 4
+            || body.get("max_uses").is_some_and(|v| v.as_u64() != Some(1))
+        {
+            return Err(policy("single-use invite permission required"));
+        }
+        let token = SwarmInviteToken {
+            slot_ticket: Uuid::new_v4(),
+            inviter_cert_id: m.cert.cert_id,
+            inviter_tree_depth: m.cert.tree_depth,
+            cluster_anchor_cert_id: m.cert.cluster_anchor_cert_id,
+            issued_at: now,
+            expires_at: (now + Duration::hours(72)).min(m.cert.expires_at),
+        };
+        let envelope = SigEnvelope::sign(&key, DOMAIN_INVITE_TOKEN, &m.swarm, token)
+            .map_err(|_| policy("invite signing failed"))?;
+        let lineage = json!(m.cert.lineage_path).to_string();
+        self.call_conn(move |c|{
+            let frozen:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM swarm_invite_freezes WHERE expires_at>?1 AND (target=?2 OR target IN (SELECT value FROM json_each(?3)))) OR (SELECT count(*) FROM swarm_invites WHERE member_id=?2)>=?4",params![now.timestamp(),m.id,lineage,m.cert.invite_quota],|r|r.get(0)).map_err(db_err)?;
+            if frozen{return Err(policy("invites frozen or quota exhausted"));}
+            if dry{return Ok(json!({"dry_run":true,"max_uses":1,"expires_at":envelope.payload.expires_at}));}
+            c.execute("INSERT INTO swarm_invites VALUES(?1,?2,?3)",params![envelope.payload.slot_ticket.to_string(),m.id,envelope.payload.expires_at.timestamp()]).map_err(db_err)?;
+            Ok(json!({"dry_run":false,"invite":envelope}))
+        }).await
+    }
+}
+
+impl SwarmDb {
+    pub(super) async fn governance(
+        &self,
+        action: &str,
+        body: &Value,
+        m: Member,
+        now: DateTime<Utc>,
+        dry: bool,
+    ) -> Result<Value> {
+        let target = required(body, "member_id")?.to_owned();
+        if action == "adopt" {
+            let cert: SwarmAdoptionCert = serde_json::from_value(body["certificate"].clone())
+                .map_err(|_| policy("witness-signed adoption certificate required"))?;
+            cert.verify(&m.swarm, &m.roster, now)
+                .map_err(|_| policy("invalid adoption certificate"))?;
+            let parent = cert.new_supernode_cert_id.to_string();
+            if target != m.id
+                || m.cert.cert_id != cert.adopted_member_cert_id
+                || cert.adopted_member_pubkey_b64 != m.cert.member_ed25519_pubkey_b64
+                || body["new_parent_id"].as_str().is_some_and(|p| p != parent)
+                || cert.issued_at > now
+                || cert.issued_at < m.cert.issued_at
+                || !m.active
+                || parent == m.cluster
+            {
+                return Err(policy(
+                    "adoption requires a current certificate for the local active leaf",
+                ));
+            }
+            return self.call_conn(move |c|{
+                let tx=c.transaction().map_err(db_err)?;
+                let valid:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM swarm_tree_edges e WHERE e.member_id=?1 AND e.cluster_supernode_id=?2 AND (e.adopted_at IS NULL OR julianday(e.adopted_at)<julianday(?3)) AND NOT EXISTS(SELECT 1 FROM swarm_tree_edges child WHERE child.parent_id=?1))",params![target,m.cluster,cert.issued_at.to_rfc3339()],|r|r.get(0)).map_err(db_err)?;
+                if !valid{return Err(policy("adoption requires a leaf and a newer attestation"));}
+                if !dry{
+                    tx.execute("UPDATE swarm_tree_edges SET parent_id=?2,cluster_supernode_id=?2,tree_depth=1,adopted_at=?3,bv_exclusion_until=?4,updated_at=?3 WHERE member_id=?1",params![target,parent,now.to_rfc3339(),(now+Duration::days(90)).to_rfc3339()]).map_err(db_err)?;
+                    tx.execute("UPDATE swarm_identity SET sponsor_cert_id=?1,cluster_supernode_id=?1,tree_depth=1,updated_at=?2",params![parent,now.to_rfc3339()]).map_err(db_err)?;
+                    tx.execute("UPDATE swarm_standing_leases SET revoked_at=?1 WHERE revoked_at IS NULL",[now.to_rfc3339()]).map_err(db_err)?;
+                    tx.commit().map_err(db_err)?;
+                }
+                Ok(json!({"dry_run":dry,"new_parent_id":parent,"requires_lease_renewal":true}))
+            }).await;
+        }
+        let env: SigEnvelope<SubtreeFreezeOrder> = serde_json::from_value(body["order"].clone())
+            .map_err(|_| policy("signed invites-only freeze order required"))?;
+        self.call_conn(move |c|{
+            let tx=c.transaction().map_err(db_err)?;
+            let (cert_id,anchor):(String,String)=tx.query_row("SELECT cert_id,cluster_supernode_id FROM swarm_tree_edges WHERE member_id=?1",[target],|r| Ok((r.get(0)?,r.get(1)?))).map_err(db_err)?;
+            let order=&env.payload;
+            if order.target_cert_id.to_string()!=cert_id||order.issued_at>now||order.expires_at<=now{return Err(policy("invalid target or freeze window"));}
+            let id=order.order_id.to_string();
+            let used:usize=tx.query_row("SELECT count(*) FROM swarm_invite_freezes WHERE signer=?1 AND issued_at>=?2 AND order_id<>?3",params![anchor,now.timestamp()-30*86400,id],|r|r.get(0)).map_err(db_err)?;
+            order.verify(&env,&m.swarm,anchor.parse().map_err(|_|policy("invalid anchor"))?,&m.roster,used,now).map_err(|_|policy("freeze order rejected"))?;
+            let old:Option<(bool,i64,i64,String,String)>=tx.query_row("SELECT renewed,issued_at,expires_at,signer,target FROM swarm_invite_freezes WHERE order_id=?1",[&id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).optional().map_err(db_err)?;
+            match old {
+                None if !order.renewed_by_witnesses=>{},
+                Some((false,start,end,s,t)) if order.renewed_by_witnesses && start==order.issued_at.timestamp() && end>now.timestamp() && end<order.expires_at.timestamp() && s==anchor && t==cert_id=>{},
+                _=>return Err(policy("duplicate or invalid freeze renewal")),
+            }
+            if !dry {
+                tx.execute("INSERT INTO swarm_invite_freezes(order_id,signer,target,issued_at,expires_at,renewed) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(order_id) DO UPDATE SET expires_at=excluded.expires_at,renewed=1",params![id,anchor,cert_id,order.issued_at.timestamp(),order.expires_at.timestamp(),order.renewed_by_witnesses]).map_err(db_err)?;
+                tx.commit().map_err(db_err)?;
+            }
+            Ok(json!({"dry_run":dry,"invites_only":true,"expires_at":order.expires_at}))
+        }).await
+    }
+}

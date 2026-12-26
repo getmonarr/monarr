@@ -9,7 +9,7 @@
 //! - Zero exact seat numbers, founder flags, or root secret identifiers are ever emitted.
 
 use crate::auth::{extract_bearer_token, extract_session_cookie, AuthPrincipal};
-use crate::{check_auth, json_err, monarr_err_response, EffectiveWebConfig, WebAppState};
+use crate::{json_err, monarr_err_response, EffectiveWebConfig, WebAppState};
 use axum::extract::{Extension, Request, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
@@ -130,7 +130,8 @@ fn verify_and_consume_confirm_token(
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     used.retain(|_, exp| *exp >= now);
-    let key = format!("{action}:{actor}:{token}");
+    // Key the cache by the canonical signed value, independent of whitespace or expiry padding.
+    let key = expected;
     if used.contains_key(&key) {
         return Err("confirm_token already consumed; re-run dry_run preview");
     }
@@ -177,7 +178,7 @@ async fn resolve_swarm_admin_actor(
     principal: Option<&AuthPrincipal>,
 ) -> std::result::Result<String, Response> {
     if let Some(p) = principal {
-        if !p.is_admin {
+        if !p.is_admin || !matches!(p.kind.as_str(), "session" | "admin_token") {
             return Err(json_err(
                 StatusCode::FORBIDDEN,
                 "forbidden: admin role required for Mycelium endpoints",
@@ -226,9 +227,6 @@ async fn resolve_swarm_admin_actor(
             }
         }
     }
-    if check_auth(eff_cfg, headers) {
-        return Ok("admin".to_string());
-    }
     Err(json_err(StatusCode::UNAUTHORIZED, "unauthorized"))
 }
 
@@ -275,7 +273,10 @@ async fn handle_read(
         return swarm_err_response(&e);
     }
     match st.control.swarm_dispatch(action, json!({}), &actor).await {
-        Ok(v) => Json(v).into_response(),
+        Ok(mut v) => {
+            redact_swarm_tokens_in_value(&mut v);
+            Json(v).into_response()
+        }
         Err(e) => swarm_err_response(&e),
     }
 }
@@ -445,7 +446,7 @@ mod tests {
     use async_trait::async_trait;
     use axum::body::Body;
     use axum::http::Request as HttpRequest;
-    use monarr_core::{ModuleDescriptor, ModuleState, MonarrConfig, Result as MResult};
+    use monarr_core::{ModuleDescriptor, ModuleState, Result as MResult};
     use monarr_kernel::ControlPlane;
     use std::sync::Arc;
     use tower::ServiceExt;
@@ -541,9 +542,8 @@ mod tests {
         }
     }
 
-    fn make_app(enabled: bool) -> Router {
-        let _ = MonarrConfig::default();
-        let state = WebAppState {
+    fn make_state(enabled: bool) -> WebAppState {
+        WebAppState {
             cfg: crate::WebConfig {
                 auth_token: Some(SecretString::new("admin-tok")),
                 auth_bypass_local_lan: false,
@@ -555,7 +555,27 @@ mod tests {
             }),
             mcp: None,
             events: monarr_core::EventBus::default(),
-        };
+        }
+    }
+
+    #[tokio::test]
+    async fn unconfigured_auth_and_lan_bypass_cannot_grant_swarm_admin() {
+        let mut state = make_state(true);
+        state.cfg.auth_token = None;
+        let headers = HeaderMap::new();
+        for (principal, expected) in [
+            (None, StatusCode::UNAUTHORIZED),
+            (Some(AuthPrincipal::lan_bypass()), StatusCode::FORBIDDEN),
+        ] {
+            let error = resolve_swarm_admin_actor(&state, &state.cfg, &headers, principal.as_ref())
+                .await
+                .unwrap_err();
+            assert_eq!(error.status(), expected);
+        }
+    }
+
+    fn make_app(enabled: bool) -> Router {
+        let state = make_state(enabled);
         router(state.clone()).with_state(state)
     }
 
@@ -706,7 +726,7 @@ mod tests {
                     .header("Authorization", "Bearer admin-tok")
                     .header("Content-Type", "application/json")
                     .body(Body::from(
-                        json!({"dry_run":false,"note":"friend","confirm_token":tok}).to_string(),
+                        json!({"dry_run":false,"note":"friend","confirm_token":format!(" 0{tok} ")}).to_string(),
                     ))
                     .unwrap(),
             )

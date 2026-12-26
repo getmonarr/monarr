@@ -2,8 +2,8 @@
 //! Isolation Walls for Monarr Mycelium.
 //!
 //! Wall 1 — Routing Interlock:
-//!   Accepts `monarr-swarm+https://` manifest URIs and `private=1` + `MONARR-SWARM:`
-//!   `.torrent` payloads only. Immutably refuses `broadcasthe.net`, `landof.tv`,
+//!   Only validated, private Hybrid .torrent payloads may be staged locally.
+//!   Manifest resolution and active transfers require a live peer transport. Immutably refuses `broadcasthe.net`, `landof.tv`,
 //!   `passthepopcorn.me`, and all strict-whitelist tracker domains fail-closed before
 //!   touching `monarr-bt`.
 //!
@@ -19,32 +19,32 @@
 //!
 //! Wall 4 — Hardlink CoW Safety Boundary:
 //!   Exposes [`open_seed_nofollow`] (`O_NOFOLLOW`, rejecting `..`, NUL, and symlinks)
-//!   as the single seed-file access boundary for `swarm-data/seeds/`. Phase 4 plugs
-//!   in `monarr-bt`'s `break_hardlink_cow()` before any cross-seed piece rewrite.
+//!   as the read boundary for `swarm-data/seeds/`. The ingest service uses the same
+//!   directory descriptors to detach shared inodes before a piece rewrite.
 
 use crate::db::{ensure_dir_0700, set_permissions_mode, SwarmCatalogDb, SwarmDb};
 use async_trait::async_trait;
 use chrono::Utc;
 use monarr_bt::config::{BtNativeConfig, PrivateTrackerMode};
-use monarr_bt::policy::check_tracker_url_policy;
+use monarr_bt::policy::{check_swarm_endpoint, check_tracker_url_policy};
 use monarr_core::{
-    is_immutable_btn_tracker_domain, is_immutable_ptp_tracker_domain,
-    is_strict_whitelist_tracker_domain, AddTransferRequest, ClientVersionInfo, DeletePolicy,
-    MonarrError, Result, TransferAction, TransferBackend, TransferBackendKind, TransferInfo,
-    TransferSource, TransferState,
+    AddTransferRequest, ClientVersionInfo, DeletePolicy, MonarrError, Result, TransferAction,
+    TransferBackend, TransferBackendKind, TransferInfo, TransferSource, TransferState,
 };
-use monarr_metainfo::metainfo::TorrentMetainfo;
-use std::collections::HashMap;
+use monarr_metainfo::bencode::{decode_strict, BencodeValue};
+use monarr_metainfo::metainfo::{TorrentMetainfo, TorrentVersion};
+use rusqlite::params;
 use std::fs::{self, File};
 use std::io::Write;
-use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
-use tokio::sync::RwLock;
+use std::path::{Path, PathBuf};
 
 /// Canonical URI scheme reserved exclusively for Monarr Mycelium manifests.
 pub const SWARM_MANIFEST_SCHEME: &str = "monarr-swarm+https://";
 /// Required `info.source` prefix enforcing distinct swarm infohashes (Wall 3).
-pub const SWARM_INFO_SOURCE_PREFIX: &str = "MONARR-SWARM:";
+pub use monarr_maker::SWARM_INFO_SOURCE_PREFIX;
+
+// A feature-unified build must never ship a public discovery engine with Mycelium.
+const _: () = assert!(!monarr_bt::PUBLIC_DISCOVERY_COMPILED);
 /// Default dedicated listen address for `SwarmNoise` (distinct from `6881`).
 pub const DEFAULT_SWARM_LISTEN_ADDR: &str = "0.0.0.0:51820";
 /// Default graceful shutdown drain timeout for `ModuleId::Swarm`.
@@ -150,147 +150,80 @@ pub fn strict_swarm_bt_config(paths: &SwarmPaths, cfg: &SwarmConfig) -> BtNative
 
 /// Returns `true` when `raw` starts with `monarr-swarm+https://` (ASCII case-insensitive).
 pub fn is_swarm_manifest_uri(raw: &str) -> bool {
-    let trimmed = raw.trim();
-    trimmed.len() >= SWARM_MANIFEST_SCHEME.len()
-        && trimmed[..SWARM_MANIFEST_SCHEME.len()].eq_ignore_ascii_case(SWARM_MANIFEST_SCHEME)
+    raw.trim()
+        .get(..SWARM_MANIFEST_SCHEME.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(SWARM_MANIFEST_SCHEME))
 }
 
-fn decode_percent_host(raw: &str) -> Option<String> {
-    let bytes = raw.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            if i + 2 >= bytes.len() {
-                return None;
-            }
-            let hi = (bytes[i + 1] as char).to_digit(16)?;
-            let lo = (bytes[i + 2] as char).to_digit(16)?;
-            let b = ((hi << 4) | lo) as u8;
-            if b.is_ascii_control()
-                || b.is_ascii_whitespace()
-                || matches!(b, b'%' | b'/' | b'\\' | b'?' | b'#' | b'@')
-            {
-                return None;
-            }
-            out.push(b);
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
+fn validate_manifest_uri(uri: &str, cfg: &BtNativeConfig) -> Result<()> {
+    if !is_swarm_manifest_uri(uri) {
+        return Err(MonarrError::Policy(
+            "MonarrSwarm requires a private manifest URL".into(),
+        ));
     }
-    String::from_utf8(out).ok()
-}
-
-fn extract_host_strict(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
-        return None;
-    }
-    let authority = if let Some((_scheme, rest)) = trimmed.split_once("://") {
-        rest.split(['/', '\\', '?', '#']).next().unwrap_or("")
-    } else {
-        let stripped = trimmed.strip_prefix("//").unwrap_or(trimmed);
-        stripped.split(['/', '\\', '?', '#']).next().unwrap_or("")
-    };
-    let host_port = authority.rsplit('@').next().unwrap_or(authority).trim();
-    if host_port.is_empty() || host_port.contains('\\') {
-        return None;
-    }
-    let decoded = if host_port.contains('%') {
-        decode_percent_host(host_port)?
-    } else {
-        host_port.to_string()
-    };
-    if decoded.contains('%')
-        || decoded.contains('\\')
-        || decoded.chars().any(|c| c.is_control() || c.is_whitespace())
-    {
-        return None;
-    }
-    let parsed = url::Url::parse(&format!("http://{decoded}/")).ok()?;
-    if !parsed.username().is_empty()
-        || parsed.password().is_some()
-        || parsed.path() != "/"
-        || parsed.query().is_some()
-        || parsed.fragment().is_some()
-    {
-        return None;
-    }
-    let host = parsed
-        .host_str()?
-        .trim()
-        .trim_end_matches('.')
-        .to_ascii_lowercase();
-    (!host.is_empty() && !host.contains('%')).then_some(host)
-}
-
-fn reject_forbidden_tracker_host(host: &str, context: &str) -> Result<()> {
-    if is_immutable_btn_tracker_domain(host) {
-        return Err(MonarrError::Policy(format!(
-            "MonarrSwarm Wall 1 blocked BTN tracker domain '{host}' in {context}; route strictly to external whitelisted BT client"
-        )));
-    }
-    if is_immutable_ptp_tracker_domain(host) {
-        return Err(MonarrError::Policy(format!(
-            "MonarrSwarm Wall 1 blocked PTP tracker domain '{host}' in {context}; route strictly to external whitelisted BT client"
-        )));
-    }
-    if is_strict_whitelist_tracker_domain(host) {
-        return Err(MonarrError::Policy(format!(
-            "MonarrSwarm Wall 1 blocked strict-whitelist tracker domain '{host}' in {context}; route strictly to external whitelisted BT client"
-        )));
-    }
-    Ok(())
-}
-
-fn reject_forbidden_url(raw_url: &str, bt_cfg: &BtNativeConfig, context: &str) -> Result<()> {
-    let trimmed = raw_url.trim();
-    if trimmed.is_empty() {
-        return Ok(());
-    }
-    let host = extract_host_strict(trimmed).ok_or_else(|| {
-        MonarrError::Policy(format!(
-            "MonarrSwarm Wall 1 rejected malformed URL in {context}"
-        ))
-    })?;
-    reject_forbidden_tracker_host(&host, context)?;
-    if !is_swarm_manifest_uri(trimmed) {
-        check_tracker_url_policy(trimmed, bt_cfg)?;
+    check_swarm_endpoint(uri)?;
+    check_tracker_url_policy(uri, cfg)?;
+    let parsed = url::Url::parse(uri)
+        .map_err(|_| MonarrError::Policy("MonarrSwarm rejected invalid manifest URI".into()))?;
+    if parsed.query_pairs().any(|(k, _)| {
+        matches!(
+            k.to_ascii_lowercase().as_str(),
+            "tr" | "ws" | "as" | "xs" | "x.pe"
+        )
+    }) {
+        return Err(MonarrError::Policy(
+            "MonarrSwarm manifest may not specify external peers or trackers".into(),
+        ));
     }
     Ok(())
 }
 
 /// Validate a `.torrent` payload against MonarrSwarm Walls 1 and 3.
-pub fn validate_swarm_metainfo(raw: &[u8], bt_cfg: &BtNativeConfig) -> Result<TorrentMetainfo> {
+pub fn validate_swarm_metainfo(raw: &[u8], _bt_cfg: &BtNativeConfig) -> Result<TorrentMetainfo> {
     let meta = TorrentMetainfo::from_bytes(raw)?;
-    if !meta.is_private {
-        return Err(MonarrError::Policy(format!(
-            "MonarrSwarm Wall 3 rejected non-private torrent '{}': private=1 is mandatory",
-            meta.info_hash_v1_hex
-        )));
+    if !meta.is_private || meta.protocol_version != TorrentVersion::Hybrid {
+        return Err(MonarrError::Policy(
+            "MonarrSwarm requires a private Hybrid torrent".into(),
+        ));
     }
-    let Some(source) = meta.source.as_deref() else {
-        return Err(MonarrError::Policy(format!(
-            "MonarrSwarm Wall 3 rejected torrent '{}' missing info.source '{SWARM_INFO_SOURCE_PREFIX}<short_id>'",
-            meta.info_hash_v1_hex
-        )));
-    };
-    let Some(short_id) = source.strip_prefix(SWARM_INFO_SOURCE_PREFIX) else {
-        return Err(MonarrError::Policy(format!(
-            "MonarrSwarm Wall 3 rejected torrent '{}' with non-swarm info.source '{source}'",
-            meta.info_hash_v1_hex
-        )));
-    };
-    if short_id.trim().is_empty() {
-        return Err(MonarrError::Policy(format!(
-            "MonarrSwarm Wall 3 rejected torrent '{}' with empty '{SWARM_INFO_SOURCE_PREFIX}' suffix",
-            meta.info_hash_v1_hex
-        )));
+    let short = meta
+        .source
+        .as_deref()
+        .and_then(|s| s.strip_prefix(SWARM_INFO_SOURCE_PREFIX))
+        .ok_or_else(|| MonarrError::Policy("MonarrSwarm requires its reserved source".into()))?;
+    monarr_maker::validate_swarm_id_short(short)?;
+    // The signed info hash does not cover top-level tracker/webseed URLs or comments.
+    // Only accept the metadata envelope emitted by the private maker.
+    let root = decode_strict(raw)?;
+    let fields = root
+        .as_dict()
+        .ok_or_else(|| MonarrError::Parse("missing torrent dictionary".into()))?;
+    if fields.keys().any(|k| {
+        !matches!(
+            k.as_slice(),
+            b"created by" | b"creation date" | b"info" | b"piece layers"
+        )
+    }) {
+        return Err(MonarrError::Policy(
+            "MonarrSwarm forbids trackers, web seeds and extra metadata".into(),
+        ));
     }
-    for ann in meta.all_announce_urls() {
-        reject_forbidden_url(&ann, bt_cfg, "torrent announce")?;
+    if let Some(creator) = root.dict_get("created by") {
+        let text = creator
+            .as_bytes()
+            .and_then(|b| std::str::from_utf8(b).ok())
+            .ok_or_else(|| MonarrError::Policy("invalid creator".into()))?;
+        monarr_maker::validate_swarm_creator(text)?;
+    }
+    if root
+        .dict_get("info")
+        .and_then(|info| info.dict_get("entropy"))
+        .and_then(BencodeValue::as_int)
+        .is_none_or(|entropy| entropy <= 0)
+    {
+        return Err(MonarrError::Policy(
+            "MonarrSwarm requires info entropy".into(),
+        ));
     }
     Ok(meta)
 }
@@ -300,10 +233,38 @@ pub fn validate_swarm_request(
     req: &AddTransferRequest,
     bt_cfg: &BtNativeConfig,
 ) -> Result<Option<TorrentMetainfo>> {
-    if let Some(hint) = req.tracker_hint.as_deref() {
-        let trimmed = hint.trim();
-        if !trimmed.is_empty() {
-            reject_forbidden_url(trimmed, bt_cfg, "tracker_hint")?;
+    if req.tags.iter().any(|tag| {
+        matches!(
+            tag.trim().to_ascii_lowercase().as_str(),
+            "btn" | "ptp" | "exclusive" | "no-swarm" | "no-mycelium"
+        )
+    }) {
+        return Err(MonarrError::Policy(
+            "MonarrSwarm denied by source tags".into(),
+        ));
+    }
+    if req
+        .save_path
+        .as_ref()
+        .is_some_and(|p| *p != bt_cfg.download_dir)
+        || req.download_path.is_some()
+        || req.skip_hash_check
+    {
+        return Err(MonarrError::Policy(
+            "MonarrSwarm requires isolated seed storage and hash verification".into(),
+        ));
+    }
+    if let Some(hint) = req
+        .tracker_hint
+        .as_deref()
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+    {
+        if is_swarm_manifest_uri(hint) {
+            validate_manifest_uri(hint, bt_cfg)?;
+        } else {
+            check_swarm_endpoint(hint)?;
+            check_tracker_url_policy(hint, bt_cfg)?;
         }
     }
     match &req.source {
@@ -314,38 +275,35 @@ pub fn validate_swarm_request(
         TransferSource::Magnet(uri) => {
             let trimmed = uri.trim();
             if is_swarm_manifest_uri(trimmed) {
-                let host = extract_host_strict(trimmed).ok_or_else(|| {
-                    MonarrError::Policy(
-                        "MonarrSwarm Wall 1 rejected invalid or obfuscated manifest URI host"
-                            .into(),
-                    )
-                })?;
-                reject_forbidden_tracker_host(&host, "manifest URI host")?;
-                let parsed = url::Url::parse(trimmed).map_err(|_| {
-                    MonarrError::Policy("MonarrSwarm Wall 1 rejected invalid manifest URI".into())
-                })?;
-                for (k, v) in parsed.query_pairs() {
-                    if k.eq_ignore_ascii_case("tr") {
-                        reject_forbidden_url(&v, bt_cfg, "manifest URI tr")?;
-                    }
-                }
+                validate_manifest_uri(trimmed, bt_cfg)?;
                 return Ok(None);
             }
             let parsed = url::Url::parse(trimmed).map_err(|_| {
-                MonarrError::Policy("MonarrSwarm Wall 1 rejected unparseable magnet URI".into())
+                MonarrError::Policy("MonarrSwarm rejected unparseable magnet URI".into())
             })?;
+            if parsed.scheme() != "magnet" {
+                return Err(MonarrError::Policy(
+                    "MonarrSwarm rejected non-magnet URI".into(),
+                ));
+            }
             let mut saw_swarm_tr = false;
             for (k, v) in parsed.query_pairs() {
-                if k.eq_ignore_ascii_case("tr") {
-                    reject_forbidden_url(&v, bt_cfg, "magnet tr")?;
-                    if is_swarm_manifest_uri(&v) {
+                match k.to_ascii_lowercase().as_str() {
+                    "tr" => {
+                        validate_manifest_uri(&v, bt_cfg)?;
                         saw_swarm_tr = true;
+                    }
+                    "xt" | "dn" | "xl" => {}
+                    _ => {
+                        return Err(MonarrError::Policy(
+                            "MonarrSwarm rejected external magnet parameters".into(),
+                        ))
                     }
                 }
             }
             if !saw_swarm_tr {
                 return Err(MonarrError::Policy(
-                    "MonarrSwarm Wall 1 rejected non-swarm magnet URI; supply a monarr-swarm+https:// manifest or private MONARR-SWARM: .torrent".into(),
+                    "MonarrSwarm magnet requires a private manifest".into(),
                 ));
             }
             Ok(None)
@@ -353,79 +311,64 @@ pub fn validate_swarm_request(
     }
 }
 
-/// Wall 4 hardlink safety boundary: open a file inside `seeds_dir` without following
-/// symlinks (`O_NOFOLLOW` on Unix), rejecting absolute paths, `..`, and NUL bytes.
-///
-/// Phase 4 plugs in `monarr-bt`'s `break_hardlink_cow()` prior to any mutable write
-/// on cross-seeded library inodes so external BTN/PTP files remain bit-for-bit intact.
-pub fn open_seed_nofollow(seeds_dir: &Path, rel_path: &Path) -> Result<File> {
-    if rel_path.as_os_str().is_empty()
-        || rel_path.as_os_str().as_encoded_bytes().contains(&b'\0')
-        || rel_path.is_absolute()
-        || rel_path
-            .components()
-            .any(|c| !matches!(c, Component::Normal(_)))
-    {
-        return Err(MonarrError::Policy(format!(
-            "MonarrSwarm Wall 4 rejected unsafe seed relative path '{}'",
-            rel_path.display()
-        )));
+/// Anchor every path component to a directory descriptor, including for write-time CoW.
+/// A symlink in an intermediate component cannot redirect the leaf open.
+#[cfg(unix)]
+pub(crate) fn seed_parent<'a>(
+    seeds_dir: &Path,
+    rel: &'a Path,
+) -> Result<(File, &'a std::ffi::OsStr)> {
+    use rustix::fs::{open, openat, Mode, OFlags};
+    crate::ingest::validate_safe_seed_rel_path(rel)?;
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut dir = open(seeds_dir, flags, Mode::empty()).map_err(std::io::Error::from)?;
+    let mut parts = rel.components();
+    let name = parts
+        .next_back()
+        .ok_or_else(|| MonarrError::Policy("empty seed path".into()))?;
+    for part in parts {
+        dir = openat(&dir, part.as_os_str(), flags, Mode::empty()).map_err(std::io::Error::from)?;
     }
-    let meta_dir = fs::symlink_metadata(seeds_dir).map_err(|e| {
-        MonarrError::Policy(format!(
-            "MonarrSwarm Wall 4 seeds dir unavailable '{}': {e}",
-            seeds_dir.display()
-        ))
-    })?;
-    if meta_dir.file_type().is_symlink() || !meta_dir.is_dir() {
-        return Err(MonarrError::Policy(format!(
-            "MonarrSwarm Wall 4 rejected non-directory or symlink seeds root '{}'",
-            seeds_dir.display()
-        )));
-    }
-    let full = seeds_dir.join(rel_path);
-    open_file_nofollow_readonly(&full)
+    Ok((dir.into(), name.as_os_str()))
 }
 
 #[cfg(unix)]
-fn open_file_nofollow_readonly(path: &Path) -> Result<File> {
-    use std::os::unix::fs::OpenOptionsExt;
-    fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
-        .open(path)
-        .map_err(|e| {
-            MonarrError::Policy(format!(
-                "MonarrSwarm Wall 4 O_NOFOLLOW open failed for '{}': {e}",
-                path.display()
-            ))
-        })
+pub(crate) fn open_seed_at(dir: &File, name: &std::ffi::OsStr, write: bool) -> Result<File> {
+    use rustix::fs::{openat, Mode, OFlags};
+    let mode = if write { OFlags::RDWR } else { OFlags::RDONLY };
+    let file = File::from(
+        openat(
+            dir,
+            name,
+            mode | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(std::io::Error::from)?,
+    );
+    if !file.metadata()?.is_file() {
+        return Err(MonarrError::Policy("seed must be a regular file".into()));
+    }
+    Ok(file)
 }
 
-#[cfg(not(unix))]
-fn open_file_nofollow_readonly(path: &Path) -> Result<File> {
-    let meta = fs::symlink_metadata(path).map_err(|e| {
-        MonarrError::Policy(format!(
-            "MonarrSwarm Wall 4 seed inspection failed for '{}': {e}",
-            path.display()
-        ))
-    })?;
-    if meta.file_type().is_symlink() {
-        return Err(MonarrError::Policy(format!(
-            "MonarrSwarm Wall 4 refused symlink '{}'",
-            path.display()
-        )));
+/// Open a regular seed file relative to its isolated root, refusing symlinks and traversal.
+pub fn open_seed_nofollow(seeds_dir: &Path, rel_path: &Path) -> Result<File> {
+    #[cfg(unix)]
+    {
+        let (dir, name) = seed_parent(seeds_dir, rel_path)?;
+        open_seed_at(&dir, name, false)
     }
-    File::open(path).map_err(|e| {
-        MonarrError::Policy(format!(
-            "MonarrSwarm Wall 4 open failed for '{}': {e}",
-            path.display()
-        ))
-    })
+    #[cfg(not(unix))]
+    {
+        let full = crate::ingest::verify_seed_ancestors_no_symlink(seeds_dir, rel_path)?;
+        if !fs::symlink_metadata(&full)?.is_file() {
+            return Err(MonarrError::Policy("seed must be a regular file".into()));
+        }
+        Ok(File::open(full)?)
+    }
 }
 
 fn open_temp_0600(path: &Path) -> std::io::Result<File> {
-    let _ = fs::remove_file(path);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -452,8 +395,9 @@ fn persist_torrent_0600(torrents_dir: &Path, info_hash: &str, bytes: &[u8]) -> R
             "invalid info_hash for swarm torrent persistence".into(),
         ));
     }
+    ensure_dir_0700(torrents_dir)?;
     let dest = torrents_dir.join(format!("{lower}.torrent"));
-    let tmp = torrents_dir.join(format!(".{lower}.{}.tmp", std::process::id()));
+    let tmp = torrents_dir.join(format!(".{lower}.{}.tmp", uuid::Uuid::new_v4()));
     let mut f = open_temp_0600(&tmp).map_err(|e| MonarrError::Transfer {
         backend: "monarr_swarm".into(),
         message: format!("failed creating torrent staging file: {e}"),
@@ -475,13 +419,23 @@ fn persist_torrent_0600(torrents_dir: &Path, info_hash: &str, bytes: &[u8]) -> R
             message: format!("failed finalizing torrent file: {e}"),
         }
     })?;
+    #[cfg(unix)]
+    File::open(torrents_dir)?.sync_all()?;
     Ok(dest)
 }
 
-fn derive_manifest_key(uri: &str) -> String {
-    use ring::digest::{digest, SHA256};
-    let d = digest(&SHA256, uri.trim().as_bytes());
-    hex::encode(&d.as_ref()[..20])
+const NO_TRANSPORT: &str =
+    "Mycelium peer transport unavailable. Only paused, local .torrent staging is supported.";
+
+fn transport_unavailable() -> MonarrError {
+    MonarrError::Transfer {
+        backend: "monarr_swarm".into(),
+        message: NO_TRANSPORT.into(),
+    }
+}
+
+fn stage_db_error(err: rusqlite::Error) -> MonarrError {
+    MonarrError::Database(format!("swarm staging: {err}"))
 }
 
 /// Isolated `TransferBackend` implementation for Monarr Mycelium (`TransferBackendKind::MonarrSwarm`).
@@ -490,7 +444,6 @@ pub struct MonarrSwarmBackend {
     bt_cfg: BtNativeConfig,
     swarm_db: SwarmDb,
     catalog_db: SwarmCatalogDb,
-    transfers: Arc<RwLock<HashMap<String, TransferInfo>>>,
 }
 
 impl MonarrSwarmBackend {
@@ -507,7 +460,6 @@ impl MonarrSwarmBackend {
             bt_cfg,
             swarm_db,
             catalog_db,
-            transfers: Arc::new(RwLock::new(HashMap::new())),
         })
     }
 
@@ -526,6 +478,48 @@ impl MonarrSwarmBackend {
     pub fn catalog_db(&self) -> &SwarmCatalogDb {
         &self.catalog_db
     }
+
+    // No user-provided names, labels, paths, credentials or URIs enter the queue.
+    async fn staged(&self, hash: Option<String>) -> Result<Vec<TransferInfo>> {
+        let seeds = self.paths.seeds_dir();
+        self.swarm_db
+            .call_conn(move |conn| {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT info_hash_v1, info_hash_v2, total_bytes, added_at
+                 FROM swarm_staged_torrents WHERE ?1 IS NULL OR info_hash_v1=?1
+                 ORDER BY added_at, info_hash_v1",
+                    )
+                    .map_err(stage_db_error)?;
+                let rows = stmt
+                    .query_map([hash], |row| {
+                        let hash: String = row.get(0)?;
+                        let ts: i64 = row.get(3)?;
+                        let added_at = chrono::DateTime::from_timestamp(ts, 0)
+                            .ok_or(rusqlite::Error::IntegralValueOutOfRange(3, ts))?;
+                        Ok(TransferInfo {
+                            id: hash.clone(),
+                            name: format!("Staged private torrent {hash}"),
+                            info_hash: hash,
+                            info_hash_v2: Some(row.get(1)?),
+                            total_bytes: row.get(2)?,
+                            added_at,
+                            save_path: seeds.clone(),
+                            backend: TransferBackendKind::MonarrSwarm,
+                            instance_id: "monarr_swarm".into(),
+                            state: TransferState::Paused,
+                            client_state: Some("staged_transport_unavailable".into()),
+                            error_message: Some(NO_TRANSPORT.into()),
+                            is_private: true,
+                            ..TransferInfo::default()
+                        })
+                    })
+                    .map_err(stage_db_error)?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()
+                    .map_err(stage_db_error)
+            })
+            .await
+    }
 }
 
 #[async_trait]
@@ -543,106 +537,97 @@ impl TransferBackend for MonarrSwarmBackend {
     }
 
     async fn list_transfers(&self) -> Result<Vec<TransferInfo>> {
-        let guard = self.transfers.read().await;
-        Ok(guard.values().cloned().collect())
+        self.staged(None).await
     }
 
     async fn get_transfer(&self, info_hash: &str) -> Result<Option<TransferInfo>> {
-        let key = info_hash.trim().to_ascii_lowercase();
-        let guard = self.transfers.read().await;
-        Ok(guard.get(&key).cloned())
+        Ok(self
+            .staged(Some(info_hash.trim().to_ascii_lowercase()))
+            .await?
+            .pop())
     }
 
     async fn add_transfer(&self, req: AddTransferRequest) -> Result<TransferInfo> {
-        // Walls 1 & 3 enforced strictly fail-closed before touching disk or monarr-bt.
-        let parsed_meta = validate_swarm_request(&req, &self.bt_cfg)?;
-        let (info_hash, info_hash_v2, name, total_bytes, save_path) =
-            match (&req.source, parsed_meta) {
-                (TransferSource::TorrentBytes(raw), Some(meta)) => {
-                    let hash = meta.info_hash_v1_hex.to_ascii_lowercase();
-                    let hash_v2 = meta.info_hash_v2_hex.map(|s| s.to_ascii_lowercase());
-                    persist_torrent_0600(&self.paths.torrents_dir(), &hash, raw)?;
-                    (
-                        hash,
-                        hash_v2,
-                        meta.name,
-                        meta.total_size,
-                        req.save_path.unwrap_or_else(|| self.paths.seeds_dir()),
-                    )
-                }
-                (TransferSource::Magnet(uri), None) => (
-                    derive_manifest_key(uri),
-                    None,
-                    uri.trim().to_string(),
-                    0,
-                    req.save_path.unwrap_or_else(|| self.paths.seeds_dir()),
-                ),
-                _ => {
-                    return Err(MonarrError::Policy(
-                        "MonarrSwarm rejected unsupported transfer source".into(),
-                    ));
-                }
-            };
-
-        let info = TransferInfo {
-            id: info_hash.clone(),
-            info_hash: info_hash.clone(),
-            info_hash_v2,
-            name,
-            backend: TransferBackendKind::MonarrSwarm,
-            instance_id: "monarr_swarm".to_string(),
-            state: if req.paused {
-                TransferState::Paused
-            } else {
-                TransferState::Queued
-            },
-            is_private: true,
-            total_bytes,
-            save_path,
-            category: req.category,
-            tags: req.tags,
-            added_at: Utc::now(),
-            ..TransferInfo::default()
+        let meta = validate_swarm_request(&req, &self.bt_cfg)?.ok_or_else(transport_unavailable)?;
+        if !req.paused {
+            return Err(transport_unavailable());
+        }
+        let TransferSource::TorrentBytes(raw) = req.source else {
+            return Err(transport_unavailable());
         };
-        self.transfers.write().await.insert(info_hash, info.clone());
-        Ok(info)
+        let hash = meta.info_hash_v1_hex;
+        let hash_v2 = meta
+            .info_hash_v2_hex
+            .ok_or_else(|| MonarrError::Policy("missing v2 info hash".into()))?;
+        let dir = self.paths.torrents_dir();
+        let key = hash.clone();
+        self.swarm_db.call_conn(move |conn| {
+            let tx = conn.transaction().map_err(stage_db_error)?;
+            let inserted = tx.execute(
+                "INSERT INTO swarm_staged_torrents(info_hash_v1, info_hash_v2, total_bytes, added_at)
+                 SELECT ?1,?2,?3,?4 FROM swarm_controls WHERE singleton=1 AND cryo=0
+                 ON CONFLICT DO NOTHING",
+                params![key, hash_v2, meta.total_size, Utc::now().timestamp()],
+            ).map_err(stage_db_error)?;
+            if inserted != 1 {
+                return Err(MonarrError::Policy("staging paused or torrent already staged".into()));
+            }
+            persist_torrent_0600(&dir, &key, &raw)?;
+            tx.commit().map_err(stage_db_error)
+        }).await?;
+        self.get_transfer(&hash)
+            .await?
+            .ok_or_else(|| MonarrError::NotFound("staged torrent removed".into()))
+    }
+
+    async fn add_bound_transfer(
+        &self,
+        _req: AddTransferRequest,
+    ) -> std::result::Result<TransferInfo, monarr_core::traits::TransferSubmissionError> {
+        // An automatic grab must never treat local metadata staging as a transfer receipt.
+        Err(monarr_core::traits::TransferSubmissionError::Rejected(
+            transport_unavailable(),
+        ))
+    }
+
+    async fn reannounce_transfer(&self, _info_hash: &str) -> Result<()> {
+        Err(transport_unavailable())
     }
 
     async fn control_transfer(
         &self,
         info_hash: &str,
         action: TransferAction,
-        _delete_policy: DeletePolicy,
+        delete_policy: DeletePolicy,
     ) -> Result<()> {
         let key = info_hash.trim().to_ascii_lowercase();
-        let mut guard = self.transfers.write().await;
-        match action {
-            TransferAction::Pause => {
-                if let Some(entry) = guard.get_mut(&key) {
-                    entry.state = TransferState::Paused;
-                    return Ok(());
-                }
-            }
-            TransferAction::Resume => {
-                if let Some(entry) = guard.get_mut(&key) {
-                    entry.state = TransferState::Seeding;
-                    return Ok(());
-                }
-            }
+        let found = match action {
+            TransferAction::Pause => self.get_transfer(&key).await?.is_some(),
+            TransferAction::Resume | TransferAction::Recheck => return Err(transport_unavailable()),
             TransferAction::Remove => {
-                if guard.remove(&key).is_some() {
-                    return Ok(());
+                if delete_policy != DeletePolicy::TorrentOnly {
+                    return Err(MonarrError::Policy(
+                        "only removing a staging entry is supported".into(),
+                    ));
                 }
+                self.swarm_db
+                    .call_conn(move |conn| {
+                        conn.execute(
+                            "DELETE FROM swarm_staged_torrents WHERE info_hash_v1=?1",
+                            [key],
+                        )
+                        .map(|n| n == 1)
+                        .map_err(stage_db_error)
+                    })
+                    .await?
             }
-            TransferAction::Recheck => {
-                if guard.contains_key(&key) {
-                    return Ok(());
-                }
-            }
+        };
+        if !found {
+            return Err(MonarrError::NotFound(
+                "staged swarm torrent not found".into(),
+            ));
         }
-        Err(MonarrError::NotFound(format!(
-            "swarm transfer '{key}' not found"
-        )))
+        Ok(())
     }
 
     async fn health_check(&self) -> Result<()> {
@@ -669,10 +654,10 @@ impl TransferBackend for MonarrSwarmBackend {
             client_name: "Monarr Mycelium".to_string(),
             app_version: env!("CARGO_PKG_VERSION").to_string(),
             api_version: Some("swarm-v1".to_string()),
-            engine_version: Some("monarr-bt".to_string()),
+            engine_version: None,
             read_only: false,
-            reachable: true,
-            error: None,
+            reachable: false,
+            error: Some(NO_TRANSPORT.into()),
         })
     }
 }

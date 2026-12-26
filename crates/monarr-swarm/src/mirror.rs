@@ -856,7 +856,7 @@ mod tests {
         let payload = ReleaseManifestPayload {
             log_seq: 1,
             info_hash_v1: meta.info_hash_v1_hex.clone(),
-            info_hash_v2: format!("{:064x}", 1u64),
+            info_hash_v2: meta.info_hash_v2_hex.clone().unwrap(),
             raw_info_sha256: raw_sha.clone(),
             title: "Film.2026.2160p.DV-MYC".into(),
             clean_title: "Film 2026".into(),
@@ -877,7 +877,7 @@ mod tests {
             files: vec![ManifestFileEntry {
                 rel_path: meta.name.clone(),
                 length: meta.total_size,
-                pieces_root: format!("{:064x}", 1u64),
+                pieces_root: hex::encode(meta.files[0].pieces_root.unwrap()),
             }],
             uploader_id: "member-1".into(),
             published_at: Utc::now(),

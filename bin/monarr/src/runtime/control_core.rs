@@ -3880,7 +3880,9 @@ impl MonarrRuntime {
                         .is_ok_and(|ip| format!("{ip}:{}", p.port) == endpoint)
                 });
                 if matches_endpoint {
-                    if restricted.contains(&b.info_hash.trim().to_ascii_lowercase()) {
+                    if b.backend == monarr_core::TransferBackendKind::MonarrSwarm
+                        || restricted.contains(&b.info_hash.trim().to_ascii_lowercase())
+                    {
                         restricted_peer = true;
                         break;
                     }

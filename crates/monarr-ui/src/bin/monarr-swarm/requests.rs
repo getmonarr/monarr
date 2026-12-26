@@ -196,8 +196,8 @@ fn render(
     }
     let f_form = el(&doc, "div", "swarm-form-grid")?;
     let (fhw, fhi) = labeled_input(&doc, "Release info hash", "40-hex", "text")?;
-    let (frw, fri) = labeled_input(&doc, "Reason code", "manifest_mismatch", "text")?;
-    fri.set_value("manifest_mismatch");
+    let (frw, fri) = labeled_input(&doc, "Reason code", "bad_encode", "text")?;
+    fri.set_value("bad_encode");
     add(&f_form, &fhw)?;
     add(&f_form, &frw)?;
     let st_fl = Rc::clone(st);

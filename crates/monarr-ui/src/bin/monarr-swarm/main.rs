@@ -407,6 +407,15 @@ pub(crate) fn get_num(v: &JsValue, k: &str) -> f64 {
 }
 
 #[cfg(target_arch = "wasm32")]
+pub(crate) fn metric(v: &JsValue, k: &str, format: impl FnOnce(f64) -> String) -> String {
+    get_val(v, k)
+        .as_f64()
+        .filter(|value| value.is_finite())
+        .map(format)
+        .unwrap_or_else(|| "Unavailable".into())
+}
+
+#[cfg(target_arch = "wasm32")]
 pub(crate) fn get_bool(v: &JsValue, k: &str) -> bool {
     get_val(v, k).as_bool().unwrap_or(false)
 }
@@ -633,10 +642,30 @@ fn render_confirm(st: &Rc<RefCell<SwarmState>>) {
                     return;
                 }
                 match res {
-                    Ok(_) => {
+                    Ok(result) => {
                         let p = st_r.borrow().active;
                         switch_panel(&st_r, p);
-                        show_confirm_msg(&st_r, "banner info", "Confirmed and applied.");
+                        if c.endpoint == "/api/v1/swarm/invites" {
+                            let invite = get_val(&result, "invite");
+                            if let Some(text) = invite
+                                .is_object()
+                                .then(|| js_sys::JSON::stringify(&invite).ok())
+                                .flatten()
+                                .and_then(|s| s.as_string())
+                            {
+                                show_confirm_msg(&st_r, "banner info", "Copy the signed invite now and share it privately. Refreshing clears this view.");
+                                let s = st_r.borrow();
+                                if let Ok(pre) =
+                                    el_text(&s.doc, "pre", "swarm-fenced sensitive-text", &text)
+                                {
+                                    let _ = s.confirm_el.append_child(&pre);
+                                }
+                            } else {
+                                show_confirm_msg(&st_r, "banner danger", "The server did not return an invite. Check your quota before retrying.");
+                            }
+                        } else {
+                            show_confirm_msg(&st_r, "banner info", "Confirmed and applied.");
+                        }
                     }
                     Err(e) => {
                         show_confirm_msg(&st_r, "banner danger", &format!("Apply failed: {e}"));

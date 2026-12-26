@@ -18,8 +18,8 @@ use monarr_swarm_crypto::SwarmSigningKey;
 use monarr_swarm_econ::flagging::{
     FlagEvidence, FlagRecord, FlagVerdict, FlaggingEngine, MemberFlagHistory, ReleaseFlagState,
     ReleaseFlags, ResolveFlagOutcome, SelfRetractOutcome, SubmitFlagOutcome, PATROL_CAP_30D_MBP,
-    REJECTED_FLAG_WINDOW_SECS, SELF_RETRACT_WINDOW_SECS, SENTINEL_EXEMPTION_SUSPEND_SECS,
-    UPLOAD_PREFLIGHT_MIN_MBP,
+    REJECTED_FLAG_WINDOW_SECS, SELF_RETRACT_FREE_LIMIT_90D, SELF_RETRACT_WINDOW_SECS,
+    SENTINEL_EXEMPTION_SUSPEND_SECS, SENTINEL_MAX_OPEN_FLAGS, UPLOAD_PREFLIGHT_MIN_MBP,
 };
 use monarr_swarm_econ::ledger::{AccountId, Ledger, FLAG_BOND_MBP};
 use monarr_swarm_econ::requests::{select_arbitrators, ArbitratorCandidate};
@@ -598,6 +598,14 @@ impl SwarmFlaggingService {
                     return Err(MonarrError::Policy(format!("flag '{flag_id}' already exists")));
                 }
 
+                let conflicting_sponsor: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM swarm_flags WHERE info_hash_v1 = ?1
+                     AND reporter_id = ?2 AND status = 'open' AND reporter_sponsor_id != ?3)",
+                    params![ih, reporter_id, reporter_sponsor_id], |r| r.get(0),
+                ).map_err(|e| MonarrError::Database(format!("flag sponsor check: {e}")))?;
+                if conflicting_sponsor {
+                    return Err(MonarrError::Policy("conflicting sponsor for open reporter flag".into()));
+                }
                 let swap_bps = compute_swap_receipt_bps(&tx, &ih, &reporter_id, total_bytes)?;
                 let mut engine = hydrate_flag_engine(
                     &tx,
@@ -633,6 +641,19 @@ impl SwarmFlaggingService {
                         now_secs,
                     )
                     .map_err(map_econ_err)?;
+
+                // Resolving a flag frees a concurrent slot, not its daily allowance.
+                if out.bond_locked_mbp == 0 {
+                    let cutoff = secs_to_rfc3339(now_secs.saturating_sub(SECS_PER_DAY))?;
+                    let recent: i64 = tx.query_row(
+                        "SELECT COUNT(*) FROM swarm_flags WHERE reporter_id = ?1
+                         AND bond_mbp = 0 AND created_at > ?2",
+                        params![reporter_id, cutoff], |r| r.get(0),
+                    ).map_err(|e| MonarrError::Database(format!("exempt flag window: {e}")))?;
+                    if recent >= SENTINEL_MAX_OPEN_FLAGS as i64 {
+                        return Err(MonarrError::Policy("exempt flag daily limit reached".into()));
+                    }
+                }
 
                 persist_new_ledger_txs(
                     &tx,
@@ -736,14 +757,16 @@ impl SwarmFlaggingService {
                     &up,
                     now_secs,
                 )?;
-                let persisted_retract_count = load_self_retract_count_90d(&tx, &up)?;
+                let persisted_retract_count = load_self_retract_count_90d(&tx, &up, now_secs)?;
                 let hist = engine
                     .member_history
                     .entry(MemberId::new(up.as_str()))
                     .or_default();
-                while hist.self_retracts_at.len() < persisted_retract_count as usize {
-                    hist.self_retracts_at.push(now_secs.saturating_sub(1));
-                }
+                // The engine only needs to know how many free slots are already used.
+                hist.self_retracts_at.resize(
+                    (persisted_retract_count as usize).min(SELF_RETRACT_FREE_LIMIT_90D),
+                    now_secs,
+                );
 
                 let mut ledger = Ledger::new();
                 if let Some(rel) = engine.releases.get(&ih) {
@@ -781,7 +804,17 @@ impl SwarmFlaggingService {
                 )
                 .map_err(|e| MonarrError::Database(format!("self_retract flags update: {e}")))?;
 
-                let next_count = persisted_retract_count.saturating_add(1);
+                // Include retractions without flags. A unique hash also guards against
+                // overlapping requests while the catalog tombstone is being recorded.
+                tx.execute(
+                    "INSERT INTO swarm_self_retracts(info_hash_v1, member_id, retracted_at)
+                     VALUES (?1, ?2, ?3)",
+                    params![ih, up, now_secs],
+                )
+                .map_err(|e| MonarrError::Database(format!("record self-retract: {e}")))?;
+                let next_count = persisted_retract_count
+                    .checked_add(1)
+                    .ok_or_else(|| MonarrError::Policy("self-retract count overflow".into()))?;
                 upsert_self_retract_count(&tx, &up, next_count, &now_rfc)?;
                 let waived = clear_snatcher_hnr_in_tx(&tx, &ih, &now_rfc)?;
 
@@ -1179,16 +1212,17 @@ impl SwarmFlaggingService {
                 let tx = conn
                     .transaction_with_behavior(TransactionBehavior::Deferred)
                     .map_err(|e| MonarrError::Database(format!("member state begin: {e}")))?;
-                let (debt, retracts, paused): (i64, u32, Option<String>) = tx
+                let (debt, paused): (i64, Option<String>) = tx
                     .query_row(
-                        "SELECT unpaid_clawback_debt_mbp, self_retract_count_90d, auto_ingest_paused_reason \
+                        "SELECT unpaid_clawback_debt_mbp, auto_ingest_paused_reason \
                          FROM swarm_member_state WHERE member_id = ?1",
                         params![mid],
-                        |r| Ok((r.get(0)?, r.get::<_, i64>(1)?.max(0) as u32, r.get(2)?)),
+                        |r| Ok((r.get(0)?, r.get(1)?)),
                     )
                     .optional()
                     .map_err(|e| MonarrError::Database(format!("member state query: {e}")))?
-                    .unwrap_or((0, 0, None));
+                    .unwrap_or((0, None));
+                let retracts = load_self_retract_count_90d(&tx, &mid, now_secs)?;
                 let hist = load_member_flag_history(&tx, &mid, now_secs)?;
                 let patrol_used = hist.patrol_used_30d(now_secs).clamp(0, PATROL_CAP_30D_MBP);
                 let susp_rfc = hist
@@ -1569,16 +1603,18 @@ fn load_uploader_defect_timestamps(
     Ok(out)
 }
 
-fn load_self_retract_count_90d(tx: &Transaction<'_>, member_id: &str) -> Result<u32> {
-    let val: Option<i64> = tx
-        .query_row(
-            "SELECT self_retract_count_90d FROM swarm_member_state WHERE member_id = ?1",
-            params![member_id],
-            |r| r.get(0),
-        )
-        .optional()
-        .map_err(|e| MonarrError::Database(format!("load retract count: {e}")))?;
-    Ok(u32::try_from(val.unwrap_or(0).max(0)).unwrap_or(0))
+fn load_self_retract_count_90d(
+    tx: &Transaction<'_>,
+    member_id: &str,
+    now_secs: i64,
+) -> Result<u32> {
+    tx.query_row(
+        "SELECT COALESCE(SUM(retract_count), 0) FROM swarm_self_retracts
+         WHERE member_id = ?1 AND retracted_at >= ?2",
+        params![member_id, now_secs.saturating_sub(SELF_RETRACT_WINDOW_SECS)],
+        |r| r.get(0),
+    )
+    .map_err(|e| MonarrError::Database(format!("load rolling self-retract count: {e}")))
 }
 
 fn upsert_self_retract_count(
@@ -2364,6 +2400,21 @@ mod tests {
                 assert_eq!(ret.self_retract_count_90d, 3);
             }
         }
+        let later = t0 + 43 + SELF_RETRACT_WINDOW_SECS;
+        assert_eq!(
+            svc.member_state("uploader", later)
+                .await
+                .unwrap()
+                .self_retract_count_90d,
+            0
+        );
+        let fresh = seed_release(&cdb, &key, &swarm_id, 20, 0xEF, "uploader", 1_000, later).await;
+        let ret = svc
+            .self_retract(&fresh.payload().info_hash_v1, "uploader", later + 1, None)
+            .await
+            .unwrap();
+        assert_eq!(ret.outcome.strike_added, None);
+        assert_eq!(ret.self_retract_count_90d, 1);
         assert_eq!(ledger_residual(&sdb).await, 0);
         assert_no_shm(dir.path());
     }
@@ -2487,6 +2538,23 @@ mod tests {
         // 2nd rejected flag in 30d adds FlagBrigading strike & suspends Sentinel+ exemption for 60d!
         let m_ok = seed_release(&cdb, &key, &swarm_id, 2, 0xF2, "uploader", 1_000, t0).await;
         let ih_ok = m_ok.payload().info_hash_v1.clone();
+        // Both resolved exempt flags still count toward the five-per-day allowance.
+        let report = |i| SubmitFlagInput {
+            flag_id: format!("sen-day-{i}"),
+            info_hash_v1: ih_ok.clone(),
+            reporter_id: "sentinel1".to_string(),
+            reporter_sponsor_id: "st_sen".to_string(),
+            reporter_subnet: SubnetPrefix::v4(10, 60, 1),
+            reporter_rank: Rank::Sentinel,
+            reporter_is_supernode: false,
+            reason_code: "subjective".into(),
+            evidence: FlagEvidence::Subjective,
+            mismatch_proof: None,
+            malware_proof: None,
+        };
+        for i in 0..2 {
+            svc.submit_flag(report(i), t0 + 35 + i, None).await.unwrap();
+        }
         svc.submit_flag(
             SubmitFlagInput {
                 flag_id: "sen-rej-2".to_string(),
@@ -2506,6 +2574,7 @@ mod tests {
         )
         .await
         .unwrap();
+        assert!(svc.submit_flag(report(3), t0 + 41, None).await.is_err());
         let arbs_r = svc
             .assign_flag_arbitrators(
                 "sen-rej-2",

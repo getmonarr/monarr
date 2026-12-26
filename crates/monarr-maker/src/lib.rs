@@ -73,6 +73,42 @@ pub fn validate_swarm_id_short(raw: &str) -> Result<String> {
     Ok(raw.to_string())
 }
 
+fn is_swarm_source(source: &str) -> bool {
+    source
+        .trim_start()
+        .get(..SWARM_INFO_SOURCE_PREFIX.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(SWARM_INFO_SOURCE_PREFIX))
+}
+
+/// Swarm metadata must never carry a tracker URL, watermark or credential.
+pub fn validate_swarm_creator(created_by: &str) -> Result<()> {
+    let lower = created_by.to_ascii_lowercase();
+    if created_by.len() > 96
+        || !created_by
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b" -._+/".contains(&b))
+        || [
+            "btn",
+            "ptp",
+            "broadcasthe",
+            "landof",
+            "passthepopcorn",
+            "passkey",
+            "torrent_pass",
+            "watermark",
+            "cap1.",
+            "svch1.",
+        ]
+        .iter()
+        .any(|token| lower.contains(token))
+    {
+        return Err(MonarrError::Policy(
+            "MONARR-SWARM created_by must be a plain client name and version".into(),
+        ));
+    }
+    Ok(())
+}
+
 impl MakeTorrentOptions {
     /// Preset for BroadcasTheNet uploads complying with the July 1, 2023 rule:
     /// `info.private = 1`, `info.source = "BTN"`, and randomized `info.entropy`.
@@ -94,7 +130,7 @@ impl MakeTorrentOptions {
     /// `info.private = 1`, `info.source = "MONARR-SWARM:<short>"`, fresh randomized
     /// `info.entropy`, zero announce URLs/passkeys, and zero comments/watermarks.
     ///
-    /// Prefer [`MakeTorrentV2Options::swarm_preset`] or [`build_swarm_torrent`] to force
+    /// Use [`MakeTorrentV2Options::swarm_preset`] or [`build_swarm_torrent`] to force
     /// BEP-52 Hybrid (v1+v2) metainfo with post-build Merkle verification.
     pub fn swarm_preset(
         input_path: PathBuf,
@@ -102,18 +138,7 @@ impl MakeTorrentOptions {
         created_by: String,
     ) -> Result<Self> {
         let short = validate_swarm_id_short(swarm_id_short)?;
-        let created_low = created_by.to_ascii_lowercase();
-        if created_low.contains("passkey")
-            || created_low.contains("torrent_pass")
-            || created_low.contains("broadcasthe")
-            || created_low.contains("landof.tv")
-            || created_low.contains("passthepopcorn")
-        {
-            return Err(MonarrError::Policy(
-                "swarm created_by metadata must not contain passkeys or BTN/PTP tracker strings"
-                    .into(),
-            ));
-        }
+        validate_swarm_creator(&created_by)?;
         Ok(Self {
             input_path,
             announce_urls: Vec::new(),
@@ -414,6 +439,11 @@ pub fn auto_piece_length(total_bytes: u64) -> u64 {
 }
 
 pub fn build_torrent(opts: &MakeTorrentOptions) -> Result<BuiltTorrent> {
+    if opts.source_tag.as_deref().is_some_and(is_swarm_source) {
+        return Err(MonarrError::Policy(
+            "MONARR-SWARM requires the verified Hybrid builder".into(),
+        ));
+    }
     let (name, is_dir, files, total_bytes) = collect_input_files(&opts.input_path)?;
     let piece_length = opts
         .piece_length
@@ -964,9 +994,7 @@ fn validate_swarm_v2_opts(opts: &MakeTorrentV2Options) -> Result<()> {
     let Some(src) = opts.base.source_tag.as_deref() else {
         return Ok(());
     };
-    let is_swarm_prefix = src.len() >= SWARM_INFO_SOURCE_PREFIX.len()
-        && src[..SWARM_INFO_SOURCE_PREFIX.len()].eq_ignore_ascii_case(SWARM_INFO_SOURCE_PREFIX);
-    if !is_swarm_prefix {
+    if !is_swarm_source(src) {
         return Ok(());
     }
     let Some(short) = src.strip_prefix(SWARM_INFO_SOURCE_PREFIX) else {
@@ -995,23 +1023,12 @@ fn validate_swarm_v2_opts(opts: &MakeTorrentV2Options) -> Result<()> {
             "MONARR-SWARM torrents forbid comments/watermarks".into(),
         ));
     }
-    let created_low = opts.base.created_by.to_ascii_lowercase();
-    for forbidden in [
-        "btn",
-        "ptp",
-        "broadcasthe",
-        "landof.tv",
-        "passthepopcorn",
-        "passkey",
-        "torrent_pass",
-    ] {
-        if created_low.contains(forbidden) {
-            return Err(MonarrError::Policy(format!(
-                "MONARR-SWARM created_by metadata must not contain '{forbidden}'"
-            )));
-        }
+    if !opts.base.randomize_entropy || opts.base.entropy.is_some() || !opts.verify_after_build {
+        return Err(MonarrError::Policy(
+            "MONARR-SWARM requires fresh random entropy and post-build verification".into(),
+        ));
     }
-    Ok(())
+    validate_swarm_creator(&opts.base.created_by)
 }
 
 /// Build a BitTorrent v1, pure BEP-52 v2, or Hybrid (v1+v2 with BEP-47 piece-aligned padding)
@@ -1490,6 +1507,24 @@ fn compute_info_content_edits(
     (updated, changed)
 }
 
+fn check_edit_isolation(
+    orig_meta: &TorrentMetainfo,
+    opts: &TorrentAnnounceEditOptions,
+) -> Result<()> {
+    if orig_meta.source.as_deref().is_some_and(is_swarm_source)
+        || opts
+            .set_source_tag
+            .as_ref()
+            .and_then(|s| s.as_deref())
+            .is_some_and(is_swarm_source)
+    {
+        return Err(MonarrError::Policy(
+            "MONARR-SWARM metainfo must be rebuilt through the verified Hybrid builder".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Preview what an edit would change — reporting every modified `info` content key and
 /// projected v1/v2 infohash BEFORE publishing.
 pub fn inspect_torrent_edit_diff(
@@ -1497,6 +1532,7 @@ pub fn inspect_torrent_edit_diff(
     opts: &TorrentAnnounceEditOptions,
 ) -> Result<TorrentEditPreview> {
     let orig_meta = TorrentMetainfo::from_bytes(raw_torrent)?;
+    check_edit_isolation(&orig_meta, opts)?;
     let (root, _) = decode_with_raw_info(raw_torrent)?;
     let BencodeValue::Dict(mut root_map) = root else {
         return Err(MonarrError::Parse(
@@ -1554,6 +1590,7 @@ pub fn edit_torrent_announce(
     opts: &TorrentAnnounceEditOptions,
 ) -> Result<EditedTorrent> {
     let orig_meta = TorrentMetainfo::from_bytes(raw_torrent)?;
+    check_edit_isolation(&orig_meta, opts)?;
     let (root, raw_info_opt) = decode_with_raw_info(raw_torrent)?;
     let orig_raw_info = raw_info_opt
         .ok_or_else(|| MonarrError::Parse("torrent missing 'info' dictionary".into()))?;
@@ -3017,6 +3054,41 @@ mod tests {
         bad_opts.base.private = false;
         assert!(build_torrent_v2(&bad_opts).is_err());
 
+        let preset =
+            MakeTorrentV2Options::swarm_preset(file.clone(), "alpha-01", "Monarr-Swarm".into())
+                .unwrap();
+        assert!(build_torrent(&preset.base).is_err());
+        assert!(build_torrent_with_format(preset.base.clone(), "v1", true, true).is_err());
+        let mut custom = preset.clone();
+        custom.base.entropy = Some(42);
+        assert!(build_torrent_v2(&custom).is_err());
+        custom.base.entropy = None;
+        custom.base.randomize_entropy = false;
+        assert!(build_torrent_v2(&custom).is_err());
+        custom.base.randomize_entropy = true;
+        custom.verify_after_build = false;
+        assert!(build_torrent_v2(&custom).is_err());
+        let mut ordinary = preset;
+        ordinary.base.source_tag = Some("123456789012é".into());
+        let ordinary = build_torrent_v2(&ordinary).unwrap();
+        assert!(edit_torrent_announce(
+            &ordinary.bytes,
+            &TorrentAnnounceEditOptions {
+                set_source_tag: Some(Some(" monarr-swarm:foo".into())),
+                allow_infohash_change: true,
+                ..Default::default()
+            }
+        )
+        .is_err());
+        assert!(edit_torrent_announce(
+            &t1.bytes,
+            &TorrentAnnounceEditOptions {
+                announce_urls: Some(vec!["https://tracker.landof.tv/announce".into()]),
+                ..Default::default()
+            }
+        )
+        .is_err());
+
         // Bypassing swarm_preset with V1, V2, announce_urls, lowercase prefix, or btn/ptp created_by fails closed.
         let manual_base =
             |source: &str, private: bool, announce_urls: Vec<String>, created_by: &str| {
@@ -3026,8 +3098,8 @@ mod tests {
                     private,
                     piece_length: None,
                     source_tag: Some(source.to_string()),
-                    entropy: Some(42),
-                    randomize_entropy: false,
+                    entropy: None,
+                    randomize_entropy: true,
                     comment: None,
                     created_by: created_by.to_string(),
                 }

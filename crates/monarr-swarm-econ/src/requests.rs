@@ -1,13 +1,13 @@
 //! Escrowed `SwarmRequest` state machine (`OPEN -> PENDING_HOLD -> SETTLED |
-//! DISPUTED -> (SETTLED | REOPENED) | EXPIRED_90D | CANCELLED`) with per-pledge
+//! DISPUTED -> (PENDING_HOLD | REOPENED) | EXPIRED_90D | CANCELLED`) with per-pledge
 //! Vanguard `0%` burn isolation, self-fill neutrality, and deterministic `2-of-3`
 //! cross-subtree/cross-subnet arbitration.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::ledger::{Ledger, DISPUTE_BOND_MBP};
+use crate::ledger::{CommitOutcome, Ledger, DISPUTE_BOND_MBP};
 use crate::{EconError, MemberId, Rank, SubnetPrefix, MBP_PER_BP, SECS_PER_DAY, SECS_PER_HOUR};
 
 /// Minimum initial request bounty (`1,000 BP`).
@@ -49,6 +49,14 @@ pub struct DisputeRecord {
     pub disputer: MemberId,
     pub fulfiller: MemberId,
     pub opened_at: i64,
+    // Persist the original hold across a dispute. For legacy records lacking
+    // this information the hold resumes conservatively from dispute opening.
+    #[serde(default)]
+    pub hold_started_at: Option<i64>,
+    #[serde(default)]
+    pub pos_passed: u32,
+    #[serde(default)]
+    pub pos_total: u32,
     pub arbitrators: Vec<MemberId>,
     /// Votes: `true` = uphold dispute (reopen), `false` = reject dispute (settle).
     pub votes: BTreeMap<MemberId, bool>,
@@ -127,7 +135,13 @@ impl SwarmRequest {
                 "initial request must be >= 1,000 BP",
             ));
         }
-        ledger.commit_req_lock(&req_id, &requester, 0, amount_mbp, now)?;
+        if ledger.commit_req_lock(&req_id, &requester, 0, amount_mbp, now)?
+            == CommitOutcome::Duplicate
+        {
+            return Err(EconError::InvalidRequestTransition(
+                "request lock already exists",
+            ));
+        }
         Ok(Self {
             req_id,
             requester: requester.clone(),
@@ -158,11 +172,20 @@ impl SwarmRequest {
                 "co-fund requires OPEN/REOPENED",
             ));
         }
+        if now.saturating_sub(self.created_at) >= REQUEST_EXPIRY_SECS {
+            return Err(EconError::InvalidRequestTransition("request expired"));
+        }
         if amount_mbp < MIN_COFUND_MBP {
             return Err(EconError::InvalidAmount("co-fund must be >= 250 BP"));
         }
         let seq = self.pledges.len() as u32;
-        ledger.commit_req_lock(&self.req_id, &contributor, seq, amount_mbp, now)?;
+        if ledger.commit_req_lock(&self.req_id, &contributor, seq, amount_mbp, now)?
+            == CommitOutcome::Duplicate
+        {
+            return Err(EconError::InvalidRequestTransition(
+                "pledge lock already exists",
+            ));
+        }
         self.pledges.push(RequestPledge {
             contributor,
             amount_mbp,
@@ -183,6 +206,9 @@ impl SwarmRequest {
             return Err(EconError::InvalidRequestTransition(
                 "request not open for fulfillment",
             ));
+        }
+        if now.saturating_sub(self.created_at) >= REQUEST_EXPIRY_SECS {
+            return Err(EconError::InvalidRequestTransition("request expired"));
         }
         if !probe_contract_passed {
             return Err(EconError::InvalidRequestTransition(
@@ -296,29 +322,49 @@ impl SwarmRequest {
         pool: &[ArbitratorCandidate],
         now: i64,
     ) -> Result<Vec<MemberId>, EconError> {
-        let fulfiller = match &self.state {
-            RequestState::PendingHold { fulfiller, .. } => fulfiller.clone(),
+        let (fulfiller, hold_started_at, pos_passed, pos_total) = match &self.state {
+            RequestState::PendingHold {
+                fulfiller,
+                hold_started_at,
+                pos_passed,
+                pos_total,
+            } => (fulfiller.clone(), *hold_started_at, *pos_passed, *pos_total),
             _ => {
                 return Err(EconError::InvalidRequestTransition(
                     "dispute requires PENDING_HOLD",
                 ))
             }
         };
+        // A party's topology is already part of this request. A third party
+        // must be present in the trusted roster even if ineligible to arbitrate.
+        let third_party = disputer != self.requester && disputer != fulfiller;
         let arbitrators = select_arbitrators_excluding_disputer(
             &dispute_id,
             &self.requester_subtree,
             &self.requester_subnet,
             fulfiller_subtree,
             fulfiller_subnet,
-            Some(&disputer),
+            third_party.then_some(&disputer),
             pool,
         )?;
-        ledger.commit_dispute_lock(&dispute_id, &disputer, now)?;
+        if arbitrators.contains(&self.requester) || arbitrators.contains(&fulfiller) {
+            return Err(EconError::InvalidRequestTransition(
+                "arbitrator roster conflicts with request party topology",
+            ));
+        }
+        if ledger.commit_dispute_lock(&dispute_id, &disputer, now)? == CommitOutcome::Duplicate {
+            return Err(EconError::InvalidRequestTransition(
+                "dispute lock already exists",
+            ));
+        }
         self.state = RequestState::Disputed(DisputeRecord {
             dispute_id,
             disputer,
             fulfiller,
             opened_at: now,
+            hold_started_at: Some(hold_started_at),
+            pos_passed,
+            pos_total,
             arbitrators: arbitrators.clone(),
             votes: BTreeMap::new(),
         });
@@ -335,47 +381,43 @@ impl SwarmRequest {
         weekly_stipends_mbp: &mut BTreeMap<MemberId, i64>,
         now: i64,
     ) -> Result<Option<SettleOutcome>, EconError> {
-        let (upheld_count, rejected_count, dispute_id, disputer, fulfiller, voters) =
-            match &mut self.state {
-                RequestState::Disputed(rec) => {
-                    if !rec.arbitrators.contains(arbitrator) {
-                        return Err(EconError::NotPermitted("not assigned to this dispute"));
-                    }
-                    rec.votes.insert(arbitrator.clone(), uphold_dispute);
-                    let up = rec.votes.values().filter(|&&v| v).count();
-                    let rej = rec.votes.values().filter(|&&v| !v).count();
-                    (
-                        up,
-                        rej,
-                        rec.dispute_id.clone(),
-                        rec.disputer.clone(),
-                        rec.fulfiller.clone(),
-                        rec.votes.clone(),
-                    )
-                }
-                _ => return Err(EconError::InvalidRequestTransition("request not disputed")),
-            };
-
-        if upheld_count >= 2 {
-            ledger.commit_dispute_upheld(&dispute_id, &disputer, now)?;
-            pay_majority_stipends(ledger, &dispute_id, &voters, true, weekly_stipends_mbp, now)?;
-            self.state = RequestState::Reopened;
-            Ok(None)
-        } else if rejected_count >= 2 {
-            ledger.commit_dispute_rejected(&dispute_id, &fulfiller, now)?;
-            pay_majority_stipends(
-                ledger,
-                &dispute_id,
-                &voters,
-                false,
-                weekly_stipends_mbp,
-                now,
-            )?;
-            let outcome = self.finalize_settle(ledger, fulfiller, now)?;
-            Ok(Some(outcome))
-        } else {
-            Ok(None)
+        let RequestState::Disputed(rec) = &mut self.state else {
+            return Err(EconError::InvalidRequestTransition("request not disputed"));
+        };
+        if !rec.arbitrators.contains(arbitrator) {
+            return Err(EconError::NotPermitted("not assigned to this dispute"));
         }
+        rec.votes.insert(arbitrator.clone(), uphold_dispute);
+        if rec.votes.values().filter(|&&v| v == uphold_dispute).count() < 2 {
+            return Ok(None);
+        }
+        if uphold_dispute {
+            ledger.commit_dispute_upheld(&rec.dispute_id, &rec.disputer, now)?;
+        } else {
+            ledger.commit_dispute_rejected(&rec.dispute_id, &rec.fulfiller, now)?;
+        }
+        pay_majority_stipends(
+            ledger,
+            &rec.dispute_id,
+            &rec.votes,
+            uphold_dispute,
+            weekly_stipends_mbp,
+            now,
+        )?;
+        // Arbitration resolves only the dispute bond. The bounty must still
+        // pass the original hold with all samples, including journal entries
+        // received while voting. Only try_settle can release those funds.
+        self.state = if uphold_dispute {
+            RequestState::Reopened
+        } else {
+            RequestState::PendingHold {
+                fulfiller: rec.fulfiller.clone(),
+                hold_started_at: rec.hold_started_at.unwrap_or(rec.opened_at),
+                pos_passed: rec.pos_passed,
+                pos_total: rec.pos_total,
+            }
+        };
+        Ok(None)
     }
 
     fn finalize_settle(
@@ -437,8 +479,8 @@ pub fn select_arbitrators(
     )
 }
 
-/// Same as [`select_arbitrators`], additionally excluding `disputer_id` so a
-/// third-party `Sentinel+` opening a dispute can never arbitrate their own dispute.
+/// Exclude the third-party disputer's entire subtree and subnet. The trusted
+/// roster must identify each member exactly once, including the disputer.
 #[allow(clippy::too_many_arguments)]
 pub fn select_arbitrators_excluding_disputer(
     seed: &str,
@@ -449,10 +491,30 @@ pub fn select_arbitrators_excluding_disputer(
     disputer_id: Option<&MemberId>,
     pool: &[ArbitratorCandidate],
 ) -> Result<Vec<MemberId>, EconError> {
+    let mut identities = BTreeSet::new();
+    if pool
+        .iter()
+        .any(|candidate| !identities.insert(&candidate.member_id))
+    {
+        return Err(EconError::InvalidRequestTransition(
+            "duplicate arbitrator roster identity",
+        ));
+    }
+    let disputer = disputer_id
+        .map(|id| {
+            pool.iter()
+                .find(|candidate| &candidate.member_id == id)
+                .ok_or(EconError::InvalidRequestTransition(
+                    "missing disputer subtree and subnet",
+                ))
+        })
+        .transpose()?;
     let mut ranked: Vec<([u8; 32], &ArbitratorCandidate)> = pool
         .iter()
         .filter(|c| c.rank.is_sentinel_or_above() || c.is_supernode)
-        .filter(|c| disputer_id.is_none_or(|d| &c.member_id != d))
+        .filter(|c| {
+            disputer.is_none_or(|d| c.subtree_anchor != d.subtree_anchor && c.subnet != d.subnet)
+        })
         .filter(|c| {
             &c.subtree_anchor != req_subtree
                 && &c.subtree_anchor != fill_subtree
@@ -537,12 +599,14 @@ mod tests {
             mk_cand("req_m", "st_req", 1),
             mk_cand("fill_m", "st_fill", 2),
             mk_cand("arb_disputer", "st_d", 3),
+            mk_cand("same_subtree", "st_d", 7),
+            mk_cand("same_subnet", "st_8", 3),
             mk_cand("arb_1", "st_1", 4),
             mk_cand("arb_2", "st_2", 5),
             mk_cand("arb_3", "st_3", 6),
         ];
 
-        // Without excluding disputer, only 3 remain? No, 4 remain; verify explicit exclusion works.
+        // Only three fully independent candidates remain.
         let chosen = select_arbitrators_excluding_disputer(
             "seed-disp-1",
             &req_sub,
@@ -558,8 +622,11 @@ mod tests {
         assert!(!chosen.contains(&MemberId::new("req_m")));
         assert!(!chosen.contains(&MemberId::new("fill_m")));
 
-        // Pool with only 3 non-req/non-fill candidates including disputer fails closed.
-        let tight_pool = pool[..5].to_vec();
+        assert!(!chosen.contains(&MemberId::new("same_subtree")));
+        assert!(!chosen.contains(&MemberId::new("same_subnet")));
+
+        // Losing a single independent candidate must fail before locking funds.
+        let tight_pool = &pool[..pool.len() - 1];
         assert!(select_arbitrators_excluding_disputer(
             "seed-disp-2",
             &req_sub,
@@ -567,7 +634,37 @@ mod tests {
             &fill_sub,
             &fill_net,
             Some(&disputer),
-            &tight_pool,
+            tight_pool,
+        )
+        .is_err());
+
+        // An absent or ambiguous disputer cannot bypass the topology check.
+        let mut ambiguous = pool.clone();
+        ambiguous.push(mk_cand("arb_disputer", "other", 9));
+        for roster in [&pool[3..], ambiguous.as_slice()] {
+            assert!(select_arbitrators_excluding_disputer(
+                "seed-disp-3",
+                &req_sub,
+                &req_net,
+                &fill_sub,
+                &fill_net,
+                Some(&disputer),
+                roster,
+            )
+            .is_err());
+        }
+        let mut ipv6_pool = pool[..pool.len() - 1].to_vec();
+        for idx in [2, 4] {
+            ipv6_pool[idx].subnet = SubnetPrefix::v6(0x2001, 0xdb8, 5);
+        }
+        assert!(select_arbitrators_excluding_disputer(
+            "seed-disp-4",
+            &req_sub,
+            &req_net,
+            &fill_sub,
+            &fill_net,
+            Some(&disputer),
+            &ipv6_pool,
         )
         .is_err());
 

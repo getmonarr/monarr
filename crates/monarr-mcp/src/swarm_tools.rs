@@ -154,7 +154,9 @@ fn contains_raw_swarm_token(val: &Value) -> bool {
             low.contains("scap1.") || low.contains("svch1.") || low.contains("cap1.")
         }
         Value::Array(arr) => arr.iter().any(contains_raw_swarm_token),
-        Value::Object(map) => map.values().any(contains_raw_swarm_token),
+        Value::Object(map) => map.iter().any(|(k, v)| {
+            contains_raw_swarm_token(&Value::String(k.clone())) || contains_raw_swarm_token(v)
+        }),
         _ => false,
     }
 }
@@ -421,7 +423,7 @@ mod tests {
         assert!(title.starts_with(UNTRUSTED_OPEN));
         assert!(title.ends_with(UNTRUSTED_CLOSE));
 
-        for raw_tok in ["scap1.secret.token", "svch1.voucher.secret"] {
+        for raw_tok in ["cap1.secret", "scap1.secret.token", "svch1.voucher.secret"] {
             let bad = mcp
                 .handle_jsonrpc(json!({
                     "jsonrpc": "2.0",

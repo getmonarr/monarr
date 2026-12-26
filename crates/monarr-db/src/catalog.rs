@@ -1820,6 +1820,41 @@ impl Database {
         Ok(all)
     }
 
+    /// Read-only preview input. Unknown, private, and ambiguous transfer origins
+    /// are excluded from eligibility even if a client supplies a different label.
+    pub async fn ingest_preview_candidates(
+        &self,
+        file_id: Option<String>,
+    ) -> Result<Vec<serde_json::Value>> {
+        self.with_conn(move |c|{
+            let mut stmt=c.prepare_cached(
+                "SELECT f.id,f.catalog_item_id,f.path,f.size_bytes,i.kind,i.title,
+                    t.backend,t.tracker_domain,t.is_private,t.tags_json,
+                    (SELECT json_group_array(label) FROM tags g JOIN catalog_tags ct ON ct.tag_id=g.id WHERE ct.catalog_item_id=i.id),
+                    (SELECT count(*) FROM transfers s WHERE s.info_hash=lower(f.source_info_hash))
+                 FROM media_files f JOIN catalog_items i ON i.id=f.catalog_item_id
+                 LEFT JOIN transfers t ON t.info_hash=lower(f.source_info_hash)
+                 WHERE f.superseded=0 AND NOT monarr_restricted_kind(i.kind) AND i.kind IN ('movie','tv')
+                   AND (?1 IS NULL OR f.id=?1)
+                 ORDER BY f.imported_at DESC LIMIT 50"
+            ).map_err(|e|MonarrError::Database(e.to_string()))?;
+            let rows=stmt.query_map([file_id],|r|{
+                let mut tags=serde_json::from_str::<Vec<String>>(&r.get::<_,String>(10)?).unwrap_or_else(|_|vec!["no-swarm".into()]);
+                if let Some(raw)=r.get::<_,Option<String>>(9)? {
+                    tags.extend(serde_json::from_str::<Vec<String>>(&raw).unwrap_or_else(|_|vec!["no-swarm".into()]));
+                }
+                let backend=r.get::<_,Option<String>>(6)?.unwrap_or_default();
+                let exclusive=backend!="usenet" || r.get::<_,Option<bool>>(8)?.unwrap_or(true)||r.get::<_,i64>(11)?!=1;
+                Ok(serde_json::json!({"media_file_id":r.get::<_,String>(0)?,"catalog_item_id":r.get::<_,String>(1)?,
+                    "library_path":r.get::<_,String>(2)?,"length_bytes":r.get::<_,u64>(3)?,
+                    "media_kind":r.get::<_,String>(4)?,"title":r.get::<_,String>(5)?,
+                    "source_backend":backend,"source_tracker_domain":r.get::<_,Option<String>>(7)?,
+                    "exclusive":exclusive,"tags":tags}))
+            }).map_err(|e|MonarrError::Database(e.to_string()))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|e|MonarrError::Database(e.to_string()))
+        }).await
+    }
+
     pub async fn get_media_file(&self, id: &str) -> Result<Option<MediaFileEntry>> {
         let id = id.to_string();
         self.with_conn_map(

@@ -409,6 +409,7 @@ fn build_globe_ws_delta(
 ) -> Option<Value> {
     let (clean_peers, clean_torrents, clean_backends, clean_pulses, private_swarm_peers) =
         filter_swarm_from_globe_parts(&snap.peers, &snap.torrents, &snap.backends, &snap.pulses);
+    let private_swarm_peers = private_swarm_peers.max(snap.stats.private_swarm_peers);
     let stripped_peers = snap.peers.len().saturating_sub(clean_peers.len());
     let stripped_torrents = snap.torrents.len().saturating_sub(clean_torrents.len());
 
@@ -551,10 +552,10 @@ fn filter_swarm_from_globe_parts<'a>(
 /// and expose only the numeric `private_swarm_peers` KPI on `/api/v1/globe/snapshot` and `/ws/globe`.
 pub(crate) fn sanitize_globe_snapshot_bytes(bytes: Bytes) -> Bytes {
     let Ok(mut val) = serde_json::from_slice::<Value>(&bytes) else {
-        return bytes;
+        return Bytes::from_static(b"{}");
     };
     let Some(obj) = val.as_object_mut() else {
-        return bytes;
+        return Bytes::from_static(b"{}");
     };
 
     let mut swarm_hashes: HashSet<String> = HashSet::new();
@@ -663,7 +664,9 @@ pub(crate) fn sanitize_globe_snapshot_bytes(bytes: Bytes) -> Bytes {
         stats.insert("private_swarm_peers".into(), json!(private_swarm_peers));
     }
 
-    serde_json::to_vec(&val).map(Bytes::from).unwrap_or(bytes)
+    serde_json::to_vec(&val)
+        .map(Bytes::from)
+        .unwrap_or_else(|_| Bytes::from_static(b"{}"))
 }
 
 fn peer_composite_key(p: &GlobePeerView) -> String {
@@ -1054,6 +1057,7 @@ mod tests {
                     fallback_mode: "city".into(),
                 },
                 stats: GlobeStats {
+                    private_swarm_peers: 0,
                     total_peers: peers.len(),
                     mapped_peers: peers.len(),
                     private_peers: 0,
@@ -1528,6 +1532,7 @@ mod tests {
                 fallback_mode: "none".into(),
             },
             stats: GlobeStats {
+                private_swarm_peers: 0,
                 total_peers: 1,
                 mapped_peers: 1,
                 private_peers: 0,
@@ -1796,6 +1801,7 @@ mod tests {
                 fallback_mode: "none".into(),
             },
             stats: GlobeStats {
+                private_swarm_peers: 0,
                 total_peers: 3,
                 mapped_peers: 3,
                 private_peers: 0,

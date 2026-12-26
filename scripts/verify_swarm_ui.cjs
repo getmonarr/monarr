@@ -438,7 +438,7 @@ async function main() {
   const browser = await chromium.launch({
     executablePath: CHROME_BIN,
     headless: true,
-    args: ['--no-sandbox', '--disable-dev-shm-usage', '--use-gl=angle', '--use-angle=swiftshader-webgl', '--enable-unsafe-swiftshader'],
+    args: ['--use-mock-keychain', '--password-store=basic', '--no-sandbox', '--disable-dev-shm-usage', '--use-gl=angle', '--use-angle=swiftshader-webgl', '--enable-unsafe-swiftshader'],
   });
 
   const errors = [];
@@ -552,11 +552,20 @@ async function main() {
     await page.waitForSelector('.swarm-depth-4');
     await setPrefs(page, 'light', 'comfortable', false);
     await page.screenshot({ path: path.join(SHOT_DIR, 'swarm_desktop_light_tree.png'), fullPage: true });
-    await page.getByRole('button', { name: 'Freeze Subtree' }).first().click();
+    const freeze = page.getByRole('button', { name: 'Freeze Subtree' }).first();
+    await freeze.click();
+    await page.waitForSelector('text=Paste signed JSON matching this member');
+    assert.equal(await page.locator('.swarm-confirm').count(), 0);
+    const order = { signature_b64: 'fixture', payload: { target_cert_id: 'node-alpha' } };
+    await page.getByLabel('Signed order or certificate (JSON)').fill(JSON.stringify(order));
+    await freeze.click();
     await page.waitForSelector('.swarm-confirm');
     await page.getByRole('button', { name: 'Confirm & Apply' }).click();
     await page.waitForTimeout(300);
-    assert.ok(state.appliedActions.some(a => a.path === '/api/v1/swarm/subtree-freeze'), 'confirmed freeze must apply');
+    const appliedFreeze = state.appliedActions.find(a => a.path === '/api/v1/swarm/subtree-freeze');
+    assert.ok(appliedFreeze, 'confirmed freeze must apply');
+    assert.equal(appliedFreeze.body.member_id, 'node-alpha');
+    assert.deepEqual(appliedFreeze.body.order, order);
 
     // Bounties & Requests panel
     await setPrefs(page, 'dark', 'comfortable', false);

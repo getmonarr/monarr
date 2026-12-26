@@ -174,6 +174,14 @@ pub fn check_authorized_private_url(raw_url: &str, swarm_id: &[u8; 32]) -> Resul
             "AuthorizedPrivate swarm requires non-zero swarm_id".into(),
         ));
     }
+    check_swarm_endpoint(raw_url)
+}
+
+/// Validate a private endpoint before a swarm identity is available (manifest routing).
+pub fn check_swarm_endpoint(raw_url: &str) -> Result<()> {
+    if !raw_url.is_ascii() || raw_url.contains(['\\', '@']) {
+        return Err(MonarrError::Policy("ambiguous swarm URL".into()));
+    }
     let normalized_host = parse_normalized_tracker_host(raw_url)?;
     if is_immutable_btn_tracker_domain(&normalized_host)
         || is_strict_whitelist_tracker_domain(&normalized_host)
@@ -198,8 +206,21 @@ pub fn check_authorized_private_torrent(meta: &TorrentMetainfo, swarm_id: &[u8; 
             meta.name, meta.info_hash_v1_hex
         )));
     }
+    if !meta.url_list.is_empty() {
+        return Err(MonarrError::Policy(
+            "AuthorizedPrivate refuses web seeds".into(),
+        ));
+    }
     for raw_url in meta.all_announce_urls() {
         check_authorized_private_url(&raw_url, swarm_id)?;
+        if !raw_url
+            .to_ascii_lowercase()
+            .starts_with("monarr-swarm+https://")
+        {
+            return Err(MonarrError::Policy(
+                "AuthorizedPrivate refuses external trackers".into(),
+            ));
+        }
     }
     Ok(())
 }
@@ -1196,6 +1217,13 @@ mod tests {
                 ),
                 "derive_for_mode must reject '{forbidden_url}'"
             );
+        }
+
+        for ambiguous in [
+            "monarr-swarm+https://landof.tv@safe.example/m",
+            "monarr-swarm+https://safe.example\\@landof.tv/m",
+        ] {
+            assert!(check_authorized_private_url(ambiguous, &swarm_id).is_err());
         }
 
         // Reject zero swarm_id and non-private torrents.

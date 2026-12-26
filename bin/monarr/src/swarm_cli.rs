@@ -8,7 +8,7 @@
 
 use anyhow::{bail, Result};
 use clap::{Args, Subcommand};
-use monarr_core::{ModuleId, MonarrConfig};
+use monarr_core::{ModuleId, MonarrConfig, SecretString};
 use monarr_kernel::ControlPlane;
 use serde_json::{json, Value};
 use std::io::Read;
@@ -45,9 +45,15 @@ pub enum MyceliumCommands {
         note: Option<String>,
         #[arg(long, default_value_t = 1)]
         max_uses: u32,
-        /// Read invite bearer token from stdin only (never CLI args)
+        /// Install a signed standing lease from stdin with --membership and --swarm-id.
         #[arg(long)]
         token_stdin: bool,
+        /// Local JSON with genesis, certificate, and public_ip. Only needed for enrollment.
+        #[arg(long, requires = "token_stdin")]
+        membership: Option<std::path::PathBuf>,
+        /// Independently pinned genesis identifier for the standing lease.
+        #[arg(long, requires = "token_stdin")]
+        swarm_id: Option<String>,
         /// Execute mutation (defaults to safe dry-run)
         #[arg(long)]
         execute: bool,
@@ -59,12 +65,16 @@ pub enum MyceliumCommands {
         #[arg(long)]
         new_parent_id: String,
         #[arg(long)]
+        certificate: std::path::PathBuf,
+        #[arg(long)]
         execute: bool,
     },
     /// Preview or apply a subtree freeze order (dry-run by default)
     Freeze {
         #[arg(long)]
         member_id: String,
+        #[arg(long)]
+        order: std::path::PathBuf,
         #[arg(long)]
         reason: Option<String>,
         #[arg(long)]
@@ -162,7 +172,7 @@ pub enum IngestCommands {
 pub enum VoucherCommands {
     Redeem {
         /// Read voucher bearer token strictly from stdin (never CLI args)
-        #[arg(long)]
+        #[arg(long, required = true)]
         voucher_stdin: bool,
         #[arg(long)]
         execute: bool,
@@ -186,9 +196,9 @@ pub fn reject_cli_arg_tokens(raw_args: &[String]) -> Result<()> {
 /// Read a single bounded bearer token from a reader (stdin) and trim whitespace.
 pub fn read_secret_from_reader<R: Read>(mut reader: R) -> Result<String> {
     let mut buf = Vec::new();
-    reader.by_ref().take(4097).read_to_end(&mut buf)?;
-    if buf.len() > 4096 {
-        bail!("stdin secret exceeds maximum 4096 bytes");
+    reader.by_ref().take(16387).read_to_end(&mut buf)?;
+    if buf.len() > 16386 {
+        bail!("stdin secret exceeds maximum 16 KiB");
     }
     let text = String::from_utf8(buf)?;
     let trimmed = text.trim().to_string();
@@ -198,10 +208,7 @@ pub fn read_secret_from_reader<R: Read>(mut reader: R) -> Result<String> {
     Ok(trimmed)
 }
 
-fn build_dispatch_request(
-    action: &MyceliumCommands,
-    stdin_secret: Option<String>,
-) -> (&'static str, Value) {
+fn build_dispatch_request(action: &MyceliumCommands) -> (&'static str, Value) {
     match action {
         MyceliumCommands::Status => ("status", json!({})),
         MyceliumCommands::Standing => ("standing", json!({})),
@@ -215,21 +222,18 @@ fn build_dispatch_request(
             execute,
             ..
         } => {
-            let mut body = json!({
+            let body = json!({
                 "note": note,
                 "max_uses": max_uses,
                 "dry_run": !*execute,
             });
-            if let Some(tok) = stdin_secret {
-                body["token_present"] = json!(true);
-                body["token_len"] = json!(tok.len());
-            }
             ("invites", body)
         }
         MyceliumCommands::Adopt {
             member_id,
             new_parent_id,
             execute,
+            ..
         } => (
             "adopt",
             json!({
@@ -242,6 +246,7 @@ fn build_dispatch_request(
             member_id,
             reason,
             execute,
+            ..
         } => (
             "subtree_freeze",
             json!({
@@ -330,11 +335,7 @@ fn build_dispatch_request(
         },
         MyceliumCommands::Voucher { sub } => match sub {
             VoucherCommands::Redeem { execute, .. } => {
-                let mut body = json!({ "dry_run": !*execute });
-                if let Some(tok) = stdin_secret {
-                    body["voucher_present"] = json!(true);
-                    body["voucher_len"] = json!(tok.len());
-                }
+                let body = json!({ "dry_run": !*execute });
                 ("voucher_redeem", body)
             }
         },
@@ -360,11 +361,38 @@ pub async fn run_mycelium_cli(cfg: MonarrConfig, args: MyceliumArgs) -> Result<(
         _ => None,
     };
 
-    let (dispatch_action, payload) = build_dispatch_request(&args.action, stdin_secret);
+    let stdin_secret = stdin_secret.map(SecretString::new);
+    let (dispatch_action, mut payload) = build_dispatch_request(&args.action);
+    let document = |path: &std::path::Path| -> Result<Value> {
+        let file = std::fs::File::open(path)?;
+        if !file.metadata()?.is_file() || file.metadata()?.len() > 65536 {
+            bail!("expected a regular JSON file up to 64 KiB");
+        }
+        Ok(serde_json::from_reader(file.take(65537))?)
+    };
+    match &args.action {
+        MyceliumCommands::Invite {
+            token_stdin: true,
+            membership,
+            swarm_id,
+            ..
+        } => {
+            let (Some(path), Some(pin)) = (membership, swarm_id) else {
+                bail!("--token-stdin requires --membership and --swarm-id");
+            };
+            payload["membership"] = document(path)?;
+            payload["swarm_id"] = json!(pin);
+        }
+        MyceliumCommands::Freeze { order, .. } => payload["order"] = document(order)?,
+        MyceliumCommands::Adopt { certificate, .. } => {
+            payload["certificate"] = document(certificate)?
+        }
+        _ => {}
+    }
     let rt = Arc::new(crate::runtime::MonarrRuntime::build(cfg).await?);
     let result = match rt.require_module_enabled(ModuleId::Swarm).await {
         Ok(()) => {
-            rt.swarm_dispatch(dispatch_action, payload, "cli:local")
+            rt.dispatch_mycelium(dispatch_action, payload, stdin_secret.as_ref())
                 .await
         }
         Err(e) => Err(e),
@@ -413,7 +441,7 @@ mod tests {
         // Default is dry_run=true on mutations.
         let inv = Wrapper::try_parse_from(["monarr", "myc", "invite", "--note", "peer"]).unwrap();
         let TestCmd::Mycelium(args) = inv.cmd;
-        let (act, body) = build_dispatch_request(&args.action, None);
+        let (act, body) = build_dispatch_request(&args.action);
         assert_eq!(act, "invites");
         assert_eq!(body["dry_run"], true);
 
@@ -421,10 +449,10 @@ mod tests {
             Wrapper::try_parse_from(["monarr", "swarm", "invite", "--token-stdin", "--execute"])
                 .unwrap();
         let TestCmd::Mycelium(args) = inv_exec.cmd;
-        let (act, body) = build_dispatch_request(&args.action, Some("scap1.demo".into()));
+        let (act, body) = build_dispatch_request(&args.action);
         assert_eq!(act, "invites");
         assert_eq!(body["dry_run"], false);
-        assert_eq!(body["token_present"], true);
+        assert!(body.get("token_present").is_none());
         assert!(!body.to_string().contains("scap1."));
 
         // Raw tokens passed in CLI args are unconditionally rejected.
@@ -441,7 +469,7 @@ mod tests {
         // Stdin reader trims valid input and rejects oversized payloads.
         let tok = read_secret_from_reader("  svch1.abc  \n".as_bytes()).unwrap();
         assert_eq!(tok, "svch1.abc");
-        let huge = vec![b'a'; 5000];
+        let huge = vec![b'a'; 17000];
         assert!(read_secret_from_reader(huge.as_slice()).is_err());
         assert!(read_secret_from_reader("   \n".as_bytes()).is_err());
     }

@@ -652,6 +652,7 @@ pub struct OpenDisputeInput {
     pub request_id: String,
     pub dispute_id: String,
     pub disputer_id: String,
+    /// Trusted roster including topology for any third-party disputer.
     pub arbitrator_pool: Vec<ArbitratorCandidate>,
     pub peer_reason: Option<String>,
 }
@@ -710,6 +711,7 @@ pub enum PosHoldEvaluation {
 pub enum DisputeVoteOutcome {
     Pending { votes_cast: usize },
     UpheldReopened,
+    RejectedPendingHold,
     RejectedSettled { outcome: SettleOutcome },
 }
 
@@ -1111,6 +1113,13 @@ impl SwarmRequestService {
                     .transaction_with_behavior(TransactionBehavior::Immediate)
                     .map_err(|e| MonarrError::Database(format!("pos sample begin: {e}")))?;
                 let mut row = load_request_row(&tx, &req_id)?;
+                if !matches!(&row.meta.econ.state, RequestState::PendingHold { hold_started_at, .. }
+                    if (0..=REQUEST_HOLD_SECS).contains(&now_secs.saturating_sub(*hold_started_at)))
+                {
+                    return Err(MonarrError::Policy(
+                        "PoS sample outside request hold".into(),
+                    ));
+                }
                 row.meta
                     .econ
                     .record_pos_sample(passed)
@@ -1148,7 +1157,11 @@ impl SwarmRequestService {
                     row.filler_id.as_deref(),
                     row.filled_at.as_deref(),
                 ) {
-                    let journal_samples = load_pos_journal_samples(&tx, ih, filler, filled_at)?;
+                    let hold_until = row.pos_hold_until.as_deref().ok_or_else(|| {
+                        MonarrError::Policy("missing request hold deadline".into())
+                    })?;
+                    let journal_samples =
+                        load_pos_journal_samples(&tx, ih, filler, filled_at, hold_until)?;
                     for (challenge_id, outcome) in journal_samples {
                         if row.meta.counted_pos_challenge_ids.insert(challenge_id) {
                             let ok = matches!(
@@ -1173,6 +1186,9 @@ impl SwarmRequestService {
                     }
                 };
 
+                if pos_total == 0 {
+                    return Err(MonarrError::Policy("no PoS evidence for this hold".into()));
+                }
                 let mut ledger = Ledger::new();
                 let esc_bal = account_balance_in_tx(&tx, &format!("ESCROW:REQ:{req_id}"))?;
                 hydrate_ledger_account(
@@ -1215,6 +1231,7 @@ impl SwarmRequestService {
                         row.meta.fulfiller_subtree = None;
                         row.meta.fulfiller_subnet = None;
                         row.meta.counted_pos_challenge_ids.clear();
+                        row.dispute_id = None;
                         save_request_row(&tx, &row, &now_rfc)?;
                         tx.commit().map_err(|e| {
                             MonarrError::Database(format!("pos reopen commit: {e}"))
@@ -1253,6 +1270,9 @@ impl SwarmRequestService {
                     .transaction_with_behavior(TransactionBehavior::Immediate)
                     .map_err(|e| MonarrError::Database(format!("dispute open begin: {e}")))?;
                 let mut row = load_request_row(&tx, &input.request_id)?;
+                if row.dispute_id.is_some() {
+                    return Err(MonarrError::Policy("fill already disputed".into()));
+                }
                 let fill_subtree = row
                     .meta
                     .fulfiller_subtree
@@ -1402,6 +1422,10 @@ impl SwarmRequestService {
                             row.meta.counted_pos_challenge_ids.clear();
                             DisputeVoteOutcome::UpheldReopened
                         }
+                        RequestState::PendingHold { .. } => {
+                            row.status = "pending_hold".to_string();
+                            DisputeVoteOutcome::RejectedPendingHold
+                        }
                         RequestState::Disputed(rec) => DisputeVoteOutcome::Pending {
                             votes_cast: rec.votes.len(),
                         },
@@ -1418,6 +1442,10 @@ impl SwarmRequestService {
 
     /// Expire all `open`/`reopened` requests past `90d` (`REQ_EXPIRE_90D`, `0%` burn refund).
     pub async fn expire_due_requests(&self, now_secs: i64) -> Result<Vec<String>> {
+        self.expire_due_batch(now_secs, -1).await
+    }
+
+    pub(super) async fn expire_due_batch(&self, now_secs: i64, limit: i64) -> Result<Vec<String>> {
         let now_rfc = secs_to_rfc3339(now_secs)?;
         self.swarm_db
             .call_conn(move |conn| {
@@ -1429,11 +1457,11 @@ impl SwarmRequestService {
                         .prepare(
                             "SELECT request_id FROM swarm_requests \
                              WHERE status IN ('open', 'reopened') AND expires_at <= ?1 \
-                             ORDER BY expires_at ASC",
+                             ORDER BY expires_at ASC, request_id ASC LIMIT ?2",
                         )
                         .map_err(|e| MonarrError::Database(format!("req expire query: {e}")))?;
                     let rows = stmt
-                        .query_map(params![now_rfc], |r| r.get::<_, String>(0))
+                        .query_map(params![now_rfc, limit], |r| r.get::<_, String>(0))
                         .map_err(|e| MonarrError::Database(format!("req expire rows: {e}")))?;
                     let mut out = Vec::new();
                     for r in rows {
@@ -1840,18 +1868,20 @@ fn load_pos_journal_samples(
     info_hash_v1: &str,
     seeder_id: &str,
     filled_at_rfc: &str,
+    hold_until_rfc: &str,
 ) -> Result<Vec<(String, String)>> {
     let mut stmt = tx
         .prepare(
             "SELECT challenge_id, outcome FROM swarm_pos_journal \
-             WHERE info_hash_v1 = ?1 AND seeder_id = ?2 AND created_at >= ?3 \
+             WHERE info_hash_v1 = ?1 AND seeder_id = ?2 AND created_at BETWEEN ?3 AND ?4 \
              ORDER BY created_at ASC, challenge_id ASC",
         )
         .map_err(|e| MonarrError::Database(format!("pos journal prepare: {e}")))?;
     let rows = stmt
-        .query_map(params![info_hash_v1, seeder_id, filled_at_rfc], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-        })
+        .query_map(
+            params![info_hash_v1, seeder_id, filled_at_rfc, hold_until_rfc],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        )
         .map_err(|e| MonarrError::Database(format!("pos journal query: {e}")))?;
     let mut out = Vec::new();
     for r in rows {
@@ -1947,7 +1977,11 @@ pub(crate) fn persist_new_ledger_txs(
             .optional()
             .map_err(|e| MonarrError::Database(format!("ledger idem check: {e}")))?;
         if exists.is_some() {
-            continue;
+            // A replay here would commit a new state transition without its
+            // corresponding debit. Roll back the entire service transaction.
+            return Err(MonarrError::Policy(
+                "ledger operation already applied".into(),
+            ));
         }
         if ltx.legs.len() < 2 {
             return Err(MonarrError::Policy(
@@ -2185,6 +2219,13 @@ mod tests {
 
     fn arb_pool() -> Vec<ArbitratorCandidate> {
         vec![
+            ArbitratorCandidate {
+                member_id: MemberId::new("disputer"),
+                rank: Rank::Sentinel,
+                is_supernode: false,
+                subtree_anchor: MemberId::new("st_d"),
+                subnet: SubnetPrefix::v4(10, 3, 1),
+            },
             ArbitratorCandidate {
                 member_id: MemberId::new("vanguard"),
                 rank: Rank::Vanguard,
@@ -2691,6 +2732,98 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn module_refunds_overdue_requests_but_preserves_holds_without_evidence() {
+        use crate::{SwarmConfig, SwarmModule};
+        use monarr_core::{EventBus, Module};
+        use tokio_util::sync::CancellationToken;
+
+        let dir = TempDir::new().unwrap();
+        let module = SwarmModule::new(
+            SwarmConfig {
+                enabled: true,
+                data_dir: dir.path().join("swarm-data"),
+                ..Default::default()
+            },
+            EventBus::default(),
+        );
+        let db = module.ensure_opened().await.unwrap().swarm_db().clone();
+        let svc = SwarmRequestService::new(db.clone());
+        let now = Utc::now().timestamp();
+        let created = now - REQUEST_EXPIRY_SECS - 60;
+        mint_bp(&db, "alice", 5_000, "init").await;
+        for id in ["expired", "hold"] {
+            svc.create_request(
+                CreateRequestInput {
+                    request_id: id.into(),
+                    requester_id: "alice".into(),
+                    requester_subtree: "st_r".into(),
+                    requester_subnet: SubnetPrefix::v4(10, 2, 1),
+                    requester_is_vanguard: false,
+                    media_kind: "movie".into(),
+                    imdb_id: None,
+                    tmdb_id: None,
+                    tvdb_id: None,
+                    season: None,
+                    episode: None,
+                    title: "Pending request".into(),
+                    peer_notes: None,
+                    quality_contract: QualityContract::default(),
+                    amount_mbp: 1_000 * MBP_PER_BP,
+                },
+                created,
+            )
+            .await
+            .unwrap();
+        }
+        svc.submit_fill(
+            SubmitFillInput {
+                request_id: "hold".into(),
+                fulfiller_id: "bob".into(),
+                fulfiller_subtree: "st_b".into(),
+                fulfiller_subnet: SubnetPrefix::v4(10, 3, 1),
+                info_hash_v1: "a".repeat(40),
+                probe_json: sample_probe_2160p_dv(),
+                total_bytes: 1_000_000,
+                file_names: vec!["movie.mkv".into()],
+            },
+            created + 1,
+        )
+        .await
+        .unwrap();
+
+        let cancel = CancellationToken::new();
+        let observe = async {
+            while svc.get_request("expired").await.unwrap().unwrap().status != "expired_90d" {
+                tokio::task::yield_now().await;
+            }
+            cancel.cancel();
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let (run, ()) = tokio::join!(module.run(cancel.clone()), observe);
+            run.unwrap();
+        })
+        .await
+        .unwrap();
+        assert!(module.backend_if_open().await.is_none());
+        assert!(svc.evaluate_pos_hold("hold", now).await.is_err());
+        assert_eq!(
+            svc.get_request("hold").await.unwrap().unwrap().status,
+            "pending_hold"
+        );
+        assert_eq!(
+            db.account_balance_mbp("USER:alice".into()).await.unwrap(),
+            4_000 * MBP_PER_BP
+        );
+        assert_eq!(
+            db.account_balance_mbp("ESCROW:REQ:hold".into())
+                .await
+                .unwrap(),
+            1_000 * MBP_PER_BP
+        );
+        assert_eq!(svc.ledger_residual_mbp().await.unwrap(), 0);
+    }
+
+    #[tokio::test]
     async fn request_dispute_2of3_cross_subtree_upheld_and_rejected() {
         let (dir, db) = open_test_db();
         let svc = SwarmRequestService::new(db.clone());
@@ -2781,7 +2914,7 @@ mod tests {
             50 * MBP_PER_BP
         );
 
-        // Case 2: 2-of-3 reject -> fulfiller receives 150 BP from bond + request payout, 100 BP bond burn.
+        // Rejection pays the bond share but cannot release the bounty before PoS.
         svc.submit_fill(
             SubmitFillInput {
                 request_id: "req-d1".to_string(),
@@ -2797,6 +2930,23 @@ mod tests {
         )
         .await
         .unwrap();
+        svc.record_pos_sample("req-d1", true, t0 + 21)
+            .await
+            .unwrap();
+        // Reusing the previous bond ID must roll back the state transition.
+        assert!(svc
+            .open_dispute(
+                OpenDisputeInput {
+                    request_id: "req-d1".to_string(),
+                    dispute_id: "disp-1".to_string(),
+                    disputer_id: "disputer".to_string(),
+                    arbitrator_pool: arb_pool(),
+                    peer_reason: None,
+                },
+                t0 + 24,
+            )
+            .await
+            .is_err());
         let chosen2 = svc
             .open_dispute(
                 OpenDisputeInput {
@@ -2818,7 +2968,33 @@ mod tests {
             .vote_dispute("req-d1", chosen2[1].as_str(), false, t0 + 31)
             .await
             .unwrap();
-        assert!(matches!(out, DisputeVoteOutcome::RejectedSettled { .. }));
+        assert_eq!(out, DisputeVoteOutcome::RejectedPendingHold);
+        assert_eq!(
+            db.account_balance_mbp("ESCROW:REQ:req-d1".into())
+                .await
+                .unwrap(),
+            2_000 * MBP_PER_BP
+        );
+        assert_eq!(
+            db.account_balance_mbp("USER:uploader".into())
+                .await
+                .unwrap(),
+            1_150 * MBP_PER_BP
+        );
+        let deadline = t0 + 20 + REQUEST_HOLD_SECS;
+        assert!(svc.evaluate_pos_hold("req-d1", deadline - 1).await.is_err());
+        assert!(svc
+            .record_pos_sample("req-d1", false, deadline + 1)
+            .await
+            .is_err());
+        assert!(matches!(
+            svc.evaluate_pos_hold("req-d1", deadline).await.unwrap(),
+            PosHoldEvaluation::Settled {
+                pos_passed: 1,
+                pos_total: 1,
+                ..
+            }
+        ));
         // uploader: 1,000 + 150 (bond share) + 1,900 (95% of 2,000) = 3,050 BP.
         assert_eq!(
             db.account_balance_mbp("USER:uploader".into())

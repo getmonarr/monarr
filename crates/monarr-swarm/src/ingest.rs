@@ -55,7 +55,6 @@ use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use uuid::Uuid;
 
 /// Hard immutable ceiling on automatic swarm publishes within a rolling 3600s window.
@@ -74,8 +73,6 @@ const BLOCKED_EXTENSIONS: &[&str] = &[
 ];
 
 const DEFAULT_ALLOWED_BACKENDS: &[&str] = &["usenet", "nzb", "sabnzbd", "nzbget"];
-
-static COW_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Policy controlling automatic Ingest-to-Swarm execution.
 ///
@@ -281,7 +278,13 @@ fn extract_host_strict_ingest(raw: &str) -> Option<String> {
     {
         return None;
     }
-    let authority = if let Some((_scheme, rest)) = trimmed.split_once("://") {
+    let authority = if let Some((scheme, rest)) = trimmed.split_once("://") {
+        if !matches!(
+            scheme.to_ascii_lowercase().as_str(),
+            "http" | "https" | "udp"
+        ) {
+            return None;
+        }
         rest.split(['/', '?', '#']).next().unwrap_or("")
     } else {
         let stripped = trimmed.strip_prefix("//").unwrap_or(trimmed);
@@ -324,8 +327,8 @@ fn extract_host_strict_ingest(raw: &str) -> Option<String> {
 
 fn is_forbidden_backend_label(backend: &str) -> bool {
     let low = backend.trim().to_ascii_lowercase();
-    low == "btn"
-        || low == "ptp"
+    low.split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|t| matches!(t, "btn" | "ptp" | "exclusive"))
         || low.contains("broadcasthe")
         || low.contains("landof.tv")
         || low.contains("passthepopcorn")
@@ -341,9 +344,7 @@ fn is_forbidden_tracker_raw(raw: &str) -> Option<String> {
         return Some(format!("immutable exclusive tracker alias '{trimmed}'"));
     }
     let Some(host) = extract_host_strict_ingest(trimmed) else {
-        return Some(format!(
-            "malformed or obfuscated tracker host rejected fail-closed: '{trimmed}'"
-        ));
+        return Some("malformed or obfuscated tracker host rejected fail-closed".into());
     };
     if is_immutable_btn_tracker_domain(&host) {
         return Some(format!("immutable BTN tracker domain '{host}'"));
@@ -400,19 +401,16 @@ fn check_step_a_guardrails(
             format!("candidate carries opt-out tag '{tag}'"),
         ));
     }
-    if candidate.exclusive {
+    if candidate.exclusive || candidate.tags.iter().any(|t| is_forbidden_backend_label(t)) {
         return Some((
             IngestDisposition::BlockedExclusiveSource,
-            "source marked exclusive=true".to_string(),
+            "source marked exclusive or tagged as restricted".to_string(),
         ));
     }
     if is_forbidden_backend_label(&candidate.source_backend) {
         return Some((
             IngestDisposition::BlockedExclusiveSource,
-            format!(
-                "source backend '{}' is immutably isolated from Mycelium",
-                candidate.source_backend
-            ),
+            "source backend is immutably isolated from Mycelium".to_string(),
         ));
     }
     if let Some(ref dom) = candidate.source_tracker_domain {
@@ -825,81 +823,84 @@ fn sync_dir_best_effort(dir: &Path) {
 #[cfg(not(unix))]
 fn sync_dir_best_effort(_dir: &Path) {}
 
-/// Break a shared hardlink (`nlink > 1`) via atomic temp copy + `fsync` + `rename`
-/// using `O_NOFOLLOW` + `create_new(true)` so subsequent mutable piece writes on a
-/// cross-seed never mutate the original hardlinked library inode.
+/// Detach the seed from any hardlinked library inode, with no path re-resolution
+/// between the copy, the atomic replacement and the subsequent write.
+#[cfg(unix)]
+fn detached_seed_at(dir: &File, name: &std::ffi::OsStr) -> Result<(File, bool)> {
+    use crate::backend::open_seed_at;
+    use rustix::fs::{openat, renameat, unlinkat, AtFlags, Mode, OFlags};
+    use std::os::unix::fs::MetadataExt;
+
+    let mut source = open_seed_at(dir, name, false)?;
+    let meta = source.metadata()?;
+    if meta.nlink() == 1 {
+        let file = open_seed_at(dir, name, true)?;
+        let writable = file.metadata()?;
+        if writable.nlink() != 1 || writable.dev() != meta.dev() || writable.ino() != meta.ino() {
+            return Err(MonarrError::Policy(
+                "seed changed while opening for write".into(),
+            ));
+        }
+        return Ok((file, false));
+    }
+    let tmp = format!(".monarr-cow-{}.tmp", Uuid::new_v4());
+    let mut dst = File::from(
+        openat(
+            dir,
+            tmp.as_str(),
+            OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            Mode::RUSR | Mode::WUSR,
+        )
+        .map_err(std::io::Error::from)?,
+    );
+    let mut copy = || -> std::io::Result<()> {
+        if std::io::copy(&mut source, &mut dst)? != meta.len() {
+            return Err(std::io::Error::other("seed length changed while copying"));
+        }
+        dst.sync_data()?;
+        renameat(dir, tmp.as_str(), dir, name)?;
+        Ok(())
+    };
+    if let Err(e) = copy() {
+        let _ = unlinkat(dir, tmp.as_str(), AtFlags::empty());
+        return Err(e.into());
+    }
+    let _ = dir.sync_all();
+    Ok((dst, true))
+}
+
+/// Ensure a seed has private storage before any piece is changed.
 #[cfg(unix)]
 pub fn break_hardlink_cow_nofollow(path: &Path) -> Result<bool> {
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-
-    let meta = match fs::symlink_metadata(path) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(e) => return Err(MonarrError::Storage(e.to_string())),
-    };
-    if meta.file_type().is_symlink() {
-        return Err(MonarrError::Policy(format!(
-            "break_hardlink_cow_nofollow refused symlink '{}'",
-            path.display()
-        )));
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let leaf = path
+        .file_name()
+        .ok_or_else(|| MonarrError::Policy("seed path requires filename".into()))?;
+    let (dir, name) = crate::backend::seed_parent(parent, Path::new(leaf))?;
+    match detached_seed_at(&dir, name) {
+        Ok((_, broke)) => Ok(broke),
+        Err(MonarrError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
     }
-    if !meta.is_file() || meta.nlink() <= 1 {
-        return Ok(false);
-    }
-
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let seq = COW_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = parent.join(format!(".monarr-cow-{}-{seq}.tmp", std::process::id()));
-
-    let copy_res: Result<()> = (|| {
-        let mut src = open_file_nofollow_rw(path, false)?;
-        let mut dst = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .mode(meta.mode() & 0o777)
-            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
-            .open(&tmp)
-            .map_err(|e| {
-                MonarrError::Storage(format!(
-                    "failed creating CoW staging file '{}': {e}",
-                    tmp.display()
-                ))
-            })?;
-        std::io::copy(&mut src, &mut dst)?;
-        dst.sync_data()?;
-        drop(dst);
-        let _ = fs::set_permissions(&tmp, meta.permissions());
-        Ok(())
-    })();
-
-    if let Err(err) = copy_res {
-        let _ = fs::remove_file(&tmp);
-        return Err(err);
-    }
-    if let Err(err) = fs::rename(&tmp, path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(MonarrError::Storage(format!(
-            "failed finalizing CoW break for '{}': {err}",
-            path.display()
-        )));
-    }
-    sync_dir_best_effort(parent);
-    Ok(true)
 }
 
 #[cfg(not(unix))]
 pub fn break_hardlink_cow_nofollow(path: &Path) -> Result<bool> {
-    let meta = fs::symlink_metadata(path).map_err(|e| MonarrError::Storage(e.to_string()))?;
-    if meta.file_type().is_symlink() {
-        return Err(MonarrError::Policy(format!(
-            "break_hardlink_cow_nofollow refused symlink '{}'",
-            path.display()
-        )));
-    }
-    Ok(false)
+    let mut source = open_file_nofollow_rw(path, false)?;
+    let tmp = path.with_extension(format!("{}.tmp", Uuid::new_v4()));
+    let mut dst = OpenOptions::new().create_new(true).write(true).open(&tmp)?;
+    std::io::copy(&mut source, &mut dst)?;
+    dst.sync_data()?;
+    drop(dst);
+    drop(source);
+    fs::rename(tmp, path)?;
+    Ok(true)
 }
 
-fn validate_safe_seed_rel_path(rel_path: &Path) -> Result<()> {
+pub(crate) fn validate_safe_seed_rel_path(rel_path: &Path) -> Result<()> {
     if rel_path.as_os_str().is_empty()
         || rel_path.as_os_str().as_encoded_bytes().contains(&b'\0')
         || rel_path.is_absolute()
@@ -915,7 +916,11 @@ fn validate_safe_seed_rel_path(rel_path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn verify_seed_ancestors_no_symlink(seeds_dir: &Path, rel_path: &Path) -> Result<PathBuf> {
+#[cfg(not(unix))]
+pub(crate) fn verify_seed_ancestors_no_symlink(
+    seeds_dir: &Path,
+    rel_path: &Path,
+) -> Result<PathBuf> {
     validate_safe_seed_rel_path(rel_path)?;
     let root_meta = fs::symlink_metadata(seeds_dir).map_err(|e| {
         MonarrError::Policy(format!(
@@ -963,9 +968,24 @@ pub fn rewrite_seed_piece_cow(
     offset: u64,
     data: &[u8],
 ) -> Result<bool> {
-    let full = verify_seed_ancestors_no_symlink(seeds_dir, rel_path)?;
-    let broke = break_hardlink_cow_nofollow(&full)?;
-    let mut f = open_file_nofollow_rw(&full, true)?;
+    #[cfg(unix)]
+    let (mut f, broke) = {
+        let (dir, name) = crate::backend::seed_parent(seeds_dir, rel_path)?;
+        detached_seed_at(&dir, name)?
+    };
+    #[cfg(not(unix))]
+    let (mut f, broke) = {
+        let full = verify_seed_ancestors_no_symlink(seeds_dir, rel_path)?;
+        let broke = break_hardlink_cow_nofollow(&full)?;
+        (open_file_nofollow_rw(&full, true)?, broke)
+    };
+    let len = f.metadata()?.len();
+    if offset
+        .checked_add(data.len() as u64)
+        .is_none_or(|end| end > len)
+    {
+        return Err(MonarrError::Policy("piece extends beyond seed file".into()));
+    }
     f.seek(SeekFrom::Start(offset))?;
     f.write_all(data)?;
     f.sync_data()?;
@@ -1016,7 +1036,19 @@ pub fn compute_file_pieces_root_hex(
     path: &Path,
     piece_length: Option<u64>,
 ) -> Result<(String, u64)> {
-    let mut file = open_file_nofollow_rw(path, false)?;
+    hash_seed_descriptor(open_file_nofollow_rw(path, false)?, path, piece_length)
+}
+
+pub(crate) fn hash_seed_descriptor(
+    mut file: File,
+    path: &Path,
+    piece_length: Option<u64>,
+) -> Result<(String, u64)> {
+    use std::io::Seek;
+    file.rewind()?;
+    if piece_length.is_some_and(|v| !v.is_power_of_two() || !(16384..=16777216).contains(&v)) {
+        return Err(MonarrError::Policy("invalid piece length".into()));
+    }
     let meta = file.metadata()?;
     if !meta.is_file() {
         return Err(MonarrError::Policy(format!(
@@ -1230,9 +1262,7 @@ fn persist_swarm_torrent_0600(
         ));
     }
     let dest = torrents_dir.join(format!("{lower}.torrent"));
-    let seq = COW_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = torrents_dir.join(format!(".{lower}.{}.{seq}.tmp", std::process::id()));
-    let _ = fs::remove_file(&tmp);
+    let tmp = torrents_dir.join(format!(".{lower}.{}.tmp", Uuid::new_v4()));
     #[cfg(unix)]
     let mut f = {
         use std::os::unix::fs::OpenOptionsExt;
@@ -1349,10 +1379,14 @@ async fn persist_circuit_breaker_reason(
         .await
 }
 
-async fn query_active_auto_publish_flag_reason(swarm_db: &SwarmDb) -> Result<Option<String>> {
-    swarm_db
-        .call_conn(|conn| {
-            let row: Option<(String, String, String)> = conn
+pub(crate) async fn query_active_auto_publish_flag_reason(
+    swarm_db: &SwarmDb,
+) -> Result<Option<String>> {
+    swarm_db.call_conn(|conn| active_flag(conn)).await
+}
+
+fn active_flag(conn: &rusqlite::Connection) -> Result<Option<String>> {
+    let row: Option<(String, String, String)> = conn
                 .query_row(
                     "SELECT f.flag_id, f.info_hash_v1, f.status
                      FROM swarm_flags f
@@ -1368,35 +1402,28 @@ async fn query_active_auto_publish_flag_reason(swarm_db: &SwarmDb) -> Result<Opt
                 )
                 .optional()
                 .map_err(|e| MonarrError::Database(format!("active flag check failed: {e}")))?;
-            Ok(row
-                .map(|(fid, hash, status)| format!("active_bad_upload_flag:{fid}:{hash}:{status}")))
-        })
+    Ok(row.map(|(fid, hash, status)| format!("active_bad_upload_flag:{fid}:{hash}:{status}")))
+}
+
+pub(crate) async fn count_recent_auto_publishes(
+    swarm_db: &SwarmDb,
+    now: DateTime<Utc>,
+) -> Result<u32> {
+    swarm_db
+        .call_conn(move |conn| recent_publishes(conn, now))
         .await
 }
 
-async fn count_recent_auto_publishes(swarm_db: &SwarmDb, now: DateTime<Utc>) -> Result<u32> {
+fn recent_publishes(conn: &rusqlite::Connection, now: DateTime<Utc>) -> Result<u32> {
     let cutoff = now - ChronoDuration::seconds(AUTO_PUBLISH_WINDOW_SECS);
-    swarm_db
-        .call_conn(move |conn| {
-            let mut stmt = conn
-                .prepare("SELECT created_at FROM swarm_ingest_queue WHERE decision = 'publish'")
-                .map_err(|e| MonarrError::Database(format!("rate cap query prepare: {e}")))?;
-            let rows = stmt
-                .query_map([], |r| r.get::<_, String>(0))
-                .map_err(|e| MonarrError::Database(format!("rate cap query failed: {e}")))?;
-            let mut count = 0u32;
-            for row in rows {
-                let raw = row.map_err(|e| MonarrError::Database(format!("row error: {e}")))?;
-                if let Ok(dt) = DateTime::parse_from_rfc3339(&raw) {
-                    let utc = dt.with_timezone(&Utc);
-                    if utc >= cutoff && utc <= now + ChronoDuration::seconds(60) {
-                        count = count.saturating_add(1);
-                    }
-                }
-            }
-            Ok(count)
-        })
-        .await
+    // Count future timestamps as well, so a clock rollback cannot reset the quota.
+    conn.query_row(
+        "SELECT count(*) FROM swarm_ingest_queue WHERE decision = 'publish'
+         AND julianday(updated_at) >= julianday(?1)",
+        [cutoff.to_rfc3339()],
+        |r| r.get(0),
+    )
+    .map_err(|e| MonarrError::Database(format!("rate cap query failed: {e}")))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1408,12 +1435,18 @@ async fn record_ingest_decision(
     reason: &str,
     published_info_hash: Option<&str>,
     now: DateTime<Utc>,
+    publish_guard: Option<(&str, u32)>,
 ) -> Result<()> {
+    let guard = publish_guard.map(|(member, cap)| (member.to_owned(), cap));
     let id = Uuid::new_v4().to_string();
     let mf_id = cand.media_file_id.clone();
     let cat_id = cand.catalog_item_id.clone();
     let src_backend = cand.source_backend.clone();
-    let src_dom = cand.source_tracker_domain.clone();
+    // A tracker hint may include a private passkey, including on the rejection path.
+    let src_dom = cand
+        .source_tracker_domain
+        .as_deref()
+        .and_then(extract_host_strict_ingest);
     let tags_json = serde_json::to_string(&cand.tags)
         .map_err(|e| MonarrError::Internal(format!("serialize tags failed: {e}")))?;
     let lib_path = cand.library_path.to_string_lossy().to_string();
@@ -1425,8 +1458,32 @@ async fn record_ingest_decision(
 
     swarm_db
         .call_conn(move |conn| {
-            conn.execute(
-                "INSERT INTO swarm_ingest_queue (
+            // The EXCLUSIVE actor serializes this final quota/flag recheck with the
+            // durable reservation. Concurrent workers can never spend the same slot.
+            if disposition == IngestDisposition::Publish {
+                let (member, cap) =
+                    guard.ok_or_else(|| MonarrError::Policy("missing ingest guard".into()))?;
+                let paused: bool = conn
+                    .query_row(
+                        "SELECT cryo OR EXISTS(SELECT 1 FROM swarm_member_state
+                       WHERE member_id=?1 AND coalesce(auto_ingest_paused_reason, '')<>'')
+                     FROM swarm_controls WHERE singleton=1",
+                        [member],
+                        |r| r.get(0),
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                if paused || active_flag(conn)?.is_some() {
+                    return Err(MonarrError::Policy(
+                        "auto-ingest paused during publication".into(),
+                    ));
+                }
+                if recent_publishes(conn, now)? >= cap.min(HARD_MAX_AUTO_PUBLISHES_PER_HOUR) {
+                    return Err(MonarrError::Policy("auto-publish quota exhausted".into()));
+                }
+            }
+            let changed = conn
+                .execute(
+                    "INSERT INTO swarm_ingest_queue (
                     id, media_file_id, catalog_item_id, source_backend,
                     source_tracker_domain, source_tags_json, library_path,
                     pieces_root_hex, decision, decision_reason,
@@ -1437,24 +1494,30 @@ async fn record_ingest_decision(
                     decision_reason = excluded.decision_reason,
                     pieces_root_hex = excluded.pieces_root_hex,
                     published_info_hash = excluded.published_info_hash,
-                    updated_at = excluded.updated_at",
-                params![
-                    id,
-                    mf_id,
-                    cat_id,
-                    src_backend,
-                    src_dom,
-                    tags_json,
-                    lib_path,
-                    pr,
-                    decision,
-                    dec_reason,
-                    pub_hash,
-                    ts,
-                    ts,
-                ],
-            )
-            .map_err(|e| MonarrError::Database(format!("ingest queue upsert failed: {e}")))?;
+                    updated_at = excluded.updated_at
+                 WHERE swarm_ingest_queue.decision <> 'publish'",
+                    params![
+                        id,
+                        mf_id,
+                        cat_id,
+                        src_backend,
+                        src_dom,
+                        tags_json,
+                        lib_path,
+                        pr,
+                        decision,
+                        dec_reason,
+                        pub_hash,
+                        ts,
+                        ts,
+                    ],
+                )
+                .map_err(|e| MonarrError::Database(format!("ingest queue upsert failed: {e}")))?;
+            if changed == 0 && disposition == IngestDisposition::Publish {
+                return Err(MonarrError::Policy(
+                    "media file already auto-published".into(),
+                ));
+            }
             Ok(())
         })
         .await
@@ -1573,7 +1636,7 @@ fn build_manifest_from_built(
         year: cand.year,
         mediainfo: cand.probe_mediainfo.clone(),
         tags: cand.tags.clone(),
-        total_bytes: meta.total_size,
+        total_bytes: files.iter().map(|entry| entry.length).sum(),
         piece_length: meta.piece_length,
         private: 1,
         info_source: expected_source,
@@ -1670,8 +1733,17 @@ impl SwarmIngestService {
     ) -> Result<IngestOutcome> {
         // Step A: hard immutable guardrails (always enforced even if policy is permissive).
         if let Some((disp, reason)) = check_step_a_guardrails(candidate, true) {
-            record_ingest_decision(&self.swarm_db, candidate, None, disp, &reason, None, now)
-                .await?;
+            record_ingest_decision(
+                &self.swarm_db,
+                candidate,
+                None,
+                disp,
+                &reason,
+                None,
+                now,
+                None,
+            )
+            .await?;
             return Ok(IngestOutcome {
                 media_file_id: candidate.media_file_id.clone(),
                 disposition: disp,
@@ -1701,8 +1773,17 @@ impl SwarmIngestService {
         }
 
         if let Some((disp, reason)) = check_policy_filters(policy, candidate) {
-            record_ingest_decision(&self.swarm_db, candidate, None, disp, &reason, None, now)
-                .await?;
+            record_ingest_decision(
+                &self.swarm_db,
+                candidate,
+                None,
+                disp,
+                &reason,
+                None,
+                now,
+                None,
+            )
+            .await?;
             return Ok(IngestOutcome {
                 media_file_id: candidate.media_file_id.clone(),
                 disposition: disp,
@@ -1732,6 +1813,7 @@ impl SwarmIngestService {
                     &reason,
                     None,
                     now,
+                    None,
                 )
                 .await?;
                 return Ok(IngestOutcome {
@@ -1791,6 +1873,7 @@ impl SwarmIngestService {
                     &reason,
                     Some(&matched_hash),
                     now,
+                    None,
                 )
                 .await?;
                 return Ok(IngestOutcome {
@@ -1822,6 +1905,7 @@ impl SwarmIngestService {
                 &reason,
                 None,
                 now,
+                None,
             )
             .await?;
             return Ok(IngestOutcome {
@@ -1866,6 +1950,7 @@ impl SwarmIngestService {
                 &reason,
                 None,
                 now,
+                None,
             )
             .await?;
             return Ok(IngestOutcome {
@@ -1942,8 +2027,8 @@ impl SwarmIngestService {
         let cat_input = manifest
             .payload()
             .to_catalog_release_input(manifest_json, manifest.publisher_sig_b64().to_string())?;
-        self.catalog_db.upsert_release(cat_input).await?;
-
+        // Reserve before exposing the catalog entry. If interrupted, the reservation
+        // remains counted rather than opening a second slot for the same item.
         let reason = format!("published fresh BEP-52 Hybrid private=1 release {info_hash_v1}");
         record_ingest_decision(
             &self.swarm_db,
@@ -1953,8 +2038,21 @@ impl SwarmIngestService {
             &reason,
             Some(&info_hash_v1),
             now,
+            Some((&self.member_id, cap)),
         )
         .await?;
+        if let Err(err) = self.catalog_db.upsert_release(cat_input).await {
+            let hash = info_hash_v1.clone();
+            self.swarm_db.call_conn(move |conn| {
+                conn.execute(
+                    "UPDATE swarm_ingest_queue SET decision='failed', decision_reason='catalog write failed',
+                        published_info_hash=NULL WHERE decision='publish' AND published_info_hash=?1",
+                    [hash],
+                ).map_err(|e| MonarrError::Database(e.to_string()))?;
+                Ok(())
+            }).await?;
+            return Err(err);
+        }
 
         Ok(IngestOutcome {
             media_file_id: candidate.media_file_id.clone(),
@@ -2332,6 +2430,15 @@ mod tests {
             std::os::unix::fs::symlink(&src_file, &link_path).unwrap();
             assert!(break_hardlink_cow_nofollow(&link_path).is_err());
             assert!(rewrite_seed_piece_cow(&seeds_dir, Path::new("sym.mkv"), 0, b"bad").is_err());
+            std::os::unix::fs::symlink(&lib_dir, seeds_dir.join("sym-dir")).unwrap();
+            assert!(rewrite_seed_piece_cow(
+                &seeds_dir,
+                Path::new("sym-dir/Movie.2026.mkv"),
+                0,
+                b"bad"
+            )
+            .is_err());
+            assert!(rewrite_seed_piece_cow(&seeds_dir, rel, u64::MAX, b"bad").is_err());
             assert_eq!(sha256_file_hex(&src_file), original_sha);
         }
     }
@@ -2382,6 +2489,18 @@ mod tests {
             }
         }
         assert_eq!(published_hashes.len(), 10);
+        // Revisiting a published item with a blocked source cannot erase the rate
+        // limit or the hash used to join the active flag below.
+        let mut retry = base_candidate("pub-01", lib_dir.join("Release.01.mkv"), 24_000);
+        retry.tags.push("exclusive".into());
+        assert_eq!(
+            svc.ingest_candidate(&policy, &retry, &key, 12, now)
+                .await
+                .unwrap()
+                .disposition,
+            IngestDisposition::BlockedExclusiveSource
+        );
+        assert_eq!(svc.recent_auto_publish_count(now).await.unwrap(), 10);
 
         // Dry-run preview batch with 12 items also caps at 10 publishes.
         let batch_cands: Vec<_> = (0..12)

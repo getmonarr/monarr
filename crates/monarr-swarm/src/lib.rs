@@ -8,6 +8,7 @@
 
 pub mod backend;
 pub mod catalog;
+mod control;
 pub mod db;
 pub mod flagging;
 pub mod ingest;
@@ -37,6 +38,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
 struct SwarmOpenState {
+    stop: CancellationToken,
     swarm_db: SwarmDb,
     catalog_db: SwarmCatalogDb,
     backend: Arc<MonarrSwarmBackend>,
@@ -99,6 +101,7 @@ impl SwarmModule {
             "Monarr Mycelium module opened with isolated swarm-data/"
         );
         *guard = Some(SwarmOpenState {
+            stop: CancellationToken::new(),
             swarm_db,
             catalog_db,
             backend: Arc::clone(&backend),
@@ -125,6 +128,7 @@ impl SwarmModule {
         let Some(state) = open else {
             return;
         };
+        state.stop.cancel();
         let deadline = tokio::time::Instant::now() + drain_budget;
         let half = drain_budget.mul_f64(0.5);
 
@@ -167,8 +171,36 @@ impl Module for SwarmModule {
     }
 
     async fn run(&self, cancel: CancellationToken) -> Result<()> {
-        let _ = self.ensure_opened().await?;
-        cancel.cancelled().await;
+        self.ensure_opened().await?;
+        let Some((stop, service)) = self.state.read().await.as_ref().map(|open| {
+            (
+                open.stop.clone(),
+                requests::SwarmRequestService::new(open.swarm_db.clone()),
+            )
+        }) else {
+            return Ok(());
+        };
+        // First tick catches overdue refunds after downtime. Keep each transaction
+        // bounded and run in this task so cancellation cannot orphan a worker.
+        let mut timer = tokio::time::interval(Duration::from_secs(60));
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                biased;
+                _ = stop.cancelled() => return Ok(()),
+                _ = cancel.cancelled() => break,
+                _ = timer.tick() => {
+                    // Only unfilled requests have an unconditional expiry. A pending
+                    // hold needs verified witness evidence, never elapsed time alone.
+                    match service.expire_due_batch(chrono::Utc::now().timestamp(), 64).await {
+                        Ok(ids) if !ids.is_empty() => info!(refunded = ids.len(), "expired Mycelium requests refunded"),
+                        Ok(_) => {},
+                        Err(_) => warn!("Mycelium request refunds deferred until the next maintenance pass"),
+                    }
+                }
+            }
+        }
+        drop(service);
         self.shutdown_graceful(Duration::from_secs(DEFAULT_SWARM_SHUTDOWN_DRAIN_SECS))
             .await;
         Ok(())
@@ -179,7 +211,7 @@ impl Module for SwarmModule {
             return Ok("disabled".to_string());
         };
         backend.health_check().await?;
-        Ok("ok".to_string())
+        Ok("storage ready, peer transport unavailable".to_string())
     }
 }
 

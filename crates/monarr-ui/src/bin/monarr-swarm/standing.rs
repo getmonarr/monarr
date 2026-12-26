@@ -3,8 +3,8 @@
 
 use crate::{
     add, api_json, badge, btn_click, el, el_text, fmt_mbp, fmt_ttl, get_arr, get_bool, get_num,
-    get_str, is_live, labeled_input, now_hhmm, obj_set, request_two_phase, set_error, set_status,
-    SwarmState,
+    get_str, get_val, is_live, labeled_input, metric, now_hhmm, obj_set, request_two_phase,
+    set_error, set_status, SwarmState,
 };
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -85,7 +85,7 @@ fn render(
         &clock_card(
             &doc,
             "Lease TTL",
-            &fmt_ttl(get_num(data, "lease_ttl_secs") as i64),
+            &metric(data, "lease_ttl_secs", |n| fmt_ttl(n as i64)),
             "Active capability window",
         )?,
     )?;
@@ -94,27 +94,28 @@ fn render(
         &clock_card(
             &doc,
             "PSK TTL",
-            &fmt_ttl(get_num(data, "psk_ttl_secs") as i64),
+            &metric(data, "psk_ttl_secs", |n| fmt_ttl(n as i64)),
             "Epoch key rotation margin",
         )?,
     )?;
-    let sync_age = get_num(data, "catalog_sync_age_secs") as i64;
-    let sync_val = if sync_age < 60 {
-        format!("{sync_age}s ago")
-    } else {
-        format!("{} ago", fmt_ttl(sync_age))
-    };
+    let sync_val = metric(data, "catalog_sync_age_secs", |n| {
+        let age = n as i64;
+        if age < 60 {
+            format!("{age}s ago")
+        } else {
+            format!("{} ago", fmt_ttl(age))
+        }
+    });
     add(
         &clocks,
         &clock_card(&doc, "Catalog Sync Age", &sync_val, "Merkle head freshness")?,
     )?;
-    let wake_ms = get_num(data, "pos_wake_margin_ms") as i64;
     add(
         &clocks,
         &clock_card(
             &doc,
             "PoS Wake Margin",
-            &format!("{wake_ms} ms"),
+            &metric(data, "pos_wake_margin_ms", |n| format!("{n} ms")),
             "Proof-of-Seeding headroom",
         )?,
     )?;
@@ -123,8 +124,9 @@ fn render(
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| get_str(data, "ignition_bucket"));
     let strikes_note = ignition
-        .map(|v| {
-            if get_bool(v, "strikes_paused") {
+        .and_then(|v| get_val(v, "strikes_paused").as_bool())
+        .map(|paused| {
+            if paused {
                 "Strikes paused until ignition"
             } else {
                 "Accountability active"
@@ -136,7 +138,11 @@ fn render(
         &clock_card(
             &doc,
             "Ignition Bucket",
-            if bucket.is_empty() { "—" } else { &bucket },
+            if bucket.is_empty() {
+                "Unavailable"
+            } else {
+                &bucket
+            },
             strikes_note,
         )?,
     )?;
@@ -220,9 +226,9 @@ fn render(
                     "td",
                     "mono",
                     &format!(
-                        "{}ms / {}ms",
-                        get_num(&item, "last_pos_wake_ms") as i64,
-                        get_num(&item, "last_pos_burst_ms") as i64
+                        "{} / {}",
+                        metric(&item, "last_pos_wake_ms", |n| format!("{n} ms")),
+                        metric(&item, "last_pos_burst_ms", |n| format!("{n} ms"))
                     ),
                 )?,
             )?;
@@ -248,24 +254,21 @@ fn render(
             &doc,
             "p",
             "field-hint",
-            "Pause seeding obligations during planned downtime (2-phase preview required).",
+            "Hold new actions and automatic ingest on this node until you turn the hold off. Existing seeding obligations continue.",
         )?,
     )?;
-    let (cryo_days_w, cryo_days_i) = labeled_input(&doc, "Duration (days)", "14", "number")?;
-    cryo_days_i.set_value("14");
-    add(&cryo_card, &cryo_days_w)?;
+    let enable = !get_bool(data, "cryo_active");
+    let label = if enable {
+        "Preview Cryo-Freeze"
+    } else {
+        "Preview lifting hold"
+    };
     let st_cryo = Rc::clone(st);
     add(
         &cryo_card,
-        &btn_click(&doc, "btn sm", "Preview Cryo-Freeze", move || {
-            let days = cryo_days_i
-                .value()
-                .trim()
-                .parse::<u32>()
-                .unwrap_or(14)
-                .clamp(1, 90);
+        &btn_click(&doc, "btn sm", label, move || {
             let p = js_sys::Object::new();
-            obj_set(&p, "duration_days", JsValue::from_f64(days as f64));
+            obj_set(&p, "enabled", JsValue::from_bool(enable));
             request_two_phase(Rc::clone(&st_cryo), "/api/v1/swarm/cryo-freeze", p);
         })?,
     )?;

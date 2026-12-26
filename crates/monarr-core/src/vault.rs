@@ -335,7 +335,14 @@ pub const KNOWN_SECRETS: &[KnownSecretSpec] = &[
         key: "swarm.node_ed25519_pkcs8",
         label: "Monarr Mycelium Node Ed25519 Key (PKCS#8)",
         description: "Encrypted private Ed25519 identity key for Monarr Mycelium peer authentication and signing.",
-        setup_hint: "Generated locally by the swarm module and stored sealed in the vault; never exported to external trackers.",
+        setup_hint: "Import the local device’s base64 PKCS#8 key before attaching its signed membership certificate.",
+        verifies_live: false,
+    },
+    KnownSecretSpec {
+        key: "swarm.billing_token",
+        label: "Mycelium billing mailbox authorization",
+        description: "Dedicated mailbox credential scoped to hosted billing redemption.",
+        setup_hint: "Store a mailbox token with only the billing.redeem scope for the configured billing origin.",
         verifies_live: false,
     },
     KnownSecretSpec {
@@ -1452,6 +1459,7 @@ mod tests {
         for key in [
             "swarm.node_ed25519_pkcs8",
             "swarm.capmail_token",
+            "swarm.billing_token",
             "swarm.voucher_blinding_seed",
         ] {
             assert!(

@@ -10,10 +10,7 @@ use crate::db::{
 };
 use chrono::{DateTime, Utc};
 use monarr_bt::config::BtNativeConfig;
-use monarr_core::{
-    is_immutable_btn_tracker_domain, is_immutable_ptp_tracker_domain,
-    is_strict_whitelist_tracker_domain, MonarrError, Result,
-};
+use monarr_core::{MonarrError, Result};
 use monarr_metainfo::bencode::decode_with_raw_info;
 use monarr_metainfo::metainfo::{
     TorrentMetainfo, MAX_PIECE_LENGTH, MAX_TORRENT_BYTES, MIN_PIECE_LENGTH,
@@ -697,13 +694,30 @@ pub(crate) fn verify_torrent_for_manifest_with_cfg(
             manifest.info_hash_v1, meta.info_hash_v1_hex
         )));
     }
-    if let Some(ref v2_hex) = meta.info_hash_v2_hex {
-        if !ct_eq_str(&v2_hex.to_ascii_lowercase(), &manifest.info_hash_v2) {
-            return Err(MonarrError::Policy(format!(
-                "torrent info_hash_v2 mismatch: expected {}, got {v2_hex}",
-                manifest.info_hash_v2
-            )));
+    if meta.info_hash_v2_hex.as_deref() != Some(manifest.info_hash_v2.as_str())
+        || meta.source.as_deref() != Some(manifest.info_source.as_str())
+        || meta.piece_length != manifest.piece_length
+    {
+        return Err(MonarrError::Policy(
+            "torrent v2 identity, source or piece length disagrees with signed manifest".into(),
+        ));
+    }
+    let mut actual = meta.files.iter().filter(|f| !f.is_padding);
+    for expected in &manifest.files {
+        if !actual.next().is_some_and(|f| {
+            f.relative_path == Path::new(&expected.rel_path)
+                && f.length == expected.length
+                && f.pieces_root.map(hex::encode).unwrap_or_default() == expected.pieces_root
+        }) {
+            return Err(MonarrError::Policy(
+                "torrent files disagree with signed manifest".into(),
+            ));
         }
+    }
+    if actual.next().is_some() {
+        return Err(MonarrError::Policy(
+            "torrent contains unlisted files".into(),
+        ));
     }
     Ok(meta)
 }
@@ -883,48 +897,7 @@ fn validate_info_source_isolated(source: &str) -> Result<()> {
             "ReleaseManifest info_source must start with '{SWARM_INFO_SOURCE_PREFIX}'"
         )));
     };
-    if suffix.trim().is_empty() || suffix.len() > 128 || suffix.chars().any(char::is_control) {
-        return Err(MonarrError::Policy(
-            "ReleaseManifest info_source suffix invalid".into(),
-        ));
-    }
-    let lower = source.to_ascii_lowercase();
-    for forbidden in [
-        "broadcasthe.net",
-        "landof.tv",
-        "passthepopcorn.me",
-        "btn",
-        "ptp",
-    ] {
-        if forbidden.len() == 3 {
-            // Word-bounded check avoids false positives on random short IDs containing "btn"/"ptp".
-            let hit = lower
-                .split(|c: char| !c.is_ascii_alphanumeric())
-                .any(|tok| tok == forbidden);
-            if hit {
-                return Err(MonarrError::Policy(format!(
-                    "ReleaseManifest info_source rejected forbidden tracker token '{forbidden}'"
-                )));
-            }
-        } else if lower.contains(forbidden) {
-            return Err(MonarrError::Policy(format!(
-                "ReleaseManifest info_source rejected forbidden tracker domain '{forbidden}'"
-            )));
-        }
-    }
-    // Also check any hostname-like tokens against monarr_core's immutable domain lists.
-    for tok in lower.split(|c: char| !(c.is_ascii_alphanumeric() || c == '.' || c == '-')) {
-        if tok.contains('.')
-            && (is_immutable_btn_tracker_domain(tok)
-                || is_immutable_ptp_tracker_domain(tok)
-                || is_strict_whitelist_tracker_domain(tok))
-        {
-            return Err(MonarrError::Policy(format!(
-                "ReleaseManifest info_source rejected strict-whitelist domain '{tok}'"
-            )));
-        }
-    }
-    Ok(())
+    monarr_maker::validate_swarm_id_short(suffix).map(|_| ())
 }
 
 fn validate_manifest_rel_path(rel_path: &str) -> Result<()> {
@@ -1681,35 +1654,29 @@ pub(crate) fn build_test_swarm_torrent(
     source: &str,
     private_flag: i64,
 ) -> (Vec<u8>, TorrentMetainfo, String) {
-    use ring::digest::{digest, SHA1_FOR_LEGACY_USE_ONLY};
-    let piece_length: usize = 16 * 1024;
-    let mut pieces = Vec::new();
-    for chunk in payload.chunks(piece_length) {
-        pieces.extend_from_slice(digest(&SHA1_FOR_LEGACY_USE_ONLY, chunk).as_ref());
+    use monarr_metainfo::bencode::BencodeValue;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(name);
+    std::fs::write(&path, payload).unwrap();
+    let mut torrent = monarr_maker::build_swarm_torrent(
+        path,
+        source.strip_prefix(SWARM_INFO_SOURCE_PREFIX).unwrap(),
+        "Monarr-Swarm".into(),
+    )
+    .unwrap()
+    .bytes;
+    if private_flag != 1 {
+        let (BencodeValue::Dict(mut root), _) = decode_with_raw_info(&torrent).unwrap() else {
+            panic!("expected torrent dictionary");
+        };
+        let Some(BencodeValue::Dict(info)) = root.get_mut(b"info".as_slice()) else {
+            panic!("expected info dictionary");
+        };
+        info.insert(b"private".to_vec(), BencodeValue::Int(private_flag));
+        torrent = BencodeValue::Dict(root).encode();
     }
-    if pieces.is_empty() {
-        pieces.extend_from_slice(digest(&SHA1_FOR_LEGACY_USE_ONLY, b"").as_ref());
-    }
-    // Canonical BEP-3 ascending info dict keys: length, name, piece length, pieces, private, source
-    let mut raw_info = Vec::new();
-    raw_info.push(b'd');
-    raw_info.extend_from_slice(format!("6:lengthi{}e", payload.len()).as_bytes());
-    raw_info.extend_from_slice(format!("4:name{}:", name.len()).as_bytes());
-    raw_info.extend_from_slice(name.as_bytes());
-    raw_info.extend_from_slice(format!("12:piece lengthi{piece_length}e").as_bytes());
-    raw_info.extend_from_slice(format!("6:pieces{}:", pieces.len()).as_bytes());
-    raw_info.extend_from_slice(&pieces);
-    raw_info.extend_from_slice(format!("7:privatei{private_flag}e").as_bytes());
-    raw_info.extend_from_slice(format!("6:source{}:", source.len()).as_bytes());
-    raw_info.extend_from_slice(source.as_bytes());
-    raw_info.push(b'e');
-    let raw_sha = hex::encode(Sha256::digest(&raw_info));
-    let mut torrent = Vec::new();
-    torrent.push(b'd');
-    torrent.extend_from_slice(b"4:info");
-    torrent.extend_from_slice(&raw_info);
-    torrent.push(b'e');
-    let meta = TorrentMetainfo::from_bytes(&torrent).expect("valid test torrent");
+    let meta = TorrentMetainfo::from_bytes(&torrent).unwrap();
+    let raw_sha = meta.info_hash_v2_hex.clone().unwrap();
     (torrent, meta, raw_sha)
 }
 
@@ -1729,7 +1696,7 @@ mod tests {
         ReleaseManifestPayload {
             log_seq: seq,
             info_hash_v1: meta.info_hash_v1_hex.clone(),
-            info_hash_v2: format!("{seq:064x}"),
+            info_hash_v2: meta.info_hash_v2_hex.clone().unwrap(),
             raw_info_sha256: raw_sha.to_string(),
             title: title.to_string(),
             clean_title: title.replace('.', " "),
@@ -1758,7 +1725,7 @@ mod tests {
             files: vec![ManifestFileEntry {
                 rel_path: meta.name.clone(),
                 length: meta.total_size,
-                pieces_root: format!("{seq:064x}"),
+                pieces_root: hex::encode(meta.files[0].pieces_root.unwrap()),
             }],
             uploader_id: "member-alpha".into(),
             published_at: Utc::now(),
@@ -1791,6 +1758,13 @@ mod tests {
         signed.verify(&sk.public_key_bytes(), &swarm_id).unwrap();
         assert!(signed.to_bounded_json().unwrap().len() <= MAX_MANIFEST_BYTES);
         verify_torrent_for_manifest(&payload, &torrent).unwrap();
+
+        let mut mismatched = payload.clone();
+        mismatched.files[0].pieces_root = "c".repeat(64);
+        assert!(verify_torrent_for_manifest(&mismatched, &torrent).is_err());
+        mismatched = payload.clone();
+        mismatched.info_source = "MONARR-SWARM:other".into();
+        assert!(verify_torrent_for_manifest(&mismatched, &torrent).is_err());
 
         // Tampered torrent bytes rejected.
         let mut tampered_torrent = torrent.clone();

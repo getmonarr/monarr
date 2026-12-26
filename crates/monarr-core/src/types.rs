@@ -1917,6 +1917,9 @@ pub struct GlobePulse {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct GlobeStats {
+    /// Count only. Private swarm addresses and traffic never enter GeoIP or history.
+    #[serde(default)]
+    pub private_swarm_peers: usize,
     pub total_peers: usize,
     pub mapped_peers: usize,
     pub private_peers: usize,

@@ -870,6 +870,13 @@ fn sim_requests_and_flag_brigading() {
     // Request dispute with 2-of-3 cross-subtree/cross-subnet arbitrators.
     let pool = vec![
         ArbitratorCandidate {
+            member_id: mid("disputer"),
+            rank: Rank::Sentinel,
+            is_supernode: false,
+            subtree_anchor: mid("st_d"),
+            subnet: v4(3),
+        },
+        ArbitratorCandidate {
             member_id: mid("vanguard"),
             rank: Rank::Vanguard,
             is_supernode: true,

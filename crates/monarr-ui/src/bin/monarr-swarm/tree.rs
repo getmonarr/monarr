@@ -2,8 +2,9 @@
 //! Displays accountability topology and E_v / B_v ratios with zero media content.
 
 use crate::{
-    add, api_json, badge, btn_click, el, el_text, get_arr, get_num, get_str, get_val, is_live,
-    labeled_input, now_hhmm, obj_set, request_two_phase, set_error, set_status, SwarmState,
+    add, api_json, badge, btn_click, el, el_text, get_arr, get_bool, get_num, get_str, get_val,
+    is_live, labeled_textarea, metric, now_hhmm, obj_set, request_two_phase, set_error, set_status,
+    SwarmState,
 };
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -32,20 +33,19 @@ fn render(st: &Rc<RefCell<SwarmState>>, data: &JsValue) -> Result<(), JsValue> {
     body.set_text_content(Some(""));
 
     let summary = get_val(data, "summary");
-    let max_depth = get_num(data, "max_depth") as i64;
     let clocks = el(&doc, "div", "swarm-clocks")?;
     for (k, v, hint) in [
         (
             "Topology Depth",
-            format!("0..={max_depth}"),
+            metric(data, "max_depth", |v| format!("0..={v}")),
             "Zero-content trust tree",
         ),
         (
             "Nodes / Frozen",
             format!(
                 "{} / {}",
-                get_num(&summary, "node_count") as i64,
-                get_num(&summary, "frozen_count") as i64
+                metric(&summary, "node_count", |v| v.to_string()),
+                metric(&summary, "frozen_count", |v| v.to_string())
             ),
             "Total active & frozen",
         ),
@@ -53,14 +53,14 @@ fn render(st: &Rc<RefCell<SwarmState>>, data: &JsValue) -> Result<(), JsValue> {
             "E_v / B_v",
             format!(
                 "{} / {}",
-                get_num(&summary, "e_v") as i64,
-                get_num(&summary, "b_v") as i64
+                metric(&summary, "e_v", |v| v.to_string()),
+                metric(&summary, "b_v", |v| v.to_string())
             ),
             "Effective strikes / base weight",
         ),
         (
             "Risk Ratio",
-            format!("{:.3}", get_num(&summary, "risk_ratio")),
+            metric(&summary, "risk_ratio", |v| format!("{v:.3}")),
             "Subtree risk score",
         ),
     ] {
@@ -89,6 +89,16 @@ fn render(st: &Rc<RefCell<SwarmState>>, data: &JsValue) -> Result<(), JsValue> {
             &el_text(&doc, "p", "field-hint", "No cluster edges recorded yet.")?,
         )?;
     } else {
+        add(&list_card, &el_text(&doc, "p", "field-hint",
+            "Paste a signed order or adoption certificate, then choose its member. Freezing stops new invites only. Adoption requires a new lease for this node.")?)?;
+        let (wrap, signed) = labeled_textarea(
+            &doc,
+            "Signed order or certificate (JSON)",
+            "Paste signed JSON",
+        )?;
+        signed.set_class_name("input-sm sensitive-text mono");
+        signed.set_attribute("spellcheck", "false")?;
+        add(&list_card, &wrap)?;
         for edge in edges.iter() {
             let depth = (get_num(&edge, "tree_depth") as i64).clamp(0, 4);
             let row = el(&doc, "div", &format!("swarm-tree-row swarm-depth-{depth}"))?;
@@ -101,27 +111,28 @@ fn render(st: &Rc<RefCell<SwarmState>>, data: &JsValue) -> Result<(), JsValue> {
                 &top,
                 &el_text(&doc, "strong", "mono sensitive-text", &member)?,
             )?;
+            let (tone, symbol) = match standing.to_ascii_lowercase().as_str() {
+                "ok" | "active" => ("is-ok", "✓"),
+                "caution" | "seed_only" => ("is-warn", "▲"),
+                "revoked" => ("is-danger", "✕"),
+                _ => ("is-info", "●"),
+            };
             add(
                 &top,
                 &badge(
                     &doc,
-                    if standing == "frozen" {
-                        "is-danger"
-                    } else if standing == "caution" {
-                        "is-warn"
+                    tone,
+                    symbol,
+                    if standing.is_empty() {
+                        "Unavailable"
                     } else {
-                        "is-ok"
+                        &standing
                     },
-                    if standing == "frozen" {
-                        "✕"
-                    } else if standing == "caution" {
-                        "▲"
-                    } else {
-                        "✓"
-                    },
-                    if standing.is_empty() { "ok" } else { &standing },
                 )?,
             )?;
+            if get_bool(&edge, "invites_frozen") {
+                add(&top, &badge(&doc, "is-warn", "❄", "Invites frozen")?)?;
+            }
             add(
                 &top,
                 &el_text(&doc, "span", "field-hint", &format!("depth {depth}"))?,
@@ -145,26 +156,39 @@ fn render(st: &Rc<RefCell<SwarmState>>, data: &JsValue) -> Result<(), JsValue> {
             add(&row, &left)?;
 
             let acts = el(&doc, "div", "flex wrap")?;
-            let m_fr = member.clone();
-            let st_fr = Rc::clone(st);
-            add(
-                &acts,
-                &btn_click(&doc, "btn sm", "Freeze Subtree", move || {
-                    let p = js_sys::Object::new();
-                    obj_set(&p, "target_member_id", JsValue::from_str(&m_fr));
-                    request_two_phase(Rc::clone(&st_fr), "/api/v1/swarm/subtree-freeze", p);
-                })?,
-            )?;
-            let m_ad = member;
-            let st_ad = Rc::clone(st);
-            add(
-                &acts,
-                &btn_click(&doc, "btn sm", "Adopt", move || {
-                    let p = js_sys::Object::new();
-                    obj_set(&p, "target_member_id", JsValue::from_str(&m_ad));
-                    request_two_phase(Rc::clone(&st_ad), "/api/v1/swarm/adopt", p);
-                })?,
-            )?;
+            for (label, field, endpoint) in [
+                ("Freeze Subtree", "order", "/api/v1/swarm/subtree-freeze"),
+                ("Adopt", "certificate", "/api/v1/swarm/adopt"),
+            ] {
+                let target = member.clone();
+                let state = Rc::clone(st);
+                let input = signed.clone();
+                add(
+                    &acts,
+                    &btn_click(&doc, "btn sm", label, move || {
+                        let Some(document) =
+                            js_sys::JSON::parse(input.value().trim()).ok().filter(|v| {
+                                if field == "order" {
+                                    !get_str(v, "signature_b64").is_empty()
+                                        && get_str(&get_val(v, "payload"), "target_cert_id")
+                                            == target
+                                } else {
+                                    get_arr(v, "witness_sigs").length() > 0
+                                        && get_str(v, "adopted_member_cert_id") == target
+                                }
+                            })
+                        else {
+                            set_status(&state, "Paste signed JSON matching this member");
+                            return;
+                        };
+                        let p = js_sys::Object::new();
+                        obj_set(&p, "member_id", JsValue::from_str(&target));
+                        obj_set(&p, field, document);
+                        input.set_value("");
+                        request_two_phase(Rc::clone(&state), endpoint, p);
+                    })?,
+                )?;
+            }
             add(&row, &acts)?;
             add(&list_card, &row)?;
         }
@@ -178,19 +202,14 @@ fn render(st: &Rc<RefCell<SwarmState>>, data: &JsValue) -> Result<(), JsValue> {
         &el_text(&doc, "h3", "card-title", "Issue Invite")?,
     )?;
     let grid = el(&doc, "div", "swarm-form-grid")?;
-    let (mw, mi) = labeled_input(&doc, "Target CAPMail / handle", "user@example", "text")?;
-    add(&grid, &mw)?;
+    add(&grid, &el_text(&doc, "p", "field-hint",
+        "Create a signed, single-use invite. Share it privately with the recipient after confirmation.")?)?;
     let st_inv = Rc::clone(st);
     add(
         &grid,
         &btn_click(&doc, "btn sm primary", "Preview Invite", move || {
-            let handle = mi.value().trim().to_string();
-            if handle.is_empty() {
-                set_status(&st_inv, "Enter a recipient handle");
-                return;
-            }
             let p = js_sys::Object::new();
-            obj_set(&p, "recipient", JsValue::from_str(&handle));
+            obj_set(&p, "max_uses", JsValue::from_f64(1.0));
             request_two_phase(Rc::clone(&st_inv), "/api/v1/swarm/invites", p);
         })?,
     )?;

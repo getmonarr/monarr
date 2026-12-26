@@ -1,6 +1,6 @@
 use super::*;
 use monarr_core::{
-    AddTransferRequest, DeletePolicy, EventBus, MonarrError, TransferAction, TransferBackend,
+    AddTransferRequest, DeletePolicy, EventBus, TransferAction, TransferBackend,
     TransferBackendKind, TransferSource,
 };
 use monarr_metainfo::bencode::BencodeValue;
@@ -129,9 +129,11 @@ async fn swarm_db_schema_pragmas_and_privacy_columns() {
         "swarm_ledger_legs",
         "swarm_root_state",
         "swarm_member_state",
+        "swarm_self_retracts",
         "swarm_requests",
         "swarm_flags",
         "swarm_ingest_queue",
+        "swarm_staged_torrents",
         "swarm_replay_guards",
     ] {
         assert!(
@@ -144,6 +146,9 @@ async fn swarm_db_schema_pragmas_and_privacy_columns() {
     for table in tables {
         let cols = match table.as_str() {
             "swarm_schema_migrations" => db.column_names("swarm_schema_migrations").await.unwrap(),
+            "swarm_controls" => db.column_names("swarm_controls").await.unwrap(),
+            "swarm_invites" => db.column_names("swarm_invites").await.unwrap(),
+            "swarm_invite_freezes" => db.column_names("swarm_invite_freezes").await.unwrap(),
             "swarm_identity" => db.column_names("swarm_identity").await.unwrap(),
             "swarm_governance_epochs" => db.column_names("swarm_governance_epochs").await.unwrap(),
             "swarm_operational_epochs" => {
@@ -160,9 +165,11 @@ async fn swarm_db_schema_pragmas_and_privacy_columns() {
             "swarm_ledger_legs" => db.column_names("swarm_ledger_legs").await.unwrap(),
             "swarm_root_state" => db.column_names("swarm_root_state").await.unwrap(),
             "swarm_member_state" => db.column_names("swarm_member_state").await.unwrap(),
+            "swarm_self_retracts" => db.column_names("swarm_self_retracts").await.unwrap(),
             "swarm_requests" => db.column_names("swarm_requests").await.unwrap(),
             "swarm_flags" => db.column_names("swarm_flags").await.unwrap(),
             "swarm_ingest_queue" => db.column_names("swarm_ingest_queue").await.unwrap(),
+            "swarm_staged_torrents" => db.column_names("swarm_staged_torrents").await.unwrap(),
             "swarm_replay_guards" => db.column_names("swarm_replay_guards").await.unwrap(),
             _ => continue,
         };
@@ -310,8 +317,17 @@ async fn multi_leg_ledger_enforces_conservation_idempotency_and_non_negative_use
     };
     assert!(db.commit_ledger_tx(unbalanced).await.is_err());
 
-    // Negative USER:* balance rejected atomically, plus non-canonical prefix/whitespace rejected.
-    for bad_acct in ["USER:bob", "user:bob", " USER:bob"] {
+    // A balanced transaction cannot overdraw either wallet type or mint via an alias.
+    for bad_acct in [
+        "USER:bob",
+        "user:bob",
+        " USER:bob",
+        "ESCROW:REQ:r",
+        "ESCROW:DISPUTE:d",
+        "ESCROW:FLAG:f",
+        "escrow:FLAG:f",
+        "SYS:unknown",
+    ] {
         let bad_tx = LedgerTxInput {
             tx_id: format!("tx-bad-{bad_acct}"),
             idem_key: format!("idem-bad-{bad_acct}"),
@@ -365,29 +381,44 @@ async fn premigration_backup_snapshot_created_on_upgrade() {
     let db_path = tmp.path().join("swarm.db");
 
     {
-        let v1 = SwarmDb::open(&db_path).unwrap();
+        let v1 = SwarmDb::open_with_migration(&db_path, 1, crate::db::migrate_swarm_db).unwrap();
         assert!(v1
             .claim_activation_proof_once("pre-upgrade-member".into())
             .await
             .unwrap());
+        v1.call_conn(|conn| {
+            conn.execute(
+                "UPDATE swarm_member_state SET self_retract_count_90d=2, updated_at='2026-01-01T00:00:00Z'
+                 WHERE member_id='pre-upgrade-member'",
+                [],
+            ).unwrap();
+            Ok(())
+        }).await.unwrap();
         v1.checkpoint_truncate().await.unwrap();
     }
 
-    let v2 = SwarmDb::open_with_migration(&db_path, 2, |conn, from, to| {
-        assert_eq!(from, 1);
-        assert_eq!(to, 2);
-        conn.execute(
-            "INSERT INTO swarm_schema_migrations (version, applied_at) VALUES (2, '2026-01-01T00:00:00Z')",
-            [],
-        )
-        .map_err(|e| MonarrError::Database(e.to_string()))?;
-        Ok(())
-    })
-    .unwrap();
-
+    let v2 = SwarmDb::open(&db_path).unwrap();
+    assert!(!v2
+        .claim_activation_proof_once("pre-upgrade-member".into())
+        .await
+        .unwrap());
     let pragmas = v2.pragma_snapshot().await.unwrap();
     assert_eq!(pragmas.user_version, 2);
     assert_eq!(v2.integrity_check().await.unwrap(), "ok");
+    v2.call_conn(|conn| {
+        let prior: (i64, i64) = conn
+            .query_row(
+                "SELECT retract_count, retracted_at FROM swarm_self_retracts
+             WHERE member_id='pre-upgrade-member' AND info_hash_v1 IS NULL",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(prior, (2, 1_767_225_600));
+        Ok(())
+    })
+    .await
+    .unwrap();
 
     let bak_path = tmp.path().join("swarm.db.pre-v2.bak");
     assert!(bak_path.exists(), "expected automatic swarm.db.pre-v2.bak");
@@ -539,6 +570,10 @@ async fn backend_enforces_four_btn_ptp_isolation_walls() {
         "monarr-swarm+https://tracker.broadcasthe%252enet/m/1",
         "monarr-swarm+https://tracker.broadcasthe.net\\@evil.example/m/1",
         "monarr-swarm+https://bad%ZZhost/m/1",
+        r"monarr-swarm+https://safe.example\@landof.tv/m/1",
+        "monarr-swarm+https://landof.tv@safe.example/m/1",
+        "monarr-swarm+https://safe.example/m/1?tr=https%3A%2F%2Ftracker.example%2Fannounce",
+        "https://landof.tv/m?tr=monarr-swarm%2Bhttps%3A%2F%2Fsafe.example%2Fm",
     ] {
         let req = AddTransferRequest::from_source(TransferSource::Magnet(bad_host.to_string()));
         assert!(
@@ -603,19 +638,65 @@ async fn backend_enforces_four_btn_ptp_isolation_walls() {
     }
 
     // Valid private MONARR-SWARM: torrent succeeds and persists 0600.
-    let valid_t = build_torrent(
+    let v1_t = build_torrent(
         "valid-release",
         "monarr-swarm+https://mirror.example/announce",
         Some(1),
         Some("MONARR-SWARM:node01"),
     );
-    let added = backend
-        .add_transfer(AddTransferRequest::from_source(
-            TransferSource::TorrentBytes(valid_t),
-        ))
+    assert!(validate_swarm_metainfo(&v1_t, bt_cfg).is_err());
+    let (valid_t, _, _) = crate::catalog::build_test_swarm_torrent(
+        "release.mkv",
+        b"test release",
+        "MONARR-SWARM:node01",
+        1,
+    );
+    let mut escape = AddTransferRequest::from_source(TransferSource::TorrentBytes(valid_t.clone()));
+    escape.save_path = Some(tmp.path().join("external"));
+    assert!(backend.add_transfer(escape).await.is_err());
+    for tag in ["no-swarm", "Exclusive", "BTN", "ptp"] {
+        let mut denied =
+            AddTransferRequest::from_source(TransferSource::TorrentBytes(valid_t.clone()));
+        denied.tags.push(tag.to_string());
+        assert!(backend.add_transfer(denied).await.is_err());
+    }
+    let mut stage = AddTransferRequest::from_source(TransferSource::TorrentBytes(valid_t));
+    assert!(backend
+        .add_transfer(stage.clone())
         .await
-        .unwrap();
+        .unwrap_err()
+        .to_string()
+        .contains("transport unavailable"));
+    stage.paused = true;
+    stage.tracker_hint = Some("monarr-swarm+https://mirror.example/secret?token=private".into());
+    assert!(backend.add_bound_transfer(stage.clone()).await.is_err());
+    let added = backend.add_transfer(stage.clone()).await.unwrap();
     assert_eq!(added.backend, TransferBackendKind::MonarrSwarm);
+    assert_eq!(added.state, monarr_core::TransferState::Paused);
+    assert!(backend.add_transfer(stage).await.is_err());
+    let path = backend
+        .paths()
+        .torrents_dir()
+        .join(format!("{}.torrent", added.info_hash));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+    assert!(validate_swarm_metainfo(&fs::read(&path).unwrap(), bt_cfg).is_ok());
+    drop(backend);
+    module.shutdown_graceful(Duration::from_secs(8)).await;
+    let backend = module.ensure_opened().await.unwrap();
+    let recovered = backend.list_transfers().await.unwrap();
+    assert_eq!(recovered.len(), 1);
+    assert_eq!(recovered[0].added_at, added.added_at);
+    assert_eq!(recovered[0].info_hash_v2, added.info_hash_v2);
+    assert!(!serde_json::to_string(&recovered)
+        .unwrap()
+        .contains("mirror.example"));
     backend
         .control_transfer(
             &added.info_hash,
@@ -624,6 +705,22 @@ async fn backend_enforces_four_btn_ptp_isolation_walls() {
         )
         .await
         .unwrap();
+    for action in [TransferAction::Resume, TransferAction::Recheck] {
+        assert!(backend
+            .control_transfer(&added.info_hash, action, DeletePolicy::TorrentOnly)
+            .await
+            .is_err());
+    }
+    assert!(backend.reannounce_transfer(&added.info_hash).await.is_err());
+    assert_eq!(
+        backend
+            .get_transfer(&added.info_hash)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        monarr_core::TransferState::Paused
+    );
     backend
         .control_transfer(
             &added.info_hash,
@@ -633,14 +730,16 @@ async fn backend_enforces_four_btn_ptp_isolation_walls() {
         .await
         .unwrap();
 
-    // Valid manifest URI succeeds.
-    let manifest = backend
-        .add_transfer(AddTransferRequest::from_source(TransferSource::Magnet(
-            "monarr-swarm+https://mirror.example/m/abc".into(),
-        )))
-        .await
-        .unwrap();
-    assert_eq!(manifest.backend, TransferBackendKind::MonarrSwarm);
+    // A valid manifest may be routed, but cannot be staged without resolved metainfo.
+    let mut manifest = AddTransferRequest::from_source(TransferSource::Magnet(
+        "monarr-swarm+https://mirror.example/m/abc".into(),
+    ));
+    manifest.paused = true;
+    assert!(validate_swarm_request(&manifest, backend.bt_config())
+        .unwrap()
+        .is_none());
+    assert!(backend.add_transfer(manifest).await.is_err());
+    assert!(backend.list_transfers().await.unwrap().is_empty());
 
     // Wall 4: O_NOFOLLOW rejects symlinks and traversal.
     let seeds_dir = backend.paths().seeds_dir();
@@ -653,6 +752,8 @@ async fn backend_enforces_four_btn_ptp_isolation_walls() {
         let link = seeds_dir.join("evil-link");
         std::os::unix::fs::symlink(&real_file, &link).unwrap();
         assert!(open_seed_nofollow(&seeds_dir, Path::new("evil-link")).is_err());
+        std::os::unix::fs::symlink(backend.paths().root(), seeds_dir.join("external")).unwrap();
+        assert!(open_seed_nofollow(&seeds_dir, Path::new("external/swarm.db")).is_err());
     }
 
     backend.health_check().await.unwrap();

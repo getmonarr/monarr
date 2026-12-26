@@ -350,9 +350,81 @@ const SWARM_MANIFEST_SCHEME: &str = "monarr-swarm+https://";
 const SWARM_INFO_SOURCE_PREFIX: &str = "MONARR-SWARM:";
 
 fn is_swarm_manifest_uri(raw: &str) -> bool {
-    let trimmed = raw.trim();
-    trimmed.len() >= SWARM_MANIFEST_SCHEME.len()
-        && trimmed[..SWARM_MANIFEST_SCHEME.len()].eq_ignore_ascii_case(SWARM_MANIFEST_SCHEME)
+    raw.trim()
+        .get(..SWARM_MANIFEST_SCHEME.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(SWARM_MANIFEST_SCHEME))
+}
+
+fn is_swarm_metainfo(meta: &TorrentMetainfo) -> bool {
+    // Even a malformed, case-changed or non-private copy must not leak to an external client.
+    meta.source
+        .as_deref()
+        .and_then(|s| s.trim_start().get(..SWARM_INFO_SOURCE_PREFIX.len()))
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(SWARM_INFO_SOURCE_PREFIX))
+        || meta
+            .all_announce_urls()
+            .iter()
+            .chain(meta.url_list.iter())
+            .any(|s| is_swarm_manifest_uri(s))
+}
+
+fn valid_swarm_endpoint(raw: &str) -> bool {
+    raw.is_ascii()
+        && !raw.contains(['\\', '@'])
+        && extract_tracker_host(raw).is_some_and(|host| {
+            !is_strict_whitelist_tracker_domain(&host) && !matches!(host.as_str(), "btn" | "ptp")
+        })
+}
+
+fn validate_swarm_route(req: &AddTransferRequest) -> Result<()> {
+    if req.tags.iter().any(|tag| {
+        matches!(
+            tag.trim().to_ascii_lowercase().as_str(),
+            "btn" | "ptp" | "exclusive" | "no-swarm" | "no-mycelium"
+        )
+    }) || req
+        .tracker_hint
+        .as_deref()
+        .is_some_and(|hint| !hint.trim().is_empty() && !valid_swarm_endpoint(hint))
+    {
+        return Err(MonarrError::Policy(
+            "invalid or excluded private swarm source".into(),
+        ));
+    }
+    let valid = match &req.source {
+        TransferSource::Magnet(raw) => {
+            let manifest = is_swarm_manifest_uri(raw);
+            let parsed = url::Url::parse(raw.trim())
+                .map_err(|_| MonarrError::Policy("invalid private swarm URI".into()))?;
+            let mut has_manifest = manifest && valid_swarm_endpoint(raw);
+            for (key, value) in parsed.query_pairs() {
+                if key.eq_ignore_ascii_case("tr") {
+                    if manifest || !is_swarm_manifest_uri(&value) || !valid_swarm_endpoint(&value) {
+                        return Err(MonarrError::Policy(
+                            "mixed or invalid private swarm tracker".into(),
+                        ));
+                    }
+                    has_manifest = true;
+                }
+            }
+            has_manifest && (manifest || parsed.scheme() == "magnet")
+        }
+        TransferSource::TorrentBytes(raw) => {
+            let meta = TorrentMetainfo::from_bytes(raw)?;
+            meta.is_private
+                && meta
+                    .source
+                    .as_deref()
+                    .is_some_and(|s| s.starts_with(SWARM_INFO_SOURCE_PREFIX))
+                && meta.all_announce_urls().is_empty()
+                && meta.url_list.is_empty()
+        }
+        TransferSource::NzbBytes(_) => false,
+    };
+    if !valid {
+        return Err(MonarrError::Policy("invalid private swarm transfer".into()));
+    }
+    Ok(())
 }
 
 fn is_swarm_request(req: &AddTransferRequest) -> bool {
@@ -374,13 +446,9 @@ fn is_swarm_request(req: &AddTransferRequest) -> bool {
                     .any(|(k, v)| k.eq_ignore_ascii_case("tr") && is_swarm_manifest_uri(&v))
             })
         }
-        TransferSource::TorrentBytes(raw) => TorrentMetainfo::from_bytes(raw).is_ok_and(|meta| {
-            meta.is_private
-                && meta
-                    .source
-                    .as_deref()
-                    .is_some_and(|s| s.starts_with(SWARM_INFO_SOURCE_PREFIX))
-        }),
+        TransferSource::TorrentBytes(raw) => {
+            TorrentMetainfo::from_bytes(raw).is_ok_and(|meta| is_swarm_metainfo(&meta))
+        }
         TransferSource::NzbBytes(_) => false,
     }
 }
@@ -457,6 +525,17 @@ fn validate_strict_private_request_and_metadata(
         (None, _) => None,
     };
     let meta_ref = parsed_meta.or(owned_meta.as_ref());
+    if meta_ref.is_some_and(is_swarm_metainfo)
+        || req
+            .tracker_hint
+            .as_deref()
+            .is_some_and(is_swarm_manifest_uri)
+        || (meta_ref.is_none() && is_swarm_request(req))
+    {
+        return Err(MonarrError::Policy(
+            "private swarm payload refused by external client".into(),
+        ));
+    }
     let strict_domains = strict_whitelist_domains_for_request(req, meta_ref);
     let primary_strict = strict_domains.first();
 
@@ -5800,18 +5879,18 @@ impl TransferRouter {
         if key.is_empty() {
             return Ok(());
         }
-        if matches!(
-            kind,
-            TransferBackendKind::Usenet | TransferBackendKind::MonarrSwarm
-        ) && extract_tracker_host(&key).is_some_and(|h| is_strict_whitelist_tracker_domain(&h))
+        if (kind == TransferBackendKind::MonarrSwarm && !valid_swarm_endpoint(&key))
+            || (kind == TransferBackendKind::Usenet
+                && extract_tracker_host(&key)
+                    .is_some_and(|h| is_strict_whitelist_tracker_domain(&h)))
         {
             return Err(MonarrError::Policy(format!(
-                "refusing to route BitTorrent tracker domain '{key}' to {kind} backend"
+                "refusing to route invalid or restricted BitTorrent tracker to {kind} backend"
             )));
         }
         if kind != TransferBackendKind::MonarrSwarm && is_swarm_manifest_uri(&key) {
             return Err(MonarrError::Policy(format!(
-                "refusing to route MonarrSwarm manifest '{key}' to {kind} backend"
+                "refusing to route MonarrSwarm manifest to {kind} backend"
             )));
         }
         let mut cfg = self.cfg.write().unwrap_or_else(|e| e.into_inner());
@@ -6818,7 +6897,9 @@ impl TransferRouter {
             )));
         }
 
-        if is_swarm_request(req) && chosen_kind != TransferBackendKind::MonarrSwarm {
+        if chosen_kind == TransferBackendKind::MonarrSwarm {
+            validate_swarm_route(req)?;
+        } else if is_swarm_request(req) {
             return Err(MonarrError::Policy(format!(
                 "MonarrSwarm manifest/torrent cannot route to '{chosen_kind}' backend '{target_name}'"
             )));
@@ -7099,6 +7180,9 @@ impl TransferRouter {
                 strict_domain.as_deref(),
             )
             .await?;
+        if candidate.kind() == TransferBackendKind::MonarrSwarm {
+            return Ok(candidate);
+        }
         let active_bt = guard.clone();
         drop(guard);
         validate_strict_private_request_and_metadata(req, None)?;
@@ -7142,6 +7226,9 @@ impl TransferRouter {
                     strict_domain.as_deref(),
                 )
                 .await?;
+            if candidate.kind() == TransferBackendKind::MonarrSwarm {
+                return Ok(candidate);
+            }
             let active_bt = guard.clone();
             drop(guard);
 
@@ -7241,6 +7328,7 @@ impl TransferRouter {
             ));
         }
         if backend.kind() == TransferBackendKind::MonarrSwarm {
+            validate_swarm_route(req)?;
             if strict_domain.is_some() {
                 return Err(MonarrError::Policy(
                     "strict-whitelist tracker is immutably blocked from MonarrSwarm".into(),
@@ -15778,7 +15866,18 @@ mod tests {
         mix_btn.tracker_hint = Some("https://tracker.broadcasthe.net/announce".into());
         assert!(router.probe_route(&mix_btn).await.is_err());
 
+        assert!(validate_strict_private_request_and_metadata(&swarm_req, None).is_err());
+        let mut excluded = swarm_req.clone();
+        excluded.tags.push("No-Swarm".into());
+        assert!(router.probe_route(&excluded).await.is_err());
+        assert!(!is_swarm_manifest_uri(&format!(
+            "{}é",
+            "a".repeat(SWARM_MANIFEST_SCHEME.len() - 1)
+        )));
         for bad_manifest in [
+            "monarr-swarm+https://tracker.broadcasthe%252enet/m/1",
+            r"monarr-swarm+https://safe.example\@landof.tv/m/1",
+            "monarr-swarm+https://landof.tv@safe.example/m/1",
             "monarr-swarm+https://tracker.broadcasthe.net/m/1",
             "monarr-swarm+https://tracker.broadcasthe%2enet/m/1",
             "monarr-swarm+https://tracker.broadcasthe.net\\@evil.example/m/1",

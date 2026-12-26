@@ -24,7 +24,7 @@ use tokio::sync::{mpsc, oneshot};
 use tracing::{info, warn};
 
 /// Current `PRAGMA user_version` for `swarm.db`.
-pub const SWARM_DB_SCHEMA_VERSION: i64 = 1;
+pub const SWARM_DB_SCHEMA_VERSION: i64 = 2;
 /// Current `PRAGMA user_version` for `swarm_catalog.db`.
 pub const SWARM_CATALOG_SCHEMA_VERSION: i64 = 1;
 
@@ -469,6 +469,11 @@ impl SqliteHandle {
         F: FnOnce(&Connection, i64, i64) -> Result<()> + Send + 'static,
     {
         reject_symlink_path(path, "database path")?;
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let mut sidecar = path.as_os_str().to_owned();
+            sidecar.push(suffix);
+            reject_symlink_path(Path::new(&sidecar), "SQLite sidecar")?;
+        }
         if let Some(parent) = path.parent() {
             ensure_dir_0700(parent)?;
         }
@@ -631,9 +636,13 @@ fn reject_symlink_path(path: &Path, label: &str) -> Result<()> {
                     path.display()
                 )));
             }
-            if meta.is_dir() {
+            #[cfg(unix)]
+            if std::os::unix::fs::MetadataExt::nlink(&meta) != 1 {
+                return Err(MonarrError::Policy(format!("refusing hard-linked {label}")));
+            }
+            if !meta.is_file() {
                 return Err(MonarrError::Database(format!(
-                    "{label} '{}' is a directory",
+                    "{label} '{}' is not a regular file",
                     path.display()
                 )));
             }
@@ -786,7 +795,7 @@ where
 {
     let mut conn = Connection::open(path)
         .map_err(|e| MonarrError::Database(format!("failed opening '{}': {e}", path.display())))?;
-    let _ = set_permissions_mode(path, 0o600);
+    set_permissions_mode(path, 0o600)?;
     configure_connection_pragmas(&conn)?;
 
     let existing_app_id: i32 = conn
@@ -839,7 +848,11 @@ where
     Ok(conn)
 }
 
-fn migrate_swarm_db(conn: &Connection, from_version: i64, target_version: i64) -> Result<()> {
+pub(crate) fn migrate_swarm_db(
+    conn: &Connection,
+    from_version: i64,
+    target_version: i64,
+) -> Result<()> {
     let now = Utc::now().to_rfc3339();
     if from_version < 1 && target_version >= 1 {
         conn.execute_batch(SWARM_DB_V1_SQL)
@@ -851,6 +864,47 @@ fn migrate_swarm_db(conn: &Connection, from_version: i64, target_version: i64) -
         .map_err(|e| {
             MonarrError::Database(format!("failed recording swarm.db v1 migration: {e}"))
         })?;
+    }
+    if from_version < 2 && target_version >= 2 {
+        conn.execute_batch(
+            "
+            CREATE TABLE swarm_controls (
+                singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+                cryo INTEGER NOT NULL DEFAULT 0 CHECK(cryo IN (0,1)),
+                policy_json TEXT,
+                member_cert_json TEXT,
+                subnet_json TEXT
+            );
+            INSERT INTO swarm_controls(singleton) VALUES(1);
+            CREATE TABLE swarm_invite_freezes (
+                order_id TEXT PRIMARY KEY, signer TEXT NOT NULL, target TEXT NOT NULL,
+                issued_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, renewed INTEGER NOT NULL
+            );
+            CREATE TABLE swarm_invites (
+                slot_id TEXT PRIMARY KEY, member_id TEXT NOT NULL, expires_at INTEGER NOT NULL
+            );
+            CREATE TABLE swarm_staged_torrents (
+                info_hash_v1 TEXT PRIMARY KEY NOT NULL CHECK(length(info_hash_v1)=40),
+                info_hash_v2 TEXT UNIQUE NOT NULL CHECK(length(info_hash_v2)=64),
+                total_bytes INTEGER NOT NULL CHECK(total_bytes>=0),
+                added_at INTEGER NOT NULL
+            );
+            CREATE TABLE swarm_self_retracts (
+                info_hash_v1 TEXT UNIQUE, member_id TEXT NOT NULL, retracted_at INTEGER NOT NULL,
+                retract_count INTEGER NOT NULL DEFAULT 1 CHECK(retract_count > 0)
+            );
+            CREATE INDEX idx_self_retracts_member_time ON swarm_self_retracts(member_id, retracted_at);
+            -- V1 retained an aggregate only. Use its last update as a conservative
+            -- upper bound on the time of those retractions, without inventing hashes.
+            INSERT INTO swarm_self_retracts(member_id, retracted_at, retract_count)
+                SELECT member_id, coalesce(unixepoch(updated_at), unixepoch()), self_retract_count_90d
+                FROM swarm_member_state WHERE self_retract_count_90d > 0;
+            CREATE INDEX idx_flags_exempt_window ON swarm_flags(reporter_id, created_at)
+                WHERE bond_mbp = 0;",
+        )
+        .map_err(|e| MonarrError::Database(format!("swarm.db v2 migration failed: {e}")))?;
+        conn.execute("INSERT INTO swarm_schema_migrations VALUES(2, ?1)", [&now])
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
     }
     Ok(())
 }
@@ -951,7 +1005,7 @@ impl SwarmDb {
     /// - Non-empty `tx_id` and `idem_key`; duplicate `idem_key` returns `Duplicate` with zero delta
     /// - `legs.len() >= 2` and every `delta_mbp != 0`
     /// - Checked `i64` `SUM(delta_mbp) == 0`
-    /// - Non-negative post-commit balance for every touched `USER:*` account
+    /// - Non-negative post-commit balance for every touched `USER:*` and `ESCROW:*` account
     pub async fn commit_ledger_tx(&self, tx_in: LedgerTxInput) -> Result<LedgerCommitOutcome> {
         self.handle
             .call(move |conn| {
@@ -970,19 +1024,18 @@ impl SwarmDb {
                 let mut sum: i64 = 0;
                 for leg in &tx_in.legs {
                     let acct = leg.account_id.as_str();
-                    if acct.trim().is_empty() || acct != acct.trim() {
-                        return Err(MonarrError::Policy(
-                            "ledger leg account_id must be non-empty without surrounding whitespace"
-                                .into(),
-                        ));
-                    }
-                    if acct
-                        .get(..5)
-                        .is_some_and(|p| p.eq_ignore_ascii_case("user:") && p != "USER:")
+                    // Match the closed AccountId taxonomy. Unrecognized spellings must not
+                    // create unrestricted accounts that can fund a credit out of thin air.
+                    if !matches!(acct, "SYS:TREASURY_MINT" | "SYS:BURN_SINK" | "SYS:CLAWBACK_SINK")
+                        && !["USER:", "ESCROW:REQ:", "ESCROW:DISPUTE:", "ESCROW:FLAG:"]
+                            .iter()
+                            .any(|prefix| acct.strip_prefix(*prefix).is_some_and(|id| {
+                                !id.is_empty() && id == id.trim() && !id.chars().any(char::is_control)
+                            }))
                     {
-                        return Err(MonarrError::Policy(format!(
-                            "ledger leg account_id '{acct}' must use canonical uppercase 'USER:' prefix"
-                        )));
+                        return Err(MonarrError::Policy(
+                            "ledger leg requires a canonical system, user or escrow account".into(),
+                        ));
                     }
                     if leg.delta_mbp == 0 {
                         return Err(MonarrError::Policy(
@@ -1033,7 +1086,7 @@ impl SwarmDb {
                 )
                 .map_err(|e| MonarrError::Database(format!("ledger tx insert failed: {e}")))?;
 
-                let mut touched_users = std::collections::BTreeSet::new();
+                let mut touched_wallets = std::collections::BTreeSet::new();
                 for (idx, leg) in tx_in.legs.iter().enumerate() {
                     let leg_idx = i64::try_from(idx).map_err(|_| {
                         MonarrError::Policy("ledger leg index exceeded i64".into())
@@ -1044,12 +1097,12 @@ impl SwarmDb {
                         params![tx_id, leg_idx, leg.account_id, leg.delta_mbp],
                     )
                     .map_err(|e| MonarrError::Database(format!("ledger leg insert failed: {e}")))?;
-                    if leg.account_id.starts_with("USER:") {
-                        touched_users.insert(leg.account_id.clone());
+                    if !leg.account_id.starts_with("SYS:") {
+                        touched_wallets.insert(leg.account_id.clone());
                     }
                 }
 
-                for acct in touched_users {
+                for acct in touched_wallets {
                     let bal: i64 = tx
                         .query_row(
                             "SELECT COALESCE(SUM(delta_mbp), 0) FROM swarm_ledger_legs WHERE account_id = ?1",
