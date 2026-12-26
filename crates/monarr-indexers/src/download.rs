@@ -798,7 +798,7 @@ impl IndexerHub {
                                 retry_after_ms: 60_000,
                             });
                         }
-                        if tokio::time::timeout(timeout, m.bucket.wait_ready())
+                        if tokio::time::timeout(timeout, m.bucket.wait_ready_for_intent(req.intent))
                             .await
                             .is_err()
                         {
@@ -815,7 +815,7 @@ impl IndexerHub {
                         .await?;
                     self.db.ensure_indexer_revision(revision).await?;
                     if let Some(m) = &resolved {
-                        if m.bucket.try_acquire().is_err() {
+                        if m.bucket.try_acquire_for_intent(req.intent).is_err() {
                             break 'attempt Err(MonarrError::RateLimited {
                                 retry_after_ms: 5_000,
                             });

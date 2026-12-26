@@ -1038,6 +1038,12 @@ impl MediaManager {
         let mut errors = BTreeMap::new();
         let mut queried_indexers = Vec::new();
         let mut seen_indexers = HashSet::new();
+        let id_auth_ids = if supplied.is_none() && queries.len() > 1 {
+            self.indexers.id_authoritative_indexer_ids().await
+        } else {
+            HashSet::new()
+        };
+        let mut skip_on_fallback = HashSet::new();
         for q in queries.iter().filter(|_| supplied.is_none()) {
             let is_text_fallback = q.tvdb_id.is_none()
                 && q.imdb_id.is_none()
@@ -1046,7 +1052,25 @@ impl MediaManager {
             if !all_candidates.is_empty() && is_text_fallback {
                 break;
             }
-            let report = self.indexers.search_with_intent(q, intent).await;
+            let report = if is_text_fallback && !skip_on_fallback.is_empty() {
+                self.indexers
+                    .search_with_intent_excluding(q, intent, &skip_on_fallback)
+                    .await
+            } else {
+                self.indexers.search_with_intent(q, intent).await
+            };
+            if !is_text_fallback {
+                for (idx_id, msg) in &report.errors {
+                    if catalog_review::is_transient_indexer_deferral_msg(msg) {
+                        skip_on_fallback.insert(idx_id.clone());
+                    }
+                }
+                for idx_id in &report.queried_indexers {
+                    if id_auth_ids.contains(idx_id) {
+                        skip_on_fallback.insert(idx_id.clone());
+                    }
+                }
+            }
             errors.extend(report.errors);
             for idx_id in report.queried_indexers {
                 if seen_indexers.insert(idx_id.clone()) {
@@ -6139,6 +6163,125 @@ mod tests {
         .await?;
         let wanted_both_tiers = mgr.list_wanted_cutoff(Some(MediaKind::Movie)).await?;
         assert_eq!(wanted_both_tiers["count"], 0);
+
+        server.abort();
+        Ok(())
+    }
+
+    #[cfg(feature = "tv")]
+    #[tokio::test]
+    async fn interactive_search_skips_btn_text_fallback_after_id_miss() -> Result<()> {
+        use axum::routing::post;
+        use monarr_core::config::{IndexerConfig, IndexerKind};
+        use std::sync::{Arc, Mutex};
+
+        let seen_filters = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let seen_c = Arc::clone(&seen_filters);
+        let app = Router::new().route(
+            "/",
+            post(move |Json(body): Json<Value>| {
+                let seen_c = Arc::clone(&seen_c);
+                async move {
+                    seen_c.lock().unwrap().push(body["params"][1].clone());
+                    Json(json!({
+                        "id": body["id"],
+                        "result": { "results": 0 },
+                        "error": null
+                    }))
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}/", listener.local_addr()?);
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let dir = tempdir().unwrap();
+        let (mut mgr, db) = test_manager(dir.path().join("tv"), dir.path().join("movies"));
+        let btn_cfg = IndexerConfig {
+            id: "btn-rpc".into(),
+            name: "BTN".into(),
+            kind: IndexerKind::BtnJsonRpc,
+            url,
+            api_key: Some(SecretString::new("btn_test_secret_key")),
+            enabled: true,
+            requests_per_minute: 12,
+            burst: 10,
+            priority: 5,
+            categories: vec![5000],
+            max_queries_per_hour: Some(150),
+            interactive_reserve: Some(30),
+            hunt_enabled: true,
+            ignore_env_proxy: Some(true),
+            ..Default::default()
+        };
+        mgr.indexers = IndexerHub::from_configs(&[btn_cfg], db.clone(), EventBus::default())?;
+
+        let now = Utc::now();
+        let show = CatalogItem {
+            id: "tv-miss".into(),
+            kind: MediaKind::Tv,
+            title: "Dexter: Resurrection".into(),
+            year: Some(2025),
+            external_id: None,
+            monitored: true,
+            quality_profile: "default".into(),
+            root_path: dir.path().join("tv/Dexter Resurrection"),
+            status: "wanted".into(),
+            metadata_json: json!({ "tvdb_id": 456789 }),
+            created_at: now,
+            updated_at: now,
+        };
+        db.upsert_catalog_item(&show).await?;
+        db.upsert_external_id(&ExternalIdRef {
+            catalog_item_id: show.id.clone(),
+            scheme: ExternalIdScheme::Tvdb,
+            value: "456789".into(),
+        })
+        .await?;
+        db.upsert_catalog_node(&CatalogNode {
+            id: "ep-s02e09".into(),
+            catalog_item_id: show.id.clone(),
+            parent_node_id: None,
+            node_kind: CatalogNodeKind::Episode,
+            index_number: Some(2),
+            secondary_index: Some(9),
+            title: "Credit Where Credit Is Due".into(),
+            monitored: true,
+            air_or_release_at: Some(now - chrono::Duration::days(1)),
+            status: NodeStatus::Missing,
+            cutoff_met: false,
+            domain_meta: json!({}),
+            created_at: now,
+            updated_at: now,
+        })
+        .await?;
+
+        let report = mgr
+            .interactive_search(
+                &show.id,
+                InteractiveSearchRequest {
+                    node_id: Some("ep-s02e09".into()),
+                    ..Default::default()
+                },
+            )
+            .await?;
+
+        assert!(report.results.is_empty());
+        assert!(
+            report.errors.is_empty(),
+            "clean BTN ID miss must not produce rate-limit error: {:?}",
+            report.errors
+        );
+        let filters = seen_filters.lock().unwrap().clone();
+        assert!(
+            filters.iter().all(|f| f.get("series").is_none()),
+            "BTN must not receive text-fallback series query after ID lookup: {filters:?}"
+        );
+        assert_eq!(
+            filters.len(),
+            2,
+            "expected exact ID query + series fallback only: {filters:?}"
+        );
 
         server.abort();
         Ok(())

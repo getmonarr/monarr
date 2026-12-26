@@ -2114,11 +2114,12 @@ impl MonarrRuntime {
     /// Reads `btn.api_key` from the encrypted vault (if present) and wires one shared
     /// `BtnJsonRpcClient` (150 calls/hour budget) into the indexer hub, Guardian live sync,
     /// Horizon new-series radar, and CrossSeed pre-2023 hash lookup without mutating `monarr.toml`.
+    /// Preserves any existing BTN row in `native_indexers` instead of overwriting user rate limits.
     pub async fn wire_btn_secret(&self) -> Result<bool> {
-        self.wire_btn_secret_inner(true).await
+        self.wire_btn_secret_inner(false).await
     }
 
-    async fn wire_btn_secret_inner(&self, warm_intel: bool) -> Result<bool> {
+    async fn wire_btn_secret_inner(&self, _warm_intel: bool) -> Result<bool> {
         let clear_downstream = || async {
             #[cfg(feature = "indexers")]
             {
@@ -2147,28 +2148,80 @@ impl MonarrRuntime {
 
         #[cfg(feature = "indexers")]
         {
-            let btn_cfg = monarr_core::config::IndexerConfig {
-                id: "btn-rpc".into(),
-                name: "BroadcastheNet (JSON-RPC)".into(),
-                kind: monarr_core::config::IndexerKind::BtnJsonRpc,
-                url: "https://api.broadcasthe.net/".into(),
-                api_key: Some(secret),
-                cookie: None,
-                enabled: true,
-                requests_per_minute: 2,
-                burst: 2,
-                priority: 5,
-                categories: vec![5000],
-                rss_interval_secs: None,
-                max_queries_per_hour: Some(150),
-                interactive_reserve: Some(30),
-                hunt_enabled: true,
-                proxy_url: None,
-                ignore_env_proxy: Some(true),
-                egress_group: None,
-                ..Default::default()
-            };
-            self.indexers.upsert_runtime_indexer(btn_cfg.clone()).await;
+            const BTN_DEFAULT_RPM: u32 = 12;
+            const BTN_DEFAULT_BURST: u32 = 10;
+
+            let existing_row = self.db.list_native_indexers().await?.into_iter().find(|r| {
+                r.id == "btn-rpc"
+                    || r.preset_id
+                        .as_deref()
+                        .is_some_and(|p| p.eq_ignore_ascii_case("btn"))
+                    || r.kind.eq_ignore_ascii_case("btn_json_rpc")
+            });
+            if let Some(row) = existing_row {
+                let url = if row.url.trim().is_empty() {
+                    "https://api.broadcasthe.net/".into()
+                } else {
+                    row.url
+                };
+                let btn_cfg = monarr_core::config::IndexerConfig {
+                    id: row.id,
+                    name: row.name,
+                    kind: monarr_core::config::IndexerKind::BtnJsonRpc,
+                    url,
+                    api_key: Some(secret),
+                    cookie: None,
+                    enabled: row.enabled,
+                    requests_per_minute: row.requests_per_minute,
+                    burst: row.burst,
+                    priority: row.priority,
+                    categories: row.categories,
+                    rss_interval_secs: None,
+                    max_queries_per_hour: row.max_queries_per_hour,
+                    interactive_reserve: row.interactive_reserve,
+                    hunt_enabled: row.hunt_enabled,
+                    proxy_url: None,
+                    ignore_env_proxy: Some(true),
+                    egress_group: None,
+                    seed_ratio: row.seed_ratio,
+                    seed_time_mins: row.seed_time_mins,
+                    flaresolverr_enabled: false,
+                    extra_params: row.extra_params,
+                    ..Default::default()
+                };
+                self.indexers
+                    .upsert_runtime_indexer_with_preset(
+                        btn_cfg,
+                        "native",
+                        Some(row.privacy),
+                        row.preset_id.clone(),
+                        row.preset_id,
+                    )
+                    .await;
+            } else {
+                let btn_cfg = monarr_core::config::IndexerConfig {
+                    id: "btn-rpc".into(),
+                    name: "BroadcastheNet (JSON-RPC)".into(),
+                    kind: monarr_core::config::IndexerKind::BtnJsonRpc,
+                    url: "https://api.broadcasthe.net/".into(),
+                    api_key: Some(secret),
+                    cookie: None,
+                    enabled: true,
+                    requests_per_minute: BTN_DEFAULT_RPM,
+                    burst: BTN_DEFAULT_BURST,
+                    priority: 5,
+                    categories: vec![5000],
+                    rss_interval_secs: None,
+                    max_queries_per_hour: Some(150),
+                    interactive_reserve: Some(30),
+                    hunt_enabled: true,
+                    proxy_url: None,
+                    ignore_env_proxy: Some(true),
+                    egress_group: None,
+                    ..Default::default()
+                };
+                self.indexers.upsert_runtime_indexer(btn_cfg).await;
+            }
             let client = self.indexers.btn_rpc_client().ok_or_else(|| {
                 MonarrError::Internal(
                     "btn-rpc runtime indexer did not register shared client".into(),
@@ -2187,26 +2240,7 @@ impl MonarrRuntime {
             self.crossseed
                 .set_btn_rpc_client(Some(Arc::clone(&client)))
                 .await;
-            #[cfg(not(test))]
-            if warm_intel
-                && (self.registry.is_enabled_sync(ModuleId::Indexers)
-                    || self.registry.is_enabled_sync(ModuleId::Guardian))
-            {
-                let warm_client = Arc::clone(&client);
-                let warm_cancel = self.core_cancel.child_token();
-                let warm_handle = tokio::spawn(async move {
-                    tokio::select! {
-                        _ = warm_cancel.cancelled() => {}
-                        _ = warm_client.fetch_intel_snapshot() => {}
-                    }
-                });
-                self.register_core_task("btn_warmup", warm_handle).await;
-            }
-            #[cfg(test)]
-            let _ = warm_intel;
         }
-        #[cfg(not(feature = "indexers"))]
-        let _ = warm_intel;
         Ok(true)
     }
 
@@ -2374,6 +2408,57 @@ impl MonarrRuntime {
         loaded
     }
 
+    /// One-time idempotent upgrade for legacy untouched BTN `(rpm=2, burst=2)` rows
+    /// to `(rpm=12, burst=10)` without changing `LATEST_SCHEMA_VERSION`.
+    #[cfg(feature = "indexers")]
+    async fn upgrade_legacy_btn_rate_defaults(&self) -> Result<()> {
+        const MARKER_KEY: &str = "migration.btn_rate_defaults.v1";
+        if self.db.get_kv(MARKER_KEY).await?.is_some() {
+            return Ok(());
+        }
+        let now = chrono::Utc::now().to_rfc3339();
+        let upgraded = self
+            .db
+            .with_conn(move |conn| {
+                let tx = conn
+                    .transaction_with_behavior(monarr_db::rusqlite::TransactionBehavior::Immediate)
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let existing: Option<String> = {
+                    let mut stmt = tx
+                        .prepare_cached("SELECT value_json FROM kv_settings WHERE key = ?1")
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    stmt.query_row(monarr_db::rusqlite::params![MARKER_KEY], |r| r.get(0))
+                        .ok()
+                };
+                if existing.is_some() {
+                    let _ = tx.rollback();
+                    return Ok(0usize);
+                }
+                let count = tx
+                    .execute(
+                        "UPDATE native_indexers
+                         SET requests_per_minute = 12, burst = 10, updated_at = ?1
+                         WHERE (id = 'btn-rpc' OR lower(kind) = 'btn_json_rpc' OR lower(coalesce(preset_id, '')) = 'btn')
+                           AND requests_per_minute = 2
+                           AND burst = 2",
+                        monarr_db::rusqlite::params![now],
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                Database::set_kv_tx(&tx, MARKER_KEY, &serde_json::json!(true))?;
+                tx.commit()
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                Ok(count)
+            })
+            .await?;
+        if upgraded > 0 {
+            tracing::info!(
+                upgraded,
+                "upgraded legacy BTN native_indexers rate defaults from 2/2 to 12/10"
+            );
+        }
+        Ok(())
+    }
+
     /// Loads persisted `native_indexers` rows from SQLite, opens any referenced vault
     /// credential slots strictly in memory, and upserts them into `IndexerHub`.
     pub async fn load_native_indexers_from_db(&self) -> Result<usize> {
@@ -2383,6 +2468,7 @@ impl MonarrRuntime {
         }
         #[cfg(feature = "indexers")]
         {
+            self.upgrade_legacy_btn_rate_defaults().await?;
             let rows = self.db.list_native_indexers().await?;
             Ok(self.apply_native_indexer_rows(rows).await)
         }

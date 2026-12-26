@@ -2880,9 +2880,8 @@ impl MonarrRuntime {
             .await?;
 
         let wired = if key == "btn.api_key" {
-            let btn_wired = self.wire_btn_secret().await?;
             let _ = self.load_native_indexers_from_db().await?;
-            btn_wired
+            self.wire_btn_secret().await?
         } else if matches!(key.as_str(), "ptp.api_user" | "ptp.api_key") {
             let ptp_wired = self.wire_ptp_secret().await?;
             let _ = self.load_native_indexers_from_db().await?;
@@ -3055,8 +3054,8 @@ impl MonarrRuntime {
         }
         let deleted = self.db.delete_vault_secret(&key).await?;
         if key == "btn.api_key" {
-            let _ = self.wire_btn_secret().await;
             let _ = self.load_native_indexers_from_db().await;
+            let _ = self.wire_btn_secret().await;
         } else if matches!(key.as_str(), "ptp.api_user" | "ptp.api_key") {
             let _ = self.wire_ptp_secret().await;
             let _ = self.load_native_indexers_from_db().await;

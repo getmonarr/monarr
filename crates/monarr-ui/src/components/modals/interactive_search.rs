@@ -244,6 +244,87 @@ fn warning(text: String) -> AnyView {
     )
 }
 
+fn format_provider_error_label(id: &str) -> String {
+    if id.eq_ignore_ascii_case("policy") {
+        "Search policy".to_string()
+    } else {
+        format_indexer_badge(id, "", "").0
+    }
+}
+
+fn parse_retry_after_secs(msg: &str) -> Option<u64> {
+    let lower = msg.to_ascii_lowercase();
+    for marker in ["retry in ", "retry after "] {
+        let Some(rest) = lower.split(marker).nth(1) else {
+            continue;
+        };
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if digits.is_empty() {
+            continue;
+        }
+        let Ok(value) = digits.parse::<u64>() else {
+            continue;
+        };
+        let unit = rest[digits.len()..].trim_start();
+        if unit.starts_with("ms") {
+            return Some(value.div_ceil(1000).max(1));
+        }
+        if unit.starts_with('s') {
+            return Some(value.max(1));
+        }
+    }
+    None
+}
+
+fn format_provider_error_message(msg: &str, remaining_secs: Option<u64>) -> String {
+    match remaining_secs {
+        Some(0) => "Rate limit cleared — ready to retry.".to_string(),
+        Some(s) => crate::api::fmt_wrap("Rate limit active — ready in ", &s, "s."),
+        None => msg.to_string(),
+    }
+}
+
+fn rate_limit_warning(
+    search: Search,
+    label: String,
+    initial_secs: u64,
+    standalone: bool,
+) -> AnyView {
+    let secs = RwSignal::new(initial_secs);
+    if initial_secs > 0 {
+        if let Ok(timer) = set_interval_with_handle(
+            move || {
+                let _ = secs.try_update(|s| {
+                    if *s > 0 {
+                        *s -= 1;
+                    }
+                });
+            },
+            std::time::Duration::from_secs(1),
+        ) {
+            on_cleanup(move || timer.clear());
+        }
+    }
+    let text = dom::span_dyn(
+        "",
+        Box::new(move || {
+            let mut out = String::with_capacity(label.len() + 40);
+            out.push_str(&label);
+            out.push_str(" · ");
+            out.push_str(&format_provider_error_message("", Some(secs.get())));
+            out
+        }),
+    );
+    let retry_btn = dom::btn_dis_fn(
+        "btn sm",
+        "Retry search",
+        Box::new(move || search.loading.get() || secs.get() != 0),
+        "Retry this search once the rate limit clears.",
+        Box::new(move || search.run(standalone)),
+    );
+    div_role("banner warn sensitive-text", "alert", vec![text, retry_btn])
+}
+
 fn release_rows(report: &Value) -> &[Value] {
     arr_field(report, &["results", "candidates", "releases"])
 }
@@ -286,7 +367,15 @@ fn results(search: Search, report: Arc<Value>) -> AnyView {
     if let Some(errors) = report["errors"].as_object() {
         for (name, msg) in errors.iter() {
             if let Some(message) = msg.as_str() {
-                notices.push(warning(format!("{name} · {message}")));
+                let label = format_provider_error_label(name);
+                if let Some(retry_secs) = parse_retry_after_secs(message) {
+                    notices.push(rate_limit_warning(search, label, retry_secs, standalone));
+                } else {
+                    notices.push(warning(format!(
+                        "{label} · {}",
+                        format_provider_error_message(message, None)
+                    )));
+                }
             }
         }
     }
@@ -920,5 +1009,34 @@ mod tests {
         assert!(sort_key(&zero, "score") < sort_key(&known, "score"));
         assert!(sort_key(&known, "seeders") < sort_key(&zero, "seeders"));
         assert!(sort_key(&zero, "size") < sort_key(&known, "size"));
+    }
+
+    #[test]
+    fn provider_error_helpers_format_badges_and_retry_countdowns() {
+        assert_eq!(format_provider_error_label("btn-rpc"), "BTN");
+        assert_eq!(format_provider_error_label("policy"), "Search policy");
+        assert_eq!(
+            parse_retry_after_secs("rate limited (retry in 23017ms)"),
+            Some(24)
+        );
+        assert_eq!(
+            parse_retry_after_secs("rate limited: retry after 1000ms"),
+            Some(1)
+        );
+        assert_eq!(parse_retry_after_secs("retry after 0ms"), Some(1));
+        assert_eq!(parse_retry_after_secs("retry in 5s"), Some(5));
+        assert_eq!(parse_retry_after_secs("upstream timeout"), None);
+        assert_eq!(
+            format_provider_error_message("raw", Some(24)),
+            "Rate limit active — ready in 24s."
+        );
+        assert_eq!(
+            format_provider_error_message("raw", Some(0)),
+            "Rate limit cleared — ready to retry."
+        );
+        assert_eq!(
+            format_provider_error_message("upstream timeout", None),
+            "upstream timeout"
+        );
     }
 }
