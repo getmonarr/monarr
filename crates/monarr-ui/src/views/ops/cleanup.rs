@@ -6,7 +6,7 @@ use crate::api::{
 };
 use crate::components::dom::*;
 use crate::json_lite::{json, Value};
-use crate::state::{AppState, FetchSeq, LibraryTab, Route};
+use crate::state::{AppState, FetchSeq, LibraryTab, PipelineTab, Route};
 use leptos::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -22,6 +22,8 @@ struct Cleanup {
     error: RwSignal<String>,
     show: RwSignal<String>,
     pair_filter: RwSignal<String>,
+    match_filter: RwSignal<String>,
+    reason_filter: RwSignal<String>,
     search: RwSignal<String>,
     sort: RwSignal<String>,
     group_view: RwSignal<String>,
@@ -31,6 +33,10 @@ struct Cleanup {
     show_pages: RwSignal<BTreeMap<String, usize>>,
     handed_off: RwSignal<bool>,
     selected: RwSignal<BTreeSet<String>>,
+    /// Persistent disclosure state across 2-second status polls.
+    problems_open: RwSignal<bool>,
+    problems_user_toggled: RwSignal<bool>,
+    expanded_reasons: RwSignal<BTreeSet<String>>,
     /// The reviewed plan, or null while the server prepares one.
     plan: RwSignal<Value>,
     note: RwSignal<String>,
@@ -40,6 +46,14 @@ struct Cleanup {
     heading: NodeRef<leptos::html::H3>,
     seq: FetchSeq,
     reviews: FetchSeq,
+}
+
+type ProblemGroupRow = (String, usize, Vec<String>, usize);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReasonNav {
+    Downloads,
+    StorageRules,
 }
 
 fn files(count: usize) -> String {
@@ -55,6 +69,20 @@ fn subtitles(count: usize) -> String {
             " subtitle files"
         }
     )
+}
+
+fn fmt_duration(secs: u64) -> String {
+    if secs < 60 {
+        crate::api::sbuf!(secs, "s")
+    } else if secs < 3600 {
+        let m = secs / 60;
+        let s = secs % 60;
+        crate::api::sbuf!(m, "m ", s, "s")
+    } else {
+        let h = secs / 3600;
+        let m = (secs % 3600) / 60;
+        crate::api::sbuf!(h, "h ", m, "m")
+    }
 }
 
 fn number(row: &Value, key: &str) -> usize {
@@ -125,6 +153,118 @@ fn active(job: &Value) -> bool {
     ["running", "waiting", "stopping"].contains(&s_field(job, &["state"]))
 }
 
+fn reason_guidance(reason: &str) -> (&'static str, Option<(&'static str, ReasonNav)>) {
+    let low = reason.to_lowercase();
+    if low.contains("missing file")
+        || low.contains("no file list")
+        || low.contains("symlink")
+        || low.contains("torrent")
+        || low.contains("download client")
+        || low.contains("still in use")
+        || low.contains("cross-seed")
+    {
+        (
+            "Check the torrent status, missing files, or client path mapping in Downloads.",
+            Some(("Open Downloads", ReasonNav::Downloads)),
+        )
+    } else if low.contains("seeder")
+        || low.contains("seed")
+        || low.contains("ratio")
+        || low.contains("bonus")
+        || low.contains("hours")
+        || low.contains("goals")
+        || low.contains("guardian")
+    {
+        (
+            "Seeding protection rules are holding this file until goals and seeder minimums are met.",
+            Some(("Storage & seeding rules", ReasonNav::StorageRules)),
+        )
+    } else if low.contains("checksum") || low.contains("not verified") {
+        (
+            "Background verification computes checksums automatically; refresh once complete.",
+            None,
+        )
+    } else if low.contains("queued") {
+        (
+            "Post-processing work is still running for this show. Refresh after it finishes.",
+            None,
+        )
+    } else if low.contains("unmonitored") || low.contains("multiple versions") {
+        (
+            "This show or episode is excluded from automated cleanup by its monitoring or version settings.",
+            None,
+        )
+    } else if low.contains("audio language") || low.contains("subtitle") {
+        (
+            "Monarr keeps both files when the smaller copy is missing audio or subtitle tracks.",
+            None,
+        )
+    } else {
+        (
+            "Monarr kept this file because one of its safety checks did not pass.",
+            None,
+        )
+    }
+}
+
+fn problem_groups_list(job: &Value) -> Vec<ProblemGroupRow> {
+    let server = arr_field(job, &["problem_groups"]);
+    if !server.is_empty() {
+        let mut out = Vec::with_capacity(server.len());
+        for g in server {
+            let mut file_names = Vec::new();
+            for v in arr_field(g, &["files"]) {
+                if let Some(s) = v.as_str() {
+                    file_names.push(s.to_owned());
+                }
+            }
+            out.push((
+                s_field(g, &["reason"]).to_string(),
+                number(g, "count"),
+                file_names,
+                number(g, "truncated"),
+            ));
+        }
+        return out;
+    }
+    let mut out: Vec<ProblemGroupRow> = Vec::new();
+    for p in arr_field(job, &["problems"]) {
+        let reason = s_field(p, &["reason"]);
+        let idx = match out.iter().position(|g| g.0 == reason) {
+            Some(i) => i,
+            None => {
+                out.push((reason.to_string(), 0, Vec::new(), 0));
+                out.len() - 1
+            }
+        };
+        let n = number(p, "files").max(1);
+        out[idx].1 += n;
+        let f = s_field(p, &["name"]);
+        if !f.is_empty() {
+            if out[idx].2.len() < 50 {
+                out[idx].2.push(f.to_string());
+            } else {
+                out[idx].3 += n;
+            }
+        }
+    }
+    for i in 1..out.len() {
+        let mut j = i;
+        while j > 0
+            && (out[j].1 > out[j - 1].1 || (out[j].1 == out[j - 1].1 && out[j].0 < out[j - 1].0))
+        {
+            out.swap(j, j - 1);
+            j -= 1;
+        }
+    }
+    out
+}
+
+fn fill_seg(fill_cls: &'static str, pct: f64) -> AnyView {
+    let w = crate::api::cat2(&crate::api::fmt_fixed1(pct.clamp(0.0, 100.0)), "%");
+    view! { <div class=fill_cls style:width=w></div> }.into_any()
+}
+
 fn show_pick_aria_label(incognito: bool, title: &str, ready_count: usize) -> String {
     let what = crate::api::sbuf!(
         ready_count,
@@ -153,23 +293,42 @@ fn listed<'a>(
     rows: &'a [Value],
     show: &str,
     pair: &str,
+    match_kind: &str,
+    reason: &str,
     search: &str,
     sort: &str,
 ) -> Vec<&'a Value> {
-    let mut rows: Vec<_> = rows
-        .iter()
-        .filter(|r| match show {
+    let mut out = Vec::new();
+    for r in rows {
+        let show_ok = match show {
             "ready" => b_field(r, &["ready"]),
             "held" => !b_field(r, &["ready"]),
             _ => true,
-        })
-        .filter(|r| pair.is_empty() || pair_key(r) == pair)
-        .filter(|r| {
-            search.is_empty()
-                || name(r).to_lowercase().contains(search)
-                || s_field(r, &["path"]).to_lowercase().contains(search)
-        })
-        .collect();
+        };
+        if !show_ok {
+            continue;
+        }
+        if !pair.is_empty() && pair_key(r) != pair {
+            continue;
+        }
+        let match_ok = match_kind.is_empty()
+            || (match_kind == "same_resolution" && is_same_res(r))
+            || (match_kind == "target" && !is_same_res(r));
+        if !match_ok {
+            continue;
+        }
+        if !reason.is_empty() && s_field(r, &["reason"]) != reason {
+            continue;
+        }
+        if !search.is_empty()
+            && !name(r).to_lowercase().contains(search)
+            && !s_field(r, &["path"]).to_lowercase().contains(search)
+        {
+            continue;
+        }
+        out.push(r);
+    }
+    let mut rows = out;
     let title = |r: &Value| (name(r).to_lowercase(), s_field(r, &["id"]).to_string());
     let largest = |key: &str, r: &Value| std::cmp::Reverse(r[key].as_u64().unwrap_or_default());
     match sort {
@@ -315,11 +474,57 @@ fn job_line(job: &Value) -> String {
     );
     match s_field(job, &["state"]) {
         "waiting" => crate::api::fmt_pre("Paused while something is playing · ", &done),
-        "stopping" => crate::api::fmt_pre("Stopping after this file · ", &done),
+        "stopping" => crate::api::fmt_pre("Stopping after active checks · ", &done),
+        "blocked" => crate::api::fmt_pre("Blocked by torrent client · ", &done),
         "stopped" => crate::api::fmt_pre("Stopped · ", &done),
         "done" => crate::api::fmt_pre("Finished · ", &done),
         _ => crate::api::fmt_pre("Deleting · ", &done),
     }
+}
+
+fn nav_btn(app: AppState, label: &'static str, target: ReasonNav) -> AnyView {
+    btn("btn sm", label, move || match target {
+        ReasonNav::Downloads => app.navigate(Route::Pipeline(PipelineTab::Transfers)),
+        ReasonNav::StorageRules => app.navigate(Route::Library(LibraryTab::Storage)),
+    })
+}
+
+fn blocker_banner(
+    app: AppState,
+    blocker: &Value,
+    cls: &'static str,
+    on_recheck: impl Fn() + 'static,
+    recheck_label: &'static str,
+) -> AnyView {
+    let msg = s_field(blocker, &["message"]).to_string();
+    let tname = s_field(blocker, &["torrent_name"]);
+    let inst = s_field(blocker, &["instance_id"]);
+    let state = s_field(blocker, &["state"]);
+    let meta = [tname, inst, state]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" · ");
+    el_role(
+        cls,
+        "alert",
+        String::new(),
+        false,
+        vec![
+            strong_t("Download client check needs attention".into()),
+            div_t("sensitive-text", msg),
+            if meta.is_empty() {
+                empty()
+            } else {
+                div_t("field-hint sensitive-text", meta)
+            },
+            crate::components::dom::el2(
+                "flex wrap",
+                nav_btn(app, "Open Downloads", ReasonNav::Downloads),
+                btn("btn sm", recheck_label, on_recheck),
+            ),
+        ],
+    )
 }
 
 pub(in crate::views) fn workspace(app: AppState) -> AnyView {
@@ -328,9 +533,13 @@ pub(in crate::views) fn workspace(app: AppState) -> AnyView {
         crate::components::dom::el2(
             "workspace-heading",
             h2_cls("workspace-title", vec![text("Duplicates & cleanup")]),
-            btn("btn", "Storage & seeding rules", move || {
-                app.navigate(Route::Library(LibraryTab::Storage))
-            }),
+            crate::components::dom::el2(
+                "flex wrap",
+                btn("btn", "Refresh", move || app.trigger_refresh()),
+                btn("btn", "Storage & seeding rules", move || {
+                    app.navigate(Route::Library(LibraryTab::Storage))
+                }),
+            ),
         ),
         panel(app),
     )
@@ -349,15 +558,20 @@ pub(super) fn panel(app: AppState) -> AnyView {
         error: sig_str(""),
         show: sig_str("ready"),
         pair_filter: sig_str(""),
+        match_filter: sig_str(""),
+        reason_filter: sig_str(""),
         search: sig_str(&seed_search),
         sort: sig_str(""),
         group_view: sig_str("shows"),
-        offset: RwSignal::new(0),
-        open_shows: RwSignal::new(BTreeSet::new()),
-        closed_single: RwSignal::new(BTreeSet::new()),
+        offset: sig_usize(0),
+        open_shows: sig_set_str(),
+        closed_single: sig_set_str(),
         show_pages: RwSignal::new(BTreeMap::new()),
         handed_off: sig_bool(has_handoff),
-        selected: RwSignal::new(BTreeSet::new()),
+        selected: sig_set_str(),
+        problems_open: sig_bool(false),
+        problems_user_toggled: sig_bool(false),
+        expanded_reasons: sig_set_str(),
         plan: sig_null(),
         note: sig_str(""),
         confirmed: sig_bool(false),
@@ -372,8 +586,13 @@ pub(super) fn panel(app: AppState) -> AnyView {
         this.load();
     });
     Effect::new(move |_| {
-        this.show.track();
+        let s = this.show.get();
+        if s == "ready" && !this.reason_filter.get_untracked().is_empty() {
+            this.reason_filter.set(String::new());
+        }
         this.pair_filter.track();
+        this.match_filter.track();
+        this.reason_filter.track();
         this.search.track();
         this.sort.track();
         this.group_view.track();
@@ -392,7 +611,10 @@ pub(super) fn panel(app: AppState) -> AnyView {
     }
     crate::components::dom::el3(
         "card cleanup-panel",
-        dyn_v(move || this.progress()),
+        show_if(
+            move || this.job.with(Value::is_object),
+            move || this.progress_card(),
+        ),
         dyn_v(move || {
             if !this.error.get().is_empty() {
                 return el_role(
@@ -422,6 +644,22 @@ pub(super) fn panel(app: AppState) -> AnyView {
 }
 
 impl Cleanup {
+    fn reset_disclosure(self) {
+        self.problems_open.set(false);
+        self.problems_user_toggled.set(false);
+        self.expanded_reasons.update(BTreeSet::clear);
+    }
+
+    fn set_job(self, job: Value) {
+        if number(&job, "kept") > 0
+            && number(&job, "deleted") == 0
+            && !self.problems_user_toggled.get_untracked()
+        {
+            self.problems_open.set(true);
+        }
+        self.job.set(job);
+    }
+
     fn load(self) {
         let id = self.seq.next();
         self.error.set(String::new());
@@ -429,46 +667,47 @@ impl Cleanup {
             "GET",
             ENDPOINT.into(),
             None,
-            Box::new(move |result| {
-                if !self.seq.is_current(id) {
-                    return;
-                }
-                match result {
-                    Ok(v) if v["files"].is_array() => {
-                        let all = arr_field(&v, &["files"]);
-                        let ready: BTreeSet<_> = all
-                            .iter()
-                            .filter(|f| b_field(f, &["ready"]))
-                            .map(|f| s_field(f, &["id"]).to_string())
-                            .collect();
-                        self.selected.update(|s| s.retain(|id| ready.contains(id)));
-                        let current_pair = self.pair_filter.get_untracked();
-                        if !current_pair.is_empty()
-                            && !all.iter().any(|r| pair_key(r) == current_pair)
-                        {
-                            self.pair_filter.set(String::new());
-                        }
-                        if self.handed_off.get_untracked() {
-                            self.handed_off.set(false);
-                            let q = self.search.get_untracked().trim().to_lowercase();
-                            let matching = listed(all, "all", "", &q, "");
-                            let matching_ready = matching.iter().any(|r| b_field(r, &["ready"]));
-                            if !matching.is_empty() && !matching_ready {
-                                self.show.set("all".into());
-                            }
-                        } else if ready.is_empty() && self.report.with_untracked(Value::is_null) {
-                            self.show.set("held".into());
-                        }
-                        self.job.set(v["job"].clone());
-                        self.report.set(v);
-                    }
-                    Ok(_) => self
-                        .error
-                        .set("The list of duplicate files is incomplete.".into()),
-                    Err(e) => self.error.set(e.message),
-                }
-            }),
+            Box::new(move |result| self.on_load(id, result)),
         );
+    }
+
+    #[inline(never)]
+    fn on_load(self, id: u64, result: Result<Value, ApiError>) {
+        if !self.seq.is_current(id) {
+            return;
+        }
+        match result {
+            Ok(v) if v["files"].is_array() => {
+                let all = arr_field(&v, &["files"]);
+                let ready: BTreeSet<_> = all
+                    .iter()
+                    .filter(|f| b_field(f, &["ready"]))
+                    .map(|f| s_field(f, &["id"]).to_string())
+                    .collect();
+                self.selected.update(|s| s.retain(|id| ready.contains(id)));
+                let current_pair = self.pair_filter.get_untracked();
+                if !current_pair.is_empty() && !all.iter().any(|r| pair_key(r) == current_pair) {
+                    self.pair_filter.set(String::new());
+                }
+                if self.handed_off.get_untracked() {
+                    self.handed_off.set(false);
+                    let q = self.search.get_untracked().trim().to_lowercase();
+                    let matching = listed(all, "all", "", "", "", &q, "");
+                    let matching_ready = matching.iter().any(|r| b_field(r, &["ready"]));
+                    if !matching.is_empty() && !matching_ready {
+                        self.show.set("all".into());
+                    }
+                } else if ready.is_empty() && self.report.with_untracked(Value::is_null) {
+                    self.show.set("held".into());
+                }
+                self.set_job(v["job"].clone());
+                self.report.set(v);
+            }
+            Ok(_) => self
+                .error
+                .set("The list of duplicate files is incomplete.".into()),
+            Err(e) => self.error.set(e.message),
+        }
     }
 
     fn post_job(self, action: &'static str) {
@@ -480,145 +719,430 @@ impl Cleanup {
                 let (Ok(v), Some(before)) = (result, self.job.try_get_untracked()) else {
                     return;
                 };
-                self.job.set(v["job"].clone());
-                if active(&before) && !active(&v["job"]) {
+                self.set_job(v["job"].clone());
+                if action == "dismiss" {
+                    self.reset_disclosure();
+                } else if active(&before) && !active(&v["job"]) {
                     self.app.trigger_refresh();
                 }
             }),
         );
     }
 
-    fn progress(self) -> AnyView {
-        self.job.with(|job| {
-            if !job.is_object() {
-                return empty();
-            }
-            let running = active(job);
-            let settled = number(job, "deleted") + number(job, "kept");
-            let count = number(job, "files");
-            let mut body = vec![crate::components::dom::el2(
-                "workspace-heading",
-                el_role(
-                    "",
-                    "status",
-                    String::new(),
-                    false,
-                    vec![strong_t(job_line(job))],
-                ),
-                if running {
-                    btn_dis(
-                        "btn",
-                        "Stop after this file".into(),
-                        s_field(job, &["state"]) == "stopping",
-                        move || self.post_job("stop"),
-                    )
-                } else {
-                    empty()
-                },
-            )];
-            if running {
-                body.push(progress_bar(
-                    settled as f64 * 100.0 / count.max(1) as f64,
-                    "progress-track",
-                    "",
-                    settled as i64,
-                    count as i64,
-                ));
-                let current = s_field(job, &["current"]);
-                if !current.is_empty() {
-                    body.push(div_t(
-                        "field-hint sensitive-text",
-                        crate::api::fmt_wrap(
-                            "Checking ",
-                            current,
-                            ". Large files take a few minutes.",
-                        ),
-                    ));
-                }
-                body.push(crate::components::dom::div_s(
-                    "field-hint",
-                    "You can leave this page. The server keeps going.",
-                ));
-            }
-            let problems = arr_field(job, &["problems"]);
-            if !problems.is_empty() {
-                let kept = number(job, "kept");
-                body.push(details_box(
-                    "cleanup-details",
-                    "",
-                    text_s(if kept > 0 {
-                        crate::api::fmt_suf(&files(kept), " kept. See why")
-                    } else {
-                        "Why it stopped".into()
-                    }),
-                    problems
-                        .iter()
-                        .map(|p| {
-                            div_t(
-                                "field-hint sensitive-text",
-                                crate::api::sbuf!(
-                                    s_field(p, &["name"]),
-                                    " ",
-                                    s_field(p, &["reason"])
-                                )
-                                .trim()
-                                .to_string(),
-                            )
-                        })
-                        .collect(),
-                ));
-            }
-            crate::components::dom::el1(
-                if running {
-                    "banner info cleanup-job"
-                } else {
-                    "banner cleanup-job"
-                },
-                el("stack", body),
+    /// Mounted once while a job exists so 2-second status polls never reset
+    /// disclosure panels, scroll positions, or focus.
+    fn progress_card(self) -> AnyView {
+        let summary = dyn_v(move || self.job.with(|j| self.progress_summary(j)));
+        let problems = show_if(
+            move || {
+                self.job.with(|j| {
+                    !arr_field(j, &["problem_groups"]).is_empty()
+                        || !arr_field(j, &["problems"]).is_empty()
+                })
+            },
+            move || self.progress_problems(),
+        );
+        el_cls_dyn(
+            move || {
+                self.job.with(|j| match s_field(j, &["state"]) {
+                    "blocked" => "banner danger cleanup-job",
+                    "running" | "waiting" | "stopping" => "banner info cleanup-job",
+                    _ => "banner cleanup-job",
+                })
+            },
+            vec![el("stack", vec![summary, problems])],
+        )
+    }
+
+    #[inline(never)]
+    fn progress_summary(self, j: &Value) -> AnyView {
+        let running = active(j);
+        let action = if running {
+            let stopping = s_field(j, &["state"]) == "stopping";
+            btn_dis(
+                "btn",
+                if stopping { "Stopping…" } else { "Stop" }.into(),
+                stopping,
+                move || self.post_job("stop"),
             )
-        })
+        } else {
+            crate::components::dom::el2(
+                "flex wrap",
+                btn("btn sm", "Refresh list", move || self.load()),
+                btn("btn sm", "Dismiss", move || self.post_job("dismiss")),
+            )
+        };
+        let header = crate::components::dom::el2(
+            "workspace-heading",
+            el_role(
+                "",
+                "status",
+                String::new(),
+                false,
+                vec![strong_t(job_line(j))],
+            ),
+            action,
+        );
+        let d = number(j, "deleted");
+        let k = number(j, "kept");
+        let c = number(j, "files");
+        let total = c.max(1) as f64;
+        let bar = el_role(
+            "progress-track cleanup-track",
+            "progressbar",
+            crate::api::sbuf!(d, " deleted, ", k, " kept of ", c),
+            false,
+            vec![
+                fill_seg("progress-fill ok", d as f64 * 100.0 / total),
+                fill_seg("progress-fill warn", k as f64 * 100.0 / total),
+            ],
+        );
+        let w = number(j, "workers").max(1);
+        let settled = d + k;
+        let elapsed_secs = j["elapsed_secs"].as_u64().unwrap_or_default();
+        let speed = if elapsed_secs >= 1 && settled > 0 {
+            let rpm = (settled as f64 * 60.0 / elapsed_secs as f64).round() as u64;
+            crate::api::sbuf!(rpm, "/min · ", w, "w")
+        } else {
+            crate::api::sbuf!("— · ", w, "w")
+        };
+        let elapsed = fmt_duration(elapsed_secs);
+        let time = match j["eta_secs"].as_u64() {
+            Some(eta) if running => crate::api::sbuf!(elapsed, " · ~", fmt_duration(eta), " left"),
+            _ => elapsed,
+        };
+        let stats = crate::components::dom::el4(
+            "cleanup-job-stats",
+            crate::components::dom::el2(
+                "",
+                text("Deleted"),
+                strong_t(crate::api::sbuf!(
+                    d,
+                    " / ",
+                    c,
+                    " · ",
+                    size(j, "freed_bytes")
+                )),
+            ),
+            crate::components::dom::el2("", text("Kept"), strong_t(files(k))),
+            crate::components::dom::el2("", text("Speed"), strong_t(speed)),
+            crate::components::dom::el2("", text("Time"), strong_t(time)),
+        );
+        let mut items = vec![header, bar, stats];
+        if running {
+            let stage = s_field(j, &["stage"]);
+            let mut active_names: Vec<&str> = arr_field(j, &["current_files"])
+                .iter()
+                .filter_map(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .collect();
+            if active_names.is_empty() {
+                let cur = s_field(j, &["current"]);
+                if !cur.is_empty() {
+                    active_names.push(cur);
+                }
+            }
+            let list = active_names.join(", ");
+            let line = match stage {
+                "waiting_playback" => {
+                    "Paused while something is playing. Resumes automatically.".into()
+                }
+                "releasing" if !list.is_empty() => crate::api::fmt_pre("Stopping torrent: ", &list),
+                _ if !list.is_empty() => crate::api::sbuf!(
+                    "Verifying ",
+                    active_names.len(),
+                    if active_names.len() == 1 {
+                        " file: "
+                    } else {
+                        " files in parallel: "
+                    },
+                    list
+                ),
+                _ => "Preparing next file…".into(),
+            };
+            items.push(crate::components::dom::el2(
+                "stack",
+                div_t("field-hint sensitive-text", line),
+                crate::components::dom::div_s(
+                    "field-hint",
+                    "Runs in the background — you can leave this page.",
+                ),
+            ));
+        }
+        let b = &j["fleet_blocker"];
+        if b.is_object() {
+            items.push(blocker_banner(
+                self.app,
+                b,
+                "banner danger cleanup-blocker",
+                move || self.load(),
+                "Re-check",
+            ));
+        }
+        el("stack", items)
+    }
+
+    #[inline(never)]
+    fn progress_problems(self) -> AnyView {
+        let toggle = btn_expanded_kids(
+            "cleanup-toggle-btn",
+            Box::new(move || self.problems_open.get()),
+            Box::new(move || {
+                self.problems_user_toggled.set(true);
+                self.problems_open.update(|v| *v = !*v);
+            }),
+            vec![
+                span_dyn(
+                    "",
+                    Box::new(move || {
+                        if self.problems_open.get() {
+                            "▼ "
+                        } else {
+                            "▸ "
+                        }
+                        .into()
+                    }),
+                ),
+                span_dyn(
+                    "",
+                    Box::new(move || {
+                        let kept = self.job.with(|j| number(j, "kept"));
+                        if kept > 0 {
+                            crate::api::fmt_suf(&files(kept), " kept — see why")
+                        } else {
+                            "Why it stopped".into()
+                        }
+                    }),
+                ),
+            ],
+        );
+        let body = show_if(
+            move || self.problems_open.get(),
+            move || dyn_v(move || self.progress_problems_body()),
+        );
+        el("stack", vec![toggle, body])
+    }
+
+    #[inline(never)]
+    fn progress_problems_body(self) -> AnyView {
+        let app = self.app;
+        let groups = self.job.with(problem_groups_list);
+        let mut cards = Vec::with_capacity(groups.len());
+        for (reason, count, file_names, truncated) in groups {
+            let (hint, nav) = reason_guidance(&reason);
+            let files_block = if file_names.is_empty() && truncated == 0 {
+                empty()
+            } else {
+                let r_cmp = reason.clone();
+                let r_tog = reason.clone();
+                let r_lbl = reason.clone();
+                let r_show = reason.clone();
+                let fcount = file_names.len() + truncated;
+                el(
+                    "",
+                    vec![
+                        btn_expanded_kids(
+                            "cleanup-toggle-btn",
+                            Box::new(move || self.expanded_reasons.with(|s| s.contains(&r_cmp))),
+                            Box::new(move || {
+                                let key = r_tog.clone();
+                                self.expanded_reasons.update(|s| {
+                                    if !s.insert(key.clone()) {
+                                        s.remove(&key);
+                                    }
+                                });
+                            }),
+                            vec![span_dyn(
+                                "",
+                                Box::new(move || {
+                                    if self.expanded_reasons.with(|s| s.contains(&r_lbl)) {
+                                        "Hide files".into()
+                                    } else {
+                                        crate::api::fmt_wrap("Show files (", &fcount, ")")
+                                    }
+                                }),
+                            )],
+                        ),
+                        show_if(
+                            move || self.expanded_reasons.with(|s| s.contains(&r_show)),
+                            move || {
+                                let mut items = Vec::with_capacity(file_names.len() + 1);
+                                for f in &file_names {
+                                    items.push(div_t("sensitive-text", f.clone()));
+                                }
+                                if truncated > 0 {
+                                    items.push(div_t(
+                                        "field-hint",
+                                        crate::api::fmt_wrap("+ ", &truncated, " more"),
+                                    ));
+                                }
+                                el("cleanup-file-list", items)
+                            },
+                        ),
+                    ],
+                )
+            };
+            cards.push(el(
+                "cleanup-problem-group",
+                vec![
+                    crate::components::dom::el2(
+                        "flex wrap",
+                        span_t("badge warn", files(count)),
+                        strong_cls("sensitive-text", reason),
+                    ),
+                    crate::components::dom::el2(
+                        "cleanup-reason-guide",
+                        span_t("field-hint", hint.into()),
+                        match nav {
+                            Some((label, target)) => nav_btn(app, label, target),
+                            None => empty(),
+                        },
+                    ),
+                    files_block,
+                ],
+            ));
+        }
+        el("stack", cards)
     }
 
     fn summary_strip(self, all: &[Value], px: u64) -> AnyView {
-        let ready: Vec<_> = all.iter().filter(|r| b_field(r, &["ready"])).collect();
-        let held: Vec<_> = all.iter().filter(|r| !b_field(r, &["ready"])).collect();
+        let ready_count = all.iter().filter(|r| b_field(r, &["ready"])).count();
+        let ready_b = total_bytes(
+            &all.iter()
+                .filter(|r| b_field(r, &["ready"]))
+                .collect::<Vec<_>>(),
+        );
+        let held_count = all.len().saturating_sub(ready_count);
+        let held_b = total_bytes(
+            &all.iter()
+                .filter(|r| !b_field(r, &["ready"]))
+                .collect::<Vec<_>>(),
+        );
         let target_total = all.iter().filter(|r| !is_same_res(r)).count();
-        let target_ready = ready.iter().filter(|r| !is_same_res(r)).count();
-        let same_total = all.len() - target_total;
-        let same_ready = ready.len() - target_ready;
+        let target_ready = all
+            .iter()
+            .filter(|r| !is_same_res(r) && b_field(r, &["ready"]))
+            .count();
+        let same_total = all.len().saturating_sub(target_total);
+        let same_ready = ready_count.saturating_sub(target_ready);
+
+        let tile = |label: String,
+                    val: String,
+                    pressed: Box<dyn Fn() -> bool + Send + Sync>,
+                    on_click: Box<dyn Fn()>| {
+            btn_pressed_dyn(
+                "storage-total-btn",
+                "storage-total-btn active",
+                pressed,
+                crate::api::sbuf!(label, "\n", val),
+                on_click,
+            )
+        };
+
         crate::components::dom::el4(
             "storage-totals",
-            crate::components::dom::el2(
-                "",
-                text("Can be deleted"),
-                strong_t(crate::api::sbuf!(files(ready.len()), " · ", total(&ready))),
+            tile(
+                "Can be deleted".into(),
+                crate::api::sbuf!(files(ready_count), " · ", fmt_bytes(ready_b)),
+                Box::new(move || self.show.get() == "ready" && self.match_filter.get().is_empty()),
+                Box::new(move || {
+                    self.show.set("ready".into());
+                    self.match_filter.set(String::new());
+                    self.reason_filter.set(String::new());
+                }),
             ),
-            crate::components::dom::el2(
-                "",
-                text_s(crate::api::fmt_wrap("Higher-res → ", &px, "p")),
-                strong_t(crate::api::sbuf!(
-                    target_ready,
-                    " ready / ",
-                    target_total,
-                    " total"
-                )),
+            tile(
+                crate::api::fmt_wrap("Higher-res → ", &px, "p"),
+                crate::api::sbuf!(target_ready, " ready / ", target_total, " total"),
+                Box::new(move || self.match_filter.get() == "target"),
+                Box::new(move || {
+                    self.match_filter.update(|m| {
+                        *m = if m == "target" {
+                            String::new()
+                        } else {
+                            "target".into()
+                        };
+                    });
+                }),
             ),
-            crate::components::dom::el2(
-                "",
-                text("Same-res (keep smaller)"),
-                strong_t(crate::api::sbuf!(
-                    same_ready,
-                    " ready / ",
-                    same_total,
-                    " total"
-                )),
+            tile(
+                "Same-res copies".into(),
+                crate::api::sbuf!(same_ready, " ready / ", same_total, " total"),
+                Box::new(move || self.match_filter.get() == "same_resolution"),
+                Box::new(move || {
+                    self.match_filter.update(|m| {
+                        *m = if m == "same_resolution" {
+                            String::new()
+                        } else {
+                            "same_resolution".into()
+                        };
+                    });
+                }),
             ),
-            crate::components::dom::el2(
-                "",
-                text("Kept for now"),
-                strong_t(crate::api::sbuf!(files(held.len()), " · ", total(&held))),
+            tile(
+                "Kept for now".into(),
+                crate::api::sbuf!(files(held_count), " · ", fmt_bytes(held_b)),
+                Box::new(move || self.show.get() == "held" && self.match_filter.get().is_empty()),
+                Box::new(move || {
+                    self.show.set("held".into());
+                    self.match_filter.set(String::new());
+                    self.reason_filter.set(String::new());
+                }),
             ),
         )
+    }
+
+    fn held_reason_chips(self, held_rows: &[&Value], active_reason: &str) -> AnyView {
+        let grouped = reasons(held_rows);
+        if grouped.is_empty() {
+            return empty();
+        }
+        let all_n = held_rows.len();
+        let mut chips = vec![btn_pressed_dyn(
+            "chip",
+            "chip active",
+            Box::new(move || self.reason_filter.get().is_empty()),
+            crate::api::fmt_wrap("All kept (", &all_n, ")"),
+            Box::new(move || self.reason_filter.set(String::new())),
+        )];
+        for (reason, n) in grouped {
+            let r_cmp = reason.clone();
+            let r_set = reason.clone();
+            chips.push(btn_pressed_dyn(
+                "chip",
+                "chip active",
+                Box::new(move || self.reason_filter.get() == r_cmp),
+                crate::api::sbuf!(reason, " (", n, ")"),
+                Box::new(move || {
+                    self.reason_filter.update(|cur| {
+                        *cur = if *cur == r_set {
+                            String::new()
+                        } else {
+                            r_set.clone()
+                        };
+                    })
+                }),
+            ));
+        }
+        let mut items = vec![el_role(
+            "cleanup-pairs chip-bar",
+            "group",
+            "Filter kept files by reason".into(),
+            false,
+            chips,
+        )];
+        if !active_reason.is_empty() {
+            let (hint, nav) = reason_guidance(active_reason);
+            items.push(crate::components::dom::el2(
+                "banner info cleanup-reason-guide",
+                span_t("field-hint", hint.into()),
+                match nav {
+                    Some((label, target)) => nav_btn(self.app, label, target),
+                    None => empty(),
+                },
+            ));
+        }
+        el("stack", items)
     }
 
     fn pair_chips(self, all: &[Value]) -> AnyView {
@@ -688,6 +1212,15 @@ impl Cleanup {
         if !hold.is_empty() {
             head.push(div_t("banner warn", hold));
         }
+        if data["fleet_blocker"].is_object() {
+            head.push(blocker_banner(
+                self.app,
+                &data["fleet_blocker"],
+                "banner warn cleanup-blocker",
+                move || self.load(),
+                "Re-check now",
+            ));
+        }
         if all.is_empty() {
             return el("stack", head);
         }
@@ -732,17 +1265,33 @@ impl Cleanup {
             ),
         ));
         head.push(dyn_v(move || {
-            let (filter, pair, query, order, mode) = (
+            let (filter, pair, match_kind, reason, query, order, mode) = (
                 show.get(),
                 self.pair_filter.get(),
+                self.match_filter.get(),
+                self.reason_filter.get(),
                 search.get().trim().to_lowercase(),
                 sort.get(),
                 group_view.get(),
             );
             self.report.with(|data| {
-                let rows = listed(arr_field(data, &["files"]), &filter, &pair, &query, &order);
+                let all_files = arr_field(data, &["files"]);
+                let held_scope = listed(all_files, "held", &pair, &match_kind, "", &query, &order);
+                let rows = listed(
+                    all_files,
+                    &filter,
+                    &pair,
+                    &match_kind,
+                    &reason,
+                    &query,
+                    &order,
+                );
+                let mut body = vec![];
+                if filter == "held" {
+                    body.push(self.held_reason_chips(&held_scope, &reason));
+                }
                 if rows.is_empty() {
-                    return crate::components::dom::el2(
+                    body.push(crate::components::dom::el2(
                         "flex wrap",
                         crate::components::dom::span_s(
                             "field-hint",
@@ -751,21 +1300,20 @@ impl Cleanup {
                         btn("btn sm", "Reset filters", move || {
                             self.show.set("all".into());
                             self.pair_filter.set(String::new());
+                            self.match_filter.set(String::new());
+                            self.reason_filter.set(String::new());
                             self.search.set(String::new());
                         }),
-                    );
+                    ));
+                    return el("stack", body);
                 }
                 let ids: BTreeSet<_> = rows
                     .iter()
                     .filter(|r| b_field(r, &["ready"]))
                     .map(|r| s_field(r, &["id"]).to_string())
                     .collect();
-                let mut body = vec![];
                 if !ids.is_empty() {
                     body.push(self.selection_bar(ids));
-                }
-                if filter == "held" {
-                    body.push(reason_list(&rows));
                 }
                 let torrents = arr_field(data, &["torrents"]);
                 if mode == "shows" {
@@ -884,7 +1432,6 @@ impl Cleanup {
         let show_key = group.key.clone();
         let key_toggle = show_key.clone();
         let key_open = show_key.clone();
-        let key_body = show_key.clone();
         let key_page = show_key.clone();
         let ready_ids = group.ready_ids.clone();
         let ready_count = ready_ids.len();
@@ -1057,7 +1604,6 @@ impl Cleanup {
             self.selected
                 .with(|s| ready_ids.iter().any(|id| s.contains(id)))
         };
-        let _ = key_body;
         el_cls_dyn(
             move || {
                 if has_selected_here() {
@@ -1236,8 +1782,9 @@ impl Cleanup {
                 match result {
                     Ok(v) => {
                         self.close();
+                        self.reset_disclosure();
                         self.selected.update(BTreeSet::clear);
-                        self.job.set(v["job"].clone());
+                        self.set_job(v["job"].clone());
                     }
                     Err(e) if e.status == 409 => {
                         self.note.set(
@@ -1298,6 +1845,43 @@ impl Cleanup {
                 self.review()
             });
         }
+        if plan["fleet_blocker"].is_object() {
+            let b = &plan["fleet_blocker"];
+            let msg = s_field(b, &["message"]).to_string();
+            let tname = s_field(b, &["torrent_name"]);
+            let inst = s_field(b, &["instance_id"]);
+            let meta = [tname, inst]
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(" · ");
+            body.push(el_role(
+                "banner danger cleanup-blocker",
+                "alert",
+                String::new(),
+                false,
+                vec![
+                    strong_t("Download client check blocked deletion".into()),
+                    div_t("sensitive-text", msg),
+                    if meta.is_empty() {
+                        empty()
+                    } else {
+                        div_t("field-hint sensitive-text", meta)
+                    },
+                ],
+            ));
+            return crate::components::dom::el2(
+                "flex wrap",
+                btn("btn", "Open Downloads", move || {
+                    self.close();
+                    self.app.navigate(Route::Pipeline(PipelineTab::Transfers));
+                }),
+                btn("btn", "Try again", move || {
+                    self.note.set(String::new());
+                    self.review()
+                }),
+            );
+        }
         let count = number(plan, "files");
         let same_res_count = number(plan, "same_resolution_files");
         let target_count = count.saturating_sub(same_res_count);
@@ -1353,7 +1937,7 @@ impl Cleanup {
                 "field-hint",
                 crate::api::fmt_suf(
                     &keep_note,
-                    " Monarr checks both files again before each deletion and waits while anything is playing. Snapshots may delay the space you regain.",
+                    " Monarr runs parallel stream and baseline checks before each deletion and pauses while anything is playing. Snapshots may delay the space you regain.",
                 ),
             ));
         }
@@ -1383,18 +1967,24 @@ impl Cleanup {
         let kept: BTreeSet<_> = skipped.iter().map(|r| s_field(r, &["id"])).collect();
         let paths = self.selected.with_untracked(|s| {
             self.report.with_untracked(|v| {
-                listed(arr_field(v, &["files"]), "ready", "", "", "title")
-                    .into_iter()
-                    .filter(|r| {
-                        let id = s_field(r, &["id"]);
-                        s.contains(id) && !kept.contains(id)
-                    })
-                    .flat_map(|r| {
-                        let own = arr_field(r, &["subtitles"]).iter();
-                        std::iter::once(&r["path"]).chain(own)
-                    })
-                    .map(|path| div_t("field-hint", path.as_str().unwrap_or_default().to_string()))
-                    .collect()
+                let mut out = Vec::new();
+                for r in listed(arr_field(v, &["files"]), "ready", "", "", "", "", "title") {
+                    let id = s_field(r, &["id"]);
+                    if !s.contains(id) || kept.contains(id) {
+                        continue;
+                    }
+                    out.push(div_t(
+                        "field-hint",
+                        r["path"].as_str().unwrap_or_default().to_string(),
+                    ));
+                    for sub in arr_field(r, &["subtitles"]) {
+                        out.push(div_t(
+                            "field-hint",
+                            sub.as_str().unwrap_or_default().to_string(),
+                        ));
+                    }
+                }
+                out
             })
         });
         body.push(details_box(
@@ -1499,25 +2089,29 @@ mod tests {
             json!({"id":"d","item_id":"s3","title":"Gamma","resolution":"720p","keep":{"resolution":"720p"},"match_kind":"same_resolution","bytes":1,"ready":false,"reason":"Not verified"}),
             json!({"id":"e","item_id":"s3","title":"Gamma","resolution":"720p","keep":{"resolution":"720p"},"match_kind":"same_resolution","bytes":1,"ready":false,"reason":"Seeding"}),
         ];
-        let ids = |show, pair, search, sort| {
-            listed(&rows, show, pair, search, sort)
+        let ids = |show, pair, mk, reason, search, sort| {
+            listed(&rows, show, pair, mk, reason, search, sort)
                 .iter()
                 .map(|r| s_field(r, &["id"]))
                 .collect::<String>()
         };
-        assert_eq!(ids("ready", "", "", ""), "ba");
-        assert_eq!(ids("ready", "720p+720p", "", ""), "b");
-        assert_eq!(ids("ready", "1080p→720p", "", ""), "a");
-        assert_eq!(ids("ready", "", "", "age"), "ab");
-        assert_eq!(ids("all", "", "", "title"), "bcade");
-        assert_eq!(ids("all", "", "s01e02", ""), "ca");
-        assert_eq!(ids("ready", "", "/tv/one", ""), "b");
+        assert_eq!(ids("ready", "", "", "", "", ""), "ba");
+        assert_eq!(ids("ready", "720p+720p", "", "", "", ""), "b");
+        assert_eq!(ids("ready", "1080p→720p", "", "", "", ""), "a");
+        assert_eq!(ids("ready", "", "same_resolution", "", "", ""), "b");
+        assert_eq!(ids("ready", "", "target", "", "", ""), "a");
+        assert_eq!(ids("held", "", "", "Seeding", "", ""), "ce");
+        assert_eq!(ids("held", "", "", "Not verified", "", ""), "d");
+        assert_eq!(ids("ready", "", "", "", "", "age"), "ab");
+        assert_eq!(ids("all", "", "", "", "", "title"), "bcade");
+        assert_eq!(ids("all", "", "", "", "s01e02", ""), "ca");
+        assert_eq!(ids("ready", "", "", "", "/tv/one", ""), "b");
         assert_eq!(
             pair_counts(&rows),
             [("720p+720p".into(), 3, 1), ("1080p→720p".into(), 2, 1),]
         );
         assert_eq!(
-            reasons(&listed(&rows, "held", "", "", "")),
+            reasons(&listed(&rows, "held", "", "", "", "", "")),
             [("Seeding".into(), 2), ("Not verified".into(), 1)]
         );
     }
@@ -1532,7 +2126,7 @@ mod tests {
             json!({"id":"g2","item_id":"gamma","title":"Gamma","resolution":"1080p","keep":{"resolution":"720p"},"match_kind":"target","bytes":10,"age_days":1,"ready":true}),
             json!({"id":"g3","item_id":"gamma","title":"Gamma","resolution":"1080p","keep":{"resolution":"720p"},"match_kind":"target","bytes":10,"age_days":1,"ready":true}),
         ];
-        let all = listed(&rows, "all", "", "", "");
+        let all = listed(&rows, "all", "", "", "", "", "");
         let by_bytes = grouped_shows(&all, "");
         assert_eq!(
             by_bytes
@@ -1572,14 +2166,48 @@ mod tests {
     }
 
     #[test]
-    fn progress_never_claims_more_than_the_server_deleted() {
+    fn progress_never_claims_more_than_the_server_deleted_and_groups_problems() {
         let mut job = json!({"state":"stopped","files":3,"deleted":1,"freed_bytes":1048576});
         assert_eq!(job_line(&job), "Stopped · 1 of 3 files deleted · 1.00 MiB");
         assert!(!active(&job));
+        job["state"] = json!("blocked");
+        assert!(!active(&job));
+        assert!(job_line(&job).starts_with("Blocked by torrent client"));
         for state in ["running", "waiting", "stopping"] {
             job["state"] = json!(state);
             assert!(active(&job));
         }
         assert!(!active(&Value::Null));
+
+        // Client fallback grouping when problem_groups is absent.
+        let fallback_job = json!({
+            "problems": [
+                {"name": "Show A S01E01", "files": 1, "reason": "Missing file"},
+                {"name": "Show B S01E02", "files": 1, "reason": "Seeding"},
+                {"name": "Show A S01E02", "files": 1, "reason": "Missing file"},
+            ]
+        });
+        let groups = problem_groups_list(&fallback_job);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].0, "Missing file");
+        assert_eq!(groups[0].1, 2);
+        assert_eq!(groups[0].2, vec!["Show A S01E01", "Show A S01E02"]);
+        assert_eq!(groups[1].0, "Seeding");
+        assert_eq!(groups[1].1, 1);
+
+        // Server-provided problem_groups take precedence.
+        let server_job = json!({
+            "problem_groups": [
+                {"reason": "Torrent blocked", "count": 250, "files": ["Ep 1"], "truncated": 249}
+            ],
+            "problems": [{"name": "Ep 1", "files": 1, "reason": "Old"}]
+        });
+        let sgroups = problem_groups_list(&server_job);
+        assert_eq!(sgroups.len(), 1);
+        assert_eq!(sgroups[0].1, 250);
+        assert_eq!(sgroups[0].3, 249);
+        assert_eq!(fmt_duration(45), "45s");
+        assert_eq!(fmt_duration(125), "2m 5s");
+        assert_eq!(fmt_duration(3720), "1h 2m");
     }
 }

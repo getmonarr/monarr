@@ -23,7 +23,7 @@ pub(super) mod episode;
 mod local;
 pub(crate) mod preference;
 
-pub use local::{ReviewedOriginal, ReviewedRequest};
+pub use local::{CleanupSession, ReviewedDeleteError, ReviewedOriginal, ReviewedRequest};
 pub use monarr_core::STORAGE_POLICY_KEY;
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]

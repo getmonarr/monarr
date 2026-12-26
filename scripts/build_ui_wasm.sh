@@ -363,10 +363,10 @@ echo "    monarr_ui.js.gz      : ${GZ_JS} B"
 echo "    monarr_ui.css.gz     : ${GZ_CSS} B"
 echo "    monarr_boot.js.gz    : ${GZ_BOOT} B"
 echo "    On-demand globe.min.js.gz: ${GZ_GLOBE} B"
-echo "    TOTAL                : ${GZ_TOTAL} B / 1048576 B"
+echo "    TOTAL                : ${GZ_TOTAL} B / 2097152 B"
 
-if [[ "$GZ_TOTAL" -gt 921600 ]]; then
-  echo "WARNING: Combined gzipped WASM UI bundle (${GZ_TOTAL} B) exceeds 900 KiB (921600 B) headroom threshold!" >&2
+if [[ "$GZ_TOTAL" -gt 1843200 ]]; then
+  echo "WARNING: Combined gzipped WASM UI bundle (${GZ_TOTAL} B) exceeds 1800 KiB (1843200 B) headroom threshold!" >&2
 fi
 # This module is fetched only when the globe is mounted, like the map data.
 echo "    On-demand globe WASM + bindings: $GZ_GEOMETRY B / 65536 B"

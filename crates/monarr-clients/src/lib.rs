@@ -60,7 +60,9 @@ use tracing::{debug, info, warn};
 
 pub use migrate::migrate_transfers;
 pub use qbit_sync::SyncMaindataOutput;
-pub use safe_remove::RemovalReport;
+pub use safe_remove::{
+    FleetPayloadBlocker, FleetPayloadSnapshot, PayloadCheckFailure, RemovalReport,
+};
 
 const VERSION_CACHE_TTL: Duration = Duration::from_secs(300);
 const QBIT_TRANSFERS_FRESH_TTL: Duration = Duration::from_secs(15);

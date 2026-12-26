@@ -95,7 +95,7 @@
     <!-- Verified Spec Bar -->
     <g transform="translate(0 318)">
       <rect x="0" y="0" width="602" height="52" rx="12" fill="#0c1627" stroke="#233753" />
-      <text x="20" y="31" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="14.5" font-weight="600" fill="#d8e4f2">Rust · #![forbid(unsafe_code)] · SQLite WAL · MCP · &lt;=1 MiB WASM</text>
+      <text x="20" y="31" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="14.5" font-weight="600" fill="#d8e4f2">Rust · #![forbid(unsafe_code)] · SQLite WAL · MCP · &lt;=2 MiB WASM</text>
     </g>
 
     <!-- Footer Metadata -->

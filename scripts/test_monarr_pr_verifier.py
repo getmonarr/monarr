@@ -241,8 +241,9 @@ class TestWasmGzipCapWithGlobeJs(unittest.TestCase):
         small_assets = {name: b"ok" for name in verifier.WASM_DIST_ASSET_NAMES}
         with tempfile.TemporaryDirectory() as tmp:
             dist_dir, _ = self._write_assets(tmp, small_assets, globe_payload=None)
+            self.assertEqual(verifier.WASM_UI_GZ_CAP_BYTES, 2_097_152)
             with self.assertRaises(RuntimeError) as ctx:
-                verifier.check_wasm_dist_gzip_cap(dist_dir, limit_bytes=1_048_576)
+                verifier.check_wasm_dist_gzip_cap(dist_dir, limit_bytes=2_097_152)
             self.assertIn(verifier.WASM_GLOBE_ASSET_NAME, str(ctx.exception))
 
     def test_inline_wasm_cap_check_py_includes_globe_js(self):

@@ -90,7 +90,7 @@ Additional targeted checks when modifying specific subsystems:
   ./scripts/build_ui_wasm.sh
   (cd tests/browser && npm ci && npx --no-install playwright-core install chromium && MONARR_BIN=../../target/debug/monarr node csp-smoke.mjs)
   ```
-  Both `wasm-opt` and `wasm-split` are mandatory (`scripts/build_ui_wasm.sh` fails closed without them; there is no unoptimized WASM bypass flag). The startup gzipped bundle (`monarr_ui_bg.wasm` + `monarr_ui.js` + `monarr_ui.css` + `monarr_boot.js`) must stay **<= 1 MiB (`1048576` bytes)** (warning above `921600` bytes / `900 KiB`), and the on-demand globe split (`globe.min.js` + `monarr_globe.js` + `monarr_globe_bg.wasm`) must stay **<= 64 KiB (`65536` bytes)**.
+  Both `wasm-opt` and `wasm-split` are mandatory (`scripts/build_ui_wasm.sh` fails closed without them; there is no unoptimized WASM bypass flag). The startup gzipped bundle (`monarr_ui_bg.wasm` + `monarr_ui.js` + `monarr_ui.css` + `monarr_boot.js`) must stay **<= 2 MiB (`2097152` bytes)** (warning above `1843200` bytes / `1,800 KiB`), and the on-demand globe split (`globe.min.js` + `monarr_globe.js` + `monarr_globe_bg.wasm`) must stay **<= 64 KiB (`65536` bytes)**.
 - **Python assistant, docs parity & verifier tooling (`docker/assistant/`, `scripts/`):**
   ```bash
   python3 -m unittest docker/assistant/test_assistant_server.py scripts/test_monarr_pr_verifier.py

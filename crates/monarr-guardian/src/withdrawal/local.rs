@@ -19,7 +19,7 @@ mod recovery;
 mod reviewed;
 use recovery::{journal_key, Recovery};
 pub(super) use reviewed::PackGuard;
-pub use reviewed::{ReviewedOriginal, ReviewedRequest};
+pub use reviewed::{CleanupSession, ReviewedDeleteError, ReviewedOriginal, ReviewedRequest};
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize)]
 pub(super) struct LocalPair {

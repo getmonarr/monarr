@@ -36,7 +36,7 @@ Use this four-layer ladder across landing hero copy, release notes, and document
 
 - **Pain Point:** Running 8–15 separate Docker containers (Sonarr, Radarr, Prowlarr, Bazarr, Seerr, cross-seed, Tautulli, Maintainerr) burns RAM, drifts across separate SQLite databases, breaks hardlinks across mount boundaries, and exposes Node.js dependency trees.
 - **Key Proof Points:**
-  - Single static binary (`nas-mediacenter` musl profile or `full` image), **zero Node.js runtime**, embedded Leptos CSR Web UI (`<= 1 MiB` gzipped WASM + JS + CSS).
+  - Single static binary (`nas-mediacenter` musl profile or `full` image), **zero Node.js runtime**, embedded Leptos CSR Web UI (`<= 2 MiB` gzipped WASM + JS + CSS).
   - One `monarr.db` enforcing `PRAGMA locking_mode = EXCLUSIVE` (no `-shm` hazards on NAS mounts) and `PRAGMA synchronous = FULL`.
   - Read-only-first **Transition Studio**: mounts existing `*arr` config dirs `:ro`, runs parity diffing, previews dry-run state, and supports 1-click rollback.
   - Built-in isolated `/requests` PWA so household members can request TV/movies without touching admin settings.
@@ -82,7 +82,7 @@ Never use the following clichés in `brand/`, `site/`, release notes, or UI copy
 | `military-grade` / `unhackable` | False security claim | `AES-256-GCM write-only vault`, `#![forbid(unsafe_code)]`, `fail-closed bind & Host guards` |
 | `zero-config` / `effortless` | Misleads ops expectations | `documented safe-by-default config via monarr init-config`, `dry_run = true by default` |
 | `seamless` / `synergy` | Corporate filler | `in-process EventBus`, `shared (dev, ino, nlink) provenance graph` |
-| `next-gen` / `world-class` | Meaningless modifier | Cite the actual standard: `BEP-27`, `OKLCH WCAG AA/AAA`, `Leptos CSR WASM <= 1 MiB gz` |
+| `next-gen` / `world-class` | Meaningless modifier | Cite the actual standard: `BEP-27`, `OKLCH WCAG AA/AAA`, `Leptos CSR WASM <= 2 MiB gz` |
 
 ---
 
@@ -92,12 +92,12 @@ Never use the following clichés in `brand/`, `site/`, release notes, or UI copy
 > One static Rust binary consolidating the `*arr` media stack, indexers, deep qBittorrent 4.x/5.x fleet orchestration, cross-seeding, HnR guardianship, media serving, and native MCP control.
 
 ### Short Description (~50 words)
-> Monarr unifies TV, movie, feed, subtitle, indexer, racing, cross-seed, retention, request, and media server workflows on top of deep qBittorrent 4.x/5.x integration in a single `#![forbid(unsafe_code)]` Rust binary backed by SQLite WAL (`EXCLUSIVE`/`FULL`), an AES-256-GCM vault, a `<= 1 MiB` gzipped Leptos WASM console, and a guarded MCP server.
+> Monarr unifies TV, movie, feed, subtitle, indexer, racing, cross-seed, retention, request, and media server workflows on top of deep qBittorrent 4.x/5.x integration in a single `#![forbid(unsafe_code)]` Rust binary backed by SQLite WAL (`EXCLUSIVE`/`FULL`), an AES-256-GCM vault, a `<= 2 MiB` gzipped Leptos WASM console, and a guarded MCP server.
 
 ### Standard Technical Boilerplate (~120 words)
 > **Monarr** (`getmonarr.com`) replaces fragmented multi-runtime `*arr` container stacks with one modular Rust monorepo licensed under `MIT OR Apache-2.0`. Across 6 architectural archetypes and 26 runtime modules (28 `full` Cargo feature flags, or 21 modules / 23 flags in `nas-mediacenter`), all modules share one `monarr.db` SQLite WAL database (`PRAGMA locking_mode=EXCLUSIVE`, `PRAGMA synchronous=FULL`), one in-process `EventBus`, and physical POSIX `(dev, ino, nlink)` file provenance.
 >
-> Designed for strict private tracker compliance and headless AI automation alike, Monarr pairs deep qBittorrent 4.x/5.x incremental `sync/maindata` fleet control with fail-closed tracker whitelist verification, VPN kill-switch monitoring, priority indexer quota lanes, an embedded zero-Node.js Web UI (`<= 1 MiB` gz), and a native MCP server protected by untrusted data fencing and 2-phase single-use confirmation tokens.
+> Designed for strict private tracker compliance and headless AI automation alike, Monarr pairs deep qBittorrent 4.x/5.x incremental `sync/maindata` fleet control with fail-closed tracker whitelist verification, VPN kill-switch monitoring, priority indexer quota lanes, an embedded zero-Node.js Web UI (`<= 2 MiB` gz), and a native MCP server protected by untrusted data fencing and 2-phase single-use confirmation tokens.
 
 ### Canonical GitHub README Badges & Quickstart Snippet
 

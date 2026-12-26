@@ -97,7 +97,7 @@
         <tspan dx="14" fill="#475569">|</tspan>
         <tspan dx="14" fill="#6ee7b7">AES-256-GCM Vault</tspan>
         <tspan dx="14" fill="#475569">|</tspan>
-        <tspan dx="14" fill="#c4b5fd">&lt;=1 MiB Leptos WASM</tspan>
+        <tspan dx="14" fill="#c4b5fd">&lt;=2 MiB Leptos WASM</tspan>
         <tspan dx="14" fill="#475569">|</tspan>
         <tspan dx="14" fill="#7ee2ff">getmonarr.com</tspan>
       </text>

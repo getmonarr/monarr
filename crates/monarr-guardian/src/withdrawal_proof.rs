@@ -637,16 +637,11 @@ pub(super) async fn streams_match(
     new: &Path,
     target: StorageResolution,
 ) -> bool {
-    let Some((old_px, old_duration)) = stream(bin, old).await else {
+    let (old_res, new_res) = tokio::join!(stream(bin, old), stream(bin, new));
+    let (Some((old_px, old_duration)), Some((px, duration))) = (old_res, new_res) else {
         return false;
     };
-    if !target.is_mismatch(old_px) {
-        return false;
-    }
-    let Some((px, duration)) = stream(bin, new).await else {
-        return false;
-    };
-    px == target.px() && (duration / old_duration - 1.).abs() <= 0.02
+    target.is_mismatch(old_px) && px == target.px() && (duration / old_duration - 1.).abs() <= 0.02
 }
 
 /// Reviewed same-resolution duplicate check: both live streams must match the
@@ -663,16 +658,16 @@ pub(super) async fn same_resolution_streams_match(
     if expected_px == 0 {
         return false;
     }
-    let Some((old_px, old_duration, old_report)) = probed_stream(bin, old).await else {
+    let (old_res, kept_res) = tokio::join!(probed_stream(bin, old), probed_stream(bin, kept));
+    let (Some((old_px, old_duration, old_report)), Some((kept_px, kept_duration, kept_report))) =
+        (old_res, kept_res)
+    else {
         return false;
     };
-    if old_px != expected_px {
-        return false;
-    }
-    let Some((kept_px, kept_duration, kept_report)) = probed_stream(bin, kept).await else {
-        return false;
-    };
-    if kept_px != expected_px || (kept_duration / old_duration - 1.).abs() > 0.02 {
+    if old_px != expected_px
+        || kept_px != expected_px
+        || (kept_duration / old_duration - 1.).abs() > 0.02
+    {
         return false;
     }
     crate::withdrawal::preference::audio_languages(&old_report, old_langs)

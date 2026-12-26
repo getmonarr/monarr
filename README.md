@@ -25,7 +25,7 @@ Self-hosted media automation typically spreads across a dozen `.NET`, Python, an
 - **Deep qBittorrent 4.x & 5.x Fleet Integration:** Monarr speaks the full qBittorrent WebUI API v2 natively—incremental `sync/maindata` (`rid` delta state machine) and per-hash `sync/torrentPeers`, automatic 4.x/5.x capability negotiation (`torrents/stop`+`start` vs `pause`+`resume`, zero 404 round-trips), multi-instance fleet control, native batch `h1|h2` mutations, categories/tags/pieces/rename/queue/webseeds/logs, VPN interface watchdog & submission gate, strict safe-allowlist preferences control, and verified `remote_prefix <-> local_prefix` hardlink path mappings.
 - **Unified `monarr` (`0.1.3`) control plane:** Modular single-binary automation for the `*arr` ecosystem (`default = ["full"]` or lean `nas-mediacenter` / `arr-ecosystem` Cargo profiles), toggleable cleanly via `[modules]` in `monarr.toml`, the Web UI, or MCP.
 - **Hardlink & HnR safety by construction:** Every import, deletion, prune, and transcode plan verifies POSIX `(dev, ino, nlink)` link counts, Copy-on-Write breaks, `O_NOFOLLOW` symlink-escape guards, and Guardian hit-and-run locks before modifying disk state.
-- **Agent-native & browser-native:** Operate headlessly via native **Model Context Protocol (MCP)** (`stdio` or Bearer HTTP `POST /mcp`) and authenticated `/api/v1/*`, or via the embedded **Leptos CSR WebAssembly UI** (`<= 1 MiB` gzipped).
+- **Agent-native & browser-native:** Operate headlessly via native **Model Context Protocol (MCP)** (`stdio` or Bearer HTTP `POST /mcp`) and authenticated `/api/v1/*`, or via the embedded **Leptos CSR WebAssembly UI** (`<= 2 MiB` gzipped).
 
 > **Looking for the standalone Rust BitTorrent engine (`monarr-bt`)?** It now lives in its own independent repository at [github.com/getmonarr/monarr-bt](https://github.com/getmonarr/monarr-bt).
 
@@ -34,7 +34,7 @@ flowchart LR
   Monarr["monarr (0.1.3)<br/>Unified *arr + Web UI + MCP"] --> Sub["Shared Rust Substrate<br/>SQLite WAL (EXCLUSIVE) · AES-256-GCM Vault<br/>EventBus · StorageEngine (dev, ino, nlink)"]
   Sub --> Caps["26 Runtime Modules (6 Archetypes)<br/>indexers · bt-external (qBit 4.x/5.x, Transmission) · usenet<br/>media-tv / media-movies / media-music / media-books / media-illustrated<br/>media-feeds · crossseed · guardian · racer · horizon · web · mcp"]
   Sub --> Qbit["Deep qBittorrent Fleet Engine<br/>sync/maindata (rid) · 4.x/5.x Capabilities<br/>VPN Watchdog & Submission Gate · RemotePathMapping · SafeHardlink"]
-  Sub --> UI["Embedded Leptos/WASM UI<br/>(<= 1 MiB gz · WebGL2 Globe · /requests PWA)"]
+  Sub --> UI["Embedded Leptos/WASM UI<br/>(<= 2 MiB gz · WebGL2 Globe · /requests PWA)"]
 ```
 
 ---
@@ -179,7 +179,7 @@ Monarr separates compile-time Cargo features (`compiled`) from runtime activatio
 
 ### Zero-Node.js Leptos CSR WebAssembly UI (`monarr`)
 
-- **Single-binary asset bundle:** The [UI build](./scripts/build_ui_wasm.sh) packages Leptos, WebAssembly and browser bindings. `xtask bundle` checks the versioned startup assets against **1 MiB gzipped** and the on-demand Rust globe module and bindings against **64 KiB gzipped**.
+- **Single-binary asset bundle:** The [UI build](./scripts/build_ui_wasm.sh) packages Leptos, WebAssembly and browser bindings. `xtask bundle` checks the versioned startup assets against **2 MiB gzipped** and the on-demand Rust globe module and bindings against **64 KiB gzipped**.
 - **Power-console workspaces:** 7-landmark navigation (`Overview`, `Library` [incl. `Schedule`], `Requests`, `Pipeline`, `Globe`, `Ops`, `Settings`), global command palette (`Cmd/Ctrl+K`), keyboard chord navigation (`g` + view key), live qBittorrent fleet & VPN status strip, slide-over Torrent Inspector, Incognito mask (`Shift+I`), and an isolated requester PWA at `/requests`.
 
 ### Headless MCP & Compatibility APIs

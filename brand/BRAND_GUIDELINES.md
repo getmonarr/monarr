@@ -28,7 +28,7 @@ The visual brand reflects that engineering philosophy: **precision obsidian tele
 
 ## 2. Visual System & Console Architecture
 
-Monarr shares one unified design language across its embedded Web UI (`crates/monarr-ui`, Leptos CSR WASM + JS + CSS `<= 1 MiB` gzipped), transactional email templates, and public documentation site (`getmonarr.com`):
+Monarr shares one unified design language across its embedded Web UI (`crates/monarr-ui`, Leptos CSR WASM + JS + CSS `<= 2 MiB` gzipped), transactional email templates, and public documentation site (`getmonarr.com`):
 
 - **7-Landmark Control Plane + Requests PWA:** The desktop console anchors on a collapsible left landmark rail (`Overview`, `Library`, `Schedule`, `Pipeline`, `Swarm Globe`, `Operations`, `Settings`, plus integrated `Requests` / isolated `/requests` PWA and `⌘K` command palette).
 - **Theme Polarity:** Dark-first Precision Slate/Obsidian (`oklch(0.145 0.012 252)`) for low-glare NOC and homelab operation, paired with a high-contrast Light Paper (`oklch(0.968 0.005 248)`) theme.

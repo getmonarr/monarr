@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>Monarr — Single-Binary Rust *arr Stack, qBittorrent Control Plane &amp; MCP Server</title>
-  <meta name="description" content="Monarr consolidates 26 runtime *arr modules (28 compile-time Cargo flags), deep qBittorrent 4.x/5.x fleet orchestration, Usenet, cross-seeding, media serving, and a 2-phase MCP server into one static Rust binary backed by SQLite WAL and a <= 1 MiB Leptos WASM UI.">
+  <meta name="description" content="Monarr consolidates 26 runtime *arr modules (28 compile-time Cargo flags), deep qBittorrent 4.x/5.x fleet orchestration, Usenet, cross-seeding, media serving, and a 2-phase MCP server into one static Rust binary backed by SQLite WAL and a <= 2 MiB Leptos WASM UI.">
   <meta name="theme-color" content="#070a0f">
   <link rel="canonical" href="https://getmonarr.com/">
 
@@ -17,7 +17,7 @@
 
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="Monarr — Single-Binary Rust *arr Stack &amp; MCP Control Plane">
-  <meta name="twitter:description" content="Single static Rust binary (#![forbid(unsafe_code)]), zero Node.js runtime, <= 1 MiB Leptos WASM UI, SQLite WAL, and native MCP.">
+  <meta name="twitter:description" content="Single static Rust binary (#![forbid(unsafe_code)]), zero Node.js runtime, <= 2 MiB Leptos WASM UI, SQLite WAL, and native MCP.">
   <meta name="twitter:image" content="https://getmonarr.com/assets/brand/og-image.png">
 
   <link rel="icon" href="assets/brand/favicon.ico" sizes="any">
@@ -102,7 +102,7 @@
           </h1>
 
           <p class="hero-lead">
-            Monarr consolidates fragmented .NET, Python, and Node.js media daemons onto one shared SQLite WAL database and EventBus—uniting catalog automation, indexer quota lanes, deep qBittorrent 4.x/5.x fleet orchestration, cross-seeding, HnR protection, a &lt;= 1 MiB Leptos WASM console, and a 2-phase MCP server.
+            Monarr consolidates fragmented .NET, Python, and Node.js media daemons onto one shared SQLite WAL database and EventBus—uniting catalog automation, indexer quota lanes, deep qBittorrent 4.x/5.x fleet orchestration, cross-seeding, HnR protection, a &lt;= 2 MiB Leptos WASM console, and a 2-phase MCP server.
           </p>
 
           <div class="hero-quick-cmd">
@@ -138,7 +138,7 @@
               <span class="hero-metric-lbl">SQLite WAL + FULL sync</span>
             </div>
             <div class="hero-metric">
-              <span class="hero-metric-val">&lt;= 1 MiB</span>
+              <span class="hero-metric-val">&lt;= 2 MiB</span>
               <span class="hero-metric-lbl">Gzipped Leptos WASM UI</span>
             </div>
             <div class="hero-metric">
@@ -540,9 +540,9 @@
               </span>
               <span class="badge badge-accent">Zero Node.js</span>
             </div>
-            <h3 class="pillar-title">Leptos CSR WASM &lt;= 1 MiB gz</h3>
+            <h3 class="pillar-title">Leptos CSR WASM &lt;= 2 MiB gz</h3>
             <p class="pillar-body"><code>xtask bundle</code> gates the primary startup shell below <code>1,048,576 B</code> gz, the lazy WebGL2 Swarm Globe below <code>65,536 B</code> gz, and split admin WASM below <code>524,288 B</code> gz—with strict <code>style-src 'self'</code> CSP and zero inline scripts.</p>
-            <div class="pillar-proof">Gate: startup &lt;= 1 MiB gz · lazy Globe &lt;= 64 KiB gz · split admin &lt;= 512 KiB gz</div>
+            <div class="pillar-proof">Gate: startup &lt;= 2 MiB gz · lazy Globe &lt;= 64 KiB gz · split admin &lt;= 512 KiB gz</div>
           </article>
 
           <article class="pillar-card">

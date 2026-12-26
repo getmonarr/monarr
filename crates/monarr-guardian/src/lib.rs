@@ -12,7 +12,11 @@ pub mod store;
 pub mod tagging;
 mod withdrawal;
 mod withdrawal_proof;
-pub use withdrawal::{ReviewedOriginal, ReviewedRequest, StoragePolicy, STORAGE_POLICY_KEY};
+pub use monarr_clients::FleetPayloadBlocker;
+pub use withdrawal::{
+    CleanupSession, ReviewedDeleteError, ReviewedOriginal, ReviewedRequest, StoragePolicy,
+    STORAGE_POLICY_KEY,
+};
 
 pub use cleanuperr::{
     CleanuperrActionOutcome, CleanuperrExecutionSummary, CleanuperrPolicyConfig, CleanuperrRunner,

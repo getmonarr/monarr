@@ -23,7 +23,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Task {
-    /// Enforce gzip budgets of 1 MiB at startup and 64 KiB for the on-demand globe module.
+    /// Enforce gzip budgets of 2 MiB at startup and 64 KiB for the on-demand globe module.
     Bundle {
         /// Validate a staged dist before replacing the served assets.
         #[arg(long)]

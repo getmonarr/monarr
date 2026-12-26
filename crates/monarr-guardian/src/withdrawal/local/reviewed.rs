@@ -3,9 +3,10 @@
 //! are one file of a larger torrent. The review only lifts the rule against
 //! stopping an active seed. Tracker, seeder, reader and file checks all stay.
 use super::*;
-use crate::tagging;
+use crate::{tagging, ProtectedInodeContext};
 #[cfg(test)]
 use monarr_clients::QbittorrentBackend;
+use monarr_clients::{FleetPayloadBlocker, FleetPayloadSnapshot, PayloadCheckFailure};
 use monarr_core::{
     SafetyDecision, ScheduledWriteGate, TransferBackend, TransferFilePriority, TransferInfo,
 };
@@ -13,12 +14,70 @@ use monarr_db::rusqlite::{Connection, TransactionBehavior};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 mod subtitles;
 use subtitles::Subtitles;
 
 const DELETED: &str = "library.storage.reviewed.v1.";
 const RELEASED: &str = "library.storage.released.v1.";
+const PROTECTED_CONTEXT_TTL: Duration = Duration::from_secs(5);
+
+type CachedProtectedContext = (Instant, Arc<ProtectedInodeContext>);
+
+/// Reusable session caches scoped to one cleanup job so concurrent workers
+/// share a fingerprint-validated fleet snapshot and short-TTL inode context.
+#[derive(Clone, Default)]
+pub struct CleanupSession {
+    fleet: Arc<tokio::sync::Mutex<Option<FleetPayloadSnapshot>>>,
+    protected: Arc<tokio::sync::Mutex<Option<CachedProtectedContext>>>,
+}
+
+impl CleanupSession {
+    pub async fn invalidate_fleet(&self) {
+        *self.fleet.lock().await = None;
+    }
+
+    pub async fn invalidate_protected(&self) {
+        *self.protected.lock().await = None;
+    }
+
+    async fn load_protected(&self, engine: &GuardianEngine) -> Result<Arc<ProtectedInodeContext>> {
+        {
+            let guard = self.protected.lock().await;
+            if let Some((at, ref ctx)) = *guard {
+                if at.elapsed() < PROTECTED_CONTEXT_TTL {
+                    return Ok(Arc::clone(ctx));
+                }
+            }
+        }
+        let fresh = Arc::new(engine.store().load_protected_inode_context().await?);
+        *self.protected.lock().await = Some((Instant::now(), Arc::clone(&fresh)));
+        Ok(fresh)
+    }
+}
+
+/// Distinguishes fleet-wide client blockers (fail-fast) from per-file holds.
+#[derive(Debug)]
+pub enum ReviewedDeleteError {
+    FleetBlocker(Box<FleetPayloadBlocker>),
+    Held(MonarrError),
+}
+
+impl ReviewedDeleteError {
+    pub fn into_monarr_error(self) -> MonarrError {
+        match self {
+            Self::FleetBlocker(b) => MonarrError::Policy(b.message),
+            Self::Held(err) => err,
+        }
+    }
+}
+
+impl From<MonarrError> for ReviewedDeleteError {
+    fn from(err: MonarrError) -> Self {
+        Self::Held(err)
+    }
+}
 
 /// Request for mixed reviewed cleanup (off-target and same-resolution pairs).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -73,6 +132,165 @@ fn db_error(e: monarr_db::rusqlite::Error) -> MonarrError {
     MonarrError::Database(e.to_string())
 }
 
+fn diagnose_pair_hold(
+    c: &Connection,
+    old: &str,
+    new: &str,
+    same_res: bool,
+) -> Result<Option<Held>> {
+    struct Flags {
+        unmonitored: bool,
+        keep_versions: bool,
+        cross_seed_or_shared: bool,
+        active_transfer_hold: bool,
+        missing_kept_import: bool,
+        not_sonarr_or_pref: bool,
+        old_p: String,
+        new_p: String,
+        old_l: String,
+        new_l: String,
+        season: Option<i64>,
+        number: Option<i64>,
+        title: String,
+        series: String,
+    }
+    let flags: Option<Flags> = c
+        .prepare_cached(
+            "SELECT
+              (c.monitored=0 OR c.status IN ('retired','unmonitored')
+                OR coalesce(n.monitored,1)=0
+                OR (n.parent_node_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM catalog_nodes p
+                    WHERE p.id=n.parent_node_id AND p.catalog_item_id=c.id AND p.monitored=1 AND p.node_kind='season'))),
+              ((json_valid(c.metadata_json) AND json_type(c.metadata_json)='object'
+                  AND EXISTS(SELECT 1 FROM json_each(c.metadata_json)
+                    WHERE key IN ('keep_original','keep_existing','keep_versions','allow_dual_version') AND type<>'false'))
+                OR (json_valid(n.domain_meta_json) AND json_type(n.domain_meta_json)='object'
+                  AND EXISTS(SELECT 1 FROM json_each(n.domain_meta_json)
+                    WHERE key IN ('keep_original','keep_existing','keep_versions','allow_dual_version') AND type<>'false'))),
+              (EXISTS(SELECT 1 FROM crossseed_records x WHERE x.link_path=f.path
+                  OR (f.source_info_hash IS NOT NULL AND (x.source_info_hash=f.source_info_hash COLLATE NOCASE
+                      OR x.candidate_info_hash=f.source_info_hash COLLATE NOCASE)))
+                OR EXISTS(SELECT 1 FROM transfer_file_bindings tfb
+                  WHERE (tfb.media_file_id=f.id OR tfb.relative_path=f.path OR (tfb.dev=f.dev AND tfb.ino=f.ino))
+                    AND (f.source_info_hash IS NULL OR tfb.info_hash<>f.source_info_hash COLLATE NOCASE))
+                OR EXISTS(SELECT 1 FROM inode_index i
+                  WHERE i.dev=f.dev AND i.ino=f.ino AND coalesce(i.source_transfer_hash,'')<>''
+                    AND (f.source_info_hash IS NULL OR i.source_transfer_hash<>f.source_info_hash COLLATE NOCASE))),
+              (EXISTS(SELECT 1 FROM transfer_bindings b
+                  WHERE b.catalog_item_id=c.id
+                    AND b.state NOT IN ('removed','deleted','failed')
+                    AND (k.source_info_hash IS NULL OR b.info_hash<>k.source_info_hash COLLATE NOCASE)
+                    AND (f.source_info_hash IS NULL OR b.info_hash<>f.source_info_hash COLLATE NOCASE)
+                    AND (n.id IS NULL OR NOT json_valid(b.node_ids_json) OR json_array_length(b.node_ids_json)=0
+                         OR EXISTS(SELECT 1 FROM json_each(b.node_ids_json) WHERE value=n.id)))
+                OR (f.source_info_hash IS NOT NULL AND EXISTS(SELECT 1 FROM transfer_resolution_holds h
+                    WHERE (h.source='snapshot' AND h.row_key=f.source_info_hash COLLATE NOCASE)
+                       OR (h.source='slot' AND lower(h.row_key)>=lower(f.source_info_hash)||':' AND lower(h.row_key)<lower(f.source_info_hash)||';')))),
+              NOT EXISTS(SELECT 1 FROM import_effects e JOIN media_file_revisions s ON s.media_file_id=k.id
+                  WHERE e.media_file_id=k.id AND e.catalog_item_id=c.id AND e.kind=c.kind
+                    AND e.revision=s.sha256 AND e.imported_at=k.imported_at),
+              (f.id NOT LIKE 'sonarr:ef:%'
+                OR NOT EXISTS(SELECT 1 FROM kv_settings a WHERE n.id IS NOT NULL
+                    AND a.key='library.storage.episode_preference.v1.'||n.id)),
+              f.path, k.path, d.languages_json, j.languages_json,
+              n.index_number, n.secondary_index, n.title, c.title
+             FROM media_files f
+             JOIN catalog_items c ON c.id=f.catalog_item_id
+             JOIN media_files k ON k.id=?2
+             LEFT JOIN media_file_details d ON d.media_file_id=f.id
+             LEFT JOIN media_file_details j ON j.media_file_id=k.id
+             LEFT JOIN catalog_nodes n ON n.catalog_item_id=c.id AND n.id=json_extract(d.node_ids_json,'$[0]')
+             WHERE f.id=?1",
+        )
+        .and_then(|mut q| {
+            q.query_row([old, new], |r| {
+                Ok(Flags {
+                    unmonitored: r.get(0)?,
+                    keep_versions: r.get(1)?,
+                    cross_seed_or_shared: r.get(2)?,
+                    active_transfer_hold: r.get(3)?,
+                    missing_kept_import: r.get(4)?,
+                    not_sonarr_or_pref: r.get(5)?,
+                    old_p: r.get(6)?,
+                    new_p: r.get(7)?,
+                    old_l: r.get::<_, Option<String>>(8)?.unwrap_or_default(),
+                    new_l: r.get::<_, Option<String>>(9)?.unwrap_or_default(),
+                    season: r.get(10)?,
+                    number: r.get(11)?,
+                    title: r.get::<_, Option<String>>(12)?.unwrap_or_default(),
+                    series: r.get(13)?,
+                })
+            })
+            .optional()
+        })
+        .map_err(db_error)?;
+    let Some(f) = flags else {
+        return Ok(None);
+    };
+    if f.unmonitored {
+        return Ok(Some("Show, season, or episode is unmonitored.".into()));
+    }
+    if f.keep_versions {
+        return Ok(Some(
+            "Show or episode is marked to keep multiple versions.".into(),
+        ));
+    }
+    if f.cross_seed_or_shared {
+        return Ok(Some(
+            "File is linked to a cross-seed or another tracked transfer.".into(),
+        ));
+    }
+    if f.active_transfer_hold {
+        return Ok(Some(
+            "An active download or transfer hold exists for this episode.".into(),
+        ));
+    }
+    if let (Some(season), Some(number)) = (f.season, f.number) {
+        let ep = episode::Episode {
+            series: f.series,
+            season,
+            number,
+            title: f.title,
+        };
+        if !ep.can_retire(Path::new(&f.old_p), Path::new(&f.new_p)) {
+            return Ok(Some(
+                "Episode labels in the filenames do not match clearly.".into(),
+            ));
+        }
+        match (languages(&f.old_l), languages(&f.new_l)) {
+            (None, _) | (_, None) => {
+                return Ok(Some(
+                    "Missing audio language details for one of the copies.".into(),
+                ));
+            }
+            (Some(old_set), Some(new_set)) if !same_res && old_set != new_set => {
+                return Ok(Some(
+                    "The two copies have different audio languages.".into(),
+                ));
+            }
+            (Some(old_set), Some(new_set)) if same_res && !old_set.is_subset(&new_set) => {
+                return Ok(Some(
+                    "The smaller copy lacks one of its audio languages.".into(),
+                ));
+            }
+            _ => {}
+        }
+    }
+    if !same_res {
+        if f.missing_kept_import {
+            return Ok(Some(
+                "The kept copy does not have a verified import record yet.".into(),
+            ));
+        }
+        if f.not_sonarr_or_pref {
+            return Ok(Some(
+                "This original was not imported by Sonarr or is missing its episode preference receipt.".into(),
+            ));
+        }
+    }
+    Ok(None)
+}
+
 // The pair query is one strict yes or no. Name the causes a person can act on.
 fn hold_reason(c: &Connection, old: &str, new: &str) -> Result<Held> {
     let [unhashed, recovery, busy]: [bool; 3] = c
@@ -93,17 +311,26 @@ fn hold_reason(c: &Connection, old: &str, new: &str) -> Result<Held> {
     if busy {
         return Ok("Work is still queued for this title.".into());
     }
-    Ok(match unmatched_videos(c, old, new)?.as_slice() {
-        [] => "Monarr can’t confirm its import record, episode match or languages.".into(),
+    match unmatched_videos(c, old, new)?.as_slice() {
+        [] => {}
         [name] => {
-            format!("This video has no episode in Monarr and could be the same one: {name}").into()
+            return Ok(format!(
+                "This video has no episode in Monarr and could be the same one: {name}"
+            )
+            .into());
         }
-        [name, rest @ ..] => format!(
-            "These videos have no episode in Monarr and could be the same one: {name} and {} more",
-            rest.len()
-        )
-        .into(),
-    })
+        [name, rest @ ..] => {
+            return Ok(format!(
+                "These videos have no episode in Monarr and could be the same one: {name} and {} more",
+                rest.len()
+            )
+            .into());
+        }
+    }
+    if let Some(specific) = diagnose_pair_hold(c, old, new, false)? {
+        return Ok(specific);
+    }
+    Ok("Monarr can’t confirm its import record, episode match or languages.".into())
 }
 
 fn hold_reason_same_resolution(c: &Connection, old: &str, new: &str) -> Result<Held> {
@@ -154,85 +381,25 @@ fn hold_reason_same_resolution(c: &Connection, old: &str, new: &str) -> Result<H
     if same_torrent {
         return Ok("Both copies belong to the same torrent.".into());
     }
-    if let Some(reason) = unmatched_videos(c, old, new)?.first() {
-        let count = unmatched_videos(c, old, new)?.len();
-        return Ok(if count == 1 {
-            format!("This video has no episode in Monarr and could be the same one: {reason}")
-                .into()
-        } else {
-            format!(
-                "These videos have no episode in Monarr and could be the same one: {reason} and {} more",
-                count - 1
+    let unmatched = unmatched_videos(c, old, new)?;
+    match unmatched.as_slice() {
+        [] => {}
+        [name] => {
+            return Ok(format!(
+                "This video has no episode in Monarr and could be the same one: {name}"
             )
-            .into()
-        });
-    }
-    struct HoldMeta {
-        old_p: String,
-        new_p: String,
-        old_l: String,
-        new_l: String,
-        season: Option<i64>,
-        number: Option<i64>,
-        title: String,
-        series: String,
-    }
-    let meta: Option<HoldMeta> = c
-        .prepare_cached(
-            "SELECT f.path,k.path,d.languages_json,j.languages_json,n.index_number,n.secondary_index,n.title,c.title
-             FROM media_files f
-             JOIN catalog_items c ON c.id=f.catalog_item_id
-             JOIN media_files k ON k.id=?2
-             LEFT JOIN media_file_details d ON d.media_file_id=f.id
-             LEFT JOIN media_file_details j ON j.media_file_id=k.id
-             LEFT JOIN catalog_nodes n ON n.catalog_item_id=c.id AND n.id=json_extract(d.node_ids_json,'$[0]')
-             WHERE f.id=?1",
-        )
-        .and_then(|mut q| {
-            q.query_row([old, new], |r| {
-                Ok(HoldMeta {
-                    old_p: r.get(0)?,
-                    new_p: r.get(1)?,
-                    old_l: r.get::<_, Option<String>>(2)?.unwrap_or_default(),
-                    new_l: r.get::<_, Option<String>>(3)?.unwrap_or_default(),
-                    season: r.get(4)?,
-                    number: r.get(5)?,
-                    title: r.get::<_, Option<String>>(6)?.unwrap_or_default(),
-                    series: r.get(7)?,
-                })
-            })
-            .optional()
-        })
-        .map_err(db_error)?;
-    if let Some(HoldMeta {
-        old_p,
-        new_p,
-        old_l,
-        new_l,
-        season: Some(season),
-        number: Some(number),
-        title,
-        series,
-    }) = meta
-    {
-        let ep = episode::Episode {
-            series,
-            season,
-            number,
-            title,
-        };
-        if !ep.can_retire(Path::new(&old_p), Path::new(&new_p)) {
-            return Ok("Episode labels in the filenames do not match clearly.".into());
+            .into());
         }
-        match (languages(&old_l), languages(&new_l)) {
-            (None, _) | (_, None) => {
-                return Ok("Missing audio language details for one of the copies.".into());
-            }
-            (Some(old_set), Some(new_set)) if !old_set.is_subset(&new_set) => {
-                return Ok("The smaller copy lacks one of its audio languages.".into());
-            }
-            _ => {}
+        [name, rest @ ..] => {
+            return Ok(format!(
+                "These videos have no episode in Monarr and could be the same one: {name} and {} more",
+                rest.len()
+            )
+            .into());
         }
+    }
+    if let Some(specific) = diagnose_pair_hold(c, old, new, true)? {
+        return Ok(specific);
     }
     Ok(
         "Monarr can’t confirm this same-resolution pair, its transfer holds, or its file safety."
@@ -710,6 +877,12 @@ impl GuardianEngine {
             .await
     }
 
+    /// Preflights the download-client fleet for any issue that would block every
+    /// cleanup deletion (missing file on disk, unreadable path, empty file list).
+    pub async fn preflight_cleanup_fleet(&self) -> Result<Option<FleetPayloadBlocker>> {
+        self.transfers.preflight_fleet_payloads().await
+    }
+
     /// Same as `delete_reviewed`, supporting same-resolution TV duplicate pairs
     /// (`same_resolution = true`) with atomic `episode_file_id` repointing.
     pub async fn delete_reviewed_mixed(
@@ -721,7 +894,39 @@ impl GuardianEngine {
         expected: &str,
         same_resolution: bool,
     ) -> Result<u64> {
-        let _lock = self.audit_lock.lock().await;
+        let session = CleanupSession::default();
+        self.delete_reviewed_mixed_with_session(
+            &session,
+            policy,
+            old,
+            new,
+            bin,
+            expected,
+            same_resolution,
+        )
+        .await
+        .map_err(ReviewedDeleteError::into_monarr_error)
+    }
+
+    /// Two-phase reviewed deletion optimized for batch runs:
+    /// - Phase 1 (lock-free, concurrent across workers): verifies metadata,
+    ///   original/kept revisions, live ffprobe streams, subtitles, and ONE
+    ///   batched fleet payload snapshot check (video + all subtitles).
+    /// - Phase 2 (brief `audit_lock` commit): acquires write/file locks,
+    ///   rechecks authority/playback/protected-inodes/snapshot, enters SQLite
+    ///   `IMMEDIATE` tx, rechecks `ra.check_current`/`rb.check_current`, and purges.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn delete_reviewed_mixed_with_session(
+        &self,
+        session: &CleanupSession,
+        policy: &StoragePolicy,
+        old: &str,
+        new: &str,
+        bin: &Path,
+        expected: &str,
+        same_resolution: bool,
+    ) -> std::result::Result<u64, ReviewedDeleteError> {
+        // ---- Phase 1: lock-free concurrent verification ----
         let gate = self.scheduled_write_gate().ok_or_else(held)?;
         let idle = || self.playback_hold().is_some_and(|playing| !playing());
         let Verified {
@@ -746,22 +951,18 @@ impl GuardianEngine {
                     .ok_or("The file or its copy changed after the review.".into())
             })
             .map_err(|reason| MonarrError::Policy(reason.into()))?;
-        let _permit =
-            ScheduledWritePermit::acquire(Some(gate.as_ref()), "library_storage", Some(p.kind))
-                .await?;
-        self.check_recycle_authority(&gate, p.kind, policy).await?;
         let identity = &files[0];
         if !idle() || (identity.nlink == 2) != released.is_some() {
-            return Err(held());
+            return Err(held().into());
         }
         let (Some(a), Some(b)) = (
             self.db.get_media_file(old).await?,
             self.db.get_media_file(new).await?,
         ) else {
-            return Err(held());
+            return Err(held().into());
         };
         if a.path != p.original || b.path != p.kept {
-            return Err(held());
+            return Err(held().into());
         }
         StorageEngine::new(self.db.clone())
             .ensure_public_paths(
@@ -771,6 +972,80 @@ impl GuardianEngine {
                     .collect::<Vec<_>>(),
             )
             .await?;
+
+        let (pair_sub, subs_clone) = (p.clone(), subtitles.clone());
+        let streams_fut = async {
+            if verified_same_res {
+                same_resolution_streams_match(
+                    bin,
+                    &a.path,
+                    &b.path,
+                    p.dimensions[0],
+                    &p.languages.0,
+                    &p.languages.1,
+                )
+                .await
+            } else {
+                streams_match(bin, &a.path, &b.path, policy.target_resolution).await
+            }
+        };
+        let (ra_res, rb_res, streams_ok, sub_read) = tokio::join!(
+            self.db.verify_original_for_deletion(&a, &p.original_digest),
+            self.db.verify_kept_file_revision(&b, &p.kept_sha256),
+            streams_fut,
+            tokio::task::spawn_blocking(move || subs_clone.inspect(&pair_sub, true)),
+        );
+        let ra = ra_res?;
+        let rb = rb_res?;
+        if ra.sha256() != p.original_digest || rb.sha256() != p.kept_sha256 {
+            return Err(MonarrError::Policy(
+                "The file contents no longer match their recorded checksums.".into(),
+            )
+            .into());
+        }
+        if !streams_ok {
+            return Err(MonarrError::Policy(
+                if verified_same_res {
+                    "The two files no longer match resolution, duration, or audio languages."
+                } else {
+                    "The two files no longer have the same length or expected resolution."
+                }
+                .into(),
+            )
+            .into());
+        }
+        let read = sub_read.map_err(|e| MonarrError::Internal(e.to_string()))?;
+        if read.as_ref() != Ok(&subtitle_files) {
+            return Err(
+                MonarrError::Policy("Its subtitles changed after the review.".into()).into(),
+            );
+        }
+
+        let mut targets = Vec::with_capacity(1 + subtitles.own.len());
+        targets.push((identity.clone(), a.path.clone(), a.path.clone()));
+        for (s, id) in subtitles.own.iter().zip(&subtitle_files) {
+            targets.push((id.clone(), s.path.clone(), s.path.clone()));
+        }
+        let released_hash = released.as_ref().map(|r| r.info_hash.as_str());
+        let map_payload_err = |err: PayloadCheckFailure| match err {
+            PayloadCheckFailure::FleetBlocker(b) => ReviewedDeleteError::FleetBlocker(b),
+            other => ReviewedDeleteError::Held(other.into_monarr_error()),
+        };
+        self.transfers
+            .verify_batch_payloads_with_snapshot(&session.fleet, released_hash, &targets)
+            .await
+            .map_err(map_payload_err)?;
+
+        // ---- Phase 2: brief atomic commit under audit_lock ----
+        let _lock = self.audit_lock.lock().await;
+        let _permit =
+            ScheduledWritePermit::acquire(Some(gate.as_ref()), "library_storage", Some(p.kind))
+                .await?;
+        let _commit = self.lock_storage_policy().await;
+        self.check_recycle_authority(&gate, p.kind, policy).await?;
+        if !idle() || self.transfers.bt_backends().await.is_empty() {
+            return Err(held().into());
+        }
         // An opaque name for the single-link purge to prove unused. This path
         // never moves a file into recovery.
         let recovery = a
@@ -789,46 +1064,7 @@ impl GuardianEngine {
             .zip(&subtitle_files)
             .map(|(s, id)| StorageEngine::lock_recycle_pair(&s.path, &recovery, id))
             .collect::<Result<Vec<_>>>()?;
-        let ra = self.db.capture_file_revision(&a).await?;
-        let rb = self.db.capture_file_revision(&b).await?;
-        if ra.sha256() != p.original_digest || rb.sha256() != p.kept_sha256 {
-            return Err(MonarrError::Policy(
-                "The file contents no longer match their recorded checksums.".into(),
-            ));
-        }
-        let streams_ok = if verified_same_res {
-            same_resolution_streams_match(
-                bin,
-                &a.path,
-                &b.path,
-                p.dimensions[0],
-                &p.languages.0,
-                &p.languages.1,
-            )
-            .await
-        } else {
-            streams_match(bin, &a.path, &b.path, policy.target_resolution).await
-        };
-        if !streams_ok {
-            return Err(MonarrError::Policy(
-                if verified_same_res {
-                    "The two files no longer match resolution, duration, or audio languages."
-                } else {
-                    "The two files no longer have the same length or expected resolution."
-                }
-                .into(),
-            ));
-        }
-        let (pair, subs) = (p.clone(), subtitles.clone());
-        let read = tokio::task::spawn_blocking(move || subs.inspect(&pair, true))
-            .await
-            .map_err(|e| MonarrError::Internal(e.to_string()))?;
-        if read.as_ref() != Ok(&subtitle_files) {
-            return Err(MonarrError::Policy(
-                "Its subtitles changed after the review.".into(),
-            ));
-        }
-        let ctx = self.store().load_protected_inode_context().await?;
+        let ctx = session.load_protected(self).await?;
         if ctx.crossseed_paths.contains(&a.path)
             || subtitles.own.iter().any(|s| {
                 ctx.crossseed_paths.contains(&s.path) || ctx.library_paths.contains(&s.path)
@@ -841,32 +1077,7 @@ impl GuardianEngine {
                     || ctx.crossseed_hashes.contains(&r.info_hash)
             })
         {
-            return Err(held());
-        }
-        let absent = || async {
-            match &released {
-                Some(r) => {
-                    self.transfers
-                        .verify_released_payload(&r.info_hash, identity, &a.path)
-                        .await
-                }
-                None => {
-                    self.transfers
-                        .verify_unseeded_payload_at(identity, &a.path)
-                        .await
-                }
-            }
-        };
-        absent().await?;
-        for (s, id) in subtitles.own.iter().zip(&subtitle_files) {
-            self.transfers
-                .verify_unseeded_payload_at(id, &s.path)
-                .await?;
-        }
-        let _commit = self.lock_storage_policy().await;
-        self.check_recycle_authority(&gate, p.kind, policy).await?;
-        if !idle() || self.transfers.bt_backends().await.is_empty() {
-            return Err(held());
+            return Err(held().into());
         }
         let key = format!("{DELETED}{old}");
         let mut receipt = accounting::annotate(json!({
@@ -880,7 +1091,10 @@ impl GuardianEngine {
         // The intent is on disk before the first unlink. An interrupted attempt
         // stays pending and is never counted as freed space.
         self.db.set_kv(&key, &receipt).await?;
-        absent().await?;
+        self.transfers
+            .verify_batch_payloads_with_snapshot(&session.fleet, released_hash, &targets)
+            .await
+            .map_err(map_payload_err)?;
         receipt["state"] = json!("deleted");
         receipt["freed_bytes"] = json!(identity.size_bytes);
         let receipt = accounting::annotate(receipt);
@@ -998,6 +1212,7 @@ impl GuardianEngine {
                 tx.commit().map_err(db_error)
             })
             .await?;
+        session.invalidate_protected().await;
         Ok(bytes)
     }
 }

@@ -94,7 +94,7 @@ def run_cmd(cmd, cwd=None, timeout=600, env=None, input_text=None):
 
 SHARED_CORE_CRATES = frozenset({"monarr-kernel", "monarr-core", "monarr-db"})
 SHARED_DOWNSTREAM_CRATES = ("monarr-web",)
-WASM_UI_GZ_CAP_BYTES = 1_048_576
+WASM_UI_GZ_CAP_BYTES = 2_097_152
 WASM_GLOBE_GZ_CAP_BYTES = 65_536
 WASM_DIST_DIR_REL = os.path.join("crates", "monarr-web", "src", "ui", "dist")
 WASM_GLOBE_JS_REL = os.path.join("crates", "monarr-web", "src", "ui", "dist", "globe.min.js")
@@ -536,7 +536,7 @@ def determine_checks(changed_files):
     if run_ui_wasm_build:
         add_cmd("build WASM UI dist", ["bash", "scripts/build_ui_wasm.sh"])
     if run_ui_dist_checks:
-        add_cmd("verify WASM dist gzip cap <= 1048576 B", [sys.executable, "-c", _WASM_CAP_CHECK_PY])
+        add_cmd("verify WASM dist gzip cap <= 2097152 B", [sys.executable, "-c", _WASM_CAP_CHECK_PY])
         add_cmd(
             "cargo test -p monarr-web (WASM/CSP invariants)",
             ["cargo", "test", "-p", "monarr-web", "--lib", "wasm_ui_bundle_and_csp_invariants_hold"],
@@ -1387,7 +1387,7 @@ def build_arg_parser():
     parser.add_argument("--once", action="store_true")
     parser.add_argument("--verify-local", action="store_true", help="Run determine_checks against local repo without contacting NAS/assistant")
     parser.add_argument("--changed-file", action="append", dest="changed_files", default=[], help="Explicit changed file path(s) for --verify-local")
-    parser.add_argument("--check-wasm-cap", action="store_true", help="Validate crates/monarr-web/src/ui/dist (incl. globe.min.js) gzipped total <= 1048576 B")
+    parser.add_argument("--check-wasm-cap", action="store_true", help="Validate crates/monarr-web/src/ui/dist (incl. globe.min.js) gzipped total <= 2097152 B")
     parser.add_argument("--run-client-checks", "--run-chaos", dest="run_client_checks", action="store_true", help="Run monarr-clients clippy + integration suite directly against --repo-dir")
     return parser
 

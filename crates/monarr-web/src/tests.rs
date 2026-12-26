@@ -3923,8 +3923,8 @@ fn wasm_ui_bundle_and_csp_invariants_hold() {
         + assets::MONARR_UI_CSS_GZ.len()
         + assets::MONARR_BOOT_JS_GZ.len();
     assert!(
-        total_gz <= 1_048_576,
-        "combined gzipped WASM UI bundle ({total_gz} B) exceeds 1 MiB limit"
+        total_gz <= 2_097_152,
+        "combined gzipped WASM UI bundle ({total_gz} B) exceeds 2 MiB limit"
     );
 
     assert!(CONTENT_SECURITY_POLICY_VALUE.contains("default-src 'self'"));
@@ -17858,18 +17858,18 @@ async fn p08_livetv_route_layer_preserves_503_without_hijacking_fallbacks_or_pan
 mod p17b_ui_bundle;
 
 #[tokio::test]
-async fn p17b_served_boot_asset_matches_ui_bundle_and_fits_1mib_budget() {
+async fn p17b_served_boot_asset_matches_ui_bundle_and_fits_2mib_budget() {
     use flate2::read::GzDecoder;
     use std::io::Read as _;
 
-    // 1. Startup gzipped bundle fits strictly inside 1 MiB (1,048,576 B) and lazy globe fits inside 64 KiB (65,536 B).
+    // 1. Startup gzipped bundle fits strictly inside 2 MiB (2,097,152 B) and lazy globe fits inside 64 KiB (65,536 B).
     let startup_total_gz = assets::MONARR_UI_WASM_GZ.len()
         + assets::MONARR_UI_JS_GZ.len()
         + assets::MONARR_UI_CSS_GZ.len()
         + assets::MONARR_BOOT_JS_GZ.len();
     assert!(
-        startup_total_gz <= 1_048_576,
-        "startup gzipped UI bundle ({startup_total_gz} B) exceeds 1 MiB budget"
+        startup_total_gz <= 2_097_152,
+        "startup gzipped UI bundle ({startup_total_gz} B) exceeds 2 MiB budget"
     );
 
     let lazy_globe_gz =

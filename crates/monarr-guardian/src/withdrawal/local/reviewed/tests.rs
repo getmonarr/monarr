@@ -1474,3 +1474,168 @@ async fn same_resolution_cleanup_keeps_smaller_repoints_episode_and_fails_closed
     f.server.abort();
     Ok(())
 }
+
+#[tokio::test]
+async fn cleanup_session_deletes_concurrently_propagates_fleet_blocker_and_explains_holds(
+) -> Result<()> {
+    let f = Fixture::new().await?;
+    f.client.present.store(false, Ordering::SeqCst);
+
+    // Add a second standalone episode (ep5) sharing no torrent.
+    let old5 = f.lib.base.join("library/Example.S01E05.Title 5.1080p.mkv");
+    let kept5 = f.lib.base.join("library/Example.S01E05.Title 5.720p.mkv");
+    fs::write(&old5, b"original 5")?;
+    fs::write(&kept5, b"copy 5")?;
+    for (id, path, label) in [("sonarr:ef:5", &old5, "1080p"), ("new5", &kept5, "720p")] {
+        let st = StorageEngine::inspect_file(path)?;
+        let entry = monarr_db::MediaFileEntry {
+            id: id.into(),
+            catalog_item_id: "series".into(),
+            quality_label: label.into(),
+            imported_at: Utc::now(),
+            score: 0,
+            path: path.clone(),
+            size_bytes: st.size_bytes,
+            dev: st.dev,
+            ino: st.ino,
+            source_info_hash: None,
+        };
+        f.db.insert_media_file(&entry).await?;
+    }
+    f.db.with_conn(|c| {
+        c.execute(
+            "INSERT INTO catalog_nodes(id,catalog_item_id,node_kind,index_number,secondary_index,
+                title,status,domain_meta_json,created_at,updated_at)
+             VALUES('ep5','series','episode',1,5,'Title 5','available',json_object('episode_file_id','sonarr:ef:5'),'1','1')",
+            [],
+        )
+        .unwrap();
+        for id in ["sonarr:ef:5", "new5"] {
+            c.execute(
+                "INSERT INTO media_file_details(media_file_id,node_ids_json,languages_json,updated_at)
+                 VALUES(?1,json_array('ep5'),json_array('English'),'1')",
+                [id],
+            )
+            .unwrap();
+        }
+        Ok(())
+    })
+    .await?;
+    assert!(
+        f.g.prefer_episode_replacement(
+            &f.policy,
+            "ep5",
+            "sonarr:ef:5",
+            "new5",
+            &f.lib.probe,
+            Arc::new(|| false),
+        )
+        .await?
+    );
+    f.db.with_conn(|c| {
+        c.execute_batch(
+            "INSERT INTO import_effects(media_file_id,catalog_item_id,kind,revision,imported_at,state)
+             SELECT m.id,m.catalog_item_id,'tv',r.sha256,m.imported_at,'done' FROM media_files m
+             JOIN media_file_revisions r ON r.media_file_id=m.id WHERE m.id='new5'
+             ON CONFLICT DO NOTHING;",
+        )
+        .unwrap();
+        Ok(())
+    })
+    .await?;
+
+    // Review both standalone episodes (4 and 5) and delete concurrently via CleanupSession.
+    let reviews =
+        f.g.reviewed_originals(vec![
+            ("sonarr:ef:4".into(), "new4".into()),
+            ("sonarr:ef:5".into(), "new5".into()),
+        ])
+        .await?;
+    let fp4 = reviews[0].as_ref().unwrap().fingerprint.clone();
+    let fp5 = reviews[1].as_ref().unwrap().fingerprint.clone();
+    let session = CleanupSession::default();
+    let (r4, r5) = tokio::join!(
+        f.g.delete_reviewed_mixed_with_session(
+            &session,
+            &f.policy,
+            "sonarr:ef:4",
+            "new4",
+            &f.lib.probe,
+            &fp4,
+            false
+        ),
+        f.g.delete_reviewed_mixed_with_session(
+            &session,
+            &f.policy,
+            "sonarr:ef:5",
+            "new5",
+            &f.lib.probe,
+            &fp5,
+            false
+        ),
+    );
+    assert_eq!(r4.unwrap(), 10);
+    assert_eq!(r5.unwrap(), 10);
+    assert!(!f.lib.old(4).exists() && !old5.exists());
+
+    // Specific hold diagnostics: unmonitored show and dual-version keep metadata.
+    f.db.with_conn(|c| {
+        c.execute("UPDATE catalog_items SET monitored=0 WHERE id='series'", [])
+            .unwrap();
+        let reason = hold_reason(c, "sonarr:ef:1", "new1")?;
+        assert!(reason.contains("unmonitored"), "unexpected reason: {reason}");
+        c.execute(
+            "UPDATE catalog_items SET monitored=1, metadata_json='{\"allow_dual_version\":true}' WHERE id='series'",
+            [],
+        )
+        .unwrap();
+        let reason2 = hold_reason(c, "sonarr:ef:1", "new1")?;
+        assert!(
+            reason2.contains("multiple versions"),
+            "unexpected reason: {reason2}"
+        );
+        Ok(())
+    })
+    .await?;
+
+    // FleetBlocker propagates distinctly when a completed torrent file disappears.
+    f.db.with_conn(|c| {
+        c.execute(
+            "UPDATE catalog_items SET monitored=1, metadata_json='{}' WHERE id='series'",
+            [],
+        )
+        .unwrap();
+        Ok(())
+    })
+    .await?;
+    // Unlink ep1's download name so ep1 is standalone (nlink == 1) and reaches
+    // fleet payload verification, where missing download(2) must raise FleetBlocker.
+    fs::remove_file(f.lib.download(1))?;
+    let rev1 = f.review(1).await?.unwrap();
+    f.client.present.store(true, Ordering::SeqCst);
+    fs::remove_file(f.lib.download(2))?;
+    let blocker =
+        f.g.preflight_cleanup_fleet()
+            .await?
+            .expect("missing torrent file must produce FleetBlocker");
+    assert_eq!(blocker.code, "missing_file");
+    assert_eq!(blocker.torrent_name, "Pack");
+    let err =
+        f.g.delete_reviewed_mixed_with_session(
+            &CleanupSession::default(),
+            &f.policy,
+            "sonarr:ef:1",
+            "new1",
+            &f.lib.probe,
+            &rev1.fingerprint,
+            false,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, ReviewedDeleteError::FleetBlocker(ref b) if b.torrent_name == "Pack"),
+        "expected FleetBlocker, got {err:?}"
+    );
+    f.server.abort();
+    Ok(())
+}

@@ -10,7 +10,7 @@ This directory contains canonical production build & CI release-gate assets, cod
 
 | Script | Purpose & Invoker |
 | --- | --- |
-| `build_ui_wasm.sh` | Compiles `crates/monarr-ui` (`monarr-ui` + `monarr-globe`) for `wasm32-unknown-unknown`, runs `wasm-bindgen`, optimizes & splits on-demand admin/globe WASM modules via `wasm-opt -Oz` + `wasm-split` (`monarr_admin.wasm`), validates syntax/instantiation via `node`, and enforces wire budgets via `cargo run --locked -p xtask -- bundle` (`<= 1 MiB` startup shell, `<= 64 KiB` lazy Globe, `<= 512 KiB` split admin WASM, `<= 64 KiB` on-demand JS; supports `--skip-xtask-bundle` inside Docker `ui-builder` where `builder` runs `xtask bundle`). |
+| `build_ui_wasm.sh` | Compiles `crates/monarr-ui` (`monarr-ui` + `monarr-globe`) for `wasm32-unknown-unknown`, runs `wasm-bindgen`, optimizes & splits on-demand admin/globe WASM modules via `wasm-opt -Oz` + `wasm-split` (`monarr_admin.wasm`), validates syntax/instantiation via `node`, and enforces wire budgets via `cargo run --locked -p xtask -- bundle` (`<= 2 MiB` startup shell, `<= 64 KiB` lazy Globe, `<= 512 KiB` split admin WASM, `<= 64 KiB` on-demand JS; supports `--skip-xtask-bundle` inside Docker `ui-builder` where `builder` runs `xtask bundle`). |
 | `monarr_css.rs`, `monarr_js.rs`, `monarr_wasm.rs` | Pure-Rust CSS/JS minification, `wasm-split` closure dependency analysis, and WASM post-processing helpers compiled during `build_ui_wasm.sh` (zero Node.js build dependency). |
 | `build_fiber_atlas.py` | Cleanroom offline generator for `crates/monarr-web/src/ui/{world_fiber,world_land,world_borders}.bin` from Natural Earth (`CC0-1.0`) and analytic great-circle submarine cable geometry (see [`THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md)). |
 

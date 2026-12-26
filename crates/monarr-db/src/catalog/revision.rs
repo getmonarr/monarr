@@ -319,6 +319,56 @@ fn precise_identity(meta: &Metadata) -> bool {
     }
 }
 
+const ORIGINAL_CTIME_SETTLE_SECS: i64 = 5;
+
+fn ctime_is_settled(meta: &Metadata, now_secs: i64, min_age_secs: i64) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        precise_identity(meta) && now_secs.saturating_sub(meta.ctime()) >= min_age_secs
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (meta, now_secs, min_age_secs);
+        false
+    }
+}
+
+fn ctime_settled(meta: &Metadata, min_age_secs: i64) -> bool {
+    ctime_is_settled(meta, chrono::Utc::now().timestamp(), min_age_secs)
+}
+
+fn original_stat_matches_baseline(
+    file: &MediaFileEntry,
+    baseline: &Revision,
+    min_ctime_age_secs: i64,
+) -> bool {
+    if baseline.digest.len() != 32 {
+        return false;
+    }
+    let Ok(meta) = file.path.symlink_metadata() else {
+        return false;
+    };
+    if !meta.is_file() || !matches_entry(&meta, file) || !ctime_settled(&meta, min_ctime_age_secs) {
+        return false;
+    }
+    let token = stamp(&meta);
+    if token != baseline.token {
+        return false;
+    }
+    let Some(handle) = open_regular(file) else {
+        return false;
+    };
+    let (Ok(named), Ok(opened)) = (file.path.symlink_metadata(), handle.metadata()) else {
+        return false;
+    };
+    matches_entry(&named, file)
+        && matches_entry(&opened, file)
+        && stamp(&named) == token
+        && stamp(&opened) == token
+        && ctime_settled(&opened, min_ctime_age_secs)
+}
+
 #[derive(Clone, Copy)]
 enum Check<'a> {
     // Explicit integrity checks and general descriptor opens always read all bytes.
@@ -587,6 +637,105 @@ impl Database {
             Some(self.actor.recent_revisions.clone()),
         )
         .await
+    }
+
+    async fn load_file_baseline(&self, file_id: &str) -> Result<Option<Revision>> {
+        let id = file_id.to_owned();
+        self.with_conn_background(move |conn| {
+            conn.query_row(
+                "SELECT sha256, stat_token FROM media_file_revisions WHERE media_file_id=?1",
+                params![id],
+                |r| {
+                    Ok(Revision {
+                        digest: r.get(0)?,
+                        token: r.get(1)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(db_error)
+        })
+        .await
+    }
+
+    /// Verify a kept replacement copy against its recorded baseline SHA-256.
+    /// Reuses an active, clean in-process kernel watch (`Recent`) with zero byte
+    /// reads, and otherwise hashes the full file through `ByteVerificationAdmission`.
+    pub async fn verify_kept_file_revision(
+        &self,
+        file: &MediaFileEntry,
+        expected_sha256: &str,
+    ) -> Result<Revision> {
+        let Some(baseline) = self.load_file_baseline(&file.id).await? else {
+            return Err(MonarrError::Policy(
+                "The kept copy has no matching recorded checksum.".into(),
+            ));
+        };
+        if baseline.digest.len() != 32 || !baseline.sha256().eq_ignore_ascii_case(expected_sha256) {
+            return Err(MonarrError::Policy(
+                "The kept copy has no matching recorded checksum.".into(),
+            ));
+        }
+        let file = file.clone();
+        let expected = expected_sha256.to_owned();
+        let recent = self.actor.recent_revisions.clone();
+        let obs =
+            run_byte_verify_blocking(self.byte_verify_admission_arc(), true, move |cancelled| {
+                observe_cancellable(&file, cancelled, Check::Verified(&baseline), Some(&recent))
+            })
+            .await?;
+        match obs {
+            Some(Observation::Present(revision, _))
+                if revision.sha256().eq_ignore_ascii_case(&expected) =>
+            {
+                Ok(revision)
+            }
+            Some(Observation::Present(_, _)) => Err(MonarrError::Policy(
+                "The kept copy contents no longer match its recorded checksum.".into(),
+            )),
+            _ => Err(MonarrError::Policy(
+                "The kept copy could not be verified on disk.".into(),
+            )),
+        }
+    }
+
+    /// Verify an original file scheduled for deletion. When the live `O_NOFOLLOW`
+    /// descriptor matches the recorded 32-byte baseline's exact `stat_token` and
+    /// `ctime` has settled at least 5 seconds in the past, skip full re-hashing
+    /// (zero byte reads, zero `byte_verify` permits). Otherwise fall back to full
+    /// SHA-256 verification via `verify_kept_file_revision`.
+    pub async fn verify_original_for_deletion(
+        &self,
+        file: &MediaFileEntry,
+        expected_sha256: &str,
+    ) -> Result<Revision> {
+        let Some(baseline) = self.load_file_baseline(&file.id).await? else {
+            return Err(MonarrError::Policy(
+                "The original file has no matching recorded checksum.".into(),
+            ));
+        };
+        if baseline.digest.len() != 32 || !baseline.sha256().eq_ignore_ascii_case(expected_sha256) {
+            return Err(MonarrError::Policy(
+                "The original file has no matching recorded checksum.".into(),
+            ));
+        }
+        let file_check = file.clone();
+        let baseline_check = baseline.clone();
+        let settled_match = tokio::task::spawn_blocking(move || {
+            original_stat_matches_baseline(&file_check, &baseline_check, ORIGINAL_CTIME_SETTLE_SECS)
+        })
+        .await
+        .map_err(|e| MonarrError::Internal(e.to_string()))?;
+        if settled_match {
+            return Ok(baseline);
+        }
+        self.verify_kept_file_revision(file, expected_sha256)
+            .await
+            .map_err(|_| {
+                MonarrError::Policy(
+                    "The original file contents no longer match its recorded checksum.".into(),
+                )
+            })
     }
 
     /// Verify only the proposed episode pair. Unlike opening a managed file,
@@ -2461,6 +2610,110 @@ mod tests {
             assert_eq!(test_hooks::measure(&many[0].path), 4096);
         }
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn fast_cleanup_revision_checks_reuse_recent_and_enforce_ctime_settle() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = Database::open_in_memory()?;
+        let now = Utc::now();
+        let item = CatalogItem {
+            id: "rev-fast-item".into(),
+            kind: MediaKind::Tv,
+            title: "Fast Rev".into(),
+            year: None,
+            external_id: None,
+            monitored: true,
+            quality_profile: "default".into(),
+            root_path: dir.path().to_owned(),
+            status: "available".into(),
+            metadata_json: serde_json::json!({}),
+            created_at: now,
+            updated_at: now,
+        };
+        let kept_path = dir.path().join("kept.mkv");
+        let orig_path = dir.path().join("orig.mkv");
+        fs::write(&kept_path, b"kept-video-bytes")?;
+        fs::write(&orig_path, b"orig-video-bytes")?;
+        let kept =
+            MediaFileEntry::discovered(&item.id, kept_path.clone(), &fs::metadata(&kept_path)?);
+        let orig =
+            MediaFileEntry::discovered(&item.id, orig_path.clone(), &fs::metadata(&orig_path)?);
+        db.register_discovered_media(&[item], vec![kept.clone(), orig.clone()])
+            .await?;
+        let kept_sha = db.capture_file_revision(&kept).await?.sha256();
+        let orig_base = db.capture_file_revision(&orig).await?;
+        let orig_sha = orig_base.sha256();
+
+        // Warm Recent for kept; verify_kept_file_revision reuses it with 0 byte reads.
+        test_hooks::measure(&kept_path);
+        let got_kept = db.verify_kept_file_revision(&kept, &kept_sha).await?;
+        assert_eq!(got_kept.sha256(), kept_sha);
+        assert_eq!(test_hooks::measure(&kept_path), 0);
+
+        // Tampering bytes on kept while restoring mtime must still fail closed.
+        let mtime = fs::metadata(&kept_path)?.modified()?;
+        fs::write(&kept_path, b"Kept-video-bytes")?;
+        fs::File::options()
+            .write(true)
+            .open(&kept_path)?
+            .set_modified(mtime)?;
+        assert!(db
+            .verify_kept_file_revision(&kept, &kept_sha)
+            .await
+            .is_err());
+
+        // On a freshly written file (ctime < 5s), ctime_is_settled refuses skip and
+        // verify_original_for_deletion falls back to full hashing and catches tampering.
+        #[cfg(unix)]
+        {
+            let orig_meta = fs::metadata(&orig_path)?;
+            assert!(!ctime_is_settled(
+                &orig_meta,
+                chrono::Utc::now().timestamp(),
+                ORIGINAL_CTIME_SETTLE_SECS
+            ));
+            assert!(ctime_is_settled(
+                &orig_meta,
+                chrono::Utc::now().timestamp() + ORIGINAL_CTIME_SETTLE_SECS + 1,
+                ORIGINAL_CTIME_SETTLE_SECS
+            ));
+            // Verify zero-age baseline match succeeds with exact stat token match.
+            assert!(original_stat_matches_baseline(&orig, &orig_base, 0));
+        }
+
+        // Clear Recent watch on orig by creating a fresh DB pointing to the same row,
+        // tamper orig bytes with restored mtime, and verify full hash catches it.
+        let db2 = Database::open_in_memory()?;
+        let item2 = CatalogItem {
+            id: "rev-fast-item".into(),
+            kind: MediaKind::Tv,
+            title: "Fast Rev".into(),
+            year: None,
+            external_id: None,
+            monitored: true,
+            quality_profile: "default".into(),
+            root_path: dir.path().to_owned(),
+            status: "available".into(),
+            metadata_json: serde_json::json!({}),
+            created_at: now,
+            updated_at: now,
+        };
+        db2.register_discovered_media(&[item2], vec![orig.clone()])
+            .await?;
+        let orig_mtime = fs::metadata(&orig_path)?.modified()?;
+        fs::write(&orig_path, b"Orig-video-bytes")?;
+        fs::File::options()
+            .write(true)
+            .open(&orig_path)?
+            .set_modified(orig_mtime)?;
+        test_hooks::measure(&orig_path);
+        assert!(db2
+            .verify_original_for_deletion(&orig, &orig_sha)
+            .await
+            .is_err());
+        assert_eq!(test_hooks::measure(&orig_path), 16);
         Ok(())
     }
 }

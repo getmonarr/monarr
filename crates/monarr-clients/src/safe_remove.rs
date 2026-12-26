@@ -7,7 +7,7 @@ use monarr_core::{
     ObservedFileIdentity, ObservedMountInfo, RemovalApplyAuth, RemovalFileOutcome,
     RemovalHoldRecord, RemovalTargetOutcome, Result, ReviewScopeKind, SafetyDecision,
     SafetyEvidenceFacts, SiblingObservation, StagingReceiptState, StagingRestoreReceipt,
-    TransferBackend, TransferInfo,
+    TransferBackend, TransferBackendKind, TransferFilePriority, TransferInfo, TransferState,
 };
 use monarr_storage::{FileIdentity, StorageEngine};
 use serde::Serialize;
@@ -16,7 +16,344 @@ use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tracing::warn;
+
+const FLEET_SNAPSHOT_TTL: Duration = Duration::from_secs(15);
+const FLEET_FINGERPRINT_TTL: Duration = Duration::from_secs(2);
+
+/// Actionable fleet-level blocker preventing safe standalone file deletion.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct FleetPayloadBlocker {
+    pub code: &'static str,
+    pub instance_id: String,
+    pub torrent_name: String,
+    pub info_hash: String,
+    pub state: String,
+    pub path: Option<String>,
+    pub message: String,
+}
+
+/// Structured outcome explaining why payload absence verification failed.
+#[derive(Debug)]
+pub enum PayloadCheckFailure {
+    FleetBlocker(Box<FleetPayloadBlocker>),
+    InUse {
+        instance_id: String,
+        torrent_name: String,
+        info_hash: String,
+        message: String,
+    },
+    TargetDrifted(String),
+    Other(MonarrError),
+}
+
+impl PayloadCheckFailure {
+    pub fn into_monarr_error(self) -> MonarrError {
+        match self {
+            Self::FleetBlocker(b) => MonarrError::Policy(b.message),
+            Self::InUse { message, .. } | Self::TargetDrifted(message) => {
+                MonarrError::Policy(message)
+            }
+            Self::Other(err) => err,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct TransferFingerprint {
+    instance_id: String,
+    id: String,
+    info_hash: String,
+    info_hash_v2: Option<String>,
+    state: String,
+    client_state: Option<String>,
+    has_metadata: Option<bool>,
+    save_path: PathBuf,
+    download_path: Option<PathBuf>,
+    total_bytes: u64,
+    progress_complete: bool,
+    completed_at: Option<DateTime<Utc>>,
+    added_at: DateTime<Utc>,
+}
+
+impl TransferFingerprint {
+    fn from_info(info: &TransferInfo) -> Self {
+        Self {
+            instance_id: info.instance_id.to_ascii_lowercase(),
+            id: info.id.clone(),
+            info_hash: info.info_hash.trim().to_ascii_lowercase(),
+            info_hash_v2: info
+                .info_hash_v2
+                .as_ref()
+                .map(|s| s.trim().to_ascii_lowercase()),
+            state: format!("{:?}", info.state),
+            client_state: info.client_state.clone(),
+            has_metadata: info.has_metadata,
+            save_path: info.save_path.clone(),
+            download_path: info.download_path.clone(),
+            total_bytes: info.total_bytes,
+            progress_complete: info.progress >= 1.0,
+            completed_at: info.completed_at,
+            added_at: info.added_at,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct TorrentMeta {
+    instance_id: String,
+    name: String,
+    info_hash: String,
+    state: String,
+    backend_kind: TransferBackendKind,
+}
+
+impl TorrentMeta {
+    fn from_info(info: &TransferInfo) -> Self {
+        Self {
+            instance_id: info.instance_id.clone(),
+            name: monarr_core::redact_embedded_urls(&info.name),
+            info_hash: info.info_hash.clone(),
+            state: info
+                .client_state
+                .clone()
+                .unwrap_or_else(|| format!("{:?}", info.state)),
+            backend_kind: info.backend,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct IndexedTorrentFile {
+    meta: TorrentMeta,
+    places: Vec<PathBuf>,
+    size_bytes: u64,
+}
+
+#[derive(Clone, Debug)]
+struct MissingSafeEntry {
+    meta: TorrentMeta,
+    save_root: PathBuf,
+    dl_root: Option<PathBuf>,
+    path: PathBuf,
+}
+
+/// Cached, fingerprint-validated fleet inventory snapshot for fast batch cleanup.
+pub struct FleetPayloadSnapshot {
+    backend_ptrs: Vec<Arc<dyn TransferBackend>>,
+    captured_at: Instant,
+    last_fingerprint_check: Instant,
+    fingerprint: Vec<TransferFingerprint>,
+    active_hashes: HashSet<String>,
+    active_ids: HashSet<String>,
+    active_paths: HashMap<PathBuf, TorrentMeta>,
+    active_inodes: HashMap<(u64, u64), TorrentMeta>,
+    files_by_size: HashMap<u64, Vec<usize>>,
+    files_by_name: HashMap<std::ffi::OsString, Vec<usize>>,
+    dynamic_files: Vec<usize>,
+    indexed_files: Vec<IndexedTorrentFile>,
+    missing_safe: Vec<MissingSafeEntry>,
+    invalid_released_reason: Option<String>,
+    blocker: Option<FleetPayloadBlocker>,
+}
+
+fn file_label(path: &Path) -> String {
+    path.file_name()
+        .and_then(|s| s.to_str())
+        .map(monarr_core::redact_embedded_urls)
+        .unwrap_or_else(|| monarr_core::redact_embedded_urls(&path.to_string_lossy()))
+}
+
+fn make_blocker(
+    code: &'static str,
+    meta: &TorrentMeta,
+    path: Option<&Path>,
+    message: String,
+) -> FleetPayloadBlocker {
+    FleetPayloadBlocker {
+        code,
+        instance_id: meta.instance_id.clone(),
+        torrent_name: meta.name.clone(),
+        info_hash: meta.info_hash.clone(),
+        state: meta.state.clone(),
+        path: path.map(file_label),
+        message: monarr_core::redact_embedded_urls(&message),
+    }
+}
+
+fn in_use_failure(meta: &TorrentMeta, path: &Path) -> PayloadCheckFailure {
+    let fname = file_label(path);
+    PayloadCheckFailure::InUse {
+        instance_id: meta.instance_id.clone(),
+        torrent_name: meta.name.clone(),
+        info_hash: meta.info_hash.clone(),
+        message: monarr_core::redact_embedded_urls(&format!(
+            "File '{fname}' shares data with active torrent '{}' on '{}'.",
+            meta.name, meta.instance_id
+        )),
+    }
+}
+
+fn is_unfetched_magnet(info: &TransferInfo) -> bool {
+    info.backend != TransferBackendKind::Usenet
+        && info.has_metadata == Some(false)
+        && info.completed_at.is_none()
+        && info.seed_time_secs == 0
+        && info.progress == 0.0
+        && info.total_bytes == 0
+        && !matches!(
+            info.state,
+            TransferState::Seeding | TransferState::Completed
+        )
+}
+
+fn is_normalized_path(path: &Path) -> bool {
+    path.components().collect::<PathBuf>().as_os_str() == path.as_os_str()
+}
+
+fn valid_v1_hash(s: &str) -> bool {
+    s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit()) && s.bytes().any(|b| b != b'0')
+}
+
+fn check_local_target_state(
+    expected: &FileIdentity,
+    current: &Path,
+    original: &Path,
+) -> std::result::Result<(), PayloadCheckFailure> {
+    let fname = file_label(current);
+    if expected.dev == 0 || expected.ino == 0 || expected.size_bytes == 0 {
+        return Err(PayloadCheckFailure::TargetDrifted(format!(
+            "Target file '{fname}' has incomplete identity metadata."
+        )));
+    }
+    let canon = current.canonicalize().map_err(|e| {
+        PayloadCheckFailure::TargetDrifted(format!(
+            "Target file '{fname}' could not be resolved: {e}."
+        ))
+    })?;
+    if canon != *current {
+        return Err(PayloadCheckFailure::TargetDrifted(format!(
+            "Target file '{fname}' path contains a symlink or changed location."
+        )));
+    }
+    let meta = std::fs::symlink_metadata(current).map_err(|e| {
+        PayloadCheckFailure::TargetDrifted(format!("Target file '{fname}' is missing: {e}."))
+    })?;
+    if !meta.is_file() {
+        return Err(PayloadCheckFailure::TargetDrifted(format!(
+            "Target file '{fname}' is no longer a regular file."
+        )));
+    }
+    let obs = StorageEngine::inspect_file(current).map_err(|e| {
+        PayloadCheckFailure::TargetDrifted(format!("Target file '{fname}' could not be read: {e}."))
+    })?;
+    if obs != *expected {
+        return Err(PayloadCheckFailure::TargetDrifted(format!(
+            "Target file '{fname}' changed on disk after it was reviewed."
+        )));
+    }
+    if current != original {
+        let parent = original.parent().ok_or_else(|| {
+            PayloadCheckFailure::TargetDrifted(format!(
+                "Original path '{fname}' has no parent directory."
+            ))
+        })?;
+        let parent_canon = parent.canonicalize().map_err(|e| {
+            PayloadCheckFailure::TargetDrifted(format!(
+                "Original parent for '{fname}' could not be resolved: {e}."
+            ))
+        })?;
+        if parent_canon != parent
+            || current.parent() != Some(parent.join(".monarr-recycle").as_path())
+            || !matches!(std::fs::symlink_metadata(original), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+        {
+            return Err(PayloadCheckFailure::TargetDrifted(format!(
+                "Staged recovery layout for '{fname}' changed unexpectedly."
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Checks whether a missing file sits beneath a real, symlink-free, accessible
+/// root directory on a consistent device (`st_dev` matching `local_root`), so
+/// mount loss or symlink escapes always fail closed while allowing `/downloads`
+/// and `/media` to live on separate ZFS datasets.
+#[cfg(unix)]
+fn missing_file_under_safe_root(
+    backend: &dyn TransferBackend,
+    remote_root: &Path,
+    path: &Path,
+    local: Option<&(PathBuf, PathBuf)>,
+) -> bool {
+    use rustix::fs::{fstat, openat, Mode, OFlags, CWD};
+    use rustix::io::Errno;
+    let Ok(raw_local_root) = local_path(backend, remote_root) else {
+        return false;
+    };
+    let local_root: PathBuf = raw_local_root.components().collect();
+    if !local_root.is_absolute()
+        || !path.is_absolute()
+        || !is_normalized_path(path)
+        || !path.starts_with(&local_root)
+        || path == local_root
+    {
+        return false;
+    }
+    if let Some((cur, orig)) = local {
+        if cur.starts_with(&local_root) || orig.starts_with(&local_root) {
+            return false;
+        }
+    }
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let Ok(mut dir) = openat(CWD, "/", flags, Mode::empty()) else {
+        return false;
+    };
+    for part in local_root.components().skip(1) {
+        let std::path::Component::Normal(name) = part else {
+            return false;
+        };
+        let Ok(next) = openat(&dir, name, flags, Mode::empty()) else {
+            return false;
+        };
+        dir = next;
+    }
+    #[allow(clippy::unnecessary_cast)]
+    let Ok(root_stat) = fstat(&dir) else {
+        return false;
+    };
+    #[allow(clippy::unnecessary_cast)]
+    let root_dev = root_stat.st_dev as u64;
+    let Ok(relative) = path.strip_prefix(&local_root) else {
+        return false;
+    };
+    for part in relative.components() {
+        let std::path::Component::Normal(name) = part else {
+            return false;
+        };
+        #[allow(clippy::unnecessary_cast)]
+        if !matches!(fstat(&dir), Ok(s) if s.st_dev as u64 == root_dev) {
+            return false;
+        }
+        match openat(&dir, name, flags, Mode::empty()) {
+            Ok(next) => dir = next,
+            Err(Errno::NOENT) => return true,
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
+#[cfg(not(unix))]
+fn missing_file_under_safe_root(
+    _backend: &dyn TransferBackend,
+    _remote_root: &Path,
+    _path: &Path,
+    _local: Option<&(PathBuf, PathBuf)>,
+) -> bool {
+    false
+}
 
 static RECEIPT_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -225,37 +562,47 @@ fn payload_locations(
     places
 }
 
-/// qBittorrent lists planned file names before creating their directories.
-/// ENOENT is meaningful only *beneath* an accessible, disjoint download
-/// root on the library device. Never follow symlinks, including dangling ones.
+/// BitTorrent clients list planned file names before creating their directories.
+/// ENOENT is meaningful only *beneath* an accessible, disjoint, symlink-free
+/// download root (and optional separate `download_path`) with consistent `st_dev`.
+/// Never follow symlinks, including dangling ones.
 #[cfg(unix)]
 fn missing_planned_file(
     transfer: &ScopedTransfer,
     file: &monarr_core::TransferFile,
     path: &Path,
-    local: &(PathBuf, PathBuf),
-    dev: u64,
+    local: Option<&(PathBuf, PathBuf)>,
 ) -> bool {
-    use monarr_core::{TransferBackendKind, TransferState};
-    use rustix::fs::{fstat, openat, Mode, OFlags, CWD};
-    use rustix::io::Errno;
     let row = &transfer.info;
-    let root = &row.save_path;
-    if row.backend != TransferBackendKind::Qbittorrent
-        || transfer.backend.kind() != row.backend
-        || !matches!(
+    let state_ok = match row.backend {
+        TransferBackendKind::Qbittorrent => matches!(
             (row.state, row.client_state.as_deref()),
             (TransferState::Queued, Some("queuedDL"))
                 | (
                     TransferState::Downloading,
-                    Some("stalledDL" | "downloading")
+                    Some(
+                        "stalledDL"
+                            | "downloading"
+                            | "forcedDL"
+                            | "allocating"
+                            | "checkingDL"
+                            | "metaDL"
+                    )
                 )
-        )
+                | (TransferState::Paused, Some("pausedDL" | "stoppedDL"))
+        ),
+        TransferBackendKind::Transmission => matches!(
+            row.state,
+            TransferState::Queued | TransferState::Downloading | TransferState::Paused
+        ),
+        TransferBackendKind::Usenet => false,
+    };
+    if transfer.backend.kind() != row.backend
+        || !state_ok
         || row.completed_at.is_some()
         || row.seed_time_secs != 0
         || row.super_seeding == Some(true)
         || row.has_metadata == Some(false)
-        || row.download_path.is_some()
         || !(0.0..1.0).contains(&row.progress)
         || row
             .amount_left
@@ -263,49 +610,35 @@ fn missing_planned_file(
         || file.size_bytes == 0
         || file.progress != 0.0
         || file.verified_bytes != 0
-        || path.as_os_str() != file.path.as_os_str()
-        || !root.is_absolute()
-        || local.0.starts_with(root)
-        || local.1.starts_with(root)
-        || !path.starts_with(root)
-        || path == root
-        || path.components().collect::<PathBuf>().as_os_str() != path.as_os_str()
-        || !matches!(transfer.backend.translate_remote_to_local(root), Ok(p) if p == *root)
+        || !is_normalized_path(&file.path)
+        || !is_normalized_path(path)
     {
         return false;
     }
-    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let Ok(mut dir) = openat(CWD, "/", flags, Mode::empty()) else {
+    if !missing_file_under_safe_root(transfer.backend.as_ref(), &row.save_path, path, local) {
         return false;
-    };
-    // A missing component in the save root may mean a lost mount. Pin
-    // the full chain before treating ENOENT as an uncreated download.
-    for part in root.components().skip(1) {
-        let std::path::Component::Normal(name) = part else {
-            return false;
-        };
-        let Ok(next) = openat(&dir, name, flags, Mode::empty()) else {
-            return false;
-        };
-        dir = next;
     }
-    let Ok(relative) = path.strip_prefix(root) else {
-        return false;
-    };
-    for part in relative.components() {
-        let std::path::Component::Normal(name) = part else {
+    if let Some(dl_remote) = &row.download_path {
+        let Ok(rel) = file.path.strip_prefix(&row.save_path) else {
             return false;
         };
-        #[allow(clippy::unnecessary_cast)]
-        if !matches!(fstat(&dir), Ok(s) if s.st_dev as u64 == dev) {
+        let Ok(dl_local) = local_path(transfer.backend.as_ref(), &dl_remote.join(rel)) else {
+            return false;
+        };
+        if !missing_file_under_safe_root(transfer.backend.as_ref(), dl_remote, &dl_local, local) {
             return false;
         }
-        match openat(&dir, name, flags, Mode::empty()) {
-            Ok(next) => dir = next,
-            Err(Errno::NOENT) => return true,
-            Err(_) => return false,
-        }
     }
+    true
+}
+
+#[cfg(not(unix))]
+fn missing_planned_file(
+    _transfer: &ScopedTransfer,
+    _file: &monarr_core::TransferFile,
+    _path: &Path,
+    _local: Option<&(PathBuf, PathBuf)>,
+) -> bool {
     false
 }
 
@@ -1231,26 +1564,22 @@ impl TransferRouter {
         (current, original): (&Path, &Path),
         links: u64,
     ) -> Result<()> {
-        use monarr_core::TransferBackendKind::Usenet;
-        let held = || MonarrError::Policy("Archived transfer absence is unverified".into());
-        let valid_v1 = |s: &str| {
-            s.len() == 40
-                && s.bytes().all(|b| b.is_ascii_hexdigit())
-                && s.bytes().any(|b| b != b'0')
-        };
+        let held = |msg: &str| MonarrError::Policy(msg.into());
         let clients = self.active_backends().await;
-        if !valid_v1(hash)
+        if !valid_v1_hash(hash)
             || expected.nlink != links
-            || !clients.iter().any(|c| c.kind() != Usenet)
+            || !clients
+                .iter()
+                .any(|c| c.kind() != TransferBackendKind::Usenet)
             || clients.len() != self.backends.read().await.len()
         {
-            return Err(held());
+            return Err(held("Archived transfer absence is unverified"));
         }
         let rows = Self::scoped_inventory_for(&clients, true).await?;
         for transfer in &rows {
             let row = &transfer.info;
             if row.backend != transfer.backend.kind()
-                || (row.backend != Usenet && !valid_v1(&row.info_hash))
+                || (row.backend != TransferBackendKind::Usenet && !valid_v1_hash(&row.info_hash))
                 || [
                     Some(row.id.as_str()),
                     Some(row.info_hash.as_str()),
@@ -1260,7 +1589,7 @@ impl TransferRouter {
                 .flatten()
                 .any(|id| id.trim().eq_ignore_ascii_case(hash))
             {
-                return Err(held());
+                return Err(held("Archived transfer absence is unverified"));
             }
         }
         Self::verify_payload_paths(
@@ -1268,14 +1597,15 @@ impl TransferRouter {
             expected,
             Some((current.to_owned(), original.to_owned())),
         )
-        .await?;
+        .await
+        .map_err(PayloadCheckFailure::into_monarr_error)?;
         let registered = self.backends.read().await;
         if registered.len() != clients.len()
             || registered.iter().zip(&clients).any(|(now, prior)| {
                 !Arc::ptr_eq(now, prior) || !self.is_backend_enabled(now.kind())
             })
         {
-            return Err(held());
+            return Err(held("Archived transfer absence is unverified"));
         }
         Ok(())
     }
@@ -1293,7 +1623,7 @@ impl TransferRouter {
         }
         let rows = self.scoped_inventory(true).await?;
         if let Some(original) = original {
-            if rows.iter().any(|s| {
+            if let Some(found) = rows.iter().find(|s| {
                 let row = &s.info;
                 (row.id == original.id && row.instance_id == original.instance_id)
                     || [Some(row.info_hash.as_str()), row.info_hash_v2.as_deref()]
@@ -1307,72 +1637,711 @@ impl TransferRouter {
                                     .is_some_and(|v| !v.is_empty() && v.eq_ignore_ascii_case(h))
                         })
             }) {
-                return Err(MonarrError::Policy(
-                    "withdrawn payload still in use or uncertain".into(),
-                ));
+                let name = monarr_core::redact_embedded_urls(&found.info.name);
+                return Err(MonarrError::Policy(format!(
+                    "Torrent '{name}' on '{}' is still present in the download client.",
+                    found.info.instance_id
+                )));
             }
         }
-        Self::verify_payload_paths(rows, expected, local).await
+        Self::verify_payload_paths(rows, expected, local)
+            .await
+            .map_err(PayloadCheckFailure::into_monarr_error)
     }
 
     async fn verify_payload_paths(
         rows: Vec<ScopedTransfer>,
         expected: &FileIdentity,
         local: Option<(PathBuf, PathBuf)>,
-    ) -> Result<()> {
+    ) -> std::result::Result<(), PayloadCheckFailure> {
         let (dev, ino) = (expected.dev, expected.ino);
-        let conflict = || MonarrError::Policy("withdrawn payload still in use or uncertain".into());
-        if ino == 0 || rows.iter().any(|s| s.info.files.is_empty()) {
-            return Err(conflict());
+        if ino == 0 {
+            return Err(PayloadCheckFailure::TargetDrifted(
+                "Target file has invalid inode metadata.".into(),
+            ));
         }
         let expected = expected.clone();
         tokio::task::spawn_blocking(move || {
             if let Some((current, original)) = &local {
-                if expected.dev == 0
-                    || expected.size_bytes == 0
-                    || current.canonicalize()? != *current
-                    || !std::fs::symlink_metadata(current)?.is_file()
-                    || StorageEngine::inspect_file(current)? != expected
-                {
-                    return Err(conflict());
-                }
-                if current != original {
-                    let parent = original.parent().ok_or_else(conflict)?;
-                    if parent.canonicalize()? != parent
-                        || current.parent() != Some(parent.join(".monarr-recycle").as_path())
-                        || !matches!(std::fs::symlink_metadata(original), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+                check_local_target_state(&expected, current, original)?;
+            }
+            for sibling in rows {
+                let meta = TorrentMeta::from_info(&sibling.info);
+                if sibling.info.files.is_empty() {
+                    if sibling.info.backend == TransferBackendKind::Usenet
+                        || is_unfetched_magnet(&sibling.info)
                     {
-                        return Err(conflict());
+                        continue;
+                    }
+                    return Err(PayloadCheckFailure::FleetBlocker(Box::new(make_blocker(
+                        "empty_file_list",
+                        &meta,
+                        None,
+                        format!(
+                            "Torrent '{}' on '{}' ({}) returned no file list. Wait for metadata or check it in Downloads.",
+                            meta.name, meta.instance_id, meta.state
+                        ),
+                    ))));
+                }
+                let is_usenet = sibling.info.backend == TransferBackendKind::Usenet;
+                for file in &sibling.info.files {
+                    let path = local_path(sibling.backend.as_ref(), &file.path)
+                        .map_err(PayloadCheckFailure::Other)?;
+                    let places = payload_locations(&sibling, file, &path);
+                    let mut found = false;
+                    for place in &places {
+                        if let Some(names) = &local {
+                            if *place == names.0 || *place == names.1 {
+                                return Err(in_use_failure(&meta, place));
+                            }
+                        }
+                        if is_usenet {
+                            if let Ok(m) = std::fs::metadata(place) {
+                                if m.is_file() {
+                                    let id = file_identity_from_meta(&m);
+                                    if id.ino == 0 || (id.dev, id.ino) == (dev, ino) {
+                                        return Err(in_use_failure(&meta, place));
+                                    }
+                                    found = true;
+                                }
+                            }
+                            continue;
+                        }
+                        if local.is_some() {
+                            match std::fs::metadata(place) {
+                                Ok(m) if m.is_file() => {
+                                    let id = file_identity_from_meta(&m);
+                                    if id.ino == 0 || (id.dev, id.ino) == (dev, ino) {
+                                        return Err(in_use_failure(&meta, place));
+                                    }
+                                    found = true;
+                                }
+                                Ok(_) => {
+                                    let fname = file_label(place);
+                                    return Err(PayloadCheckFailure::FleetBlocker(Box::new(make_blocker(
+                                        "unreadable_file",
+                                        &meta,
+                                        Some(place),
+                                        format!(
+                                            "Path '{fname}' for torrent '{}' on '{}' ({}) is not a regular file.",
+                                            meta.name, meta.instance_id, meta.state
+                                        ),
+                                    ))));
+                                }
+                                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                                Err(e) => {
+                                    let fname = file_label(place);
+                                    return Err(PayloadCheckFailure::FleetBlocker(Box::new(make_blocker(
+                                        "unreadable_file",
+                                        &meta,
+                                        Some(place),
+                                        format!(
+                                            "File '{fname}' for torrent '{}' on '{}' ({}) could not be read ({e}). Check mounts and permissions.",
+                                            meta.name, meta.instance_id, meta.state
+                                        ),
+                                    ))));
+                                }
+                            }
+                        } else {
+                            let id = StorageEngine::inspect_file(place).map_err(|e| {
+                                let fname = file_label(place);
+                                PayloadCheckFailure::FleetBlocker(Box::new(make_blocker(
+                                    "unreadable_file",
+                                    &meta,
+                                    Some(place),
+                                    format!(
+                                        "File '{fname}' for torrent '{}' on '{}' ({}) could not be checked ({e}).",
+                                        meta.name, meta.instance_id, meta.state
+                                    ),
+                                )))
+                            })?;
+                            if id.ino == 0 || (id.dev, id.ino) == (dev, ino) {
+                                return Err(in_use_failure(&meta, place));
+                            }
+                            found = true;
+                        }
+                    }
+                    if is_usenet || found {
+                        continue;
+                    }
+                    if let Some(dangling) =
+                        places.iter().find(|p| std::fs::symlink_metadata(p).is_ok())
+                    {
+                        let fname = file_label(dangling);
+                        return Err(PayloadCheckFailure::FleetBlocker(Box::new(make_blocker(
+                            "symlink_path",
+                            &meta,
+                            Some(dangling),
+                            format!(
+                                "File '{fname}' for torrent '{}' on '{}' ({}) is a symlink or broken link.",
+                                meta.name, meta.instance_id, meta.state
+                            ),
+                        ))));
+                    }
+                    if local.is_some()
+                        && file.priority == TransferFilePriority::DoNotDownload
+                        && missing_file_under_safe_root(
+                            sibling.backend.as_ref(),
+                            &sibling.info.save_path,
+                            &path,
+                            local.as_ref(),
+                        )
+                    {
+                        continue;
+                    }
+                    if local.is_some() && missing_planned_file(&sibling, file, &path, local.as_ref())
+                    {
+                        continue;
+                    }
+                    let fname = file_label(&path);
+                    return Err(PayloadCheckFailure::FleetBlocker(Box::new(make_blocker(
+                        "missing_file",
+                        &meta,
+                        Some(&path),
+                        format!(
+                            "Torrent '{}' on '{}' ({}) is missing file '{fname}' on disk. Recheck, relocate, or remove it in Downloads.",
+                            meta.name, meta.instance_id, meta.state
+                        ),
+                    ))));
+                }
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|_| PayloadCheckFailure::TargetDrifted("Payload verification task interrupted.".into()))?
+    }
+
+    fn build_fleet_snapshot(
+        backends: Vec<Arc<dyn TransferBackend>>,
+        rows: Vec<ScopedTransfer>,
+        fingerprint: Vec<TransferFingerprint>,
+    ) -> std::result::Result<FleetPayloadSnapshot, PayloadCheckFailure> {
+        let now = Instant::now();
+        let mut active_hashes = HashSet::new();
+        let mut active_ids = HashSet::new();
+        let mut invalid_released_reason = None;
+        for s in &rows {
+            let row = &s.info;
+            active_ids.insert(row.id.trim().to_ascii_lowercase());
+            active_hashes.insert(row.info_hash.trim().to_ascii_lowercase());
+            if let Some(v2) = row.info_hash_v2.as_deref() {
+                if !v2.trim().is_empty() {
+                    active_hashes.insert(v2.trim().to_ascii_lowercase());
+                }
+            }
+            if row.backend != s.backend.kind()
+                || (row.backend != TransferBackendKind::Usenet && !valid_v1_hash(&row.info_hash))
+            {
+                invalid_released_reason =
+                    Some("A download client returned an unverified transfer identity.".to_string());
+            }
+        }
+        let mut active_paths = HashMap::new();
+        let mut active_inodes = HashMap::new();
+        let mut files_by_size: HashMap<u64, Vec<usize>> = HashMap::new();
+        let mut files_by_name: HashMap<std::ffi::OsString, Vec<usize>> = HashMap::new();
+        let mut dynamic_files = Vec::new();
+        let mut indexed_files = Vec::new();
+        let mut missing_safe = Vec::new();
+        let mut blocker = None;
+
+        for sibling in rows {
+            let meta = TorrentMeta::from_info(&sibling.info);
+            if sibling.info.files.is_empty() {
+                if sibling.info.backend == TransferBackendKind::Usenet
+                    || is_unfetched_magnet(&sibling.info)
+                {
+                    continue;
+                }
+                if blocker.is_none() {
+                    blocker = Some(make_blocker(
+                        "empty_file_list",
+                        &meta,
+                        None,
+                        format!(
+                            "Torrent '{}' on '{}' ({}) returned no file list. Wait for metadata or check it in Downloads.",
+                            meta.name, meta.instance_id, meta.state
+                        ),
+                    ));
+                }
+                continue;
+            }
+            let is_usenet = sibling.info.backend == TransferBackendKind::Usenet;
+            for file in &sibling.info.files {
+                let path = match local_path(sibling.backend.as_ref(), &file.path) {
+                    Ok(p) => p,
+                    Err(err) => {
+                        if blocker.is_none() {
+                            blocker = Some(make_blocker(
+                                "unreadable_file",
+                                &meta,
+                                Some(&file.path),
+                                format!(
+                                    "Path for torrent '{}' on '{}' ({}) is invalid: {err}",
+                                    meta.name, meta.instance_id, meta.state
+                                ),
+                            ));
+                        }
+                        continue;
+                    }
+                };
+                let places = payload_locations(&sibling, file, &path);
+                let mut found = false;
+                for place in &places {
+                    active_paths
+                        .entry(place.clone())
+                        .or_insert_with(|| meta.clone());
+                    match std::fs::metadata(place) {
+                        Ok(m) if m.is_file() => {
+                            let id = file_identity_from_meta(&m);
+                            if id.ino != 0 {
+                                active_inodes
+                                    .entry((id.dev, id.ino))
+                                    .or_insert_with(|| meta.clone());
+                            }
+                            found = true;
+                        }
+                        Ok(_) if !is_usenet => {
+                            if blocker.is_none() {
+                                let fname = file_label(place);
+                                blocker = Some(make_blocker(
+                                    "unreadable_file",
+                                    &meta,
+                                    Some(place),
+                                    format!(
+                                        "Path '{fname}' for torrent '{}' on '{}' ({}) is not a regular file.",
+                                        meta.name, meta.instance_id, meta.state
+                                    ),
+                                ));
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound || is_usenet => {}
+                        Err(e) => {
+                            if blocker.is_none() {
+                                let fname = file_label(place);
+                                blocker = Some(make_blocker(
+                                    "unreadable_file",
+                                    &meta,
+                                    Some(place),
+                                    format!(
+                                        "File '{fname}' for torrent '{}' on '{}' ({}) could not be read ({e}). Check mounts and permissions.",
+                                        meta.name, meta.instance_id, meta.state
+                                    ),
+                                ));
+                            }
+                        }
+                        Ok(_) => {}
+                    }
+                }
+                if !is_usenet && !found {
+                    if let Some(dangling) =
+                        places.iter().find(|p| std::fs::symlink_metadata(p).is_ok())
+                    {
+                        if blocker.is_none() {
+                            let fname = file_label(dangling);
+                            blocker = Some(make_blocker(
+                                "symlink_path",
+                                &meta,
+                                Some(dangling),
+                                format!(
+                                    "File '{fname}' for torrent '{}' on '{}' ({}) is a symlink or broken link.",
+                                    meta.name, meta.instance_id, meta.state
+                                ),
+                            ));
+                        }
+                    } else if (file.priority == TransferFilePriority::DoNotDownload
+                        && missing_file_under_safe_root(
+                            sibling.backend.as_ref(),
+                            &sibling.info.save_path,
+                            &path,
+                            None,
+                        ))
+                        || missing_planned_file(&sibling, file, &path, None)
+                    {
+                        if let Ok(save_root) =
+                            local_path(sibling.backend.as_ref(), &sibling.info.save_path)
+                        {
+                            let dl_root = sibling
+                                .info
+                                .download_path
+                                .as_deref()
+                                .and_then(|d| local_path(sibling.backend.as_ref(), d).ok());
+                            missing_safe.push(MissingSafeEntry {
+                                meta: meta.clone(),
+                                save_root,
+                                dl_root,
+                                path: path.clone(),
+                            });
+                        }
+                    } else if blocker.is_none() {
+                        let fname = file_label(&path);
+                        blocker = Some(make_blocker(
+                            "missing_file",
+                            &meta,
+                            Some(&path),
+                            format!(
+                                "Torrent '{}' on '{}' ({}) is missing file '{fname}' on disk. Recheck, relocate, or remove it in Downloads.",
+                                meta.name, meta.instance_id, meta.state
+                            ),
+                        ));
+                    }
+                }
+                let idx = indexed_files.len();
+                files_by_size.entry(file.size_bytes).or_default().push(idx);
+                if let Some(name) = path.file_name() {
+                    files_by_name
+                        .entry(name.to_os_string())
+                        .or_default()
+                        .push(idx);
+                }
+                if file.size_bytes == 0 || file.progress < 1.0 {
+                    dynamic_files.push(idx);
+                }
+                indexed_files.push(IndexedTorrentFile {
+                    meta: meta.clone(),
+                    places,
+                    size_bytes: file.size_bytes,
+                });
+            }
+        }
+        Ok(FleetPayloadSnapshot {
+            backend_ptrs: backends,
+            captured_at: now,
+            last_fingerprint_check: now,
+            fingerprint,
+            active_hashes,
+            active_ids,
+            active_paths,
+            active_inodes,
+            files_by_size,
+            files_by_name,
+            dynamic_files,
+            indexed_files,
+            missing_safe,
+            invalid_released_reason,
+            blocker,
+        })
+    }
+
+    async fn refresh_snapshot_if_needed(
+        &self,
+        slot: &tokio::sync::Mutex<Option<FleetPayloadSnapshot>>,
+        force_fingerprint: bool,
+    ) -> std::result::Result<(), PayloadCheckFailure> {
+        let backends = self.active_backends().await;
+        if backends.is_empty() {
+            return Err(PayloadCheckFailure::TargetDrifted(
+                "Independent file ownership unverified: no download client is connected.".into(),
+            ));
+        }
+        let mut guard = slot.lock().await;
+        let same_backends = |snap: &FleetPayloadSnapshot| {
+            snap.backend_ptrs.len() == backends.len()
+                && snap
+                    .backend_ptrs
+                    .iter()
+                    .zip(&backends)
+                    .all(|(a, b)| Arc::ptr_eq(a, b))
+        };
+        let needs_rebuild = match guard.as_mut() {
+            None => true,
+            Some(snap)
+                if !same_backends(snap) || snap.captured_at.elapsed() >= FLEET_SNAPSHOT_TTL =>
+            {
+                true
+            }
+            Some(snap)
+                if force_fingerprint
+                    || snap.last_fingerprint_check.elapsed() >= FLEET_FINGERPRINT_TTL =>
+            {
+                let quick = Self::scoped_inventory_for(&backends, false)
+                    .await
+                    .map_err(PayloadCheckFailure::Other)?;
+                let mut fp: Vec<_> = quick
+                    .iter()
+                    .map(|s| TransferFingerprint::from_info(&s.info))
+                    .collect();
+                fp.sort();
+                snap.last_fingerprint_check = Instant::now();
+                fp != snap.fingerprint
+            }
+            Some(_) => false,
+        };
+        if needs_rebuild {
+            let rows = Self::scoped_inventory_for(&backends, true)
+                .await
+                .map_err(PayloadCheckFailure::Other)?;
+            let mut fp: Vec<_> = rows
+                .iter()
+                .map(|s| TransferFingerprint::from_info(&s.info))
+                .collect();
+            fp.sort();
+            let snap =
+                tokio::task::spawn_blocking(move || Self::build_fleet_snapshot(backends, rows, fp))
+                    .await
+                    .map_err(|_| {
+                        PayloadCheckFailure::TargetDrifted(
+                            "Fleet snapshot task interrupted.".into(),
+                        )
+                    })??;
+            *guard = Some(snap);
+        }
+        Ok(())
+    }
+
+    /// Preflights the connected download-client fleet for any issue (such as a
+    /// missing file on disk or empty file list) that would block every cleanup deletion.
+    pub async fn preflight_fleet_payloads(&self) -> Result<Option<FleetPayloadBlocker>> {
+        let backends = self.active_backends().await;
+        if backends.is_empty() {
+            return Ok(None);
+        }
+        let rows = Self::scoped_inventory_for(&backends, true).await?;
+        let mut fp: Vec<_> = rows
+            .iter()
+            .map(|s| TransferFingerprint::from_info(&s.info))
+            .collect();
+        fp.sort();
+        let snap =
+            tokio::task::spawn_blocking(move || Self::build_fleet_snapshot(backends, rows, fp))
+                .await
+                .map_err(|e| MonarrError::Internal(format!("preflight snapshot task failed: {e}")))?
+                .map_err(PayloadCheckFailure::into_monarr_error)?;
+        Ok(snap.blocker)
+    }
+
+    /// Verifies a batch of candidate files (e.g. a video and its own subtitles)
+    /// against a reusable, fingerprint-validated fleet snapshot while live-stat'ing
+    /// every matching-size, matching-name, and incomplete/zero-size torrent file.
+    pub async fn verify_batch_payloads_with_snapshot(
+        &self,
+        snapshot: &tokio::sync::Mutex<Option<FleetPayloadSnapshot>>,
+        released_hash: Option<&str>,
+        targets: &[(FileIdentity, PathBuf, PathBuf)],
+    ) -> std::result::Result<(), PayloadCheckFailure> {
+        if targets.is_empty() {
+            return Ok(());
+        }
+        let backends_len = self.active_backends().await.len();
+        if let Some(hash) = released_hash {
+            let registered_len = self.backends.read().await.len();
+            if !valid_v1_hash(hash) || backends_len == 0 || backends_len != registered_len {
+                return Err(PayloadCheckFailure::TargetDrifted(
+                    "Archived transfer absence is unverified.".into(),
+                ));
+            }
+            if targets[0].0.nlink != 2 {
+                return Err(PayloadCheckFailure::TargetDrifted(
+                    "Released file link count changed after detach.".into(),
+                ));
+            }
+            if targets[1..].iter().any(|(id, _, _)| id.nlink != 1) {
+                return Err(PayloadCheckFailure::TargetDrifted(
+                    "Companion subtitle link count changed.".into(),
+                ));
+            }
+        } else if backends_len == 0 || targets.iter().any(|(id, _, _)| id.nlink != 1) {
+            return Err(PayloadCheckFailure::TargetDrifted(
+                "Independent file ownership unverified.".into(),
+            ));
+        }
+
+        self.refresh_snapshot_if_needed(snapshot, released_hash.is_some())
+            .await?;
+
+        let (
+            blocker,
+            invalid_released_reason,
+            released_present,
+            backend_ptrs,
+            candidate_files,
+            missing_entries,
+            path_hits,
+            inode_hits,
+        ) = {
+            let guard = snapshot.lock().await;
+            let snap = guard.as_ref().ok_or_else(|| {
+                PayloadCheckFailure::TargetDrifted("Fleet snapshot unavailable.".into())
+            })?;
+            let released_present = released_hash.is_some_and(|h| {
+                let norm = h.trim().to_ascii_lowercase();
+                snap.active_hashes.contains(&norm) || snap.active_ids.contains(&norm)
+            });
+            let mut candidate_indices: HashSet<usize> =
+                snap.dynamic_files.iter().copied().collect();
+            let mut path_hits = Vec::new();
+            let mut inode_hits = Vec::new();
+            for (expected, current, original) in targets {
+                if let Some(meta) = snap
+                    .active_paths
+                    .get(current)
+                    .or_else(|| snap.active_paths.get(original))
+                {
+                    path_hits.push((meta.clone(), current.clone()));
+                }
+                if let Some(meta) = snap.active_inodes.get(&(expected.dev, expected.ino)) {
+                    inode_hits.push((meta.clone(), current.clone()));
+                }
+                if let Some(list) = snap.files_by_size.get(&expected.size_bytes) {
+                    candidate_indices.extend(list.iter().copied());
+                }
+                if let Some(name) = current.file_name() {
+                    if let Some(list) = snap.files_by_name.get(name) {
+                        candidate_indices.extend(list.iter().copied());
+                    }
+                }
+                if let Some(name) = original.file_name() {
+                    if let Some(list) = snap.files_by_name.get(name) {
+                        candidate_indices.extend(list.iter().copied());
                     }
                 }
             }
-            for sibling in rows {
-                for file in &sibling.info.files {
-                    let path = local_path(sibling.backend.as_ref(), &file.path)?;
-                    // stat follows aliases, including a symlink in a parent directory.
-                    let id = if let Some(names) = &local {
-                        if path == names.0 || path == names.1 {
-                            return Err(conflict());
+            let candidate_files: Vec<IndexedTorrentFile> = candidate_indices
+                .into_iter()
+                .map(|i| snap.indexed_files[i].clone())
+                .collect();
+            (
+                snap.blocker.clone(),
+                snap.invalid_released_reason.clone(),
+                released_present,
+                snap.backend_ptrs.clone(),
+                candidate_files,
+                snap.missing_safe.clone(),
+                path_hits,
+                inode_hits,
+            )
+        };
+
+        if let Some(b) = blocker {
+            return Err(PayloadCheckFailure::FleetBlocker(Box::new(b)));
+        }
+        if let Some(hash) = released_hash {
+            if !backend_ptrs
+                .iter()
+                .any(|c| c.kind() != TransferBackendKind::Usenet)
+            {
+                return Err(PayloadCheckFailure::TargetDrifted(
+                    "Archived transfer absence is unverified.".into(),
+                ));
+            }
+            if let Some(reason) = invalid_released_reason {
+                return Err(PayloadCheckFailure::TargetDrifted(reason));
+            }
+            if released_present {
+                return Err(PayloadCheckFailure::InUse {
+                    instance_id: String::new(),
+                    torrent_name: hash.to_owned(),
+                    info_hash: hash.to_owned(),
+                    message: format!(
+                        "Released torrent {hash} is still present in a download client."
+                    ),
+                });
+            }
+        }
+        if let Some((meta, path)) = path_hits.into_iter().chain(inode_hits).next() {
+            return Err(in_use_failure(&meta, &path));
+        }
+
+        let targets_owned = targets.to_vec();
+        tokio::task::spawn_blocking(move || {
+            let target_inodes: HashSet<(u64, u64)> = targets_owned
+                .iter()
+                .map(|(e, _, _)| (e.dev, e.ino))
+                .collect();
+            let target_sizes: HashSet<u64> =
+                targets_owned.iter().map(|(e, _, _)| e.size_bytes).collect();
+            for (expected, current, original) in &targets_owned {
+                check_local_target_state(expected, current, original)?;
+                for entry in &missing_entries {
+                    if current.starts_with(&entry.save_root)
+                        || original.starts_with(&entry.save_root)
+                        || entry
+                            .dl_root
+                            .as_ref()
+                            .is_some_and(|dr| current.starts_with(dr) || original.starts_with(dr))
+                    {
+                        let fname = file_label(&entry.path);
+                        return Err(PayloadCheckFailure::FleetBlocker(Box::new(make_blocker(
+                            "missing_file",
+                            &entry.meta,
+                            Some(&entry.path),
+                            format!(
+                                "Torrent '{}' on '{}' ({}) is missing file '{fname}' inside the library folder.",
+                                entry.meta.name, entry.meta.instance_id, entry.meta.state
+                            ),
+                        ))));
+                    }
+                }
+            }
+            for cand in candidate_files {
+                let is_usenet = cand.meta.backend_kind == TransferBackendKind::Usenet;
+                for place in &cand.places {
+                    if let Some((_, cur, _)) = targets_owned
+                        .iter()
+                        .find(|(_, cur, orig)| place == cur || place == orig)
+                    {
+                        return Err(in_use_failure(&cand.meta, cur));
+                    }
+                    match std::fs::metadata(place) {
+                        Ok(m) if m.is_file() => {
+                            let id = file_identity_from_meta(&m);
+                            if id.ino == 0 || target_inodes.contains(&(id.dev, id.ino)) {
+                                return Err(in_use_failure(&cand.meta, place));
+                            }
                         }
-                        match std::fs::metadata(&path) {
-                            Ok(meta) if meta.is_file() => file_identity_from_meta(&meta),
-                            #[cfg(unix)]
-                            Err(e) if e.kind() == std::io::ErrorKind::NotFound
-                                && missing_planned_file(&sibling, file, &path, names, dev) => continue,
-                            _ => return Err(conflict()),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            if !is_usenet
+                                && std::fs::symlink_metadata(place).is_ok()
+                                && (cand.size_bytes == 0 || target_sizes.contains(&cand.size_bytes))
+                            {
+                                let fname = file_label(place);
+                                return Err(PayloadCheckFailure::FleetBlocker(Box::new(make_blocker(
+                                    "symlink_path",
+                                    &cand.meta,
+                                    Some(place),
+                                    format!(
+                                        "File '{fname}' for torrent '{}' on '{}' ({}) is a symlink or broken link.",
+                                        cand.meta.name, cand.meta.instance_id, cand.meta.state
+                                    ),
+                                ))));
+                            }
                         }
-                    } else {
-                        StorageEngine::inspect_file(&path)?
-                    };
-                    if id.ino == 0 || (id.dev, id.ino) == (dev, ino) {
-                        return Err(conflict());
+                        Err(e) if !is_usenet => {
+                            let fname = file_label(place);
+                            return Err(PayloadCheckFailure::FleetBlocker(Box::new(make_blocker(
+                                "unreadable_file",
+                                &cand.meta,
+                                Some(place),
+                                format!(
+                                    "File '{fname}' for torrent '{}' on '{}' ({}) could not be read ({e}). Check mounts and permissions.",
+                                    cand.meta.name, cand.meta.instance_id, cand.meta.state
+                                ),
+                            ))));
+                        }
+                        _ => {}
                     }
                 }
             }
             Ok(())
         })
         .await
-        .map_err(|_| conflict())?
+        .map_err(|_| {
+            PayloadCheckFailure::TargetDrifted("Payload verification task interrupted.".into())
+        })??;
+
+        if released_hash.is_some() {
+            let registered = self.backends.read().await;
+            if registered.len() != backend_ptrs.len()
+                || registered.iter().zip(&backend_ptrs).any(|(now, prior)| {
+                    !Arc::ptr_eq(now, prior) || !self.is_backend_enabled(now.kind())
+                })
+            {
+                return Err(PayloadCheckFailure::TargetDrifted(
+                    "Connected download clients changed during verification.".into(),
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Builds a timestamped `BatchReviewReceipt` from a preview `RemovalReport`.
@@ -3207,6 +4176,308 @@ mod tests {
             .await
             .is_err());
         assert_eq!(std::fs::read(dest)?, b"keep");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cleanup_allows_benign_fleet_states_and_reports_specific_blockers() -> Result<()> {
+        use std::os::unix::fs::symlink;
+        struct MappedClient {
+            rows: Arc<tokio::sync::Mutex<Vec<TransferInfo>>>,
+            remote_prefix: PathBuf,
+            local_prefix: PathBuf,
+            instance: String,
+        }
+        #[async_trait::async_trait]
+        impl TransferBackend for MappedClient {
+            fn kind(&self) -> TransferBackendKind {
+                TransferBackendKind::Qbittorrent
+            }
+            fn name(&self) -> &str {
+                &self.instance
+            }
+            fn translate_remote_to_local(&self, remote: &Path) -> Result<PathBuf> {
+                if let Ok(rel) = remote.strip_prefix(&self.remote_prefix) {
+                    Ok(self.local_prefix.join(rel))
+                } else {
+                    Ok(remote.to_path_buf())
+                }
+            }
+            async fn list_transfers(&self) -> Result<Vec<TransferInfo>> {
+                Ok(self.rows.lock().await.clone())
+            }
+            async fn get_transfer(&self, _: &str) -> Result<Option<TransferInfo>> {
+                unreachable!()
+            }
+            async fn add_transfer(&self, _: AddTransferRequest) -> Result<TransferInfo> {
+                unreachable!()
+            }
+            async fn control_transfer(
+                &self,
+                _: &str,
+                _: TransferAction,
+                _: DeletePolicy,
+            ) -> Result<()> {
+                unreachable!()
+            }
+            async fn health_check(&self) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        let library = root.join("library");
+        let downloads = root.join("downloads");
+        let incomplete = root.join("incomplete");
+        std::fs::create_dir(&library)?;
+        std::fs::create_dir(&downloads)?;
+        std::fs::create_dir(&incomplete)?;
+        let old = library.join("old.mkv");
+        std::fs::write(&old, b"keep-data")?;
+        let id = StorageEngine::inspect_file(&old)?;
+        let remote_dl = PathBuf::from("/remote-dl");
+        let remote_inc = PathBuf::from("/remote-inc");
+
+        // Local partial file exists in incomplete/ with .!qB suffix.
+        std::fs::write(incomplete.join("partial.mkv.!qB"), b"partial")?;
+
+        let rows = Arc::new(tokio::sync::Mutex::new(vec![
+            // Unselected DoNotDownload file missing on disk.
+            TransferInfo {
+                id: "t1".into(),
+                info_hash: "1".repeat(40),
+                name: "SelectivePack".into(),
+                backend: TransferBackendKind::Qbittorrent,
+                instance_id: "qb-map".into(),
+                state: TransferState::Seeding,
+                client_state: Some("stalledUP".into()),
+                progress: 1.0,
+                save_path: remote_dl.clone(),
+                total_bytes: 200,
+                files: vec![TransferFile {
+                    path: remote_dl.join("pack/skipped.mkv"),
+                    size_bytes: 200,
+                    priority: TransferFilePriority::DoNotDownload,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            // Incomplete download with separate download_path and .!qB suffix (mapped).
+            TransferInfo {
+                id: "t2".into(),
+                info_hash: "2".repeat(40),
+                name: "ActivePartial".into(),
+                backend: TransferBackendKind::Qbittorrent,
+                instance_id: "qb-map".into(),
+                state: TransferState::Downloading,
+                client_state: Some("downloading".into()),
+                progress: 0.4,
+                save_path: remote_dl.clone(),
+                download_path: Some(remote_inc.clone()),
+                total_bytes: 100,
+                amount_left: Some(60),
+                files: vec![TransferFile {
+                    path: remote_dl.join("partial.mkv"),
+                    size_bytes: 100,
+                    progress: 0.4,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            // Paused incomplete uncreated file using remote-to-local path mapping.
+            TransferInfo {
+                id: "t3".into(),
+                info_hash: "3".repeat(40),
+                name: "PausedDL".into(),
+                backend: TransferBackendKind::Qbittorrent,
+                instance_id: "qb-map".into(),
+                state: TransferState::Paused,
+                client_state: Some("pausedDL".into()),
+                progress: 0.0,
+                save_path: remote_dl.clone(),
+                total_bytes: 500,
+                amount_left: Some(500),
+                files: vec![TransferFile {
+                    path: remote_dl.join("paused/ep.mkv"),
+                    size_bytes: 500,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            // Unfetched magnet with empty file list.
+            TransferInfo {
+                id: "t4".into(),
+                info_hash: "4".repeat(40),
+                name: "MagnetPending".into(),
+                backend: TransferBackendKind::Qbittorrent,
+                instance_id: "qb-map".into(),
+                state: TransferState::FetchingMetadata,
+                client_state: Some("metaDL".into()),
+                has_metadata: Some(false),
+                progress: 0.0,
+                total_bytes: 0,
+                files: vec![],
+                ..Default::default()
+            },
+            // Usenet item with empty file list.
+            TransferInfo {
+                id: "t5".into(),
+                info_hash: "5".repeat(40),
+                name: "UsenetJob".into(),
+                backend: TransferBackendKind::Usenet,
+                instance_id: "qb-map".into(),
+                state: TransferState::Downloading,
+                files: vec![],
+                ..Default::default()
+            },
+        ]));
+
+        struct DualPrefixMappedClient {
+            inner: MappedClient,
+            extra_remote: PathBuf,
+            extra_local: PathBuf,
+        }
+        #[async_trait::async_trait]
+        impl TransferBackend for DualPrefixMappedClient {
+            fn kind(&self) -> TransferBackendKind {
+                TransferBackendKind::Qbittorrent
+            }
+            fn name(&self) -> &str {
+                self.inner.name()
+            }
+            fn translate_remote_to_local(&self, remote: &Path) -> Result<PathBuf> {
+                if let Ok(rel) = remote.strip_prefix(&self.extra_remote) {
+                    Ok(self.extra_local.join(rel))
+                } else {
+                    self.inner.translate_remote_to_local(remote)
+                }
+            }
+            async fn list_transfers(&self) -> Result<Vec<TransferInfo>> {
+                self.inner.list_transfers().await
+            }
+            async fn get_transfer(&self, _: &str) -> Result<Option<TransferInfo>> {
+                unreachable!()
+            }
+            async fn add_transfer(&self, _: AddTransferRequest) -> Result<TransferInfo> {
+                unreachable!()
+            }
+            async fn control_transfer(
+                &self,
+                _: &str,
+                _: TransferAction,
+                _: DeletePolicy,
+            ) -> Result<()> {
+                unreachable!()
+            }
+            async fn health_check(&self) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let router = TransferRouter::new(Default::default());
+        router
+            .register_backend(Arc::new(DualPrefixMappedClient {
+                inner: MappedClient {
+                    rows: Arc::clone(&rows),
+                    remote_prefix: remote_dl.clone(),
+                    local_prefix: downloads.clone(),
+                    instance: "qb-map".into(),
+                },
+                extra_remote: remote_inc,
+                extra_local: incomplete.clone(),
+            }))
+            .await;
+
+        assert_eq!(router.preflight_fleet_payloads().await?, None);
+        let snap = tokio::sync::Mutex::new(None);
+        let targets = vec![(id.clone(), old.clone(), old.clone())];
+        router
+            .verify_batch_payloads_with_snapshot(&snap, None, &targets)
+            .await
+            .expect("benign fleet states must pass");
+
+        // Mid-batch symlink swap on a same-size candidate must be caught even with fresh snapshot.
+        let alias = downloads.join("partial.mkv");
+        symlink(&old, &alias)?;
+        let err = router
+            .verify_batch_payloads_with_snapshot(&snap, None, &targets)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, PayloadCheckFailure::InUse { .. }), "{err:?}");
+        std::fs::remove_file(&alias)?;
+
+        // Missing file on a completed torrent produces a specific FleetBlocker naming torrent/client/file.
+        rows.lock().await.push(TransferInfo {
+            id: "t6".into(),
+            info_hash: "6".repeat(40),
+            name: "BrokenSeed".into(),
+            backend: TransferBackendKind::Qbittorrent,
+            instance_id: "qb-map".into(),
+            state: TransferState::Seeding,
+            client_state: Some("missingFiles".into()),
+            progress: 1.0,
+            save_path: remote_dl.clone(),
+            total_bytes: 999,
+            files: vec![TransferFile {
+                path: remote_dl.join("gone/episode.mkv"),
+                size_bytes: 999,
+                progress: 1.0,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let blocker = router
+            .preflight_fleet_payloads()
+            .await?
+            .expect("missingFiles torrent must block");
+        assert_eq!(blocker.code, "missing_file");
+        assert_eq!(blocker.torrent_name, "BrokenSeed");
+        assert_eq!(blocker.instance_id, "qb-map");
+        assert_eq!(blocker.path.as_deref(), Some("episode.mkv"));
+        assert!(blocker.message.contains("BrokenSeed"));
+        assert!(blocker.message.contains("qb-map"));
+        assert!(blocker.message.contains("episode.mkv"));
+
+        // Snapshot immediately refreshes when fingerprint changes (new torrent added).
+        let snap2 = tokio::sync::Mutex::new(None);
+        rows.lock().await.pop();
+        router
+            .verify_batch_payloads_with_snapshot(&snap2, None, &targets)
+            .await
+            .expect("clean snapshot");
+        rows.lock().await.push(TransferInfo {
+            id: "t7".into(),
+            info_hash: "7".repeat(40),
+            name: "NewSeedUsingOld".into(),
+            backend: TransferBackendKind::Qbittorrent,
+            instance_id: "qb-map".into(),
+            state: TransferState::Seeding,
+            client_state: Some("stalledUP".into()),
+            progress: 1.0,
+            save_path: library.clone(),
+            total_bytes: id.size_bytes,
+            files: vec![TransferFile {
+                path: old.clone(),
+                size_bytes: id.size_bytes,
+                progress: 1.0,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        // Force fingerprint TTL expiry check.
+        if let Some(s) = snap2.lock().await.as_mut() {
+            s.last_fingerprint_check = Instant::now() - Duration::from_secs(5);
+        }
+        let err = router
+            .verify_batch_payloads_with_snapshot(&snap2, None, &targets)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, PayloadCheckFailure::InUse { ref torrent_name, .. } if torrent_name == "NewSeedUsingOld"),
+            "{err:?}"
+        );
         Ok(())
     }
 

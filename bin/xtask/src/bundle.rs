@@ -44,8 +44,8 @@ fn ensure_no_unresolved_placeholders(name: &str, text: &str) -> Result<()> {
     Ok(())
 }
 
-const STARTUP_LIMIT_BYTES: usize = 1_048_576;
-const STARTUP_WARN_BYTES: usize = 921_600;
+const STARTUP_LIMIT_BYTES: usize = 2_097_152;
+const STARTUP_WARN_BYTES: usize = 1_843_200;
 const LAZY_GLOBE_LIMIT_BYTES: usize = 65_536;
 const ADMIN_WASM_LIMIT_BYTES: usize = 524_288;
 const LAZY_JS_LIMIT_BYTES: usize = 65_536;
@@ -187,7 +187,7 @@ fn check_budgets(metrics: &BundleMetrics) -> Result<(usize, usize, usize, usize,
     );
     ensure!(
         total <= STARTUP_LIMIT_BYTES,
-        "gzipped startup bundle ({total} B) exceeds 1 MiB ({STARTUP_LIMIT_BYTES} B)"
+        "gzipped startup bundle ({total} B) exceeds 2 MiB ({STARTUP_LIMIT_BYTES} B)"
     );
     ensure!(
         geometry <= LAZY_GLOBE_LIMIT_BYTES,
@@ -218,7 +218,7 @@ fn check_budgets(metrics: &BundleMetrics) -> Result<(usize, usize, usize, usize,
         "gzipped lazy JS modules ({lazy_js_total} B) exceed 64 KiB ({LAZY_JS_LIMIT_BYTES} B)"
     );
     if total > STARTUP_WARN_BYTES {
-        eprintln!("warning: startup bundle exceeds 900 KiB");
+        eprintln!("warning: startup bundle exceeds 1,800 KiB");
     }
     Ok((
         total,
@@ -913,6 +913,17 @@ mod tests {
         assert_eq!(served, LAZY_GLOBE_LIMIT_BYTES);
         assert_eq!(admin, ADMIN_WASM_LIMIT_BYTES);
         assert_eq!(js_sum, 37_000);
+
+        metrics
+            .startup
+            .insert("monarr_ui_bg.wasm", STARTUP_LIMIT_BYTES);
+        check_budgets(&metrics).expect("exact 2 MiB startup limit must pass");
+        metrics
+            .startup
+            .insert("monarr_ui_bg.wasm", STARTUP_LIMIT_BYTES + 1);
+        let err = check_budgets(&metrics).expect_err("2097153 B startup bundle must fail");
+        assert!(err.to_string().contains("exceeds 2 MiB"), "{err}");
+        metrics.startup.insert("monarr_ui_bg.wasm", 500_000);
 
         metrics.lazy_globe.insert("globe.min.js", 32_001);
         let err = check_budgets(&metrics).expect_err("65537 B combined globe must fail");

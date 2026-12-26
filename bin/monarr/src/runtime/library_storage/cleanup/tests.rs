@@ -166,12 +166,14 @@ impl Effects for Fake {
     async fn release(&self, hash: &str, _: &[Step]) -> Result<()> {
         self.call("release", hash)
     }
-    async fn delete(&self, step: &Step) -> Result<u64> {
+    async fn delete(&self, step: &Step) -> std::result::Result<u64, StepError> {
         let n = self.seen.fetch_add(1, Ordering::SeqCst) + 1;
         if let Some((_, job)) = self.stop_at.as_ref().filter(|(at, _)| *at == n) {
             job.request_stop();
         }
-        self.call("delete", &step.id).map(|_| step.bytes)
+        self.call("delete", &step.id)
+            .map(|_| step.bytes)
+            .map_err(|e| StepError::FileKept(explain(&e)))
     }
 }
 
@@ -411,4 +413,116 @@ async fn same_resolution_tv_pairs_pick_smaller_exclude_triples_and_bind_digest()
     let p_same = Plan(vec![(None, vec![s_same])]);
     assert_ne!(p_target.digest(&policy, now), p_same.digest(&policy, now));
     Ok(())
+}
+
+#[tokio::test]
+async fn concurrent_run_groups_problems_past_cap_fail_fasts_on_blocker_and_dismisses() {
+    struct ConcurrentFake {
+        active: Arc<AtomicUsize>,
+        peak: Arc<AtomicUsize>,
+        blocker_at: Option<String>,
+        calls: Arc<AtomicUsize>,
+    }
+    impl Effects for ConcurrentFake {
+        fn playing(&self) -> bool {
+            false
+        }
+        async fn unchanged(&self) -> bool {
+            true
+        }
+        async fn release(&self, _: &str, _: &[Step]) -> Result<()> {
+            Ok(())
+        }
+        async fn delete(&self, step: &Step) -> std::result::Result<u64, StepError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let now = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+            self.peak.fetch_max(now, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            self.active.fetch_sub(1, Ordering::SeqCst);
+            if self.blocker_at.as_deref() == Some(step.id.as_str()) {
+                return Err(StepError::FleetBlocker(Box::new(FleetPayloadBlocker {
+                    code: "missing_file",
+                    instance_id: "qb-1".into(),
+                    torrent_name: "Broken".into(),
+                    info_hash: "a".repeat(40),
+                    state: "missingFiles".into(),
+                    path: Some("ep.mkv".into()),
+                    message: "Torrent 'Broken' is missing file 'ep.mkv'.".into(),
+                })));
+            }
+            if step.id.starts_with("fail-") {
+                return Err(StepError::FileKept("Same reason".into()));
+            }
+            Ok(step.bytes)
+        }
+    }
+
+    // 1. Concurrent standalone deletes + accurate problem_groups past MAX_PROBLEMS (200).
+    let mut steps: Vec<Step> = (0..6).map(|i| step(&format!("ok-{i}"))).collect();
+    steps.extend((0..210).map(|i| step(&format!("fail-{i}"))));
+    let p = Plan(vec![(None, steps)]);
+    let job = Job::default();
+    let fx = ConcurrentFake {
+        active: Arc::new(AtomicUsize::new(0)),
+        peak: Arc::new(AtomicUsize::new(0)),
+        blocker_at: None,
+        calls: Arc::new(AtomicUsize::new(0)),
+    };
+    let peak = fx.peak.clone();
+    let stop = job.begin(&p, &CancellationToken::new()).unwrap();
+    // Cannot dismiss while running.
+    assert!(job.dismiss().is_err());
+    run_with_concurrency(fx, p, job.clone(), stop, FAST, 3).await;
+    assert!(
+        peak.load(Ordering::SeqCst) >= 2,
+        "expected concurrent execution"
+    );
+    let snap = job.snapshot();
+    assert_eq!(snap["state"], "done");
+    assert_eq!(snap["deleted"], 6);
+    assert_eq!(snap["kept"], 210);
+    assert_eq!(snap["workers"], 3);
+    assert_eq!(snap["problems"].as_array().unwrap().len(), MAX_PROBLEMS);
+    assert_eq!(snap["problem_groups"][0]["reason"], "Same reason");
+    assert_eq!(snap["problem_groups"][0]["count"], 210);
+    assert_eq!(
+        snap["problem_groups"][0]["files"].as_array().unwrap().len(),
+        MAX_FILES_PER_GROUP
+    );
+    assert_eq!(
+        snap["problem_groups"][0]["truncated"],
+        210 - MAX_FILES_PER_GROUP
+    );
+    assert!(snap["elapsed_secs"].is_number());
+    job.dismiss().unwrap();
+    assert_eq!(job.snapshot(), Value::Null);
+
+    // 2. FleetBlocker fails fast without draining remaining queued steps.
+    let block_plan = Plan(vec![(
+        None,
+        (0..20).map(|i| step(&format!("b-{i}"))).collect(),
+    )]);
+    let job2 = Job::default();
+    let fx2 = ConcurrentFake {
+        active: Arc::new(AtomicUsize::new(0)),
+        peak: Arc::new(AtomicUsize::new(0)),
+        blocker_at: Some("b-0".into()),
+        calls: Arc::new(AtomicUsize::new(0)),
+    };
+    let calls = fx2.calls.clone();
+    let stop2 = job2.begin(&block_plan, &CancellationToken::new()).unwrap();
+    run_with_concurrency(fx2, block_plan, job2.clone(), stop2, FAST, 3).await;
+    let snap2 = job2.snapshot();
+    assert_eq!(snap2["state"], "blocked");
+    assert_eq!(snap2["stage"], "blocked");
+    assert_eq!(snap2["fleet_blocker"]["code"], "missing_file");
+    assert_eq!(snap2["fleet_blocker"]["torrent_name"], "Broken");
+    assert!(
+        calls.load(Ordering::SeqCst) <= 3,
+        "expected fail-fast <= 3 in-flight calls, got {}",
+        calls.load(Ordering::SeqCst)
+    );
+    // Blocked is terminal so dismiss succeeds cleanly.
+    job2.dismiss().unwrap();
+    assert_eq!(job2.snapshot(), Value::Null);
 }
