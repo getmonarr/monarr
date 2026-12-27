@@ -759,23 +759,13 @@ impl Database {
         bak_os.push(format!(".pre-migrate-v{from_version}-to-v{to_version}.bak"));
         let bak_path = std::path::PathBuf::from(bak_os);
 
-        if let Ok(meta) = std::fs::symlink_metadata(&bak_path) {
-            if meta.file_type().is_symlink() {
-                return Err(MonarrError::Database(format!(
-                    "refusing symlink pre-migration backup path '{}'",
-                    bak_path.display()
-                )));
-            }
-            if meta.is_file() && meta.len() > 0 {
-                return Ok(bak_path);
-            }
-        }
-
         let parent = db_path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
-        let stage_dir = parent.join(format!(
+        // SQLite NOFOLLOW also checks ancestor components (e.g. /var on macOS).
+        // Resolve the configured parent before creating the private directory.
+        let stage_dir = parent.canonicalize()?.join(format!(
             ".monarr-premigrate-stage-{}",
             uuid::Uuid::new_v4().simple()
         ));
@@ -815,6 +805,24 @@ impl Database {
                 MonarrError::Database(format!("pre-migration VACUUM INTO backup failed: {e}"))
             })?;
 
+        // Check the actual rollback image before changing either the previous
+        // recovery point or the live schema.
+        {
+            let snapshot = Connection::open_with_flags(
+                &tmp_db,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+            )
+            .map_err(|e| MonarrError::Database(format!("open staged migration backup: {e}")))?;
+            Self::register_policy_functions(&snapshot)?;
+            Self::verify_startup_quick_check(&snapshot)?;
+            if Self::current_applied_schema_version(&snapshot)? != from_version {
+                return Err(MonarrError::Database(
+                    "staged migration backup has the wrong schema version".into(),
+                ));
+            }
+        }
+
         #[cfg(unix)]
         {
             use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -831,11 +839,39 @@ impl Database {
             f.sync_all()?;
         }
 
+        // After a rollback the same schema pair can contain newer data. Keep
+        // one previous image per schema pair. Stage its hardlink privately
+        // so retries after failed migrations cannot accumulate full copies.
+        // The current rollback path remains intact until final publication.
+        #[cfg(unix)]
+        let dir = std::fs::File::open(parent)?;
+        match std::fs::symlink_metadata(&bak_path) {
+            Ok(meta) if meta.is_file() => {
+                let previous = bak_path.with_extension("previous.bak");
+                let link = stage_dir.join("previous.bak");
+                std::fs::hard_link(&bak_path, &link).map_err(|e| {
+                    MonarrError::Database(format!(
+                        "could not preserve previous migration backup '{}': {e}",
+                        bak_path.display()
+                    ))
+                })?;
+                std::fs::rename(&link, &previous)?;
+                #[cfg(unix)]
+                dir.sync_all()?;
+                tracing::info!(backup = %previous.display(), "preserved previous migration backup");
+            }
+            Ok(_) => {
+                return Err(MonarrError::Database(format!(
+                    "refusing non-regular pre-migration backup path '{}'",
+                    bak_path.display()
+                )));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
         std::fs::rename(&tmp_db, &bak_path)?;
         #[cfg(unix)]
-        if let Ok(dir) = std::fs::File::open(parent) {
-            let _ = dir.sync_all();
-        }
+        dir.sync_all()?;
         if let Some(p) = cleanup.0.take() {
             let _ = std::fs::remove_dir_all(p);
         }
@@ -2983,7 +3019,7 @@ mod tests {
             .unwrap();
         }
 
-        // Inspection and backup via `open_without_migrations` must NOT advance schema from 74 to 75.
+        // Inspection and backup via `open_without_migrations` must leave the old schema intact.
         let manual_bak = dir.path().join("pre-upgrade-manual.db");
         {
             let maint = Database::open_without_migrations(&db_path).unwrap();
@@ -3000,7 +3036,7 @@ mod tests {
             assert_eq!(max_v, 74);
         }
 
-        // Full `Database::open` must auto-create `0600` `.pre-migrate-v74-to-v75.bak` and migrate to 75.
+        // Full `Database::open` must create a private rollback snapshot and migrate to latest.
         {
             let db = Database::open(&db_path).unwrap();
             db.with_conn(|conn| {
@@ -3058,6 +3094,81 @@ mod tests {
             })
             .unwrap();
         assert_eq!(bak_v, 74);
+    }
+
+    #[test]
+    fn premigrate_backup_refreshes_on_repeat_upgrade_and_preserves_prior_data() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("repeat.db");
+        let prefix = format!("repeat.db.pre-migrate-v75-to-v{LATEST_SCHEMA_VERSION}");
+        let backup = dir.path().join(format!("{prefix}.bak"));
+        {
+            let mut conn = Connection::open(&path).unwrap();
+            Database::run_migrations_up_to(&mut conn, 75).unwrap();
+            conn.execute_batch("CREATE TABLE marker(value TEXT); INSERT INTO marker VALUES ('A');")
+                .unwrap();
+        }
+        drop(Database::open(&path).unwrap());
+        let original = std::fs::read(&backup).unwrap();
+
+        // Restore the old schema and continue using it before the next upgrade.
+        std::fs::copy(&backup, &path).unwrap();
+        Connection::open(&path)
+            .unwrap()
+            .execute("UPDATE marker SET value='B'", [])
+            .unwrap();
+        drop(Database::open(&path).unwrap());
+
+        let latest = Connection::open(&backup).unwrap();
+        assert_eq!(
+            Database::current_applied_schema_version(&latest).unwrap(),
+            75
+        );
+        let marker: String = latest
+            .query_row("SELECT value FROM marker", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(marker, "B");
+        drop(latest);
+        let previous = dir.path().join(format!("{prefix}.previous.bak"));
+        assert_eq!(std::fs::read(&previous).unwrap(), original);
+
+        // A third attempt rotates the single prior file instead of growing
+        // the directory by another database on every startup.
+        let second = std::fs::read(&backup).unwrap();
+        std::fs::copy(&backup, &path).unwrap();
+        drop(Database::open(&path).unwrap());
+        assert_eq!(std::fs::read(&previous).unwrap(), second);
+        assert_eq!(
+            std::fs::read_dir(dir.path())
+                .unwrap()
+                .filter(|e| e
+                    .as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(&prefix))
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn premigrate_backup_replaces_a_damaged_nonempty_snapshot() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("damaged.db");
+        let backup = dir.path().join(format!(
+            "damaged.db.pre-migrate-v75-to-v{LATEST_SCHEMA_VERSION}.bak"
+        ));
+        let mut conn = Connection::open(&path).unwrap();
+        Database::run_migrations_up_to(&mut conn, 75).unwrap();
+        drop(conn);
+        std::fs::write(&backup, b"truncated").unwrap();
+        drop(Database::open(&path).unwrap());
+        let snapshot = Connection::open(&backup).unwrap();
+        assert_eq!(
+            Database::current_applied_schema_version(&snapshot).unwrap(),
+            75
+        );
     }
 
     #[test]

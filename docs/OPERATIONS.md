@@ -130,7 +130,8 @@ docker tag ghcr.io/getmonarr/monarr:latest monarr:prev
 ### Step 3 — Stop Cleanly, Verify Zero WAL Sidecars & Promote New Release
 - `docker compose stop monarr` (`stop_grace_period: 25s` exceeds Monarr's `<=16s` shutdown budget) flushes `telemetry.db` and runs `PRAGMA wal_checkpoint(TRUNCATE)` on `monarr.db`.
 - Confirm `/config/monarr.db-wal` and `/config/monarr.db-shm` are absent after stop.
-- On startup, if the new release includes pending SQLite schema migrations (`cur_version < LATEST_SCHEMA_VERSION`), Monarr automatically writes a `0600` pre-migration snapshot (`monarr.db.pre-migrate-v<cur>-to-v<target>.bak`) before executing any migration DDL.
+- Before upgrading an existing, versioned SQLite database, Monarr stages a fresh snapshot, runs SQLite `quick_check`, and verifies the source schema version. The file `monarr.db.pre-migrate-v<cur>-to-v<target>.bak` holds the latest rollback point for that version pair. On Unix the new file has mode `0600`.
+- Repeating an upgrade after a rollback preserves the previous file as `monarr.db.pre-migrate-v<cur>-to-v<target>.previous.bak` before replacing the standard file. Monarr keeps two snapshots per version pair. Archive older snapshots separately before retrying and keep room for one fresh staging copy. If the filesystem cannot hardlink the previous file, migration stops. Move that file to separate backup storage while Monarr is stopped, verify the copy, then retry. Record the backup path from the startup log for this upgrade.
 - Verify post-upgrade health:
   ```bash
   curl -fsS http://127.0.0.1:8787/readyz
@@ -140,13 +141,9 @@ docker tag ghcr.io/getmonarr/monarr:latest monarr:prev
 ### Step 4 — Rollback Procedure
 1. **Same-schema rollback** (no DB migration ran): stop the candidate container/service, restore `monarr:prev` (or `/usr/local/bin/monarr.prev`), and start `monarr`.
 2. **Cross-migration rollback**: Monarr refuses to open a database whose `MAX(schema_migrations.version)` exceeds the binary's `LATEST_SCHEMA_VERSION` (fail-closed against forward-schema corruption). To roll back across a schema migration:
-   ```bash
-   docker compose stop monarr
-   # Restore the automatic pre-migration backup (or restore via `monarr db restore-snapshot`)
-   cp -p /config/monarr.db.pre-migrate-v74-to-v75.bak /config/monarr.db
-   rm -f /config/monarr.db-wal /config/monarr.db-shm
-   MONARR_IMAGE=monarr:prev docker compose up -d monarr
-   ```
+   - Stop Monarr with `docker compose stop monarr`. Locate the host directory mounted at `/config` (default `./config`). Confirm that `monarr.db-wal` and `monarr.db-shm` are absent. If either remains, preserve the database and sidecars together and resolve the incomplete shutdown before restoring.
+   - Save the current database separately. Copy the exact pre-migration `.bak` recorded for this upgrade to `monarr.db`, preserving file ownership and permissions. The restore discards changes made since that snapshot. Use a `.previous.bak` only when deliberately returning to an earlier attempt.
+   - Restart the previous image with `MONARR_IMAGE=monarr:prev docker compose up -d monarr` and verify readiness and library contents.
 
 ---
 
