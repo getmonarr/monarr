@@ -11,8 +11,8 @@ use std::{
 #[path = "../../../crates/monarr-web/ui_bundle.rs"]
 mod ui_bundle;
 use ui_bundle::{
-    compress_gzip, ensure_on_demand_modules_lazy, render_boot_with_all_modules, render_globe,
-    short_hash,
+    compress_gzip, ensure_on_demand_modules_lazy, ensure_swarm_module_lazy,
+    render_boot_with_swarm_css, render_globe, short_hash,
 };
 
 type Sizes = BTreeMap<&'static str, usize>;
@@ -50,6 +50,7 @@ const LAZY_GLOBE_LIMIT_BYTES: usize = 65_536;
 const ADMIN_WASM_LIMIT_BYTES: usize = 524_288;
 const LAZY_JS_LIMIT_BYTES: usize = 65_536;
 const LAZY_JS_MODULE_LIMIT_BYTES: usize = 32_768;
+const LAZY_SWARM_LIMIT_BYTES: usize = 131_072;
 
 #[derive(Debug)]
 struct BundleMetrics {
@@ -58,12 +59,14 @@ struct BundleMetrics {
     admin_wasm: usize,
     settings_wasm: usize,
     lazy_js: Sizes,
+    lazy_swarm: Sizes,
 }
 
 fn sizes(ui: &Path, dist: &Path) -> Result<BundleMetrics> {
     let mut startup = Sizes::new();
     let mut lazy_globe = Sizes::new();
     let mut lazy_js = Sizes::new();
+    let mut lazy_swarm = Sizes::new();
     let asset = |sizes: &mut Sizes, name| -> Result<String> {
         let raw = fs::read(dist.join(name)).with_context(|| format!("reading {name}"))?;
         ensure!(!raw.is_empty(), "empty asset {name}");
@@ -126,17 +129,24 @@ fn sizes(ui: &Path, dist: &Path) -> Result<BundleMetrics> {
     ] {
         lazy_js.insert(name, compress_gzip(bytes).len());
     }
-    let rendered = render_boot_with_all_modules(
+    let swarm_css_v = asset(&mut lazy_swarm, "monarr_swarm.css")?;
+    let swarm_js_v = asset(&mut lazy_swarm, "monarr_swarm.js")?;
+    let swarm_wasm_v = asset(&mut lazy_swarm, "monarr_swarm_bg.wasm")?;
+    let rendered = render_boot_with_swarm_css(
         &boot,
         &js,
         &short_hash(&player),
         &short_hash(&reader),
         &short_hash(&backlog),
         &short_hash(&workflows),
+        &swarm_css_v,
+        &swarm_js_v,
+        &swarm_wasm_v,
         &wasm,
     );
     ensure_no_unresolved_placeholders("monarr_boot.js", &rendered)?;
     ensure_on_demand_modules_lazy(&rendered).map_err(|e| anyhow::anyhow!(e))?;
+    ensure_swarm_module_lazy(&rendered).map_err(|e| anyhow::anyhow!(e))?;
     scan_js_csp_source("dist/monarr_boot.js", &rendered)?;
     scan_js_csp_source("dist/globe.min.js", &globe)?;
     startup.insert("monarr_boot.js", compress_gzip(rendered.as_bytes()).len());
@@ -146,15 +156,17 @@ fn sizes(ui: &Path, dist: &Path) -> Result<BundleMetrics> {
         admin_wasm,
         settings_wasm,
         lazy_js,
+        lazy_swarm,
     })
 }
 
-fn check_budgets(metrics: &BundleMetrics) -> Result<(usize, usize, usize, usize, usize)> {
+fn check_budgets(metrics: &BundleMetrics) -> Result<(usize, usize, usize, usize, usize, usize)> {
     let total = metrics.startup.values().sum::<usize>();
     let served_total_with_loader = metrics.lazy_globe.values().sum::<usize>();
     let geometry =
         served_total_with_loader - metrics.lazy_globe.get("globe.min.js").copied().unwrap_or(0);
     let lazy_js_total = metrics.lazy_js.values().sum::<usize>();
+    let lazy_swarm_total = metrics.lazy_swarm.values().sum::<usize>();
     println!(
         "{}",
         json!({
@@ -182,6 +194,12 @@ fn check_budgets(metrics: &BundleMetrics) -> Result<(usize, usize, usize, usize,
                 "limit": LAZY_JS_LIMIT_BYTES,
                 "module_limit": LAZY_JS_MODULE_LIMIT_BYTES,
                 "headroom_bytes": LAZY_JS_LIMIT_BYTES.saturating_sub(lazy_js_total),
+            },
+            "lazy_swarm_on_demand": {
+                "gzip_bytes": metrics.lazy_swarm,
+                "total": lazy_swarm_total,
+                "limit": LAZY_SWARM_LIMIT_BYTES,
+                "headroom_bytes": LAZY_SWARM_LIMIT_BYTES.saturating_sub(lazy_swarm_total),
             }
         })
     );
@@ -217,6 +235,10 @@ fn check_budgets(metrics: &BundleMetrics) -> Result<(usize, usize, usize, usize,
         lazy_js_total <= LAZY_JS_LIMIT_BYTES,
         "gzipped lazy JS modules ({lazy_js_total} B) exceed 64 KiB ({LAZY_JS_LIMIT_BYTES} B)"
     );
+    ensure!(
+        lazy_swarm_total <= LAZY_SWARM_LIMIT_BYTES,
+        "gzipped lazy swarm module ({lazy_swarm_total} B) exceeds 128 KiB ({LAZY_SWARM_LIMIT_BYTES} B)"
+    );
     if total > STARTUP_WARN_BYTES {
         eprintln!("warning: startup bundle exceeds 1,800 KiB");
     }
@@ -226,7 +248,41 @@ fn check_budgets(metrics: &BundleMetrics) -> Result<(usize, usize, usize, usize,
         served_total_with_loader,
         metrics.admin_wasm,
         lazy_js_total,
+        lazy_swarm_total,
     ))
+}
+
+/// Fail-closed check ensuring distributed JS/WASM/HTML assets never leak forbidden founder/seat identifiers.
+fn scan_dist_no_founder_leak(dist: &Path) -> Result<()> {
+    const FORBIDDEN: &[&str] = &[
+        "is_founder",
+        "Swarm_Root_SK",
+        "sequential_seat",
+        "seat_number",
+    ];
+    let mut files = Vec::new();
+    for ext in ["js", "wasm", "html"] {
+        collect_files_with_ext(dist, ext, false, &mut files)?;
+    }
+    ensure!(
+        !files.is_empty(),
+        "no dist assets found under {}",
+        dist.display()
+    );
+    for path in files {
+        let raw = fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
+        let text = String::from_utf8_lossy(&raw);
+        let lower = text.to_ascii_lowercase();
+        for needle in FORBIDDEN {
+            if lower.contains(&needle.to_ascii_lowercase()) {
+                bail!(
+                    "{}: forbidden founder/seat identifier `{needle}` leaked in dist asset",
+                    path.display()
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Strip `//` and `/* ... */` comments while preserving string literals and line numbers.
@@ -607,8 +663,8 @@ fn verify_site_and_brand_parity(root: &Path) -> Result<()> {
         .filter_map(|v| v.as_str())
         .collect();
     ensure!(
-        full_flags.len() == 28 && nas_flags.len() == 23,
-        "unexpected Cargo feature counts: full={}, nas-mediacenter={} (expected 28 and 23)",
+        full_flags.len() == 29 && nas_flags.len() == 25,
+        "unexpected Cargo feature counts: full={}, nas-mediacenter={} (expected 29 and 25)",
         full_flags.len(),
         nas_flags.len()
     );
@@ -618,13 +674,13 @@ fn verify_site_and_brand_parity(root: &Path) -> Result<()> {
     let site_all = parse_js_string_array(&main_js, "const ALL_FEATURES =")?;
     let site_nas = parse_js_string_array(&main_js, "'nas-mediacenter':")?;
     ensure!(
-        site_all.len() == 26,
-        "site/js/main.js ALL_FEATURES has {} modules, expected 26 runtime modules",
+        site_all.len() == 27,
+        "site/js/main.js ALL_FEATURES has {} modules, expected 27 runtime modules",
         site_all.len()
     );
     ensure!(
-        site_nas.len() == 21,
-        "site/js/main.js nas-mediacenter preset has {} modules, expected 21 runtime modules",
+        site_nas.len() == 22,
+        "site/js/main.js nas-mediacenter preset has {} modules, expected 22 runtime modules",
         site_nas.len()
     );
     let expected_all: BTreeSet<&str> = full_flags
@@ -635,7 +691,7 @@ fn verify_site_and_brand_parity(root: &Path) -> Result<()> {
     let expected_nas: BTreeSet<&str> = nas_flags
         .iter()
         .copied()
-        .filter(|&f| !matches!(f, "archive" | "reader-check"))
+        .filter(|&f| !matches!(f, "archive" | "maker" | "reader-check"))
         .collect();
     ensure!(
         site_all.iter().copied().collect::<BTreeSet<_>>() == expected_all,
@@ -650,8 +706,8 @@ fn verify_site_and_brand_parity(root: &Path) -> Result<()> {
         fs::read_to_string(root.join("site/index.html")).context("reading site/index.html")?;
     let chip_count = index_html.matches("data-feature-chip=\"").count();
     ensure!(
-        chip_count == 26,
-        "site/index.html has {chip_count} data-feature-chip buttons, expected 26"
+        chip_count == 27,
+        "site/index.html has {chip_count} data-feature-chip buttons, expected 27"
     );
 
     for svg in [
@@ -716,7 +772,9 @@ fn run_at(root: &Path, staged_dist: Option<&Path>) -> Result<()> {
     }
     let ui = root.join("crates/monarr-web/src/ui");
     let dist = ui.join("dist");
-    let metrics = sizes(&ui, staged_dist.unwrap_or(&dist))?;
+    let target_dist = staged_dist.unwrap_or(&dist);
+    scan_dist_no_founder_leak(target_dist)?;
+    let metrics = sizes(&ui, target_dist)?;
     check_budgets(&metrics)?;
     Ok(())
 }
@@ -761,6 +819,13 @@ mod tests {
         .unwrap();
         fs::write(dist.join("monarr_globe.js"), "export function g(){}").unwrap();
         fs::write(dist.join("monarr_globe_bg.wasm"), b"\0asm\x01\0\0\0g").unwrap();
+        fs::write(dist.join("monarr_swarm.css"), ".swarm-shell{gap:1rem}").unwrap();
+        fs::write(
+            dist.join("monarr_swarm.js"),
+            "export function mount_swarm(){} export function unmount_swarm(){}",
+        )
+        .unwrap();
+        fs::write(dist.join("monarr_swarm_bg.wasm"), b"\0asm\x01\0\0\0s").unwrap();
         fs::write(
             dist.join("globe.min.js"),
             "const a='/assets/monarr-globe.js?v=__GLOBE_JS_V__',b='/assets/monarr-globe.wasm?v=__GLOBE_WASM_V__';",
@@ -779,6 +844,7 @@ mod tests {
              else if('workflow'in e)await import('/assets/monarr-workflows.js?v=__WORKFLOWS_V__');\
              else await import('/assets/monarr-backlog.js?v=__BACKLOG_V__');\
              },!0);\
+             window.monarrLoadSwarm=async s=>{const c='/assets/monarr-swarm.css?v=__SWARM_CSS_V__';void c;const m=await import('/assets/monarr-swarm.js?v=__SWARM_JS_V__');await m.default({module_or_path:'/assets/monarr-swarm.wasm?v=__SWARM_WASM_V__'});m.mount_swarm(s);};\
              i('/assets/monarr-ui.wasm?v=__WASM_V__');",
         )
         .unwrap();
@@ -812,13 +878,16 @@ mod tests {
         assert_eq!(metrics.lazy_js.len(), 4);
 
         let dist = ui.join("dist");
-        let expected_boot = render_boot_with_all_modules(
+        let expected_boot = render_boot_with_swarm_css(
             &fs::read_to_string(dist.join("monarr_boot.js")).unwrap(),
             &short_hash(&fs::read(dist.join("monarr_ui.js")).unwrap()),
             &short_hash(&fs::read(ui.join("player.js")).unwrap()),
             &short_hash(&fs::read(ui.join("reader.js")).unwrap()),
             &short_hash(&fs::read(ui.join("backlog.js")).unwrap()),
             &short_hash(&fs::read(ui.join("workflows.js")).unwrap()),
+            &short_hash(&fs::read(dist.join("monarr_swarm.css")).unwrap()),
+            &short_hash(&fs::read(dist.join("monarr_swarm.js")).unwrap()),
+            &short_hash(&fs::read(dist.join("monarr_swarm_bg.wasm")).unwrap()),
             &short_hash(&fs::read(dist.join("monarr_ui_bg.wasm")).unwrap()),
         );
         assert_eq!(find_unresolved_placeholder(&expected_boot), None);
@@ -901,18 +970,32 @@ mod tests {
         let mut lazy_js = BTreeMap::new();
         lazy_js.insert("workflows.js", 25_000);
         lazy_js.insert("player.js", 12_000);
+        let mut lazy_swarm = BTreeMap::new();
+        lazy_swarm.insert("monarr_swarm.js", 10_000);
+        lazy_swarm.insert("monarr_swarm_bg.wasm", LAZY_SWARM_LIMIT_BYTES - 10_000);
         let mut metrics = BundleMetrics {
             startup,
             lazy_globe,
             admin_wasm: ADMIN_WASM_LIMIT_BYTES,
             settings_wasm: ADMIN_WASM_LIMIT_BYTES,
             lazy_js,
+            lazy_swarm,
         };
-        let (_, _, served, admin, js_sum) =
+        let (_, _, served, admin, js_sum, swarm_sum) =
             check_budgets(&metrics).expect("exact limits must pass");
         assert_eq!(served, LAZY_GLOBE_LIMIT_BYTES);
         assert_eq!(admin, ADMIN_WASM_LIMIT_BYTES);
         assert_eq!(js_sum, 37_000);
+        assert_eq!(swarm_sum, LAZY_SWARM_LIMIT_BYTES);
+
+        metrics
+            .lazy_swarm
+            .insert("monarr_swarm_bg.wasm", LAZY_SWARM_LIMIT_BYTES - 9_999);
+        let err = check_budgets(&metrics).expect_err("131073 B lazy swarm must fail");
+        assert!(err.to_string().contains("lazy swarm"), "{err}");
+        metrics
+            .lazy_swarm
+            .insert("monarr_swarm_bg.wasm", LAZY_SWARM_LIMIT_BYTES - 10_000);
 
         metrics
             .startup
@@ -1050,5 +1133,33 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn founder_leak_scanner_and_swarm_lazy_gate_fail_closed() {
+        let ui = temp_ui_dir("swarm-gate");
+        seed_valid_ui(&ui);
+        scan_dist_no_founder_leak(&ui.join("dist")).expect("clean dist must pass");
+        fs::write(
+            ui.join("dist/monarr_swarm.js"),
+            "const x = 'Swarm_Root_SK';",
+        )
+        .unwrap();
+        let err = scan_dist_no_founder_leak(&ui.join("dist")).expect_err("must reject leak");
+        assert!(err.to_string().contains("Swarm_Root_SK"), "{err}");
+        assert!(ensure_swarm_module_lazy("import '/assets/monarr-swarm.js?v=1';").is_err());
+        assert!(ensure_swarm_module_lazy(
+            "const l='/assets/monarr-swarm.css?v=0';window.monarrLoadSwarm=async s=>{const m=await import('/assets/monarr-swarm.js?v=1');await m.default({module_or_path:'/assets/monarr-swarm.wasm?v=2'});};"
+        )
+        .is_err());
+        assert!(ensure_swarm_module_lazy(
+            "window.monarrLoadSwarm=async s=>{const c='/assets/monarr-swarm.css?v=0';const m=await import('/assets/monarr-swarm.js?v=1');await m.default({module_or_path:'/assets/monarr-swarm.wasm?v=2'});};"
+        )
+        .is_ok());
+        assert!(ensure_swarm_module_lazy(
+            "window.monarrLoadSwarm=(async s=>{const c='/assets/monarr-swarm.css?v=0';const m=await import('/assets/monarr-swarm.js?v=1');await m.default({module_or_path:'/assets/monarr-swarm.wasm?v=2'});})();"
+        )
+        .is_err());
+        let _ = fs::remove_dir_all(&ui);
     }
 }

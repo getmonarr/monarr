@@ -122,7 +122,8 @@ impl Queue {
             let blocked = report.with(|r| i_field(r, &["blocked"])).max(0) as usize;
             let modules = usize::from(app.module_counts().2 > 0);
             let indexers = usize::from(reports.get().indexers.is_some_and(|i| i.issues > 0));
-            blocked + modules + indexers + vpn_fault_count(app)
+            let swarm_urgent = reports.get().swarm.map_or(0, |s| s.urgent_count);
+            blocked + modules + indexers + swarm_urgent + vpn_fault_count(app)
         });
         let queue = Self {
             report,
@@ -137,7 +138,7 @@ impl Queue {
             queue.again.track();
             let epoch = read.get_untracked().wrapping_add(1);
             read.set(epoch);
-            if !app.module_active("bt-external") && !app.module_active("usenet") {
+            if !app.has_transfer_client() {
                 report.set(Value::Null);
                 queue.checked.set(String::new());
                 return;

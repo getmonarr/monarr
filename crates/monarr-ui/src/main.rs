@@ -223,6 +223,25 @@ fn App() -> impl IntoView {
                 // would overwrite a newer transfer list with stale badges.
                 fetch_qbit_instances(app);
             }
+            if kind == "swarm_alert"
+                || (kind == "notification_dispatched"
+                    && s_field(&ev_val, &["tier"]).eq_ignore_ascii_case("urgent"))
+            {
+                app.trigger_refresh();
+                let tier = s_field(&ev_val, &["tier"]);
+                if kind == "notification_dispatched"
+                    || tier.is_empty()
+                    || tier.eq_ignore_ascii_case("urgent")
+                {
+                    let msg = s_field(&ev_val, &["summary", "title", "message"]);
+                    let toast_msg = if msg.is_empty() {
+                        "Mycelium urgent alert"
+                    } else {
+                        msg
+                    };
+                    app.toast("warn", toast_msg);
+                }
+            }
             if kind.starts_with("live_tv_") {
                 app.livetv_event_tick.update(|n| *n += 1);
             }

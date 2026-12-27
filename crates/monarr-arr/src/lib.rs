@@ -602,6 +602,26 @@ impl ArrEcosystemRegistry {
                     safety_badges: vec!["read_only"],
                 },
             },
+            ArrModuleMeta {
+                id: ModuleId::Swarm,
+                archetype: ArrArchetype::TransportAndLifecycle,
+                upstream_projects: vec!["monarr-bt", "monarr-capmail"],
+                display_name: "MonarrSwarm",
+                shared_foundation:
+                    "Embedded monarr-bt (BEP-27 strict, public discovery compiled out) + monarr-capmail",
+                dissimilar_axes: vec![
+                    "Isolated invite-only private swarm behind 4 BTN/PTP isolation walls",
+                    "Phase 0 foundation wired and disabled by default; runtime lands in Phases 1–5",
+                ],
+                supported_kinds: vec![],
+                default_categories: vec![],
+                ui_surface: UiSurfaceSpec {
+                    primary_tab: "pipeline",
+                    supports_provenance: true,
+                    supports_dry_run: true,
+                    safety_badges: vec!["isolated", "disabled_by_default"],
+                },
+            },
         ];
         out
     }
@@ -674,6 +694,7 @@ impl ArrEcosystemRegistry {
             ModuleId::Plex => &["plex", "pms"],
             ModuleId::Web => &["web", "ui"],
             ModuleId::Mcp => &["mcp"],
+            ModuleId::Swarm => &["swarm", "monarr-swarm", "monarr_swarm"],
         }
     }
 
@@ -714,6 +735,11 @@ impl ArrEcosystemRegistry {
                 "experimental",
                 false,
                 "Experimental NNTP/yEnc engine (disabled by default; native archive/PAR2 qualification remains partial)",
+            ),
+            ModuleId::Swarm => (
+                "preview_only",
+                false,
+                "MonarrSwarm foundation wired (disabled by default; runtime subsystems land in Phases 1–5)",
             ),
             ModuleId::MediaMusic => (
                 "shadow_preview",
@@ -1028,7 +1054,7 @@ mod tests {
         let ids: HashSet<ModuleId> = meta.iter().map(|m| m.id).collect();
         assert_eq!(ids.len(), meta.len());
         assert_eq!(meta.len(), ModuleId::ALL.len());
-        assert_eq!(meta.len(), 26);
+        assert_eq!(meta.len(), 27);
 
         let expected: HashSet<ModuleId> = ModuleId::ALL.iter().copied().collect();
         assert_eq!(
@@ -1123,8 +1149,8 @@ mod tests {
             .collect();
 
         let eco = ArrEcosystemRegistry::ecosystem_json(&live);
-        assert_eq!(eco["total_modules"], 26);
-        assert_eq!(eco["registry_total"], 26);
+        assert_eq!(eco["total_modules"], 27);
+        assert_eq!(eco["registry_total"], 27);
         assert_eq!(eco["archetypes"].as_array().map(Vec::len), Some(6));
         let group_sum: usize = eco["archetypes"]
             .as_array()
@@ -1132,7 +1158,7 @@ mod tests {
             .iter()
             .map(|g| g["module_count"].as_u64().unwrap() as usize)
             .sum();
-        assert_eq!(group_sum, 26);
+        assert_eq!(group_sum, 27);
 
         let all_entries: Vec<&Value> = eco["archetypes"]
             .as_array()

@@ -59,6 +59,10 @@ pub fn week_shelf(app: AppState) -> AnyView {
         let _ = app.refresh_tick.get();
         let n = generation.get_untracked().wrapping_add(1);
         generation.set(n);
+        if !app.module_active("media-tv") && !app.module_active("media-movies") {
+            events.set(Some(Ok(Vec::new())));
+            return;
+        }
         leptos::task::spawn_local_scoped_with_cancellation(async move {
             let today = local_today();
             // Pad the UTC request, then sort releases into local days.

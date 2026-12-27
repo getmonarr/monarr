@@ -96,6 +96,7 @@ pub fn module_config_key(id: ModuleId) -> &'static str {
     match id {
         ModuleId::Indexers => "indexers",
         ModuleId::BtExternal => "bt_external",
+        ModuleId::Swarm => "swarm",
         ModuleId::Usenet => "usenet",
         ModuleId::MediaTv => "media_tv",
         ModuleId::MediaMovies => "media_movies",

@@ -2658,31 +2658,40 @@ pub fn indexers_workspace() -> AnyView {
         let _tick = app.refresh_tick.get();
         let pseq = prof_seq.get_untracked().wrapping_add(1);
         prof_seq.set(pseq);
-        spawn_req_res(
-            "GET",
-            "/api/v1/profiles/quality?kind=tv".to_string(),
-            None,
-            Box::new(move |res| {
-                if prof_seq.try_get_untracked() == Some(pseq) {
-                    if let Ok(v) = res {
-                        let _ = tv_profiles.try_set(arr_field(&v, &["profiles", "items"]).to_vec());
+        if app.module_active("media-tv") {
+            spawn_req_res(
+                "GET",
+                "/api/v1/profiles/quality?kind=tv".to_string(),
+                None,
+                Box::new(move |res| {
+                    if prof_seq.try_get_untracked() == Some(pseq) {
+                        if let Ok(v) = res {
+                            let _ =
+                                tv_profiles.try_set(arr_field(&v, &["profiles", "items"]).to_vec());
+                        }
                     }
-                }
-            }),
-        );
-        spawn_req_res(
-            "GET",
-            "/api/v1/profiles/quality?kind=movie".to_string(),
-            None,
-            Box::new(move |res| {
-                if prof_seq.try_get_untracked() == Some(pseq) {
-                    if let Ok(v) = res {
-                        let _ =
-                            movie_profiles.try_set(arr_field(&v, &["profiles", "items"]).to_vec());
+                }),
+            );
+        } else {
+            tv_profiles.set(Vec::new());
+        }
+        if app.module_active("media-movies") {
+            spawn_req_res(
+                "GET",
+                "/api/v1/profiles/quality?kind=movie".to_string(),
+                None,
+                Box::new(move |res| {
+                    if prof_seq.try_get_untracked() == Some(pseq) {
+                        if let Ok(v) = res {
+                            let _ = movie_profiles
+                                .try_set(arr_field(&v, &["profiles", "items"]).to_vec());
+                        }
                     }
-                }
-            }),
-        );
+                }),
+            );
+        } else {
+            movie_profiles.set(Vec::new());
+        }
     }));
 
     let toolbar = d::show_if_boxed(

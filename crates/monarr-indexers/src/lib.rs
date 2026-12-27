@@ -20,6 +20,7 @@ mod proxy_tests;
 pub mod ptp;
 pub mod rss;
 mod search_pages;
+pub mod swarm;
 pub mod telemetry;
 pub mod torznab;
 
@@ -316,6 +317,33 @@ pub fn validate_indexer_url_for_kind(
     kind: IndexerKind,
 ) -> Result<url::Url> {
     let trimmed = raw.trim();
+    if kind == IndexerKind::MonarrSwarm {
+        let candidate = if trimmed.is_empty() {
+            "monarr-swarm+https://swarm.local/"
+        } else {
+            trimmed
+        };
+        let stripped = candidate
+            .strip_prefix("monarr-swarm+https://")
+            .or_else(|| candidate.strip_prefix("MONARR-SWARM+HTTPS://"))
+            .ok_or_else(|| {
+                MonarrError::Policy(format!(
+                    "MonarrSwarm indexer '{indexer_id}' URL must use monarr-swarm+https:// scheme"
+                ))
+            })?;
+        let http_probe = format!("https://{stripped}");
+        let parsed = url::Url::parse(&http_probe).map_err(|e| {
+            MonarrError::Config(format!(
+                "invalid MonarrSwarm indexer '{indexer_id}' url: {e}"
+            ))
+        })?;
+        if parsed.host_str().is_some_and(is_btn_domain) || is_btn_domain(&http_probe) {
+            return Err(MonarrError::Policy(format!(
+                "MonarrSwarm indexer '{indexer_id}' cannot target BTN domain"
+            )));
+        }
+        return Ok(parsed);
+    }
     if kind == IndexerKind::BtnJsonRpc && trimmed.is_empty() {
         return url::Url::parse("https://api.broadcasthe.net/")
             .map_err(|e| MonarrError::Internal(format!("invalid default BTN URL: {e}")));
@@ -2676,6 +2704,7 @@ pub struct IndexerHub {
     provider_arbiters: Arc<tokio::sync::Mutex<HashMap<String, Arc<gate::ProviderArbiter>>>>,
     enable_torznab_proxy: Arc<AtomicBool>,
     runtime_configs: Arc<RwLock<HashMap<String, RuntimeIndexerEntry>>>,
+    swarm_provider: Arc<std::sync::RwLock<Option<Arc<dyn swarm::SwarmCatalogProvider>>>>,
     pub(crate) indexers: Arc<RwLock<Vec<ManagedIndexer>>>,
     last_synced_at: Arc<RwLock<Option<DateTime<Utc>>>>,
     last_sync_sources: Arc<RwLock<Vec<ArrIndexerSourceSummary>>>,
@@ -2773,6 +2802,29 @@ impl IndexerHub {
         events: EventBus,
         clock: Arc<dyn IndexerClock>,
     ) -> Result<Self> {
+        Self::from_configs_and_arr_with_proxy_clock_and_swarm(
+            configs,
+            arr_sources,
+            proxy_cfg,
+            enable_torznab_proxy,
+            db,
+            events,
+            clock,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_configs_and_arr_with_proxy_clock_and_swarm(
+        configs: &[IndexerConfig],
+        arr_sources: &[ArrSourceConfig],
+        proxy_cfg: &IndexersProxyConfig,
+        enable_torznab_proxy: bool,
+        db: Database,
+        events: EventBus,
+        clock: Arc<dyn IndexerClock>,
+        swarm_provider: Option<Arc<dyn swarm::SwarmCatalogProvider>>,
+    ) -> Result<Self> {
         for cfg in configs {
             Self::validate_definition(cfg)?;
         }
@@ -2820,6 +2872,7 @@ impl IndexerHub {
             configs,
             static_btn_budget.clone(),
             &clock,
+            swarm_provider.as_ref(),
         );
         // Share in-memory quota + arbiter across static indexers targeting the same tracker scope.
         let mut static_quotas: HashMap<String, Arc<PersistentHourlyQuotaBudget>> = HashMap::new();
@@ -2871,6 +2924,7 @@ impl IndexerHub {
             provider_arbiters: Arc::new(tokio::sync::Mutex::new(initial_arbiters)),
             enable_torznab_proxy: Arc::new(AtomicBool::new(enable_torznab_proxy)),
             runtime_configs: Arc::new(RwLock::new(HashMap::new())),
+            swarm_provider: Arc::new(std::sync::RwLock::new(swarm_provider)),
             indexers: Arc::new(RwLock::new(list)),
             last_synced_at: Arc::new(RwLock::new(None)),
             last_sync_sources: Arc::new(RwLock::new(Vec::new())),
@@ -2890,6 +2944,41 @@ impl IndexerHub {
 
     pub fn clock(&self) -> &Arc<dyn IndexerClock> {
         &self.clock
+    }
+
+    /// Attach or replace the runtime [`swarm::SwarmCatalogProvider`] used by
+    /// `IndexerKind::MonarrSwarm` entries, rebuilding any already-loaded entries.
+    pub async fn set_swarm_catalog_provider(
+        &self,
+        provider: Option<Arc<dyn swarm::SwarmCatalogProvider>>,
+    ) {
+        *self
+            .swarm_provider
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = provider.clone();
+        let mut guard = self.indexers.write().await;
+        for m in guard.iter_mut() {
+            if m.cfg.kind == IndexerKind::MonarrSwarm {
+                m.client = match provider.clone() {
+                    Some(p) => Arc::new(swarm::SwarmIndexer::new(
+                        m.cfg.id.clone(),
+                        m.cfg.name.clone(),
+                        p,
+                    )),
+                    None => Arc::new(swarm::SwarmIndexer::disabled(
+                        m.cfg.id.clone(),
+                        m.cfg.name.clone(),
+                    )),
+                };
+            }
+        }
+    }
+
+    fn current_swarm_provider(&self) -> Option<Arc<dyn swarm::SwarmCatalogProvider>> {
+        self.swarm_provider
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     async fn ensure_btn_budget(&self, cap: u32, reserve: u32) -> Arc<PersistentHourlyQuotaBudget> {
@@ -3169,10 +3258,30 @@ impl IndexerHub {
     fn build_managed_indexer(
         http: &Client,
         http_no_proxy: &Client,
+        cfg: IndexerConfig,
+        meta: IndexerMeta,
+        shared_btn_budget: Option<Arc<PersistentHourlyQuotaBudget>>,
+        clock: &Arc<dyn IndexerClock>,
+    ) -> ManagedIndexer {
+        Self::build_managed_indexer_with_swarm(
+            http,
+            http_no_proxy,
+            cfg,
+            meta,
+            shared_btn_budget,
+            clock,
+            None,
+        )
+    }
+
+    fn build_managed_indexer_with_swarm(
+        http: &Client,
+        http_no_proxy: &Client,
         mut cfg: IndexerConfig,
         mut meta: IndexerMeta,
         shared_btn_budget: Option<Arc<PersistentHourlyQuotaBudget>>,
         clock: &Arc<dyn IndexerClock>,
+        swarm_provider: Option<&Arc<dyn swarm::SwarmCatalogProvider>>,
     ) -> ManagedIndexer {
         // Resolve the definition before choosing a transport. A private YAML
         // tracker must not inherit a shared route via a generic Torznab kind.
@@ -3363,6 +3472,17 @@ impl IndexerHub {
                 IndexerKind::Nyaa => {
                     Arc::new(rss::NyaaAdapter::new(cfg.clone(), active_http.clone()))
                 }
+                IndexerKind::MonarrSwarm => match swarm_provider {
+                    Some(provider) => Arc::new(swarm::SwarmIndexer::new(
+                        cfg.id.clone(),
+                        cfg.name.clone(),
+                        Arc::clone(provider),
+                    )),
+                    None => Arc::new(swarm::SwarmIndexer::disabled(
+                        cfg.id.clone(),
+                        cfg.name.clone(),
+                    )),
+                },
             }
         };
         let supported_kinds = infer_supported_kinds(&cfg.categories);
@@ -3373,7 +3493,7 @@ impl IndexerHub {
                 IndexerKind::BeyondHd => {
                     vec![ExternalIdScheme::Imdb, ExternalIdScheme::Tmdb]
                 }
-                IndexerKind::Unit3d => {
+                IndexerKind::Unit3d | IndexerKind::MonarrSwarm => {
                     vec![
                         ExternalIdScheme::Imdb,
                         ExternalIdScheme::Tmdb,
@@ -3441,6 +3561,7 @@ impl IndexerHub {
         configs: &[IndexerConfig],
         shared_btn_budget: Option<Arc<PersistentHourlyQuotaBudget>>,
         clock: &Arc<dyn IndexerClock>,
+        swarm_provider: Option<&Arc<dyn swarm::SwarmCatalogProvider>>,
     ) -> Vec<ManagedIndexer> {
         configs
             .iter()
@@ -3456,7 +3577,7 @@ impl IndexerHub {
                 } else {
                     None
                 };
-                Self::build_managed_indexer(
+                Self::build_managed_indexer_with_swarm(
                     http,
                     http_no_proxy,
                     cfg.clone(),
@@ -3473,6 +3594,7 @@ impl IndexerHub {
                     },
                     btn_budget_arg,
                     clock,
+                    swarm_provider,
                 )
             })
             .collect()
@@ -3484,6 +3606,7 @@ impl IndexerHub {
         entry: RuntimeIndexerEntry,
         shared_btn_budget: Option<Arc<PersistentHourlyQuotaBudget>>,
         clock: &Arc<dyn IndexerClock>,
+        swarm_provider: Option<&Arc<dyn swarm::SwarmCatalogProvider>>,
     ) -> ManagedIndexer {
         let cfg = entry.cfg;
         let protocol = if cfg.kind == IndexerKind::Newznab {
@@ -3499,7 +3622,8 @@ impl IndexerHub {
             | IndexerKind::FileList
             | IndexerKind::Avistaz
             | IndexerKind::Unit3d
-            | IndexerKind::Gazelle => Some("private".to_string()),
+            | IndexerKind::Gazelle
+            | IndexerKind::MonarrSwarm => Some("private".to_string()),
             IndexerKind::TorrentRss | IndexerKind::Nyaa => Some("public".to_string()),
             IndexerKind::Torznab | IndexerKind::Newznab => None,
         };
@@ -3512,6 +3636,7 @@ impl IndexerHub {
             IndexerKind::Avistaz => Some("AvistaZ".to_string()),
             IndexerKind::Unit3d => Some("UNIT3D".to_string()),
             IndexerKind::Gazelle => Some("Gazelle".to_string()),
+            IndexerKind::MonarrSwarm => Some("MonarrSwarm".to_string()),
             _ => None,
         };
         let categories_count = cfg.categories.len();
@@ -3521,7 +3646,7 @@ impl IndexerHub {
         } else {
             None
         };
-        Self::build_managed_indexer(
+        Self::build_managed_indexer_with_swarm(
             http,
             http_no_proxy,
             cfg,
@@ -3538,6 +3663,7 @@ impl IndexerHub {
             },
             btn_budget_arg,
             clock,
+            swarm_provider,
         )
     }
 
@@ -3749,12 +3875,14 @@ impl IndexerHub {
         } else {
             None
         };
+        let swarm_provider = self.current_swarm_provider();
         let mut new_list = Self::build_static_managed_with_budget(
             &self.http,
             &self.http_no_proxy,
             &self.static_configs,
             static_btn_budget,
             &self.clock,
+            swarm_provider.as_ref(),
         );
         let sources = Vec::new();
         let errors = BTreeMap::new();
@@ -3795,6 +3923,7 @@ impl IndexerHub {
                 rt_entry,
                 shared_btn,
                 &self.clock,
+                swarm_provider.as_ref(),
             ));
         }
         Self::retain_active_indexers(&mut new_list);
@@ -4052,12 +4181,14 @@ impl IndexerHub {
             .as_ref()
             .is_some_and(|(old_cfg, _)| credentials_rotated(old_cfg, &entry.cfg));
 
+        let swarm_provider = self.current_swarm_provider();
         let mut managed = Self::build_runtime_managed(
             &self.http,
             &self.http_no_proxy,
             entry,
             shared_btn_budget,
             &self.clock,
+            swarm_provider.as_ref(),
         );
 
         let health_row = telemetry::list_indexer_health_telemetry(&self.db)

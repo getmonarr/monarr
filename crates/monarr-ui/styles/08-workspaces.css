@@ -98,8 +98,10 @@
 .globe-search-item { min-height: 38px; font-size: var(--text-sm); }
 .globe-search-wrap input { min-width: 0; }
 #globe-privacy-note { padding-block: 14px; }
-.globe-stage[data-bt="false"] #globe-backend-seg, .globe-stage[data-bt="false"] .globe-kpi-strip,
+.globe-stage[data-bt="false"] #globe-backend-seg,
+.globe-stage[data-bt="false"][data-swarm="false"] .globe-kpi-strip,
 .globe-stage[data-bt="false"] #globe-torrent-select { display: none; }
+.globe-stage[data-bt="false"][data-swarm="true"] .globe-kpi:not(#globe-stat-swarm) { display: none; }
 @media(max-width: 950px) {
   .quality-builder.card {grid-template-columns: 1fr;}
   .quality-preview {border: none; border-top: 1px solid var(--border-subtle);}

@@ -1356,6 +1356,7 @@ mod tests {
                     fallback_mode: "none".to_string(),
                 },
                 stats: GlobeStats {
+                    private_swarm_peers: 0,
                     total_peers: 0,
                     mapped_peers: 0,
                     private_peers: 0,

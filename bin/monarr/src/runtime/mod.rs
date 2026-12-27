@@ -141,6 +141,8 @@ mod release_names;
 mod retained;
 mod shutdown;
 mod subtitle_checks;
+#[cfg(feature = "swarm")]
+mod swarm_bridge;
 mod tasks;
 #[cfg(all(test, feature = "indexers"))]
 mod tests;
@@ -668,6 +670,8 @@ pub struct MonarrRuntime {
     >,
     #[cfg(feature = "usenet")]
     usenet: Arc<usenet::UsenetModule>,
+    #[cfg(feature = "swarm")]
+    pub swarm: Arc<monarr_swarm::SwarmModule>,
     #[cfg(feature = "media-library")]
     pub media: Arc<MediaManager>,
     #[cfg(feature = "crossseed")]

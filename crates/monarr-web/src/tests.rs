@@ -1611,12 +1611,16 @@ async fn api_events_recent_enforces_auth_and_returns_newest_first() {
         channel: "discord".into(),
         event_kind: "first".into(),
         dry_run: true,
+        tier: None,
+        severity: None,
         at: chrono::Utc::now(),
     });
     events.publish(monarr_core::MonarrEvent::NotificationDispatched {
         channel: "discord".into(),
         event_kind: "second".into(),
         dry_run: false,
+        tier: None,
+        severity: None,
         at: chrono::Utc::now(),
     });
     let state = WebAppState {
@@ -14545,6 +14549,30 @@ async fn w3c_mcp_body_limit_24mib_and_cap1_capability_token_auth() {
         .await
         .unwrap();
     assert_eq!(cap_no_static_denied.status(), StatusCode::FORBIDDEN);
+
+    // 4. Cross-plane rejection: `scap1.*` and `svch1.*` always return 401 on `/mcp`,
+    // even when static tokens or admin credentials exist.
+    for (hdr_name, hdr_val) in [
+        (header::AUTHORIZATION, "Bearer scap1.abc123"),
+        (header::AUTHORIZATION, "Bearer svch1.xyz789"),
+        (header::HeaderName::from_static("x-api-key"), "scap1.abc123"),
+        (header::HeaderName::from_static("x-api-key"), "svch1.xyz789"),
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header(hdr_name, hdr_val)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"jsonrpc":"2.0","id":6,"method":"ping"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
 }
 
 #[tokio::test]
@@ -17929,15 +17957,18 @@ async fn p17b_served_boot_asset_matches_ui_bundle_and_fits_2mib_budget() {
         .read_to_string(&mut served_boot)
         .expect("gunzip served /assets/monarr-boot.js");
 
-    // 3. Exact byte parity with ui_bundle::render_boot_with_all_modules and zero unresolved __*_V__ tokens.
+    // 3. Exact byte parity with ui_bundle::render_boot_with_swarm_css and zero unresolved __*_V__ tokens.
     let raw_boot = include_str!("ui/dist/monarr_boot.js");
-    let expected_boot = p17b_ui_bundle::render_boot_with_all_modules(
+    let expected_boot = p17b_ui_bundle::render_boot_with_swarm_css(
         raw_boot,
         assets::MONARR_UI_JS_ETAG.trim_matches('"'),
         assets::PLAYER_JS_ETAG.trim_matches('"'),
         assets::READER_JS_ETAG.trim_matches('"'),
         assets::BACKLOG_JS_ETAG.trim_matches('"'),
         assets::WORKFLOWS_JS_ETAG.trim_matches('"'),
+        assets::MONARR_SWARM_CSS_ETAG.trim_matches('"'),
+        assets::MONARR_SWARM_JS_ETAG.trim_matches('"'),
+        assets::MONARR_SWARM_WASM_ETAG.trim_matches('"'),
         assets::MONARR_UI_WASM_ETAG.trim_matches('"'),
     );
     assert_eq!(served_boot.as_bytes(), expected_boot.as_bytes());
@@ -17955,6 +17986,9 @@ async fn p17b_served_boot_asset_matches_ui_bundle_and_fits_2mib_budget() {
         "__READER_V__",
         "__BACKLOG_V__",
         "__WORKFLOWS_V__",
+        "__SWARM_CSS_V__",
+        "__SWARM_JS_V__",
+        "__SWARM_WASM_V__",
         "__WASM_V__",
         "__CSS_V__",
         "__BOOT_V__",
@@ -18314,7 +18348,7 @@ async fn w03_modules_ecosystem_provenance_csp_contract() {
     )
     .unwrap();
     let mods = mods_body["modules"].as_array().unwrap();
-    assert_eq!(mods.len(), 26);
+    assert_eq!(mods.len(), 27);
 
     let find_mod = |id: &str| mods.iter().find(|m| m["id"] == id).unwrap().clone();
     let crossseed = find_mod("cross-seed");

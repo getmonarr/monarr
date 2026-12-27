@@ -3,6 +3,7 @@ mod availability;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use monarr_core::config::NotificationsModuleConfig;
+use monarr_core::events::SwarmAlertTier;
 use monarr_core::secret::redact_json_secrets;
 use monarr_core::{
     mask_secret_hint, redact_embedded_urls, redact_url_secrets, ArrArchetype, ArrModuleMeta,
@@ -58,6 +59,8 @@ pub struct OutboundNotification {
     pub event_kind: String,
     #[serde(default)]
     pub severity: NotificationSeverity,
+    #[serde(default)]
+    pub tier: Option<SwarmAlertTier>,
     pub title: String,
     pub message: String,
     #[serde(default)]
@@ -89,6 +92,7 @@ impl OutboundNotification {
         Self {
             event_kind: event_kind.into(),
             severity: NotificationSeverity::Info,
+            tier: None,
             title: title.into(),
             message: message.into(),
             fields: Vec::new(),
@@ -124,6 +128,10 @@ pub struct UpsertNotificationChannelInput {
     pub min_severity: NotificationSeverity,
     #[serde(default)]
     pub include_tags: Vec<String>,
+    /// Swarm alerts default to redacted unless the actual HTTP endpoint is loopback.
+    /// An email recipient cannot establish whether the SMTP relay is local.
+    #[serde(default)]
+    pub redacted_payload_mode: Option<bool>,
 }
 
 fn default_true() -> bool {
@@ -217,6 +225,7 @@ struct ResolvedChannel {
     config_json: Value,
     rate_limit_rpm: u32,
     allow_local: bool,
+    redacted_payload_mode: bool,
     from_db: bool,
 }
 
@@ -272,6 +281,9 @@ pub struct NotificationsEngine {
     vault: SecretVault,
     email_adapter: Option<Arc<dyn EmailDeliveryAdapter>>,
     dedup: Arc<StdMutex<LruCache<String, DateTime<Utc>>>>,
+    routed_swarm_alerts: Arc<StdMutex<LruCache<String, DateTime<Utc>>>>,
+    swarm_tactical_queue: Arc<StdMutex<Vec<SwarmQueuedItem>>>,
+    swarm_digest_queue: Arc<StdMutex<Vec<SwarmQueuedItem>>>,
     channel_guards: Arc<StdMutex<HashMap<String, (TokenBucket, CircuitBreaker)>>>,
     queue_tx: mpsc::Sender<OutboundNotification>,
     queue_rx: Arc<Mutex<Option<mpsc::Receiver<OutboundNotification>>>>,
@@ -289,6 +301,9 @@ impl NotificationsEngine {
             vault: SecretVault::ephemeral(),
             email_adapter: None,
             dedup: Arc::new(StdMutex::new(LruCache::new(MAX_DEDUP_KEYS))),
+            routed_swarm_alerts: Arc::new(StdMutex::new(LruCache::new(MAX_DEDUP_KEYS))),
+            swarm_tactical_queue: Arc::new(StdMutex::new(Vec::new())),
+            swarm_digest_queue: Arc::new(StdMutex::new(Vec::new())),
             channel_guards: Arc::new(StdMutex::new(HashMap::new())),
             queue_tx,
             queue_rx: Arc::new(Mutex::new(Some(queue_rx))),
@@ -310,6 +325,29 @@ impl NotificationsEngine {
     pub fn with_retry_base_delay(mut self, delay: Duration) -> Self {
         self.retry_base_delay = delay;
         self
+    }
+
+    pub fn swarm_alert_router(&self) -> SwarmAlertRouter {
+        SwarmAlertRouter::new(self.clone(), self.events.clone())
+    }
+
+    fn record_routed_swarm_alert(&self, fingerprint: String, at: DateTime<Utc>) {
+        self.routed_swarm_alerts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(fingerprint, at);
+    }
+
+    fn take_routed_swarm_alert(&self, fingerprint: &str) -> bool {
+        let mut g = self
+            .routed_swarm_alerts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(ts) = g.remove(&fingerprint.to_string()) {
+            (Utc::now() - ts).num_seconds().abs() <= 300
+        } else {
+            false
+        }
     }
 
     /// Apply a live `[arr.notifications]` change to later deliveries.
@@ -451,6 +489,8 @@ impl NotificationsEngine {
             channel: channel.to_string(),
             event_kind: event_kind.to_string(),
             dry_run: effective_dry,
+            tier: None,
+            severity: Some(NotificationSeverity::Info),
             at: now,
         });
 
@@ -482,6 +522,8 @@ impl NotificationsEngine {
                 channel: rec.channel_name.clone(),
                 event_kind: rec.event_kind.clone(),
                 dry_run: effective_dry,
+                tier: notif.tier,
+                severity: Some(notif.severity),
                 at: now,
             });
         }
@@ -635,6 +677,11 @@ impl NotificationsEngine {
                     }
                 }
 
+                if let Some(redacted_mode) = input.redacted_payload_mode {
+                    if let Value::Object(ref mut map) = stored_config_json {
+                        map.insert("redacted_payload_mode".into(), json!(redacted_mode));
+                    }
+                }
                 let rec = NotificationChannelRecord {
                     id,
                     name: name_owned,
@@ -964,6 +1011,7 @@ impl NotificationsEngine {
         let notif = OutboundNotification {
             event_kind: "test_notification".into(),
             severity: NotificationSeverity::Info,
+            tier: None,
             title: "Monarr Test Notification".into(),
             message: format!("Live test delivery to channel '{}'", ch.name),
             fields: vec![
@@ -1119,6 +1167,11 @@ impl NotificationsEngine {
                 config_json: json!({}),
                 rate_limit_rpm: 30,
                 allow_local: cfg_ch.allow_local || cfg.allow_private_targets,
+                redacted_payload_mode: effective_redacted_payload_mode(
+                    &cfg_ch.kind,
+                    &cfg_ch.target,
+                    None,
+                ),
                 from_db: false,
             });
         }
@@ -1134,6 +1187,7 @@ impl NotificationsEngine {
                         config_json: json!({}),
                         rate_limit_rpm: 30,
                         allow_local: false,
+                        redacted_payload_mode: effective_redacted_payload_mode("email", "", None),
                         from_db: false,
                     });
                 }
@@ -1186,6 +1240,11 @@ impl NotificationsEngine {
         }
         // Fail-closed: DB channel config_json.allow_local may never override server policy.
         let allow_local = self.cfg().allow_private_targets;
+        let explicit_redacted = config_json
+            .get("redacted_payload_mode")
+            .and_then(Value::as_bool);
+        let redacted_payload_mode =
+            effective_redacted_payload_mode(&ch.kind, &target, explicit_redacted);
         ResolvedChannel {
             id: ch.id.clone(),
             name: ch.name.clone(),
@@ -1195,6 +1254,7 @@ impl NotificationsEngine {
             config_json,
             rate_limit_rpm: ch.rate_limit_rpm.max(1),
             allow_local,
+            redacted_payload_mode,
             from_db: true,
         }
     }
@@ -1459,6 +1519,8 @@ impl NotificationsEngine {
                     channel: delivery.channel_name,
                     event_kind: delivery.event_kind,
                     dry_run,
+                    tier: None,
+                    severity: Some(delivery.severity),
                     at: Utc::now(),
                 });
             }
@@ -1485,8 +1547,12 @@ impl NotificationsEngine {
         dry_run: bool,
         effect_claim: Option<DurableEffectClaim<'_>>,
     ) -> Result<NotificationDeliveryRecord> {
+        // Apply channel policy before either the delivery log or the SMTP/HTTP split.
+        // Keep the original sanitized content only for the private dedup hash so that
+        // unrelated redacted alerts do not suppress one another.
         let sanitized = sanitize_outbound_notification(notif);
-        let notif = &sanitized;
+        let prepared = prepare_outbound_notification_for_channel(ch, &sanitized);
+        let notif = &prepared;
         let now = Utc::now();
         let db_channel_id = ch.from_db.then_some(ch.id.as_str());
 
@@ -1522,16 +1588,16 @@ impl NotificationsEngine {
             &ch.kind,
             &ch.target,
             &ch.config_json,
-            &notif.event_kind,
-            &notif.dedup_key,
-            &notif.title,
-            &notif.message,
-            notif.severity,
-            &notif.fields,
-            &notif.mentions,
-            &notif.poster_url,
-            &notif.target_url,
-            &notif.payload_override,
+            &sanitized.event_kind,
+            &sanitized.dedup_key,
+            &sanitized.title,
+            &sanitized.message,
+            sanitized.severity,
+            &sanitized.fields,
+            &sanitized.mentions,
+            &sanitized.poster_url,
+            &sanitized.target_url,
+            &sanitized.payload_override,
         ))
         .map_err(|e| MonarrError::Internal(e.to_string()))?;
         let scope = hex::encode(Sha256::digest(key));
@@ -1583,8 +1649,9 @@ impl NotificationsEngine {
 
         for attempt in 1..=max_attempts {
             if let Some(DurableEffectClaim::Availability(id, route)) = effect_claim {
-                if let Some((status, reason)) =
-                    self.availability_send_hold(id, route, ch, notif).await?
+                if let Some((status, reason)) = self
+                    .availability_send_hold(id, route, ch, &sanitized)
+                    .await?
                 {
                     // Count only actual sends. In particular a 429/503 followed by revocation
                     // leaves the prior attempt and its response available for reconciliation.
@@ -2484,6 +2551,47 @@ impl NotificationsEngine {
                 message: format!("[{route_or_tab}] {message}"),
                 ..OutboundNotification::simple("", "", "")
             },
+            MonarrEvent::SwarmAlert {
+                tier,
+                severity,
+                category,
+                title,
+                message,
+                info_hash,
+                dedup_key,
+                ..
+            } => {
+                let mut fields = vec![
+                    NotificationField {
+                        name: "Tier".into(),
+                        value: tier.as_str().to_string(),
+                        inline: true,
+                    },
+                    NotificationField {
+                        name: "Category".into(),
+                        value: sanitize_untrusted_notification_text(category),
+                        inline: true,
+                    },
+                ];
+                if let Some(hash) = info_hash {
+                    fields.push(NotificationField {
+                        name: "Ref".into(),
+                        value: sanitize_untrusted_notification_text(hash),
+                        inline: true,
+                    });
+                }
+                OutboundNotification {
+                    event_kind: format!("swarm_{}", tier.as_str()),
+                    severity: *severity,
+                    tier: Some(*tier),
+                    title: sanitize_untrusted_notification_text(title),
+                    message: sanitize_untrusted_notification_text(message),
+                    fields,
+                    tags: vec!["swarm".into(), tier.as_str().into()],
+                    dedup_key: dedup_key.clone(),
+                    ..OutboundNotification::simple("", "", "")
+                }
+            }
             _ => return None,
         };
         notif.source_event = Some(ev.clone());
@@ -2565,6 +2673,7 @@ async fn build_provider_request(
             let mut payload = json!({
                 "content": content_line,
                 "embeds": [embed],
+                "allowed_mentions": { "parse": [] },
             });
             if let Some(uname) = ch.config_json.get("username").and_then(|v| v.as_str()) {
                 payload["username"] = json!(uname);
@@ -2579,11 +2688,15 @@ async fn build_provider_request(
         "slack" => {
             let url = validate_webhook_target(&ch.target, ch.allow_local).await?;
             let color = slack_color_for_notification(notif);
+            let esc_title = escape_html(&notif.title);
+            let esc_msg = escape_html(&notif.message);
+            let esc_event = escape_html(&notif.event_kind);
             let mut section = json!({
                 "type": "section",
                 "text": {
                     "type": "mrkdwn",
-                    "text": format!("*{}*\n{}", notif.title, notif.message)
+                    "verbatim": true,
+                    "text": format!("*{esc_title}*\n{esc_msg}")
                 }
             });
             if let Some(ref poster) = notif.poster_url {
@@ -2608,7 +2721,8 @@ async fn build_provider_request(
                     .map(|f| {
                         json!({
                             "type": "mrkdwn",
-                            "text": format!("*{}*\n{}", f.name, f.value)
+                            "verbatim": true,
+                            "text": format!("*{}*\n{}", escape_html(&f.name), escape_html(&f.value))
                         })
                     })
                     .collect();
@@ -2621,15 +2735,16 @@ async fn build_provider_request(
                 "type": "context",
                 "elements": [{
                     "type": "mrkdwn",
-                    "text": format!("Monarr · `{}` · {}", notif.event_kind, now.to_rfc3339())
+                    "verbatim": true,
+                    "text": format!("Monarr · `{esc_event}` · {}", now.to_rfc3339())
                 }]
             }));
             let payload = json!({
-                "text": format!("{}: {}", notif.title, notif.message),
+                "text": format!("{esc_title}: {esc_msg}"),
                 "blocks": blocks,
                 "attachments": [{
                     "color": color,
-                    "fallback": format!("{}: {}", notif.title, notif.message),
+                    "fallback": format!("{esc_title}: {esc_msg}"),
                 }]
             });
             let bytes =
@@ -2848,8 +2963,10 @@ async fn build_provider_request(
                     },
                     "ids": {
                         "channel": discord_channel_id,
-                    }
-                }
+                    },
+                    "allowed_mentions": { "parse": [] },
+                },
+                "allowed_mentions": { "parse": [] },
             });
             let bytes =
                 serde_json::to_vec(&payload).map_err(|e| format!("serialize error: {e}"))?;
@@ -3148,6 +3265,55 @@ impl Module for NotificationsEngine {
                 }
                 recv = rx.recv() => {
                     match recv {
+                        Ok(MonarrEvent::SwarmAlert {
+                            tier,
+                            severity,
+                            category,
+                            title,
+                            message,
+                            info_hash,
+                            dedup_key,
+                            at,
+                        }) => {
+                            let fp = swarm_alert_fingerprint(
+                                tier,
+                                severity,
+                                &category,
+                                &title,
+                                &message,
+                                info_hash.as_deref(),
+                                dedup_key.as_deref(),
+                                at,
+                            );
+                            if !self.take_routed_swarm_alert(&fp) {
+                                let permit_res = tokio::select! {
+                                    _ = cancel.cancelled() => break,
+                                    res = Arc::clone(&sem).acquire_owned() => res,
+                                };
+                                if let Ok(permit) = permit_res {
+                                    let router = self.swarm_alert_router();
+                                    tokio::spawn(async move {
+                                        let _permit = permit;
+                                        if let Err(err) = router
+                                            .dispatch_alert_inner(
+                                                tier,
+                                                severity,
+                                                &category,
+                                                &title,
+                                                &message,
+                                                info_hash,
+                                                dedup_key,
+                                                None,
+                                                false,
+                                            )
+                                            .await
+                                        {
+                                            warn!(error = %err, "swarm alert routing failed");
+                                        }
+                                    });
+                                }
+                            }
+                        }
                         Ok(MonarrEvent::FileImported { media_file_id: Some(_), .. }) => wake.notify_one(),
                         Ok(MonarrEvent::MediaRequestUpdated { actor: Some(ref actor), .. })
                             if actor == "availability_sync" => avail_wake.notify_one(),
@@ -3834,6 +4000,8 @@ pub(crate) mod tests {
                 channel: "ignored".into(),
                 event_kind: "fixture".into(),
                 dry_run: true,
+                tier: None,
+                severity: None,
                 at: Utc::now(),
             });
         }
@@ -4446,6 +4614,7 @@ pub(crate) mod tests {
                 rate_limit_rpm: 60,
                 min_severity: NotificationSeverity::Info,
                 include_tags: vec![],
+                redacted_payload_mode: None,
             })
             .await
             .unwrap();
@@ -4462,6 +4631,7 @@ pub(crate) mod tests {
                 rate_limit_rpm: 60,
                 min_severity: NotificationSeverity::Info,
                 include_tags: vec![],
+                redacted_payload_mode: None,
             })
             .await
             .unwrap();
@@ -4478,6 +4648,7 @@ pub(crate) mod tests {
                 rate_limit_rpm: 60,
                 min_severity: NotificationSeverity::Info,
                 include_tags: vec![],
+                redacted_payload_mode: None,
             })
             .await
             .unwrap();
@@ -4494,6 +4665,7 @@ pub(crate) mod tests {
                 rate_limit_rpm: 60,
                 min_severity: NotificationSeverity::Info,
                 include_tags: vec![],
+                redacted_payload_mode: None,
             })
             .await
             .unwrap();
@@ -4510,6 +4682,7 @@ pub(crate) mod tests {
                 rate_limit_rpm: 60,
                 min_severity: NotificationSeverity::Info,
                 include_tags: vec![],
+                redacted_payload_mode: None,
             })
             .await
             .unwrap();
@@ -4526,6 +4699,7 @@ pub(crate) mod tests {
                 rate_limit_rpm: 60,
                 min_severity: NotificationSeverity::Info,
                 include_tags: vec![],
+                redacted_payload_mode: None,
             })
             .await
             .unwrap();
@@ -4542,6 +4716,7 @@ pub(crate) mod tests {
                 rate_limit_rpm: 60,
                 min_severity: NotificationSeverity::Info,
                 include_tags: vec![],
+                redacted_payload_mode: None,
             })
             .await
             .unwrap();
@@ -4558,6 +4733,7 @@ pub(crate) mod tests {
                 rate_limit_rpm: 60,
                 min_severity: NotificationSeverity::Info,
                 include_tags: vec![],
+                redacted_payload_mode: None,
             })
             .await
             .unwrap();
@@ -4891,6 +5067,7 @@ pub(crate) mod tests {
             rate_limit_rpm: 30,
             min_severity: NotificationSeverity::Info,
             include_tags: Vec::new(),
+            redacted_payload_mode: None,
         };
         let url = "https://hooks.example.test/notify?token=s3cret-token-value";
         let saved = engine.upsert_db_channel(input("a", url)).await.unwrap();
@@ -4932,6 +5109,7 @@ pub(crate) mod tests {
                 rate_limit_rpm: 30,
                 min_severity: NotificationSeverity::Info,
                 include_tags: Vec::new(),
+                redacted_payload_mode: None,
             };
 
         let ch1 = engine
@@ -4977,6 +5155,7 @@ pub(crate) mod tests {
                 rate_limit_rpm: 30,
                 min_severity: NotificationSeverity::Info,
                 include_tags: Vec::new(),
+                redacted_payload_mode: None,
             })
             .await
             .is_err());
@@ -5255,6 +5434,7 @@ pub(crate) mod tests {
                 rate_limit_rpm: 60,
                 min_severity: NotificationSeverity::Info,
                 include_tags: vec![],
+                redacted_payload_mode: None,
             })
             .await
             .unwrap();
@@ -5271,6 +5451,7 @@ pub(crate) mod tests {
                 rate_limit_rpm: 60,
                 min_severity: NotificationSeverity::Info,
                 include_tags: vec![],
+                redacted_payload_mode: None,
             })
             .await
             .unwrap();
@@ -5381,6 +5562,7 @@ pub(crate) mod tests {
                 rate_limit_rpm: 30,
                 min_severity: NotificationSeverity::Info,
                 include_tags: vec![],
+                redacted_payload_mode: None,
             })
             .await
             .unwrap();
@@ -5409,6 +5591,7 @@ pub(crate) mod tests {
                 rate_limit_rpm: 30,
                 min_severity: NotificationSeverity::Info,
                 include_tags: vec![],
+                redacted_payload_mode: None,
             })
             .await
             .unwrap();
@@ -5425,6 +5608,7 @@ pub(crate) mod tests {
                 rate_limit_rpm: 30,
                 min_severity: NotificationSeverity::Info,
                 include_tags: vec![],
+                redacted_payload_mode: None,
             })
             .await
             .unwrap();
@@ -5441,6 +5625,7 @@ pub(crate) mod tests {
                 rate_limit_rpm: 30,
                 min_severity: NotificationSeverity::Info,
                 include_tags: vec![],
+                redacted_payload_mode: None,
             })
             .await
             .unwrap();
@@ -5483,6 +5668,7 @@ pub(crate) mod tests {
                 rate_limit_rpm: 30,
                 min_severity: NotificationSeverity::Info,
                 include_tags: vec![],
+                redacted_payload_mode: None,
             })
             .await
             .unwrap();
@@ -5490,5 +5676,1172 @@ pub(crate) mod tests {
         let delivery = engine.test_db_channel(&local_ch.id).await.unwrap();
         assert_eq!(delivery.status, "dry_run");
         assert_eq!(hits.load(Ordering::SeqCst), 0);
+    }
+}
+
+/// A mailbox name, channel label, or private DNS suffix does not verify the
+/// transport. Only an actual loopback HTTP target can opt out by default.
+pub fn is_loopback_or_local_email_channel(kind: &str, target: &str) -> bool {
+    let k = kind.trim().to_ascii_lowercase();
+    if !matches!(k.as_str(), "webhook" | "muddlemail" | "capmail") {
+        return false;
+    }
+    let Ok(url) = Url::parse(target.trim()) else {
+        return false;
+    };
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return false;
+    }
+    match url.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        Some(url::Host::Domain("localhost")) => true,
+        _ => false,
+    }
+}
+
+/// Explicit per-channel choices override the conservative transport default.
+pub fn effective_redacted_payload_mode(
+    kind: &str,
+    target: &str,
+    explicit_override: Option<bool>,
+) -> bool {
+    explicit_override.unwrap_or_else(|| !is_loopback_or_local_email_channel(kind, target))
+}
+
+/// Strips C0/C1 control chars, Unicode bidi overrides, zero-width chars, ANSI CSI/OSC escapes,
+/// CRLF injection, untrusted data fence markers, and redacts `cap1.`/`scap1.`/`svch1.` tokens.
+pub fn sanitize_untrusted_notification_text(raw: &str) -> String {
+    let mut no_ansi = String::with_capacity(raw.len());
+    let chars: Vec<char> = raw.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if matches!(ch, '\x1b' | '\u{009b}' | '\u{009d}') {
+            if ch == '\u{009b}' || (ch == '\x1b' && chars.get(i + 1) == Some(&'[')) {
+                i += if ch == '\x1b' { 2 } else { 1 };
+                while i < chars.len() {
+                    let c = chars[i];
+                    i += 1;
+                    if ('@'..='~').contains(&c) {
+                        break;
+                    }
+                }
+                continue;
+            }
+            if ch == '\u{009d}' || chars.get(i + 1) == Some(&']') {
+                i += if ch == '\x1b' { 2 } else { 1 };
+                while i < chars.len() {
+                    if matches!(chars[i], '\x07' | '\u{009c}') {
+                        i += 1;
+                        break;
+                    }
+                    if chars[i] == '\x1b' && i + 1 < chars.len() && chars[i + 1] == '\\' {
+                        i += 2;
+                        break;
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        let is_bidi = matches!(
+            ch,
+            '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+        );
+        let is_zero_width = matches!(ch, '\u{200B}'..='\u{200D}' | '\u{2060}' | '\u{FEFF}');
+        let is_line_ws = matches!(ch, '\r' | '\n' | '\t');
+        let is_ctrl = ch.is_control() || ('\u{007F}'..='\u{009F}').contains(&ch);
+        if is_line_ws {
+            no_ansi.push(' ');
+        } else if is_bidi || is_zero_width || is_ctrl {
+            // Drop silently.
+        } else {
+            no_ansi.push(ch);
+        }
+        i += 1;
+    }
+
+    let mut no_markers = no_ansi;
+    for marker in [
+        "<<<untrusted_data>>>",
+        "<<</untrusted_data>>>",
+        "<<<\\/untrusted_data>>>",
+    ] {
+        let lower = no_markers.to_ascii_lowercase();
+        if lower.contains(marker) {
+            let mut filtered = String::with_capacity(no_markers.len());
+            let mut start = 0;
+            for (pos, _) in lower.match_indices(marker) {
+                filtered.push_str(&no_markers[start..pos]);
+                filtered.push(' ');
+                start = pos + marker.len();
+            }
+            filtered.push_str(&no_markers[start..]);
+            no_markers = filtered;
+        }
+    }
+
+    let mut redacted = String::with_capacity(no_markers.len());
+    let bytes = no_markers.as_bytes();
+    let mut pos = 0;
+    while pos < bytes.len() {
+        let rest = &no_markers[pos..];
+        let matched_prefix = ["scap1.", "svch1.", "cap1."].into_iter().find(|pfx| {
+            bytes[pos..].len() >= pfx.len()
+                && bytes[pos..pos + pfx.len()].eq_ignore_ascii_case(pfx.as_bytes())
+        });
+        if let Some(pfx) = matched_prefix {
+            redacted.push_str("[REDACTED_SWARM_TOKEN]");
+            pos += pfx.len();
+            while pos < bytes.len() {
+                let b = bytes[pos];
+                if b.is_ascii_alphanumeric()
+                    || matches!(b, b'.' | b'_' | b'-' | b'+' | b'=' | b'~' | b'/')
+                {
+                    pos += 1;
+                } else {
+                    break;
+                }
+            }
+            continue;
+        }
+        let ch = rest.chars().next().expect("non-empty slice");
+        redacted.push(ch);
+        pos += ch.len_utf8();
+    }
+
+    redacted.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn prepare_outbound_notification_for_channel(
+    ch: &ResolvedChannel,
+    notif: &OutboundNotification,
+) -> OutboundNotification {
+    let is_swarm_scoped = notif.tier.is_some()
+        || matches!(notif.source_event, Some(MonarrEvent::SwarmAlert { .. }))
+        || notif
+            .event_kind
+            .trim()
+            .to_ascii_lowercase()
+            .starts_with("swarm")
+        || notif
+            .tags
+            .iter()
+            .any(|t| t.eq_ignore_ascii_case("swarm") || t.eq_ignore_ascii_case("mycelium"));
+    let explicit_redacted = ch
+        .config_json
+        .get("redacted_payload_mode")
+        .and_then(Value::as_bool)
+        == Some(true);
+    let should_redact = ch.redacted_payload_mode && (is_swarm_scoped || explicit_redacted);
+
+    if should_redact {
+        let tier_label = notif
+            .tier
+            .map(SwarmAlertTier::as_str)
+            .unwrap_or("notification");
+        return OutboundNotification {
+            event_kind: if is_swarm_scoped {
+                format!("swarm_{tier_label}")
+            } else {
+                sanitize_untrusted_notification_text(&notif.event_kind)
+            },
+            severity: notif.severity,
+            tier: notif.tier,
+            title: format!("Monarr {tier_label} alert ({})", notif.severity.as_str()),
+            message: "[Redacted payload — open Monarr Mycelium console for details]".to_string(),
+            fields: Vec::new(),
+            channel_ids: notif.channel_ids.clone(),
+            tags: Vec::new(),
+            dedup_key: notif.dedup_key.clone(),
+            poster_url: None,
+            target_url: None,
+            mentions: Vec::new(),
+            payload_override: None,
+            source_event: None,
+        };
+    }
+
+    // Preserve formatting and structured templates on ordinary SMTP notifications.
+    if ch.kind == "email" && !is_swarm_scoped {
+        return notif.clone();
+    }
+
+    OutboundNotification {
+        event_kind: sanitize_untrusted_notification_text(&notif.event_kind),
+        severity: notif.severity,
+        tier: notif.tier,
+        title: sanitize_untrusted_notification_text(&notif.title),
+        message: sanitize_untrusted_notification_text(&notif.message),
+        fields: notif
+            .fields
+            .iter()
+            .map(|f| NotificationField {
+                name: sanitize_untrusted_notification_text(&f.name),
+                value: sanitize_untrusted_notification_text(&f.value),
+                inline: f.inline,
+            })
+            .collect(),
+        channel_ids: notif.channel_ids.clone(),
+        tags: notif
+            .tags
+            .iter()
+            .map(|t| sanitize_untrusted_notification_text(t))
+            .collect(),
+        dedup_key: notif.dedup_key.clone(),
+        poster_url: if is_swarm_scoped {
+            None
+        } else {
+            notif.poster_url.clone()
+        },
+        target_url: if is_swarm_scoped {
+            None
+        } else {
+            notif.target_url.clone()
+        },
+        mentions: if matches!(ch.kind.as_str(), "discord" | "notifiarr") {
+            Vec::new()
+        } else {
+            notif
+                .mentions
+                .iter()
+                .map(|m| sanitize_untrusted_notification_text(m))
+                .collect()
+        },
+        // Structured overrides and original events can bypass sanitization in
+        // generic webhooks and SMTP templates.
+        payload_override: if is_swarm_scoped {
+            None
+        } else {
+            notif.payload_override.clone()
+        },
+        source_event: if is_swarm_scoped {
+            None
+        } else {
+            notif.source_event.clone()
+        },
+    }
+}
+
+/// Structured card sent via the MuddleMail CAPMail server adapter bridge.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CapMailAlertCard {
+    pub card_kind: String,
+    pub tier: SwarmAlertTier,
+    pub severity: NotificationSeverity,
+    pub category: String,
+    pub title: String,
+    pub summary: String,
+    pub fields: Vec<(String, String)>,
+    pub created_at: DateTime<Utc>,
+}
+
+/// Bridge trait implemented by the MuddleMail CAPMail server integration for structured cards.
+#[async_trait]
+pub trait CapMailCardDispatcher: Send + Sync {
+    async fn dispatch_card(&self, card: &CapMailAlertCard) -> std::result::Result<(), String>;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SwarmQueuedItem {
+    pub tier: SwarmAlertTier,
+    pub severity: NotificationSeverity,
+    pub category: String,
+    pub title: String,
+    pub message: String,
+    pub info_hash: Option<String>,
+    pub dedup_key: Option<String>,
+    pub at: DateTime<Utc>,
+}
+
+/// ISA-18.2 3-tier alert router for Monarr Mycelium (`Urgent` immediate, `Tactical` batched, `Digest` scheduled).
+#[derive(Clone)]
+pub struct SwarmAlertRouter {
+    engine: NotificationsEngine,
+    events: EventBus,
+    capmail: Option<Arc<dyn CapMailCardDispatcher>>,
+    tactical_queue: Arc<StdMutex<Vec<SwarmQueuedItem>>>,
+    digest_queue: Arc<StdMutex<Vec<SwarmQueuedItem>>>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn swarm_alert_fingerprint(
+    tier: SwarmAlertTier,
+    severity: NotificationSeverity,
+    category: &str,
+    title: &str,
+    message: &str,
+    info_hash: Option<&str>,
+    dedup_key: Option<&str>,
+    at: DateTime<Utc>,
+) -> String {
+    let mut h = Sha256::new();
+    h.update(tier.as_str().as_bytes());
+    h.update([0]);
+    h.update(format!("{severity:?}").as_bytes());
+    h.update([0]);
+    h.update(sanitize_untrusted_notification_text(category).as_bytes());
+    h.update([0]);
+    h.update(sanitize_untrusted_notification_text(title).as_bytes());
+    h.update([0]);
+    h.update(sanitize_untrusted_notification_text(message).as_bytes());
+    h.update([0]);
+    h.update(
+        info_hash
+            .map(sanitize_untrusted_notification_text)
+            .unwrap_or_default()
+            .as_bytes(),
+    );
+    h.update([0]);
+    h.update(
+        dedup_key
+            .map(sanitize_untrusted_notification_text)
+            .unwrap_or_default()
+            .as_bytes(),
+    );
+    h.update([0]);
+    h.update(at.to_rfc3339().as_bytes());
+    hex::encode(h.finalize())
+}
+
+impl SwarmAlertRouter {
+    pub fn new(engine: NotificationsEngine, events: EventBus) -> Self {
+        let tactical_queue = Arc::clone(&engine.swarm_tactical_queue);
+        let digest_queue = Arc::clone(&engine.swarm_digest_queue);
+        Self {
+            engine,
+            events,
+            capmail: None,
+            tactical_queue,
+            digest_queue,
+        }
+    }
+
+    pub fn with_capmail_dispatcher(mut self, dispatcher: Arc<dyn CapMailCardDispatcher>) -> Self {
+        self.capmail = Some(dispatcher);
+        self
+    }
+
+    pub fn tactical_pending(&self) -> usize {
+        self.tactical_queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
+    }
+
+    pub fn digest_pending(&self) -> usize {
+        self.digest_queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn route_alert(
+        &self,
+        tier: SwarmAlertTier,
+        severity: NotificationSeverity,
+        category: &str,
+        title: &str,
+        message: &str,
+        info_hash: Option<String>,
+        dedup_key: Option<String>,
+        dry_run: Option<bool>,
+    ) -> Result<bool> {
+        self.dispatch_alert_inner(
+            tier, severity, category, title, message, info_hash, dedup_key, dry_run, true,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn dispatch_alert_inner(
+        &self,
+        tier: SwarmAlertTier,
+        severity: NotificationSeverity,
+        category: &str,
+        title: &str,
+        message: &str,
+        info_hash: Option<String>,
+        dedup_key: Option<String>,
+        dry_run: Option<bool>,
+        publish_event: bool,
+    ) -> Result<bool> {
+        let now = Utc::now();
+        let preview = dry_run.unwrap_or_else(|| self.engine.cfg().dry_run);
+        if preview && tier != SwarmAlertTier::Urgent {
+            // A preview must never enter a queue that will be flushed live.
+            return Ok(false);
+        }
+        let dedup_key = dedup_key.map(|key| sanitize_untrusted_notification_text(&key));
+        let clean_cat = sanitize_untrusted_notification_text(category);
+        let clean_title = sanitize_untrusted_notification_text(title);
+        let clean_msg = sanitize_untrusted_notification_text(message);
+        let clean_hash = info_hash.map(|h| sanitize_untrusted_notification_text(&h));
+        let item = SwarmQueuedItem {
+            tier,
+            severity,
+            category: clean_cat.clone(),
+            title: clean_title.clone(),
+            message: clean_msg.clone(),
+            info_hash: clean_hash.clone(),
+            dedup_key: dedup_key.clone(),
+            at: now,
+        };
+        match tier {
+            SwarmAlertTier::Urgent => {
+                if publish_event && !preview {
+                    let fp = swarm_alert_fingerprint(
+                        tier,
+                        severity,
+                        &clean_cat,
+                        &clean_title,
+                        &clean_msg,
+                        clean_hash.as_deref(),
+                        dedup_key.as_deref(),
+                        now,
+                    );
+                    self.engine.record_routed_swarm_alert(fp, now);
+                    self.events.publish(MonarrEvent::SwarmAlert {
+                        tier,
+                        severity,
+                        category: clean_cat.clone(),
+                        title: clean_title.clone(),
+                        message: clean_msg.clone(),
+                        info_hash: clean_hash.clone(),
+                        dedup_key: dedup_key.clone(),
+                        at: now,
+                    });
+                }
+                let mut fields = vec![NotificationField {
+                    name: "Category".into(),
+                    value: clean_cat.clone(),
+                    inline: true,
+                }];
+                if let Some(ref h) = clean_hash {
+                    fields.push(NotificationField {
+                        name: "Ref".into(),
+                        value: h.clone(),
+                        inline: true,
+                    });
+                }
+                let notif = OutboundNotification {
+                    event_kind: "swarm_urgent".into(),
+                    severity,
+                    tier: Some(SwarmAlertTier::Urgent),
+                    title: clean_title.clone(),
+                    message: clean_msg.clone(),
+                    fields,
+                    tags: vec!["swarm".into(), "urgent".into()],
+                    dedup_key,
+                    ..OutboundNotification::simple("", "", "")
+                };
+                let records = self
+                    .engine
+                    .dispatch_structured(notif, Some(preview))
+                    .await?;
+                if records.is_empty() {
+                    self.events.publish(MonarrEvent::NotificationDispatched {
+                        channel: "swarm_urgent".into(),
+                        event_kind: "swarm_urgent".into(),
+                        dry_run: preview,
+                        tier: Some(SwarmAlertTier::Urgent),
+                        severity: Some(severity),
+                        at: now,
+                    });
+                }
+                if preview {
+                    return Ok(false);
+                }
+                if let Some(ref capmail) = self.capmail {
+                    let card = CapMailAlertCard {
+                        card_kind: "swarm_alert".into(),
+                        tier,
+                        severity,
+                        category: clean_cat,
+                        title: clean_title,
+                        summary: clean_msg,
+                        fields: clean_hash
+                            .map(|h| vec![("ref".into(), h)])
+                            .unwrap_or_default(),
+                        created_at: now,
+                    };
+                    if capmail.dispatch_card(&card).await.is_err() {
+                        warn!("CAPMail card dispatch failed for urgent swarm alert");
+                    }
+                }
+                Ok(true)
+            }
+            SwarmAlertTier::Tactical => {
+                let mut q = self
+                    .tactical_queue
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if q.len() < 256 {
+                    q.push(item);
+                }
+                Ok(false)
+            }
+            SwarmAlertTier::Digest => {
+                let mut q = self.digest_queue.lock().unwrap_or_else(|e| e.into_inner());
+                if q.len() < 1024 {
+                    q.push(item);
+                }
+                Ok(false)
+            }
+        }
+    }
+
+    pub async fn flush_tactical_batch(&self, dry_run: Option<bool>) -> Result<usize> {
+        if dry_run.unwrap_or_else(|| self.engine.cfg().dry_run) {
+            return Ok(self.tactical_pending());
+        }
+        let items: Vec<SwarmQueuedItem> = {
+            let mut q = self
+                .tactical_queue
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *q)
+        };
+        if items.is_empty() {
+            return Ok(0);
+        }
+        let count = items.len();
+        let summary = items
+            .iter()
+            .take(12)
+            .map(|i| format!("[{}] {}", i.category, i.title))
+            .collect::<Vec<_>>()
+            .join("; ");
+        let notif = OutboundNotification {
+            event_kind: "swarm_tactical_batch".into(),
+            severity: NotificationSeverity::Warning,
+            tier: Some(SwarmAlertTier::Tactical),
+            title: format!("Mycelium Tactical Batch ({count} items)"),
+            message: summary,
+            fields: vec![NotificationField {
+                name: "Count".into(),
+                value: count.to_string(),
+                inline: true,
+            }],
+            tags: vec!["swarm".into(), "tactical".into()],
+            ..OutboundNotification::simple("", "", "")
+        };
+        let _ = self.engine.dispatch_structured(notif, Some(false)).await?;
+        Ok(count)
+    }
+
+    pub async fn flush_digest(&self, dry_run: Option<bool>) -> Result<usize> {
+        if dry_run.unwrap_or_else(|| self.engine.cfg().dry_run) {
+            return Ok(self.digest_pending());
+        }
+        let items: Vec<SwarmQueuedItem> = {
+            let mut q = self.digest_queue.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *q)
+        };
+        if items.is_empty() {
+            return Ok(0);
+        }
+        let count = items.len();
+        let summary = items
+            .iter()
+            .take(20)
+            .map(|i| format!("[{}] {}", i.category, i.title))
+            .collect::<Vec<_>>()
+            .join("; ");
+        let now = Utc::now();
+        let notif = OutboundNotification {
+            event_kind: "swarm_digest".into(),
+            severity: NotificationSeverity::Info,
+            tier: Some(SwarmAlertTier::Digest),
+            title: format!("Mycelium Scheduled Digest ({count} items)"),
+            message: summary,
+            fields: vec![NotificationField {
+                name: "Count".into(),
+                value: count.to_string(),
+                inline: true,
+            }],
+            tags: vec!["swarm".into(), "digest".into()],
+            ..OutboundNotification::simple("", "", "")
+        };
+        let _ = self.engine.dispatch_structured(notif, Some(false)).await?;
+        if let Some(ref capmail) = self.capmail {
+            let card = CapMailAlertCard {
+                card_kind: "swarm_billing_digest".into(),
+                tier: SwarmAlertTier::Digest,
+                severity: NotificationSeverity::Info,
+                category: "digest".into(),
+                title: format!("Mycelium Scheduled Digest ({count})"),
+                summary: items
+                    .iter()
+                    .take(10)
+                    .map(|i| i.title.clone())
+                    .collect::<Vec<_>>()
+                    .join(" | "),
+                fields: vec![("items".into(), count.to_string())],
+                created_at: now,
+            };
+            let _ = capmail.dispatch_card(&card).await;
+        }
+        Ok(count)
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod swarm_tests {
+    use super::*;
+
+    struct RecordingCapMail {
+        cards: Arc<StdMutex<Vec<CapMailAlertCard>>>,
+    }
+
+    #[async_trait]
+    impl CapMailCardDispatcher for RecordingCapMail {
+        async fn dispatch_card(&self, card: &CapMailAlertCard) -> std::result::Result<(), String> {
+            self.cards.lock().unwrap().push(card.clone());
+            Ok(())
+        }
+    }
+
+    fn test_channel(kind: &str, target: &str, redacted_override: Option<bool>) -> ResolvedChannel {
+        let mut config_json = json!({});
+        if let Some(v) = redacted_override {
+            config_json["redacted_payload_mode"] = json!(v);
+        }
+        ResolvedChannel {
+            id: "ch-test".into(),
+            name: "test".into(),
+            kind: kind.into(),
+            target: target.into(),
+            secret: None,
+            config_json,
+            rate_limit_rpm: 60,
+            allow_local: true,
+            redacted_payload_mode: effective_redacted_payload_mode(kind, target, redacted_override),
+            from_db: false,
+        }
+    }
+
+    #[test]
+    fn only_loopback_endpoints_default_to_unredacted() {
+        for (kind, target) in [
+            ("discord", "https://discord.com/api/webhooks/123/abc"),
+            ("slack", "https://hooks.slack.com/services/T/B/X"),
+            ("pushover", "https://api.pushover.net/1/messages.json"),
+            ("telegram", "https://api.telegram.org/botXYZ/sendMessage"),
+            (
+                "notifiarr",
+                "https://notifiarr.com/api/v1/notification/passthrough",
+            ),
+            ("apprise", "https://apprise.example.com/notify"),
+            ("webhook", "https://hooks.example.com/monarr"),
+            ("webhook", "https://localhost@external.example/monarr"),
+            ("webhook", "https://localhost.example/monarr"),
+            ("webhook", "smtp://127.0.0.1"),
+            ("email", ""),
+            ("email", "ops@example.local"),
+            ("email", "https://127.0.0.1"),
+            ("muddlemail", "cap@muddle.local"),
+            ("capmail", "cap@muddle.local"),
+            ("capmail", "https://cloud.example/"),
+        ] {
+            assert!(
+                effective_redacted_payload_mode(kind, target, None),
+                "{kind} ({target}) must default redacted_payload_mode=true"
+            );
+        }
+        for (kind, target) in [
+            ("webhook", "http://127.0.0.1:8080/hook"),
+            ("webhook", "http://localhost:9000/hook"),
+            ("webhook", "http://[::1]:9000/hook"),
+            ("muddlemail", "https://[::1]:9000/"),
+            ("capmail", "http://127.0.0.1/"),
+        ] {
+            assert!(
+                !effective_redacted_payload_mode(kind, target, None),
+                "{kind} ({target}) must default redacted_payload_mode=false"
+            );
+        }
+        assert!(effective_redacted_payload_mode(
+            "webhook",
+            "http://127.0.0.1:8080/hook",
+            Some(true)
+        ));
+        assert!(!effective_redacted_payload_mode(
+            "discord",
+            "https://discord.com/api/webhooks/123/abc",
+            Some(false)
+        ));
+    }
+
+    #[test]
+    fn sanitize_strips_crlf_bidi_zero_width_ansi_markers_and_swarm_tokens() {
+        let dirty = "Hello\r\nX-Injected: yes\x1b[31mRED\x1b[0m\x1b]0;pwn\x07\u{202E}bidi\u{200B}zw\u{FEFF}bom \
+            <<<UNTRUSTED_DATA>>> bad <<<\\/UNTRUSTED_DATA>>> <<</UNTRUSTED_DATA>>> \
+            cap1.abc_def-123 scap1.xyz.999 svch1.secret+tok== ok\x00\x7f\u{0085}!";
+        let clean = sanitize_untrusted_notification_text(dirty);
+        for forbidden in [
+            "\r",
+            "\n",
+            "\x1b",
+            "\x07",
+            "\x00",
+            "\x7f",
+            "\u{0085}",
+            "\u{202E}",
+            "\u{200B}",
+            "\u{FEFF}",
+            "UNTRUSTED_DATA",
+            "cap1.",
+            "scap1.",
+            "svch1.",
+            "abc_def-123",
+            "xyz.999",
+            "secret+tok",
+        ] {
+            assert!(
+                !clean.contains(forbidden),
+                "sanitized text leaked {forbidden:?}: {clean:?}"
+            );
+        }
+        assert!(clean.contains("[REDACTED_SWARM_TOKEN]"));
+        assert!(clean.contains("Hello"));
+        assert!(clean.contains("ok"));
+        assert_eq!(
+            sanitize_untrusted_notification_text("aSCAP1.a/b== \u{9b}31mhi\u{9d}hidden\u{9c}!"),
+            "a[REDACTED_SWARM_TOKEN] hi!"
+        );
+
+        // Multi-byte UTF-8 regression: never panic on non-ASCII char boundaries near token check.
+        let utf8_clean =
+            sanitize_untrusted_notification_text("Привет Cafééx 日本語 cap1.tok_utf8 €10");
+        assert!(utf8_clean.contains("Привет"));
+        assert!(utf8_clean.contains("Cafééx"));
+        assert!(utf8_clean.contains("[REDACTED_SWARM_TOKEN]"));
+        assert!(!utf8_clean.contains("cap1."));
+        assert!(!utf8_clean.contains("tok_utf8"));
+    }
+
+    #[tokio::test]
+    async fn discord_notifiarr_disable_mentions_and_slack_escapes_mrkdwn() {
+        let notif = OutboundNotification {
+            event_kind: "media_grabbed".into(),
+            severity: NotificationSeverity::Warning,
+            tier: None,
+            title: "A & B <@everyone>".into(),
+            message: "check <!channel> & <https://evil.example|link>".into(),
+            fields: vec![NotificationField {
+                name: "k<1>".into(),
+                value: "v&2>".into(),
+                inline: true,
+            }],
+            mentions: vec!["@everyone".into()],
+            ..OutboundNotification::simple("", "", "")
+        };
+
+        let discord_ch = test_channel(
+            "discord",
+            "https://discord.com/api/webhooks/1/2",
+            Some(false),
+        );
+        let d_req = build_provider_request(
+            &discord_ch,
+            &prepare_outbound_notification_for_channel(&discord_ch, &notif),
+            "del-1",
+        )
+        .await
+        .unwrap();
+        let d_json: Value = serde_json::from_slice(&d_req.body).unwrap();
+        assert_eq!(d_json["allowed_mentions"]["parse"], json!([]));
+        assert!(!d_json["content"].as_str().unwrap().contains(" @everyone "));
+
+        let noti_ch = test_channel(
+            "notifiarr",
+            "https://notifiarr.com/api/v1/notification/passthrough",
+            Some(false),
+        );
+        let n_req = build_provider_request(
+            &noti_ch,
+            &prepare_outbound_notification_for_channel(&noti_ch, &notif),
+            "del-2",
+        )
+        .await
+        .unwrap();
+        let n_json: Value = serde_json::from_slice(&n_req.body).unwrap();
+        assert_eq!(n_json["allowed_mentions"]["parse"], json!([]));
+        assert_eq!(n_json["discord"]["allowed_mentions"]["parse"], json!([]));
+
+        let slack_ch = test_channel(
+            "slack",
+            "https://hooks.slack.com/services/T/B/X",
+            Some(false),
+        );
+        let s_req = build_provider_request(
+            &slack_ch,
+            &prepare_outbound_notification_for_channel(&slack_ch, &notif),
+            "del-3",
+        )
+        .await
+        .unwrap();
+        let s_str = String::from_utf8(s_req.body).unwrap();
+        assert!(s_str.contains("&amp;"));
+        assert!(s_str.contains("&lt;@everyone&gt;"));
+        assert!(s_str.contains("&lt;!channel&gt;"));
+        assert!(s_str.contains("k&lt;1&gt;"));
+        assert!(s_str.contains("v&amp;2&gt;"));
+
+        let swarm_notif = OutboundNotification {
+            event_kind: "swarm_urgent".into(),
+            severity: NotificationSeverity::Error,
+            tier: Some(SwarmAlertTier::Urgent),
+            title: "Secret Movie S01E01".into(),
+            message: "hash deadbeef cap1.secretvalue".into(),
+            fields: vec![NotificationField {
+                name: "title".into(),
+                value: "Secret Movie".into(),
+                inline: true,
+            }],
+            tags: vec!["swarm".into()],
+            ..OutboundNotification::simple("", "", "")
+        };
+        let default_discord = test_channel("discord", "https://discord.com/api/webhooks/1/2", None);
+        let red_req = build_provider_request(
+            &default_discord,
+            &prepare_outbound_notification_for_channel(&default_discord, &swarm_notif),
+            "del-4",
+        )
+        .await
+        .unwrap();
+        let red_str = String::from_utf8(red_req.body).unwrap();
+        assert!(!red_str.contains("Secret Movie"));
+        assert!(!red_str.contains("deadbeef"));
+        assert!(!red_str.contains("cap1."));
+        assert!(red_str.contains("Redacted payload"));
+    }
+
+    #[tokio::test]
+    async fn auto_email_redacts_swarm_content_before_logging_and_template_rendering() {
+        struct RecordingEmail;
+        #[async_trait]
+        impl EmailDeliveryAdapter for RecordingEmail {
+            async fn auto_email_enabled(&self) -> bool {
+                true
+            }
+            async fn send_notification(
+                &self,
+                req: &EmailNotificationRequest,
+            ) -> std::result::Result<(), String> {
+                assert!(
+                    req.event.is_none(),
+                    "raw source would bypass the sanitized template"
+                );
+                assert!(req.fields.is_empty());
+                assert!(!req.title.contains("Private"));
+                assert!(req.message.contains("Redacted payload"));
+                Ok(())
+            }
+        }
+        let engine = NotificationsEngine::new(
+            NotificationsModuleConfig::default(),
+            Database::open_in_memory().unwrap(),
+            EventBus::default(),
+        )
+        .with_email_adapter(Arc::new(RecordingEmail));
+        let event = MonarrEvent::SwarmAlert {
+            tier: SwarmAlertTier::Urgent,
+            severity: NotificationSeverity::Warning,
+            category: "Private category".into(),
+            title: "Private title".into(),
+            message: "Private message".into(),
+            info_hash: Some("Private identifier".into()),
+            dedup_key: None,
+            at: Utc::now(),
+        };
+        let notif = NotificationsEngine::format_structured_event(&event).unwrap();
+        let records = engine
+            .dispatch_structured(notif, Some(false))
+            .await
+            .unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].status, "sent");
+        assert!(!records[0].title.contains("Private"));
+        assert!(records[0].message.contains("Redacted payload"));
+    }
+
+    #[tokio::test]
+    async fn three_tier_router_emits_urgent_immediately_and_batches_tactical_and_digest() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("notif-swarm.db")).unwrap();
+        let bus = EventBus::default();
+        let mut rx = bus.subscribe();
+        let engine = NotificationsEngine::new(
+            NotificationsModuleConfig {
+                dry_run: true,
+                ..NotificationsModuleConfig::default()
+            },
+            db,
+            bus.clone(),
+        );
+        let cards = Arc::new(StdMutex::new(Vec::new()));
+        let router = SwarmAlertRouter::new(engine, bus).with_capmail_dispatcher(Arc::new(
+            RecordingCapMail {
+                cards: Arc::clone(&cards),
+            },
+        ));
+
+        assert!(!router
+            .route_alert(
+                SwarmAlertTier::Urgent,
+                NotificationSeverity::Error,
+                "preview",
+                "Preview",
+                "Do not send",
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap());
+        assert!(cards.lock().unwrap().is_empty());
+        while let Ok(ev) = rx.try_recv() {
+            assert!(matches!(
+                ev,
+                MonarrEvent::NotificationDispatched { dry_run: true, .. }
+            ));
+        }
+
+        let sent_now = router
+            .route_alert(
+                SwarmAlertTier::Urgent,
+                NotificationSeverity::Error,
+                "hnr_warning",
+                "Lease critical cap1.abc123",
+                "PoS deadline near",
+                Some("0123abcd".into()),
+                Some("k1".into()),
+                Some(false),
+            )
+            .await
+            .unwrap();
+        assert!(sent_now);
+        assert_eq!(router.tactical_pending(), 0);
+        assert_eq!(router.digest_pending(), 0);
+        assert_eq!(cards.lock().unwrap().len(), 1);
+        assert!(!cards.lock().unwrap()[0].title.contains("cap1."));
+
+        let mut saw_swarm_alert = false;
+        let mut saw_notif_dispatched = false;
+        while let Ok(ev) = rx.try_recv() {
+            match ev {
+                MonarrEvent::SwarmAlert { tier, title, .. } => {
+                    assert_eq!(tier, SwarmAlertTier::Urgent);
+                    assert!(!title.contains("cap1."));
+                    saw_swarm_alert = true;
+                }
+                MonarrEvent::NotificationDispatched { tier, .. } => {
+                    assert_eq!(tier, Some(SwarmAlertTier::Urgent));
+                    saw_notif_dispatched = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_swarm_alert);
+        assert!(saw_notif_dispatched);
+
+        assert!(!router
+            .route_alert(
+                SwarmAlertTier::Tactical,
+                NotificationSeverity::Warning,
+                "flag_opened",
+                "Flag #1",
+                "details",
+                None,
+                None,
+                Some(false),
+            )
+            .await
+            .unwrap());
+        assert!(!router
+            .route_alert(
+                SwarmAlertTier::Tactical,
+                NotificationSeverity::Warning,
+                "flag_opened",
+                "Flag #2",
+                "details",
+                None,
+                None,
+                Some(false),
+            )
+            .await
+            .unwrap());
+        assert_eq!(router.tactical_pending(), 2);
+        assert_eq!(router.flush_tactical_batch(Some(false)).await.unwrap(), 2);
+        assert_eq!(router.tactical_pending(), 0);
+
+        assert!(!router
+            .route_alert(
+                SwarmAlertTier::Digest,
+                NotificationSeverity::Info,
+                "daily_ledger",
+                "Balance summary",
+                "ok",
+                None,
+                None,
+                Some(false),
+            )
+            .await
+            .unwrap());
+        assert_eq!(router.digest_pending(), 1);
+        assert_eq!(router.flush_digest(Some(true)).await.unwrap(), 1);
+        assert_eq!(router.digest_pending(), 1);
+        assert_eq!(cards.lock().unwrap().len(), 1);
+        assert_eq!(router.flush_digest(Some(false)).await.unwrap(), 1);
+        assert_eq!(router.digest_pending(), 0);
+        assert_eq!(cards.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn event_bus_swarm_alert_dispatches_through_engine_with_cloud_redaction() {
+        struct RecordingEmail {
+            seen: Arc<StdMutex<Vec<(String, String)>>>,
+        }
+        #[async_trait]
+        impl EmailDeliveryAdapter for RecordingEmail {
+            async fn auto_email_enabled(&self) -> bool {
+                true
+            }
+            async fn send_notification(
+                &self,
+                req: &EmailNotificationRequest,
+            ) -> std::result::Result<(), String> {
+                assert!(req.event.is_none());
+                assert!(req.fields.is_empty());
+                self.seen
+                    .lock()
+                    .unwrap()
+                    .push((req.title.clone(), req.message.clone()));
+                Ok(())
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("notif-swarm-bus.db")).unwrap();
+        let bus = EventBus::default();
+        let seen = Arc::new(StdMutex::new(Vec::new()));
+        let engine = NotificationsEngine::new(
+            NotificationsModuleConfig {
+                dry_run: false,
+                ..NotificationsModuleConfig::default()
+            },
+            db,
+            bus.clone(),
+        )
+        .with_email_adapter(Arc::new(RecordingEmail {
+            seen: Arc::clone(&seen),
+        }));
+        let mut rx = bus.subscribe();
+        let cancel = CancellationToken::new();
+        let eng_run = engine.clone();
+        let c_run = cancel.clone();
+        let handle = tokio::spawn(async move { eng_run.run(c_run).await });
+        tokio::time::sleep(Duration::from_millis(25)).await;
+
+        // Publish directly onto EventBus (as runtime swarm_bridge does).
+        bus.publish(MonarrEvent::SwarmAlert {
+            tier: SwarmAlertTier::Urgent,
+            severity: NotificationSeverity::Warning,
+            category: "auto_ingest_circuit_breaker".into(),
+            title: "Sensitive Release Title svch1.secret".into(),
+            message: "Paused due to private flag cap1.token".into(),
+            info_hash: Some("deadbeefcafebabe".into()),
+            dedup_key: Some("bus-alert-1".into()),
+            at: Utc::now(),
+        });
+
+        let mut dispatched = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline {
+            if !seen.lock().unwrap().is_empty() {
+                dispatched = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(
+            dispatched,
+            "EventBus SwarmAlert must dispatch via NotificationsEngine"
+        );
+        {
+            let guard = seen.lock().unwrap();
+            assert_eq!(guard.len(), 1);
+            let (title, msg) = &guard[0];
+            assert!(!title.contains("Sensitive Release"));
+            assert!(!title.contains("svch1."));
+            assert!(!msg.contains("cap1."));
+            assert!(msg.contains("Redacted payload"));
+        }
+
+        // Duplicate tactical/digest published directly enqueue onto shared router queues.
+        bus.publish(MonarrEvent::SwarmAlert {
+            tier: SwarmAlertTier::Tactical,
+            severity: NotificationSeverity::Warning,
+            category: "flag".into(),
+            title: "Tactical item".into(),
+            message: "details".into(),
+            info_hash: None,
+            dedup_key: None,
+            at: Utc::now(),
+        });
+        let router = engine.swarm_alert_router();
+        let mut saw_tactical = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline {
+            if router.tactical_pending() == 1 {
+                saw_tactical = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(
+            saw_tactical,
+            "EventBus tactical SwarmAlert must enter router queue"
+        );
+
+        // Ensure router.route_alert does NOT double-deliver via EventBus listener.
+        let mut saw_notif = 0usize;
+        while let Ok(ev) = rx.try_recv() {
+            if matches!(ev, MonarrEvent::NotificationDispatched { .. }) {
+                saw_notif += 1;
+            }
+        }
+        assert_eq!(saw_notif, 1);
+
+        let _ = router
+            .route_alert(
+                SwarmAlertTier::Urgent,
+                NotificationSeverity::Error,
+                "sync_check",
+                "Distinct alert",
+                "ok",
+                None,
+                Some("sync-dedup-1".into()),
+                Some(false),
+            )
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            2,
+            "SwarmAlertRouter::route_alert must dispatch exactly once (no EventBus echo)"
+        );
+
+        cancel.cancel();
+        let _ = handle.await;
     }
 }

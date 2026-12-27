@@ -84,6 +84,17 @@ impl MonarrRuntime {
         // Phase 1: Stop all registered modules cleanly.
         self.registry.shutdown_all(modules_budget).await;
 
+        // Defensive bounded 8s drain + WAL truncate for Swarm (idempotent if already closed by Module::run).
+        #[cfg(feature = "swarm")]
+        {
+            let swarm_rem = overall_deadline
+                .saturating_duration_since(tokio::time::Instant::now())
+                .min(std::time::Duration::from_secs(
+                    monarr_swarm::DEFAULT_SWARM_SHUTDOWN_DRAIN_SECS,
+                ));
+            self.swarm.shutdown_graceful(swarm_rem).await;
+        }
+
         // Phase 2: Cancel and drain all non-module core background tasks before WAL truncation.
         self.core_cancel.cancel();
         let tasks = {
@@ -209,6 +220,44 @@ impl MonarrRuntime {
         if id == ModuleId::BtExternal {
             let cfg = self.config.read().await.clone();
             self.reconcile_external_transfer_backends(&cfg).await?;
+        }
+        #[cfg(feature = "swarm")]
+        if id == ModuleId::Swarm {
+            if enabled {
+                let backend = self.swarm.ensure_opened().await?;
+                #[cfg(any(
+                    feature = "bt-external",
+                    feature = "usenet",
+                    feature = "crossseed",
+                    feature = "guardian",
+                    feature = "media-library"
+                ))]
+                self.transfers.register_swarm_backend(backend).await?;
+                #[cfg(not(any(
+                    feature = "bt-external",
+                    feature = "usenet",
+                    feature = "crossseed",
+                    feature = "guardian",
+                    feature = "media-library"
+                )))]
+                let _ = backend;
+            } else {
+                #[cfg(any(
+                    feature = "bt-external",
+                    feature = "usenet",
+                    feature = "crossseed",
+                    feature = "guardian",
+                    feature = "media-library"
+                ))]
+                self.transfers
+                    .unregister_backend_kind(monarr_core::TransferBackendKind::MonarrSwarm)
+                    .await;
+                self.swarm
+                    .shutdown_graceful(std::time::Duration::from_secs(
+                        monarr_swarm::DEFAULT_SWARM_SHUTDOWN_DRAIN_SECS,
+                    ))
+                    .await;
+            }
         }
         #[cfg(all(feature = "media-feeds", feature = "mediaserver"))]
         if id == ModuleId::MediaFeeds && !enabled {

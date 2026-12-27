@@ -19,6 +19,7 @@ pub mod prowlarr_routes;
 pub mod radarr_compat;
 pub mod seerr_compat;
 pub mod sonarr_compat;
+mod swarm_routes;
 mod telemetry;
 pub mod transfer_ops;
 mod usenet_compat;
@@ -185,6 +186,26 @@ pub fn build_router(state: WebAppState, extra_media_router: Option<Router>) -> R
     build_router_with_livetv(state, extra_media_router, None)
 }
 
+pub fn build_router_with_swarm_torznab(
+    state: WebAppState,
+    extra_media_router: Option<Router>,
+    swarm_torznab: Option<Arc<dyn prowlarr_routes::parity_ext::SwarmTorznabProvider>>,
+) -> Router {
+    let web_tel = Arc::new(WebTelemetryState::with_runtime(
+        state.events.clone(),
+        resolved_assistant_url(&state.cfg),
+    ));
+    build_router_with_telemetry_live_config_and_livetv_and_swarm(
+        state,
+        extra_media_router,
+        None,
+        web_tel,
+        None,
+        None,
+        swarm_torznab,
+    )
+}
+
 pub fn build_router_with_livetv(
     state: WebAppState,
     extra_media_router: Option<Router>,
@@ -293,6 +314,26 @@ fn build_router_with_telemetry_live_config_and_livetv(
     web_tel: Arc<WebTelemetryState>,
     live_web_cfg: Option<Arc<tokio::sync::RwLock<WebConfig>>>,
     reaper_cancel: Option<CancellationToken>,
+) -> Router {
+    build_router_with_telemetry_live_config_and_livetv_and_swarm(
+        state,
+        extra_media_router,
+        extra_livetv_router,
+        web_tel,
+        live_web_cfg,
+        reaper_cancel,
+        None,
+    )
+}
+
+fn build_router_with_telemetry_live_config_and_livetv_and_swarm(
+    state: WebAppState,
+    extra_media_router: Option<Router>,
+    extra_livetv_router: Option<Router>,
+    web_tel: Arc<WebTelemetryState>,
+    live_web_cfg: Option<Arc<tokio::sync::RwLock<WebConfig>>>,
+    reaper_cancel: Option<CancellationToken>,
+    swarm_torznab: Option<Arc<dyn prowlarr_routes::parity_ext::SwarmTorznabProvider>>,
 ) -> Router {
     if state.cfg.assistant_native_incidents {
         let _ = web_tel.native_incidents.set(Arc::downgrade(&state.control));
@@ -934,6 +975,9 @@ fn build_router_with_telemetry_live_config_and_livetv(
         .route("/assets/globe.js", get(globe::asset_globe_js))
         .route("/assets/monarr-globe.js", get(globe::asset_geometry_js))
         .route("/assets/monarr-globe.wasm", get(globe::asset_geometry_wasm))
+        .route("/assets/monarr-swarm.css", get(assets::swarm_css))
+        .route("/assets/monarr-swarm.js", get(assets::swarm_js))
+        .route("/assets/monarr-swarm.wasm", get(assets::swarm_wasm))
         .route("/api/v1/globe/status", get(globe::api_globe_status))
         .route("/api/v1/globe/snapshot", get(globe::api_globe_snapshot))
         .route("/api/v1/globe/history", get(globe::api_globe_history))
@@ -996,14 +1040,17 @@ fn build_router_with_telemetry_live_config_and_livetv(
         )
         .merge(parity_routes::router().with_state(state.clone()))
         .merge(livetv_routes::router().with_state(state.clone()))
-        .merge(
-            prowlarr_routes::torznab_router()
-                .with_state(state.clone())
-                .layer(axum::middleware::from_fn_with_state(
-                    compat_gate.clone(),
-                    torznab_gate_middleware,
-                )),
-        )
+        .merge(swarm_routes::router(state.clone()).with_state(state.clone()))
+        .merge({
+            let mut torznab = prowlarr_routes::torznab_router().with_state(state.clone());
+            if let Some(prov) = swarm_torznab {
+                torznab = torznab.layer(Extension(prov));
+            }
+            torznab.layer(axum::middleware::from_fn_with_state(
+                compat_gate.clone(),
+                torznab_gate_middleware,
+            ))
+        })
         .nest(
             "/sonarr",
             sonarr_compat::router()
@@ -1235,6 +1282,7 @@ pub struct WebServerModule {
     media_router: Option<Router>,
     live_web_cfg: Option<Arc<tokio::sync::RwLock<WebConfig>>>,
     livetv_router: Option<Router>,
+    swarm_torznab: Option<Arc<dyn prowlarr_routes::parity_ext::SwarmTorznabProvider>>,
 }
 
 impl WebServerModule {
@@ -1244,6 +1292,7 @@ impl WebServerModule {
             media_router,
             live_web_cfg: None,
             livetv_router: None,
+            swarm_torznab: None,
             listener: tokio::sync::Mutex::new(None),
         }
     }
@@ -1258,6 +1307,7 @@ impl WebServerModule {
             media_router,
             live_web_cfg: Some(live_web_cfg),
             livetv_router: None,
+            swarm_torznab: None,
             listener: tokio::sync::Mutex::new(None),
         }
     }
@@ -1269,6 +1319,14 @@ impl WebServerModule {
 
     pub fn with_livetv_router(mut self, router: Option<Router>) -> Self {
         self.livetv_router = router;
+        self
+    }
+
+    pub fn with_swarm_torznab_provider(
+        mut self,
+        provider: Option<Arc<dyn prowlarr_routes::parity_ext::SwarmTorznabProvider>>,
+    ) -> Self {
+        self.swarm_torznab = provider;
         self
     }
 }
@@ -1360,13 +1418,14 @@ impl Module for WebServerModule {
                 }
             }
         });
-        let app = build_router_with_telemetry_live_config_and_livetv(
+        let app = build_router_with_telemetry_live_config_and_livetv_and_swarm(
             self.state.clone(),
             self.media_router.clone(),
             self.livetv_router.clone(),
             web_tel,
             self.live_web_cfg.clone(),
             Some(cancel.child_token()),
+            self.swarm_torznab.clone(),
         );
         info!(bind = %addr, "monarr web server listening");
         if let Err(e) = serve_with_linger(listener, app, cancel).await {
@@ -1769,6 +1828,8 @@ mod read_cache_listener_tests {
                 channel: "test".to_string(),
                 event_kind: format!("ev-{idx}"),
                 dry_run: true,
+                tier: None,
+                severity: None,
                 at: Utc::now(),
             });
         }

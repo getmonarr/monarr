@@ -959,10 +959,11 @@ impl ControlPlane for MonarrRuntime {
         feature = "bt-external",
         feature = "usenet",
         feature = "crossseed",
-        feature = "guardian"
+        feature = "guardian",
+        feature = "swarm"
     ))]
     async fn list_transfers(&self) -> Result<Vec<TransferInfo>> {
-        self.gate_any(&[ModuleId::BtExternal, ModuleId::Usenet])?;
+        self.gate_any(&[ModuleId::BtExternal, ModuleId::Usenet, ModuleId::Swarm])?;
         let restricted = self.restricted_transfer_hashes().await?;
         let mut transfers = self.transfers.list_transfers().await?;
         transfers.retain(|t| {
@@ -998,15 +999,18 @@ impl ControlPlane for MonarrRuntime {
         feature = "bt-external",
         feature = "usenet",
         feature = "crossseed",
-        feature = "guardian"
+        feature = "guardian",
+        feature = "swarm"
     ))]
     async fn add_transfer(&self, req: AddTransferRequest) -> Result<TransferInfo> {
-        self.gate_any(&[ModuleId::BtExternal, ModuleId::Usenet])?;
+        self.gate_any(&[ModuleId::BtExternal, ModuleId::Usenet, ModuleId::Swarm])?;
         self.ensure_mutations_allowed("add_transfer").await?;
         if !matches!(req.source, monarr_core::TransferSource::NzbBytes(_)) {
-            #[cfg(feature = "bt-external")]
-            return self.add_manual_torrent(req, Default::default()).await;
-            #[cfg(not(feature = "bt-external"))]
+            #[cfg(any(feature = "bt-external", feature = "swarm"))]
+            return self
+                .add_swarm_or_manual_torrent(req, Default::default())
+                .await;
+            #[cfg(not(any(feature = "bt-external", feature = "swarm")))]
             return Err(MonarrError::ModuleDisabled(ModuleId::BtExternal));
         }
         let res = self.transfers.add_transfer(req).await?;
@@ -1095,7 +1099,8 @@ impl ControlPlane for MonarrRuntime {
         feature = "bt-external",
         feature = "usenet",
         feature = "crossseed",
-        feature = "guardian"
+        feature = "guardian",
+        feature = "swarm"
     ))]
     async fn control_transfer(
         &self,
@@ -1121,10 +1126,11 @@ impl ControlPlane for MonarrRuntime {
         feature = "bt-external",
         feature = "usenet",
         feature = "crossseed",
-        feature = "guardian"
+        feature = "guardian",
+        feature = "swarm"
     ))]
     async fn inspect_transfer(&self, info_hash: &str) -> Result<Value> {
-        self.gate_any(&[ModuleId::BtExternal, ModuleId::Usenet])?;
+        self.gate_any(&[ModuleId::BtExternal, ModuleId::Usenet, ModuleId::Swarm])?;
         if self.transfer_hash_is_restricted(info_hash).await? {
             return Err(MonarrError::NotFound(format!(
                 "transfer '{info_hash}' not found on any active backend"
@@ -1248,10 +1254,11 @@ impl ControlPlane for MonarrRuntime {
         feature = "bt-external",
         feature = "usenet",
         feature = "crossseed",
-        feature = "guardian"
+        feature = "guardian",
+        feature = "swarm"
     ))]
     async fn transfer_routing_status(&self) -> Result<Value> {
-        self.gate_any(&[ModuleId::BtExternal, ModuleId::Usenet])?;
+        self.gate_any(&[ModuleId::BtExternal, ModuleId::Usenet, ModuleId::Swarm])?;
         let (default_backend, tracker_routes) = self.transfers.routing_snapshot();
         let registered = self.transfers.registered_kinds().await;
         let versions = self.transfers.client_versions().await;
@@ -1267,7 +1274,8 @@ impl ControlPlane for MonarrRuntime {
         feature = "bt-external",
         feature = "usenet",
         feature = "crossseed",
-        feature = "guardian"
+        feature = "guardian",
+        feature = "swarm"
     ))]
     async fn diagnose_transfer(&self, info_hash: &str) -> Result<Value> {
         self.cp_diagnose_transfer(info_hash).await
@@ -8097,10 +8105,22 @@ impl ControlPlane for MonarrRuntime {
         Ok(json!({ "info_hash": info_hash, "count": webseeds.len(), "webseeds": webseeds }))
     }
 
-    #[cfg(feature = "bt-external")]
+    #[cfg(any(feature = "bt-external", feature = "swarm"))]
     async fn transfer_batch_control(&self, req: Value) -> Result<Value> {
-        self.preflight_batch_remove_visibility(&req).await?;
-        self.cp_transfer_batch_control(req).await
+        #[cfg(feature = "swarm")]
+        if let Some(report) = self.try_handle_swarm_only_batch_remove(&req).await? {
+            return Ok(report);
+        }
+        #[cfg(feature = "bt-external")]
+        {
+            self.preflight_batch_remove_visibility(&req).await?;
+            return self.cp_transfer_batch_control(req).await;
+        }
+        #[cfg(not(feature = "bt-external"))]
+        {
+            let _ = req;
+            Err(MonarrError::ModuleNotCompiled(ModuleId::BtExternal))
+        }
     }
 
     #[cfg(feature = "bt-external")]
@@ -8557,6 +8577,137 @@ impl ControlPlane for MonarrRuntime {
 
     async fn job_metrics(&self) -> Result<monarr_kernel::control::JobMetrics> {
         job_metrics::collect_job_metrics(&self.db).await
+    }
+
+    async fn swarm_dispatch(&self, action: &str, payload: Value, actor: &str) -> Result<Value> {
+        #[cfg(feature = "swarm")]
+        {
+            self.cp_swarm_dispatch(action, payload, actor).await
+        }
+        #[cfg(not(feature = "swarm"))]
+        {
+            let _ = (action, payload, actor);
+            Err(MonarrError::ModuleNotCompiled(ModuleId::Swarm))
+        }
+    }
+}
+
+#[cfg(feature = "swarm")]
+fn append_tracker_domain_hint(input: &mut Value, raw_domain: Option<&str>) {
+    let Some(domain) = raw_domain.map(str::trim).filter(|s| !s.is_empty()) else {
+        return;
+    };
+    let Some(obj) = input.as_object_mut() else {
+        return;
+    };
+    let entry = obj
+        .entry("source_announce_urls")
+        .or_insert_with(|| json!([]));
+    if let Some(arr) = entry.as_array_mut() {
+        arr.push(json!(domain));
+    } else {
+        *entry = json!([domain]);
+    }
+}
+
+#[cfg(all(test, feature = "swarm"))]
+mod swarm_hint_tests {
+    use super::*;
+
+    #[test]
+    fn append_tracker_domain_hint_preserves_existing_urls_and_ignores_blank() {
+        let mut input = json!({"source_announce_urls": ["https://tracker.example/announce"]});
+        append_tracker_domain_hint(&mut input, Some("   "));
+        append_tracker_domain_hint(&mut input, Some(""));
+        append_tracker_domain_hint(&mut input, None);
+        assert_eq!(
+            input["source_announce_urls"],
+            json!(["https://tracker.example/announce"])
+        );
+
+        append_tracker_domain_hint(&mut input, Some("  hint.example  "));
+        assert_eq!(
+            input["source_announce_urls"],
+            json!(["https://tracker.example/announce", "hint.example"])
+        );
+
+        let mut empty = json!({});
+        append_tracker_domain_hint(&mut empty, Some("first.example"));
+        assert_eq!(empty["source_announce_urls"], json!(["first.example"]));
+    }
+}
+
+#[cfg(feature = "swarm")]
+impl MonarrRuntime {
+    async fn cp_swarm_dispatch(
+        &self,
+        action: &str,
+        mut payload: Value,
+        _actor: &str,
+    ) -> Result<Value> {
+        let secret_field = match action {
+            "voucher_redeem" => Some("voucher"),
+            "billing_activate_seat" => Some("ticket"),
+            "billing_confirm_activation" => Some("proof"),
+            "invites" => Some("lease"),
+            _ => None,
+        };
+        let secret = secret_field.and_then(|field| match payload.get_mut(field).map(Value::take) {
+            Some(Value::String(raw)) => Some(SecretString::new(raw)),
+            _ => None,
+        });
+        self.dispatch_mycelium(action, payload, secret.as_ref())
+            .await
+    }
+
+    pub(crate) async fn dispatch_mycelium(
+        &self,
+        action: &str,
+        mut payload: Value,
+        secret: Option<&SecretString>,
+    ) -> Result<Value> {
+        self.gate(ModuleId::Swarm)?;
+        if payload.get("dry_run").and_then(Value::as_bool) == Some(false) {
+            self.ensure_mutations_allowed("mycelium").await?;
+        }
+        if action == "ingest_preview" {
+            let file_id = payload["media_file_id"].as_str().map(str::to_owned);
+            let mut inputs = self.db.ingest_preview_candidates(file_id).await?;
+            // Supplemental tracker hints may only restrict the authoritative DB provenance.
+            let hint_domain = payload["source_tracker_domain"].as_str().map(str::to_owned);
+            for input in &mut inputs {
+                append_tracker_domain_hint(input, hint_domain.as_deref());
+                if payload["source_backend"]
+                    .as_str()
+                    .is_some_and(|s| input["source_backend"] != s)
+                {
+                    input["exclusive"] = json!(true);
+                }
+            }
+            payload = json!({"dry_run":true,"candidates":inputs});
+        }
+        let slot = match action {
+            "voucher_redeem"
+            | "voucher_reconcile"
+            | "billing_activate_seat"
+            | "billing_confirm_activation" => Some("swarm.billing_token"),
+            "invites" | "flag_submit" | "bounty_fill" | "retract" | "request_create" => {
+                Some("swarm.node_ed25519_pkcs8")
+            }
+            _ => None,
+        };
+        let credential = if let Some(name) = slot {
+            self.db
+                .get_vault_secret_blob(name)
+                .await?
+                .map(|b| self.vault.open(name, &b.ciphertext, &b.nonce))
+                .transpose()?
+        } else {
+            None
+        };
+        self.swarm
+            .dispatch(action, payload, secret, credential.as_ref())
+            .await
     }
 }
 

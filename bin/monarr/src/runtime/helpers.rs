@@ -1549,6 +1549,7 @@ pub(super) fn parse_indexer_kind(raw: &str) -> Result<monarr_core::config::Index
         "avistaz" => Ok(IndexerKind::Avistaz),
         "torrent_rss" => Ok(IndexerKind::TorrentRss),
         "nyaa" => Ok(IndexerKind::Nyaa),
+        "monarr_swarm" | "mycelium" => Ok(IndexerKind::MonarrSwarm),
         other => Err(MonarrError::Parse(format!(
             "unsupported indexer kind '{other}'"
         ))),
@@ -1571,6 +1572,7 @@ pub(super) fn indexer_kind_str(kind: monarr_core::config::IndexerKind) -> &'stat
         IndexerKind::Avistaz => "avistaz",
         IndexerKind::TorrentRss => "torrent_rss",
         IndexerKind::Nyaa => "nyaa",
+        IndexerKind::MonarrSwarm => "monarr_swarm",
     }
 }
 

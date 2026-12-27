@@ -141,6 +141,7 @@ impl MonarrRuntime {
                 Transmission => continue,
                 Usenet if instance == "usenet" => "MonarrUsenet",
                 Usenet => continue,
+                MonarrSwarm => continue,
             };
             let route = Route {
                 instance: instance.into(),

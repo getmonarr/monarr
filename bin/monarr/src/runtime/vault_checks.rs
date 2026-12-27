@@ -443,6 +443,26 @@ pub(super) fn vault_descriptor<'a>(key: &str, custom_label: &'a str) -> VaultDes
             "settings/vault",
             "Retired slot (unused)",
         ),
+        "swarm.node_ed25519_pkcs8"
+        | "swarm.billing_token"
+        | "swarm.capmail_token"
+        | "swarm.voucher_blinding_seed"
+        | "swarm.standing_lease"
+        | "swarm.epoch_psk" => d(
+            "Monarr Mycelium",
+            "Private swarm",
+            monarr_core::vault::lookup_known_secret(key).map_or(custom_label, |spec| spec.label),
+            "local",
+            "settings/vault",
+            match key {
+                "swarm.node_ed25519_pkcs8" => "Ed25519 signing key",
+                "swarm.billing_token" => "Scoped billing mailbox token",
+                "swarm.capmail_token" => "CAPMail mailbox token",
+                "swarm.standing_lease" => "Standing lease (scap1)",
+                "swarm.epoch_psk" => "Operational epoch PSK",
+                _ => "Local voucher blinding seed",
+            },
+        ),
         "policy.github_token" => d(
             "GitHub",
             "Policy sync",
@@ -2203,6 +2223,7 @@ mod tests {
             );
         }
         for (key, expected_service, expected_category) in [
+            ("swarm.billing_token", "Monarr Mycelium", "Private swarm"),
             ("ptp.passkey", "PassThePopcorn", "Indexers"),
             ("bhd.passkey", "BeyondHD", "Indexers"),
             ("blu.passkey", "Blutopia", "Indexers"),

@@ -25,6 +25,8 @@ mod reader_delivery;
 mod runtime;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod snapshot;
+#[cfg(feature = "swarm")]
+mod swarm_cli;
 #[cfg(feature = "bt-external")]
 mod transfer_check;
 mod transition;
@@ -453,6 +455,10 @@ enum Commands {
     /// Internal isolated overlay renderer worker (reads JSON from stdin, writes JSON to stdout)
     #[command(hide = true)]
     WorkerRenderOverlay,
+    /// Manage Monarr Mycelium private swarm (aliases: myc, swarm)
+    #[cfg(feature = "swarm")]
+    #[command(visible_aliases = ["myc", "swarm"])]
+    Mycelium(swarm_cli::MyceliumArgs),
 }
 
 #[derive(Subcommand)]
@@ -1130,6 +1136,14 @@ fn configured_worker_threads(constrained_256m: bool) -> usize {
 }
 
 fn main() -> Result<()> {
+    // Reject raw Mycelium credentials before clap can echo an unexpected argument.
+    #[cfg(feature = "swarm")]
+    if std::env::args_os()
+        .skip(1)
+        .any(|a| matches!(a.to_str(), Some("mycelium" | "myc" | "swarm")))
+    {
+        swarm_cli::reject_cli_arg_tokens(std::env::args_os().skip(1))?;
+    }
     let cli = Cli::parse();
     // Keep confined codecs out of the Tokio runtime, settings, vault and DB.
     #[cfg(all(unix, feature = "archive"))]
@@ -3152,6 +3166,11 @@ async fn async_main(cli: Cli) -> Result<()> {
             let out = reader_delivery::run(&cli.config, args).await?;
             println!("{}", serde_json::to_string_pretty(&out)?);
             Ok(())
+        }
+        #[cfg(feature = "swarm")]
+        Commands::Mycelium(args) => {
+            let cfg = MonarrConfig::load_or_default(&cli.config)?;
+            swarm_cli::run_mycelium_cli(cfg, args).await
         }
     }
 }

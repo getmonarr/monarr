@@ -936,6 +936,7 @@ mod tests {
             config_json: json!({"owner_user_id": "alice"}),
             rate_limit_rpm: 1,
             allow_local: false,
+            redacted_payload_mode: false,
             from_db: true,
         };
         assert_eq!(
@@ -1671,6 +1672,7 @@ mod tests {
                 rate_limit_rpm: 60,
                 min_severity: NotificationSeverity::Info,
                 include_tags: vec![],
+                redacted_payload_mode: None,
             })
             .await
             .unwrap();
@@ -1689,6 +1691,7 @@ mod tests {
                 rate_limit_rpm: 60,
                 min_severity: NotificationSeverity::Info,
                 include_tags: vec![],
+                redacted_payload_mode: None,
             })
             .await
             .unwrap();
@@ -1707,6 +1710,7 @@ mod tests {
                 rate_limit_rpm: 60,
                 min_severity: NotificationSeverity::Info,
                 include_tags: vec![],
+                redacted_payload_mode: None,
             })
             .await
             .unwrap();
@@ -1836,6 +1840,7 @@ mod tests {
             config_json: json!({"owner_user_id": "u-plex"}),
             rate_limit_rpm: 10,
             allow_local: false,
+            redacted_payload_mode: true,
             from_db: true,
         };
         let enabled_snap = RecipientSnapshot {

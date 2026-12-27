@@ -1934,7 +1934,7 @@ pub fn hydrate_shell(app: AppState) {
             }
             Err(e) => errs.push(("tv-alerts", e.to_string())),
         }
-        if !app.module_active("bt-external") && !app.module_active("usenet") {
+        if !app.has_transfer_client() {
             let _ = app.dl_rate_bps.try_set(0);
             let _ = app.ul_rate_bps.try_set(0);
             let _ = app

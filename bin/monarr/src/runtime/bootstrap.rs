@@ -768,6 +768,72 @@ impl MonarrRuntime {
             usenet
         };
 
+        #[cfg(feature = "swarm")]
+        let swarm = {
+            let swarm_enabled = !local_secrets && cfg.modules.is_enabled(ModuleId::Swarm);
+            let listen_addr = std::env::var("MONARR_SWARM_LISTEN_ADDR")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| monarr_swarm::DEFAULT_SWARM_LISTEN_ADDR.to_string());
+            let swarm_cfg = monarr_swarm::SwarmConfig {
+                enabled: swarm_enabled,
+                data_dir: cfg.general.data_dir.join("swarm-data"),
+                listen_addr,
+                ..monarr_swarm::SwarmConfig::default()
+            };
+            let swarm_mod = Arc::new(monarr_swarm::SwarmModule::new(swarm_cfg, events.clone()));
+            registry
+                .register_with_policy(
+                    Arc::clone(&swarm_mod) as Arc<dyn monarr_core::Module>,
+                    swarm_enabled,
+                    restart_policy,
+                )
+                .await;
+            // Strictly lazy when `modules.swarm == false` or `local_secrets`:
+            // `swarm-data/` is never created and `monarr.db` stays untouched.
+            if swarm_enabled {
+                let backend = swarm_mod.ensure_opened().await?;
+                #[cfg(any(
+                    feature = "bt-external",
+                    feature = "usenet",
+                    feature = "crossseed",
+                    feature = "guardian",
+                    feature = "media-library"
+                ))]
+                transfers.register_swarm_backend(backend).await?;
+                #[cfg(not(any(
+                    feature = "bt-external",
+                    feature = "usenet",
+                    feature = "crossseed",
+                    feature = "guardian",
+                    feature = "media-library"
+                )))]
+                let _ = backend;
+            }
+            swarm_mod
+        };
+        #[cfg(feature = "swarm")]
+        let swarm_adapter = {
+            let open_now = swarm.backend_if_open().await.is_some();
+            let adapter = Arc::new(swarm_bridge::SwarmCatalogRuntimeAdapter::new(
+                Arc::clone(&swarm),
+                open_now,
+            ));
+            if open_now {
+                adapter.refresh_status().await;
+            }
+            #[cfg(feature = "indexers")]
+            indexers
+                .set_swarm_catalog_provider(Some(
+                    Arc::clone(&adapter) as Arc<dyn monarr_indexers::swarm::SwarmCatalogProvider>
+                ))
+                .await;
+            #[cfg(not(any(feature = "indexers", feature = "web")))]
+            let _ = &adapter;
+            adapter
+        };
+
         let hmac_secret = db.ensure_vault_sealed_artwork_hmac_secret(&vault).await?;
         let art_max_mb = cfg
             .media
@@ -1775,6 +1841,8 @@ impl MonarrRuntime {
             qbit_tuners: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
             #[cfg(feature = "usenet")]
             usenet,
+            #[cfg(feature = "swarm")]
+            swarm,
             #[cfg(feature = "media-library")]
             media,
             #[cfg(feature = "crossseed")]
@@ -2040,6 +2108,9 @@ impl MonarrRuntime {
             )
             .with_livetv_router(livetv_router)
             .with_listener(web_listener);
+            #[cfg(feature = "swarm")]
+            let web_mod = web_mod.with_swarm_torznab_provider(Some(Arc::clone(&swarm_adapter)
+                as Arc<dyn monarr_web::prowlarr_routes::parity_ext::SwarmTorznabProvider>));
             registry
                 .register_with_policy(
                     Arc::new(web_mod),
@@ -2103,6 +2174,24 @@ impl MonarrRuntime {
                 // Background Swarm Globe snapshot warmer & privacy-preserving flow history collector (zero IPs stored).
                 // Note: initial WAN home detection is already spawned as tracked task `globe_wan_detect`.
                 runtime.spawn_globe_collector_task(local_secrets, &mut core_tasks);
+                #[cfg(feature = "swarm")]
+                if !local_secrets {
+                    let handle = swarm_bridge::spawn_auto_ingest_listener(
+                        Arc::clone(&runtime.swarm),
+                        runtime.db.clone(),
+                        runtime.vault.clone(),
+                        runtime.events.clone(),
+                        runtime.core_cancel.child_token(),
+                    );
+                    core_tasks.push(("swarm_auto_ingest", handle));
+                    swarm_bridge::try_start_swarm_live_services(
+                        &runtime.swarm,
+                        &runtime.db,
+                        &runtime.vault,
+                        runtime.core_cancel.child_token(),
+                    )
+                    .await;
+                }
             }
         }
 

@@ -62,19 +62,34 @@ fn assistant_auth_token() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+#[cfg(test)]
 async fn proxy_json_get(url: String, timeout_secs: u64) -> (StatusCode, Value) {
-    proxy_json_get_with_auth(url, timeout_secs, None).await
+    proxy_json_get_with_auth_quiet(url, timeout_secs, None, false).await
+}
+
+async fn proxy_json_get_quiet(url: String, timeout_secs: u64, quiet: bool) -> (StatusCode, Value) {
+    proxy_json_get_with_auth_quiet(url, timeout_secs, None, quiet).await
 }
 
 async fn assistant_json_get(url: String, timeout_secs: u64) -> (StatusCode, Value) {
     let tok = assistant_auth_token();
-    proxy_json_get_with_auth(url, timeout_secs, tok.as_deref()).await
+    proxy_json_get_with_auth_quiet(url, timeout_secs, tok.as_deref(), false).await
 }
 
-async fn proxy_json_get_with_auth(
+async fn assistant_json_get_quiet(
+    url: String,
+    timeout_secs: u64,
+    quiet: bool,
+) -> (StatusCode, Value) {
+    let tok = assistant_auth_token();
+    proxy_json_get_with_auth_quiet(url, timeout_secs, tok.as_deref(), quiet).await
+}
+
+async fn proxy_json_get_with_auth_quiet(
     url: String,
     timeout_secs: u64,
     bearer_token: Option<&str>,
+    quiet_if_not_running: bool,
 ) -> (StatusCode, Value) {
     let parsed =
         match validate_http_url_with_policy(&url, IpScopePolicy::AllowPrivateButBlockMetadata) {
@@ -151,11 +166,20 @@ async fn proxy_json_get_with_auth(
         }
         Err(e) => {
             let not_running = e.is_connect();
-            tracing::warn!(
-                error = %monarr_kernel::http::redact_error(&e.to_string()),
-                not_running,
-                "upstream sidecar GET unreachable"
-            );
+            let redacted = monarr_kernel::http::redact_error(&e.to_string());
+            if quiet_if_not_running && not_running {
+                tracing::debug!(
+                    error = %redacted,
+                    not_running,
+                    "optional default sidecar not running"
+                );
+            } else {
+                tracing::warn!(
+                    error = %redacted,
+                    not_running,
+                    "upstream sidecar GET unreachable"
+                );
+            }
             (
                 StatusCode::BAD_GATEWAY,
                 json!({
@@ -289,10 +313,23 @@ pub(crate) async fn api_assistant_status(
     if !check_auth(eff_cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    let a_url = format!("{}/health", resolved_assistant_url(eff_cfg));
-    let tv_url = format!("{}/v1/alerts/active", resolved_tv_gateway_url(eff_cfg));
-    let ((_, assistant), (_, tv_alerts)) =
-        tokio::join!(assistant_json_get(a_url, 5), proxy_json_get(tv_url, 5));
+    let resolved_a = resolved_assistant_url(eff_cfg);
+    let resolved_tv = resolved_tv_gateway_url(eff_cfg);
+    let a_quiet = resolved_a == DEFAULT_ASSISTANT_URL && !ASSISTANT_SEEN.load(Ordering::Relaxed);
+    let tv_quiet =
+        resolved_tv == DEFAULT_TV_GATEWAY_URL && !TV_GATEWAY_SEEN.load(Ordering::Relaxed);
+    let a_url = format!("{resolved_a}/health");
+    let tv_url = format!("{resolved_tv}/v1/alerts/active");
+    let ((_, assistant), (_, tv_alerts)) = tokio::join!(
+        assistant_json_get_quiet(a_url, 5, a_quiet),
+        proxy_json_get_quiet(tv_url, 5, tv_quiet),
+    );
+    if assistant["not_running"] != true {
+        ASSISTANT_SEEN.store(true, Ordering::Relaxed);
+    }
+    if tv_alerts["not_running"] != true {
+        TV_GATEWAY_SEEN.store(true, Ordering::Relaxed);
+    }
     let assistant_ok = sidecar_payload_ok(&assistant);
     let tv_alerts_ok = sidecar_payload_ok(&tv_alerts);
     let degraded = !assistant_ok || !tv_alerts_ok;
@@ -579,12 +616,15 @@ pub(crate) async fn api_assistant_incidents(
     } else {
         "/v1/incidents"
     };
-    let url = format!("{}{}", resolved_assistant_url(eff_cfg), path);
+    let resolved = resolved_assistant_url(eff_cfg);
+    let at_default = resolved == DEFAULT_ASSISTANT_URL;
+    let quiet = at_default && !ASSISTANT_SEEN.load(Ordering::Relaxed);
+    let url = format!("{resolved}{path}");
     let (status, mut payload) = unused_helper_reports_nothing(
-        resolved_assistant_url(eff_cfg) == DEFAULT_ASSISTANT_URL,
+        at_default,
         &ASSISTANT_SEEN,
         "incidents",
-        assistant_json_get(url, 8).await,
+        assistant_json_get_quiet(url, 8, quiet).await,
     );
     if let Some(obj) = payload.as_object_mut() {
         obj.insert(
@@ -743,12 +783,15 @@ pub(crate) async fn api_tv_alerts_list(
     if !check_auth(eff_cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    let url = format!("{}/v1/alerts/active", resolved_tv_gateway_url(eff_cfg));
+    let resolved = resolved_tv_gateway_url(eff_cfg);
+    let at_default = resolved == DEFAULT_TV_GATEWAY_URL;
+    let quiet = at_default && !TV_GATEWAY_SEEN.load(Ordering::Relaxed);
+    let url = format!("{resolved}/v1/alerts/active");
     let (status, payload) = unused_helper_reports_nothing(
-        resolved_tv_gateway_url(eff_cfg) == DEFAULT_TV_GATEWAY_URL,
+        at_default,
         &TV_GATEWAY_SEEN,
         "alerts",
-        proxy_json_get(url, 5).await,
+        proxy_json_get_quiet(url, 5, quiet).await,
     );
     (status, Json(payload)).into_response()
 }

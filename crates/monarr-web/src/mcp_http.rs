@@ -112,6 +112,12 @@ pub(crate) async fn mcp_http_handler(
         .map(str::trim)
         .filter(|s| !s.is_empty());
     let supplied_tok = bearer.or(api_key);
+    // Strict cross-plane token separation: swarm standing leases (`scap1.`) and
+    // unlinkable billing vouchers (`svch1.`) MUST fail closed on `/mcp` even if a
+    // static token or cookie session is also configured.
+    if supplied_tok.is_some_and(|tok| tok.starts_with("scap1.") || tok.starts_with("svch1.")) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
     let explicit_auth = match &st.mcp {
         Some(bridge) => bridge.requires_mcp_credentials().await,
         None => false,

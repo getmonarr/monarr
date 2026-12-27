@@ -61,10 +61,31 @@ impl Indexers {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SwarmSummary {
+    pub urgent_count: usize,
+    pub standing_state: u8,
+    pub lease_ttl_secs: i64,
+}
+
+impl SwarmSummary {
+    fn from_status(v: &Value) -> Option<Self> {
+        let urgent_count = i_field(v, &["urgent_count"]).max(0) as usize;
+        let standing_state = i_field(v, &["standing_state"]).clamp(0, 2) as u8;
+        let lease_ttl_secs = i_field(v, &["lease_ttl_secs"]);
+        Some(Self {
+            urgent_count,
+            standing_state,
+            lease_ttl_secs,
+        })
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Reports {
     pub guardian: Option<Protection>,
     pub indexers: Option<Indexers>,
+    pub swarm: Option<SwarmSummary>,
 }
 
 // One set of reads per admin session, shared by the bar and Home's alerts.
@@ -109,6 +130,22 @@ pub(crate) fn provide(app: AppState) {
         } else {
             reports.update(|r| r.indexers = None);
         }
+        if app.module_active("swarm") {
+            spawn_req_res(
+                "GET",
+                "/api/v1/swarm/status".into(),
+                None,
+                Box::new(move |res| {
+                    if generation.try_get_untracked() == Some(request) {
+                        reports.update(|r| {
+                            r.swarm = res.ok().as_ref().and_then(SwarmSummary::from_status)
+                        });
+                    }
+                }),
+            );
+        } else {
+            reports.update(|r| r.swarm = None);
+        }
     });
 }
 
@@ -128,7 +165,11 @@ pub(super) fn button(app: AppState) -> AnyView {
             }
         >
             {move || {
-                let Reports { guardian, indexers } = reports.get();
+                let Reports {
+                    guardian,
+                    indexers,
+                    swarm: _,
+                } = reports.get();
                 let (running, compiled, _, _) = counts.get();
                 let (tone, icon) = if warning() {
                     ("fg-warn", IconKind::Warn)

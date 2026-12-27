@@ -26,13 +26,14 @@ mod recovery;
 mod resources;
 mod retention_queue;
 mod settings;
+mod swarm_tools;
 mod tools;
 mod usenet;
 
 pub use tools::{is_destructive_tool, is_unconditionally_destructive_tool};
 
 #[cfg(test)]
-const EXPECTED_TOOL_COUNT: usize = 194;
+const EXPECTED_TOOL_COUNT: usize = 204;
 
 pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 pub const MAX_MCP_MESSAGE_BYTES: usize = 24 * 1024 * 1024;
@@ -1842,6 +1843,11 @@ impl McpHttpBridge for McpServer {
         Option<monarr_kernel::McpHttpAuthContext>,
         monarr_kernel::McpHttpAuthError,
     > {
+        if token.starts_with("scap1.") || token.starts_with("svch1.") {
+            return Err(monarr_kernel::McpHttpAuthError::Unauthorized(
+                "unauthorized".into(),
+            ));
+        }
         let cfg = self.effective_cfg().await;
         if let Some(expected) = cfg.auth_token.as_ref().filter(|s| !s.is_empty()) {
             if !token.starts_with("cap1.")
@@ -8563,7 +8569,7 @@ mod tests {
         let list = mods["result"]["structuredContent"]["modules"]
             .as_array()
             .unwrap();
-        assert_eq!(list.len(), 26);
+        assert_eq!(list.len(), 27);
         let crossseed = list.iter().find(|m| m["id"] == "cross-seed").unwrap();
         assert_eq!(crossseed["dependency_satisfied"], false);
         assert_eq!(crossseed["blocked_dependencies"], json!(["bt-external"]));
@@ -10599,6 +10605,20 @@ mod tests {
                 res_k["result"]["isError"], true,
                 "REL-C2: forbidden qBit preference key '{forbidden_key}' must be rejected even for operator"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn authorize_http_token_rejects_scap1_and_svch1_even_if_matching_static() {
+        let mut cfg = MonarrConfig::default();
+        cfg.mcp.auth_token = Some(monarr_core::SecretString::new("scap1.configured-mistake"));
+        let mcp = McpServer::new(Arc::new(DummyControl::new(cfg)));
+        for tok in ["scap1.configured-mistake", "scap1.other", "svch1.abc123"] {
+            let err = mcp.authorize_http_token(tok).await.unwrap_err();
+            assert!(matches!(
+                err,
+                monarr_kernel::McpHttpAuthError::Unauthorized(_)
+            ));
         }
     }
 }

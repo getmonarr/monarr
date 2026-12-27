@@ -1057,6 +1057,8 @@ impl MonarrRuntime {
                 channel: channel.to_string(),
                 event_kind: event_kind.to_string(),
                 dry_run: false,
+                tier: None,
+                severity: None,
                 at: now,
             });
     }

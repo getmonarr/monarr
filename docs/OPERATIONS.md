@@ -218,3 +218,40 @@ JSON
 ```
 
 With required status checks active on `main`, any commit carrying `[skip ci]` leaves the required checks in `Expected` state and is mechanically blocked from merging.
+
+## Mycelium verification in an isolated installation
+
+Keep `[modules].swarm = false` in production. The current backend can stage a
+paused private transfer. It cannot connect to peers, automatically publish a
+release, or collect live proofs of seeding. A successful local preview, staging
+operation, or database health check provides no evidence of a live transfer.
+
+Use a separate test data directory with the module enabled. The CLI opens its own
+runtime and requires exclusive access to the databases. Stop the test daemon before
+running it. Use `monarr mycelium doctor` to check both databases and
+`monarr mycelium status --json` to inspect enrollment. Commands preview by
+default. Supply `--execute` to apply a mutation. Cryo-Freeze requires an explicit
+`--enable` or `--disable`. The HTTP routes require a verified administrator.
+LAN bypass alone grants no access.
+
+For genesis enrollment, provide the base64 PKCS#8 node key through
+`monarr secrets set swarm.node_ed25519_pkcs8 --from-stdin`. Keep the root key
+offline. Obtain the network identifier independently of the enrollment file.
+Pass the signed standing lease on stdin to
+`monarr mycelium invite --token-stdin --membership membership.json --swarm-id "$SWARM_ID"`.
+Use a fresh input stream when applying the preview. The JSON file contains
+`genesis`, `certificate`, and `subnet_attestations`. The last field is an array of
+`SigEnvelope` objects for domain `monarr.swarm.subnet_attestation.v1` and the
+pinned network. Each witness signs the same `lease_id`, `member_cert_id` and
+`subnet` prefix. A prefix is encoded as `{"V4":[8,8,8]}` for an IPv4 /24 or
+`{"V6":[8193,4860,4860]}` for an IPv6 /48. The adaptive quorum excludes the
+sponsor and cluster anchor. Renew leases without these attestations before using
+membership operations. A signed adoption also requires a fresh lease.
+
+For hosted voucher tests, set `MONARR_SWARM_BILLING_ORIGIN` to the trusted
+HTTPS origin and provision a dedicated mailbox token with the `billing.redeem`
+scope using `monarr secrets set swarm.billing_token --from-stdin`. Preview via
+`monarr mycelium voucher redeem --voucher-stdin`. Never put bearer values in
+command arguments. If the service may have committed a redemption before a
+connection failure, check mailbox entitlement before retrying. The local annual
+allowance stays reserved until reconciliation.

@@ -595,7 +595,7 @@ fn missing_planned_file(
             row.state,
             TransferState::Queued | TransferState::Downloading | TransferState::Paused
         ),
-        TransferBackendKind::Usenet => false,
+        TransferBackendKind::Usenet | TransferBackendKind::MonarrSwarm => false,
     };
     if transfer.backend.kind() != row.backend
         || !state_ok

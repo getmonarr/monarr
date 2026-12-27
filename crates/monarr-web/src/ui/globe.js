@@ -3289,7 +3289,7 @@
           const hidden = (this.stats.private_peers || 0) + (this.stats.unmapped_peers || 0);
           const backendKey = (b) => ((b.instance_id && b.instance_id.trim()) || b.backend || '').toLowerCase();
           const otherWithPeers = this.backends.find((b) => backendKey(b) !== this.backendFilter && (b.mapped_peers || 0) > 0);
-          if ($id('globe-stage')?.dataset.bt === 'false' && !this.backends.length) {
+          if ($id('globe-stage')?.dataset.bt === 'false' && $id('globe-stage')?.dataset.swarm !== 'true' && !this.backends.length) {
             [title, desc] = ['No live client', 'Connect a torrent client in Settings to see peers.'];
           } else if (this._dirFilter !== 'all' && (this.stats.mapped_peers || 0) > 0) {
             [title, desc] = ['No peers match "' + this._dirFilter.replace('_', ' ') + '" filter', `${this.stats.mapped_peers} mapped peers are connected under ${activeName}.`];
@@ -3302,10 +3302,12 @@
           } else if (hidden > 0) {
             [title, desc] = [`${hidden} peer(s) hidden or unmapped`, 'Private/LAN IPs are excluded by Zero-IP privacy, or lacked GeoIP location.'];
             if (noCity) addAct('Globe setup', () => this.toggleSettings());
+          } else if (this.backends.some(b => b.reachable)) {
+            [title, desc] = ['Waiting for peers', 'Connections appear as transfers start.'];
+          } else if ($id('globe-stage')?.dataset.swarm === 'true') {
+            [title, desc] = ['Private swarm active', 'Mycelium peer IPs stay hidden on the public map.'];
           } else {
-            [title, desc] = this.backends.some(b => b.reachable)
-              ? ['Waiting for peers', 'Connections appear as transfers start.']
-              : ['No live client', 'Check the connection in Pipeline. You can still explore the map.'];
+            [title, desc] = ['No live client', 'Check the connection in Pipeline. You can still explore the map.'];
           }
         }
       } else if (this.mode === 'timelapse' && !(this.timelapse?.buckets || []).length) {
@@ -3342,6 +3344,9 @@
       $txt('globe-stat-ul', '↑ ' + fmtRate(s.total_ul_bps || 0));
       $txt('globe-stat-private', `Local/Unmapped: ${hid}`);
       $tog('globe-stat-private', 'hidden', hid === 0);
+      const sw = Number(s.private_swarm_peers ?? this.stats.private_swarm_peers ?? 0) || 0;
+      $txt('globe-stat-swarm', `Private Swarm: ${sw}`);
+      $tog('globe-stat-swarm', 'hidden', sw <= 0);
       $txt('nav-badge-globe', String(mp));
       $tog('nav-badge-globe', 'hidden', mp === 0);
     }

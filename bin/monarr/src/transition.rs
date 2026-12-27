@@ -253,6 +253,7 @@ fn is_allowed_transition_secret_key(key: &str) -> bool {
     }
     const BLOCKED_PREFIXES: &[&str] = &[
         "web.", "mcp.", "auth.", "admin.", "system.", "vault.", "ssh.", "tls.", "secret.", "root.",
+        "swarm.",
     ];
     if BLOCKED_PREFIXES.iter().any(|p| low.starts_with(p)) {
         return false;
@@ -5222,6 +5223,7 @@ impl MonarrRuntime {
                     rate_limit_rpm: 30,
                     min_severity: Default::default(),
                     include_tags: Vec::new(),
+                    redacted_payload_mode: None,
                 };
                 self.notifiarr.upsert_db_channel(input).await?;
             }
@@ -6895,10 +6897,20 @@ mod tests {
                 "KNOWN_SECRETS key '{}' must pass validate_secret_key",
                 spec.key
             );
-            if matches!(spec.key, "web.auth_token" | "mcp.auth_token") {
+            if matches!(
+                spec.key,
+                "web.auth_token"
+                    | "mcp.auth_token"
+                    | "swarm.node_ed25519_pkcs8"
+                    | "swarm.billing_token"
+                    | "swarm.capmail_token"
+                    | "swarm.voucher_blinding_seed"
+                    | "swarm.standing_lease"
+                    | "swarm.epoch_psk"
+            ) {
                 assert!(
                     !is_allowed_transition_secret_key(spec.key),
-                    "auth token '{}' must be blocked",
+                    "auth/custody token '{}' must be blocked",
                     spec.key
                 );
             } else {

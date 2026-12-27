@@ -35,6 +35,7 @@ pub enum ModuleId {
     MediaMusic,
     MediaBooks,
     MediaIllustrated,
+    Swarm,
 }
 
 impl ModuleId {
@@ -65,6 +66,7 @@ impl ModuleId {
         ModuleId::MediaMusic,
         ModuleId::MediaBooks,
         ModuleId::MediaIllustrated,
+        ModuleId::Swarm,
     ];
 
     pub fn as_str(&self) -> &'static str {
@@ -95,6 +97,7 @@ impl ModuleId {
             Self::MediaMusic => "media-music",
             Self::MediaBooks => "media-books",
             Self::MediaIllustrated => "media-illustrated",
+            Self::Swarm => "swarm",
         }
     }
 
@@ -142,6 +145,7 @@ impl ModuleId {
             "plex" | "pms" => Some(Self::Plex),
             "web" | "ui" => Some(Self::Web),
             "mcp" => Some(Self::Mcp),
+            "swarm" | "monarr-swarm" | "monarr_swarm" => Some(Self::Swarm),
             _ => None,
         }
     }
@@ -155,7 +159,7 @@ impl ModuleId {
             | Self::MediaBooks
             | Self::MediaIllustrated => ArrArchetype::CatalogAcquisition,
             Self::Indexers | Self::Racer | Self::Horizon => ArrArchetype::DiscoveryAndSignal,
-            Self::BtExternal | Self::Usenet | Self::CrossSeed | Self::Guardian => {
+            Self::BtExternal | Self::Usenet | Self::CrossSeed | Self::Guardian | Self::Swarm => {
                 ArrArchetype::TransportAndLifecycle
             }
             Self::MediaSubtitles | Self::Transcode | Self::Integrity | Self::Collections => {
@@ -453,6 +457,7 @@ pub enum TransferBackendKind {
     Qbittorrent,
     Transmission,
     Usenet,
+    MonarrSwarm,
 }
 
 impl TransferBackendKind {
@@ -480,6 +485,7 @@ impl<'de> Deserialize<'de> for TransferBackendKind {
             "qbittorrent" | "qbit" => Ok(Self::Qbittorrent),
             "transmission" => Ok(Self::Transmission),
             "usenet" => Ok(Self::Usenet),
+            "monarr_swarm" | "monarr-swarm" | "swarm" => Ok(Self::MonarrSwarm),
             "native_bt" | "native-bt" | "monarr_bt" | "monarr-bt" | "monarrbt" => {
                 tracing::warn!(
                     legacy_backend = %raw,
@@ -489,7 +495,7 @@ impl<'de> Deserialize<'de> for TransferBackendKind {
             }
             _ => Err(serde::de::Error::unknown_variant(
                 &raw,
-                &["qbittorrent", "transmission", "usenet"],
+                &["qbittorrent", "transmission", "usenet", "monarr_swarm"],
             )),
         }
     }
@@ -501,6 +507,7 @@ impl fmt::Display for TransferBackendKind {
             Self::Qbittorrent => "qbittorrent",
             Self::Transmission => "transmission",
             Self::Usenet => "usenet",
+            Self::MonarrSwarm => "monarr_swarm",
         };
         f.write_str(s)
     }
@@ -1910,6 +1917,9 @@ pub struct GlobePulse {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct GlobeStats {
+    /// Count only. Private swarm addresses and traffic never enter GeoIP or history.
+    #[serde(default)]
+    pub private_swarm_peers: usize,
     pub total_peers: usize,
     pub mapped_peers: usize,
     pub private_peers: usize,
@@ -2072,6 +2082,7 @@ pub enum PostProcessJobKind {
     RssEnclosureDownload,
     Transcode,
     IntegrityCheck,
+    SwarmIngest,
     Custom(String),
 }
 
@@ -2089,6 +2100,7 @@ impl PostProcessJobKind {
             Self::RssEnclosureDownload => "rss_enclosure_download",
             Self::Transcode => "transcode",
             Self::IntegrityCheck => "integrity_check",
+            Self::SwarmIngest => "swarm_ingest",
             Self::Custom(s) => s.as_str(),
         }
     }
@@ -2106,6 +2118,7 @@ impl PostProcessJobKind {
             "rss_enclosure_download" => Self::RssEnclosureDownload,
             "transcode" => Self::Transcode,
             "integrity_check" => Self::IntegrityCheck,
+            "swarm_ingest" => Self::SwarmIngest,
             other => Self::Custom(other.to_string()),
         }
     }

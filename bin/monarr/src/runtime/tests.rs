@@ -2471,19 +2471,27 @@ async fn phase2_module_counts_and_live_http_endpoints_match_profile() {
         .expect("build runtime");
 
     let modules = rt.list_modules().await;
-    assert_eq!(ModuleId::ALL.len(), 26);
-    assert_eq!(modules.len(), 26);
+    assert_eq!(ModuleId::ALL.len(), 27);
+    assert_eq!(modules.len(), 27);
     let _compiled_count = modules.iter().filter(|m| m.compiled).count();
     #[cfg(feature = "full")]
     assert_eq!(
-        _compiled_count, 26,
-        "full build must compile all 26 ModuleIds"
+        _compiled_count, 27,
+        "full build compiles all 27 ModuleIds including ModuleId::Swarm"
     );
     #[cfg(all(feature = "nas-mediacenter", not(feature = "full")))]
     assert_eq!(
-        _compiled_count, 19,
-        "nas-mediacenter build must compile exactly 19 ModuleIds"
+        _compiled_count, 20,
+        "nas-mediacenter build must compile exactly 20 ModuleIds including ModuleId::Swarm"
     );
+    #[cfg(feature = "swarm")]
+    {
+        assert!(!rt.registry.is_enabled_sync(ModuleId::Swarm));
+        assert!(
+            !cfg.general.data_dir.join("swarm-data").exists(),
+            "modules.swarm = false must leave swarm-data/ uncreated"
+        );
+    }
 
     #[cfg(feature = "web")]
     {
@@ -11637,6 +11645,168 @@ async fn wire_btn_secret_preserves_native_db_rate_settings_and_upgrades_legacy_2
     let preserved = rt.db.get_native_indexer("btn-rpc").await.unwrap().unwrap();
     assert_eq!(preserved.requests_per_minute, 2);
     assert_eq!(preserved.burst, 2);
+
+    let _ = rt.shutdown(std::time::Duration::from_secs(5)).await;
+}
+
+#[cfg(all(feature = "swarm", feature = "bt-external"))]
+#[tokio::test]
+async fn swarm_only_runtime_routes_transfers_without_bt_external_or_monarr_db_writes() {
+    use monarr_core::{
+        AddTransferRequest, DeletePolicy, TransferAction, TransferBackendKind, TransferSource,
+    };
+    use monarr_kernel::ControlPlane as _;
+
+    let tmp = TempDirGuard::new("monarr-swarm-only-transfers");
+    let mut cfg = test_monarr_config(&tmp.0);
+    cfg.modules.swarm = true;
+    cfg.modules.bt_external = false;
+    cfg.modules.usenet = false;
+    cfg.modules.crossseed = false;
+    cfg.modules.guardian = false;
+    cfg.general.lock_runtime_mutations = false;
+    cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
+    let rt = MonarrRuntime::build(cfg)
+        .await
+        .expect("build swarm-only runtime");
+
+    // 1. Standalone Mycelium node lists transfers cleanly without bt-external.
+    let initial = rt
+        .list_transfers()
+        .await
+        .expect("list_transfers must succeed on swarm-only node");
+    assert!(initial.is_empty());
+
+    // 2. Build a real private Hybrid MONARR-SWARM torrent and add it paused via ControlPlane.
+    let src_dir = tmp.0.join("src");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    let sample_path = src_dir.join("swarm-only-test.mkv");
+    std::fs::write(&sample_path, vec![0x42u8; 64 * 1024]).unwrap();
+    let built = monarr_maker::build_swarm_torrent(
+        sample_path,
+        "0123456789abcdef",
+        "Monarr-Swarm/1.0".to_string(),
+    )
+    .expect("build swarm torrent");
+    let mut req = AddTransferRequest::from_source(TransferSource::TorrentBytes(built.bytes));
+    req.paused = true;
+    let added = rt
+        .add_transfer(req)
+        .await
+        .expect("swarm torrent add must route directly to MonarrSwarmBackend");
+    assert_eq!(added.backend, TransferBackendKind::MonarrSwarm);
+    assert_eq!(added.instance_id, "monarr_swarm");
+    assert!(added.is_private);
+
+    // Must never write private Swarm info-hashes into monarr.db::torrent_attempts.
+    assert!(
+        rt.db
+            .torrent_attempt(&added.info_hash)
+            .await
+            .unwrap()
+            .is_none(),
+        "MonarrSwarm add must never record rows in monarr.db::torrent_attempts"
+    );
+
+    let listed = rt.list_transfers().await.expect("list_transfers after add");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].info_hash, added.info_hash);
+
+    let inspected = rt
+        .inspect_transfer(&added.info_hash)
+        .await
+        .expect("inspect_transfer on swarm-only node");
+    assert_eq!(inspected["info"]["info_hash"], added.info_hash);
+
+    // 3. control_transfer finds MonarrSwarm via legacy_write_backend without 404/503.
+    rt.control_transfer(
+        &added.info_hash,
+        TransferAction::Pause,
+        DeletePolicy::SafeHardlink,
+    )
+    .await
+    .expect("pause on MonarrSwarm transfer must succeed");
+
+    // 4. Non-Swarm torrent add still fails closed with BtExternal disabled or Policy error.
+    let mut bad_req = AddTransferRequest::from_source(TransferSource::Magnet(
+        "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&tr=https://landof.tv/announce"
+            .to_string(),
+    ));
+    bad_req.paused = true;
+    let bad_err = rt
+        .add_transfer(bad_req)
+        .await
+        .expect_err("strict external tracker must fail closed on swarm-only node");
+    assert!(
+        matches!(
+            bad_err,
+            MonarrError::ModuleDisabled(ModuleId::BtExternal) | MonarrError::Policy(_)
+        ),
+        "unexpected error for non-swarm torrent: {bad_err:?}"
+    );
+    assert_eq!(rt.list_transfers().await.unwrap().len(), 1);
+
+    // 5. FIX-008: inspect_transfer exposes metainfo name, hashes, and piece counts.
+    assert_eq!(added.name, "swarm-only-test.mkv");
+    assert_eq!(inspected["infohash_v1"], added.info_hash);
+    assert_eq!(
+        inspected["info_hash_v2"].as_str(),
+        added.info_hash_v2.as_deref()
+    );
+    assert!(inspected["piece_size"].as_u64().unwrap_or(0) > 0);
+    assert!(inspected["pieces_num"].as_u64().unwrap_or(0) > 0);
+
+    // 6. FIX-002: standalone Mycelium TorrentOnly removal succeeds via 2-phase review
+    //    without bt-external or guardian, rejecting DeleteData and leaving 0 monarr.db rows.
+    let deny_data = rt
+        .transfer_batch_control(serde_json::json!({
+            "hashes": [added.info_hash],
+            "action": { "action": "remove", "delete_policy": "force_delete" },
+            "dry_run": true,
+            "principal": "admin-test",
+        }))
+        .await
+        .expect_err("non-torrent_only delete policy must be refused for MonarrSwarm");
+    assert!(matches!(deny_data, MonarrError::Policy(_)), "{deny_data:?}");
+
+    let preview = rt
+        .transfer_batch_control(serde_json::json!({
+            "hashes": [added.info_hash],
+            "action": { "action": "remove", "delete_policy": "torrent_only" },
+            "dry_run": true,
+            "principal": "admin-test",
+        }))
+        .await
+        .expect("swarm-only dry-run remove must succeed");
+    assert_eq!(preview["ok"], true);
+    assert_eq!(preview["dry_run"], true);
+    let rd = preview["review_digest"].as_str().expect("review_digest");
+    let pd = preview["policy_digest"].as_str().expect("policy_digest");
+
+    let applied = rt
+        .transfer_batch_control(serde_json::json!({
+            "hashes": [added.info_hash],
+            "action": { "action": "remove", "delete_policy": "torrent_only" },
+            "dry_run": false,
+            "principal": "admin-test",
+            "review_digest": rd,
+            "policy_digest": pd,
+        }))
+        .await
+        .expect("swarm-only confirmed remove must succeed");
+    assert_eq!(applied["ok"], true);
+    assert_eq!(applied["dry_run"], false);
+    assert_eq!(
+        applied["target_results"][0]["detach_outcome"],
+        "detached_confirmed"
+    );
+    assert!(rt.list_transfers().await.unwrap().is_empty());
+    assert!(rt
+        .db
+        .torrent_attempt(&added.info_hash)
+        .await
+        .unwrap()
+        .is_none());
 
     let _ = rt.shutdown(std::time::Duration::from_secs(5)).await;
 }

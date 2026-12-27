@@ -56,6 +56,9 @@ pub fn toolset_for_tool(name: &str) -> &'static str {
     if name.starts_with("monarr_horizon_") {
         return "horizon";
     }
+    if name.starts_with("monarr_swarm_") {
+        return "swarm";
+    }
     if name.starts_with("monarr_email_") {
         return "email";
     }
@@ -215,6 +218,11 @@ pub(crate) fn is_read_only_tool(name: &str) -> bool {
             | "monarr_youtube_status"
             | "monarr_youtube_channels"
             | "monarr_youtube_videos"
+            | "monarr_swarm_status"
+            | "monarr_swarm_standing"
+            | "monarr_swarm_tree"
+            | "monarr_swarm_requests_list"
+            | "monarr_swarm_ingest_preview"
     )
 }
 
@@ -482,6 +490,9 @@ pub fn required_modules_for_tool(name: &str) -> (&'static [ModuleId], &'static [
     if name.starts_with("monarr_horizon_") {
         return (&[ModuleId::Horizon], &[]);
     }
+    if name.starts_with("monarr_swarm_") {
+        return (&[ModuleId::Swarm], &[]);
+    }
     if name.starts_with("monarr_tv_") {
         return (&[ModuleId::MediaTv], &[]);
     }
@@ -618,6 +629,11 @@ pub fn is_unconditionally_destructive_tool(name: &str) -> bool {
             | "monarr_youtube_poll"
             | "monarr_youtube_grab"
             | "monarr_node_priority"
+            | "monarr_swarm_invite"
+            | "monarr_swarm_request_create"
+            | "monarr_swarm_flag_submit"
+            | "monarr_swarm_ingest_policy_set"
+            | "monarr_swarm_voucher_redeem"
     )
 }
 
@@ -2882,5 +2898,6 @@ pub fn all_tool_definitions() -> Value {
     base.extend(crate::plex::definitions());
     base.extend(crate::recovery::definitions());
     base.extend(crate::operations::definitions());
+    base.extend(crate::swarm_tools::tool_definitions());
     Value::Array(base)
 }

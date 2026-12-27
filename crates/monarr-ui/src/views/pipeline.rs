@@ -26,7 +26,7 @@ use leptos::prelude::*;
 use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 use wasm_bindgen::closure::Closure;
-use wasm_bindgen::JsCast;
+use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::{spawn_local, JsFuture};
 
 mod boards;
@@ -674,7 +674,7 @@ struct TransferFeed {
     read: RwSignal<QueueRead>,
     request: RwSignal<(u32, bool)>,
     badges: RwSignal<BadgeRequests>,
-    active: Memo<(bool, bool)>,
+    active: Memo<(bool, bool, bool)>,
 }
 
 #[inline(never)]
@@ -682,7 +682,7 @@ fn fetch_transfers(app: AppState, feed: TransferFeed, force: bool) {
     let Some((seq, busy)) = feed.request.try_get_untracked() else {
         return;
     };
-    if (busy && !force) || feed.active.get_untracked() == (false, false) {
+    if (busy && !force) || feed.active.get_untracked() == (false, false, false) {
         return;
     }
     let seq = seq.wrapping_add(1);
@@ -1567,26 +1567,123 @@ fn toggle_sort(
 
 pub(super) fn activity_nav(app: AppState) -> AnyView {
     use crate::state::RequestsTab;
-    let buttons = [
-        (Route::Pipeline(PipelineTab::Transfers), "Transfers"),
-        (Route::Requests(RequestsTab::Requests), "Requests"),
-        (Route::Requests(RequestsTab::Issues), "Issues"),
-        (Route::Pipeline(PipelineTab::Wanted), "Wanted & Subtitles"),
-        (Route::Pipeline(PipelineTab::CrossSeed), "Cross-Seed"),
-        (Route::Pipeline(PipelineTab::History), "History & Blocklist"),
-        (Route::Globe, "Swarm globe"),
-    ]
-    .into_iter()
-    .map(|(target, label)| {
-        let current = target.clone();
-        d::subnav_tab(
-            Box::new(move || app.route.get() == current),
-            label,
-            Box::new(move || app.navigate(target.clone())),
-        )
-    })
-    .collect();
-    crate::components::dom::el1("subnav-bar", k::div("subnav-tabs", buttons))
+    k::div(
+        "subnav-bar",
+        vec![k::dyn_v(Box::new(move || {
+            let mut items = vec![
+                (Route::Pipeline(PipelineTab::Transfers), "Transfers"),
+                (Route::Requests(RequestsTab::Requests), "Requests"),
+                (Route::Requests(RequestsTab::Issues), "Issues"),
+                (Route::Pipeline(PipelineTab::Wanted), "Wanted & Subtitles"),
+                (Route::Pipeline(PipelineTab::CrossSeed), "Cross-Seed"),
+                (Route::Pipeline(PipelineTab::History), "History & Blocklist"),
+                (Route::Globe, "Swarm globe"),
+            ];
+            if app.auth.get().is_admin && app.module_active("swarm") {
+                items.push((Route::Pipeline(PipelineTab::Swarm), "Mycelium"));
+            }
+            let buttons = items
+                .into_iter()
+                .map(|(target, label)| {
+                    let current = target.clone();
+                    d::subnav_tab(
+                        Box::new(move || app.route.get() == current),
+                        label,
+                        Box::new(move || app.navigate(target.clone())),
+                    )
+                })
+                .collect();
+            k::div("subnav-tabs", buttons)
+        }))],
+    )
+}
+
+fn swarm_host(app: AppState) -> AnyView {
+    let err = RwSignal::new(Option::<String>::None);
+    let attempt = RwSignal::new(0u32);
+    Effect::new(move |_| {
+        let _ = attempt.get();
+        if !app.module_active("swarm") {
+            return;
+        }
+        err.set(None);
+        spawn_local(async move {
+            let call = js_sys::Reflect::get(&window(), &JsValue::from_str("monarrLoadSwarm"))
+                .ok()
+                .and_then(|v| v.dyn_into::<js_sys::Function>().ok());
+            let Some(load) = call else {
+                let _ = err.try_set(Some(
+                    "Mycelium loader unavailable. Refresh the page.".to_string(),
+                ));
+                return;
+            };
+            let res = match load.call1(
+                &JsValue::UNDEFINED,
+                &JsValue::from_str("#monarr-swarm-root"),
+            ) {
+                Ok(p) => JsFuture::from(js_sys::Promise::resolve(&p)).await,
+                Err(e) => Err(e),
+            };
+            if let Err(e) = res {
+                let msg = e
+                    .as_string()
+                    .unwrap_or_else(|| "Failed to load Mycelium UI.".to_string());
+                let _ = err.try_set(Some(msg));
+            }
+        });
+    });
+    on_cleanup(|| {
+        if let Ok(unmount) =
+            js_sys::Reflect::get(&window(), &JsValue::from_str("monarrUnmountSwarm"))
+                .and_then(|v| v.dyn_into::<js_sys::Function>())
+        {
+            let _ = unmount.call0(&JsValue::UNDEFINED);
+        }
+    });
+    k::div(
+        "page-wrap swarm-page",
+        vec![k::dyn_v(Box::new(move || {
+            let loading = app.modules.with(|m| m.is_empty());
+            if loading || !app.module_active("swarm") {
+                return k::div(
+                    "card stack",
+                    vec![
+                        d::h2_cls("section-title", vec![d::text("Monarr Mycelium")]),
+                        d::p_s(
+                            "field-hint",
+                            if loading {
+                                "Loading Monarr Mycelium…"
+                            } else {
+                                "The private swarm module is disabled or not compiled."
+                            },
+                        ),
+                    ],
+                );
+            }
+            let host = leptos::html::div()
+                .id("monarr-swarm-root")
+                .attr("class", "swarm-host")
+                .attr("role", "region")
+                .attr("aria-label", "Monarr Mycelium")
+                .child(d::p_s("field-hint", "Loading Monarr Mycelium…"))
+                .into_any();
+            let err_view = k::dyn_v(Box::new(move || {
+                err.get().map_or_else(d::empty, |msg| {
+                    d::el_role(
+                        "banner danger",
+                        "alert",
+                        String::new(),
+                        false,
+                        vec![
+                            d::span_t("f-1", msg),
+                            d::btn("btn sm", "Retry", move || attempt.update(|n| *n += 1)),
+                        ],
+                    )
+                })
+            }));
+            d::el2("", host, err_view)
+        }))],
+    )
 }
 
 #[component]
@@ -1600,6 +1697,7 @@ pub fn PipelineView(tab: Signal<PipelineTab>) -> impl IntoView {
             PipelineTab::Wanted => wanted_workspace(app),
             PipelineTab::CrossSeed => crossseed_workspace(app),
             PipelineTab::History => history_workspace(app),
+            PipelineTab::Swarm => swarm_host(app),
         })),
     )
 }
@@ -1621,7 +1719,7 @@ struct TransferClients {
 fn transfer_clients(
     routing: &Value,
     fleet: &[Value],
-    active: (bool, bool),
+    active: (bool, bool, bool),
     locked: bool,
     fleet_error: bool,
 ) -> TransferClients {
@@ -1631,12 +1729,16 @@ fn transfer_clients(
         return result;
     };
     for kind in backends.iter().filter_map(Value::as_str) {
-        if !matches!(kind, "qbittorrent" | "transmission" | "usenet") {
+        if !matches!(
+            kind,
+            "qbittorrent" | "transmission" | "usenet" | "monarr_swarm"
+        ) {
             result.uncertain = true;
             continue;
         }
         let nzb = kind == "usenet";
-        if (nzb && !active.1) || (!nzb && !active.0) {
+        let swarm = kind == "monarr_swarm";
+        if (nzb && !active.1) || (swarm && !active.2) || (!nzb && !swarm && !active.0) {
             continue;
         }
         let qbit = kind == "qbittorrent";
@@ -1663,8 +1765,8 @@ fn transfer_clients(
             result.online |= online;
             writable |= online && !b_field(c, &["read_only"]);
         }
-        // Native Usenet can be registered without a client_version entry.
-        if !seen && !nzb {
+        // Native Usenet and Mycelium can be registered without a client_version entry.
+        if !seen && !nzb && !swarm {
             result.uncertain = true;
             continue;
         }
@@ -2262,6 +2364,7 @@ fn transfers_workspace(app: AppState) -> AnyView {
         (
             app.module_active("bt-external"),
             app.module_active("usenet"),
+            app.module_active("swarm"),
         )
     });
     let feed = TransferFeed {
@@ -2380,7 +2483,7 @@ fn transfers_workspace(app: AppState) -> AnyView {
     let drag_over = hk::sig_bool(false);
 
     // A module change invalidates old responses and pending selections.
-    let previous = RwSignal::new((false, false));
+    let previous = RwSignal::new((false, false, false));
     k::effect(Box::new(move || {
         let _tick = app.refresh_tick.get();
         let enabled = active.get();
@@ -2398,7 +2501,7 @@ fn transfers_workspace(app: AppState) -> AnyView {
             instance_filter.set("all".into());
             qbit_categories.set(Vec::new());
         }
-        if enabled == (false, false) {
+        if enabled == (false, false, false) {
             return;
         }
         load_clients();
@@ -2420,7 +2523,7 @@ fn transfers_workspace(app: AppState) -> AnyView {
             return;
         }
         last_delta_tick.set(tick);
-        if active.get_untracked() == (false, false)
+        if active.get_untracked() == (false, false, false)
             || feed.read.get_untracked() == QueueRead::Denied
         {
             return;
@@ -2508,7 +2611,7 @@ fn transfers_workspace(app: AppState) -> AnyView {
                 return;
             };
             let enabled = active.get_untracked();
-            if enabled == (false, false) || feed.read.get_untracked() == QueueRead::Denied {
+            if enabled == (false, false, false) || feed.read.get_untracked() == QueueRead::Denied {
                 return;
             }
             let n = poll_n.try_get_untracked().unwrap_or(0).wrapping_add(1);
@@ -2793,7 +2896,7 @@ fn transfers_workspace(app: AppState) -> AnyView {
     }
 
     let populated = Memo::new(move |_| {
-        active.get() != (false, false)
+        active.get() != (false, false, false)
             && feed.read.get() == QueueRead::Ready
             && transfers.with(|rows| !rows.is_empty())
     });
@@ -3421,6 +3524,7 @@ fn transfers_workspace(app: AppState) -> AnyView {
         let status = [
             app.module_status("bt-external"),
             app.module_status("usenet"),
+            app.module_status("swarm"),
         ];
         if app.modules.with(Vec::is_empty) {
             if app.shell_sync_error.with(Option::is_none) {
@@ -3464,7 +3568,7 @@ fn transfers_workspace(app: AppState) -> AnyView {
     );
     let table_section = k::dyn_v(Box::new(move || {
         if !populated.get() {
-            let enabled = active.get() != (false, false);
+            let enabled = active.get() != (false, false, false);
             let status = if enabled {
                 read.get()
             } else {
@@ -3499,13 +3603,16 @@ fn transfers_workspace(app: AppState) -> AnyView {
                 QueueRead::Ready => {}
             }
             if !enabled {
-                if !app.is_module_compiled("bt-external") && !app.is_module_compiled("usenet") {
+                if !app.is_module_compiled("bt-external")
+                    && !app.is_module_compiled("usenet")
+                    && !app.is_module_compiled("swarm")
+                {
                     return queue_notice(IconKind::Info, "Download clients are unavailable",
-                        "This build does not include BitTorrent or Usenet. Check which modules are installed in Setup.",
+                        "This build does not include BitTorrent, Usenet, or Mycelium. Check which modules are installed in Setup.",
                         vec![setup("btn primary")]);
                 }
                 return queue_notice(IconKind::Settings, "Download clients are off",
-                    "Open Setup to enable BitTorrent or Usenet. Transfers will appear here once a client is connected.",
+                    "Open Setup to enable BitTorrent, Usenet, or Monarr Mycelium. Transfers will appear here once a client is connected.",
                     vec![setup("btn primary")]);
             }
             if route_pending.get() {
@@ -3670,7 +3777,12 @@ fn transfer_inspector_drawer(
         let h_fetch = hash.clone();
         k::effect(Box::new(move || {
             if inspect_tab.with(|tab| tab != "general")
-                || inspect_data.with(|v| v.get("info").is_none())
+                || inspect_data.with(|v| {
+                    v.get("info").is_none()
+                        || s_field(&v["info"], &["backend"]) == "monarr_swarm"
+                        || s_field(&v["info"], &["backend"]) == "usenet"
+                })
+                || !app.module_active("bt-external")
             {
                 return;
             }
@@ -4925,6 +5037,12 @@ fn transfer_inspector_drawer(
                 let inst_id = s_field(inf, &["instance_id"]).to_string();
                 let v2_hash = s_field(&d, &["info_hash_v2", "infohash_v2"]).to_string();
                 let piece_sz = i_field(&d, &["piece_size"]).max(0) as u64;
+                let pieces_have = i_field(&d, &["pieces_have"])
+                    .max(i_field(inf, &["pieces_have"]))
+                    .max(0) as u64;
+                let pieces_num = i_field(&d, &["pieces_num"])
+                    .max(i_field(inf, &["pieces_num"]))
+                    .max(0) as u64;
                 let wasted = i_field(&d, &["total_wasted"]).max(0) as u64;
                 let comment = s_field(&d, &["comment"]).to_string();
                 let created_by = s_field(&d, &["created_by"]).to_string();
@@ -5128,6 +5246,14 @@ fn transfer_inspector_drawer(
                         "mono",
                         "",
                         crate::api::sbuf!(fmt_bytes(piece_sz), " / ", fmt_bytes(wasted)),
+                    ));
+                }
+                if pieces_num > 0 {
+                    paths.push(pk::kv_line(
+                        "Pieces: ",
+                        "mono",
+                        "",
+                        crate::api::sbuf!(pieces_have, " / ", pieces_num),
                     ));
                 }
                 push_kv_if(&mut paths, "Created By: ", "sensitive-text", "", created_by);
@@ -7769,24 +7895,36 @@ mod tests {
             "clients": [{"backend":"qbittorrent","reachable":true}]
         });
         let offline = [json!({"reachable":false})];
-        let disabled = transfer_clients(&route, &offline, (false, false), false, true);
+        let disabled = transfer_clients(&route, &offline, (false, false, false), false, true);
         assert!(disabled == TransferClients::default());
-        let failed = transfer_clients(&route, &offline, (true, false), false, false);
+        let failed = transfer_clients(&route, &offline, (true, false, false), false, false);
         assert!(failed.offline && !failed.online && !failed.torrent && !failed.nzb);
-        let partial = transfer_clients(&route, &offline, (true, true), false, false);
+        let partial = transfer_clients(&route, &offline, (true, true, false), false, false);
         assert!(partial.offline && partial.online && !partial.torrent && partial.nzb);
         let read_only = [json!({"reachable":true,"read_only":true})];
-        let view = transfer_clients(&route, &read_only, (true, false), false, false);
+        let view = transfer_clients(&route, &read_only, (true, false, false), false, false);
         assert!(view.online && !view.torrent && !view.nzb);
-        let locked = transfer_clients(&route, &[], (true, true), true, false);
+        let locked = transfer_clients(&route, &[], (true, true, false), true, false);
         assert!(locked.online && !locked.torrent && !locked.nzb);
         let transmission = json!({
             "registered_backends":["transmission"],
             "clients":[{"backend":"transmission","reachable":true}]
         });
-        let other = transfer_clients(&transmission, &[], (true, false), false, false);
+        let other = transfer_clients(&transmission, &[], (true, false, false), false, false);
         assert!(other.torrent && !other.qbit && !other.nzb);
-        assert!(transfer_clients(&Value::Null, &[], (true, false), false, false).uncertain);
+        let swarm = json!({
+            "registered_backends":["monarr_swarm"],
+            "clients":[{"backend":"monarr_swarm","reachable":true,"read_only":false}]
+        });
+        let swarm_only = transfer_clients(&swarm, &[], (false, false, true), false, false);
+        assert!(
+            swarm_only.online
+                && swarm_only.torrent
+                && !swarm_only.qbit
+                && !swarm_only.nzb
+                && !swarm_only.uncertain
+        );
+        assert!(transfer_clients(&Value::Null, &[], (true, false, false), false, false).uncertain);
     }
 
     #[test]
