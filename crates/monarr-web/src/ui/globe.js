@@ -3289,7 +3289,7 @@
           const hidden = (this.stats.private_peers || 0) + (this.stats.unmapped_peers || 0);
           const backendKey = (b) => ((b.instance_id && b.instance_id.trim()) || b.backend || '').toLowerCase();
           const otherWithPeers = this.backends.find((b) => backendKey(b) !== this.backendFilter && (b.mapped_peers || 0) > 0);
-          if ($id('globe-stage')?.dataset.bt === 'false' && !this.backends.length) {
+          if ($id('globe-stage')?.dataset.bt === 'false' && $id('globe-stage')?.dataset.swarm !== 'true' && !this.backends.length) {
             [title, desc] = ['No live client', 'Connect a torrent client in Settings to see peers.'];
           } else if (this._dirFilter !== 'all' && (this.stats.mapped_peers || 0) > 0) {
             [title, desc] = ['No peers match "' + this._dirFilter.replace('_', ' ') + '" filter', `${this.stats.mapped_peers} mapped peers are connected under ${activeName}.`];

@@ -717,22 +717,31 @@ struct DownloadClientsSummary {
     qbit_reachable: usize,
     transmission_configured: usize,
     usenet_servers: usize,
+    swarm_active: bool,
 }
 
 impl DownloadClientsSummary {
     fn total_configured(&self) -> usize {
-        self.qbit_configured + self.transmission_configured + self.usenet_servers
+        self.qbit_configured
+            + self.transmission_configured
+            + self.usenet_servers
+            + usize::from(self.swarm_active)
     }
 
     fn ready(&self, has_qbit_snaps: bool) -> bool {
         self.qbit_reachable > 0
             || self.transmission_configured > 0
             || self.usenet_servers > 0
+            || self.swarm_active
             || (!has_qbit_snaps && self.qbit_configured > 0)
     }
 }
 
-fn summarize_download_clients(cfg: &Value, qbit_snaps: &[Value]) -> DownloadClientsSummary {
+fn summarize_download_clients(
+    cfg: &Value,
+    qbit_snaps: &[Value],
+    swarm_active: bool,
+) -> DownloadClientsSummary {
     let qbit_configured = collect_cfg_qbit_instances(cfg).len().max(qbit_snaps.len());
     let qbit_reachable = qbit_snaps
         .iter()
@@ -765,6 +774,7 @@ fn summarize_download_clients(cfg: &Value, qbit_snaps: &[Value]) -> DownloadClie
         qbit_reachable,
         transmission_configured,
         usenet_servers,
+        swarm_active,
     }
 }
 
@@ -797,7 +807,7 @@ fn render_readiness_section(
 
     let cfg_ready = cfg.is_object();
     let roots = summarize_root_folders(cfg);
-    let clients = summarize_download_clients(cfg, qbit_snaps);
+    let clients = summarize_download_clients(cfg, qbit_snaps, app.module_active("swarm"));
 
     let lock_mut = b_field(&safety, &["lock_runtime_mutations"]);
     let guardian_dry = b_field(&safety, &["guardian_dry_run"]);
@@ -1107,26 +1117,31 @@ fn render_readiness_section(
             },
         ),
         vec![
-            crate::components::dom::el3(
-                "flex wrap",
-                d::span_t(
-                    "badge mono",
-                    crate::api::sbuf!(
-                        "qBit: ",
-                        clients.qbit_reachable,
-                        "/",
-                        clients.qbit_configured
+            {
+                let mut badges = vec![
+                    d::span_t(
+                        "badge mono",
+                        crate::api::sbuf!(
+                            "qBit: ",
+                            clients.qbit_reachable,
+                            "/",
+                            clients.qbit_configured
+                        ),
                     ),
-                ),
-                d::span_t(
-                    "badge mono",
-                    crate::api::fmt_pre("Usenet: ", &(clients.usenet_servers)),
-                ),
-                d::span_t(
-                    "badge mono",
-                    crate::api::fmt_pre("Transmission: ", &(clients.transmission_configured)),
-                ),
-            ),
+                    d::span_t(
+                        "badge mono",
+                        crate::api::fmt_pre("Usenet: ", &(clients.usenet_servers)),
+                    ),
+                    d::span_t(
+                        "badge mono",
+                        crate::api::fmt_pre("Transmission: ", &(clients.transmission_configured)),
+                    ),
+                ];
+                if clients.swarm_active {
+                    badges.push(d::status_badge("ok", "Mycelium: Active".to_string()));
+                }
+                d::el("flex wrap", badges)
+            },
             d::div_t(
                 "field-hint",
                 if total_dl == 0 && cfg_ready {
@@ -1771,7 +1786,9 @@ fn render_qbit_fleet_card(app: AppState, live_cfg: RwSignal<Value>) -> AnyView {
 
     Effect::new(move |_| {
         let _tick = app.refresh_tick.get();
-        fetch_qbit_instances(app);
+        if app.module_active("bt-external") {
+            fetch_qbit_instances(app);
+        }
         reload_cfg();
     });
 
@@ -2516,6 +2533,7 @@ pub fn setup_workspace() -> AnyView {
                 let live_mods = app.modules.get();
                 let q = mod_search.get();
                 let groups = build_ecosystem_groups(&eco_val, &live_mods, &q);
+                let total_groups = groups.len();
                 let mut domain_sections: Vec<AnyView> = Vec::new();
                 if let Some(err) = eco_err.get() {
                     domain_sections.push(warn_banner_pre(
@@ -2556,11 +2574,23 @@ pub fn setup_workspace() -> AnyView {
                             )));
                 }
 
+                let total_caps = live_mods.len();
                 let mut wrap = vec![if domain_sections.is_empty() && uncompiled_mods.is_empty() {
-                    d::empty_state(
-                        "No matching runtime modules",
-                        "Clear the search filter to view all 6 ecosystem archetypes and 26 capabilities.",
-                    )
+                    if total_caps == 0 {
+                        d::empty_state(
+                            "Loading runtime modules…",
+                            "Fetching capability status from the daemon.",
+                        )
+                    } else {
+                        crate::components::primitives::empty_state_s(
+                            "No matching runtime modules".to_string(),
+                            format!(
+                                "Clear the search filter to view all {} ecosystem archetypes and {} capabilities.",
+                                total_groups.max(6),
+                                total_caps
+                            ),
+                        )
+                    }
                 } else {
                     d::el("stack g-14", domain_sections)
                 }];
@@ -2846,7 +2876,7 @@ mod tests {
         assert_eq!(roots.import_mode, "hardlink_only");
 
         let snaps = vec![json!({ "instance_id": "primary", "reachable": true })];
-        let clients = summarize_download_clients(&cfg, &snaps);
+        let clients = summarize_download_clients(&cfg, &snaps, false);
         assert_eq!(clients.qbit_configured, 1);
         assert_eq!(clients.qbit_reachable, 1);
         assert_eq!(clients.transmission_configured, 1);
@@ -2870,7 +2900,11 @@ mod tests {
         let unreachable_qbit = summarize_download_clients(
             &json!({ "clients": { "qbittorrent": { "url": "http://127.0.0.1:8080" } } }),
             &[json!({ "instance_id": "primary", "reachable": false })],
+            false,
         );
+        let swarm_only = summarize_download_clients(&json!({}), &[], true);
+        assert_eq!(swarm_only.total_configured(), 1);
+        assert!(swarm_only.ready(false));
         assert!(!unreachable_qbit.ready(true));
     }
 }

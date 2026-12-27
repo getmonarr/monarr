@@ -2971,6 +2971,24 @@ pub fn profiles_workspace() -> AnyView {
         let _tick = app.refresh_tick.get();
         let _lt = ctx.local_tick.get();
         let k = ctx.kind.get();
+        let mod_id = if k == "movie" {
+            "media-movies"
+        } else {
+            "media-tv"
+        };
+        if !app.module_active(mod_id) {
+            ctx.qp.set(Vec::new());
+            ctx.cfs.set(Vec::new());
+            ctx.release_profiles.set(Vec::new());
+            ctx.delay_profiles.set(Vec::new());
+            ctx.import_lists.set(Vec::new());
+            ctx.qdefs_loaded.set(true);
+            ctx.naming_loaded.set(true);
+            ctx.aux_err.set(Some(format!(
+                "Enable [{mod_id}] in Setup & Modules to load {k} profile settings."
+            )));
+            return;
+        }
         let version = ctx.quality.begin(&k);
         let current = move || ctx.quality.request.try_get_untracked() == Some(version);
         ctx.active_naming_field.set(if k == "movie" {

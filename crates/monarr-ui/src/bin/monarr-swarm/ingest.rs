@@ -2,8 +2,9 @@
 //! circuit breaker status, 2-phase policy updates, and dry-run batch preview.
 
 use crate::{
-    add, api_json, badge, btn_click, el, el_text, get_arr, get_bool, get_num, get_str, is_live,
-    labeled_input, now_hhmm, obj_set, request_two_phase, set_error, set_status, SwarmState,
+    add, api_json, badge, btn_click, el, el_text, get_arr, get_bool, get_num, get_str, get_val,
+    is_live, labeled_input, now_hhmm, obj_set, request_two_phase, set_error, set_status,
+    SwarmState,
 };
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -131,10 +132,13 @@ fn render(st: &Rc<RefCell<SwarmState>>, data: &JsValue) -> Result<(), JsValue> {
         &el_text(&doc, "h3", "card-title", "Update Policy (2-Phase)")?,
     )?;
     let form = el(&doc, "div", "swarm-form-grid")?;
-    let (cw, ci) = labeled_input(&doc, "Max auto-publishes/hr (1..=10)", "10", "number")?;
+    let (cw, ci) = labeled_input(&doc, "Max auto-publishes/hr (1–10)", "10", "number")?;
     ci.set_value(&max_hr.max(0).to_string());
     let (hw, hi) = labeled_input(&doc, "Min height (px)", "720", "number")?;
-    hi.set_value(&(get_num(data, "min_height_px") as i64).to_string());
+    let min_h_val = get_val(data, "min_height_px");
+    if let Some(n) = min_h_val.as_f64().filter(|n| n.is_finite()) {
+        hi.set_value(&(n as i64).to_string());
+    }
     let apw = el(&doc, "label", "swarm-check")?;
     let api: web_sys::HtmlInputElement = doc.create_element("input")?.unchecked_into();
     api.set_type("checkbox");
@@ -217,17 +221,32 @@ fn render(st: &Rc<RefCell<SwarmState>>, data: &JsValue) -> Result<(), JsValue> {
                 out_r.set_text_content(Some(""));
                 match res {
                     Ok(v) => {
+                        let preview = get_val(&v, "preview");
+                        let display_val = if preview.is_undefined() || preview.is_null() {
+                            &v
+                        } else {
+                            &preview
+                        };
                         let txt = js_sys::JSON::stringify_with_replacer_and_space(
-                            &v,
+                            display_val,
                             &JsValue::NULL,
                             &JsValue::from_f64(2.0),
                         )
                         .ok()
                         .and_then(|s| s.as_string())
                         .unwrap_or_else(|| "{}".to_string());
-                        if let Ok(pre) = el_text(&doc_r, "pre", "swarm-fenced sensitive-text", &txt)
-                        {
-                            let _ = out_r.append_child(&pre);
+                        if let Ok(card) = el(&doc_r, "div", "swarm-confirm") {
+                            if let Ok(head) =
+                                el_text(&doc_r, "strong", "", "Dry-run preview result")
+                            {
+                                let _ = card.append_child(&head);
+                            }
+                            if let Ok(pre) =
+                                el_text(&doc_r, "pre", "swarm-fenced sensitive-text", &txt)
+                            {
+                                let _ = card.append_child(&pre);
+                            }
+                            let _ = out_r.append_child(&card);
                         }
                         set_status(&st_r, &now_hhmm());
                     }

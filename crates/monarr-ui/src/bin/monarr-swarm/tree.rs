@@ -37,7 +37,7 @@ fn render(st: &Rc<RefCell<SwarmState>>, data: &JsValue) -> Result<(), JsValue> {
     for (k, v, hint) in [
         (
             "Topology Depth",
-            metric(data, "max_depth", |v| format!("0..={v}")),
+            metric(data, "max_depth", |v| format!("0–{v}")),
             "Zero-content trust tree",
         ),
         (

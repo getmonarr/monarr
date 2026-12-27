@@ -520,9 +520,10 @@ impl MonarrSwarmBackend {
         &self.catalog_db
     }
 
-    // No user-provided names, labels, paths, credentials or URIs enter the queue.
+    // Only sanitized display names derived from validated local .torrent metainfo (never HTTP inputs).
     async fn staged(&self, hash: Option<String>) -> Result<Vec<TransferInfo>> {
         let seeds = self.paths.seeds_dir();
+        let torrents_dir = self.paths.torrents_dir();
         let live = self.has_live_transport();
         self.swarm_db
             .call_conn(move |conn| {
@@ -538,6 +539,7 @@ impl MonarrSwarmBackend {
                 let rows = stmt
                     .query_map([hash], |row| {
                         let hash: String = row.get(0)?;
+                        let hash_v2: String = row.get(1)?;
                         let total_bytes: u64 = row.get(2)?;
                         let ts: i64 = row.get(3)?;
                         let raw_state: String = row.get(4)?;
@@ -554,6 +556,7 @@ impl MonarrSwarmBackend {
                                 "seeding" => TransferState::Seeding,
                                 "verifying" => TransferState::Checking,
                                 "downloading" => TransferState::Downloading,
+                                "error" => TransferState::Error,
                                 _ => TransferState::Paused,
                             };
                             (st, Some(raw_state), last_error)
@@ -577,11 +580,17 @@ impl MonarrSwarmBackend {
                         } else {
                             0.0
                         };
+                        let meta_opt = read_staged_torrent_meta(&torrents_dir, &hash);
+                        let (display_name, piece_size) = match meta_opt {
+                            Some((n, ps)) if !n.is_empty() => (n, ps),
+                            Some((_, ps)) => (format!("Staged private torrent {hash}"), ps),
+                            None => (format!("Staged private torrent {hash}"), None),
+                        };
                         Ok(TransferInfo {
                             id: hash.clone(),
-                            name: format!("Staged private torrent {hash}"),
+                            name: display_name,
                             info_hash: hash,
-                            info_hash_v2: Some(row.get(1)?),
+                            info_hash_v2: Some(hash_v2),
                             total_bytes,
                             downloaded_bytes,
                             uploaded_bytes,
@@ -595,6 +604,10 @@ impl MonarrSwarmBackend {
                             state,
                             client_state,
                             error_message,
+                            piece_size,
+                            pieces_have: (total_pieces > 0)
+                                .then_some(verified_pieces.max(0) as u64),
+                            pieces_num: (total_pieces > 0).then_some(total_pieces.max(0) as u64),
                             is_private: true,
                             ..TransferInfo::default()
                         })
@@ -632,7 +645,10 @@ impl MonarrSwarmBackend {
                 let _ = db
                     .call_conn(move |conn| {
                         conn.execute(
-                            "UPDATE swarm_staged_torrents SET last_error=?2 WHERE info_hash_v1=?1",
+                            "UPDATE swarm_staged_torrents
+                             SET state = CASE WHEN state = 'paused' THEN 'paused' ELSE 'error' END,
+                                 last_error = ?2
+                             WHERE info_hash_v1 = ?1",
                             params![ih, msg],
                         )
                         .map_err(stage_db_error)?;
@@ -682,12 +698,14 @@ impl MonarrSwarmBackend {
             if cancel.is_cancelled() {
                 return Ok(());
             }
+            let _ = transport.refresh_peer_addrs().await;
             let cur_peers = transport.peer_addrs().await;
             let iter_peers = if cur_peers.is_empty() {
                 &peers
             } else {
                 &cur_peers
             };
+            let mut standing_refusals = 0usize;
             for addr in iter_peers {
                 if cancel.is_cancelled() {
                     return Ok(());
@@ -713,8 +731,18 @@ impl MonarrSwarmBackend {
                             ),
                         });
                     }
-                    Err(e) => last_err = Some(e),
+                    Err(e) => {
+                        if is_standing_refusal_error(&e) {
+                            standing_refusals += 1;
+                        }
+                        last_err = Some(e);
+                    }
                 }
+            }
+            // Non-transient standing refusal across every reachable peer: fail fast to 'error'
+            // instead of looping through retry rounds stuck in 'downloading'.
+            if !iter_peers.is_empty() && standing_refusals == iter_peers.len() {
+                break;
             }
             if round + 1 < MAX_DOWNLOAD_ROUNDS && !cancel.is_cancelled() {
                 tokio::select! {
@@ -729,6 +757,37 @@ impl MonarrSwarmBackend {
         }
         Ok(())
     }
+}
+
+/// Reads sanitized `(display_name, piece_size)` from a staged local `.torrent` file (bounded, no symlinks).
+fn read_staged_torrent_meta(torrents_dir: &Path, info_hash: &str) -> Option<(String, Option<u64>)> {
+    if info_hash.len() != 40 || !info_hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let path = torrents_dir.join(format!("{info_hash}.torrent"));
+    let meta = fs::symlink_metadata(&path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > 16 * 1024 * 1024 {
+        return None;
+    }
+    let raw = fs::read(&path).ok()?;
+    let parsed = TorrentMetainfo::from_bytes(&raw).ok()?;
+    let clean_name: String = parsed
+        .name
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(200)
+        .collect();
+    let piece_size = (parsed.piece_length > 0).then_some(parsed.piece_length);
+    Some((clean_name.trim().to_string(), piece_size))
+}
+
+/// Returns `true` when an error represents a non-transient standing/auth refusal from a peer.
+fn is_standing_refusal_error(err: &MonarrError) -> bool {
+    let s = err.to_string();
+    s.contains("PARTITION_GRACE_72H")
+        || s.contains("peer standing forbids")
+        || s.contains("REVOKED")
+        || s.contains("SUBNET_SUSPENDED")
 }
 
 #[async_trait]
@@ -754,6 +813,23 @@ impl TransferBackend for MonarrSwarmBackend {
             .staged(Some(info_hash.trim().to_ascii_lowercase()))
             .await?
             .pop())
+    }
+
+    async fn inspect_transfer(&self, info_hash: &str) -> Result<monarr_core::TransferDetailView> {
+        let info = self
+            .get_transfer(info_hash)
+            .await?
+            .ok_or_else(|| MonarrError::NotFound("staged swarm torrent not found".into()))?;
+        Ok(monarr_core::TransferDetailView {
+            infohash_v1: Some(info.info_hash.clone()),
+            info_hash_v2: info.info_hash_v2.clone(),
+            piece_size: info.piece_size,
+            pieces_have: info.pieces_have,
+            pieces_num: info.pieces_num,
+            addition_date: Some(info.added_at.timestamp()),
+            info,
+            ..Default::default()
+        })
     }
 
     async fn add_transfer(&self, req: AddTransferRequest) -> Result<TransferInfo> {

@@ -983,24 +983,16 @@ impl SwarmCapmailBridge {
         };
         let _ = transport.register_peer_pubkey(member_id, pk).await;
         if let Some(addr_str) = p2p.and_then(valid_p2p_addr) {
-            if let Ok(sock) = addr_str.parse::<SocketAddr>() {
-                transport.register_peer_addr(sock).await;
-            } else if let Ok(Ok(addrs)) = tokio::time::timeout(
-                Duration::from_secs(3),
-                tokio::net::lookup_host(addr_str.as_str()),
-            )
-            .await
-            {
-                for sock in addrs {
-                    transport.register_peer_addr(sock).await;
-                }
-            }
+            transport.register_peer_endpoint(&addr_str).await;
         }
     }
 
     /// Poll `INBOX` once, verify unseen signed Mycelium messages, update peer directory /
     /// transport / catalog, and auto-reply `DirectPong` to valid `DirectPing` messages.
     pub async fn poll_inbox_once(&self) -> Result<usize> {
+        if let Some(transport) = self.current_transport() {
+            let _ = transport.refresh_peer_addrs().await;
+        }
         let list = self
             .mcp_call(
                 "list_messages",

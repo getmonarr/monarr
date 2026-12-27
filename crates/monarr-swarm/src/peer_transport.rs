@@ -552,6 +552,7 @@ pub struct SwarmPeerTransport {
     bt_cfg: monarr_bt::config::BtNativeConfig,
     trust: DynamicTrustVerifier,
     peer_addrs: Arc<Mutex<Vec<SocketAddr>>>,
+    peer_endpoints: Arc<Mutex<Vec<String>>>,
     listener: Arc<Mutex<Option<TcpListener>>>,
     bound_addr: Arc<StdRwLock<Option<SocketAddr>>>,
     active_peers: Arc<AtomicU64>,
@@ -631,6 +632,7 @@ impl SwarmPeerTransport {
             bt_cfg,
             trust,
             peer_addrs: Arc::new(Mutex::new(Vec::new())),
+            peer_endpoints: Arc::new(Mutex::new(Vec::new())),
             listener: Arc::new(Mutex::new(None)),
             bound_addr: Arc::new(StdRwLock::new(None)),
             active_peers: Arc::new(AtomicU64::new(0)),
@@ -676,6 +678,57 @@ impl SwarmPeerTransport {
         addrs.retain(|existing| existing != &addr);
         addrs.insert(0, addr);
         addrs.truncate(MAX_PEER_ADDRS);
+    }
+
+    /// Register a peer endpoint string (`ip:port` or `host:port`) for periodic DNS re-resolution.
+    /// Immediately resolves if possible, and retains the endpoint even when lookup temporarily fails.
+    pub async fn register_peer_endpoint(&self, endpoint: &str) {
+        let trimmed = endpoint.trim();
+        if trimmed.is_empty() || trimmed.len() > 253 {
+            return;
+        }
+        {
+            let mut eps = self.peer_endpoints.lock().await;
+            eps.retain(|existing| !existing.eq_ignore_ascii_case(trimmed));
+            eps.insert(0, trimmed.to_string());
+            eps.truncate(MAX_PEER_ADDRS);
+        }
+        if let Ok(sock) = trimmed.parse::<SocketAddr>() {
+            self.register_peer_addr(sock).await;
+        } else if let Ok(Ok(resolved)) =
+            tokio::time::timeout(Duration::from_secs(3), tokio::net::lookup_host(trimmed)).await
+        {
+            for sock in resolved {
+                self.register_peer_addr(sock).await;
+            }
+        }
+    }
+
+    /// Re-resolve all registered hostname peer endpoints, merging newly resolved addresses into
+    /// `peer_addrs` while retaining cached addresses on transient DNS failures.
+    pub async fn refresh_peer_addrs(&self) -> usize {
+        let endpoints = self.peer_endpoints.lock().await.clone();
+        let mut resolved_count = 0usize;
+        for ep in endpoints {
+            if let Ok(sock) = ep.parse::<SocketAddr>() {
+                self.register_peer_addr(sock).await;
+                resolved_count += 1;
+            } else if let Ok(Ok(addrs)) =
+                tokio::time::timeout(Duration::from_secs(3), tokio::net::lookup_host(ep.as_str()))
+                    .await
+            {
+                for sock in addrs {
+                    self.register_peer_addr(sock).await;
+                    resolved_count += 1;
+                }
+            }
+        }
+        resolved_count
+    }
+
+    /// Snapshot registered peer endpoint strings.
+    pub async fn peer_endpoints(&self) -> Vec<String> {
+        self.peer_endpoints.lock().await.clone()
     }
 
     /// Snapshot registered peer socket addresses.

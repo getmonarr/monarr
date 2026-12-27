@@ -1119,6 +1119,290 @@ impl MonarrRuntime {
         Err(MonarrError::ModuleDisabled(ModuleId::BtExternal))
     }
 
+    /// Handles reviewed `TorrentOnly` removal of pure `MonarrSwarm` staging entries
+    /// without requiring `bt-external` or `guardian`, and with zero writes to `monarr.db`.
+    /// Returns `Ok(None)` for non-remove actions or non-swarm / mixed targets so external
+    /// BitTorrent removal stays strictly gated on `ModuleId::BtExternal` and Guardian.
+    #[cfg(feature = "swarm")]
+    pub(super) async fn try_handle_swarm_only_batch_remove(
+        &self,
+        req: &Value,
+    ) -> Result<Option<Value>> {
+        let Some(action_val) = req.get("action").cloned() else {
+            return Ok(None);
+        };
+        let Ok(monarr_core::QbitBatchTransferAction::Remove { delete_policy }) =
+            serde_json::from_value::<monarr_core::QbitBatchTransferAction>(action_val.clone())
+        else {
+            return Ok(None);
+        };
+        let hashes: Vec<String> = req
+            .get("hashes")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if hashes.is_empty() {
+            return Ok(None);
+        }
+        let instance_id = req
+            .get("instance_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let explicit_swarm_instance =
+            instance_id.is_some_and(|id| id.eq_ignore_ascii_case("monarr_swarm"));
+        if instance_id.is_some() && !explicit_swarm_instance {
+            return Ok(None);
+        }
+        let swarm_backend = match self.transfers.backend_for_instance("monarr_swarm").await {
+            Some(b) if b.kind() == TransferBackendKind::MonarrSwarm => b,
+            _ => return Ok(None),
+        };
+        // Check whether every target hash belongs strictly to MonarrSwarm.
+        let mut unique_hashes = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        let mut targets = Vec::new();
+        for h in &hashes {
+            if !seen.insert(h.clone()) {
+                continue;
+            }
+            unique_hashes.push(h.clone());
+            match swarm_backend.get_transfer(h).await? {
+                Some(info) => targets.push(info),
+                None if explicit_swarm_instance => {
+                    return Err(MonarrError::NotFound(format!(
+                        "transfer '{h}' not found on monarr_swarm"
+                    )));
+                }
+                None => return Ok(None),
+            }
+        }
+        // Pure MonarrSwarm removal: enforce ModuleId::Swarm, reject non-TorrentOnly policies.
+        self.gate(ModuleId::Swarm)?;
+        if delete_policy != DeletePolicy::TorrentOnly {
+            return Err(MonarrError::Policy(
+                "only removing a staging entry is supported".into(),
+            ));
+        }
+        let dry_run = match req.get("dry_run") {
+            None => true,
+            Some(v) => v.as_bool().ok_or_else(|| {
+                MonarrError::Parse(
+                    "invalid 'dry_run' in transfer_batch_control: expected boolean".into(),
+                )
+            })?,
+        };
+        let principal = match req.get("principal") {
+            None | Some(Value::Null) => "local-default".to_string(),
+            Some(Value::String(s)) => monarr_core::normalize_principal(s),
+            Some(_) => {
+                return Err(MonarrError::Parse(
+                    "invalid 'principal' in transfer_batch_control: expected string".into(),
+                ));
+            }
+        };
+        let review_digest = match req.get("review_digest") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => {
+                let t = s.trim();
+                (!t.is_empty()).then(|| t.to_string())
+            }
+            Some(_) => {
+                return Err(MonarrError::Parse(
+                    "invalid 'review_digest' in transfer_batch_control: expected string".into(),
+                ));
+            }
+        };
+        let policy_digest = match req.get("policy_digest") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => {
+                let t = s.trim();
+                (!t.is_empty()).then(|| t.to_string())
+            }
+            Some(_) => {
+                return Err(MonarrError::Parse(
+                    "invalid 'policy_digest' in transfer_batch_control: expected string".into(),
+                ));
+            }
+        };
+        if !dry_run {
+            self.ensure_mutations_allowed("transfer_batch_control")
+                .await?;
+        }
+        let now = chrono::Utc::now();
+        let mut decisions = Vec::with_capacity(targets.len());
+        let mut policy_parts = Vec::with_capacity(targets.len());
+        for t in &targets {
+            let p_dig = monarr_core::compute_policy_digest(
+                &format!(
+                    "swarm-staging-detach:{}:{:?}:{}",
+                    t.info_hash,
+                    t.state,
+                    t.client_state.as_deref().unwrap_or("")
+                ),
+                None,
+            );
+            policy_parts.push(format!("{}:{p_dig}", t.info_hash));
+            let facts = monarr_core::SafetyEvidenceFacts {
+                instance_id: Some("monarr_swarm".into()),
+                info_hash: t.info_hash.clone(),
+                delete_policy: Some(DeletePolicy::TorrentOnly),
+                total_bytes: t.total_bytes,
+                is_private_metainfo: Some(true),
+                guardian_enabled: false,
+                guardian_healthy: false,
+                target_present: true,
+                evidence_timestamp: Some(now),
+                policy_context: "monarr_swarm:staging_detach".into(),
+                ..Default::default()
+            };
+            let permissions = monarr_core::OperationPermissions {
+                detach: monarr_core::SafetyDisposition::KnownSafe,
+                unlink: monarr_core::SafetyDisposition::Protected,
+                stage: monarr_core::SafetyDisposition::Protected,
+                replace: monarr_core::SafetyDisposition::Protected,
+                in_place_conversion: monarr_core::SafetyDisposition::Protected,
+            };
+            let r_dig = monarr_core::compute_policy_digest(
+                &format!("swarm-review:{p_dig}:{}", t.total_bytes),
+                None,
+            );
+            decisions.push(monarr_core::SafetyDecision {
+                disposition: monarr_core::SafetyDisposition::KnownSafe,
+                permissions,
+                facts,
+                reasons: vec![
+                    "Detaches MonarrSwarm staging entry only (leaves disk files untouched).".into(),
+                ],
+                policy_digest: p_dig,
+                review_digest: r_dig,
+            });
+        }
+        let batch_policy_digest = monarr_core::compute_policy_digest(&policy_parts.join("|"), None);
+        let current_receipt = monarr_core::BatchReviewReceipt::from_decisions_for_principal(
+            &batch_policy_digest,
+            &principal,
+            &decisions,
+            now,
+            300,
+        );
+        if dry_run {
+            let issued = self.transfers.review_store.issue(
+                monarr_core::ReviewScopeKind::TransferRemove,
+                &principal,
+                current_receipt,
+                now,
+            );
+            let target_results: Vec<monarr_core::RemovalTargetOutcome> = targets
+                .iter()
+                .zip(decisions.iter())
+                .map(|(t, d)| monarr_core::RemovalTargetOutcome {
+                    instance_id: "monarr_swarm".into(),
+                    info_hash: t.info_hash.clone(),
+                    attempt_generation: None,
+                    disposition: d.disposition,
+                    permissions: d.permissions,
+                    detach_outcome: "preview".into(),
+                    reconciled_present: Some(true),
+                    detail: Some(d.reasons.join("; ")),
+                })
+                .collect();
+            return Ok(Some(json!({
+                "ok": true,
+                "dry_run": true,
+                "delete_policy": delete_policy,
+                "affected_transfers": targets.len(),
+                "hashes": unique_hashes,
+                "total_files_inspected": 0,
+                "unshared_files_to_delete": 0,
+                "deleted_files": 0,
+                "hardlinks_preserved": 0,
+                "crossseed_siblings_preserved": 0,
+                "missing_or_skipped": 0,
+                "review_digest": issued.review_digest,
+                "policy_digest": issued.policy_digest,
+                "reviewed_at": now.to_rfc3339(),
+                "decisions": decisions,
+                "target_results": target_results,
+                "file_results": [],
+                "holds": [],
+                "instance_id": instance_id,
+                "action": action_val,
+            })));
+        }
+        let (Some(rd), Some(pd)) = (review_digest.as_deref(), policy_digest.as_deref()) else {
+            return Err(MonarrError::Policy(
+                "destructive transfer removal requires a reviewed preview receipt (run dry_run=true first)"
+                    .into(),
+            ));
+        };
+        let _consumed = self.transfers.review_store.validate_and_consume(
+            monarr_core::ReviewScopeKind::TransferRemove,
+            &principal,
+            rd,
+            pd,
+            &decisions,
+            &batch_policy_digest,
+            now,
+        )?;
+        let mut target_results = Vec::with_capacity(targets.len());
+        let mut removed = 0usize;
+        for (t, d) in targets.iter().zip(decisions.iter()) {
+            swarm_backend
+                .control_transfer(
+                    &t.info_hash,
+                    TransferAction::Remove,
+                    DeletePolicy::TorrentOnly,
+                )
+                .await?;
+            removed += 1;
+            let still_present = swarm_backend.get_transfer(&t.info_hash).await?.is_some();
+            target_results.push(monarr_core::RemovalTargetOutcome {
+                instance_id: "monarr_swarm".into(),
+                info_hash: t.info_hash.clone(),
+                attempt_generation: None,
+                disposition: d.disposition,
+                permissions: d.permissions,
+                detach_outcome: if still_present {
+                    "detach_unconfirmed".into()
+                } else {
+                    "detached_confirmed".into()
+                },
+                reconciled_present: Some(still_present),
+                detail: Some("Detached MonarrSwarm staging entry.".into()),
+            });
+        }
+        self.globe_inputs_cache.invalidate();
+        Ok(Some(json!({
+            "ok": true,
+            "dry_run": false,
+            "delete_policy": delete_policy,
+            "affected_transfers": removed,
+            "hashes": unique_hashes,
+            "total_files_inspected": 0,
+            "unshared_files_to_delete": 0,
+            "deleted_files": 0,
+            "hardlinks_preserved": 0,
+            "crossseed_siblings_preserved": 0,
+            "missing_or_skipped": 0,
+            "review_digest": rd,
+            "policy_digest": pd,
+            "reviewed_at": now.to_rfc3339(),
+            "decisions": decisions,
+            "target_results": target_results,
+            "file_results": [],
+            "holds": [],
+            "instance_id": instance_id,
+            "action": action_val,
+        })))
+    }
+
     // Interactive adds stay unbound. An explicit route may select a client,
     // but cannot adopt, replace or forge a catalog submission.
     #[cfg(feature = "bt-external")]

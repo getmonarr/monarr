@@ -2534,6 +2534,9 @@ fn swarm_torznab_rss_xml(items: &[SwarmTorznabItem], tokens: &SwarmTorznabTokenS
         xml.push_str("\" length=\"");
         xml.push_str(&item.size_bytes.to_string());
         xml.push_str("\" type=\"application/x-bittorrent\"/>");
+        xml.push_str("<torznab:attr name=\"size\" value=\"");
+        xml.push_str(&item.size_bytes.to_string());
+        xml.push_str("\"/>");
         xml.push_str("<torznab:attr name=\"infohash\" value=\"");
         xml.push_str(&swarm_xml_escape(&item.info_hash_v1.to_ascii_lowercase()));
         xml.push_str("\"/>");
@@ -3919,6 +3922,10 @@ mod tests {
         )
         .unwrap();
         assert!(body.contains("Dune.2024.2160p.DV-MYC"));
+        assert!(
+            body.contains("<torznab:attr name=\"size\" value=\""),
+            "Torznab RSS must include torznab:attr size: {body}"
+        );
         assert!(!body.contains("Hidden.Quarantined"));
         assert!(!body.contains("passkey"));
         assert!(!body.contains("hydra-key"));

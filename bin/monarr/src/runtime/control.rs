@@ -8081,10 +8081,22 @@ impl ControlPlane for MonarrRuntime {
         Ok(json!({ "info_hash": info_hash, "count": webseeds.len(), "webseeds": webseeds }))
     }
 
-    #[cfg(feature = "bt-external")]
+    #[cfg(any(feature = "bt-external", feature = "swarm"))]
     async fn transfer_batch_control(&self, req: Value) -> Result<Value> {
-        self.preflight_batch_remove_visibility(&req).await?;
-        self.cp_transfer_batch_control(req).await
+        #[cfg(feature = "swarm")]
+        if let Some(report) = self.try_handle_swarm_only_batch_remove(&req).await? {
+            return Ok(report);
+        }
+        #[cfg(feature = "bt-external")]
+        {
+            self.preflight_batch_remove_visibility(&req).await?;
+            return self.cp_transfer_batch_control(req).await;
+        }
+        #[cfg(not(feature = "bt-external"))]
+        {
+            let _ = req;
+            Err(MonarrError::ModuleNotCompiled(ModuleId::BtExternal))
+        }
     }
 
     #[cfg(feature = "bt-external")]

@@ -674,7 +674,7 @@ struct TransferFeed {
     read: RwSignal<QueueRead>,
     request: RwSignal<(u32, bool)>,
     badges: RwSignal<BadgeRequests>,
-    active: Memo<(bool, bool)>,
+    active: Memo<(bool, bool, bool)>,
 }
 
 #[inline(never)]
@@ -682,7 +682,7 @@ fn fetch_transfers(app: AppState, feed: TransferFeed, force: bool) {
     let Some((seq, busy)) = feed.request.try_get_untracked() else {
         return;
     };
-    if (busy && !force) || feed.active.get_untracked() == (false, false) {
+    if (busy && !force) || feed.active.get_untracked() == (false, false, false) {
         return;
     }
     let seq = seq.wrapping_add(1);
@@ -1714,7 +1714,7 @@ struct TransferClients {
 fn transfer_clients(
     routing: &Value,
     fleet: &[Value],
-    active: (bool, bool),
+    active: (bool, bool, bool),
     locked: bool,
     fleet_error: bool,
 ) -> TransferClients {
@@ -1724,12 +1724,16 @@ fn transfer_clients(
         return result;
     };
     for kind in backends.iter().filter_map(Value::as_str) {
-        if !matches!(kind, "qbittorrent" | "transmission" | "usenet") {
+        if !matches!(
+            kind,
+            "qbittorrent" | "transmission" | "usenet" | "monarr_swarm"
+        ) {
             result.uncertain = true;
             continue;
         }
         let nzb = kind == "usenet";
-        if (nzb && !active.1) || (!nzb && !active.0) {
+        let swarm = kind == "monarr_swarm";
+        if (nzb && !active.1) || (swarm && !active.2) || (!nzb && !swarm && !active.0) {
             continue;
         }
         let qbit = kind == "qbittorrent";
@@ -1756,8 +1760,8 @@ fn transfer_clients(
             result.online |= online;
             writable |= online && !b_field(c, &["read_only"]);
         }
-        // Native Usenet can be registered without a client_version entry.
-        if !seen && !nzb {
+        // Native Usenet and Mycelium can be registered without a client_version entry.
+        if !seen && !nzb && !swarm {
             result.uncertain = true;
             continue;
         }
@@ -2355,6 +2359,7 @@ fn transfers_workspace(app: AppState) -> AnyView {
         (
             app.module_active("bt-external"),
             app.module_active("usenet"),
+            app.module_active("swarm"),
         )
     });
     let feed = TransferFeed {
@@ -2473,7 +2478,7 @@ fn transfers_workspace(app: AppState) -> AnyView {
     let drag_over = hk::sig_bool(false);
 
     // A module change invalidates old responses and pending selections.
-    let previous = RwSignal::new((false, false));
+    let previous = RwSignal::new((false, false, false));
     k::effect(Box::new(move || {
         let _tick = app.refresh_tick.get();
         let enabled = active.get();
@@ -2491,7 +2496,7 @@ fn transfers_workspace(app: AppState) -> AnyView {
             instance_filter.set("all".into());
             qbit_categories.set(Vec::new());
         }
-        if enabled == (false, false) {
+        if enabled == (false, false, false) {
             return;
         }
         load_clients();
@@ -2513,7 +2518,7 @@ fn transfers_workspace(app: AppState) -> AnyView {
             return;
         }
         last_delta_tick.set(tick);
-        if active.get_untracked() == (false, false)
+        if active.get_untracked() == (false, false, false)
             || feed.read.get_untracked() == QueueRead::Denied
         {
             return;
@@ -2601,7 +2606,7 @@ fn transfers_workspace(app: AppState) -> AnyView {
                 return;
             };
             let enabled = active.get_untracked();
-            if enabled == (false, false) || feed.read.get_untracked() == QueueRead::Denied {
+            if enabled == (false, false, false) || feed.read.get_untracked() == QueueRead::Denied {
                 return;
             }
             let n = poll_n.try_get_untracked().unwrap_or(0).wrapping_add(1);
@@ -2886,7 +2891,7 @@ fn transfers_workspace(app: AppState) -> AnyView {
     }
 
     let populated = Memo::new(move |_| {
-        active.get() != (false, false)
+        active.get() != (false, false, false)
             && feed.read.get() == QueueRead::Ready
             && transfers.with(|rows| !rows.is_empty())
     });
@@ -3514,6 +3519,7 @@ fn transfers_workspace(app: AppState) -> AnyView {
         let status = [
             app.module_status("bt-external"),
             app.module_status("usenet"),
+            app.module_status("swarm"),
         ];
         if app.modules.with(Vec::is_empty) {
             if app.shell_sync_error.with(Option::is_none) {
@@ -3557,7 +3563,7 @@ fn transfers_workspace(app: AppState) -> AnyView {
     );
     let table_section = k::dyn_v(Box::new(move || {
         if !populated.get() {
-            let enabled = active.get() != (false, false);
+            let enabled = active.get() != (false, false, false);
             let status = if enabled {
                 read.get()
             } else {
@@ -3592,13 +3598,16 @@ fn transfers_workspace(app: AppState) -> AnyView {
                 QueueRead::Ready => {}
             }
             if !enabled {
-                if !app.is_module_compiled("bt-external") && !app.is_module_compiled("usenet") {
+                if !app.is_module_compiled("bt-external")
+                    && !app.is_module_compiled("usenet")
+                    && !app.is_module_compiled("swarm")
+                {
                     return queue_notice(IconKind::Info, "Download clients are unavailable",
-                        "This build does not include BitTorrent or Usenet. Check which modules are installed in Setup.",
+                        "This build does not include BitTorrent, Usenet, or Mycelium. Check which modules are installed in Setup.",
                         vec![setup("btn primary")]);
                 }
                 return queue_notice(IconKind::Settings, "Download clients are off",
-                    "Open Setup to enable BitTorrent or Usenet. Transfers will appear here once a client is connected.",
+                    "Open Setup to enable BitTorrent, Usenet, or Monarr Mycelium. Transfers will appear here once a client is connected.",
                     vec![setup("btn primary")]);
             }
             if route_pending.get() {
@@ -3763,7 +3772,12 @@ fn transfer_inspector_drawer(
         let h_fetch = hash.clone();
         k::effect(Box::new(move || {
             if inspect_tab.with(|tab| tab != "general")
-                || inspect_data.with(|v| v.get("info").is_none())
+                || inspect_data.with(|v| {
+                    v.get("info").is_none()
+                        || s_field(&v["info"], &["backend"]) == "monarr_swarm"
+                        || s_field(&v["info"], &["backend"]) == "usenet"
+                })
+                || !app.module_active("bt-external")
             {
                 return;
             }
@@ -7862,24 +7876,36 @@ mod tests {
             "clients": [{"backend":"qbittorrent","reachable":true}]
         });
         let offline = [json!({"reachable":false})];
-        let disabled = transfer_clients(&route, &offline, (false, false), false, true);
+        let disabled = transfer_clients(&route, &offline, (false, false, false), false, true);
         assert!(disabled == TransferClients::default());
-        let failed = transfer_clients(&route, &offline, (true, false), false, false);
+        let failed = transfer_clients(&route, &offline, (true, false, false), false, false);
         assert!(failed.offline && !failed.online && !failed.torrent && !failed.nzb);
-        let partial = transfer_clients(&route, &offline, (true, true), false, false);
+        let partial = transfer_clients(&route, &offline, (true, true, false), false, false);
         assert!(partial.offline && partial.online && !partial.torrent && partial.nzb);
         let read_only = [json!({"reachable":true,"read_only":true})];
-        let view = transfer_clients(&route, &read_only, (true, false), false, false);
+        let view = transfer_clients(&route, &read_only, (true, false, false), false, false);
         assert!(view.online && !view.torrent && !view.nzb);
-        let locked = transfer_clients(&route, &[], (true, true), true, false);
+        let locked = transfer_clients(&route, &[], (true, true, false), true, false);
         assert!(locked.online && !locked.torrent && !locked.nzb);
         let transmission = json!({
             "registered_backends":["transmission"],
             "clients":[{"backend":"transmission","reachable":true}]
         });
-        let other = transfer_clients(&transmission, &[], (true, false), false, false);
+        let other = transfer_clients(&transmission, &[], (true, false, false), false, false);
         assert!(other.torrent && !other.qbit && !other.nzb);
-        assert!(transfer_clients(&Value::Null, &[], (true, false), false, false).uncertain);
+        let swarm = json!({
+            "registered_backends":["monarr_swarm"],
+            "clients":[{"backend":"monarr_swarm","reachable":true,"read_only":false}]
+        });
+        let swarm_only = transfer_clients(&swarm, &[], (false, false, true), false, false);
+        assert!(
+            swarm_only.online
+                && swarm_only.torrent
+                && !swarm_only.qbit
+                && !swarm_only.nzb
+                && !swarm_only.uncertain
+        );
+        assert!(transfer_clients(&Value::Null, &[], (true, false, false), false, false).uncertain);
     }
 
     #[test]

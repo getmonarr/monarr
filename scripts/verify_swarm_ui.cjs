@@ -660,6 +660,32 @@ async function main() {
     await checkNoCsp(page);
     await ctx.close();
 
+    // FIX-001 regression: localStorage-only token (Remember Me, empty sessionStorage) must authenticate /pipeline/swarm.
+    const lsCtx = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+    const lsPage = await lsCtx.newPage();
+    attachMonitors(lsPage);
+    await lsPage.routeWebSocket(/\/ws\/events/, () => {});
+    await lsPage.addInitScript(() => {
+      try {
+        localStorage.setItem('monarr_token', 'test-admin-token');
+        sessionStorage.removeItem('monarr_token');
+        sessionStorage.removeItem('monarr_bearer');
+      } catch (_) {}
+    });
+    const authSeen = [];
+    lsPage.on('request', req => {
+      if (req.url().includes('/api/v1/swarm/standing')) {
+        authSeen.push(req.headers()['authorization'] || '');
+      }
+    });
+    await lsPage.goto(base + '/pipeline/swarm', { waitUntil: 'networkidle' });
+    await lsPage.waitForTimeout(400);
+    assert.ok(
+      authSeen.some(h => h === 'Bearer test-admin-token'),
+      `expected monarr-swarm to send Bearer token from localStorage, got: ${JSON.stringify(authSeen)}`,
+    );
+    await lsCtx.close();
+
     // 2. Non-admin /requests PWA isolation: 403 on swarm API, zero swarm assets or labels
     state.isAdmin = false;
     state.swarmAssetRequests = [];

@@ -973,3 +973,165 @@ fn sigkill_crash_recovery_keeps_integrity_exclusive_wal_and_zero_shm() {
         assert_no_shm_files(tmp.path());
     });
 }
+
+#[tokio::test]
+async fn fix003_peer_endpoint_refresh_preserves_cached_and_resolves_hostname() {
+    let tmp = TempDir::new().unwrap();
+    let paths = SwarmPaths::new(tmp.path().join("swarm-data"));
+    paths.ensure_dirs_0700().unwrap();
+    let db = SwarmDb::open(&paths.swarm_db_path()).unwrap();
+    let cdb = SwarmCatalogDb::open(&paths.catalog_db_path()).unwrap();
+    let signer = monarr_swarm_crypto::SwarmSigningKey::generate().unwrap();
+    let id = crate::peer_transport::SwarmTransportIdentity {
+        swarm_id: [0x11; 32],
+        member_id: "00000000-0000-0000-0000-000000000001".into(),
+        local_signer: signer,
+        standing_lease_b64: String::new(),
+        epoch_psk: [0x22; 32],
+        prev_epoch_psk: None,
+        epoch_day: 1,
+        witness_roster: vec![],
+        revocation_delta_seq: 0,
+        sunset_policy: None,
+        handshake_timeout: std::time::Duration::from_secs(2),
+        is_revoked: None,
+    };
+    let transport =
+        crate::peer_transport::SwarmPeerTransport::new(id, paths, &SwarmConfig::default(), db, cdb)
+            .unwrap();
+    let cached: std::net::SocketAddr = "127.0.0.1:51820".parse().unwrap();
+    transport.register_peer_addr(cached).await;
+    transport
+        .register_peer_endpoint("nonexistent.invalid.example:51820")
+        .await;
+    assert_eq!(transport.peer_endpoints().await.len(), 1);
+    let _ = transport.refresh_peer_addrs().await;
+    assert!(
+        transport.peer_addrs().await.contains(&cached),
+        "cached SocketAddr must be preserved on transient DNS failure"
+    );
+    transport.register_peer_endpoint("localhost:51821").await;
+    assert!(
+        transport.refresh_peer_addrs().await >= 1,
+        "localhost endpoint must resolve on refresh"
+    );
+    assert!(transport
+        .peer_addrs()
+        .await
+        .iter()
+        .any(|a| a.port() == 51821));
+}
+
+#[tokio::test]
+async fn fix006_fix007_fix008_error_state_expired_lease_and_inspect_details() {
+    use monarr_core::{AddTransferRequest, TransferBackend, TransferSource, TransferState};
+    let tmp = TempDir::new().unwrap();
+    let cfg = SwarmConfig {
+        enabled: true,
+        data_dir: tmp.path().join("swarm-data"),
+        ..SwarmConfig::default()
+    };
+    let module = SwarmModule::new(cfg.clone(), monarr_core::EventBus::new(16));
+    let backend = module.ensure_opened().await.unwrap();
+
+    // FIX-008: sanitized metainfo name + inspect_transfer populates hashes & piece counts.
+    let src_dir = tmp.path().join("src");
+    fs::create_dir_all(&src_dir).unwrap();
+    let sample = src_dir.join("Burnin.Signal.Test.mkv");
+    fs::write(&sample, vec![0x7Au8; 64 * 1024]).unwrap();
+    let built =
+        monarr_maker::build_swarm_torrent(sample, "feedbeef01234567", "Monarr-Swarm/1.0".into())
+            .unwrap();
+    let mut req = AddTransferRequest::from_source(TransferSource::TorrentBytes(built.bytes));
+    req.paused = true;
+    let added = backend.add_transfer(req).await.unwrap();
+    assert_eq!(added.name, "Burnin.Signal.Test.mkv");
+    assert!(added.piece_size.unwrap_or(0) > 0);
+    assert!(added.pieces_num.unwrap_or(0) > 0);
+    let detail = backend.inspect_transfer(&added.info_hash).await.unwrap();
+    assert_eq!(
+        detail.infohash_v1.as_deref(),
+        Some(added.info_hash.as_str())
+    );
+    assert_eq!(detail.info_hash_v2, added.info_hash_v2);
+    assert_eq!(detail.piece_size, added.piece_size);
+    assert_eq!(detail.pieces_num, added.pieces_num);
+
+    // FIX-006: error state maps to TransferState::Error when a live transport is attached.
+    let signer = monarr_swarm_crypto::SwarmSigningKey::generate().unwrap();
+    let transport = std::sync::Arc::new(
+        crate::peer_transport::SwarmPeerTransport::new(
+            crate::peer_transport::SwarmTransportIdentity {
+                swarm_id: [0x11; 32],
+                member_id: "00000000-0000-0000-0000-000000000002".into(),
+                local_signer: signer,
+                standing_lease_b64: String::new(),
+                epoch_psk: [0x22; 32],
+                prev_epoch_psk: None,
+                epoch_day: 1,
+                witness_roster: vec![],
+                revocation_delta_seq: 0,
+                sunset_policy: None,
+                handshake_timeout: std::time::Duration::from_secs(2),
+                is_revoked: None,
+            },
+            backend.paths().clone(),
+            &cfg,
+            backend.swarm_db().clone(),
+            backend.catalog_db().clone(),
+        )
+        .unwrap(),
+    );
+    backend.attach_live_transport(transport).await;
+    let ih = added.info_hash.clone();
+    backend
+        .swarm_db()
+        .call_conn(move |conn| {
+            conn.execute(
+                "UPDATE swarm_staged_torrents SET state='error', last_error='peer refused piece 0 (PARTITION_GRACE_72H)' WHERE info_hash_v1=?1",
+                [ih],
+            )
+            .map_err(|e| monarr_core::MonarrError::Database(e.to_string()))?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let errored = backend
+        .get_transfer(&added.info_hash)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(errored.state, TransferState::Error);
+    assert_eq!(errored.client_state.as_deref(), Some("error"));
+    assert!(errored
+        .error_message
+        .as_deref()
+        .unwrap_or_default()
+        .contains("PARTITION_GRACE_72H"));
+
+    // FIX-007: expired standing lease emits 'EXPIRED' rather than contradicting 'No active lease'.
+    backend
+        .swarm_db()
+        .call_conn(|conn| {
+            conn.execute(
+                "INSERT INTO swarm_identity(singleton, swarm_id, member_id, node_pubkey_b64, role, sponsor_cert_id, tree_depth, cluster_supernode_id, min_protocol_version, updated_at) VALUES(1, 'sw-1', 'm-exp', 'pk', 'member', 'sp-1', 1, 'sn-1', '1.0', '2026-01-01T00:00:00Z')",
+                [],
+            )
+            .map_err(|e| monarr_core::MonarrError::Database(e.to_string()))?;
+            conn.execute(
+                "INSERT INTO swarm_standing_leases(lease_id, member_id, standing, capabilities_json, witness_sigs_json, raw_token, issued_at, expires_at) VALUES('l-exp', 'm-exp', 'ACTIVE', '[]', '[]', 'tok', '2026-01-01T00:00:00Z', '2026-01-02T00:00:00Z')",
+                [],
+            )
+            .map_err(|e| monarr_core::MonarrError::Database(e.to_string()))?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let standing = module
+        .dispatch("standing", serde_json::json!({}), None, None)
+        .await
+        .unwrap();
+    assert_eq!(standing["lease_ttl_secs"], 0);
+    assert_eq!(standing["lease_standing"], "EXPIRED");
+    assert_eq!(standing["standing_label"], "No active lease");
+}

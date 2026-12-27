@@ -64,12 +64,18 @@ pub(crate) fn render_section(
             )?,
         )?;
         let f_td = el(&doc, "td", "")?;
+        let mut any_flag = false;
         if get_bool(&item, "is_freeleech") {
             add(&f_td, &badge(&doc, "is-ok", "●", "Freeleech")?)?;
+            any_flag = true;
         }
         let q_state = get_str(&item, "quarantined_state");
         if !q_state.is_empty() && q_state != "active" && q_state != "none" {
             add(&f_td, &badge(&doc, "is-danger", "✕", &q_state)?)?;
+            any_flag = true;
+        }
+        if !any_flag {
+            add(&f_td, &el_text(&doc, "span", "field-hint", "—")?)?;
         }
         add(&tr, &f_td)?;
         let a_td = el(&doc, "td", "")?;

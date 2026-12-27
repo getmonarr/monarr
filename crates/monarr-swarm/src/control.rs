@@ -111,7 +111,7 @@ impl SwarmDb {
                 "SELECT json_object(
                 'member_id',i.member_id,
                 'lease_ttl_secs',(SELECT max(0,unixepoch(expires_at)-?1) FROM swarm_standing_leases l WHERE member_id=i.member_id AND revoked_at IS NULL AND unixepoch(issued_at)<=?1 AND NOT EXISTS(SELECT 1 FROM swarm_revocation_deltas WHERE target_id IN(i.member_id,i.cluster_supernode_id,l.lease_id)) ORDER BY julianday(issued_at) DESC LIMIT 1),
-                'lease_standing',(SELECT standing FROM swarm_standing_leases l WHERE member_id=i.member_id AND revoked_at IS NULL AND unixepoch(issued_at)<=?1 AND NOT EXISTS(SELECT 1 FROM swarm_revocation_deltas WHERE target_id IN(i.member_id,i.cluster_supernode_id,l.lease_id)) ORDER BY julianday(issued_at) DESC LIMIT 1),
+                'lease_standing',(SELECT CASE WHEN unixepoch(expires_at) > ?1 THEN standing ELSE 'EXPIRED' END FROM swarm_standing_leases l WHERE member_id=i.member_id AND revoked_at IS NULL AND unixepoch(issued_at)<=?1 AND NOT EXISTS(SELECT 1 FROM swarm_revocation_deltas WHERE target_id IN(i.member_id,i.cluster_supernode_id,l.lease_id)) ORDER BY julianday(issued_at) DESC LIMIT 1),
                 'psk_ttl_secs',(SELECT max(0,unixepoch(expires_at)-?1) FROM swarm_operational_epochs WHERE unixepoch(starts_at)<=?1 ORDER BY epoch_day DESC LIMIT 1),
                 'pos_wake_margin_ms',(SELECT 15000-phase1_wake_ms FROM swarm_pos_journal WHERE seeder_id=i.member_id ORDER BY julianday(created_at) DESC LIMIT 1),
                 'balance_mbp',(SELECT coalesce(sum(delta_mbp),0) FROM swarm_ledger_legs WHERE account_id='USER:'||i.member_id),

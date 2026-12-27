@@ -460,9 +460,16 @@ pub(crate) fn now_hhmm() -> String {
 
 #[cfg(target_arch = "wasm32")]
 fn read_bearer_token(win: &Window) -> Option<String> {
-    if let Ok(Some(ss)) = win.session_storage() {
+    // Match `crate::api::get_stored`: check persistent localStorage first, then sessionStorage.
+    for storage in [
+        win.local_storage().ok().flatten(),
+        win.session_storage().ok().flatten(),
+    ]
+    .into_iter()
+    .flatten()
+    {
         for key in ["monarr_token", "monarr_bearer"] {
-            if let Ok(Some(t)) = ss.get_item(key) {
+            if let Ok(Some(t)) = storage.get_item(key) {
                 let s = t.trim();
                 if !s.is_empty() {
                     return Some(s.to_string());

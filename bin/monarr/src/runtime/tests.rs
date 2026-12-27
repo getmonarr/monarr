@@ -11746,5 +11746,67 @@ async fn swarm_only_runtime_routes_transfers_without_bt_external_or_monarr_db_wr
     );
     assert_eq!(rt.list_transfers().await.unwrap().len(), 1);
 
+    // 5. FIX-008: inspect_transfer exposes metainfo name, hashes, and piece counts.
+    assert_eq!(added.name, "swarm-only-test.mkv");
+    assert_eq!(inspected["infohash_v1"], added.info_hash);
+    assert_eq!(
+        inspected["info_hash_v2"].as_str(),
+        added.info_hash_v2.as_deref()
+    );
+    assert!(inspected["piece_size"].as_u64().unwrap_or(0) > 0);
+    assert!(inspected["pieces_num"].as_u64().unwrap_or(0) > 0);
+
+    // 6. FIX-002: standalone Mycelium TorrentOnly removal succeeds via 2-phase review
+    //    without bt-external or guardian, rejecting DeleteData and leaving 0 monarr.db rows.
+    let deny_data = rt
+        .transfer_batch_control(serde_json::json!({
+            "hashes": [added.info_hash],
+            "action": { "action": "remove", "delete_policy": "force_delete" },
+            "dry_run": true,
+            "principal": "admin-test",
+        }))
+        .await
+        .expect_err("non-torrent_only delete policy must be refused for MonarrSwarm");
+    assert!(matches!(deny_data, MonarrError::Policy(_)), "{deny_data:?}");
+
+    let preview = rt
+        .transfer_batch_control(serde_json::json!({
+            "hashes": [added.info_hash],
+            "action": { "action": "remove", "delete_policy": "torrent_only" },
+            "dry_run": true,
+            "principal": "admin-test",
+        }))
+        .await
+        .expect("swarm-only dry-run remove must succeed");
+    assert_eq!(preview["ok"], true);
+    assert_eq!(preview["dry_run"], true);
+    let rd = preview["review_digest"].as_str().expect("review_digest");
+    let pd = preview["policy_digest"].as_str().expect("policy_digest");
+
+    let applied = rt
+        .transfer_batch_control(serde_json::json!({
+            "hashes": [added.info_hash],
+            "action": { "action": "remove", "delete_policy": "torrent_only" },
+            "dry_run": false,
+            "principal": "admin-test",
+            "review_digest": rd,
+            "policy_digest": pd,
+        }))
+        .await
+        .expect("swarm-only confirmed remove must succeed");
+    assert_eq!(applied["ok"], true);
+    assert_eq!(applied["dry_run"], false);
+    assert_eq!(
+        applied["target_results"][0]["detach_outcome"],
+        "detached_confirmed"
+    );
+    assert!(rt.list_transfers().await.unwrap().is_empty());
+    assert!(rt
+        .db
+        .torrent_attempt(&added.info_hash)
+        .await
+        .unwrap()
+        .is_none());
+
     let _ = rt.shutdown(std::time::Duration::from_secs(5)).await;
 }

@@ -328,18 +328,7 @@ impl SwarmModule {
                     let _ = transport.register_peer_pubkey(pm_id, pk).await;
                 }
                 if let Some(raw_addr) = p2p_opt.as_deref() {
-                    if let Ok(sock) = raw_addr.parse::<SocketAddr>() {
-                        transport.register_peer_addr(sock).await;
-                    } else if let Ok(Ok(addrs)) = tokio::time::timeout(
-                        Duration::from_secs(3),
-                        tokio::net::lookup_host(raw_addr),
-                    )
-                    .await
-                    {
-                        for sock in addrs {
-                            transport.register_peer_addr(sock).await;
-                        }
-                    }
+                    transport.register_peer_endpoint(raw_addr).await;
                 }
             }
             backend.attach_live_transport(Arc::clone(&transport)).await;
