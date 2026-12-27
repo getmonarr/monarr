@@ -1048,7 +1048,14 @@ async fn fix006_fix007_fix008_error_state_expired_lease_and_inspect_details() {
     assert_eq!(added.name, "Burnin.Signal.Test.mkv");
     assert!(added.piece_size.unwrap_or(0) > 0);
     assert!(added.pieces_num.unwrap_or(0) > 0);
+    assert_eq!(added.files.len(), 1);
+    assert_eq!(
+        added.files[0].path,
+        std::path::Path::new("Burnin.Signal.Test.mkv")
+    );
+    assert_eq!(added.files[0].size_bytes, 64 * 1024);
     let detail = backend.inspect_transfer(&added.info_hash).await.unwrap();
+    assert_eq!(detail.info.files.len(), 1);
     assert_eq!(
         detail.infohash_v1.as_deref(),
         Some(added.info_hash.as_str())

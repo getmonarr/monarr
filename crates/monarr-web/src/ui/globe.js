@@ -3302,10 +3302,12 @@
           } else if (hidden > 0) {
             [title, desc] = [`${hidden} peer(s) hidden or unmapped`, 'Private/LAN IPs are excluded by Zero-IP privacy, or lacked GeoIP location.'];
             if (noCity) addAct('Globe setup', () => this.toggleSettings());
+          } else if (this.backends.some(b => b.reachable)) {
+            [title, desc] = ['Waiting for peers', 'Connections appear as transfers start.'];
+          } else if ($id('globe-stage')?.dataset.swarm === 'true') {
+            [title, desc] = ['Private swarm active', 'Mycelium peer IPs stay hidden on the public map.'];
           } else {
-            [title, desc] = this.backends.some(b => b.reachable)
-              ? ['Waiting for peers', 'Connections appear as transfers start.']
-              : ['No live client', 'Check the connection in Pipeline. You can still explore the map.'];
+            [title, desc] = ['No live client', 'Check the connection in Pipeline. You can still explore the map.'];
           }
         }
       } else if (this.mode === 'timelapse' && !(this.timelapse?.buckets || []).length) {

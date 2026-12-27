@@ -581,11 +581,39 @@ impl MonarrSwarmBackend {
                             0.0
                         };
                         let meta_opt = read_staged_torrent_meta(&torrents_dir, &hash);
-                        let (display_name, piece_size) = match meta_opt {
-                            Some((n, ps)) if !n.is_empty() => (n, ps),
-                            Some((_, ps)) => (format!("Staged private torrent {hash}"), ps),
-                            None => (format!("Staged private torrent {hash}"), None),
+                        let (display_name, piece_size, meta_files) = match meta_opt {
+                            Some(m) if !m.name.is_empty() => (m.name, m.piece_size, m.files),
+                            Some(m) => (
+                                format!("Staged private torrent {hash}"),
+                                m.piece_size,
+                                m.files,
+                            ),
+                            None => (format!("Staged private torrent {hash}"), None, Vec::new()),
                         };
+                        let files = meta_files
+                            .into_iter()
+                            .enumerate()
+                            .map(|(index, (path, size_bytes))| {
+                                let file_progress = if state == TransferState::Seeding {
+                                    1.0
+                                } else {
+                                    progress
+                                };
+                                let verified_bytes = if state == TransferState::Seeding {
+                                    size_bytes
+                                } else {
+                                    ((size_bytes as f64) * file_progress).round() as u64
+                                };
+                                monarr_core::TransferFile {
+                                    index,
+                                    path,
+                                    size_bytes,
+                                    verified_bytes,
+                                    progress: file_progress,
+                                    priority: monarr_core::TransferFilePriority::Normal,
+                                }
+                            })
+                            .collect();
                         Ok(TransferInfo {
                             id: hash.clone(),
                             name: display_name,
@@ -608,6 +636,7 @@ impl MonarrSwarmBackend {
                             pieces_have: (total_pieces > 0)
                                 .then_some(verified_pieces.max(0) as u64),
                             pieces_num: (total_pieces > 0).then_some(total_pieces.max(0) as u64),
+                            files,
                             is_private: true,
                             ..TransferInfo::default()
                         })
@@ -759,8 +788,15 @@ impl MonarrSwarmBackend {
     }
 }
 
-/// Reads sanitized `(display_name, piece_size)` from a staged local `.torrent` file (bounded, no symlinks).
-fn read_staged_torrent_meta(torrents_dir: &Path, info_hash: &str) -> Option<(String, Option<u64>)> {
+struct StagedTorrentMeta {
+    name: String,
+    piece_size: Option<u64>,
+    files: Vec<(std::path::PathBuf, u64)>,
+}
+
+/// Reads sanitized metainfo (`name`, `piece_size`, non-padding `files`) from a staged local
+/// `.torrent` file (bounded to 16 MiB, no symlinks, at most 1000 files).
+fn read_staged_torrent_meta(torrents_dir: &Path, info_hash: &str) -> Option<StagedTorrentMeta> {
     if info_hash.len() != 40 || !info_hash.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
@@ -778,7 +814,18 @@ fn read_staged_torrent_meta(torrents_dir: &Path, info_hash: &str) -> Option<(Str
         .take(200)
         .collect();
     let piece_size = (parsed.piece_length > 0).then_some(parsed.piece_length);
-    Some((clean_name.trim().to_string(), piece_size))
+    let files = parsed
+        .files
+        .into_iter()
+        .filter(|f| !f.is_padding)
+        .take(1000)
+        .map(|f| (f.relative_path, f.length))
+        .collect();
+    Some(StagedTorrentMeta {
+        name: clean_name.trim().to_string(),
+        piece_size,
+        files,
+    })
 }
 
 /// Returns `true` when an error represents a non-transient standing/auth refusal from a peer.

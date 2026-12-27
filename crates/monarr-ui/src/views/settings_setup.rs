@@ -2509,6 +2509,9 @@ pub fn setup_workspace() -> AnyView {
                 vec![
                     d::dyn_v_boxed(Box::new(move || {
                         let (run, comp, unhealthy, not_comp) = app.module_counts();
+                        if comp + not_comp == 0 && app.modules.with(|m| m.is_empty()) {
+                            return d::status_badge("muted", "Loading…".into());
+                        }
                         d::status_badge(
                             if unhealthy > 0 { "warn" } else { "ok" },
                             crate::api::sbuf!(

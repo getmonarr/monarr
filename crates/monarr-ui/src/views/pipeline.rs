@@ -1643,14 +1643,19 @@ fn swarm_host(app: AppState) -> AnyView {
     k::div(
         "page-wrap swarm-page",
         vec![k::dyn_v(Box::new(move || {
-            if !app.module_active("swarm") {
+            let loading = app.modules.with(|m| m.is_empty());
+            if loading || !app.module_active("swarm") {
                 return k::div(
                     "card stack",
                     vec![
                         d::h2_cls("section-title", vec![d::text("Monarr Mycelium")]),
                         d::p_s(
                             "field-hint",
-                            "The private swarm module is disabled or not compiled.",
+                            if loading {
+                                "Loading Monarr Mycelium…"
+                            } else {
+                                "The private swarm module is disabled or not compiled."
+                            },
                         ),
                     ],
                 );
@@ -5032,6 +5037,12 @@ fn transfer_inspector_drawer(
                 let inst_id = s_field(inf, &["instance_id"]).to_string();
                 let v2_hash = s_field(&d, &["info_hash_v2", "infohash_v2"]).to_string();
                 let piece_sz = i_field(&d, &["piece_size"]).max(0) as u64;
+                let pieces_have = i_field(&d, &["pieces_have"])
+                    .max(i_field(inf, &["pieces_have"]))
+                    .max(0) as u64;
+                let pieces_num = i_field(&d, &["pieces_num"])
+                    .max(i_field(inf, &["pieces_num"]))
+                    .max(0) as u64;
                 let wasted = i_field(&d, &["total_wasted"]).max(0) as u64;
                 let comment = s_field(&d, &["comment"]).to_string();
                 let created_by = s_field(&d, &["created_by"]).to_string();
@@ -5235,6 +5246,14 @@ fn transfer_inspector_drawer(
                         "mono",
                         "",
                         crate::api::sbuf!(fmt_bytes(piece_sz), " / ", fmt_bytes(wasted)),
+                    ));
+                }
+                if pieces_num > 0 {
+                    paths.push(pk::kv_line(
+                        "Pieces: ",
+                        "mono",
+                        "",
+                        crate::api::sbuf!(pieces_have, " / ", pieces_num),
                     ));
                 }
                 push_kv_if(&mut paths, "Created By: ", "sensitive-text", "", created_by);
