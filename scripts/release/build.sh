@@ -6,7 +6,7 @@
 #   2. Optional git ancestor floor (`--require-ancestor <sha>` / `MONARR_REQUIRE_ANCESTOR`)
 #      so a branch lagging live production can never build a release candidate.
 #   3. Pinned Rust toolchain (`RUSTUP_TOOLCHAIN=1.99.1`), shared or isolated `CARGO_TARGET_DIR`,
-#      and full 26-module compilation (`--no-default-features --features full`).
+#      and full 27-module compilation (`--no-default-features --features full`).
 #   4. Static musl ELF verification, embedded `MONARR_GIT_SHA` verification, and byte-exact
 #      verification of embedded gzipped UI assets against `crates/monarr-web/src/ui/dist/*`,
 #      emitting `<out-dir>/SHA256SUMS` and `<out-dir>/manifest.json`.
@@ -31,7 +31,7 @@ Options:
   --out-dir <dir>            Output release bundle directory (default: <CARGO_TARGET_DIR>/release-bundle-<sha12>)
   --require-ancestor <ref>   Require <ref> (e.g. live running git SHA or origin/main) to be an ancestor of HEAD
   --target <triple>          Rust musl target triple (default: x86_64-unknown-linux-musl)
-  --features <list>          Cargo feature set for bin/monarr (default: full [all 26 compiled modules])
+  --features <list>          Cargo feature set for bin/monarr (default: full [all 27 compiled modules])
   --offline                  Pass --offline to cargo build
   -h, --help                 Show this help text
 EOF
@@ -86,10 +86,10 @@ if [ -n "$REQUIRE_ANCESTOR" ]; then
   fi
 fi
 
-# Production MediaCenter requires all 26 compiled modules (`full`). Reject accidental lean profiles
+# Production MediaCenter requires all 27 compiled modules (`full`). Reject accidental lean profiles
 # unless MONARR_ALLOW_LEAN_RELEASE=1 is explicitly set by the operator.
 if [ "$FEATURES" != "full" ] && [ "${MONARR_ALLOW_LEAN_RELEASE:-0}" != "1" ]; then
-  echo "ERROR: production release requires --features full (26 compiled modules); got '${FEATURES}'" >&2
+  echo "ERROR: production release requires --features full (27 compiled modules); got '${FEATURES}'" >&2
   echo "       Set MONARR_ALLOW_LEAN_RELEASE=1 only when intentionally building a lean non-MediaCenter binary." >&2
   exit 1
 fi
@@ -196,60 +196,20 @@ if ! python3 -c 'import sys; data = open(sys.argv[1], "rb").read(); sys.exit(0 i
   exit 1
 fi
 
-# Locate the exact monarr-web OUT_DIR matching crates/monarr-web/src/ui/dist/* and verify
-# every embedded gzipped UI asset byte-for-byte.
-MATCHED_OUT=""
-for cand in "${CARGO_TARGET_DIR}/${TARGET}/release/build"/monarr-web-*/out; do
-  [ -d "$cand" ] || continue
-  [ -f "$cand/monarr_ui_bg.wasm.gz" ] || continue
-  [ -f "$cand/monarr_admin.wasm.gz" ] || continue
-  [ -f "$cand/monarr_settings.wasm.gz" ] || continue
-  [ -f "$cand/monarr_ui.css.gz" ] || continue
-  [ -f "$cand/monarr_ui.js.gz" ] || continue
-  [ -f "$cand/monarr_boot.js.gz" ] || continue
-  if gzip -dc "$cand/monarr_ui_bg.wasm.gz" | cmp -s - "${REPO_ROOT}/crates/monarr-web/src/ui/dist/monarr_ui_bg.wasm" \
-    && gzip -dc "$cand/monarr_admin.wasm.gz" | cmp -s - "${REPO_ROOT}/crates/monarr-web/src/ui/dist/monarr_admin.wasm" \
-    && gzip -dc "$cand/monarr_settings.wasm.gz" | cmp -s - "${REPO_ROOT}/crates/monarr-web/src/ui/dist/monarr_settings.wasm" \
-    && gzip -dc "$cand/monarr_ui.css.gz" | cmp -s - "${REPO_ROOT}/crates/monarr-web/src/ui/dist/monarr_ui.css" \
-    && gzip -dc "$cand/monarr_ui.js.gz" | cmp -s - "${REPO_ROOT}/crates/monarr-web/src/ui/dist/monarr_ui.js"; then
-    MATCHED_OUT="$cand"
-    break
-  fi
-done
-
-if [ -z "$MATCHED_OUT" ]; then
-  echo "ERROR: could not find monarr-web build output matching crates/monarr-web/src/ui/dist/*" >&2
-  exit 1
-fi
-
-rm -f "$OUT_DIR/assets"/*
-for asset_gz in \
-  monarr_ui_bg.wasm.gz \
-  monarr_admin.wasm.gz \
-  monarr_settings.wasm.gz \
-  monarr_boot.js.gz \
-  monarr_ui.css.gz \
-  monarr_ui.js.gz \
-  globe.js.gz \
-  dashboard.html.gz; do
-  if [ ! -s "${MATCHED_OUT}/${asset_gz}" ]; then
-    echo "ERROR: missing or empty embedded UI asset ${MATCHED_OUT}/${asset_gz}" >&2
-    exit 1
-  fi
-  cp -p "${MATCHED_OUT}/${asset_gz}" "$OUT_DIR/assets/${asset_gz}"
-done
-
 printf '%s\n' "$FULL_COMMIT" > "${OUT_DIR}/commit"
 printf '%s %s\n' "$SHORT_SHA" "$BUILD_UTC" > "${OUT_DIR}/build-info"
 
 # Emit deterministic SHA256SUMS and manifest.json (including decompressed SHA-256 digests
 # for live HTTP /assets/* verification after container cutover).
-python3 - "$OUT_DIR" "$STAGE_BIN" "$FULL_COMMIT" "$SHORT_SHA" "$BUILD_UTC" "$TARGET" "$FEATURES" "$RUSTUP_TOOLCHAIN" <<'PY'
+python3 - "$OUT_DIR" "$STAGE_BIN" "$FULL_COMMIT" "$SHORT_SHA" "$BUILD_UTC" "$TARGET" "$FEATURES" "$RUSTUP_TOOLCHAIN" "$CARGO_TARGET_DIR/$TARGET/release/build" <<'PY'
 import gzip
 import hashlib
 import json
+import mmap
 import os
+from pathlib import Path
 import sys
+import zlib
 
 out_dir, stage_bin, full_commit, short_sha, build_utc, target, features, toolchain = sys.argv[1:9]
 
@@ -277,28 +237,68 @@ asset_route_map = {
     "/assets/monarr-boot.js": "monarr_boot.js.gz",
     "/assets/monarr-ui.css": "monarr_ui.css.gz",
     "/assets/monarr-ui.js": "monarr_ui.js.gz",
+    "/assets/monarr-player.js": "player.js.gz",
+    "/assets/monarr-reader.js": "reader.js.gz",
+    "/assets/monarr-backlog.js": "backlog.js.gz",
+    "/assets/monarr-workflows.js": "workflows.js.gz",
+    "/assets/monarr-swarm.css": "monarr_swarm.css.gz",
+    "/assets/monarr-swarm.js": "monarr_swarm.js.gz",
+    "/assets/monarr-swarm.wasm": "monarr_swarm_bg.wasm.gz",
     "/assets/globe.js": "globe.js.gz",
+    "/assets/monarr-globe.js": "monarr_globe.js.gz",
+    "/assets/monarr-globe.wasm": "monarr_globe_bg.wasm.gz",
+    "/assets/world-land.bin": "world_land.bin.gz",
+    "/assets/world-borders.bin": "world_borders.bin.gz",
+    "/assets/world-fiber.bin": "world_fiber.bin.gz",
 }
 
+# Many OUT_DIRs can coexist. The startup WASM alone cannot identify a build
+# when only a lazy module changed. Check the exact compressed bytes linked
+# into the candidate, including the three files rendered with asset hashes.
+ui = Path("crates/monarr-web/src/ui")
+rendered = {"monarr_boot.js.gz", "dashboard.html.gz", "globe.js.gz"}
+required = sorted([*asset_route_map.values(), "dashboard.html.gz"])
+
+
+def matching_assets(binary):
+    for candidate in sorted(Path(sys.argv[9]).glob("monarr-web-*/out")):
+        assets = {}
+        for name in required:
+            path = candidate / name
+            if not path.is_file():
+                break
+            compressed = path.read_bytes()
+            if not compressed or binary.find(compressed) < 0:
+                break
+            try:
+                raw = gzip.decompress(compressed)
+            except (OSError, EOFError, zlib.error):
+                break
+            if not raw:
+                break
+            if name not in rendered:
+                source_dir = ui / "dist" if name.startswith("monarr_") else ui
+                if raw != (source_dir / name[:-3]).read_bytes():
+                    break
+            assets[name] = (compressed, sha256_bytes(raw))
+        else:
+            return assets
+    raise SystemExit("No monarr-web output matches both the UI sources and the release binary")
+
+
+with open(stage_bin, "rb") as fh, mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as binary:
+    assets = matching_assets(binary)
+
+asset_dir = Path(out_dir) / "assets"
+for old in asset_dir.glob("*.gz"):
+    old.unlink()
 gzip_digests = {}
-served_digests = {}
 checksum_lines = [f"{bin_sha}  {bin_name}"]
-
-for gz_name in sorted(os.listdir(os.path.join(out_dir, "assets"))):
-    gz_path = os.path.join(out_dir, "assets", gz_name)
-    if not os.path.isfile(gz_path):
-        continue
-    with open(gz_path, "rb") as fh:
-        gz_raw = fh.read()
-    gz_sha = sha256_bytes(gz_raw)
-    gzip_digests[gz_name] = gz_sha
-    checksum_lines.append(f"{gz_sha}  assets/{gz_name}")
-
-for route, gz_name in asset_route_map.items():
-    gz_path = os.path.join(out_dir, "assets", gz_name)
-    with open(gz_path, "rb") as fh:
-        decompressed = gzip.decompress(fh.read())
-    served_digests[route] = sha256_bytes(decompressed)
+for name, (compressed, _) in assets.items():
+    (asset_dir / name).write_bytes(compressed)
+    gzip_digests[name] = sha256_bytes(compressed)
+    checksum_lines.append(f"{gzip_digests[name]}  assets/{name}")
+served_digests = {route: assets[name][1] for route, name in asset_route_map.items()}
 
 with open(os.path.join(out_dir, "SHA256SUMS"), "w", encoding="utf-8") as fh:
     fh.write("\n".join(checksum_lines) + "\n")
@@ -310,7 +310,7 @@ manifest = {
     "build_utc": build_utc,
     "target": target,
     "features": features,
-    "expected_compiled_modules": 26 if features == "full" else None,
+    "expected_compiled_modules": 27 if features == "full" else None,
     "rust_toolchain": toolchain,
     "binary_name": bin_name,
     "binary_sha256": bin_sha,
