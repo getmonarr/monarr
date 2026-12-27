@@ -660,6 +660,12 @@ impl SwarmPeerTransport {
         self.bound_addr.read().ok().and_then(|g| *g)
     }
 
+    fn track_peer(&self) -> ActivePeerGuard {
+        self.active_peers.fetch_add(1, Ordering::AcqRel);
+        ActivePeerGuard(Arc::clone(&self.active_peers))
+    }
+
+    /// Authenticated connections in either direction, including parallel sessions.
     pub fn active_peer_count(&self) -> u64 {
         self.active_peers.load(Ordering::Acquire)
     }
@@ -830,9 +836,8 @@ impl SwarmPeerTransport {
                     return;
                 }
             };
+        let _guard = self.track_peer();
         let peer_info = stream.peer_info().clone();
-        self.active_peers.fetch_add(1, Ordering::AcqRel);
-        let _guard = ActivePeerGuard(Arc::clone(&self.active_peers));
         let mut pending_pos: BTreeMap<String, (String, Instant)> = BTreeMap::new();
 
         loop {
@@ -1160,6 +1165,7 @@ impl SwarmPeerTransport {
                         continue;
                     }
                 };
+            let _guard = self.track_peer();
             if let Err(e) = write_transport_frame_bounded(
                 &mut stream,
                 &TransportFrame::RequestMetainfo {
@@ -1676,6 +1682,7 @@ impl SwarmPeerTransport {
             }
             res = connect_swarm_noise(tcp, false, &noise_cfg, &self.trust, Utc::now()) => res?,
         };
+        let _guard = self.track_peer();
         let peer_info = stream.peer_info().clone();
 
         let _ = self
@@ -1685,7 +1692,7 @@ impl SwarmPeerTransport {
                 let total_p = i64::from(total_pieces);
                 move |conn| {
                     conn.execute(
-                        "UPDATE swarm_staged_torrents SET peer_count=MAX(peer_count,1), total_pieces=?2, state='downloading', last_error=NULL WHERE info_hash_v1=?1",
+                        "UPDATE swarm_staged_torrents SET total_pieces=?2, state='downloading', last_error=NULL WHERE info_hash_v1=?1 AND state <> 'paused'",
                         params![ih_u, total_p],
                     )
                     .map_err(db_err)?;
@@ -1951,16 +1958,26 @@ impl SwarmPeerTransport {
             let ih_v = ih.clone();
             let total_sz_v = i64::try_from(meta.total_size).unwrap_or(i64::MAX);
             let total_p_v = i64::from(total_pieces);
-            self.swarm_db
+            let started = self.swarm_db
                 .call_conn(move |conn| {
                     conn.execute(
-                        "UPDATE swarm_staged_torrents SET state='verifying', verified_pieces=?2, total_pieces=?2, downloaded_bytes=?3, last_error=NULL WHERE info_hash_v1=?1",
+                        "UPDATE swarm_staged_torrents SET state='verifying', verified_pieces=?2, total_pieces=?2, downloaded_bytes=?3, last_error=NULL WHERE info_hash_v1=?1 AND state='downloading'",
                         params![ih_v, total_p_v, total_sz_v],
                     )
-                    .map_err(db_err)?;
-                    Ok(())
+                    .map_err(db_err)
                 })
                 .await?;
+            if started == 0 || cancel.is_cancelled() {
+                return Ok(DownloadReport {
+                    info_hash_v1: ih,
+                    verified_pieces: verified_count,
+                    total_pieces,
+                    downloaded_bytes,
+                    receipt_sent,
+                    receipt_accepted,
+                    state: "paused".into(),
+                });
+            }
             let seeds_a = self.paths.seeds_dir();
             let ih_a = ih.clone();
             let meta_a = meta.clone();
@@ -1972,17 +1989,20 @@ impl SwarmPeerTransport {
             let ih_done = ih.clone();
             let total_sz = i64::try_from(meta.total_size).unwrap_or(i64::MAX);
             let total_p = i64::from(total_pieces);
-            self.swarm_db
+            let published = self.swarm_db
                 .call_conn(move |conn| {
                     conn.execute(
-                        "UPDATE swarm_staged_torrents SET state='seeding', verified_pieces=?2, total_pieces=?2, downloaded_bytes=?3, last_error=NULL WHERE info_hash_v1=?1",
+                        "UPDATE swarm_staged_torrents SET state='seeding', verified_pieces=?2, total_pieces=?2, downloaded_bytes=?3, last_error=NULL WHERE info_hash_v1=?1 AND state='verifying'",
                         params![ih_done, total_p, total_sz],
                     )
-                    .map_err(db_err)?;
-                    Ok(())
+                    .map_err(db_err)
                 })
                 .await?;
-            "seeding".to_string()
+            if published == 1 {
+                "seeding".to_string()
+            } else {
+                "paused".to_string()
+            }
         } else {
             "downloading".to_string()
         };
@@ -2045,6 +2065,7 @@ impl SwarmPeerTransport {
             .map_err(|e| transport_err(format!("failed connecting PoS peer {peer_addr}: {e}")))?;
         let mut stream =
             connect_swarm_noise(tcp, false, &noise_cfg, &self.trust, Utc::now()).await?;
+        let _guard = self.track_peer();
         let peer_info = stream.peer_info().clone();
 
         // Phase 1: wake without disclosing piece indices.
@@ -2250,11 +2271,25 @@ impl SwarmPeerTransport {
     /// Re-hash local seed files via `open_seed_nofollow` and persist updated counts and state.
     pub async fn recheck_torrent(&self, info_hash_v1: &str) -> Result<(u32, u32, u64)> {
         let (ih, meta) = self.load_metainfo(info_hash_v1).await?;
+        let key = ih.clone();
+        let started = self.swarm_db.call_conn(move |conn| {
+            conn.execute("UPDATE swarm_staged_torrents SET state='verifying', last_error=NULL WHERE info_hash_v1=?1",
+                [key]).map_err(db_err)
+        }).await?;
+        if started == 0 {
+            return Err(MonarrError::NotFound("swarm transfer not found".into()));
+        }
         let seeds = self.paths.seeds_dir();
         let ih_scan = ih.clone();
         let meta_scan = meta.clone();
-        let (bits, total_pieces) = tokio::task::spawn_blocking(move || {
-            compute_local_bitfield(&seeds, &ih_scan, &meta_scan)
+        let (bits, total_pieces, final_check) = tokio::task::spawn_blocking(move || {
+            let (bits, total) = compute_local_bitfield(&seeds, &ih_scan, &meta_scan)?;
+            let check = if total > 0 && count_set_bits(&bits, total) == total {
+                verify_assembled_seed_files(&seeds, &ih_scan, &meta_scan)
+            } else {
+                Ok(())
+            };
+            Ok::<_, MonarrError>((bits, total, check))
         })
         .await
         .map_err(|_| transport_err("recheck scan aborted"))??;
@@ -2266,7 +2301,12 @@ impl SwarmPeerTransport {
             }
         }
         let ih_db = ih.clone();
-        let new_state = if total_pieces > 0 && verified == total_pieces {
+        let problem = final_check.as_ref().err().map(|_| {
+            "All pieces found, but the finished files could not be verified. Check the seed folder and disk space before retrying."
+        });
+        let new_state = if problem.is_some() {
+            "error"
+        } else if total_pieces > 0 && verified == total_pieces {
             "seeding"
         } else {
             "paused"
@@ -2276,21 +2316,25 @@ impl SwarmPeerTransport {
             .swarm_db
             .call_conn(move |conn| {
                 conn.execute(
-                    "UPDATE swarm_staged_torrents SET verified_pieces=?2, total_pieces=?3, downloaded_bytes=?4, state=?5, last_error=NULL WHERE info_hash_v1=?1",
+                    "UPDATE swarm_staged_torrents SET verified_pieces=?2, total_pieces=?3, downloaded_bytes=?4, state=?5, last_error=?6 WHERE info_hash_v1=?1 AND state='verifying'",
                     params![
                         ih_db,
                         i64::from(verified),
                         i64::from(total_pieces),
                         i64::try_from(downloaded_bytes).unwrap_or(i64::MAX),
                         state_str,
+                        problem,
                     ],
                 )
                 .map_err(db_err)
             })
             .await?;
         if updated != 1 {
-            return Err(MonarrError::NotFound("swarm transfer not found".into()));
+            return Err(MonarrError::Policy(
+                "The transfer changed during verification. Check its current state.".into(),
+            ));
         }
+        final_check?;
         Ok((verified, total_pieces, downloaded_bytes))
     }
 
@@ -2765,6 +2809,19 @@ fn assemble_and_verify_seed_files(
         ));
     }
 
+    verify_assembled_seed_files(seeds_dir, info_hash_v1, meta)?;
+    let parts_abs = seeds_dir.join(parts_rel);
+    let _ = fs::remove_dir_all(&parts_abs);
+    Ok(())
+}
+
+// Complete piece coverage can come entirely from .parts. Only the final
+// paths, exact lengths and file roots establish a usable seed.
+fn verify_assembled_seed_files(
+    seeds_dir: &Path,
+    info_hash_v1: &str,
+    meta: &TorrentMetainfo,
+) -> Result<()> {
     // Stream BEP-52 Merkle root verification in bounded `piece_length` chunks.
     let pl = meta.piece_length as usize;
     let mut chunk_buf = vec![0u8; pl];
@@ -2772,9 +2829,12 @@ fn assemble_and_verify_seed_files(
         if f.is_padding {
             continue;
         }
+        let target_rel = Path::new(info_hash_v1).join(&f.relative_path);
+        let mut fd = open_seed_nofollow(seeds_dir, &target_rel)?;
+        if fd.metadata()?.len() != f.length {
+            return Err(transport_err("assembled seed file has the wrong length"));
+        }
         if let Some(expected_root) = f.pieces_root {
-            let target_rel = Path::new(info_hash_v1).join(&f.relative_path);
-            let mut fd = open_seed_nofollow(seeds_dir, &target_rel)?;
             let got_root = if f.length <= meta.piece_length {
                 let mut single = vec![0u8; f.length as usize];
                 if !single.is_empty() {
@@ -2808,7 +2868,5 @@ fn assemble_and_verify_seed_files(
         }
     }
 
-    let parts_abs = seeds_dir.join(parts_rel);
-    let _ = fs::remove_dir_all(&parts_abs);
     Ok(())
 }

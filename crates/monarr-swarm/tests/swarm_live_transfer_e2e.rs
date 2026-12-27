@@ -1164,3 +1164,74 @@ async fn stalled_peer_times_out_and_pause_cancels_immediately() {
     bh_cancel.cancel();
     let _ = bh_task.await;
 }
+
+#[tokio::test]
+async fn resume_and_recheck_require_finished_files_even_with_every_piece() {
+    let tmp = tempfile::tempdir().unwrap();
+    let swarm_id = [0x44u8; 32];
+    let hex_id = hex::encode(swarm_id);
+    let witnesses = make_roster(4);
+    let roster: Vec<_> = witnesses.iter().map(|(_, c)| c.clone()).collect();
+    let node = make_node(tmp.path(), &hex_id, StandingState::Active, &witnesses).await;
+    let backend = node.module.ensure_opened().await.unwrap();
+    let identity = make_identity(
+        swarm_id,
+        &node,
+        Utc::now().timestamp().div_euclid(86_400) as u64,
+        [0x66; 32],
+        &roster,
+    );
+    let transport = Arc::new(
+        SwarmPeerTransport::new(
+            identity,
+            node.paths.clone(),
+            &node.cfg,
+            backend.swarm_db().clone(),
+            backend.catalog_db().clone(),
+        )
+        .unwrap(),
+    );
+    backend.attach_live_transport(transport).await;
+
+    let source = tmp.path().join("fixture.mkv");
+    let bytes = deterministic_payload(PAYLOAD_BYTES);
+    fs::write(&source, &bytes).unwrap();
+    let torrent =
+        build_swarm_torrent(source, &hex_id[..16], "Monarr-Swarm/1.0".to_string()).unwrap();
+    let meta = TorrentMetainfo::from_bytes(&torrent.bytes).unwrap();
+    let hash = &meta.info_hash_v1_hex;
+    let mut req = AddTransferRequest::from_source(TransferSource::TorrentBytes(torrent.bytes));
+    req.paused = true;
+    backend.add_transfer(req).await.unwrap();
+    let seed_dir = node.paths.seeds_dir().join(hash);
+    let parts = seed_dir.join(".parts");
+    fs::create_dir_all(&parts).unwrap();
+    for (index, data) in bytes.chunks(meta.piece_length as usize).enumerate() {
+        fs::write(parts.join(format!("{index}.part")), data).unwrap();
+    }
+    for action in [TransferAction::Recheck, TransferAction::Resume] {
+        backend
+            .control_transfer(hash, action, DeletePolicy::TorrentOnly)
+            .await
+            .unwrap_err();
+        let info = backend.get_transfer(hash).await.unwrap().unwrap();
+        assert_eq!(info.pieces_have, info.pieces_num);
+        assert_eq!(info.state, TransferState::Error);
+        assert!(info.error_message.unwrap().contains("finished files"));
+    }
+    let dest = seed_dir.join("fixture.mkv");
+    fs::write(&dest, [&bytes[..], &[0]].concat()).unwrap();
+    backend
+        .control_transfer(hash, TransferAction::Resume, DeletePolicy::TorrentOnly)
+        .await
+        .unwrap_err();
+    fs::write(&dest, &bytes).unwrap();
+    backend
+        .control_transfer(hash, TransferAction::Resume, DeletePolicy::TorrentOnly)
+        .await
+        .unwrap();
+    assert_eq!(
+        backend.get_transfer(hash).await.unwrap().unwrap().state,
+        TransferState::Seeding
+    );
+}

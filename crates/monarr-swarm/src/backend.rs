@@ -531,7 +531,7 @@ impl MonarrSwarmBackend {
                     .prepare(
                         "SELECT info_hash_v1, info_hash_v2, total_bytes, added_at,
                                 state, downloaded_bytes, uploaded_bytes,
-                                verified_pieces, total_pieces, peer_count, last_error
+                                verified_pieces, total_pieces, last_error
                          FROM swarm_staged_torrents WHERE ?1 IS NULL OR info_hash_v1=?1
                          ORDER BY added_at, info_hash_v1",
                     )
@@ -547,8 +547,7 @@ impl MonarrSwarmBackend {
                         let uploaded_bytes: u64 = row.get::<_, i64>(6)?.max(0) as u64;
                         let verified_pieces: i64 = row.get(7)?;
                         let total_pieces: i64 = row.get(8)?;
-                        let peer_count: i64 = row.get(9)?;
-                        let last_error: Option<String> = row.get(10)?;
+                        let last_error: Option<String> = row.get(9)?;
                         let added_at = chrono::DateTime::from_timestamp(ts, 0)
                             .ok_or(rusqlite::Error::IntegralValueOutOfRange(3, ts))?;
                         let (state, client_state, error_message) = if live {
@@ -624,7 +623,8 @@ impl MonarrSwarmBackend {
                             uploaded_bytes,
                             progress,
                             ratio,
-                            num_seeds: (peer_count > 0).then_some(peer_count),
+                            // A connection history is not a live seed count.
+                            num_seeds: None,
                             added_at,
                             save_path: seeds.clone(),
                             backend: TransferBackendKind::MonarrSwarm,
@@ -666,8 +666,7 @@ impl MonarrSwarmBackend {
                 }
                 guard.insert(info_hash.clone(), (my_gen, cancel.clone()));
             }
-            let res =
-                Self::drive_download_inner(paths, db.clone(), &transport, &info_hash, cancel).await;
+            let res = Self::drive_download_inner(paths, &transport, &info_hash, cancel).await;
             if let Err(err) = res {
                 let ih = info_hash.clone();
                 let msg = err.to_string();
@@ -675,9 +674,8 @@ impl MonarrSwarmBackend {
                     .call_conn(move |conn| {
                         conn.execute(
                             "UPDATE swarm_staged_torrents
-                             SET state = CASE WHEN state = 'paused' THEN 'paused' ELSE 'error' END,
-                                 last_error = ?2
-                             WHERE info_hash_v1 = ?1",
+                             SET state = 'error', last_error = ?2
+                             WHERE info_hash_v1 = ?1 AND state IN ('downloading', 'verifying')",
                             params![ih, msg],
                         )
                         .map_err(stage_db_error)?;
@@ -694,7 +692,6 @@ impl MonarrSwarmBackend {
 
     async fn drive_download_inner(
         paths: SwarmPaths,
-        swarm_db: SwarmDb,
         transport: &SwarmPeerTransport,
         info_hash: &str,
         cancel: tokio_util::sync::CancellationToken,
@@ -707,33 +704,24 @@ impl MonarrSwarmBackend {
                     backend: "monarr_swarm".into(),
                     message: format!("failed reading staged torrent: {e}"),
                 })?;
-        let peers = transport.peer_addrs().await;
-        if peers.is_empty() {
-            let ih = info_hash.to_string();
-            let _ = swarm_db
-                .call_conn(move |conn| {
-                    conn.execute(
-                        "UPDATE swarm_staged_torrents SET state='downloading', last_error=?2 WHERE info_hash_v1=?1",
-                        params![ih, "awaiting reachable authenticated peer"],
-                    )
-                    .map_err(stage_db_error)?;
-                    Ok(())
-                })
-                .await;
-            return Ok(());
-        }
         let mut last_err = None;
         for round in 0..MAX_DOWNLOAD_ROUNDS {
             if cancel.is_cancelled() {
                 return Ok(());
             }
-            let _ = transport.refresh_peer_addrs().await;
-            let cur_peers = transport.peer_addrs().await;
-            let iter_peers = if cur_peers.is_empty() {
-                &peers
-            } else {
-                &cur_peers
-            };
+            tokio::select! {
+                _ = cancel.cancelled() => return Ok(()),
+                _ = transport.refresh_peer_addrs() => {}
+            }
+            let peers = transport.peer_addrs().await;
+            let iter_peers = &peers;
+            if peers.is_empty() {
+                last_err = Some(MonarrError::Transfer {
+                    backend: "monarr_swarm".into(),
+                    message: "No peer address available. Check Mycelium peers, then choose Resume."
+                        .into(),
+                });
+            }
             let mut standing_refusals = 0usize;
             for addr in iter_peers {
                 if cancel.is_cancelled() {
@@ -1000,17 +988,14 @@ impl TransferBackend for MonarrSwarmBackend {
                     ));
                 };
                 if total > 0 && verified >= total {
-                    let done_key = key.clone();
-                    self.swarm_db
-                        .call_conn(move |conn| {
-                            conn.execute(
-                                "UPDATE swarm_staged_torrents SET state='seeding', last_error=NULL WHERE info_hash_v1=?1",
-                                [done_key],
-                            )
-                            .map_err(stage_db_error)?;
-                            Ok(())
-                        })
-                        .await?;
+                    // A crash or full disk can interrupt assembly after the last
+                    // piece is persisted. Reuse the same checks as explicit Recheck.
+                    let (have, needed, _) = transport.recheck_torrent(&key).await?;
+                    if have != needed || needed == 0 {
+                        return Err(MonarrError::Policy(
+                            "Files changed since the last check. Resume again to fetch missing pieces.".into(),
+                        ));
+                    }
                 } else {
                     let dl_key = key.clone();
                     self.swarm_db

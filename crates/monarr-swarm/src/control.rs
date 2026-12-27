@@ -7,7 +7,7 @@ use crate::{
     MonarrSwarmBackend, SwarmDb, SwarmModule,
 };
 use chrono::{DateTime, Utc};
-use monarr_core::{MonarrError, Result, SecretString, TransferBackend};
+use monarr_core::{MonarrError, Result, SecretString};
 use monarr_swarm_crypto::SwarmSigningKey;
 use monarr_swarm_econ::{flagging::FlagEvidence, Rank};
 use rusqlite::{params, OptionalExtension};
@@ -432,10 +432,11 @@ impl SwarmModule {
                 (0, "Healthy")
             };
             let sync:Option<i64>=catalog.call_conn(move |c| c.query_row("SELECT max(0,?1-unixepoch(last_synced_at)) FROM catalog_sync_state WHERE singleton=1",[ts],|r|r.get(0)).optional().map_err(db_err)).await?;
-            let peers = backend.list_transfers().await?.iter().fold(0i64, |n, t| {
-                n.saturating_add(t.num_seeds.unwrap_or(0).max(0))
-                    .saturating_add(t.num_leechs.unwrap_or(0).max(0))
-            });
+            // Count current authenticated sessions without scanning the transfer
+            // table or parsing every staged torrent inside the database actor.
+            let peers = backend
+                .live_transport_arc()
+                .map_or(0, |t| t.active_peer_count());
             if action == "status" {
                 v.as_object_mut().unwrap().remove("obligations");
             }
