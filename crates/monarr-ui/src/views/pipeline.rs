@@ -1708,10 +1708,18 @@ pub fn PipelineView(tab: Signal<PipelineTab>) -> impl IntoView {
 struct TransferClients {
     qbit: bool,
     torrent: bool,
+    external_torrent: bool,
+    mycelium_live: bool,
     nzb: bool,
     online: bool,
     offline: bool,
     uncertain: bool,
+}
+
+impl TransferClients {
+    fn mycelium_only(self) -> bool {
+        self.torrent && !self.external_torrent
+    }
 }
 
 // An empty transfer response can also mean that a client failed to list its
@@ -1761,9 +1769,12 @@ fn transfer_clients(
             seen = true;
             let online = b_field(c, &["reachable"])
                 && c.pointer("/freshness/state").and_then(Value::as_str) != Some("offline");
-            result.offline |= !online;
-            result.online |= online;
-            writable |= online && !b_field(c, &["read_only"]);
+            // A swarm-v1 response reports peer reachability. A probe timeout has no API version.
+            let available = online || (swarm && s_field(c, &["api_version"]) == "swarm-v1");
+            result.mycelium_live |= swarm && online;
+            result.offline |= !available;
+            result.online |= available;
+            writable |= available && !b_field(c, &["read_only"]);
         }
         // Native Usenet and Mycelium can be registered without a client_version entry.
         if !seen && !nzb && !swarm {
@@ -1774,6 +1785,7 @@ fn transfer_clients(
         if !locked && (!seen || writable) {
             result.nzb |= nzb;
             result.torrent |= !nzb;
+            result.external_torrent |= !nzb && !swarm;
         }
     }
     result
@@ -1952,6 +1964,14 @@ fn render_add_transfer_modal(
             k::dyn_v(Box::new(move || {
                 let client = clients.get();
                 let (accept, hint) = match (client.torrent, client.nzb) {
+                    (true, true) if client.mycelium_only() => (
+                        ".torrent,.nzb,application/x-bittorrent,application/x-nzb",
+                        "Choose a private hybrid .torrent made for Mycelium (up to 9,152 KiB) or an .nzb (up to 8 MiB).",
+                    ),
+                    (true, false) if client.mycelium_only() => (
+                        ".torrent,application/x-bittorrent",
+                        "Choose a private hybrid .torrent made for Mycelium (up to 9,152 KiB).",
+                    ),
                     (true, true) => (
                         ".torrent,.nzb,application/x-bittorrent,application/x-nzb",
                         "Drop a .torrent or .nzb file here. NZB uploads can be up to 8 MiB.",
@@ -2029,7 +2049,7 @@ fn render_add_transfer_modal(
                             })),
                         ),
                         k::show_if(
-                            Box::new(move || torrent_b64.get().is_some()),
+                            Box::new(move || torrent_b64.with(Option::is_some)),
                             Box::new(move || {
                                 k::btn(
                                     "btn xs",
@@ -2047,6 +2067,8 @@ fn render_add_transfer_modal(
                 let nzb = (filename.is_empty() && !client.torrent)
                     || filename.to_ascii_lowercase().ends_with(".nzb");
                 let supported = if nzb { client.nzb } else { client.torrent };
+                let mycelium = !nzb && client.mycelium_only();
+                let stage_only = mycelium && !client.mycelium_live;
                 if !supported {
                     body.push(crate::components::dom::p_s("banner warn", "No writable client accepts this file type. Clear the file to choose another."));
                 } else if nzb {
@@ -2061,6 +2083,13 @@ fn render_add_transfer_modal(
                         "Optional",
                         tags_in,
                     ));
+                    body.push(k::check("Start paused", paused_in));
+                } else if stage_only {
+                    body.push(crate::components::dom::p_s(
+                        "field-hint",
+                        "Peer connection unavailable. Save the transfer paused and resume it when connected.",
+                    ));
+                } else if mycelium {
                     body.push(k::check("Start paused", paused_in));
                 } else {
                     body.push(d::field_input(
@@ -2234,12 +2263,23 @@ fn render_add_transfer_modal(
                 }
                 body.push(k::btn_dis(
                     "btn primary",
-                    "Add Transfer",
+                    if stage_only {
+                        "Save for later"
+                    } else if mycelium {
+                        "Add to Mycelium"
+                    } else {
+                        "Add Transfer"
+                    },
                     Box::new(move || {
-                        !supported || torrent_reading.get() || (nzb && torrent_b64.get().is_none())
+                        !supported
+                            || torrent_reading.get()
+                            || ((nzb || mycelium) && torrent_b64.with(Option::is_none))
                     }),
                     "",
                     Box::new(move || {
+                        if !supported || torrent_reading.get_untracked() {
+                            return;
+                        }
                         let b64 = torrent_b64.get_untracked();
                         let m = magnet_in.get_untracked();
                         let m_trim = m.trim();
@@ -2247,10 +2287,11 @@ fn render_add_transfer_modal(
                         if let Some(encoded) = b64.filter(|s| !s.is_empty()) {
                             let field = if nzb { "nzb_base64" } else { "torrent_base64" };
                             req_body.insert(field.to_string(), Value::String(encoded));
-                        } else if !nzb
-                            && m_trim
-                                .get(..7)
-                                .is_some_and(|s| s.eq_ignore_ascii_case("magnet:"))
+                        } else if mycelium || nzb {
+                            return;
+                        } else if m_trim
+                            .get(..7)
+                            .is_some_and(|s| s.eq_ignore_ascii_case("magnet:"))
                         {
                             req_body
                                 .insert("magnet".to_string(), Value::String(m_trim.to_string()));
@@ -2267,18 +2308,27 @@ fn render_add_transfer_modal(
                             );
                             return;
                         }
-                        insert_opt_str(&mut req_body, "category", cat_in);
-                        let tgs = split_csv(&tags_in.get_untracked());
-                        if !tgs.is_empty() {
-                            req_body.insert("tags".into(), json!(tgs));
+                        if mycelium {
+                            // Never send hidden options from another route or a previous selection.
+                            req_body.insert("instance_id".into(), json!("monarr_swarm"));
+                            req_body.insert(
+                                "paused".into(),
+                                json!(stage_only || paused_in.get_untracked()),
+                            );
+                        } else {
+                            insert_opt_str(&mut req_body, "category", cat_in);
+                            let tgs = split_csv(&tags_in.get_untracked());
+                            if !tgs.is_empty() {
+                                req_body.insert("tags".into(), json!(tgs));
+                            }
+                            insert_opt_str(
+                                &mut req_body,
+                                "instance_id",
+                                if nzb { nzb_instance } else { inst_in },
+                            );
+                            insert_flag(&mut req_body, "paused", paused_in);
                         }
-                        insert_opt_str(
-                            &mut req_body,
-                            "instance_id",
-                            if nzb { nzb_instance } else { inst_in },
-                        );
-                        insert_flag(&mut req_body, "paused", paused_in);
-                        if !nzb {
+                        if !nzb && !mycelium {
                             insert_opt_str(&mut req_body, "save_path", save_path_in);
                             insert_flag(&mut req_body, "forced", forced_in);
                             insert_flag(&mut req_body, "auto_tmm", auto_tmm_in);
@@ -2325,7 +2375,14 @@ fn render_add_transfer_modal(
                                     let _ = paused_in.try_set(false);
                                     let _ = torrent_b64.try_set(None);
                                     let _ = torrent_filename.try_set(String::new());
-                                    app.toast("ok", "Transfer added");
+                                    app.toast(
+                                        "ok",
+                                        if stage_only {
+                                            "Saved locally. Transfer paused."
+                                        } else {
+                                            "Transfer added"
+                                        },
+                                    );
                                     app.trigger_refresh();
                                 }
                                 Err(e) => app.toast("danger", e.to_string()),
@@ -3645,6 +3702,15 @@ fn transfers_workspace(app: AppState) -> AnyView {
                     "No transfers are visible. The queue may be incomplete until all clients reconnect.", actions);
             }
             let hint = match (c.torrent, c.nzb) {
+                (true, true) if c.mycelium_only() => {
+                    "Upload a Mycelium .torrent or a Usenet .nzb file."
+                }
+                (true, false) if c.mycelium_only() && !c.mycelium_live => {
+                    "Mycelium is offline. Upload a Mycelium .torrent to save it for later."
+                }
+                (true, false) if c.mycelium_only() => {
+                    "Upload a private hybrid .torrent made for Mycelium."
+                }
                 (true, true) => {
                     "Paste a magnet link or upload a .torrent or .nzb file to start a download."
                 }
@@ -7919,12 +7985,35 @@ mod tests {
         let swarm_only = transfer_clients(&swarm, &[], (false, false, true), false, false);
         assert!(
             swarm_only.online
-                && swarm_only.torrent
+                && swarm_only.mycelium_only()
+                && swarm_only.mycelium_live
                 && !swarm_only.qbit
                 && !swarm_only.nzb
                 && !swarm_only.uncertain
         );
         assert!(transfer_clients(&Value::Null, &[], (true, false, false), false, false).uncertain);
+    }
+
+    #[test]
+    fn mycelium_staging_respects_locks_and_writable_external_clients() {
+        let route = json!({
+            "registered_backends":["monarr_swarm","qbittorrent","usenet"],
+            "clients":[{"backend":"monarr_swarm","api_version":"swarm-v1","reachable":false}]
+        });
+        let active = (true, true, true);
+        let fleet = [json!({"reachable":true,"read_only":true})];
+        let local = transfer_clients(&route, &fleet, active, false, false);
+        assert!(local.mycelium_only() && !local.mycelium_live && local.nzb);
+        let locked = transfer_clients(&route, &fleet, active, true, false);
+        assert!(!locked.torrent && !locked.nzb);
+        let writable = [json!({"reachable":true})];
+        let mixed = transfer_clients(&route, &writable, active, false, false);
+        assert!(mixed.torrent && !mixed.mycelium_only() && mixed.nzb);
+        let timeout = json!({
+            "registered_backends":["monarr_swarm"],
+            "clients":[{"backend":"monarr_swarm","api_version":null,"reachable":false}]
+        });
+        assert!(!transfer_clients(&timeout, &[], active, false, false).torrent);
     }
 
     #[test]

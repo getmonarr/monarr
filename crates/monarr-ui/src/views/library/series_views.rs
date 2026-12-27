@@ -160,6 +160,18 @@ pub(super) fn select_range(
     visible_ids[a.min(b)..=a.max(b)].to_vec()
 }
 
+pub(super) fn visible_selection(
+    rows: &[Value],
+    visible: &[usize],
+    selected: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    visible
+        .iter()
+        .filter_map(|&index| selected.get(s_field(&rows[index], &["id"])))
+        .cloned()
+        .collect()
+}
+
 fn availability_text(item: &Value, compact: bool) -> (String, i64) {
     if let Some((have, total)) = episode_counts(item) {
         let miss = (total - have).max(0);
@@ -305,6 +317,7 @@ pub(super) struct CatalogActions {
     pub items: RwSignal<Vec<Value>>,
     pub saving_mon: RwSignal<BTreeSet<String>>,
     pub selected: RwSignal<BTreeSet<String>>,
+    pub targets: Memo<BTreeSet<String>>,
     pub last_selected: RwSignal<Option<String>>,
     pub batch_busy: RwSignal<bool>,
     pub batch_message: RwSignal<String>,
@@ -792,22 +805,30 @@ pub(super) fn overview_list(
 }
 
 fn selected_summary(actions: CatalogActions, vis_count: Option<usize>) -> String {
-    let sel_count = actions.selected.with(BTreeSet::len);
-    let total_bytes = actions.selected.with(|sel| {
+    let sel_count = actions.targets.with(BTreeSet::len);
+    let hidden = actions
+        .selected
+        .with(BTreeSet::len)
+        .saturating_sub(sel_count);
+    let total_bytes = actions.targets.with(|sel| {
         actions.items.with(|all| {
             all.iter()
                 .filter(|it| sel.contains(s_field(it, &["id"])))
                 .fold(0u64, |acc, it| acc.saturating_add(quality::item_bytes(it)))
         })
     });
-    match (vis_count, total_bytes > 0) {
+    let mut summary = match (vis_count, total_bytes > 0) {
         (Some(v), true) => {
             crate::api::sbuf!(sel_count, " of ", v, " selected · ", fmt_bytes(total_bytes))
         }
         (Some(v), false) => crate::api::sbuf!(sel_count, " of ", v, " selected"),
         (None, true) => crate::api::sbuf!(sel_count, " selected · ", fmt_bytes(total_bytes)),
         (None, false) => crate::api::sbuf!(sel_count, " selected"),
+    };
+    if hidden > 0 {
+        summary.push_str(&crate::api::sbuf!(" · ", hidden, " hidden (excluded)"));
     }
+    summary
 }
 
 fn sort_th_btn(
@@ -1169,7 +1190,7 @@ fn bulk_patch(actions: CatalogActions, body: Value, label: &'static str, mon_onl
 
 #[inline(never)]
 fn run_bulk_action(actions: CatalogActions, action: BulkAction) {
-    let ids: Vec<String> = actions.selected.get_untracked().into_iter().collect();
+    let ids = actions.targets.get_untracked();
     if ids.is_empty() || actions.batch_busy.get_untracked() {
         return;
     }
@@ -1181,7 +1202,7 @@ fn run_bulk_action(actions: CatalogActions, action: BulkAction) {
     actions.items.with_untracked(|rows| {
         for r in rows {
             let id = s_field(r, &["id"]);
-            if !ids.iter().any(|x| x == id) {
+            if !ids.contains(id) {
                 continue;
             }
             seen.insert(id.to_string());
@@ -1352,7 +1373,10 @@ fn run_bulk_action(actions: CatalogActions, action: BulkAction) {
                 .app
                 .toast("warn", "Some items failed and remain selected.");
         }
-        actions.selected.set(errors.into_keys().collect());
+        // A filter or selection can change while the batch is in flight.
+        actions.selected.update(|sel| {
+            sel.retain(|id| !ids.contains(id) || errors.contains_key(id));
+        });
         actions.batch_busy.set(false);
     });
 }
@@ -1364,11 +1388,27 @@ pub(super) fn mass_tray(actions: CatalogActions, kind: &'static str) -> AnyView 
     let bucket_pick = sig_str("");
     let series_type_pick = sig_str("standard");
     let tag_pick = sig_str("");
-    let confirm_pass = sig_bool(false);
-
     show_if(
         move || actions.mass_edit.get() && !actions.selected.with(BTreeSet::is_empty),
         move || {
+            let count = actions.targets.with(BTreeSet::len);
+            let mut heading = vec![strong_t(selected_summary(actions, None))];
+            if actions.selected.with(BTreeSet::len) > count {
+                heading.push(bulk_btn(
+                    actions,
+                    "btn sm ghost",
+                    "Clear hidden",
+                    Box::new(move || {
+                        actions.selected.set(actions.targets.get_untracked());
+                        actions.last_selected.set(None);
+                    }),
+                ));
+            }
+            if count == 0 {
+                return el("tray mass-bar", heading);
+            }
+            // Any change to the visible selection rebuilds this confirmation.
+            let confirm_pass = sig_bool(false);
             let is_tv = kind == "tv";
             let mut controls = vec![
                 bulk_btn(
@@ -1442,7 +1482,7 @@ pub(super) fn mass_tray(actions: CatalogActions, kind: &'static str) -> AnyView 
                     ),
                     btn_dyn(
                         move || {
-                            if confirm_pass.get() && actions.selected.with(BTreeSet::len) > 1 {
+                            if confirm_pass.get() && count > 1 {
                                 "btn sm warning"
                             } else {
                                 "btn sm"
@@ -1450,7 +1490,7 @@ pub(super) fn mass_tray(actions: CatalogActions, kind: &'static str) -> AnyView 
                         },
                         move || actions.batch_busy.get(),
                         move || {
-                            if confirm_pass.get() && actions.selected.with(BTreeSet::len) > 1 {
+                            if confirm_pass.get() && count > 1 {
                                 "Confirm Season Pass"
                             } else {
                                 "Apply Season Pass"
@@ -1458,9 +1498,7 @@ pub(super) fn mass_tray(actions: CatalogActions, kind: &'static str) -> AnyView 
                             .into()
                         },
                         move || {
-                            if !confirm_pass.get_untracked()
-                                && actions.selected.with_untracked(BTreeSet::len) > 1
-                            {
+                            if !confirm_pass.get_untracked() && count > 1 {
                                 confirm_pass.set(true);
                             } else {
                                 confirm_pass.set(false);
@@ -1474,7 +1512,7 @@ pub(super) fn mass_tray(actions: CatalogActions, kind: &'static str) -> AnyView 
                         },
                     ),
                     show_if(
-                        move || confirm_pass.get() && actions.selected.with(BTreeSet::len) > 1,
+                        move || confirm_pass.get() && count > 1,
                         move || btn("btn sm ghost", "Cancel", move || confirm_pass.set(false)),
                     ),
                 ));
@@ -1524,7 +1562,7 @@ pub(super) fn mass_tray(actions: CatalogActions, kind: &'static str) -> AnyView 
             controls.push(if kind == "all" {
                 el_cls_dyn(
                     move || {
-                        let all_v = actions.selected.with(|ids| {
+                        let all_v = actions.targets.with(|ids| {
                             actions.items.with(|rows| {
                                 rows.iter()
                                     .filter(|it| {
@@ -1558,11 +1596,18 @@ pub(super) fn mass_tray(actions: CatalogActions, kind: &'static str) -> AnyView 
                 "btn sm danger",
                 "Delete Selected",
                 Box::new(move || {
-                    let ids: Vec<String> = actions.selected.get_untracked().into_iter().collect();
+                    let ids: Vec<String> = actions.targets.get_untracked().into_iter().collect();
+                    if ids.is_empty() || actions.batch_busy.get_untracked() {
+                        return;
+                    }
                     let cnt = ids.len();
                     actions.app.delete_target.set(Some(DeleteTarget {
                         ids,
-                        label: crate::api::fmt_suf(&cnt, " selected items"),
+                        label: if cnt == 1 {
+                            "1 selected title".into()
+                        } else {
+                            crate::api::fmt_suf(&cnt, " selected titles")
+                        },
                     }));
                 }),
             ));
@@ -1631,7 +1676,7 @@ pub(super) fn mass_tray(actions: CatalogActions, kind: &'static str) -> AnyView 
             };
             el3(
                 "tray mass-bar",
-                strong_t(selected_summary(actions, None)),
+                el("flex g-4 ai-c", heading),
                 el("flex wrap g-8 ai-c", controls),
                 more_panel,
             )
@@ -1642,6 +1687,20 @@ pub(super) fn mass_tray(actions: CatalogActions, kind: &'static str) -> AnyView 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mass_edit_only_targets_selected_titles_in_current_results() {
+        let rows: Vec<_> = (0..13).map(|i| json!({"id": i.to_string()})).collect();
+        let selected: BTreeSet<_> = (0..12).map(|i| i.to_string()).collect();
+        let all: Vec<_> = (0..rows.len()).collect();
+        assert_eq!(visible_selection(&rows, &all, &selected), selected);
+        assert_eq!(
+            visible_selection(&rows, &[12, 7], &selected),
+            BTreeSet::from(["7".to_string()])
+        );
+        assert!(visible_selection(&rows, &[12], &selected).is_empty());
+        assert!(visible_selection(&rows, &[], &selected).is_empty());
+    }
 
     #[test]
     fn series_metadata_and_range_selection_behave_accurately() {

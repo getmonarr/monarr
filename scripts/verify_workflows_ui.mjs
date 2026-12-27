@@ -601,6 +601,9 @@ await flush();
 assert.deepEqual(calls.find(c => c.method === 'POST').body, {tmdb_id: 81, mediaType: 'tv', reason: 'Existing reason'});
 button('Unblock').click();
 await flush();
+assert.equal(calls.some(c => c.method === 'DELETE'), false, 'first click only arms Unblock');
+button('Confirm Unblock').click();
+await flush();
 assert.equal(calls.find(c => c.method === 'DELETE').url, '/api/v1/requests/blocklist/81?mediaType=tv');
 mockHandlers['GET /api/v1/watchlist'] = [];
 button('Watchlist').click();
@@ -848,9 +851,10 @@ assert.ok(usenetDialog.findOne(e => e.id === 'monarr-workflow-title').textConten
 
 // (7c) Mutated boot with eager startup import is caught by the runtime spy harness.
 const mutatedBootSrc = bootSrc.replace(
-  /await primary;/,
+  /^[ \t]*await primary;/m,
   "$& await import('/assets/monarr-workflows.js?v=__WORKFLOWS_V__');",
 );
+assert.notEqual(mutatedBootSrc, bootSrc, 'startup injection point must exist');
 const mutatedBoot = await runBootHarness(mutatedBootSrc);
 assert.equal(mutatedBoot.importedUrls.length, 1, 'spy harness must detect eager startup import');
 assert.equal(mutatedBoot.importedUrls[0], '/assets/monarr-workflows.js?v=__WORKFLOWS_V__');

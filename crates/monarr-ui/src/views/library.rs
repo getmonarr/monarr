@@ -762,7 +762,8 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
         active_letter.set(String::new());
     };
 
-    let filtered = move |letter_filter: bool| -> Vec<Value> {
+    // The catalog and Mass Edit must use exactly the same set of matching rows.
+    let matching_rows = Memo::new(move |_| -> Vec<usize> {
         let q = search.get().trim().to_ascii_lowercase();
         let tag = tag_filter.get();
         let mf = mon_filter.get();
@@ -775,14 +776,11 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
         let copies = quality.copies.get();
         let here = progress.get();
         let summaries = quality.summaries.read();
-        let let_f = if letter_filter {
-            active_letter.get()
-        } else {
-            String::new()
-        };
+        let let_f = active_letter.get();
         items.with(|list| {
             list.iter()
-                .filter(|it| {
+                .enumerate()
+                .filter(|(_, it)| {
                     let title = s_field(it, &["title"]);
                     let id = s_field(it, &["id"]);
                     if !bf.is_empty() && s_field(it, &["bucket_id"]) != bf {
@@ -824,22 +822,22 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
                     if !let_f.is_empty() && !let_f.starts_with(catalog_initial(title)) {
                         return false;
                     }
-                    true
+                    quality::matches(it, summaries.get(id), &resolution, &copies)
                 })
-                .filter_map(|it| {
-                    let summary = summaries.get(s_field(it, &["id"]));
-                    if !quality::matches(it, summary, &resolution, &copies) {
-                        return None;
-                    }
-                    let mut item = it.clone();
-                    if let Some(summary) = summary {
-                        item["video_quality"] = summary.clone();
-                    }
-                    Some(item)
-                })
+                .map(|(index, _)| index)
                 .collect()
         })
-    };
+    });
+    let targets = Memo::new(move |_| {
+        if !mass_edit.get() || loading.get() || !error.with(String::is_empty) {
+            return BTreeSet::new();
+        }
+        selected.with(|sel| {
+            matching_rows.with(|visible| {
+                items.with(|rows| series_views::visible_selection(rows, visible, sel))
+            })
+        })
+    });
 
     let available_kinds = move || -> Vec<String> {
         items.with(|list| resolve_available_kinds(|id| app.is_module_compiled(id), list))
@@ -1045,6 +1043,7 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
         items,
         saving_mon,
         selected,
+        targets,
         last_selected,
         batch_busy,
         batch_message,
@@ -1297,7 +1296,21 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
                     ],
                 );
             }
-            let mut list = filtered(true);
+            let mut list = matching_rows.with(|visible| {
+                let summaries = quality.summaries.read();
+                items.with(|rows| {
+                    visible
+                        .iter()
+                        .map(|&index| {
+                            let mut item = rows[index].clone();
+                            if let Some(summary) = summaries.get(s_field(&item, &["id"])) {
+                                item["video_quality"] = summary.clone();
+                            }
+                            item
+                        })
+                        .collect::<Vec<_>>()
+                })
+            });
             let sort = quality.sort.get();
             quality::sort_items(&mut list, &sort);
             let clear = move || btn("btn", "Clear filters", clear_filters);
@@ -1418,7 +1431,10 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
             }
         });
 
-        let mass_bar = series_views::mass_tray(actions_ctx, kind);
+        let mass_bar = show_if(
+            move || !loading.get() && error.with(String::is_empty),
+            move || series_views::mass_tray(actions_ctx, kind),
+        );
 
         vec![catalog_body, mass_bar].into_any()
     });

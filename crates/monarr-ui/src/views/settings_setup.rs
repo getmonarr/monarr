@@ -728,12 +728,9 @@ impl DownloadClientsSummary {
             + usize::from(self.swarm_active)
     }
 
-    fn ready(&self, has_qbit_snaps: bool) -> bool {
+    fn reachable(&self) -> bool {
+        // Setup only receives live connection results for qBittorrent.
         self.qbit_reachable > 0
-            || self.transmission_configured > 0
-            || self.usenet_servers > 0
-            || self.swarm_active
-            || (!has_qbit_snaps && self.qbit_configured > 0)
     }
 }
 
@@ -778,15 +775,16 @@ fn summarize_download_clients(
     }
 }
 
-fn compute_readiness_counts(core_flags: [bool; 5], opt_flags: [bool; 4]) -> (i64, i64, i64, i64) {
-    let core_done = core_flags.into_iter().filter(|ok| *ok).count() as i64;
-    let opt_done = opt_flags.into_iter().filter(|ok| *ok).count() as i64;
-    (
-        core_done,
-        core_flags.len() as i64,
-        opt_done,
-        opt_flags.len() as i64,
-    )
+fn setup_next_step(steps: [bool; 5], has_client: bool) -> &'static str {
+    match steps {
+        [false, ..] => "Next, open the vault to add or check your credentials.",
+        [_, false, ..] => "Next, choose folders for your library and downloads.",
+        [_, _, false, ..] if has_client => "Next, check your download connection in Transfers.",
+        [_, _, false, ..] => "Next, add a download client below.",
+        [_, _, _, false, _] => "Next, enable a search source in Indexers.",
+        [_, _, _, _, false] => "Next, add your TMDB key in the vault for titles and artwork.",
+        _ => "Try searching for a title and review the results before downloading.",
+    }
 }
 
 fn render_readiness_section(
@@ -794,6 +792,7 @@ fn render_readiness_section(
     ob: Value,
     cfg: &Value,
     qbit_snaps: &[Value],
+    optional_open: RwSignal<bool>,
 ) -> AnyView {
     let safety = ob.get("safety").cloned().unwrap_or(Value::Null);
     let vault = ob.get("vault").cloned().unwrap_or(Value::Null);
@@ -807,7 +806,17 @@ fn render_readiness_section(
 
     let cfg_ready = cfg.is_object();
     let roots = summarize_root_folders(cfg);
-    let clients = summarize_download_clients(cfg, qbit_snaps, app.module_active("swarm"));
+    let qbit_active = app.module_active("bt-external");
+    let fleet_error = qbit_active && app.qbit_fleet_error.get().is_some();
+    let clients = summarize_download_clients(
+        cfg,
+        if qbit_active && !fleet_error {
+            qbit_snaps
+        } else {
+            &[]
+        },
+        app.module_active("swarm"),
+    );
 
     let lock_mut = b_field(&safety, &["lock_runtime_mutations"]);
     let guardian_dry = b_field(&safety, &["guardian_dry_run"]);
@@ -831,8 +840,11 @@ fn render_readiness_section(
         .filter(|s| s_field(s, &["status"]) == "attention")
         .collect();
 
-    let idx_ready = b_field(&indexers, &["ready"]);
-    let idx_native = i_field(&indexers, &["native_count"]);
+    let idx_enabled = arr_field(&indexers, &["items"])
+        .iter()
+        .filter(|item| b_field(item, &["enabled"]))
+        .count();
+    let idx_ready = idx_enabled > 0;
     let idx_total = i_field(&indexers, &["total_count"]);
     let btn_native = b_field(&indexers, &["btn_native"]);
     let ptp_native = b_field(&indexers, &["ptp_native"]);
@@ -873,43 +885,24 @@ fn render_readiness_section(
 
     let vault_ok = configured > 0 && attention.is_empty();
     let roots_ok = roots.ready();
-    let clients_ok = clients.ready(!qbit_snaps.is_empty());
-    let (core_done, core_total, opt_done, opt_total) = compute_readiness_counts(
-        [vault_ok, roots_ok, clients_ok, idx_ready, meta_ready],
-        [
-            plex_conn,
-            email_ready,
-            irc_conn || bridge_ready || irc_mod,
-            ai_ready,
-        ],
-    );
-    let core_pct = pct_of(core_done, core_total);
-    let core_ok = core_done >= core_total && core_total > 0;
-    let opt_pct = pct_of(opt_done, opt_total);
-
-    let meters = crate::components::dom::el2(
-        "two-col",
-        readiness_meter_tile(ReadinessMeter {
-            title: "Core Stack Readiness",
-            badge_tone: if core_ok { "ok" } else { "warn" },
-            badge_lbl: crate::api::sbuf!(core_done, " / ", core_total, " ready"),
-            pct: core_pct,
-            bar_tone: if core_ok { "ok" } else { "accent" },
-            now: core_done,
-            max: core_total,
-            hint: "Vault, Storage & Media Roots, Download Clients, Indexers & Metadata",
-        }),
-        readiness_meter_tile(ReadinessMeter {
-            title: "Optional Capabilities",
-            badge_tone: if opt_done == opt_total { "ok" } else { "info" },
-            badge_lbl: crate::api::sbuf!(opt_done, " / ", opt_total, " active"),
-            pct: opt_pct,
-            bar_tone: if opt_done == opt_total { "ok" } else { "info" },
-            now: opt_done,
-            max: opt_total,
-            hint: "Plex Media Server, Email & Alerts, IRC Racer & AI Assistant",
-        }),
-    );
+    let clients_ok = clients.reachable();
+    let steps = [vault_ok, roots_ok, clients_ok, idx_ready, meta_ready];
+    let done = steps.iter().filter(|ok| **ok).count() as i64;
+    let total = steps.len() as i64;
+    let meter = readiness_meter_tile(ReadinessMeter {
+        title: "Setup progress",
+        badge_tone: if done == total { "ok" } else { "info" },
+        badge_lbl: crate::api::sbuf!(done, " of ", total, " steps complete"),
+        pct: pct_of(done, total),
+        bar_tone: if done == total { "ok" } else { "accent" },
+        now: done,
+        max: total,
+        hint: if !cfg_ready {
+            "Waiting for folder and download settings."
+        } else {
+            setup_next_step(steps, clients.total_configured() > 0 || fleet_error)
+        },
+    });
 
     let blocked_view = if blocked_chans.is_empty() {
         crate::components::dom::div_s("field-hint", "Blocked Outbound Channels: 0")
@@ -940,16 +933,16 @@ fn render_readiness_section(
             crate::components::dom::el2(
                 "flex",
                 d::icon(IconKind::Shield, 15),
-                crate::components::dom::strong_cls_s("fs-13", "Safety Posture"),
+                crate::components::dom::strong_cls_s("fs-13", "Safety settings"),
             ),
             crate::components::dom::el4(
                 "flex wrap",
                 d::badge_icon(
                     if lock_mut { "warn" } else { "ok" },
                     if lock_mut {
-                        "Runtime Mutations Locked"
+                        "Runtime changes locked"
                     } else {
-                        "Runtime Mutations Unlocked"
+                        "Runtime changes allowed"
                     }
                     .to_string(),
                     if lock_mut {
@@ -972,7 +965,11 @@ fn render_readiness_section(
                     } else if qbit_cats.is_empty() {
                         "qBit Live".to_string()
                     } else {
-                        crate::api::fmt_wrap("qBit Scoped (", &(qbit_cats.len()), " cats)")
+                        crate::api::fmt_wrap(
+                            "qBit writes limited to ",
+                            &(qbit_cats.len()),
+                            " categories",
+                        )
                     },
                 ),
                 bool_badge(
@@ -984,7 +981,17 @@ fn render_readiness_section(
                 ),
             ),
         ),
-        blocked_view,
+        d::el2(
+            "flex wrap",
+            blocked_view,
+            bool_badge(
+                dkim_req,
+                "ok",
+                "warn",
+                "DKIM/SPF Enforced",
+                "DKIM/SPF Relaxed",
+            ),
+        ),
     );
 
     // An unused integration is not an incomplete setup step.
@@ -1009,7 +1016,7 @@ fn render_readiness_section(
         })
         .collect();
     let vault_tile = readiness_tile(
-        "Secrets Vault",
+        "1. Credentials",
         vault_badge,
         vec![
             d::div_t(
@@ -1051,7 +1058,7 @@ fn render_readiness_section(
         )
     }));
     let roots_tile = readiness_tile(
-        "Storage & Media Roots",
+        "2. Folders",
         d::status_badge(
             if roots_ok {
                 "ok"
@@ -1070,19 +1077,18 @@ fn render_readiness_section(
             } else if !cfg_ready {
                 "Loading".to_string()
             } else {
-                "Needs Roots".to_string()
+                "Choose folders".to_string()
             },
         ),
         vec![
             d::div_t(
                 "field-hint",
                 if !cfg_ready {
-                    "Loading storage.media_roots & storage.download_roots...".to_string()
+                    "Loading folders…".to_string()
                 } else if roots_ok {
                     crate::api::fmt_pre("Import mode: ", &(roots.import_mode))
                 } else {
-                    "Configure storage.media_roots & storage.download_roots in monarr.toml."
-                        .to_string()
+                    "Set media_roots and download_roots under [storage] in monarr.toml.".to_string()
                 },
             ),
             d::el("flex wrap", root_preview),
@@ -1095,61 +1101,68 @@ fn render_readiness_section(
         ),
     );
 
-    let total_dl = clients.total_configured();
+    let (tone, status, hint) = if clients_ok {
+        (
+            "ok",
+            "Reachable",
+            "qBittorrent responded to the last check.",
+        )
+    } else if fleet_error {
+        (
+            "warn",
+            "Check failed",
+            "Refresh qBittorrent below to try again.",
+        )
+    } else if !cfg_ready {
+        ("info", "Loading", "Checking download settings…")
+    } else if qbit_active
+        && qbit_snaps
+            .iter()
+            .any(|s| s.get("reachable").and_then(Value::as_bool) == Some(false))
+    {
+        (
+            "warn",
+            "Check connection",
+            "qBittorrent did not respond. Review its settings below.",
+        )
+    } else if clients.total_configured() > 0 {
+        (
+            "info",
+            "Unverified",
+            "Only qBittorrent can be checked here. Review other connections in Transfers.",
+        )
+    } else {
+        (
+            "warn",
+            "Not set up",
+            "Add qBittorrent below or configure another download client.",
+        )
+    };
+    let mut client_info = Vec::new();
+    if clients.qbit_configured > 0 {
+        client_info.push(format!(
+            "qBittorrent · {} configured",
+            clients.qbit_configured
+        ));
+    }
+    if clients.transmission_configured > 0 {
+        client_info.push(format!(
+            "Transmission · {} configured",
+            clients.transmission_configured
+        ));
+    }
+    if clients.usenet_servers > 0 {
+        client_info.push(format!("Usenet · {} configured", clients.usenet_servers));
+    }
+    if clients.swarm_active {
+        client_info.push("Mycelium enabled".to_owned());
+    }
     let clients_tile = readiness_tile(
-        "Download Clients",
-        d::status_badge(
-            if clients_ok {
-                "ok"
-            } else if !cfg_ready && total_dl == 0 {
-                "info"
-            } else {
-                "warn"
-            },
-            if clients_ok {
-                crate::api::fmt_wrap("", &(total_dl), " configured")
-            } else if !cfg_ready && total_dl == 0 {
-                "Loading".to_string()
-            } else if total_dl > 0 {
-                "Unreachable".to_string()
-            } else {
-                "None Configured".to_string()
-            },
-        ),
+        "3. Download client",
+        d::status_badge(tone, status.into()),
         vec![
-            {
-                let mut badges = vec![
-                    d::span_t(
-                        "badge mono",
-                        crate::api::sbuf!(
-                            "qBit: ",
-                            clients.qbit_reachable,
-                            "/",
-                            clients.qbit_configured
-                        ),
-                    ),
-                    d::span_t(
-                        "badge mono",
-                        crate::api::fmt_pre("Usenet: ", &(clients.usenet_servers)),
-                    ),
-                    d::span_t(
-                        "badge mono",
-                        crate::api::fmt_pre("Transmission: ", &(clients.transmission_configured)),
-                    ),
-                ];
-                if clients.swarm_active {
-                    badges.push(d::status_badge("ok", "Mycelium: Active".to_string()));
-                }
-                d::el("flex wrap", badges)
-            },
-            d::div_t(
-                "field-hint",
-                if total_dl == 0 && cfg_ready {
-                    "Add a qBittorrent instance below or configure Usenet/Transmission.".to_string()
-                } else {
-                    "BitTorrent & Usenet acquisition transports".to_string()
-                },
-            ),
+            d::div_t("field-hint", client_info.join(" / ")),
+            d::div_t("field-hint", hint.into()),
         ],
         nav_footer(
             "btn xs",
@@ -1159,11 +1172,24 @@ fn render_readiness_section(
         ),
     );
 
-    let mut idx_body = vec![crate::components::dom::el2(
-        "flex wrap",
-        bool_badge(btn_native, "ok", "info", "BTN Native", "BTN Native: Off"),
-        bool_badge(ptp_native, "ok", "info", "PTP Native", "PTP Native: Off"),
+    let mut idx_body = vec![d::div_t(
+        "field-hint",
+        if idx_total == 0 {
+            "Add a source to search for releases.".into()
+        } else {
+            format!("{idx_enabled} of {idx_total} sources enabled")
+        },
     )];
+    if btn_native || ptp_native {
+        let mut badges = Vec::new();
+        if btn_native {
+            badges.push(d::badge_s("info", "BTN"));
+        }
+        if ptp_native {
+            badges.push(d::badge_s("info", "PTP"));
+        }
+        idx_body.push(d::el("flex wrap", badges));
+    }
     if dup_prowlarr {
         idx_body.push(crate::components::dom::el1(
             "banner warn p-7-10 fs-12",
@@ -1174,15 +1200,8 @@ fn render_readiness_section(
         ));
     }
     let idx_tile = readiness_tile(
-        "Indexers",
-        d::status_badge(
-            if idx_ready { "ok" } else { "warn" },
-            if idx_ready {
-                crate::api::sbuf!(idx_native, " native · ", idx_total, " total")
-            } else {
-                "None Ready".to_string()
-            },
-        ),
+        "4. Indexers",
+        bool_badge(idx_ready, "info", "warn", "Enabled", "None enabled"),
         idx_body,
         nav_footer(
             "btn xs",
@@ -1216,8 +1235,14 @@ fn render_readiness_section(
     })
     .collect();
     let meta_tile = readiness_tile(
-        "Metadata & Artwork",
-        bool_badge(meta_ready, "ok", "warn", "TMDB Ready", "TMDB Missing"),
+        "5. Titles and artwork",
+        bool_badge(
+            meta_ready,
+            "info",
+            "warn",
+            "TMDB key saved",
+            "TMDB key missing",
+        ),
         vec![
             d::el("stack g-6", meta_bars),
             d::div_t(
@@ -1239,12 +1264,18 @@ fn render_readiness_section(
         crate::components::dom::el2(
             "row mt-a",
             d::span_t("badge", crate::api::fmt_pre("Sidecar: ", &(sidecar_lbl))),
-            nav_btn(
-                "btn xs",
-                "Open Library",
-                app,
-                Route::Library(LibraryTab::All),
-            ),
+            if meta_ready {
+                nav_btn(
+                    "btn xs",
+                    "Open Library",
+                    app,
+                    Route::Library(LibraryTab::All),
+                )
+            } else {
+                d::btn("btn xs", "Add TMDB key", move || {
+                    crate::views::settings::open_vault(app, "media.tmdb_api_key")
+                })
+            },
         ),
     );
 
@@ -1283,13 +1314,7 @@ fn render_readiness_section(
         nav_footer("btn xs", "Configure", app, Route::Ops(OpsTab::Plex)),
     );
 
-    let mut email_badges = vec![bool_badge(
-        dkim_req,
-        "ok",
-        "warn",
-        "DKIM/SPF Enforced",
-        "DKIM/SPF Relaxed",
-    )];
+    let mut email_badges = Vec::new();
     if !email_mode.is_empty() {
         email_badges.push(d::span_t("badge mono", email_mode));
     }
@@ -1322,9 +1347,9 @@ fn render_readiness_section(
                 "info"
             },
             if irc_conn && bridge_ready {
-                "Ready"
+                "Connected"
             } else if irc_mod {
-                "Module Active"
+                "Enabled"
             } else {
                 "Optional"
             }
@@ -1334,7 +1359,13 @@ fn render_readiness_section(
             "flex wrap",
             bool_badge(irc_mod, "ok", "info", "Module On", "Module Off"),
             bool_badge(irc_conn, "ok", "info", "IRC Connected", "IRC Offline"),
-            bool_badge(bridge_ready, "ok", "info", "Bridge Ready", "Bridge Off"),
+            bool_badge(
+                bridge_ready,
+                "ok",
+                "info",
+                "Bridge configured",
+                "Bridge off",
+            ),
         )],
         nav_footer("btn xs", "Open Racer", app, Route::Ops(OpsTab::Automation)),
     );
@@ -1345,7 +1376,8 @@ fn render_readiness_section(
         "No sidecar URL configured",
         "field-hint mono trunc sensitive-text",
     )];
-    if !ai_ready && !ai_err.is_empty() {
+    let ai_failed = !ai_ready && !ai_err.is_empty();
+    if ai_failed {
         let t = ai_err.clone();
         ai_body.push(crate::views::ops::div_safe_title(
             app,
@@ -1358,29 +1390,70 @@ fn render_readiness_section(
         "AI Assistant",
         bool_badge(ai_ready, "ok", "info", "Online", "Offline"),
         ai_body,
-        nav_footer("btn xs", "Configure", app, Route::Ops(OpsTab::Plex)),
+        nav_footer(
+            "btn xs",
+            "Assistant settings",
+            app,
+            Route::Settings(SettingsTab::System),
+        ),
     );
 
-    crate::components::dom::el4(
+    let mut optional_issues = Vec::new();
+    if plex_cfg && !plex_conn {
+        optional_issues.push("Plex offline");
+    }
+    if irc_mod && !irc_conn {
+        optional_issues.push("IRC disconnected");
+    }
+    if ai_failed {
+        optional_issues.push("Assistant offline");
+    }
+    let optional = vec![plex_tile, email_tile, irc_tile, ai_tile];
+    let summary = format!(
+        "Optional integrations ({}) · Plex, email, IRC and assistant",
+        optional.len()
+    );
+    let issues = if optional_issues.is_empty() {
+        d::empty()
+    } else {
+        d::span_t(
+            "field-hint fg-warn",
+            format!(" · {}", optional_issues.join(" · ")),
+        )
+    };
+    let integrations = view! {
+        <details class="debug-raw" prop:open=move || optional_open.get()>
+            <summary on:click=move |ev| {
+                ev.prevent_default();
+                optional_open.update(|open| *open = !*open);
+            }>{summary}{issues}</summary>
+            {d::el("auto-grid mt-10", optional)}
+        </details>
+    }
+    .into_any();
+
+    d::el(
         "stack",
-        meters,
-        safety_box,
-        d::el(
-            "auto-grid",
-            vec![
-                vault_tile,
-                roots_tile,
-                clients_tile,
-                idx_tile,
-                meta_tile,
-                plex_tile,
-                email_tile,
-                irc_tile,
-                ai_tile,
-            ],
-        ),
-        d::raw_json(ob, "Inspect raw onboarding JSON"),
+        vec![
+            meter,
+            safety_box,
+            d::el(
+                "auto-grid",
+                vec![vault_tile, roots_tile, clients_tile, idx_tile, meta_tile],
+            ),
+            integrations,
+            d::raw_json(ob, "Inspect raw onboarding JSON"),
+        ],
     )
+}
+
+fn import_incomplete(out: &Value) -> bool {
+    ["indexers_sync", "library_discover"].iter().any(|key| {
+        let part = &out[*key];
+        part.is_null()
+            || part.get("available").and_then(Value::as_bool) == Some(false)
+            || !s_field(part, &["error"]).is_empty()
+    })
 }
 
 fn render_port_summary(out: Value) -> AnyView {
@@ -1389,21 +1462,21 @@ fn render_port_summary(out: Value) -> AnyView {
     let cfg = ptr_i64_or(&out, "/discovery/configured_count", "configured_count");
     let toggled = str_list(&out, "modules_toggled");
     let skip_reason = s_field(&out, &["module_toggle_skipped_reason"]).to_string();
-    let idx_err = ptr_str(&out, "/indexers_sync/error");
-    let lib_err = ptr_str(&out, "/library_discover/error");
+    let idx_err = s_field(&out["indexers_sync"], &["error", "reason"]);
+    let lib_err = s_field(&out["library_discover"], &["error", "reason"]);
 
     let mut kids = vec![crate::components::dom::el2(
         "row",
-        crate::components::dom::strong_s("Last Shadow Port Summary"),
+        crate::components::dom::strong_s("Last import"),
         crate::components::dom::el2(
             "flex wrap",
-            bool_badge(
-                dry_run,
-                "info",
-                "ok",
-                "Dry-Run Preview",
-                "Read-Only Mirror Complete",
-            ),
+            if dry_run {
+                d::status_badge("info", "Preview".into())
+            } else if import_incomplete(&out) {
+                d::status_badge("warn", "Import incomplete".into())
+            } else {
+                d::status_badge("ok", "Import finished".into())
+            },
             d::span_t(
                 "badge mono",
                 crate::api::sbuf!(det, " detected · ", cfg, " configured"),
@@ -1437,7 +1510,7 @@ fn render_port_summary(out: Value) -> AnyView {
             crate::api::fmt_pre("Library scan note: ", &(lib_err)),
         ));
     }
-    kids.push(d::raw_json(out, "Inspect raw shadow port JSON"));
+    kids.push(d::raw_json(out, "Show technical import details"));
     d::el("subbox stack", kids)
 }
 
@@ -1733,9 +1806,12 @@ fn open_qbit_prefs(app: AppState, id: String) {
 }
 
 #[inline(never)]
-fn render_qbit_fleet_card(app: AppState, live_cfg: RwSignal<Value>) -> AnyView {
+fn render_qbit_fleet_card(
+    app: AppState,
+    live_cfg: RwSignal<Value>,
+    cfg_err: RwSignal<Option<String>>,
+) -> AnyView {
     let cfg_loaded = d::sig_bool(false);
-    let cfg_err = d::sig_opt_str();
     let cfg_seq = crate::components::dom::sig_u64(0);
     let form_open = d::sig_bool(false);
     let editing_orig_id = d::sig_opt_str();
@@ -1883,7 +1959,7 @@ fn render_qbit_fleet_card(app: AppState, live_cfg: RwSignal<Value>) -> AnyView {
             crate::api::fmt_wrap("/api/v1/qbit/instances/", &(enc), "/verify-paths"),
             Some(json!({})),
             Some(busy),
-            "Path/EXDEV verify failed",
+            "Could not verify download folders",
             Box::new(move |v| {
                 if diag_seq.try_get_untracked() == Some(seq) {
                     let _ = verify_out.try_set(v);
@@ -1896,13 +1972,13 @@ fn render_qbit_fleet_card(app: AppState, live_cfg: RwSignal<Value>) -> AnyView {
         "card",
         vec![
             d::card_head(
-                "qBittorrent Fleet & Path Diagnostics",
-                "Manage qBittorrent 4.x/5.x instances, write-only Vault passwords, remote-to-local path mappings & live hardlink/EXDEV verification",
+                "qBittorrent connections",
+                "Connect qBittorrent 4 or 5. Check that Monarr can reach it and link downloads into your library.",
                 vec![
                     d::btn_dyn(
                         || "btn sm primary",
                         move || !cfg_loaded.get() || busy.get(),
-                        || "Add qBit Instance".to_string(),
+                        || "Connect qBittorrent".to_string(),
                         move || {
                             if !cfg_loaded.get_untracked() {
                                 return;
@@ -1964,7 +2040,7 @@ fn render_qbit_fleet_card(app: AppState, live_cfg: RwSignal<Value>) -> AnyView {
                     }
                     return d::empty_state(
                         "No qBittorrent instances configured",
-                        "Click 'Add qBit Instance' above to connect qBittorrent 4.x or 5.x with Vault credentials and path mappings.",
+                        "Click 'Connect qBittorrent' above to connect qBittorrent 4.x or 5.x with Vault credentials and path mappings.",
                     );
                 }
                 let mut cards: Vec<AnyView> = Vec::with_capacity(snaps.len() + 1);
@@ -2016,8 +2092,8 @@ fn render_qbit_fleet_card(app: AppState, live_cfg: RwSignal<Value>) -> AnyView {
                         let id_ed = id.clone();
                         let id_pref = id.clone();
                         let id_del = id.clone();
-                        let id_lbl_diag = format!("Health and EXDEV for {title}");
-                        let id_lbl_pref = format!("VPN and prefs for {title}");
+                        let id_lbl_diag = format!("Check connection and folders for {title}");
+                        let id_lbl_pref = format!("VPN and settings for {title}");
                         let id_lbl_ed = format!("Edit {title}");
                         let id_lbl_del = format!("Remove {title}");
                         let title_del = title.clone();
@@ -2031,14 +2107,14 @@ fn render_qbit_fleet_card(app: AppState, live_cfg: RwSignal<Value>) -> AnyView {
                                                     crate::api::sbuf!(url, " · ", t_cnt, " torrent(s) · ", m_cnt, " path map(s)"),
                                                 )), crate::components::dom::el4("flex wrap g-4", d::btn_aria_boxed(
                                                     "btn xs primary",
-                                                    "Health & EXDEV".to_string(),
+                                                    "Check connection and folders".to_string(),
                                                     id_lbl_diag,
                                                     String::new(),
                                                     busy.get_untracked(),
                                                     Box::new(move || run_full_diag(id_diag.clone())),
                                                 ), d::btn_aria_boxed(
                                                     "btn xs",
-                                                    "VPN & Prefs".to_string(),
+                                                    "VPN and settings".to_string(),
                                                     id_lbl_pref,
                                                     String::new(),
                                                     false,
@@ -2379,7 +2455,7 @@ fn render_qbit_fleet_card(app: AppState, live_cfg: RwSignal<Value>) -> AnyView {
                                 crate::api::fmt_pre(" · ", &(id_edit))
                             }))), crate::components::dom::el3("flex wrap g-4", d::btn("btn xs", "Edit Path Mappings", move || {
                                     open_edit_for(id_edit.clone());
-                                }), d::btn("btn xs", "Open VPN & Prefs", move || {
+                                }), d::btn("btn xs", "Open VPN and settings", move || {
                                     open_qbit_prefs(app, id_prefs.clone());
                                 }), d::btn("btn xs ghost", "Dismiss", move || {
                                     diag_err.set(None);
@@ -2400,6 +2476,8 @@ fn render_qbit_fleet_card(app: AppState, live_cfg: RwSignal<Value>) -> AnyView {
 pub fn setup_workspace() -> AnyView {
     let app = expect_context::<AppState>();
     let live_cfg = d::sig_null();
+    let cfg_err = d::sig_opt_str();
+    let optional_open = d::sig_bool(false);
     let onboarding = d::sig_null();
     let onboarding_err = d::sig_opt_str();
     let eco = d::sig_null();
@@ -2475,110 +2553,154 @@ pub fn setup_workspace() -> AnyView {
         );
     });
 
-    let onboarding_card = crate::components::dom::el2("card", d::card_head(
-                "Stack Onboarding & Readiness",
-                "Actionable readiness across Vault, Storage Roots, Download Clients, Indexers, Metadata & Optional Integrations",
-                vec![d::btn_icon(
-                    "btn sm",
-                    IconKind::Refresh,
-                    14,
-                    "Refresh",
-                    Box::new(move || app.trigger_refresh()),
-                )],
-            ), d::dyn_v_boxed(Box::new(move || {
-                let ob = onboarding.get();
-                let cfg = live_cfg.get();
-                let qbit_snaps = app.qbit_instances.get();
-                if ob.is_null() {
-                    if let Some(err) = onboarding_err.get() {
-                        return crate::components::dom::el2("banner warn", d::span_t("", crate::api::fmt_pre("Could not load onboarding status: ", &(err))), d::btn_boxed(
-                                    "btn xs",
-                                    "Retry".to_string(),
-                                    false,
-                                    Box::new(move || app.trigger_refresh()),
-                                ));
-                    }
-                    return crate::components::dom::el2("stack", crate::components::dom::el0("skeleton w-60p"), crate::components::dom::el0("skeleton w-full h-72"));
-                }
-                render_readiness_section(app, ob, &cfg, &qbit_snaps)
-            })));
+    let onboarding_card = d::el2(
+        "card",
+        d::card_head(
+            "Set up Monarr",
+            "Start with these five steps. Optional integrations can wait.",
+            vec![d::btn_icon(
+                "btn sm",
+                IconKind::Refresh,
+                14,
+                "Refresh",
+                Box::new(move || app.trigger_refresh()),
+            )],
+        ),
+        d::dyn_v_boxed(Box::new(move || {
+            let ob = onboarding.get();
+            let mut content = Vec::new();
+            if let Some(err) = onboarding_err.get() {
+                let prefix = if ob.is_null() {
+                    "Could not load setup. "
+                } else {
+                    "Refresh failed. Showing the last setup and safety checks. "
+                };
+                content.push(d::el_role(
+                    "banner warn",
+                    "alert",
+                    String::new(),
+                    false,
+                    vec![
+                        d::span_t("sensitive-text", crate::api::fmt_pre(prefix, &err)),
+                        d::btn("btn xs", "Retry", move || app.trigger_refresh()),
+                    ],
+                ));
+            }
+            if cfg_err.get().is_some() {
+                content.push(warn_banner_pre(
+                    "Folder and client settings unavailable. ",
+                    "Refresh to try again.",
+                ));
+            }
+            if !ob.is_null() {
+                content.push(render_readiness_section(
+                    app,
+                    ob,
+                    &live_cfg.get(),
+                    &app.qbit_instances.get(),
+                    optional_open,
+                ));
+            } else if content.is_empty() {
+                return d::el2(
+                    "stack",
+                    d::el0("skeleton w-60p"),
+                    d::el0("skeleton w-full h-72"),
+                );
+            }
+            d::el("stack", content)
+        })),
+    );
 
-    let modules_card = crate::components::dom::el2("card", d::card_head(
-                "Runtime Modules Matrix",
-                "6 backend capability archetypes · compiled, enabled, healthy, qualified & restart status",
-                vec![
-                    d::dyn_v_boxed(Box::new(move || {
-                        let (run, comp, unhealthy, not_comp) = app.module_counts();
-                        if comp + not_comp == 0 && app.modules.with(|m| m.is_empty()) {
-                            return d::status_badge("muted", "Loading…".into());
-                        }
-                        d::status_badge(
-                            if unhealthy > 0 { "warn" } else { "ok" },
-                            crate::api::sbuf!(
-                                run,
-                                " running / ",
-                                comp,
-                                " compiled / ",
-                                comp + not_comp,
-                                " total"
-                            ),
-                        )
-                    })),
-                    d::input_sig(
-                        "search",
-                        "input-sm mw-210",
-                        "Search name, alias, archetype, parity...",
-                        mod_search,
-                    ),
-                ],
-            ), d::dyn_v_boxed(Box::new(move || {
-                let eco_val = eco.get();
-                let live_mods = app.modules.get();
-                let q = mod_search.get();
-                let groups = build_ecosystem_groups(&eco_val, &live_mods, &q);
-                let total_groups = groups.len();
-                let mut domain_sections: Vec<AnyView> = Vec::new();
-                if let Some(err) = eco_err.get() {
-                    domain_sections.push(warn_banner_pre(
-                        "Ecosystem metadata unavailable (using module list): ",
-                        &err,
-                    ));
+    let modules_card = crate::components::dom::el2(
+        "card",
+        d::card_head(
+            "Manage modules",
+            "Turn features on or off and see which changes need a restart.",
+            vec![
+                d::dyn_v_boxed(Box::new(move || {
+                    let (run, comp, unhealthy, not_comp) = app.module_counts();
+                    if comp + not_comp == 0 && app.modules.with(|m| m.is_empty()) {
+                        return d::status_badge("muted", "Loading…".into());
+                    }
+                    d::status_badge(
+                        if unhealthy > 0 { "warn" } else { "ok" },
+                        crate::api::sbuf!(
+                            run,
+                            " running / ",
+                            comp,
+                            " compiled / ",
+                            comp + not_comp,
+                            " total"
+                        ),
+                    )
+                })),
+                d::input_sig(
+                    "search",
+                    "input-sm mw-210",
+                    "Find a feature or app",
+                    mod_search,
+                ),
+            ],
+        ),
+        d::dyn_v_boxed(Box::new(move || {
+            let eco_val = eco.get();
+            let live_mods = app.modules.get();
+            let q = mod_search.get();
+            let groups = build_ecosystem_groups(&eco_val, &live_mods, &q);
+            let total_groups = groups.len();
+            let mut domain_sections: Vec<AnyView> = Vec::new();
+            if let Some(err) = eco_err.get() {
+                domain_sections.push(warn_banner_pre(
+                    "Ecosystem metadata unavailable (using module list): ",
+                    &err,
+                ));
+            }
+            let mut uncompiled_mods: Vec<Value> = Vec::new();
+            for grp in groups {
+                let mut compiled_in_grp = Vec::new();
+                for (m, st) in grp.modules {
+                    if st == ModuleStatus::NotCompiled {
+                        uncompiled_mods.push(m);
+                    } else {
+                        compiled_in_grp.push((m, st));
+                    }
                 }
-                let mut uncompiled_mods: Vec<Value> = Vec::new();
-                for grp in groups {
-                    let mut compiled_in_grp = Vec::new();
-                    for (m, st) in grp.modules {
-                        if st == ModuleStatus::NotCompiled {
-                            uncompiled_mods.push(m);
+                if compiled_in_grp.is_empty() {
+                    continue;
+                }
+                let shown = compiled_in_grp.len();
+                let header = crate::components::dom::el2(
+                    "row",
+                    crate::components::dom::el2(
+                        "stack g-2",
+                        d::span_t("field-label caps", grp.title),
+                        if !grp.description.is_empty() {
+                            d::div_t("field-hint", grp.description)
                         } else {
-                            compiled_in_grp.push((m, st));
-                        }
-                    }
-                    if compiled_in_grp.is_empty() {
-                        continue;
-                    }
-                    let shown = compiled_in_grp.len();
-                    let header = crate::components::dom::el2("row", crate::components::dom::el2("stack g-2", d::span_t("field-label caps", grp.title), if !grp.description.is_empty() {
-                                        d::div_t("field-hint", grp.description)
-                                    } else {
-                                        d::empty()
-                                    }), d::span_t(
-                                "badge mono",
-                                crate::api::sbuf!(shown, " / ", grp.total_count),
-                            ));
-                    domain_sections.push(crate::components::dom::el2("stack g-8", header, d::el(
-                                "auto-grid",
-                                compiled_in_grp
-                                    .into_iter()
-                                    .map(|(m, st)| {
-                                        render_module_card(app, m, st)
-                                    })
-                                    .collect(),
-                            )));
-                }
+                            d::empty()
+                        },
+                    ),
+                    d::span_t(
+                        "badge mono",
+                        crate::api::sbuf!(shown, " / ", grp.total_count),
+                    ),
+                );
+                domain_sections.push(crate::components::dom::el2(
+                    "stack g-8",
+                    header,
+                    d::el(
+                        "auto-grid",
+                        compiled_in_grp
+                            .into_iter()
+                            .map(|(m, st)| render_module_card(app, m, st))
+                            .collect(),
+                    ),
+                ));
+            }
 
-                let total_caps = live_mods.len();
-                let mut wrap = vec![if domain_sections.is_empty() && uncompiled_mods.is_empty() {
+            let total_caps = live_mods.len();
+            let mut wrap = vec![
+                if domain_sections.is_empty() && uncompiled_mods.is_empty() {
                     if total_caps == 0 {
                         d::empty_state(
                             "Loading runtime modules…",
@@ -2588,7 +2710,7 @@ pub fn setup_workspace() -> AnyView {
                         crate::components::primitives::empty_state_s(
                             "No matching runtime modules".to_string(),
                             format!(
-                                "Clear the search filter to view all {} ecosystem archetypes and {} capabilities.",
+                                "Clear the search to see all {} groups and {} modules.",
                                 total_groups.max(6),
                                 total_caps
                             ),
@@ -2596,63 +2718,61 @@ pub fn setup_workspace() -> AnyView {
                     }
                 } else {
                     d::el("stack g-14", domain_sections)
-                }];
+                },
+            ];
 
-                if !uncompiled_mods.is_empty() {
-                    let cnt = uncompiled_mods.len();
-                    let cards: Vec<AnyView> = uncompiled_mods
-                        .into_iter()
-                        .map(|m| {
-                            render_module_card(app, m, ModuleStatus::NotCompiled)
-                        })
-                        .collect();
-                    wrap.push(d::details_box(
-                        "debug-raw",
-                        "",
-                        d::text_s(crate::api::fmt_wrap(
-                            "Not compiled in this build (",
-                            &(cnt),
-                            ")",
-                        )),
-                        vec![d::el("auto-grid mt-10", cards)],
-                    ));
-                }
+            if !uncompiled_mods.is_empty() {
+                let cnt = uncompiled_mods.len();
+                let cards: Vec<AnyView> = uncompiled_mods
+                    .into_iter()
+                    .map(|m| render_module_card(app, m, ModuleStatus::NotCompiled))
+                    .collect();
+                wrap.push(d::details_box(
+                    "debug-raw",
+                    "",
+                    d::text_s(crate::api::fmt_wrap(
+                        "Not compiled in this build (",
+                        &(cnt),
+                        ")",
+                    )),
+                    vec![d::el("auto-grid mt-10", cards)],
+                ));
+            }
 
-                d::el("stack", wrap)
-            })));
+            d::el("stack", wrap)
+        })),
+    );
 
     let discover_card = crate::components::dom::el4("card", d::card_head(
-                "Local *arr Discovery & Read-Only Shadow Port",
-                "Probe companion services and mirror catalogs, profiles, CFs & indexers safely",
+                "Import from local *arr apps",
+                "Find apps on this machine or copy data from them once.",
                 vec![
                     d::btn_boxed(
                         "btn sm",
-                        "Scan Stack".to_string(),
+                        "Find local apps".to_string(),
                         false,
                         Box::new(move || app.trigger_refresh()),
                     ),
                     d::btn_busy_lbl(
                         "btn sm primary",
-                        "Shadow Port (Read-Only)",
-                        "Porting...",
+                        "Copy into Monarr",
+                        "Copying…",
                         Box::new(move || port_busy.get()),
                         Box::new(move || {
                             spawn_req_cb(
                                 app,
                                 "POST",
                                 "/api/v1/arr/port".to_string(),
-                                Some(json!({ "read_only": true })),
+                                Some(json!({ "dry_run": false, "enable_matching_modules": false })),
                                 Some(port_busy),
-                                "Shadow port failed",
+                                "Could not copy data into Monarr",
                                 Box::new(move |v| {
-                                    let partial = ["/indexers_sync/error", "/library_discover/error"]
-                                        .iter()
-                                        .any(|path| !ptr_str(&v, path).is_empty());
+                                    let partial = import_incomplete(&v);
                                     let _ = port_out.try_set(v);
                                     if partial {
-                                        app.toast("warn", "Shadow *arr port incomplete. See the summary.");
+                                        app.toast("warn", "Some data could not be copied. Check the import summary.");
                                     } else {
-                                        app.toast("ok", "Shadow *arr port complete");
+                                        app.toast("ok", "Import finished. Check the summary for details.");
                                     }
                                     app.trigger_refresh();
                                 }),
@@ -2661,7 +2781,7 @@ pub fn setup_workspace() -> AnyView {
                     ),
                     nav_btn(
                         "btn sm",
-                        "Open Transition Studio ->",
+                        "Open migration guide",
                         app,
                         Route::Settings(SettingsTab::Transition),
                     ),
@@ -2669,13 +2789,13 @@ pub fn setup_workspace() -> AnyView {
             ), crate::components::dom::el1("explainer-banner", crate::components::dom::el1("explainer-banner-body", d::span_kids(
                         "explainer-banner-text",
                         vec![
-                            crate::components::dom::strong_s("Shadow Port (Read-Only): "),
+                            crate::components::dom::strong_s("Copy into Monarr "),
                             d::text(
-                                "one-shot catalog & indexer mirror into Monarr with zero writes to legacy apps. ",
+                                "updates Monarr’s library and indexers once. Your other apps stay unchanged. ",
                             ),
-                            crate::components::dom::strong_s("Open Transition Studio ->: "),
+                            crate::components::dom::strong_s("Migration guide "),
                             d::text(
-                                "guided 4-step migration with hardlink verification, parity scoring, and rollback.",
+                                "walks you through switching apps, checking your files and undoing the switch.",
                             ),
                         ],
                     ))), d::dyn_v_boxed(Box::new(move || {
@@ -2704,7 +2824,7 @@ pub fn setup_workspace() -> AnyView {
                 stack_kids.push(if online.is_empty() {
                     d::empty_state(
                         "No companion *arr apps detected online",
-                        "Start services locally and click Scan Stack, or expand undetected apps below.",
+                        "Start an app on this machine and choose Find local apps, or check the list below.",
                     )
                 } else {
                     d::el(
@@ -2736,7 +2856,7 @@ pub fn setup_workspace() -> AnyView {
                 Box::new(move || render_port_summary(port_out.get())),
             ));
 
-    let qbit_fleet_card = render_qbit_fleet_card(app, live_cfg);
+    let qbit_fleet_card = render_qbit_fleet_card(app, live_cfg, cfg_err);
 
     crate::components::dom::el4(
         "page-wrap",
@@ -2750,6 +2870,17 @@ pub fn setup_workspace() -> AnyView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn import_summary_does_not_claim_success_for_partial_results() {
+        let mut report = json!({"indexers_sync": {}, "library_discover": {}});
+        assert!(!import_incomplete(&report));
+        report["indexers_sync"] = json!({"error":"offline"});
+        assert!(import_incomplete(&report));
+        report["indexers_sync"] = json!({"available":false});
+        assert!(import_incomplete(&report));
+        assert!(import_incomplete(&json!({})));
+    }
 
     #[test]
     fn module_actions_require_runtime_permission_and_preserve_web() {
@@ -2885,15 +3016,8 @@ mod tests {
         assert_eq!(clients.transmission_configured, 1);
         assert_eq!(clients.usenet_servers, 1);
         assert_eq!(clients.total_configured(), 3);
-        assert!(clients.ready(true));
-
-        // Greenfield user without Plex or Email still reaches 5/5 core readiness.
-        let (core_done, core_total, opt_done, opt_total) = compute_readiness_counts(
-            [true, roots.ready(), clients.ready(true), true, true],
-            [false, false, false, false],
-        );
-        assert_eq!((core_done, core_total), (5, 5));
-        assert_eq!((opt_done, opt_total), (0, 4));
+        assert!(clients.reachable());
+        assert!(!summarize_download_clients(&cfg, &[], false).reachable());
 
         // Missing media_roots or unreachable sole qBit client blocks core readiness.
         let incomplete_roots = summarize_root_folders(&json!({
@@ -2907,7 +3031,28 @@ mod tests {
         );
         let swarm_only = summarize_download_clients(&json!({}), &[], true);
         assert_eq!(swarm_only.total_configured(), 1);
-        assert!(swarm_only.ready(false));
-        assert!(!unreachable_qbit.ready(true));
+        assert!(!swarm_only.reachable());
+        assert!(!unreachable_qbit.reachable());
+    }
+
+    #[test]
+    fn setup_next_step_follows_the_first_gap() {
+        let mut steps = [false; 5];
+        for (index, hint) in [
+            "vault",
+            "folders",
+            "add a download client",
+            "Indexers",
+            "TMDB",
+        ]
+        .iter()
+        .enumerate()
+        {
+            assert!(setup_next_step(steps, false).contains(*hint));
+            steps[index] = true;
+        }
+        assert!(setup_next_step(steps, false).contains("searching"));
+        steps[2] = false;
+        assert!(setup_next_step(steps, true).contains("check your download connection"));
     }
 }

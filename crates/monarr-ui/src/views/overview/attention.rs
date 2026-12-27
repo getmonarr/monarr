@@ -338,7 +338,9 @@ fn peer_actions(
         vec![dyn_v(move || {
             text(match request.get() {
                 Some(Request::Sending) => "Contacting the tracker…",
-                Some(Request::Sent) => "Peer request sent. Waiting for the download to resume.",
+                Some(Request::Sent) => {
+                    "Peer request sent. Check for new connections in View peers."
+                }
                 Some(Request::Unconfirmed) => {
                     "Request unconfirmed. Check the tracker before retrying."
                 }
@@ -383,23 +385,21 @@ fn peer_actions(
             }
             Some(Request::Sending) => {
                 buttons.push(btn_dis("btn sm", "Requesting…".into(), true, || {}));
-                buttons.extend(find_btn("btn sm"));
-                buttons.extend(remove_btn("btn sm"));
                 buttons.push(trackers());
             }
             Some(Request::Sent) => {
-                if let Some(find) = find_btn("btn sm primary") {
-                    buttons.push(find);
-                    buttons.extend(remove_btn("btn sm"));
-                    buttons.push(trackers());
-                    buttons.push(inspect(app, &hash, "View peers", "peers"));
-                } else if let Some(remove) = remove_btn("btn sm primary") {
-                    buttons.push(remove);
-                    buttons.push(trackers());
-                    buttons.push(inspect(app, &hash, "View peers", "peers"));
-                } else {
-                    buttons.push(inspect(app, &hash, "View peers", "peers"));
-                    buttons.push(trackers());
+                buttons.push(inspect(app, &hash, "View peers", "peers"));
+                buttons.push(trackers());
+                let mut alternatives = Vec::new();
+                alternatives.extend(find_btn("btn sm"));
+                alternatives.extend(remove_btn("btn sm"));
+                if !alternatives.is_empty() {
+                    buttons.push(details_box(
+                        "",
+                        "btn sm",
+                        text("More actions"),
+                        vec![el("flex wrap g-6 mt-10", alternatives)],
+                    ));
                 }
             }
             Some(Request::Unconfirmed) => {

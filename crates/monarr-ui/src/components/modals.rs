@@ -3557,6 +3557,47 @@ fn unified_result_rows(response: &Value, youtube_all: bool) -> Vec<Value> {
     rows
 }
 
+fn find_add_search_status(
+    sources: &[Value],
+    matches: usize,
+    official_youtube_only: bool,
+) -> (String, Vec<String>) {
+    let failures: Vec<String> = sources
+        .iter()
+        .filter(|source| !b_field(source, &["ok"]))
+        .map(|source| {
+            let (_, label) = unified_source_badge(s_field(source, &["source"]));
+            let reason = s_field(source, &["message"]).trim();
+            if reason.is_empty() {
+                format!("{label} unavailable")
+            } else {
+                format!("{label} · {reason}")
+            }
+        })
+        .collect();
+    let total = sources.len();
+    let searched = total - failures.len();
+    let message = if !failures.is_empty() && searched == 0 {
+        "Search unavailable. None of the selected sources could be searched.".into()
+    } else if !failures.is_empty() {
+        let outcome = if matches == 0 {
+            "No matches in the sources that responded."
+        } else {
+            "Showing partial results."
+        };
+        format!("{searched} of {total} sources searched. {outcome}")
+    } else if matches == 0 && official_youtube_only {
+        "No confirmed official channels found. Try “Show all channels”.".into()
+    } else if matches == 0 {
+        "No matches found. Try another title or check the spelling.".into()
+    } else if matches == 1 {
+        "1 match".into()
+    } else {
+        format!("{matches} matches")
+    };
+    (message, failures)
+}
+
 #[inline(never)]
 fn find_add_modal(app: AppState) -> AnyView {
     let mode = dom::sig_str("search");
@@ -3930,72 +3971,44 @@ fn find_add_modal(app: AppState) -> AnyView {
                     );
 
                     let status_strip = k::dyn_v(Box::new(move || {
-                        let mut kids: Vec<AnyView> = Vec::new();
-                        if let Some(err) = err_msg.get() {
-                            kids.push(dom::div_t("banner danger", err));
-                        }
-                        let ss = src_status.get();
-                        let mut no_official = false;
-                        if !ss.is_empty() {
-                            let pills: Vec<AnyView> = ss
-                                .into_iter()
-                                .map(|s| {
-                                    let src = s_field(&s, &["source"]);
-                                    let (_, lbl) = unified_source_badge(src);
-                                    let ok = b_field(&s, &["ok"]);
-                                    let cnt = if src == "youtube"
-                                        && ok
-                                        && channel_scope.get() == "official"
-                                    {
-                                        let count = results.with(|rows| {
-                                            rows.iter()
-                                                .filter(|r| s_field(r, &["source"]) == "youtube")
-                                                .count()
-                                        });
-                                        no_official = count == 0;
-                                        count as i64
-                                    } else {
-                                        i_field(&s, &["count"])
-                                    };
-                                    let msg = s_field(&s, &["message"]);
-                                    if ok {
-                                        dom::span_t(
-                                            if cnt > 0 { "badge ok" } else { "badge" },
-                                            crate::api::sbuf!(lbl, ": ", cnt),
-                                        )
-                                    } else {
-                                        let detail =
-                                            if msg.is_empty() { "unavailable" } else { msg };
-                                        dom::span_t(
-                                            "badge warn",
-                                            crate::api::sbuf!(lbl, ": ", detail),
-                                        )
-                                    }
-                                })
-                                .collect();
-                            kids.push(k::div("flex wrap g-6", pills));
-                        }
                         if busy.get() {
-                            kids.push(dom::el("skeleton h-120", vec![]));
-                        } else if no_official && results.with(Vec::is_empty) {
-                            kids.push(div_role(
-                                "field-hint",
-                                "status",
-                                vec![dom::text(
-                                    "No confirmed official channels found. Try “Show all channels” or link a channel from the title.",
-                                )],
-                            ));
-                        } else if ran.get()
-                            && results.with(Vec::is_empty)
-                            && err_msg.get().is_none()
-                        {
-                            kids.push(dom::div_t(
-                                "empty-state",
-                                "No matches found across selected sources. Try another query."
-                                    .into(),
-                            ));
+                            return dom::el("skeleton h-120", vec![]);
                         }
-                        k::div("stack g-8", kids)
+                        let retry =
+                            || dom::btn("btn xs", "Retry search", move || run_unified(None));
+                        if let Some(err) = err_msg.get() {
+                            let mut kids = vec![dom::span_t("sensitive-text", err)];
+                            if ran.get() {
+                                kids.push(retry());
+                            }
+                            return div_role("banner danger", "alert", kids);
+                        }
+                        if !ran.get() {
+                            return dom::empty();
+                        }
+
+                        let (message, failures) = find_add_search_status(
+                            &src_status.get(),
+                            results.with(Vec::len),
+                            src_filter.get() == "youtube" && channel_scope.get() == "official",
+                        );
+                        let summary = dom::text_s(message);
+                        if failures.is_empty() {
+                            return div_role("field-hint", "status", vec![summary]);
+                        }
+                        let details = dom::details_box(
+                            "debug-raw mt-0",
+                            "",
+                            dom::text("Which sources failed?"),
+                            failures
+                                .into_iter()
+                                .map(|detail| dom::div_t("field-hint sensitive-text", detail))
+                                .collect(),
+                        );
+                        k::div(
+                            "banner warn stack g-6",
+                            vec![div_role("row", "status", vec![summary, retry()]), details],
+                        )
                     }));
 
                     let results_view = k::div(
@@ -4256,10 +4269,7 @@ fn find_add_modal(app: AppState) -> AnyView {
                             k::show_if(
                                 Box::new(move || {
                                     src_filter.get() == "youtube"
-                                        || results.with(|rs| {
-                                            rs.iter()
-                                                .any(|r| r["source"].as_str() == Some("youtube"))
-                                        })
+                                        && results.with(|rs| !rs.is_empty())
                                 }),
                                 Box::new(|| {
                                     dom::div_t(
@@ -5054,10 +5064,34 @@ mod detail_drawer_tests {
 #[cfg(test)]
 mod interactive_search_tests {
     use super::{
-        channel_input_id, episode_search_target, isearch_payload, title_availability,
-        unified_result_rows, youtube_grab_request, YouTubeTarget,
+        channel_input_id, episode_search_target, find_add_search_status, isearch_payload,
+        title_availability, unified_result_rows, youtube_grab_request, YouTubeTarget,
     };
     use crate::json_lite::json;
+
+    #[test]
+    fn find_add_distinguishes_unavailable_partial_and_empty_searches() {
+        let failed = json!({"source":"tv","ok":false,"message":"Timed out"});
+        let youtube = json!({"source":"youtube","ok":true});
+        let (message, issues) = find_add_search_status(std::slice::from_ref(&failed), 0, false);
+        assert!(message.starts_with("Search unavailable"));
+        assert!(!message.contains("No matches"));
+        assert_eq!(issues, ["TV · Timed out"]);
+
+        let mixed = [failed, youtube];
+        let (message, _) = find_add_search_status(&mixed, 0, false);
+        assert!(message.contains("1 of 2 sources searched"));
+        assert!(!message.contains("channels"));
+        assert!(find_add_search_status(&mixed, 1, false)
+            .0
+            .contains("partial results"));
+        assert!(find_add_search_status(&mixed[1..], 0, false)
+            .0
+            .starts_with("No matches"));
+        assert!(find_add_search_status(&mixed[1..], 0, true)
+            .0
+            .contains("Show all channels"));
+    }
 
     #[test]
     fn find_add_requires_confirmed_youtube_rows_without_hiding_other_sources() {
