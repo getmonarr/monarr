@@ -645,8 +645,8 @@ pub(super) async fn streams_match(
 }
 
 /// Reviewed same-resolution duplicate check: both live streams must match the
-/// expected resolution, stay within 2% duration, and preserve every audio
-/// language present on the original copy.
+/// expected resolution, stay within 2% duration, and preserve embedded tracks
+/// as well as the audio languages recorded in the catalog.
 pub(super) async fn same_resolution_streams_match(
     bin: &Path,
     old: &Path,
@@ -667,6 +667,7 @@ pub(super) async fn same_resolution_streams_match(
     if old_px != expected_px
         || kept_px != expected_px
         || (kept_duration / old_duration - 1.).abs() > 0.02
+        || !preserves_embedded_tracks(&old_report, &kept_report)
     {
         return false;
     }
@@ -696,6 +697,12 @@ pub(super) async fn duplicate_streams_match(
     if a == 0 || b == 0 || [a, b] != expected || (after / before - 1.).abs() > 0.02 {
         return false;
     }
+    preserves_embedded_tracks(&original, &replacement)
+}
+
+// Both paths have already required a live probe with a video and audio track.
+// Count each role separately. One untagged stream cannot stand in for two.
+fn preserves_embedded_tracks(original: &Value, replacement: &Value) -> bool {
     let tracks = |report: &Value| {
         let mut counts = std::collections::HashMap::new();
         for stream in report["streams"].as_array().into_iter().flatten() {
@@ -714,8 +721,8 @@ pub(super) async fn duplicate_streams_match(
         }
         counts
     };
-    let kept = tracks(&replacement);
-    tracks(&original)
+    let kept = tracks(replacement);
+    tracks(original)
         .iter()
         .all(|(track, count)| kept.get(track).is_some_and(|n| n >= count))
 }

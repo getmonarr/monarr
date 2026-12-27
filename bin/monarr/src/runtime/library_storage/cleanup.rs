@@ -61,6 +61,15 @@ impl Row<'_> {
         json!({"id":self.file.id,"title":self.file.title,"episode":self.file.episode})
     }
 
+    fn reviewed_file(&self) -> Option<Value> {
+        self.outcome.as_ref().ok()?;
+        let mut row = self.label();
+        row["path"] = json!(self.file.path);
+        row["keep_path"] = json!(self.keep.path);
+        row["subtitles"] = json!(self.subtitles);
+        Some(row)
+    }
+
     fn describe(&self) -> Value {
         let file = |f: &Video| json!({"id":f.id,"path":f.path,"bytes":f.bytes,"resolution":resolution(f.px)});
         let mut row = file(self.file);
@@ -177,6 +186,9 @@ struct ProblemGroup {
 
 #[derive(Clone, Debug, Default, serde::Serialize)]
 struct Progress {
+    /// The slot remains occupied until the owner publishes its final snapshot.
+    #[serde(skip)]
+    stop: Option<CancellationToken>,
     /// `running`, `waiting` for playback, `stopping`, `blocked`, `stopped` or `done`.
     state: &'static str,
     stage: &'static str,
@@ -199,7 +211,7 @@ struct Progress {
 
 impl Progress {
     fn active(&self) -> bool {
-        matches!(self.state, "running" | "waiting" | "stopping")
+        self.stop.is_some()
     }
 
     fn sync_current(&mut self) {
@@ -246,7 +258,6 @@ impl Progress {
 #[derive(Clone, Default)]
 pub(in crate::runtime) struct Job {
     progress: Arc<Mutex<Progress>>,
-    stop: Arc<Mutex<CancellationToken>>,
 }
 
 impl Job {
@@ -295,12 +306,14 @@ impl Job {
     }
 
     // Claim the single slot before anything is stopped or deleted.
-    fn begin(&self, plan: &Plan, parent: &CancellationToken) -> Option<CancellationToken> {
+    fn begin(&self, plan: &Plan, parent: &CancellationToken) -> Option<Slot> {
         self.update(|p| {
             if p.active() {
                 return None;
             }
+            let stop = parent.child_token();
             *p = Progress {
+                stop: Some(stop.clone()),
                 state: "running",
                 stage: "verifying",
                 workers: 1,
@@ -309,22 +322,24 @@ impl Job {
                 started_at: Some(Utc::now()),
                 ..Default::default()
             };
-            // Under the same lock, so a stop can never reach an older job.
-            let token = parent.child_token();
-            *self.stop.lock().unwrap_or_else(PoisonError::into_inner) = token.clone();
-            Some(token)
+            Some(Slot {
+                job: self.clone(),
+                stop,
+                finished: false,
+            })
         })
     }
 
-    fn request_stop(&self) {
+    fn request_stop(&self, blocker: Option<FleetPayloadBlocker>) {
         self.update(|p| {
-            if p.active() {
+            if let Some(stop) = &p.stop {
+                if p.fleet_blocker.is_none() {
+                    p.fleet_blocker = blocker;
+                }
+                // Keep polling while other workers finish their current effects.
                 p.state = "stopping";
                 p.stage = "stopping";
-                self.stop
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .cancel();
+                stop.cancel();
             }
         });
     }
@@ -342,19 +357,28 @@ impl Job {
     }
 }
 
-/// Frees the slot however the run ends, a panic or shutdown included.
-struct Slot(Job);
+/// Owned from admission through worker drain, even if the task is never polled.
+struct Slot {
+    job: Job,
+    stop: CancellationToken,
+    finished: bool,
+}
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        self.0.update(|p| {
-            if p.active() {
-                p.state = "stopped";
-                p.stage = "stopped";
-            }
+        self.job.update(|p| {
+            p.state = if p.fleet_blocker.is_some() {
+                "blocked"
+            } else if self.finished && !self.stop.is_cancelled() {
+                "done"
+            } else {
+                "stopped"
+            };
+            p.stage = p.state;
             p.current_files.clear();
             p.current.clear();
             p.finished_at = Some(Utc::now());
+            p.stop = None;
         });
     }
 }
@@ -365,16 +389,22 @@ struct ActiveFileGuard {
 }
 
 impl ActiveFileGuard {
-    fn enter(job: &Job, name: &str, stage: &'static str) -> Self {
+    fn enter(job: &Job, name: &str, stage: &'static str) -> Option<Self> {
         job.update(|p| {
-            p.stage = stage;
+            // Stop and admission must agree on which files are already in progress.
+            if p.stop.as_ref().is_none_or(CancellationToken::is_cancelled) {
+                return None;
+            }
+            if p.state == "running" {
+                p.stage = stage;
+            }
             p.current_files.push(name.to_owned());
             p.sync_current();
-        });
-        Self {
-            job: job.clone(),
-            name: name.to_owned(),
-        }
+            Some(Self {
+                job: job.clone(),
+                name: name.to_owned(),
+            })
+        })
     }
 }
 
@@ -501,40 +531,42 @@ async fn proceed(fx: &impl Effects, job: &Job, stop: &CancellationToken, poll: D
     }
     if !fx.unchanged().await {
         job.update(|p| {
-            if p.state != "blocked" {
+            if p.fleet_blocker.is_none() {
                 p.problems.push(json!({"name":"","files":0,
                     "reason":"Stopped because the storage or Guardian settings changed."}));
             }
         });
         return false;
     }
-    true
+    !stop.is_cancelled()
 }
 
 #[cfg(test)]
-async fn run(fx: impl Effects, plan: Plan, job: Job, stop: CancellationToken, poll: Duration) {
-    run_with_concurrency(fx, plan, job, stop, poll, 1).await;
+async fn run(fx: impl Effects, plan: Plan, slot: Slot, poll: Duration) {
+    run_with_concurrency(fx, plan, slot, poll, 1).await;
 }
 
 async fn run_with_concurrency(
     fx: impl Effects,
     plan: Plan,
-    job: Job,
-    stop: CancellationToken,
+    mut slot: Slot,
     poll: Duration,
     concurrency: usize,
 ) {
     let workers = concurrency.max(1);
+    let job = &slot.job;
+    let stop = &slot.stop;
     job.update(|p| p.workers = workers);
-    let slot = Slot(job.clone());
     let finished = 'all: {
         for (hash, steps) in &plan.0 {
             if let Some(hash) = hash {
-                if !proceed(&fx, &job, &stop, poll).await {
+                if !proceed(&fx, job, stop, poll).await {
                     break 'all false;
                 }
                 let name = steps.first().map(|s| s.name.as_str()).unwrap_or_default();
-                let guard = ActiveFileGuard::enter(&job, name, "releasing");
+                let Some(guard) = ActiveFileGuard::enter(job, name, "releasing") else {
+                    break 'all false;
+                };
                 let res = fx.release(hash, steps).await;
                 drop(guard);
                 if let Err(e) = res {
@@ -548,10 +580,12 @@ async fn run_with_concurrency(
             }
             if workers <= 1 {
                 for step in steps {
-                    if !proceed(&fx, &job, &stop, poll).await {
+                    if !proceed(&fx, job, stop, poll).await {
                         break 'all false;
                     }
-                    let guard = ActiveFileGuard::enter(&job, &step.name, "verifying");
+                    let Some(guard) = ActiveFileGuard::enter(job, &step.name, "verifying") else {
+                        break 'all false;
+                    };
                     let res = fx.delete(step).await;
                     drop(guard);
                     match res {
@@ -565,14 +599,7 @@ async fn run_with_concurrency(
                             p.problem(&step.name, 1, &reason);
                         }),
                         Err(StepError::FleetBlocker(blocker)) => {
-                            job.update(|p| {
-                                if p.fleet_blocker.is_none() {
-                                    p.fleet_blocker = Some(*blocker);
-                                }
-                                p.state = "blocked";
-                                p.stage = "blocked";
-                            });
-                            stop.cancel();
+                            job.request_stop(Some(*blocker));
                             break 'all false;
                         }
                     }
@@ -582,8 +609,6 @@ async fn run_with_concurrency(
                 futures::stream::iter(steps)
                     .for_each_concurrent(workers, |step| {
                         let fx = &fx;
-                        let job = &job;
-                        let stop = &stop;
                         let aborted = &aborted;
                         async move {
                             if stop.is_cancelled()
@@ -596,7 +621,11 @@ async fn run_with_concurrency(
                                 aborted.store(true, std::sync::atomic::Ordering::Release);
                                 return;
                             }
-                            let guard = ActiveFileGuard::enter(job, &step.name, "verifying");
+                            let Some(guard) = ActiveFileGuard::enter(job, &step.name, "verifying")
+                            else {
+                                aborted.store(true, std::sync::atomic::Ordering::Release);
+                                return;
+                            };
                             let res = fx.delete(step).await;
                             drop(guard);
                             match res {
@@ -610,15 +639,8 @@ async fn run_with_concurrency(
                                     p.problem(&step.name, 1, &reason);
                                 }),
                                 Err(StepError::FleetBlocker(blocker)) => {
-                                    job.update(|p| {
-                                        if p.fleet_blocker.is_none() {
-                                            p.fleet_blocker = Some(*blocker);
-                                        }
-                                        p.state = "blocked";
-                                        p.stage = "blocked";
-                                    });
+                                    job.request_stop(Some(*blocker));
                                     aborted.store(true, std::sync::atomic::Ordering::Release);
-                                    stop.cancel();
                                 }
                             }
                         }
@@ -631,15 +653,7 @@ async fn run_with_concurrency(
         }
         true
     };
-    if finished {
-        job.update(|p| {
-            if p.state != "blocked" {
-                p.state = "done";
-                p.stage = "done";
-            }
-        });
-    }
-    drop(slot);
+    slot.finished = finished;
 }
 
 impl MonarrRuntime {
@@ -830,7 +844,12 @@ impl MonarrRuntime {
 
     /// Selected files that can go right now, and why the others cannot. A
     /// torrent that Guardian would refuse to stop holds all of its files.
-    async fn cleanup_plan(&self, policy: &StoragePolicy, ids: &[String]) -> Result<(Plan, Value)> {
+    async fn cleanup_plan(
+        &self,
+        policy: &StoragePolicy,
+        ids: &[String],
+        for_review: bool,
+    ) -> Result<(Plan, Value)> {
         let selected: HashSet<_> = ids.iter().map(String::as_str).collect();
         if selected.is_empty() || selected.len() > MAX_FILES {
             return Err(MonarrError::Parse(format!(
@@ -900,11 +919,17 @@ impl MonarrRuntime {
         );
         let fleet_blocker = self.preflight_blocker(hold).await;
         let same_resolution_files = plan.steps().filter(|s| s.same_resolution).count();
-        let summary = json!({"target_resolution":policy.target_resolution,
+        let mut summary = json!({"target_resolution":policy.target_resolution,
             "files":plan.steps().count(),"same_resolution_files":same_resolution_files,
             "bytes":plan.steps().map(|s| s.bytes).sum::<u64>(),
             "subtitles":plan.steps().map(|s| s.subtitles).sum::<usize>(),
             "torrents":torrents,"skipped":skipped,"fleet_blocker":fleet_blocker});
+        // Only an actionable review needs paths. Build them from the very rows
+        // used by Plan::new, without adding paths to receipts or job progress.
+        if for_review && fleet_blocker.is_none() && !going.is_empty() {
+            summary["reviewed_files"] =
+                Value::Array(rows.iter().filter_map(Row::reviewed_file).collect());
+        }
         Ok((plan, summary))
     }
 
@@ -928,7 +953,7 @@ impl MonarrRuntime {
             None => self.cleanup_report(&policy).await,
             Some(Request::Status) => Ok(json!({"job":self.library_cleanup.snapshot()})),
             Some(Request::Stop) => {
-                self.library_cleanup.request_stop();
+                self.library_cleanup.request_stop(None);
                 Ok(json!({"job":self.library_cleanup.snapshot()}))
             }
             Some(Request::Dismiss) => {
@@ -936,7 +961,7 @@ impl MonarrRuntime {
                 Ok(json!({"job":self.library_cleanup.snapshot()}))
             }
             Some(Request::Review { file_ids }) => {
-                let (plan, mut summary) = self.cleanup_plan(&policy, &file_ids).await?;
+                let (plan, mut summary) = self.cleanup_plan(&policy, &file_ids, true).await?;
                 if plan.steps().next().is_some() && summary["fleet_blocker"].is_null() {
                     let now = Utc::now();
                     let receipt = BatchReviewReceipt::from_decisions_for_principal(
@@ -969,7 +994,7 @@ impl MonarrRuntime {
                 self.gate_media_kind(Some(MediaKind::Tv))?;
                 self.ensure_mutations_allowed_for_kind(MediaKind::Tv, "library_storage")
                     .await?;
-                let (plan, _) = self.cleanup_plan(&policy, &file_ids).await?;
+                let (plan, _) = self.cleanup_plan(&policy, &file_ids, false).await?;
                 store.validate_and_consume(
                     SCOPE,
                     principal,
@@ -980,7 +1005,7 @@ impl MonarrRuntime {
                     Utc::now(),
                 )?;
                 let job = self.library_cleanup.clone();
-                let stop = job.begin(&plan, &self.core_cancel).ok_or_else(|| {
+                let slot = job.begin(&plan, &self.core_cancel).ok_or_else(|| {
                     MonarrError::Policy("Another cleanup is still running.".into())
                 })?;
                 let live = Live {
@@ -993,8 +1018,7 @@ impl MonarrRuntime {
                 let task = tokio::spawn(run_with_concurrency(
                     live,
                     plan,
-                    job,
-                    stop,
+                    slot,
                     Duration::from_secs(15),
                     STANDALONE_CONCURRENCY,
                 ));

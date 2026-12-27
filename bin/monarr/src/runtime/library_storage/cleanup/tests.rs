@@ -169,7 +169,7 @@ impl Effects for Fake {
     async fn delete(&self, step: &Step) -> std::result::Result<u64, StepError> {
         let n = self.seen.fetch_add(1, Ordering::SeqCst) + 1;
         if let Some((_, job)) = self.stop_at.as_ref().filter(|(at, _)| *at == n) {
-            job.request_stop();
+            job.request_stop(None);
         }
         self.call("delete", &step.id)
             .map(|_| step.bytes)
@@ -194,10 +194,10 @@ async fn a_failure_keeps_its_own_files_and_the_run_goes_on() {
         ..Default::default()
     };
     let calls = fx.calls.clone();
-    let stop = job.begin(&plan(), &CancellationToken::new()).unwrap();
+    let slot = job.begin(&plan(), &CancellationToken::new()).unwrap();
     // One run at a time.
     assert!(job.begin(&plan(), &CancellationToken::new()).is_none());
-    run(fx, plan(), job.clone(), stop, FAST).await;
+    run(fx, plan(), slot, FAST).await;
     // Nothing from a torrent that stayed.
     assert_eq!(
         *calls.lock().unwrap(),
@@ -229,8 +229,8 @@ async fn a_run_waits_for_playback_and_stops_between_files() {
     let fx = Fake::default();
     fx.playing.store(true, Ordering::SeqCst);
     let (playing, calls) = (fx.playing.clone(), fx.calls.clone());
-    let stop = job.begin(&plan(), &CancellationToken::new()).unwrap();
-    let task = tokio::spawn(run(fx, plan(), job.clone(), stop, FAST));
+    let slot = job.begin(&plan(), &CancellationToken::new()).unwrap();
+    let task = tokio::spawn(run(fx, plan(), slot, FAST));
     let wait = async {
         while job.snapshot()["state"] != "waiting" {
             tokio::time::sleep(FAST).await;
@@ -252,8 +252,8 @@ async fn a_run_waits_for_playback_and_stops_between_files() {
         ..Default::default()
     };
     let calls = fx.calls.clone();
-    let stop = job.begin(&plan(), &CancellationToken::new()).unwrap();
-    run(fx, plan(), job.clone(), stop, FAST).await;
+    let slot = job.begin(&plan(), &CancellationToken::new()).unwrap();
+    run(fx, plan(), slot, FAST).await;
     assert_eq!(
         *calls.lock().unwrap(),
         ["delete a", "delete b", "release one", "delete c"]
@@ -267,11 +267,11 @@ async fn a_run_waits_for_playback_and_stops_between_files() {
         let (job, fx, parent) = (Job::default(), Fake::default(), CancellationToken::new());
         fx.changed.store(!shutdown, Ordering::SeqCst);
         let calls = fx.calls.clone();
-        let stop = job.begin(&plan(), &parent).unwrap();
+        let slot = job.begin(&plan(), &parent).unwrap();
         if shutdown {
             parent.cancel();
         }
-        run(fx, plan(), job.clone(), stop, FAST).await;
+        run(fx, plan(), slot, FAST).await;
         assert!(calls.lock().unwrap().is_empty());
         assert_eq!(job.snapshot()["state"], "stopped");
         assert_eq!(
@@ -327,6 +327,7 @@ async fn cleanup_lists_every_match_with_its_reason_and_takes_no_shortcuts() -> R
     assert_eq!((&v["files"], &v["bytes"]), (&json!(0), &json!(0)));
     assert_eq!(v["skipped"].as_array().unwrap().len(), 2);
     assert!(v["review_digest"].is_null());
+    assert!(v.get("reviewed_files").is_none());
     for invalid in [
         json!({"action":"review","file_ids":[]}),
         json!({"action":"review","file_ids":["old"],"force":true}),
@@ -415,6 +416,96 @@ async fn same_resolution_tv_pairs_pick_smaller_exclude_triples_and_bind_digest()
     Ok(())
 }
 
+fn missing_file_blocker() -> StepError {
+    StepError::FleetBlocker(Box::new(FleetPayloadBlocker {
+        code: "missing_file",
+        instance_id: "qb-1".into(),
+        torrent_name: "Broken".into(),
+        info_hash: "a".repeat(40),
+        state: "missingFiles".into(),
+        path: Some("ep.mkv".into()),
+        message: "Torrent 'Broken' is missing file 'ep.mkv'.".into(),
+    }))
+}
+
+#[tokio::test]
+async fn blocked_cleanup_holds_slot_until_workers_drain() {
+    use tokio::sync::Notify;
+
+    struct Draining {
+        started: Notify,
+        finish: Arc<Notify>,
+    }
+    impl Effects for Draining {
+        fn playing(&self) -> bool {
+            false
+        }
+        async fn unchanged(&self) -> bool {
+            true
+        }
+        async fn release(&self, _: &str, _: &[Step]) -> Result<()> {
+            unreachable!()
+        }
+        async fn delete(&self, step: &Step) -> std::result::Result<u64, StepError> {
+            match step.id.as_str() {
+                "active" => {
+                    self.started.notify_one();
+                    self.finish.notified().await;
+                    Ok(step.bytes)
+                }
+                "blocker" => {
+                    self.started.notified().await;
+                    Err(missing_file_blocker())
+                }
+                _ => panic!("queued file was started after the blocker"),
+            }
+        }
+    }
+
+    let job = Job::default();
+    let parent = CancellationToken::new();
+    let p = Plan(vec![(
+        None,
+        vec![step("active"), step("blocker"), step("queued")],
+    )]);
+    let slot = job.begin(&p, &parent).unwrap();
+    let stop = slot.stop.clone();
+    let finish = Arc::new(Notify::new());
+    let fx = Draining {
+        started: Notify::new(),
+        finish: finish.clone(),
+    };
+    let task = tokio::spawn(run_with_concurrency(fx, p, slot, FAST, 2));
+    tokio::time::timeout(Duration::from_secs(10), stop.cancelled())
+        .await
+        .unwrap();
+    assert!(job.dismiss().is_err());
+    assert!(job.begin(&plan(), &parent).is_none());
+    // A task that passed the last policy check just before Stop cannot enter.
+    assert!(ActiveFileGuard::enter(&job, "late", "verifying").is_none());
+    assert!(ActiveFileGuard::enter(&job, "late", "releasing").is_none());
+    let draining = job.snapshot();
+    assert_eq!(draining["state"], "stopping");
+    assert_eq!(draining["stage"], "stopping");
+    assert_eq!(draining["current_files"], json!(["Example active"]));
+    assert!(draining["finished_at"].is_null());
+    job.request_stop(None);
+    finish.notify_one();
+    task.await.unwrap();
+
+    let end = job.snapshot();
+    assert_eq!(end["state"], "blocked");
+    assert_eq!(end["fleet_blocker"]["code"], "missing_file");
+    assert_eq!(end["deleted"], 1);
+    assert_eq!(end["current_files"], json!([]));
+    assert!(!end["finished_at"].is_null());
+    job.dismiss().unwrap();
+    let next = job.begin(&plan(), &parent).unwrap();
+    assert_eq!(job.snapshot()["deleted"], 0);
+    drop(next);
+    assert_eq!(job.snapshot()["state"], "stopped");
+}
+
 #[tokio::test]
 async fn concurrent_run_groups_problems_past_cap_fail_fasts_on_blocker_and_dismisses() {
     struct ConcurrentFake {
@@ -440,15 +531,7 @@ async fn concurrent_run_groups_problems_past_cap_fail_fasts_on_blocker_and_dismi
             tokio::time::sleep(Duration::from_millis(15)).await;
             self.active.fetch_sub(1, Ordering::SeqCst);
             if self.blocker_at.as_deref() == Some(step.id.as_str()) {
-                return Err(StepError::FleetBlocker(Box::new(FleetPayloadBlocker {
-                    code: "missing_file",
-                    instance_id: "qb-1".into(),
-                    torrent_name: "Broken".into(),
-                    info_hash: "a".repeat(40),
-                    state: "missingFiles".into(),
-                    path: Some("ep.mkv".into()),
-                    message: "Torrent 'Broken' is missing file 'ep.mkv'.".into(),
-                })));
+                return Err(missing_file_blocker());
             }
             if step.id.starts_with("fail-") {
                 return Err(StepError::FileKept("Same reason".into()));
@@ -469,10 +552,10 @@ async fn concurrent_run_groups_problems_past_cap_fail_fasts_on_blocker_and_dismi
         calls: Arc::new(AtomicUsize::new(0)),
     };
     let peak = fx.peak.clone();
-    let stop = job.begin(&p, &CancellationToken::new()).unwrap();
+    let slot = job.begin(&p, &CancellationToken::new()).unwrap();
     // Cannot dismiss while running.
     assert!(job.dismiss().is_err());
-    run_with_concurrency(fx, p, job.clone(), stop, FAST, 3).await;
+    run_with_concurrency(fx, p, slot, FAST, 3).await;
     assert!(
         peak.load(Ordering::SeqCst) >= 2,
         "expected concurrent execution"
@@ -510,8 +593,8 @@ async fn concurrent_run_groups_problems_past_cap_fail_fasts_on_blocker_and_dismi
         calls: Arc::new(AtomicUsize::new(0)),
     };
     let calls = fx2.calls.clone();
-    let stop2 = job2.begin(&block_plan, &CancellationToken::new()).unwrap();
-    run_with_concurrency(fx2, block_plan, job2.clone(), stop2, FAST, 3).await;
+    let slot2 = job2.begin(&block_plan, &CancellationToken::new()).unwrap();
+    run_with_concurrency(fx2, block_plan, slot2, FAST, 3).await;
     let snap2 = job2.snapshot();
     assert_eq!(snap2["state"], "blocked");
     assert_eq!(snap2["stage"], "blocked");

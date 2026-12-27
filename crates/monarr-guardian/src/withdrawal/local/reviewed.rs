@@ -1006,7 +1006,7 @@ impl GuardianEngine {
         if !streams_ok {
             return Err(MonarrError::Policy(
                 if verified_same_res {
-                    "The two files no longer match resolution, duration, or audio languages."
+                    "Could not verify matching resolution, duration, audio and subtitle tracks. Compare both copies before trying again."
                 } else {
                     "The two files no longer have the same length or expected resolution."
                 }

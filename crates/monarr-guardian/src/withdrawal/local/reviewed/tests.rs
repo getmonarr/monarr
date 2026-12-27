@@ -1353,6 +1353,41 @@ async fn same_resolution_cleanup_keeps_smaller_repoints_episode_and_fails_closed
         .await
         .is_err());
 
+    // The same language and duration do not guarantee equivalent tracks.
+    // Keep both files when the larger copy alone carries these extras.
+    for extra in [
+        json!({"codec_type":"audio","tags":{"language":"eng"},"disposition":{"comment":1}}),
+        json!({"codec_type":"subtitle","tags":{"language":"eng"},"disposition":{"hearing_impaired":1}}),
+        json!({"codec_type":"audio","tags":{"language":"eng"}}),
+    ] {
+        let mut richer = probe_script.clone();
+        richer["streams"].as_array_mut().unwrap().push(extra);
+        fs::write(
+            &f.lib.probe,
+            format!(
+                "#!/bin/sh\ncase \"$*\" in\n*BluRay*) echo '{}' ;;\n*) echo '{}' ;;\nesac\n",
+                richer, probe_script
+            ),
+        )?;
+        let err =
+            f.g.delete_reviewed_mixed(
+                &f.policy,
+                "sonarr:ef:5",
+                "small5",
+                &f.lib.probe,
+                &rev5.fingerprint,
+                true,
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("subtitle tracks"), "{err}");
+        assert!(old5.exists() && new5.exists());
+    }
+    fs::write(
+        &f.lib.probe,
+        format!("#!/bin/sh\necho '{}'\n", probe_script),
+    )?;
+
     // Standalone happy path deletes larger and atomically repoints episode_file_id to smaller.
     let freed5 =
         f.g.delete_reviewed_mixed(

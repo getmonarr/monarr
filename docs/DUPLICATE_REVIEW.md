@@ -31,9 +31,9 @@ Open **Library → Duplicates** (`/library/duplicates`), or jump straight from *
 1. Use the resolution-pair chips (for example **1080p → 720p**, **720p + 720p**, or **1080p + 1080p**) to focus on one kind of duplicate. Search by title, episode or path, sort by largest first, most files, title or age, and toggle between **By show** and **Flat list**. **Can be deleted** shows what is ready now. **Kept for now** shows everything else, with a count for each reason.
 2. Select whole shows, individual files, or use **Select all** for everything that matches your filters. Nothing starts selected.
 3. Choose **Review deletion**. Monarr checks every file and torrent again and shows the number of files, their size, any subtitle files that go with them, each torrent that will stop seeding and any files that will be kept.
-4. Acknowledge the result and choose **Permanently delete**. The server works through the list, so you can leave the page. It pauses while something is playing. **Stop after this file** ends the run between two files.
+4. Acknowledge the result and choose **Permanently delete**. The server works through the list, so you can leave the page. It pauses while something is playing. **Stop cleanup** prevents new work. Files already in progress can finish.
 
-For same-resolution TV duplicates (such as a `720p WEB-DL` and a `720p BluRay` of the same episode), Monarr **always keeps the smaller file** and deletes the larger one only after Guardian, seeding, audio-language, duration, checksum and subtitle checks pass. If the larger file is still held by seeding rules or hit-and-run protections, it stays under **Kept for now**. When the larger file held the episode pointer, Monarr atomically repoints the episode to the smaller kept copy inside the same database transaction.
+For same-resolution TV duplicates (such as a `720p WEB-DL` and a `720p BluRay` of the same episode), Monarr proposes keeping the smaller file. It only deletes the larger file after checking seeding rules, duration, checksums and tracks. If the larger copy has an extra audio or subtitle track, Monarr keeps both. It compares track counts by language and flags such as commentary, forced captions and hearing impairment. It cannot judge the content of two tracks with identical labels. If the larger file is still held by seeding rules or hit-and-run protections, it stays under **Kept for now**. When the larger file held the episode pointer, Monarr atomically repoints the episode to the smaller kept copy inside the same database transaction.
 
 A file is ready when all of these are true:
 
@@ -47,7 +47,7 @@ A file is ready when all of these are true:
 
 **A torrent stops as a whole.** Deleting one episode of a season pack stops the entire pack. The other episodes stay in your library without seeding, and the review lists them. They remain available to delete later.
 
-Before each deletion Monarr reads both files and the subtitles in full and compares them with the recorded checksums, compares their tracks, and confirms that qBittorrent no longer has the torrent. If a check fails, that file is kept and the run continues with the next one. A review expires after 15 minutes, works once, and covers one exact list. If anything changes, you get a new review and nothing is deleted. A restart ends the run. Files that were not reached are listed again.
+Before each deletion Monarr reads both files and the subtitles in full and compares them with the recorded checksums, compares their tracks, and confirms that qBittorrent no longer has the torrent. A failed check before deletion keeps that file. Some problems, such as losing contact with a download client, stop the run. If the process was interrupted, check the files on disk before retrying. A review expires after 15 minutes, works once, and covers one exact list. If anything changes, you get a new review and nothing is deleted. A restart ends the run. Files that were not reached are listed again.
 
 ## Why a copy can be protected
 
