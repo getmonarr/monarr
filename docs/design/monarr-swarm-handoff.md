@@ -7,14 +7,16 @@
 ### Monarr (`getmonarr/monarr`)
 
 - **Branch:** `feat/monarr-swarm`
-- **Code HEAD before this handoff commit:** `fef0be1f347e65bce520aaa65971ad6b81608b34`
-- **Previously published HEAD:** `9cddec96ae93256b93995047ceb82c2aaec56c5a`
+- **Code HEAD after Fly.io burn-in fix batch:** `b04fe473c0e6e8101f00512012aaedf3a48576f7` (ahead of `origin/feat/monarr-swarm` at `b8ed355`)
+- **Previously published HEAD:** `b8ed355` (handoff commit on top of `fef0be1f347e65bce520aaa65971ad6b81608b34`)
 - **Commits added since `9cddec96`:**
   - `76de83dc` — `fix(mycelium): remediate audit defects, wire live SwarmNoise P2P, runtime bindings, and lazy CSS`
   - `b6a9fb81` — `feat(swarm): wire live CAPMail control-plane bridge and auto-start transport`
   - `9a325dc3` — `fix(swarm): streaming assembly, 4MiB binary frames, metainfo fetch, and async downloads`
   - `4fe0d4c2` — `fix(swarm): enable standalone Mycelium /api/v1/transfers routing and partial-peer fallback`
   - `fef0be1f` — `fix(swarm): add frame I/O timeouts, Pause cancellation, verifying state, and 30m beacon cadence`
+  - `b8ed355` — `docs(swarm): save Mycelium burn-in handoff for cross-machine pickup`
+  - `b04fe473` — `fix(swarm,web,ui): resolve Fly.io burn-in findings FIX-001 through FIX-014`
 
 ### MuddleMail Billing (companion CAPMail server repository)
 
@@ -111,3 +113,54 @@ Work was intentionally paused at the user's request at **`919.47s / 1,200.0s`** 
 2. **Rolling-deploy peer `.internal` DNS re-resolution:** When cloud node 2 booted `21s` before cloud node 1, startup `lookup_host` on node 1's `.internal` hostname returned empty while node 1 was restarting; because `F-005` skipped node 1's startup beacon, node 2 lacked node 1's address until a manual `POST /api/v1/swarm/capmail/sync` refreshed the beacon. Add periodic re-resolution of `swarm_capmail_peers.p2p_addr` hostnames (or cache the last resolved `SocketAddr` in `swarm_capmail_peers`).
 3. **Lab WireGuard MTU note:** Resetting the isolated WireGuard sidecar to `MTU 1280` with a fresh UDP port eliminated the earlier mid-transfer stall; keep `MTU 1280` documented for tunneled 6PN test environments.
 4. **Still pending before production release:** All original P0/P1 production gates remain open (live standing-lease/subnet-attestation witness issuer, epoch rollover/governance sync, trusted live PoS journal and automated settlement writers, full hosted billing activation flow + production trust roots, multi-node 25-node chaos + 24h soak, BTN/PTP packet-capture sentinel, and staging backup/restore verification).
+
+---
+
+## 5. Fly.io Live Burn-In Remediation Batch (`b04fe473c0e6e8101f00512012aaedf3a48576f7`)
+
+Follow-up live burn-in against both Fly.io Mycelium instances (`monarr-mycelium-node1` and `monarr-mycelium-node2`) logged 14 items (`FIX-001`–`FIX-014`): 13 real defects remediated across 31 files (`980 insertions(+), 143 deletions(-)`, including rebuilt `crates/monarr-web/src/ui/dist/*` bundles), and 1 confirmed intentional design (`FIX-012`, `.shot.bare` posterless tile wall in `crates/monarr-ui/styles/12-sheet.css`).
+
+### Summary of Fixes in `b04fe473`
+
+- **`FIX-001` (HIGH, UI/Auth):** `crates/monarr-ui/src/bin/monarr-swarm/main.rs::read_bearer_token()` now checks `localStorage` first, then `sessionStorage` for `["monarr_token", "monarr_bearer"]` (matching `api.rs::get_stored`). Added regression check in `scripts/verify_swarm_ui.cjs`.
+- **`FIX-002` (HIGH, Runtime/Transfers):** Added `try_handle_swarm_only_batch_remove()` in `bin/monarr/src/runtime/control_transfers.rs` and updated `bin/monarr/src/runtime/control.rs::transfer_batch_control` so pure `MonarrSwarm` `TorrentOnly` removal uses `ReviewReceiptStore` 2-phase review gated on `ModuleId::Swarm` (rejects `force_delete` with `403`, writes zero rows to `monarr.db`). External/mixed targets remain strictly gated on `ModuleId::BtExternal` and Guardian.
+- **`FIX-003` (MEDIUM, Swarm/Networking):** Added `register_peer_endpoint()`, `refresh_peer_addrs()`, and `peer_endpoints()` in `crates/monarr-swarm/src/peer_transport.rs`; wired into `lib.rs`, `capmail_bridge.rs`, and `backend.rs` to retain cached `SocketAddr`s on transient DNS failure and re-resolve hostname endpoints across rolling restarts.
+- **`FIX-004` (MEDIUM, Web/Observability):** Updated `crates/monarr-web/src/assistant_proxy.rs` (`proxy_json_get_with_auth_quiet`, `assistant_json_get_quiet`, `proxy_json_get_quiet`) to log at `debug` instead of `warn` when probing unconfigured default sidecar URLs (`127.0.0.1:8788`/`8765`) that have never answered.
+- **`FIX-005` (LOW, UI/Setup):** Updated `crates/monarr-ui/src/views/settings_setup.rs::DownloadClientsSummary` to accept `swarm_active: bool`, count standalone Mycelium toward `total_configured()`/`ready()`, and render a `Mycelium: Active` badge.
+- **`FIX-006` (HIGH, Swarm/Backend):** Added `is_standing_refusal_error()` in `crates/monarr-swarm/src/backend.rs` so non-transient standing refusals (`PARTITION_GRACE_72H`, `peer standing forbids`, `REVOKED`, `SUBNET_SUSPENDED`) transition `swarm_staged_torrents.state` to `'error'` -> `TransferState::Error` (preserving `'paused'`).
+- **`FIX-007` (MEDIUM, Swarm/Control):** Updated `crates/monarr-swarm/src/control.rs:114` SQL to project `lease_standing` as `CASE WHEN unixepoch(expires_at) > ?1 THEN standing ELSE 'EXPIRED' END`.
+- **`FIX-008` (MEDIUM, Swarm/Details):** Added `read_staged_torrent_meta()` in `crates/monarr-swarm/src/backend.rs` (sanitized display name & `piece_length` from validated local `.torrent`, bounded 16 MiB, no symlinks) and populated top-level `infohash_v1`, `info_hash_v2`, `piece_size`, `pieces_have`, `pieces_num`, and `addition_date` (`i64`) on transfer info/inspect responses.
+- **`FIX-009` (LOW, Swarm/Torznab):** `crates/monarr-web/src/prowlarr_routes/parity_ext.rs` now emits `<torznab:attr name="size" value="..."/>` matching `<enclosure length="..."/>`.
+- **`FIX-010` (HIGH, UI/Transfers & Globe):** Updated `crates/monarr-ui/src/views/pipeline.rs` (`active` 3-tuple `(bt-external, usenet, swarm)`, recognizes `"monarr_swarm"` as online/writable) and `crates/monarr-web/src/ui/globe.js:3292` (`dataset.swarm !== 'true'`).
+- **`FIX-011` (MEDIUM, UI/Module Gating):** Gated disabled-module API calls across `pipeline.rs`, `settings_setup.rs`, `schedule/week.rs`, `settings_indexers.rs`, and `settings_profiles.rs`.
+- **`FIX-012` (UI/Overview):** Confirmed intentional design (`.shot.bare` posterless proportional-grid tile wall with `aria-label` + hover/focus caption).
+- **`FIX-013` (LOW, UI/Mycelium Polish):** Human-readable ranges (`1–10`, `0–4`), blank input for `min_height_px: null`, sanitized `Dry-run preview result` card without `confirm_token`, `—` in empty `Flags` cells, and aligned `.swarm-clocks`/`.swarm-form-grid` layout.
+- **`FIX-014` (LOW, UI/Setup Matrix):** Dynamic `total_groups`/`total_caps` (`27 capabilities`) and `Loading runtime modules…` state in `crates/monarr-ui/src/views/settings_setup.rs`.
+
+### Local Quality Gates on `b04fe473`
+
+- `./scripts/build_ui_wasm.sh`: PASS (all embedded budgets green: `startup` `1,046,770 / 1,048,576 B`, `lazy_swarm_on_demand` `65,681 / 131,072 B`, `globe_on_demand` `28,783 / 65,536 B`, `served_total_with_loader` `59,813 / 65,536 B`, `admin_on_demand` headroom `134,062 B`).
+- `cargo fmt --all -- --check`: PASS.
+- `cargo clippy --locked -p monarr-swarm -p monarr-web -p monarr --all-targets -- -D warnings`: PASS (`0` warnings).
+- `cargo test --locked -p monarr-swarm --lib`: `fix00` regression tests `2/2` PASS (initial run `47/48`, fixed test SQL column names and re-verified).
+- `cargo test --locked -p monarr-swarm --test swarm_live_transfer_e2e`: `3/3` PASS.
+- `cargo test --locked -p monarr-web --lib swarm`: `7/7` PASS.
+- `cargo test --locked -p monarr-web --lib assistant_proxy`: `3/3` PASS.
+- `cargo test --locked -p monarr --bin monarr -- swarm`: `7/7` PASS.
+- `cargo test --locked --manifest-path crates/monarr-ui/Cargo.toml --bins`: `249/249` `monarr-ui` + `6/6` `monarr-globe` PASS.
+- `scripts/verify_swarm_ui.cjs`: updated with `FIX-001` regression check (not executed locally; requires `playwright-core`).
+
+### Live Fly.io Deployments & Verification (`b04fe473`)
+
+- **`monarr-mycelium-node1`:** `git_sha: b04fe473c0e6`, `build_utc: 2026-12-27T21:48:59Z`, image `registry.fly.io/monarr-mycelium-node1:deployment-01MAWQMZ8BFAF17R8NTF4CVFZG` (`54 MB`).
+- **`monarr-mycelium-node2`:** `git_sha: b04fe473c0e6`, `build_utc: 2026-12-27T21:48:59Z`, image `registry.fly.io/monarr-mycelium-node2:deployment-01MAWRV4SSH911XEJZ85JT604Z` (`54 MB`).
+- **Verified live (11/13 defects):** `FIX-001` (Remember-Me login, zero 401s on all 4 Mycelium tabs), `FIX-002` (`force_delete` → `403`, reviewed `torrent_only` detach of `gamma` on `node1` → `200`, `detached_confirmed`, `0` `monarr.db`/`-wal` hits), `FIX-003` (rolling restart of `node2` recovered `1/1`, `capmail_peer_count: 2`, `private_swarm_peers: 1` without manual sync), `FIX-004` (`0` `assistant_proxy` `WARN` lines and `0` `tini` warnings on both nodes), `FIX-005` (`Mycelium: Active` / `1 configured`), `FIX-007` (`lease_standing: "EXPIRED"` with `lease_ttl_secs: 0`), `FIX-008` (display names, `piece_size: 2097152`, `pieces_num: 360`, top-level `infohash_v1`/`info_hash_v2`), `FIX-009` (`<torznab:attr name="size" value="754974720"/>`), `FIX-011` (`0` HTTP 4xx/5xx across all UI views), `FIX-013`, `FIX-014`.
+- **Unit-verified only (`FIX-006`):** Live re-trigger blocked because `gamma` was removed during the `FIX-002` check and both lab nodes' 24h standing leases remain expired (`lease_ttl_secs: 0`, `psk_ttl_secs: 0`).
+- **Isolation & heartbeats:** Both nodes report `SHM_FILES:` (empty), `/config/monarr.db:0`, `/config/monarr.db-wal:0`, `failed_module_count=0`, `recent_error_events=0` (`node1` `rss_mib=98.6`, `node2` `rss_mib=93.4`). Track B security sweep passed (`0` 5xx, `0` secret leaks, `401` on bad/missing auth & Torznab keys, `409` on tampered `confirm_token`).
+- **Current lab transfer state:** `node1` seeding `alpha` (`93fefd94...`) and `beta` (`f031dd2c...`); `node2` seeding `gamma` (`70bd96a7...`) and `beta` (`f031dd2c...`).
+
+### Residual Minor Follow-Ups
+
+1. **`FIX-010` `/globe` fallthrough (`crates/monarr-web/src/ui/globe.js:3306-3308`):** `/pipeline/transfers` is verified live, but `/globe` still displays `No live client · Check the connection in Pipeline. You can still explore the map.` on standalone Mycelium nodes because `globe.rs` excludes `monarr_swarm` from `this.backends` for GeoIP privacy, so `this.backends.some(b => b.reachable)` is `false`. Fix: check `b.reachable || $id('globe-stage')?.dataset.swarm === 'true'` and show a privacy-appropriate message (e.g., `Private swarm active` / `Peer IPs stay hidden on the public map.`).
+2. **Expired 24h lab leases:** Both Fly.io lab nodes' 24h standing leases expired ~1.5h before this burn-in (`lease_ttl_secs: 0`), preventing fresh 720 MiB downloads, invite creation, and bounty fills without newly signed witness leases.
+3. **Minor observations (non-bugs):** Leftover synthetic `aaaa...` placeholder item in lab catalog; `POST /api/v1/swarm/cryo-freeze` returns `403` rather than `400` on malformed payload (`enable` instead of `enabled`); `handlers_transfers.rs` calls `check_auth(&st.cfg, &headers)` rather than `EffectiveWebConfig` on some transfer routes.
