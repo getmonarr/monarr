@@ -34,6 +34,7 @@ class MockElement {
       },
     };
   }
+  get firstElementChild() { return this.children[0] ?? null; }
   get isConnected() {
     let cur = this;
     while (cur) {
@@ -236,6 +237,12 @@ assert.deepEqual(decomposeSpeedBps(0, true), {value: '', unit: 'unlimited'});
     expected_revision: '2026-12-13T10:00:00Z',
   };
   assert.equal(computeRequestEditPatch(base, {...base}), null);
+  const specials = {...base, seasons: [0, 1]};
+  assert.equal(computeRequestEditPatch(specials, {...specials, seasons: '1,0'}), null);
+  assert.deepEqual(computeRequestEditPatch(specials, {...specials, seasons: '0, 1, 2'}).seasons, [0, 1, 2]);
+  for (const seasons of ['1,,2', ',', '-1', '1.1', '2147483648']) {
+    assert.throws(() => computeRequestEditPatch(base, {...base, seasons}), /season/);
+  }
   const profileOnly = computeRequestEditPatch(base, {...base, quality_profile: 'Ultra-HD'});
   assert.deepEqual(profileOnly, {
     quality_profile: 'Ultra-HD',
@@ -246,12 +253,12 @@ assert.deepEqual(decomposeSpeedBps(0, true), {value: '', unit: 'unlimited'});
   assert.deepEqual(toggle4k, {is_4k: false, expected_revision: '2026-12-13T10:00:00Z'});
 }
 
-// 1. Requests workflow: switching requests clears dirty draft & preserves 4K when untouched.
+// Request drafts and TV specials stay attached to the original request.
 calls.length = 0;
 mockHandlers = {
   'GET /api/v1/requests': {
     items: [
-      {id: 'req-4k', title: 'Dune', status: 'pending', is_4k: true, quality_profile: 'HD-1080p', updated_at: '2026-12-13T10:00:00Z'},
+      {id: 'req-4k', title: 'Dune', kind: 'movie', year: 2021, note: 'One\r\nTwo', status: 'pending', is_4k: true, quality_profile: 'HD-1080p', updated_at: '2026-12-13T10:00:00Z'},
       {id: 'req-sd', title: 'Arrival', status: 'pending', is_4k: false, quality_profile: 'Any', updated_at: '2026-12-13T11:00:00Z'},
       {id: 'req-failed', title: 'Moon', status: 'failed', updated_at: '2026-12-13T12:00:00Z'},
     ],
@@ -276,6 +283,11 @@ const is4kInp = dialog.findOne(e => e.name === 'is_4k');
 const saveReqBtn = dialog.findOne(e => e.tagName === 'BUTTON' && e.textContent === 'Save Changes');
 
 assert.equal(reqSel.value, 'req-4k');
+assert.match(reqSel.options[1].textContent, /^Dune · 2021 · movie/);
+const editNote = dialog.findOne(e => e.name === 'note');
+assert.equal(editNote.tagName, 'TEXTAREA');
+assert.equal(editNote.value, 'One\nTwo');
+assert.equal(dialog.findOne(e => e.name === 'seasons').parentNode.hidden, true);
 assert.equal(profInp.value, 'HD-1080p');
 assert.equal(is4kInp.checked, true);
 const retryReqBtn = dialog.findOne(e => e.tagName === 'BUTTON' && e.textContent === 'Retry Selected');
@@ -289,16 +301,18 @@ reqSel.value = 'req-4k';
 reqSel.dispatch('change');
 assert.equal(saveReqBtn.disabled, false);
 
-// Dirty draft on A, then switch to B -> B's clean baseline replaces dirty draft.
+// A's draft must not spill into B.
 profInp.value = 'Dirty-Draft';
 reqSel.value = 'req-sd';
 reqSel.dispatch('change');
 assert.equal(profInp.value, 'Any');
 assert.equal(is4kInp.checked, false);
 
-// Switch back to A via row Select / Edit button -> A's baseline restored.
+// Returning restores A's draft. Reverting the edit leaves the original baseline.
+profInp.value = 'Separate edit';
 dialog.findOne(e => e.tagName === 'BUTTON' && e.getAttribute('data-select-request') === 'req-4k').click();
-assert.equal(profInp.value, 'HD-1080p');
+assert.equal(profInp.value, 'Dirty-Draft');
+profInp.value = 'HD-1080p';
 assert.equal(is4kInp.checked, true);
 
 // Untouched Save is a no-op (0 PATCH calls).
@@ -308,7 +322,16 @@ assert.equal(calls.filter(c => c.method === 'PATCH').length, 0);
 
 // Edit ONLY quality_profile -> PATCH emits quality_profile + expected_revision and strictly omits is_4k.
 profInp.value = 'Ultra-HD';
+let finishSave;
+mockHandlers['PATCH /api/v1/requests/req-4k'] = () => new Promise(resolve => {finishSave = resolve;});
 saveReqBtn.click();
+reqSel.value = 'req-sd';
+reqSel.dispatch('change');
+assert.equal(reqSel.value, 'req-4k');
+dialog.findOne(e => e.getAttribute('data-tab') === 'rules').click();
+assert.equal(dialog.findOne(e => e.getAttribute('data-tab') === 'requests').getAttribute('aria-selected'), 'true');
+assert.equal(dialog.findOne(e => e.name === 'request_select'), reqSel);
+finishSave({ok: true});
 await flush();
 const patchCall = calls.find(c => c.method === 'PATCH' && c.url === '/api/v1/requests/req-4k');
 assert.ok(patchCall, 'expected PATCH /api/v1/requests/req-4k');
@@ -316,8 +339,24 @@ assert.equal(patchCall.body.quality_profile, 'Ultra-HD');
 assert.equal(patchCall.body.expected_revision, '2026-12-13T10:00:00Z');
 assert.equal('is_4k' in patchCall.body, false, 'is_4k must be omitted when unchanged');
 assert.equal('is4k' in patchCall.body, false, 'is4k must be omitted when unchanged');
+assert.equal('note' in patchCall.body, false, 'editing quality preserves multiline notes');
 assert.equal(patchCall.options.referrerPolicy, 'origin');
 assert.equal(patchCall.options.credentials, 'same-origin');
+
+assert.ok(dialog.findOne(e => e.textContent === 'Saved changes to Dune.'));
+const afterSave = dialog.findOne(e => e.name === 'request_select');
+afterSave.value = 'req-sd';
+afterSave.dispatch('change');
+assert.equal(dialog.findOne(e => e.name === 'quality_profile').value, 'Separate edit');
+
+// Manual tab navigation must not activate a new pane or erase the draft on arrow keys.
+const tabNav = dialog.findOne(e => e.getAttribute('role') === 'tablist');
+const tabButtons = tabNav.children;
+assert.equal(tabButtons.filter(b => b.tabIndex === 0).length, 1);
+tabNav.dispatch('keydown', {target: tabButtons[1], key: 'ArrowRight'});
+assert.equal(document.activeElement, tabButtons[2]);
+assert.equal(tabButtons[1].getAttribute('aria-selected'), 'true');
+assert.equal(dialog.findOne(e => e.name === 'quality_profile').value, 'Separate edit');
 
 // 2. Request Routing Rules structured form (no raw JSON).
 dialog.findOne(e => e.tagName === 'BUTTON' && e.getAttribute('data-tab') === 'rules').click();
@@ -623,15 +662,18 @@ assert.ok(dialog.findOne(e => e.getAttribute('role') === 'status').textContent.i
 field('blocklist_kind').value = 'tv';
 field('blocklist_tmdb').value = '81';
 field('blocklist_reason').value = 'Existing reason';
-button('Blocklist Title').click();
+button('Block title').click();
 await flush();
 assert.deepEqual(calls.find(c => c.method === 'POST').body, {tmdb_id: 81, mediaType: 'tv', reason: 'Existing reason'});
+field('blocklist_reason').value = 'Keep draft';
 button('Unblock').click();
 await flush();
 assert.equal(calls.some(c => c.method === 'DELETE'), false, 'first click only arms Unblock');
 button('Confirm Unblock').click();
 await flush();
 assert.equal(calls.find(c => c.method === 'DELETE').url, '/api/v1/requests/blocklist/81?mediaType=tv');
+assert.equal(field('blocklist_reason').value, 'Keep draft');
+assert.equal(dialog.findAll(e => e.textContent === 'Unblock').length, 0);
 mockHandlers['GET /api/v1/watchlist'] = [];
 button('Watchlist').click();
 await flush();
@@ -1017,7 +1059,11 @@ assert.equal(calls.length, 0, 'still 0 fetches before user click');
 
 // (7b) Clicking button[data-workflow="usenet"] dynamically imports workflows.js and opens Usenet dialog!
 for (const fn of (document.listeners.get('click') || [])) {
-  await fn({target: usenetPill, stopPropagation() {}, preventDefault() {}});
+  await fn({
+    target: usenetPill,
+    composedPath: () => [usenetPill, shellEl, cleanBoot.appEl, document.body, document, window],
+    stopPropagation() {}, preventDefault() {},
+  });
 }
 await flush();
 assert.deepEqual(cleanBoot.importedUrls, ['/assets/monarr-workflows.js?v=__WORKFLOWS_V__']);

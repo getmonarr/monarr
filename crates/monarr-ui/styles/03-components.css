@@ -609,6 +609,10 @@ span.trunc { display: inline-block; vertical-align: bottom; }
 .modal-card.wide { width: min(1040px, 100%); }
 dialog.modal-card { padding: 0; color: var(--ink-1); }
 dialog.workflow-modal { overflow-wrap: anywhere; }
+dialog.workflow-modal::backdrop {
+  background: var(--bg-backdrop, rgb(0 0 0 / .7));
+  backdrop-filter: blur(4px);
+}
 .workflow-modal .row { flex-wrap: wrap; }
 .workflow-modal .field, .workflow-modal .field > *, .workflow-modal .badge,
 .workflow-modal .btn, .workflow-modal .seg-btn { min-width: 0; max-width: 100%; white-space: normal; }

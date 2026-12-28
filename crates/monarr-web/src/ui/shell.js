@@ -137,6 +137,9 @@ D.addEventListener('click', e => {
   if (control && !control.contains(D.activeElement)) control.focus({preventScroll:true, focusVisible:false});
 }, true);
 D.addEventListener('click', e => {
+  // Keep the tool's menu open so closing the dialog can return focus to it.
+  // A tab change may already have removed the clicked element.
+  if (e.composedPath().some(node => node.tagName === 'DIALOG')) return;
   // A click on artwork or a row need not move browser focus.
   trigger = e.target.closest('button,a[href],[tabindex="0"]')
     || e.target.closest('.poster-card,.series-row,tr.clickable')?.querySelector('button');

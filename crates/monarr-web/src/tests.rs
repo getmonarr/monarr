@@ -18012,8 +18012,8 @@ async fn p17b_served_boot_asset_matches_ui_bundle_and_fits_2mib_budget() {
         "served /assets/monarr-boot.js must keep all on-demand UI modules strictly lazy"
     );
     assert!(
-        served_boot.contains("monarr-workflows-bar"),
-        "served /assets/monarr-boot.js must mount inline #monarr-workflows-bar"
+        served_boot.contains("button[data-workflow]"),
+        "served /assets/monarr-boot.js must handle clicks on the Tools menu buttons"
     );
     let eager_mutated = format!(
         "{served_boot}\n(async()=>{{await import('/assets/monarr-workflows.js?v=1234');}})();"

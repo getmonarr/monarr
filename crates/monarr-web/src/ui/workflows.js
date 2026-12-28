@@ -10,22 +10,13 @@ function token() {
 }
 
 function safeErrorMessage(status, payload) {
-  const detail = payload && typeof payload.error === 'string' && payload.error.trim()
-    ? payload.error.trim().slice(0, 180)
-    : (payload && typeof payload.message === 'string' && payload.message.trim()
-      ? payload.message.trim().slice(0, 180)
-      : '');
-  if (status === 401 || status === 403) {
-    return 'Sign-in or elevated permission is required for this workflow.';
-  }
-  if (status === 409) {
-    return detail || 'Conflict: the target state changed. Refresh and retry.';
-  }
-  if (status === 503) {
-    return detail || 'This native module is currently unavailable or disabled.';
-  }
-  if (detail) return detail;
-  return 'Workflow request failed (' + status + ').';
+  if (status === 401) return 'Sign in again to continue.';
+  if (status === 403) return 'Your account cannot perform this action.';
+  const detail = [payload?.error, payload?.message].find(s => typeof s === 'string' && s.trim());
+  if (detail) return detail.trim().slice(0, 180);
+  if (status === 409) return 'This changed. Refresh and review it again.';
+  if (status === 503) return 'This service is unavailable or disabled.';
+  return 'Request failed (' + status + ').';
 }
 
 async function api(path, options = {}) {
@@ -272,35 +263,25 @@ function parseJsonInput(raw, fallback) {
   return JSON.parse(trimmed);
 }
 
-function parseIntCsv(raw) {
-  const text = String(raw || '').trim();
-  if (!text) return [];
-  const out = [];
-  const seen = new Set();
-  for (const part of text.split(',')) {
-    const t = part.trim();
-    if (!t) continue;
-    const n = Number(t);
-    if (!Number.isInteger(n) || n <= 0) {
-      throw new Error('Expected comma-separated positive integers.');
+function parseIntCsv(raw, seasons = false) {
+  const values = Array.isArray(raw) ? raw : String(raw ?? '').trim();
+  if (!values.length) return [];
+  const out = new Set();
+  for (const part of Array.isArray(values) ? values : values.split(',')) {
+    const n = Number(part);
+    if (!/^\d+$/.test(String(part).trim()) || !Number.isSafeInteger(n)
+      || (seasons ? n > 2147483647 : n < 1)) {
+      throw new Error(seasons ? 'Separate whole season numbers with commas. Use 0 for specials.'
+        : 'Enter positive tag numbers separated by commas.');
     }
-    if (!seen.has(n)) {
-      seen.add(n);
-      out.push(n);
-    }
+    out.add(n);
   }
-  return out;
+  return [...out];
 }
 
 function normalizeSeasonsValue(raw) {
-  if (Array.isArray(raw)) {
-    const nums = raw.map(Number).filter(n => Number.isInteger(n) && n > 0);
-    return Array.from(new Set(nums)).sort((a, b) => a - b);
-  }
-  if (typeof raw === 'string' && raw.trim()) {
-    return parseIntCsv(raw).sort((a, b) => a - b);
-  }
-  return [];
+  if (raw === 'all') return [];
+  return parseIntCsv(raw, true).sort((a, b) => a - b);
 }
 
 function normalizeRequestBaseline(it) {
@@ -311,7 +292,7 @@ function normalizeRequestBaseline(it) {
     root_path: String(it.root_path ?? it.rootPath ?? it.root_folder ?? it.rootFolder ?? '').trim(),
     seasons,
     seasons_csv: seasons.join(', '),
-    note: String(it.note ?? it.notes ?? '').trim(),
+    note: String(it.note ?? it.notes ?? '').replace(/\r\n?/g, '\n').trim(),
     is_4k: Boolean(it.is_4k ?? it.is4k ?? false),
     expected_revision: String(it.updated_at ?? it.updatedAt ?? it.revision ?? '').trim() || null,
   };
@@ -436,15 +417,28 @@ const WORKFLOW_META = {
 function workflowTabs(container, tabs, dataset, report, render) {
   const nav = el('div', 'segmented');
   nav.setAttribute('role', 'tablist');
+  nav.setAttribute('aria-label', 'Tools');
+  nav.addEventListener('keydown', e => {
+    const buttons = [...nav.children], count = buttons.length;
+    const i = buttons.indexOf(e.target);
+    if (i < 0 || e.altKey || e.ctrlKey || e.metaKey) return;
+    const next = {Home: 0, End: count - 1, ArrowLeft: (i + count - 1) % count, ArrowRight: (i + 1) % count}[e.key];
+    if (!Number.isInteger(next)) return;
+    e.preventDefault();
+    buttons.forEach((b, j) => { b.tabIndex = j === next ? 0 : -1; });
+    buttons[next].focus();
+  });
   const host = el('div', 'stack g-8');
   let selected;
   function select(active, force = false) {
-    if (active === selected && !force) return;
+    if (!force && (active === selected || host.firstElementChild?.inert)) return;
     selected = active;
     for (const child of nav.children) {
       const on = child.dataset.tab === active;
       child.classList.toggle('active', on);
       child.setAttribute('aria-selected', String(on));
+      child.tabIndex = on ? 0 : -1;
+      if (on) host.setAttribute('aria-labelledby', child.id);
     }
     const pane = el('div', 'stack g-8');
     host.replaceChildren(pane);
@@ -457,8 +451,10 @@ function workflowTabs(container, tabs, dataset, report, render) {
     });
   }
   for (const [key, label] of tabs) {
-    nav.append(btn('seg-btn', label, () => { select(key); }, {'data-tab': key, role: 'tab', 'aria-selected': 'false'}));
+    nav.append(btn('seg-btn', label, () => { select(key); }, {'data-tab': key, role: 'tab', id: 'tool-' + key, 'aria-controls': 'tool-panel'}));
   }
+  host.id = 'tool-panel';
+  host.setAttribute('role', 'tabpanel');
   container.append(nav, host);
   select(tabs.some(([key]) => key === dataset.tab) ? dataset.tab : tabs[0][0]);
 }
@@ -558,6 +554,8 @@ function destination(path, label) {
 }
 
 function renderRequestsWorkflow(container, setStatus, dataset = {}) {
+  const drafts = new Map();
+  let selectedRequest, receipt;
   const tabs = [
     ['watchlist', 'Watchlist'],
     ['requests', 'Requests'],
@@ -567,57 +565,63 @@ function renderRequestsWorkflow(container, setStatus, dataset = {}) {
   ];
   workflowTabs(container, tabs, dataset, setStatus, async (active, pane, setStatus, loadTab) => {
     try {
-      if (active === 'watchlist') {
-        setStatus('info', 'Loading watchlist…');
-        const data = await api('/api/v1/watchlist');
-        const items = Array.isArray(data.items) ? data.items : (Array.isArray(data) ? data : []);
-        setStatus('info', 'Save titles here to find them later. Requesting a title is optional.');
-
+      if (active === 'watchlist' || active === 'blocklist') {
+        const block = active === 'blocklist';
+        const endpoint = block ? '/api/v1/requests/blocklist' : '/api/v1/watchlist';
+        const data = await api(endpoint);
+        const items = data.items || data;
+        if (!Array.isArray(items)) throw new Error('Could not load the ' + active + '.');
+        setStatus('info', block
+          ? (items.length ? items.length + ' blocklisted. ' : '') + 'Blocking stops new requests for this title across accounts.'
+          : 'Save titles to find them later. Requesting a title is optional.');
         const form = el('div', 'row wrap g-8');
-        const tmdb = inputField('TMDB ID', {name: 'watchlist_tmdb', type: 'number', min: 1, placeholder: '603'});
-        const kind = inputField('Kind', {name: 'watchlist_kind', select: true, options: [['movie', 'Movie'], ['tv', 'TV']], value: 'movie'});
-        const title = inputField('Title (optional)', {name: 'watchlist_title', cls: 'input-sm sensitive-text', placeholder: 'The Matrix'});
-        const autoReq = checkboxField('Also request this title if watchlist sync is enabled', false, 'watchlist_auto_request');
-        const addBtn = btn('btn sm primary', 'Add to Watchlist', async () => {
+        const tmdb = inputField('TMDB ID', {name: active + '_tmdb', type: 'number', min: 1, placeholder: '603'});
+        const kind = inputField('Kind', {name: active + '_kind', select: true, options: [['movie', 'Movie'], ['tv', 'TV']], value: 'movie'});
+        const title = inputField('Title (optional)', {name: active + '_title', cls: 'input-sm sensitive-text'});
+        const extra = block
+          ? inputField('Reason (optional)', {name: 'blocklist_reason', cls: 'input-sm sensitive-text'})
+          : checkboxField('Also request this title if watchlist sync is enabled', false, 'watchlist_auto_request');
+        const addBtn = btn('btn sm primary', block ? 'Block title' : 'Add to Watchlist', async () => {
           const id = Number(tmdb.inp.value);
           if (!Number.isSafeInteger(id) || id <= 0) {
             setStatus('danger', 'Choose a search result or enter a positive TMDB ID.');
             return;
           }
+          const body = {tmdb_id: id, mediaType: kind.inp.value, title: title.inp.value.trim() || undefined};
+          if (block) body.reason = extra.inp.value.trim() || undefined;
+          else body.auto_request = extra.inp.checked;
           try {
-            await api('/api/v1/watchlist', {
-              method: 'POST',
-              body: {
-                tmdb_id: id,
-                mediaType: kind.inp.value,
-                title: title.inp.value.trim() || undefined,
-                auto_request: autoReq.inp.checked,
-              },
-            });
-            setStatus('ok', 'Added TMDB #' + id + ' to watchlist.');
+            pane.inert = true;
+            await api(endpoint, {method: 'POST', body});
             await loadTab();
           } catch (err) {
             setStatus('danger', err.message);
+          } finally {
+            pane.inert = false;
           }
         });
-        form.append(autoReq.wrap, addBtn);
-        pane.append(titlePicker('watchlist', kind, tmdb, title), form);
+        form.append(extra.wrap, addBtn);
+        pane.append(titlePicker(active, kind, tmdb, title), form);
 
         const list = el('div', 'ops-scroll-list');
-        if (!items.length) list.append(el('div', 'field-hint', 'Watchlist is empty.'));
+        const empty = el('div', 'field-hint', block ? 'No blocked titles.' : 'Watchlist is empty.');
+        if (!items.length) list.append(empty);
         for (const it of items) {
           const row = el('div', 'row spread g-8');
-          const id = it.tmdb_id || it.tmdbId || '';
+          const id = it.tmdb_id || it.tmdbId;
           const mediaType = it.mediaType || it.media_type || it.kind;
-          const lbl = (it.title || 'TMDB #' + id) + ' · ' + (mediaType || 'media')
+          const label = (it.title || 'TMDB #' + id) + ' · ' + (mediaType || 'media')
+            + (it.reason ? ' · ' + it.reason : '')
             + (it.auto_request || it.autoRequest ? ' · auto-request' : '');
-          row.append(el('span', 'fs-sm sensitive-text', lbl));
-          if (id) {
-            row.append(armBtn('btn xs danger', 'Remove', 'Confirm Remove', async () => {
+          row.append(el('span', 'fs-sm sensitive-text', label));
+          if (id && mediaType) {
+            const action = block ? 'Unblock' : 'Remove';
+            row.append(armBtn('btn xs danger', action, 'Confirm ' + action, async () => {
               try {
-                await api('/api/v1/watchlist/' + enc(id) + '?mediaType=' + enc(mediaType), {method: 'DELETE'});
-                setStatus('ok', 'Removed TMDB #' + id + ' from watchlist.');
-                await loadTab();
+                await api(endpoint + '/' + enc(id) + '?mediaType=' + enc(mediaType), {method: 'DELETE'});
+                row.remove();
+                if (!list.children.length) list.append(empty);
+                setStatus('ok', 'Removed ' + label + ' from ' + active + '.');
               } catch (err) {
                 setStatus('danger', err.message);
               }
@@ -643,7 +647,8 @@ function renderRequestsWorkflow(container, setStatus, dataset = {}) {
         ]);
         const profiles = extractQualityProfiles(profData);
         const roots = extractStorageRoots(cfgData);
-        setStatus('info', 'Choose a request to review it. You can edit pending requests and retry failed ones.');
+        setStatus(receipt ? 'ok' : 'info', receipt || 'You can edit pending requests and retry failed ones.');
+        receipt = '';
 
         const profileListId = 'monarr-wf-req-profiles';
         const rootListId = 'monarr-wf-req-roots';
@@ -658,10 +663,9 @@ function renderRequestsWorkflow(container, setStatus, dataset = {}) {
           const id = String(it.id ?? '');
           if (!id) continue;
           reqMap.set(id, it);
-          const is4kFlag = Boolean(it.is_4k ?? it.is4k ?? false);
-          const lbl = '#' + id + ' · ' + (it.title || it.media_title || 'Untitled')
-            + ' [' + (it.status || 'unknown') + ']' + (is4kFlag ? ' · 4K' : '');
-          reqOptions.push([id, lbl]);
+          const label = [it.title || it.media_title || 'Untitled', it.year, it.kind || it.mediaType,
+            it.status, (it.is_4k ?? it.is4k) && '4K', '#' + id].filter(Boolean).join(' · ');
+          reqOptions.push([id, label]);
         }
 
         const reqSelect = inputField('Selected Request', {name: 'request_select', select: true, options: reqOptions});
@@ -669,43 +673,58 @@ function renderRequestsWorkflow(container, setStatus, dataset = {}) {
         const revHint = el('div', 'field-hint mono', 'Select a request to edit.');
         const quality = inputField('Quality Profile', {name: 'quality_profile', list: profileListId, placeholder: 'HD-1080p'});
         const rootPath = inputField('Root Folder', {name: 'root_path', cls: 'input-sm sensitive-text', list: rootListId, placeholder: '/media/movies'});
-        const seasons = inputField('Season numbers, separated by commas', {name: 'seasons', placeholder: '1, 2'});
-        const note = inputField('Note', {name: 'note', cls: 'input-sm sensitive-text', placeholder: 'Optional note'});
+        const seasons = inputField('Seasons (0 for specials, blank for all)', {name: 'seasons', placeholder: '1, 2'});
+        const note = inputField('Note (optional)', {name: 'note', textarea: true, rows: 2, cls: 'input-sm sensitive-text'});
         const is4k = checkboxField('4K', false, 'is_4k');
 
-        let baseline = null;
+        let baseline;
+        const fields = [quality, rootPath, seasons, note, is4k];
+        function remember() {
+          if (!baseline || reqMap.get(baseline.id)?.status !== 'pending') return;
+          const values = {
+            quality_profile: quality.inp.value, root_path: rootPath.inp.value,
+            seasons: seasons.inp.value, note: note.inp.value, is_4k: is4k.inp.checked,
+          };
+          try {
+            if (!computeRequestEditPatch(baseline, values)) {
+              drafts.delete(baseline.id);
+              return;
+            }
+          } catch { /* Keep incomplete season lists until the user saves. */ }
+          drafts.set(baseline.id, {baseline, values});
+        }
+        for (const field of fields) field.inp.addEventListener('input', remember);
 
         function selectRequestById(id) {
-          const chosen = reqMap.get(String(id || ''));
+          if (pane.inert) {
+            reqSelect.inp.value = selectedRequest;
+            return;
+          }
+          remember();
+          const chosen = reqMap.get(id);
+          selectedRequest = chosen ? id : '';
           editBtn.disabled = chosen?.status !== 'pending';
           retryBtn.hidden = retryBtn.disabled = chosen?.status !== 'failed';
           editBtn.hidden = editBtn.disabled;
           fieldsRow.hidden = !chosen;
-          seasons.wrap.hidden = ['movie', 'film'].includes(chosen?.mediaType || chosen?.media_type || chosen?.kind);
+          seasons.wrap.hidden = (chosen?.kind || chosen?.mediaType || chosen?.media_type) !== 'tv';
           btnRow.hidden = editBtn.hidden && retryBtn.hidden;
-          for (const field of [quality, rootPath, seasons, note, is4k]) {
+          for (const field of fields) {
             field.inp.disabled = editBtn.disabled;
           }
-          reqSelect.inp.value = chosen ? String(chosen.id) : '';
-          if (!chosen) {
-            baseline = null;
-            quality.inp.value = '';
-            rootPath.inp.value = '';
-            seasons.inp.value = '';
-            note.inp.value = '';
-            is4k.inp.checked = false;
-            revHint.textContent = 'Select a request to edit.';
-            return;
-          }
-          baseline = normalizeRequestBaseline(chosen);
-          quality.inp.value = baseline.quality_profile;
-          rootPath.inp.value = baseline.root_path;
-          seasons.inp.value = baseline.seasons_csv;
-          note.inp.value = baseline.note;
-          is4k.inp.checked = baseline.is_4k;
-          revHint.textContent = editBtn.disabled
-            ? retryBtn.disabled ? 'This request is read-only.' : 'This request failed. Retry it after fixing the original problem.'
-            : 'Changes apply only to this request.';
+          reqSelect.inp.value = selectedRequest;
+          const draft = !editBtn.disabled && drafts.get(id);
+          baseline = chosen && (draft?.baseline || normalizeRequestBaseline(chosen));
+          const values = draft?.values || baseline;
+          quality.inp.value = values?.quality_profile || '';
+          rootPath.inp.value = values?.root_path || '';
+          seasons.inp.value = draft ? values.seasons : baseline?.seasons_csv || '';
+          note.inp.value = values?.note || '';
+          is4k.inp.checked = !!values?.is_4k;
+          revHint.textContent = !chosen ? 'Select a request to edit.'
+            : draft ? 'Unsaved changes. Save before closing.'
+            : !editBtn.disabled ? 'Changes apply only to this request.'
+            : retryBtn.disabled ? 'This request is read-only.' : 'Retry after fixing the original problem.';
         }
 
         reqSelect.inp.addEventListener('change', () => selectRequestById(reqSelect.inp.value));
@@ -715,44 +734,40 @@ function renderRequestsWorkflow(container, setStatus, dataset = {}) {
             setStatus('danger', 'Select a request before saving.');
             return;
           }
-          let patch;
+          remember();
+          const id = baseline.id;
+          const draft = drafts.get(id);
+          if (!draft) return setStatus('info', 'No changes to save.');
           try {
-            patch = computeRequestEditPatch(baseline, {
-              quality_profile: quality.inp.value,
-              root_path: rootPath.inp.value,
-              seasons: seasons.inp.value,
-              note: note.inp.value,
-              is_4k: is4k.inp.checked,
-            });
-          } catch (err) {
-            setStatus('danger', err.message);
-            return;
-          }
-          if (!patch) {
-            setStatus('info', 'No fields changed; nothing to save.');
-            return;
-          }
-          try {
-            await api('/api/v1/requests/' + enc(baseline.id), {method: 'PATCH', body: patch});
-            setStatus('ok', 'Updated request #' + baseline.id + '.');
+            const patch = computeRequestEditPatch(baseline, draft.values);
+            pane.inert = true;
+            await api('/api/v1/requests/' + enc(id), {method: 'PATCH', body: patch});
+            drafts.delete(id);
+            receipt = 'Saved changes to ' + (reqMap.get(id).title || id) + '.';
             await loadTab();
           } catch (err) {
             setStatus('danger', err.message);
+          } finally {
+            pane.inert = false;
           }
         });
 
         async function retryRequest(id) {
           const item = reqMap.get(id);
-          if (item?.status !== 'failed') return;
+          if (pane.inert || item?.status !== 'failed') return;
           const {expected_revision} = normalizeRequestBaseline(item);
           try {
+            remember();
+            pane.inert = true;
             await api('/api/v1/requests/' + enc(id) + '/retry', {
               method: 'POST', body: expected_revision ? {expected_revision} : {},
             });
-            setStatus('ok', 'Retried request #' + id + '.');
+            receipt = 'Retried ' + (item.title || id) + '.';
             await loadTab();
           } catch (err) {
             setStatus('danger', err.message);
+          } finally {
+            pane.inert = false;
           }
         }
         const retryBtn = btn('btn sm', 'Retry Selected', () => retryRequest(baseline?.id));
@@ -768,12 +783,9 @@ function renderRequestsWorkflow(container, setStatus, dataset = {}) {
 
         const list = el('div', 'ops-scroll-list');
 
-        for (const it of items.slice(0, 50)) {
+        for (const [id, txt] of reqOptions.slice(1, 51)) {
+          const it = reqMap.get(id);
           const row = el('div', 'row spread g-8');
-          const id = String(it.id ?? '');
-          const is4kFlag = Boolean(it.is_4k ?? it.is4k ?? false);
-          const txt = '#' + id + ' · ' + (it.title || it.media_title || 'Untitled')
-            + ' [' + (it.status || 'unknown') + ']' + (is4kFlag ? ' · 4K' : '');
           row.append(el('span', 'fs-sm sensitive-text', txt));
           const acts = el('div', 'flex g-6');
           acts.append(btn('btn xs', it.status === 'pending' ? 'Edit request' : 'View request', () => { selectRequestById(id); reqSelect.inp.focus(); }, {'data-select-request': id}));
@@ -789,7 +801,7 @@ function renderRequestsWorkflow(container, setStatus, dataset = {}) {
           pane.append(all);
         }
 
-        selectRequestById(String(items[0]?.id ?? ''));
+        selectRequestById(reqMap.has(selectedRequest) ? selectedRequest : reqMap.keys().next().value);
       } else if (active === 'rules') {
         setStatus('info', 'Loading request routing rules…');
         const [data, profData, cfgData] = await Promise.all([
@@ -935,59 +947,6 @@ function renderRequestsWorkflow(container, setStatus, dataset = {}) {
           list.append(row);
         }
         pane.append(list, expert.details);
-      } else if (active === 'blocklist') {
-        setStatus('info', 'Loading request blocklist…');
-        const data = await api('/api/v1/requests/blocklist');
-        const items = Array.isArray(data.items) ? data.items : (Array.isArray(data) ? data : []);
-        setStatus('info', items.length ? items.length + ' blocklisted' : '');
-
-        const form = el('div', 'row wrap g-8');
-        const tmdb = inputField('TMDB ID', {name: 'blocklist_tmdb', type: 'number', min: 1, placeholder: '550'});
-        const kind = inputField('Kind', {name: 'blocklist_kind', select: true, options: [['movie', 'Movie'], ['tv', 'TV']], value: 'movie'});
-        const title = inputField('Title (optional)', {name: 'blocklist_title', cls: 'input-sm sensitive-text'});
-        const reason = inputField('Reason (optional)', {name: 'blocklist_reason', placeholder: 'Do not request'});
-        const addBtn = btn('btn sm primary', 'Blocklist Title', async () => {
-          const id = Number(tmdb.inp.value);
-          if (!Number.isSafeInteger(id) || id <= 0) {
-            setStatus('danger', 'Enter a positive TMDB ID.');
-            return;
-          }
-          try {
-            await api('/api/v1/requests/blocklist', {
-              method: 'POST',
-              body: {tmdb_id: id, mediaType: kind.inp.value, title: title.inp.value.trim() || undefined, reason: reason.inp.value.trim() || undefined},
-            });
-            setStatus('ok', 'Added TMDB #' + id + ' to blocklist.');
-            await loadTab();
-          } catch (err) {
-            setStatus('danger', err.message);
-          }
-        });
-        form.append(reason.wrap, addBtn);
-        pane.append(el('p', 'field-hint', 'Blocking prevents new requests for this title across accounts. You can unblock it here.'),
-          titlePicker('blocklist', kind, tmdb, title), form);
-
-        const list = el('div', 'ops-scroll-list');
-        if (!items.length) list.append(el('div', 'field-hint', 'Blocklist is empty.'));
-        for (const it of items) {
-          const row = el('div', 'row spread g-8');
-          const id = it.tmdb_id || it.tmdbId || '';
-          const mediaType = it.mediaType || it.media_type || it.kind;
-          row.append(el('span', 'fs-sm sensitive-text', 'TMDB #' + id + ' · ' + (mediaType || 'media') + (it.title ? ' · ' + it.title : '') + (it.reason ? ' — ' + it.reason : '')));
-          if (id) {
-            row.append(armBtn('btn xs danger', 'Unblock', 'Confirm Unblock', async () => {
-              try {
-                await api('/api/v1/requests/blocklist/' + enc(id) + '?mediaType=' + enc(mediaType), {method: 'DELETE'});
-                setStatus('ok', 'Removed TMDB #' + id + ' from blocklist.');
-                await loadTab();
-              } catch (err) {
-                setStatus('danger', err.message);
-              }
-            }));
-          }
-          list.append(row);
-        }
-        pane.append(list);
       } else if (active === 'issues') {
         setStatus('info', 'Loading issues…');
         const data = await api('/api/v1/issues');
@@ -2671,7 +2630,6 @@ function renderOfflineImportWorkflow(container, setStatus) {
   runRow.append(mode.wrap, appSel.wrap, snapPath.wrap, sourceInst.wrap, preview);
   reset();
 
-  // Structured Books Variant Evaluator (ReadingVariantTarget vs ReadingVariantCandidate)
   const variantBox = el('details', 'wf-manual stack g-8');
   variantBox.append(el('summary', '', 'Compare two book editions'),
     el('p', 'field-hint', 'Check if an ebook or audiobook matches what you wanted. This comparison is separate from the backup and makes no changes.'));
