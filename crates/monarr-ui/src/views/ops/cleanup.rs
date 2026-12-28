@@ -901,7 +901,7 @@ impl Cleanup {
                     if number(&v, "uncertain") > 0 {
                         self.app.toast(
                             "warn",
-                            "Some files still need review. See File check needed for the next step.",
+                            "Check finished. Some cleanup records are still on hold.",
                         );
                     } else {
                         self.app.toast(
@@ -1519,7 +1519,7 @@ impl Cleanup {
             ));
         }
         el_role(
-            if pending.is_empty() {
+            if pending.is_empty() && unreadable.is_empty() {
                 "field-hint"
             } else {
                 "banner warn stack"

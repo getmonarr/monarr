@@ -166,7 +166,10 @@ runWithBrowserSession(async ({ page, base, errors }) => {
   await page.getByText(/Previously stopped transfers/).waitFor();
   await page.getByText(/left in the original folders/).waitFor();
   assert.equal(await checkAgain.count(), 0);
-  assert.ok(await damagedRecord.isVisible());
+  // Once all verifiable records are resolved, the remaining hold stays
+  // prominent and the interface offers no action that cannot succeed.
+  assert.ok(await page.locator('.banner.warn[role="status"]').filter({ has: damagedRecord }).isVisible());
+  assert.equal(await page.getByText(/File check needed/).count(), 0);
   assert.deepEqual(recoveryRequests, [{ action: 'reconcile' }]);
   await page.evaluate(() => localStorage.removeItem('monarr_incognito'));
   assert.deepEqual(errors, []);
