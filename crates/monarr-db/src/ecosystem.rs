@@ -1637,6 +1637,38 @@ impl Database {
         Ok(self.count_enabled_admin_users().await? > 0)
     }
 
+    /// An enabled role alone cannot take over from a first-run sign-in token.
+    /// Browser sign-in reserves identifiers beginning with "__" and rejects
+    /// any username or email matching a second account, even a disabled one.
+    pub async fn has_sign_in_capable_admin(&self, allow_plex: bool) -> Result<bool> {
+        self.with_conn(move |conn| {
+            conn.query_row(
+                "SELECT EXISTS (
+                    SELECT 1 FROM users AS u
+                    WHERE u.enabled != 0 AND lower(trim(u.role)) = 'admin' AND (
+                        (?1 AND trim(u.plex_user_id) != '') OR
+                        (trim(u.password_hash) != '' AND (
+                            (trim(u.username) != '' AND substr(u.username, 1, 2) != '__'
+                             AND NOT EXISTS (
+                                SELECT 1 FROM users other
+                                WHERE other.email = u.username AND other.id != u.id
+                             )) OR
+                            (trim(u.email) != '' AND substr(u.email, 1, 2) != '__'
+                             AND NOT EXISTS (
+                                SELECT 1 FROM users other
+                                WHERE other.username = u.email AND other.id != u.id
+                             ))
+                        ))
+                    )
+                )",
+                params![allow_plex],
+                |row| row.get(0),
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))
+        })
+        .await
+    }
+
     /// Ensure `artwork.hmac_secret` is stored sealed in `secrets_vault`, transparently migrating
     /// any legacy plaintext `kv_settings` row and deleting the plaintext `kv_settings` entry.
     pub async fn ensure_vault_sealed_artwork_hmac_secret(
@@ -3513,6 +3545,41 @@ fn map_transition_snapshot_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Tran
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn sign_in_capable_admin_requires_an_available_login_method() {
+        let db = Database::open_in_memory().unwrap();
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO users (id, username, role, enabled, password_hash, created_at, updated_at)
+                 VALUES ('a', 'owner', 'admin', 1, NULL, datetime('now'), datetime('now')),
+                        ('d', 'disabled', 'admin', 0, 'hash', datetime('now'), datetime('now')),
+                        ('r', 'reader', 'requester', 1, 'hash', datetime('now'), datetime('now'))",
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))
+        })
+        .await
+        .unwrap();
+        assert!(db.has_enabled_admin_user().await.unwrap());
+        assert!(!db.has_sign_in_capable_admin(true).await.unwrap());
+
+        db.with_conn(|conn| {
+            conn.execute_batch("UPDATE users SET plex_user_id = '123' WHERE id = 'a'")
+                .map_err(|e| MonarrError::Database(e.to_string()))
+        })
+        .await
+        .unwrap();
+        assert!(db.has_sign_in_capable_admin(true).await.unwrap());
+        assert!(!db.has_sign_in_capable_admin(false).await.unwrap());
+
+        db.with_conn(|conn| {
+            conn.execute_batch("UPDATE users SET password_hash = 'hash' WHERE id = 'a'")
+                .map_err(|e| MonarrError::Database(e.to_string()))
+        })
+        .await
+        .unwrap();
+        assert!(db.has_sign_in_capable_admin(false).await.unwrap());
+    }
 
     async fn fetch_arr_command(db: &Database, domain: &str, id: u64) -> ArrCommandRow {
         db.get_arr_command(domain, id).await.unwrap().unwrap()

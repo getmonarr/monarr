@@ -30,7 +30,7 @@ const SALT_LEN: usize = 16;
 const HASH_LEN: usize = 32;
 const SESSION_TOKEN_BYTES: usize = 32;
 const MAX_PASSWORD_LEN: usize = 1024;
-const MIN_PASSWORD_LEN: usize = 8;
+const MIN_PASSWORD_CHARS: usize = 8;
 const KDF_ACQUIRE_TIMEOUT_SECS: u64 = 5;
 
 /// Granular Seerr-compatible user roles.
@@ -521,15 +521,17 @@ impl PasswordHasher for Pbkdf2PasswordHasher {
     }
 }
 
+// Enforce the character minimum only when creating a password. Existing
+// passwords made under the old byte minimum must still verify unchanged.
 fn validate_password_bounds(password: &str) -> Result<()> {
-    if password.len() < MIN_PASSWORD_LEN {
-        return Err(MonarrError::Parse(format!(
-            "password must be at least {MIN_PASSWORD_LEN} characters"
-        )));
-    }
     if password.len() > MAX_PASSWORD_LEN {
         return Err(MonarrError::Parse(format!(
-            "password exceeds maximum length ({MAX_PASSWORD_LEN})"
+            "password exceeds the maximum of {MAX_PASSWORD_LEN} bytes"
+        )));
+    }
+    if password.chars().count() < MIN_PASSWORD_CHARS {
+        return Err(MonarrError::Parse(format!(
+            "password must be at least {MIN_PASSWORD_CHARS} characters"
         )));
     }
     Ok(())
@@ -1146,9 +1148,6 @@ impl AuthService {
                 }
             }
         }
-        if let Some(p) = patch.permissions {
-            user.permissions = p;
-        }
         if let Some(m) = patch.movie_quota_limit {
             user.movie_quota_limit = m;
         }
@@ -1172,6 +1171,27 @@ impl AuthService {
         }
         if let Some(v) = patch.allow_4k_requests {
             user.allow_4k_requests = v;
+        }
+        if let Some(p) = patch.permissions {
+            user.permissions = p;
+        }
+        // Explicit denials override overlapping grants in either a replacement mask
+        // or the stored mask. Preserve all unrelated permissions.
+        if (patch.auto_approve_movies == Some(false) || patch.auto_approve_tv == Some(false))
+            && user.permissions.has_raw_bit(Permission::AutoApprove)
+        {
+            // A mask-only grant covered both kinds. Keep the unedited kind enabled.
+            user.auto_approve_movies = patch.auto_approve_movies.unwrap_or(true);
+            user.auto_approve_tv = patch.auto_approve_tv.unwrap_or(true);
+            user.permissions.revoke(Permission::AutoApprove);
+        }
+        if patch.allow_4k_requests == Some(false) {
+            // 4K automatic approval itself grants 4K requests.
+            user.auto_approve_4k = false;
+            user.permissions.revoke(Permission::Request4k);
+            user.permissions.revoke(Permission::AutoApprove4k);
+        } else if patch.auto_approve_4k == Some(false) {
+            user.permissions.revoke(Permission::AutoApprove4k);
         }
         if let Some(v) = patch.enabled {
             user.enabled = v;
@@ -2817,6 +2837,21 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn new_password_bounds_keep_legacy_multibyte_sign_ins() {
+        let old = "caféété"; // Seven characters, ten bytes.
+        let stored = "$pbkdf2-sha256$i=1000$bW9uYXJyLXRlc3Qtc2FsdA$MFVNhmOZYf+htq+9VyOELmTgDdnuFHbhH8ADhHU4k6s";
+        let current = Argon2idPasswordHasher::for_tests();
+        let legacy = Pbkdf2PasswordHasher::for_tests();
+        assert!(current.hash_password(old).await.is_err());
+        assert!(legacy.hash_password(old).await.is_err());
+        assert!(current.verify_password(old, stored).await.unwrap());
+        assert!(legacy.verify_password(old, stored).await.unwrap());
+        assert!(validate_password_bounds("caféétés").is_ok());
+        assert!(validate_password_bounds(&"é".repeat(512)).is_ok());
+        assert!(validate_password_bounds(&"é".repeat(513)).is_err());
+    }
+
+    #[tokio::test]
     async fn passwords_stored_by_argon2_0_5_still_verify() {
         let stored = "$argon2id$v=19$m=19456,t=2,p=1$bW9uYXJyLXRlc3Qtc2FsdA$M2j7Cx8B0qldBch3N0mE93yxbrbinuMgGiZPdi7kuN4";
         let hasher = Argon2idPasswordHasher::default();
@@ -3200,6 +3235,51 @@ mod tests {
         assert!(legacy.permissions.contains(Permission::AutoApprove));
         assert!(legacy.can_request(false));
         assert!(!legacy.is_admin());
+    }
+
+    #[tokio::test]
+    async fn sign_in_capable_admin_needs_an_unambiguous_login() {
+        let db = Database::open_in_memory().unwrap();
+        let auth = test_auth(&db);
+        let admin = auth
+            .create_user(
+                serde_json::from_value(json!({"username":"alex@example.org", "role":"admin"}))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(!db.has_sign_in_capable_admin(false).await.unwrap());
+        auth.create_user(
+            serde_json::from_value(json!({"username":"reader", "email":"alex@example.org"}))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        auth.update_user(
+            &admin.id,
+            UpdateUserInput {
+                password: Some(SecretString::new("test-password")),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!db.has_sign_in_capable_admin(false).await.unwrap());
+        auth.update_user(
+            &admin.id,
+            UpdateUserInput {
+                email: Some(Some("owner@example.org".into())),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(db.has_sign_in_capable_admin(false).await.unwrap());
+        let (owner, _) = auth
+            .authenticate_local("owner@example.org", "test-password", None, None)
+            .await
+            .unwrap();
+        assert_eq!(owner.id, admin.id);
     }
 
     #[tokio::test]
@@ -4497,6 +4577,144 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(users_count, 1);
+    }
+
+    #[tokio::test]
+    async fn request_permission_edits_revoke_only_selected_grants_across_reload() {
+        let db = Database::open_in_memory().unwrap();
+        let auth = test_auth(&db);
+        let user = auth
+            .create_user(
+                serde_json::from_value(json!({
+                    "username": "account-settings",
+                    "role": "requester",
+                    "auto_approve_movies": true,
+                    "auto_approve_tv": true,
+                    "auto_approve_4k": true,
+                    "allow_4k_requests": true,
+                    "permissions": PermissionFlags::REQUEST.union(PermissionFlags::PLAYBACK)
+                }))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        let preserved = auth
+            .update_user(
+                &user.id,
+                UpdateUserInput {
+                    display_name: Some(Some("New name".into())),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(preserved.permissions, user.permissions);
+        assert!(preserved.permissions.contains(Permission::AutoApprove));
+        auth.update_user(
+            &user.id,
+            UpdateUserInput {
+                auto_approve_movies: Some(false),
+                auto_approve_4k: Some(false),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let saved = auth.get_user_by_id(&user.id).await.unwrap().unwrap();
+        assert!(!saved.auto_approve_movies && saved.auto_approve_tv);
+        assert!(!saved.permissions.contains(Permission::AutoApprove));
+        assert!(!saved.permissions.contains(Permission::AutoApprove4k));
+        assert!(saved.can_request(true) && saved.can_playback());
+
+        auth.update_user(
+            &user.id,
+            UpdateUserInput {
+                auto_approve_4k: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        auth.update_user(
+            &user.id,
+            UpdateUserInput {
+                allow_4k_requests: Some(false),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let saved = auth.get_user_by_id(&user.id).await.unwrap().unwrap();
+        assert!(!saved.can_request(true) && !saved.auto_approve_4k);
+        assert!(saved.can_request(false) && saved.can_playback() && saved.auto_approve_tv);
+
+        let manager = auth
+            .update_user(
+                &user.id,
+                UpdateUserInput {
+                    role: Some(UserRole::Manager),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(manager.can_manage_requests() && manager.can_request(true));
+        let requester = auth
+            .update_user(
+                &user.id,
+                UpdateUserInput {
+                    role: Some(UserRole::Requester),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(requester.permissions, PermissionFlags::REQUEST);
+        assert!(!requester.auto_approve_movies && !requester.auto_approve_tv);
+        assert!(!requester.auto_approve_4k && !requester.allow_4k_requests);
+
+        // An omitted, previously enabled automatic approval must not restore 4K.
+        auth.update_user(
+            &user.id,
+            UpdateUserInput {
+                auto_approve_4k: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        auth.update_user(
+            &user.id,
+            UpdateUserInput {
+                permissions: Some(PermissionFlags::REQUEST),
+                allow_4k_requests: Some(false),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let saved = auth.get_user_by_id(&user.id).await.unwrap().unwrap();
+        assert_eq!(saved.permissions, PermissionFlags::REQUEST);
+        assert!(!saved.can_request(true) && !saved.auto_approve_4k);
+
+        // A contradictory broad grant must not override the explicit denials.
+        auth.update_user(
+            &user.id,
+            UpdateUserInput {
+                permissions: Some(user.permissions),
+                allow_4k_requests: Some(false),
+                auto_approve_movies: Some(false),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let saved = auth.get_user_by_id(&user.id).await.unwrap().unwrap();
+        assert_eq!(
+            saved.permissions,
+            PermissionFlags::REQUEST.union(PermissionFlags::PLAYBACK)
+        );
+        assert!(!saved.auto_approve_movies && saved.auto_approve_tv);
     }
 
     #[tokio::test]

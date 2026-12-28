@@ -443,6 +443,33 @@ impl ReqState {
         }
     }
 
+    fn invite_created(self, response: &Value, requested_role: &str, requested_uses: u32) -> String {
+        let issued_role = match s_field(response, &["assigned_role", "role"]) {
+            "" => requested_role,
+            role => role,
+        };
+        let role = match issued_role {
+            "manager" => "Manager",
+            "admin" => "Admin",
+            "viewer" => "Viewer",
+            _ => "Requester",
+        };
+        let uses = response["max_uses"]
+            .as_u64()
+            .unwrap_or(u64::from(requested_uses));
+        let receipt = crate::api::sbuf!(
+            role,
+            " invite created for ",
+            uses,
+            if uses == 1 { " account." } else { " accounts." },
+            " Copy the link to share it privately."
+        );
+        // A privileged or reusable link is a choice for this invitation only.
+        let _ = self.inv_role.try_set("requester".into());
+        let _ = self.inv_max_uses.try_set("1".into());
+        receipt
+    }
+
     fn run_discover(&self) {
         self.movie_page.set(1);
         self.discover_items.reset();
@@ -883,6 +910,8 @@ fn discover_results(
             Ok(value) => value,
             Err(view) => return view,
         };
+        let missing_movie_search =
+            kind == "movie" && value.get("tmdb_configured").and_then(Value::as_bool) == Some(false);
         let studio = s_field(&value, &["studio"]).to_string();
         let page = i_field(&value, &["page"]).max(1);
         let pages = i_field(&value, &["total_pages"]);
@@ -910,6 +939,25 @@ fn discover_results(
             });
         }
         if list.is_empty() && studio.is_empty() {
+            if missing_movie_search {
+                if is_admin(app) {
+                    return d::el2(
+                        "request-note",
+                        d::p_t(
+                            "workspace-description",
+                            "Movie search needs a TMDB API key.".into(),
+                        ),
+                        d::btn("btn", "Set up movie search", move || {
+                            super::settings::open_vault(app, "media.tmdb_api_key")
+                        }),
+                    );
+                }
+                return d::p_t(
+                    "workspace-description",
+                    "Movie search is unavailable. Ask your server administrator to set it up."
+                        .into(),
+                );
+            }
             return d::p_t(
                 "workspace-description",
                 if trending {
@@ -1894,6 +1942,18 @@ fn quota_row_label(
     }
 }
 
+// These invites require a verified account on redemption. The local sign-up
+// page accepts only a code, username and password, even with a prefilled URL.
+fn linked_invite_help(invite: &Value) -> Option<&'static str> {
+    let scope = invite.get("scope")?;
+    match s_field(scope, &["provider"]) {
+        "plex" => Some("Requires a linked Plex account. Share the code with the account holder."),
+        "jellyfin" => Some("Requires a linked Jellyfin account. Share the code with the account holder."),
+        "" if s_field(scope, &["server_instance"]).is_empty() => None,
+        _ => Some("Requires a verified account on the linked media server. Share the code with the account holder."),
+    }
+}
+
 fn invite_uses(raw: &str) -> Option<u32> {
     raw.trim()
         .parse::<u32>()
@@ -1908,11 +1968,102 @@ fn parse_quota_num(raw: &str, min: u32, max: u32) -> Option<u32> {
         .filter(|n| *n >= min && *n <= max)
 }
 
+// Reflect the effective account grants returned by Seerr. Never write a complete
+// permissions mask from this editor: it also contains unrelated access rights.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+struct RequestGrants {
+    admin: bool,
+    movies: bool,
+    tv: bool,
+    four_k: bool,
+    auto_four_k: bool,
+}
+
+impl RequestGrants {
+    fn role_defaults(role: &str) -> Self {
+        let granted = matches!(role, "manager" | "admin");
+        Self {
+            admin: role == "admin",
+            movies: granted,
+            tv: granted,
+            four_k: granted,
+            auto_four_k: granted,
+        }
+    }
+
+    fn from_user(user: &Value) -> Self {
+        // See seerr::auth::Permission::bit. The account flags and mask are additive.
+        let bits = user["permissions"].as_u64().unwrap_or_default();
+        if s_field(user, &["role"]).eq_ignore_ascii_case("admin") || bits & (1 << 7) != 0 {
+            return Self::role_defaults("admin");
+        }
+        let auto = bits & (1 << 2) != 0;
+        Self {
+            admin: false,
+            movies: auto || b_field(user, &["auto_approve_movies"]),
+            tv: auto || b_field(user, &["auto_approve_tv"]),
+            four_k: bits & (1 << 1) != 0 || b_field(user, &["allow_4k_requests"]),
+            auto_four_k: bits & (1 << 3) != 0 || b_field(user, &["auto_approve_4k"]),
+        }
+    }
+
+    fn write_changes(self, original: Self, body: &mut Value) {
+        if original.admin {
+            return;
+        }
+        // A standalone automatic-approval grant can exist without 4K request access.
+        // Leave that hidden grant alone unless the user actually turns off 4K.
+        let auto_four_k = if self.four_k {
+            self.auto_four_k
+        } else {
+            !original.four_k && original.auto_four_k
+        };
+        for (key, old, new) in [
+            ("auto_approve_movies", original.movies, self.movies),
+            ("auto_approve_tv", original.tv, self.tv),
+            ("allow_4k_requests", original.four_k, self.four_k),
+            ("auto_approve_4k", original.auto_four_k, auto_four_k),
+        ] {
+            if new != old {
+                body[key] = json!(new);
+            }
+        }
+    }
+}
+
+// The server protects the last enabled account with the admin role, even if
+// other accounts have a separate admin permission.
+fn enabled_admin_role(user: &Value) -> bool {
+    s_field(user, &["role"]).eq_ignore_ascii_case("admin")
+        && user["enabled"].as_bool().unwrap_or(true)
+}
+
+fn new_admin_login_error(
+    role: &str,
+    enabled: bool,
+    username: &str,
+    email: &str,
+    password: &str,
+) -> Option<&'static str> {
+    if role != "admin" || !enabled {
+        return None;
+    }
+    if password.is_empty() {
+        return Some("Set a password so this admin can sign in, or leave the account disabled.");
+    }
+    if username.starts_with("__") && (email.is_empty() || email.starts_with("__")) {
+        return Some("Choose a username without the reserved __ prefix or add a sign-in email.");
+    }
+    None
+}
+
 #[derive(Clone, Copy)]
 struct UserAdminUi {
     modal_open: RwSignal<bool>,
     editing_id: RwSignal<Option<String>>,
     editing_self: RwSignal<bool>,
+    last_admin: RwSignal<bool>,
+    original: RwSignal<(String, RequestGrants)>,
     saving: RwSignal<bool>,
     err: RwSignal<String>,
     usage_hint: RwSignal<String>,
@@ -1946,6 +2097,8 @@ impl UserAdminUi {
             modal_open: d::sig_bool(false),
             editing_id: d::sig_opt_str(),
             editing_self: d::sig_bool(false),
+            last_admin: d::sig_bool(false),
+            original: RwSignal::new(Default::default()),
             saving: d::sig_bool(false),
             err: d::sig_str(""),
             usage_hint: d::sig_str(""),
@@ -1973,8 +2126,29 @@ impl UserAdminUi {
         }
     }
 
+    fn baseline(self, role: &str) -> RequestGrants {
+        self.original.with_untracked(|(saved_role, saved)| {
+            if saved_role == role {
+                *saved
+            } else {
+                RequestGrants::role_defaults(role)
+            }
+        })
+    }
+
+    fn choose_role(self, role: String) {
+        let grants = self.baseline(&role);
+        self.role.set(role);
+        self.aa_mv.set(grants.movies);
+        self.aa_tv.set(grants.tv);
+        self.allow_4k.set(grants.four_k);
+        self.aa_4k.set(grants.auto_four_k);
+    }
+
     #[inline(never)]
     fn open_create(self) {
+        self.last_admin.set(false);
+        self.original.set(Default::default());
         self.editing_id.set(None);
         self.editing_self.set(false);
         self.err.set(String::new());
@@ -1982,7 +2156,7 @@ impl UserAdminUi {
         self.username.set(String::new());
         self.display_name.set(String::new());
         self.email.set(String::new());
-        self.role.set("requester".into());
+        self.choose_role("requester".into());
         self.enabled.set(true);
         self.password.set(String::new());
         self.mv_mode.set("default".into());
@@ -1991,10 +2165,6 @@ impl UserAdminUi {
         self.tv_mode.set("default".into());
         self.tv_limit.set(self.def_tv.get_untracked());
         self.tv_days.set("7".into());
-        self.aa_mv.set(false);
-        self.aa_tv.set(false);
-        self.allow_4k.set(false);
-        self.aa_4k.set(false);
         self.modal_open.set(true);
     }
 
@@ -2052,7 +2222,8 @@ impl UserAdminUi {
     }
 
     #[inline(never)]
-    fn open_edit(self, u: &Value, is_self: bool) {
+    fn open_edit(self, u: &Value, is_self: bool, last_admin: bool) {
+        self.last_admin.set(last_admin);
         let id = s_field(u, &["id"]).to_string();
         self.editing_id.set(Some(id.clone()));
         self.editing_self.set(is_self);
@@ -2063,8 +2234,10 @@ impl UserAdminUi {
             .set(s_field(u, &["display_name"]).to_string());
         self.email.set(s_field(u, &["email"]).to_string());
         let r = s_field(u, &["role"]).to_ascii_lowercase();
-        self.role
-            .set(if r.is_empty() { "requester".into() } else { r });
+        let role = if r.is_empty() { "requester".into() } else { r };
+        self.original
+            .set((role.clone(), RequestGrants::from_user(u)));
+        self.choose_role(role);
         self.enabled
             .set(u.get("enabled").and_then(Value::as_bool).unwrap_or(true));
         self.password.set(String::new());
@@ -2086,10 +2259,6 @@ impl UserAdminUi {
             self.tv_days,
             self.def_tv,
         );
-        self.aa_mv.set(b_field(u, &["auto_approve_movies"]));
-        self.aa_tv.set(b_field(u, &["auto_approve_tv"]));
-        self.allow_4k.set(b_field(u, &["allow_4k_requests"]));
-        self.aa_4k.set(b_field(u, &["auto_approve_4k"]));
         self.modal_open.set(true);
         let hint_sig = self.usage_hint;
         let edit_sig = self.editing_id;
@@ -2115,6 +2284,9 @@ impl UserAdminUi {
 
     #[inline(never)]
     fn submit(self, app: AppState) {
+        if self.saving.get_untracked() {
+            return;
+        }
         let is_edit = self.editing_id.get_untracked().is_some();
         let is_self = self.editing_self.get_untracked();
         let uname = self.username.get_untracked().trim().to_string();
@@ -2123,43 +2295,67 @@ impl UserAdminUi {
             return;
         }
         let pw = self.password.get_untracked();
-        if !pw.is_empty() && pw.chars().count() < 8 {
-            self.err
-                .set("Password must be at least 8 characters.".into());
-            return;
+        if !pw.is_empty() {
+            if let Some(error) = crate::components::auth_gate::new_password_error(&pw) {
+                self.err.set(error.into());
+                return;
+            }
         }
         let role = self.role.get_untracked();
-        let Some((mv_lim, mv_days)) =
-            Self::parse_quota_pair("Movie", self.mv_mode, self.mv_limit, self.mv_days, self.err)
-        else {
-            return;
-        };
-        let Some((tv_lim, tv_days)) =
-            Self::parse_quota_pair("TV", self.tv_mode, self.tv_limit, self.tv_days, self.err)
-        else {
-            return;
-        };
         let dn = self.display_name.get_untracked().trim().to_string();
         let em = self.email.get_untracked().trim().to_string();
+        if !is_edit {
+            if let Some(error) =
+                new_admin_login_error(&role, self.enabled.get_untracked(), &uname, &em, &pw)
+            {
+                self.err.set(error.into());
+                return;
+            }
+        }
         let mut body = json!({
             "display_name": if dn.is_empty() { Value::Null } else { json!(dn) },
             "email": if em.is_empty() { Value::Null } else { json!(em) },
-            "movie_quota_limit": mv_lim.map_or(Value::Null, |n| json!(n)),
-            "movie_quota_days": mv_days,
-            "tv_quota_limit": tv_lim.map_or(Value::Null, |n| json!(n)),
-            "tv_quota_days": tv_days,
-            "auto_approve_movies": self.aa_mv.get_untracked(),
-            "auto_approve_tv": self.aa_tv.get_untracked(),
-            "allow_4k_requests": self.allow_4k.get_untracked(),
-            "auto_approve_4k": self.allow_4k.get_untracked() && self.aa_4k.get_untracked(),
         });
+        let baseline = self.baseline(&role);
+        if !baseline.admin && matches!(role.as_str(), "manager" | "requester") {
+            let Some((mv_lim, mv_days)) = Self::parse_quota_pair(
+                "Movie",
+                self.mv_mode,
+                self.mv_limit,
+                self.mv_days,
+                self.err,
+            ) else {
+                return;
+            };
+            let Some((tv_lim, tv_days)) =
+                Self::parse_quota_pair("TV", self.tv_mode, self.tv_limit, self.tv_days, self.err)
+            else {
+                return;
+            };
+            body["movie_quota_limit"] = mv_lim.map_or(Value::Null, |n| json!(n));
+            body["movie_quota_days"] = json!(mv_days);
+            body["tv_quota_limit"] = tv_lim.map_or(Value::Null, |n| json!(n));
+            body["tv_quota_days"] = json!(tv_days);
+            let grants = RequestGrants {
+                admin: baseline.admin,
+                movies: self.aa_mv.get_untracked(),
+                tv: self.aa_tv.get_untracked(),
+                four_k: self.allow_4k.get_untracked(),
+                auto_four_k: self.aa_4k.get_untracked(),
+            };
+            grants.write_changes(baseline, &mut body);
+        }
         if let Some(o) = body.as_object_mut() {
             if !is_edit {
                 o.insert("username".into(), json!(uname));
             }
             if !is_self {
-                o.insert("role".into(), json!(role));
-                o.insert("enabled".into(), json!(self.enabled.get_untracked()));
+                if !self.last_admin.get_untracked() {
+                    if self.original.with_untracked(|(saved, _)| saved != &role) {
+                        o.insert("role".into(), json!(role));
+                    }
+                    o.insert("enabled".into(), json!(self.enabled.get_untracked()));
+                }
                 if !pw.is_empty() {
                     o.insert("password".into(), json!(pw));
                 }
@@ -2180,13 +2376,17 @@ impl UserAdminUi {
             ep,
             body,
             Box::new(move |_| {
-                self.modal_open.set(false);
-                self.password.set(String::new());
+                let _ = self.modal_open.try_set(false);
+                let _ = self.password.try_set(String::new());
                 app.toast("ok", ok_msg);
                 app.trigger_refresh();
             }),
             Box::new(move |e| {
-                let _ = self.err.try_set(e);
+                if self.modal_open.try_get_untracked() == Some(true) {
+                    self.err.set(e);
+                } else {
+                    app.toast("danger", e);
+                }
             }),
             Some(Box::new(move || {
                 let _ = self.saving.try_set(false);
@@ -2207,44 +2407,40 @@ fn quota_editor_block(
         vec![
             d::div_t("field-label", title.to_string()),
             d::field_select(
-                "Mode",
+                "Request limit",
                 mode,
                 &[
-                    ("default", "Use the server default"),
+                    ("default", "Use the server amount"),
                     ("custom", "Custom limit (0 = paused)"),
                 ],
             ),
             d::show_if_boxed(
                 Box::new(move || mode.get() == "custom"),
-                Box::new(move || {
-                    d::el(
-                        "two-col",
-                        vec![
-                            d::field_input_ty("Limit", "number", "0–10000", limit),
-                            d::field_input_ty("Period in days", "number", "7", days),
-                        ],
-                    )
-                }),
+                Box::new(move || d::field_input_ty("Limit", "number", "0–10000", limit)),
             ),
+            d::field_input_ty("Period in days", "number", "1–365", days),
         ],
     )
 }
 
 #[inline(never)]
 fn role_guide(role: RwSignal<String>) -> AnyView {
-    d::dyn_v(move || match role.get().as_str() {
+    d::dyn_v(move || {
+        match role.get().as_str() {
         "admin" => d::div_s(
             "banner warn",
             "Admins can change server settings and manage all accounts.",
         ),
         "manager" => d::div_s(
             "banner warn",
-            "Managers can see everyone’s requests and approve, decline or retry them.",
+            "Managers can review everyone’s requests and issues. New managers also get playback, 4K and automatic approvals.",
         ),
+        "viewer" => d::div_s("field-hint", "Viewers can’t request titles."),
         _ => d::div_s(
             "field-hint",
             "Requesters can ask for titles, track their own requests and report issues.",
         ),
+    }
     })
 }
 
@@ -2252,15 +2448,17 @@ fn render_user_modal(app: AppState, ui: UserAdminUi) -> AnyView {
     let body = std::sync::Arc::new(move || {
         let is_edit = ui.editing_id.get().is_some();
         let is_self = ui.editing_self.get();
+        let admin_access = move || ui.role.with(|role| ui.baseline(role).admin);
         let role_sel = view! {
             <div class="field">
                 <label for="user-role" class="field-label">"Role"</label>
                 <select id="user-role"
                     aria-label="Role"
-                    disabled=move || ui.editing_self.get()
+                    disabled=move || ui.editing_self.get() || ui.last_admin.get()
                     prop:value=move || ui.role.get()
-                    on:change=move |ev| ui.role.set(event_target_value(&ev))
+                    on:change=move |ev| ui.choose_role(event_target_value(&ev))
                 >
+                    {ui.original.with_untracked(|(role, _)| (role == "viewer").then(|| view! { <option value="viewer">"Viewer"</option> }))}
                     <option value="requester">"Requester"</option>
                     <option value="manager">"Manager"</option>
                     <option value="admin">"Admin"</option>
@@ -2271,7 +2469,7 @@ fn render_user_modal(app: AppState, ui: UserAdminUi) -> AnyView {
         let enabled_chk = d::check_ex(
             "Account enabled",
             Box::new(move || ui.enabled.get()),
-            Box::new(move || ui.editing_self.get()),
+            Box::new(move || ui.editing_self.get() || ui.last_admin.get()),
             Box::new(move |v| ui.enabled.set(v)),
         );
         let uname_view = if is_edit {
@@ -2288,7 +2486,7 @@ fn render_user_modal(app: AppState, ui: UserAdminUi) -> AnyView {
         let pw_view = if is_self {
             d::div_t(
                 "field-hint",
-                "To change your own password, use account password settings (requires current password).".into(),
+                "You can’t reset your own password from this screen.".into(),
             )
         } else {
             d::el(
@@ -2304,10 +2502,17 @@ fn render_user_modal(app: AppState, ui: UserAdminUi) -> AnyView {
                         if is_edit {"Leave blank to keep the current password"}else{"At least 8 characters"},
                         ui.password,
                     ),
-                    d::div_t(
-                        "field-hint",
-                        if is_edit {"Changing the password signs this user out on all devices."}else{"Without a password, this person can’t sign in locally. Use an invite link if they should choose their own password."}.into(),
-                    ),
+                    d::dyn_v(move || {
+                        let admin = ui.role.with(|r| r == "admin");
+                        let hint = match (is_edit, admin) {
+                            (false, true) if !ui.enabled.get() => "Set a password before enabling this admin.",
+                            (false, true) => "A password is required for a new admin. Choose Password on the sign-in screen to use this account.",
+                            (true, true) => "This admin needs a password or linked Plex sign-in. Resetting the password signs them out on all devices.",
+                            (true, false) => "Changing the password signs this user out on all devices.",
+                            (false, false) => "Without a password, this person can’t sign in locally. Use an invite link if they should choose their own password.",
+                        };
+                        d::div_s("field-hint", hint)
+                    }),
                 ],
             )
         };
@@ -2317,11 +2522,15 @@ fn render_user_modal(app: AppState, ui: UserAdminUi) -> AnyView {
                 Box::new(move || d::div_t("banner danger", ui.err.get())),
             ),
             d::show_if_boxed(
-                Box::new(move || ui.editing_self.get()),
+                Box::new(move || ui.editing_self.get() || ui.last_admin.get()),
                 Box::new(move || {
-                    d::div_t(
-                        "banner warn",
-                        "You cannot demote or disable your own admin account.".into(),
+                    d::div_s(
+                        "field-hint",
+                        if ui.editing_self.get() {
+                            "You can’t change your own role or disable your account."
+                        } else {
+                            "Enable another admin before changing this account’s role or disabling it."
+                        },
                     )
                 }),
             ),
@@ -2339,24 +2548,50 @@ fn render_user_modal(app: AppState, ui: UserAdminUi) -> AnyView {
                     role_sel,
                 ],
             ),
-            role_guide(ui.role),
+            d::dyn_v(move || {
+                if admin_access() && ui.role.get() != "admin" {
+                    d::div_s("banner warn", "A separate admin permission gives this account full server access despite its assigned role.")
+                } else {
+                    role_guide(ui.role)
+                }
+            }),
+            d::show_if(
+                move || is_edit && ui.role.with(|r| ui.original.with(|(old, _)| r != old)),
+                || {
+                    d::div_s("banner warn", "Changing roles replaces the previous role’s permissions with the new role’s defaults.")
+                },
+            ),
             enabled_chk,
+            d::show_if(
+                move || is_edit && !ui.enabled.get(),
+                || {
+                    d::div_s(
+                        "field-hint",
+                        "Disabling this account signs the user out on all devices.",
+                    )
+                },
+            ),
             pw_view,
             d::show_if_boxed(
                 Box::new(move || !ui.usage_hint.get().is_empty()),
                 Box::new(move || d::div_t("field-hint", ui.usage_hint.get())),
             ),
             d::show_if_boxed(
-                Box::new(move || ui.role.get() == "admin"),
+                Box::new(admin_access),
                 Box::new(|| {
                     d::div_t(
                         "field-hint",
-                        "Admins always have unlimited requests.".into(),
+                        "Admin access includes unlimited requests and automatic approvals, including 4K.".into(),
                     )
                 }),
             ),
             d::show_if_boxed(
-                Box::new(move || ui.role.get() != "admin"),
+                Box::new(move || {
+                    !admin_access()
+                        && ui
+                            .role
+                            .with(|r| matches!(r.as_str(), "manager" | "requester"))
+                }),
                 Box::new(move || {
                     d::details_box(
                         "work-disclosure",
@@ -2369,13 +2604,21 @@ fn render_user_modal(app: AppState, ui: UserAdminUi) -> AnyView {
                     )
                 }),
             ),
-            d::el(
+            d::show_if(
+                move || {
+                    !admin_access()
+                        && ui
+                            .role
+                            .with(|r| r == "requester" || (is_edit && r == "manager"))
+                },
+                move || {
+                    d::el(
                 "subbox stack",
                 vec![
-                    d::div_s("field-label", "Automatic approvals"),
+                    d::div_s("field-label", "Account permissions"),
                     d::div_s(
                         "field-hint",
-                        "Approved titles may download without a separate review.",
+                        "Auto-approved requests may download without review. Server-wide approvals still apply.",
                     ),
                     d::el(
                         "two-col",
@@ -2385,11 +2628,13 @@ fn render_user_modal(app: AppState, ui: UserAdminUi) -> AnyView {
                             d::checkbox_row("check-row", "Allow 4K Requests", ui.allow_4k),
                             d::show_if(
                                 move || ui.allow_4k.get(),
-                                move || d::checkbox_row("check-row", "Auto-approve 4K", ui.aa_4k),
+                                move || d::checkbox_row("check-row", "Include 4K in automatic approvals", ui.aa_4k),
                             ),
                         ],
                     ),
                 ],
+            )
+                },
             ),
             d::el(
                 "flex wrap",
@@ -2427,15 +2672,21 @@ fn render_user_modal(app: AppState, ui: UserAdminUi) -> AnyView {
 fn render_users_invites_tab(app: AppState, st: ReqState) -> AnyView {
     let ui = UserAdminUi::new();
     let defaults_failed = d::sig_bool(false);
+    let defaults_fetch = crate::state::FetchSeq::new();
+    let newest_invite = d::sig_opt_str();
     Effect::new(move |_| {
         let _t = app.refresh_tick.get();
         if ui.def_editing.get_untracked() || ui.def_saving.get_untracked() {
             return;
         }
         defaults_failed.set(false);
+        let seq = defaults_fetch.next();
         fetch_json(
             "/api/v1/config".into(),
             Box::new(move |v| {
+                if !defaults_fetch.is_current(seq) {
+                    return;
+                }
                 if let Some(req) = v.get("arr").and_then(|a| a.get("requests")) {
                     let (Some(dm), Some(dt)) = (
                         req.get("default_movie_weekly_quota")
@@ -2453,7 +2704,9 @@ fn render_users_invites_tab(app: AppState, st: ReqState) -> AnyView {
                 }
             }),
             Some(Box::new(move |_| {
-                let _ = defaults_failed.try_set(true);
+                if defaults_fetch.is_current(seq) {
+                    defaults_failed.set(true);
+                }
             })),
             None,
         );
@@ -2484,11 +2737,19 @@ fn render_users_invites_tab(app: AppState, st: ReqState) -> AnyView {
                     d::span_t("field-hint", summary),
                     d::show_if(
                         move || ui.def_loaded.get(),
-                        move || d::btn("btn xs", "Edit limits", move || ui.def_editing.set(true)),
+                        move || {
+                            d::btn("btn xs", "Edit limits", move || {
+                                defaults_fetch.invalidate();
+                                ui.def_editing.set(true);
+                            })
+                        },
                     ),
                 ],
             )
         } else {
+            // Keep the committed values intact for Cancel and the Add User form.
+            let movie_draft = d::sig_str(&ui.def_movie.get_untracked());
+            let tv_draft = d::sig_str(&ui.def_tv.get_untracked());
             d::el(
                 "user-defaults-strip",
                 vec![
@@ -2501,7 +2762,7 @@ fn render_users_invites_tab(app: AppState, st: ReqState) -> AnyView {
                                 "input-sm w-74",
                                 "0",
                                 "10000",
-                                ui.def_movie,
+                                movie_draft,
                             ),
                         ],
                     ),
@@ -2509,21 +2770,22 @@ fn render_users_invites_tab(app: AppState, st: ReqState) -> AnyView {
                         "invite-uses-field",
                         vec![
                             d::label_for("def-tv-quota", "TV / 7d".into()),
-                            num_input_id("def-tv-quota", "input-sm w-74", "0", "10000", ui.def_tv),
+                            num_input_id("def-tv-quota", "input-sm w-74", "0", "10000", tv_draft),
                         ],
                     ),
+                    d::div_s("field-hint", "Applies to accounts using server limits. Zero pauses requests for that type."),
                     d::btn_busy_lbl(
                         "btn xs primary",
                         "Save Defaults",
                         "Saving...",
                         Box::new(move || ui.def_saving.get()),
                         Box::new(move || {
-                            let Some(m) = parse_quota_num(&ui.def_movie.get_untracked(), 0, 10_000)
+                            let Some(m) = parse_quota_num(&movie_draft.get_untracked(), 0, 10_000)
                             else {
                                 app.toast("danger", "Movie default quota must be 0–10000");
                                 return;
                             };
-                            let Some(t) = parse_quota_num(&ui.def_tv.get_untracked(), 0, 10_000)
+                            let Some(t) = parse_quota_num(&tv_draft.get_untracked(), 0, 10_000)
                             else {
                                 app.toast("danger", "TV default quota must be 0–10000");
                                 return;
@@ -2541,7 +2803,9 @@ fn render_users_invites_tab(app: AppState, st: ReqState) -> AnyView {
                                     }
                                 }),
                                 Box::new(move |_| {
-                                    ui.def_editing.set(false);
+                                    let _ = ui.def_movie.try_set(m.to_string());
+                                    let _ = ui.def_tv.try_set(t.to_string());
+                                    let _ = ui.def_editing.try_set(false);
                                     app.toast("ok", "Default quotas saved");
                                     app.trigger_refresh();
                                 }),
@@ -2552,7 +2816,7 @@ fn render_users_invites_tab(app: AppState, st: ReqState) -> AnyView {
                             );
                         }),
                     ),
-                    d::btn("btn xs", "Cancel", move || ui.def_editing.set(false)),
+                    d::btn_dis_fn("btn xs", "Cancel", Box::new(move || ui.def_saving.get()), "", Box::new(move || ui.def_editing.set(false))),
                 ],
             )
         }
@@ -2568,10 +2832,18 @@ fn render_users_invites_tab(app: AppState, st: ReqState) -> AnyView {
                     d::el(
                         "flex wrap",
                         vec![
-                            d::btn("btn sm primary", "+ Add User", move || ui.open_create()),
+                            d::btn_dis_fn(
+                                "btn sm primary",
+                                "+ Add User",
+                                Box::new(move || ui.saving.get()),
+                                "",
+                                Box::new(move || ui.open_create()),
+                            ),
+                            d::details_box("work-disclosure", "", d::text("Import Plex friends"), vec![
+                                d::div_s("field-hint", "Creates enabled requester accounts for all eligible Plex friends. Existing accounts are skipped."),
                             d::btn_busy_lbl(
                                 "btn sm",
-                                "Import Plex Friends",
+                                "Import eligible friends",
                                 "Importing...",
                                 Box::new(move || st.import_plex_busy.get()),
                                 Box::new(move || {
@@ -2585,14 +2857,8 @@ fn render_users_invites_tab(app: AppState, st: ReqState) -> AnyView {
                                                 &v,
                                                 &["imported_count", "friends_imported"],
                                             );
-                                            app.toast(
-                                                "ok",
-                                                crate::api::fmt_wrap(
-                                                    "Imported ",
-                                                    &(cnt),
-                                                    " Plex friend(s)",
-                                                ),
-                                            );
+                                            let skipped = i_field(&v["result"], &["skipped"]);
+                                            app.toast("ok", crate::api::sbuf!("Plex accounts imported · ", cnt, " · Skipped ", skipped));
                                             app.trigger_refresh();
                                         }),
                                         Box::new(move |e| app.toast("danger", e)),
@@ -2602,6 +2868,7 @@ fn render_users_invites_tab(app: AppState, st: ReqState) -> AnyView {
                                     );
                                 }),
                             ),
+                            ]),
                         ],
                     ),
                 ],
@@ -2621,10 +2888,7 @@ fn render_users_invites_tab(app: AppState, st: ReqState) -> AnyView {
                 let auth = app.auth.get();
                 let enabled_admin_count = list
                     .iter()
-                    .filter(|u| {
-                        s_field(u, &["role"]).eq_ignore_ascii_case("admin")
-                            && u.get("enabled").and_then(Value::as_bool).unwrap_or(true)
-                    })
+                    .filter(|u| enabled_admin_role(u))
                     .count();
                 let rows = list
                     .into_iter()
@@ -2638,25 +2902,30 @@ fn render_users_invites_tab(app: AppState, st: ReqState) -> AnyView {
                             uname.clone()
                         };
                         let role = s_field(&u, &["role"]).to_string();
-                        let is_u_admin = role.eq_ignore_ascii_case("admin");
                         let is_u_enabled =
                             u.get("enabled").and_then(Value::as_bool).unwrap_or(true);
                         let is_self = auth.session_user
                             && !auth.username.is_empty()
                             && auth.username.eq_ignore_ascii_case(s_field(&u, &["username"]));
-                        let is_last_admin = is_u_admin && is_u_enabled && enabled_admin_count <= 1;
-                        let aa_mv = b_field(&u, &["auto_approve_movies"]);
-                        let aa_tv = b_field(&u, &["auto_approve_tv"]);
-                        let (aa_tone, aa_lbl) = if is_u_admin {
-                            ("ok", "Auto-Approve: Admin")
+                        let is_last_admin = enabled_admin_role(&u) && enabled_admin_count <= 1;
+                        let grants = RequestGrants::from_user(&u);
+                        let (aa_mv, aa_tv) = (grants.movies, grants.tv);
+                        let (aa_tone, aa_lbl) = if grants.admin {
+                            ("ok", "Admin access")
+                        } else if role == "viewer" {
+                            ("info", "No requests")
                         } else if aa_mv && aa_tv {
-                            ("ok", "Auto-Approve: On")
-                        } else if aa_mv || aa_tv {
-                            ("info", "Auto-Approve: Partial")
+                            ("ok", "Auto-approve movies and TV")
+                        } else if aa_mv {
+                            ("info", "Auto-approve movies")
+                        } else if aa_tv {
+                            ("info", "Auto-approve TV")
                         } else {
-                            ("info", "Auto-Approve: Off")
+                            ("info", "Server approval rules")
                         };
-                        let q_summary = crate::api::sbuf!(
+                        let q_summary = if grants.admin {
+                            "Unlimited requests · Automatic approvals including 4K".to_owned()
+                        } else { crate::api::sbuf!(
                             "Movies ",
                             quota_row_label(
                                 &u,
@@ -2673,7 +2942,7 @@ fn render_users_invites_tab(app: AppState, st: ReqState) -> AnyView {
                                 "tv_quota_limit",
                                 "tv_quota_days"
                             )
-                        );
+                        ) };
                         let u_sv = StoredValue::new(u);
                         let del_sv = StoredValue::new((id, uname));
                         let del_disabled = is_self || is_last_admin;
@@ -2714,9 +2983,9 @@ fn render_users_invites_tab(app: AppState, st: ReqState) -> AnyView {
                                 d::el(
                                     "flex shrink-0",
                                     vec![
-                                        d::btn("btn xs", "Edit", move || {
-                                            u_sv.with_value(|row| ui.open_edit(row, is_self));
-                                        }),
+                                        d::btn_dis_fn("btn xs", "Edit", Box::new(move || ui.saving.get()), "", Box::new(move || {
+                                            u_sv.with_value(|row| ui.open_edit(row, is_self, is_last_admin));
+                                        })),
                                         d::btn_dis_fn(
                                             "btn xs danger",
                                             "Delete",
@@ -2808,13 +3077,19 @@ fn render_users_invites_tab(app: AppState, st: ReqState) -> AnyView {
                                 Box::new(move || {
                                     let role = st.inv_role.get_untracked();
                                     let Some(max_uses) = invite_uses(&st.inv_max_uses.get_untracked()) else { return; };
-                                    run_bool_toast_api(
-                                        app,
-                                        st.inv_creating,
+                                    if st.inv_creating.get_untracked() { return; }
+                                    st.inv_creating.set(true);
+                                    run_api(
                                         "POST",
                                         "/api/v1/auth/invites".to_string(),
                                         json!({ "assigned_role": role, "max_uses": max_uses }),
-                                        "Invite created. Copy the link below to share it.",
+                                        Box::new(move |response| {
+                                            let _ = newest_invite.try_set(response["id"].as_str().map(str::to_owned));
+                                            app.toast("ok", st.invite_created(&response, &role, max_uses));
+                                            app.trigger_refresh();
+                                        }),
+                                        Box::new(move |error| app.toast("danger", error)),
+                                        Some(Box::new(move || { let _ = st.inv_creating.try_set(false); })),
                                     );
                                 }),
                             ),
@@ -2830,12 +3105,18 @@ fn render_users_invites_tab(app: AppState, st: ReqState) -> AnyView {
                 if !requests_portal_available(app) {
                     return unavailable(app);
                 }
-                let list = match admin_read(app, st.invites, &["invites", "items"]) {
+                let mut list = match admin_read(app, st.invites, &["invites", "items"]) {
                     Ok(rows) => rows,
                     Err(view) => return view,
                 };
                 if list.is_empty() {
                     return d::empty();
+                }
+                let newest = newest_invite.get();
+                if let Some(id) = newest.as_deref() {
+                    if let Some(position) = list.iter().position(|row| row["id"].as_str() == Some(id)) {
+                        list[..=position].rotate_right(1);
+                    }
                 }
                 let origin = crate::api::window().location().origin().unwrap_or_default();
                 let rows = list
@@ -2847,14 +3128,15 @@ fn render_users_invites_tab(app: AppState, st: ReqState) -> AnyView {
                         let uses = i_field(&inv, &["uses", "used_count", "use_count"]);
                         let max_uses = i_field(&inv, &["max_uses"]);
                         let expires = s_field(&inv, &["expires_at"]);
-                        let inactive = uses >= max_uses || code.is_empty() ||
-                            (!expires.is_empty() && js_sys::Date::parse(expires) <= js_sys::Date::now());
-                        let share_url = if inactive { "Inactive invite".to_string() } else {
-                            crate::api::sbuf!(origin, "/requests?invite=", url_encode(&code))
+                        let expired = !expires.is_empty() && js_sys::Date::parse(expires) <= js_sys::Date::now();
+                        let inactive = uses >= max_uses || code.is_empty() || expired;
+                        let latest = newest.as_deref() == Some(id.as_str());
+                        let expiry = if expires.is_empty() {
+                            "No expiry".to_owned()
+                        } else {
+                            crate::api::fmt_pre(if expired { "Expired " } else { "Expires " }, &crate::api::short_iso_time(expires))
                         };
-                        let link_copy = share_url.clone();
-                        let code_copy = code.clone();
-                        let id_sv = StoredValue::new(id);
+                        let linked = linked_invite_help(&inv);
                         let meta = if max_uses > 0 {
                             if role.is_empty() {
                                 crate::api::sbuf!(uses, "/", max_uses, " uses")
@@ -2865,76 +3147,50 @@ fn render_users_invites_tab(app: AppState, st: ReqState) -> AnyView {
                             role
                         };
 
-                        let sub_del = if meta.is_empty() {
-                            "Invite link".to_string()
+                        let sub_del = crate::api::sbuf!(meta, " · ", expiry);
+                        let mut top = vec![d::strong_t(meta), d::span_t("field-hint", expiry)];
+                        let mut actions = Vec::new();
+                        if inactive {
+                            if !expired {
+                                top.push(d::span_t("field-hint", if max_uses > 0 && uses >= max_uses { "No uses left" } else { "Inactive invite" }.into()));
+                            }
                         } else {
-                            meta.clone()
-                        };
-                        let top = if inactive {
-                            vec![d::strong_s("Inactive invite"), d::span_t("field-hint",meta)]
-                        }else{
-                            vec![d::strong_t(meta),d::details_box("invite-reveal","",d::text("Show link and code"),vec![
-                                d::div_t("field-hint mono sensitive-text brk-word",share_url),
-                                d::div_t("mono sensitive-text brk-word",code),
-                            ])]
-                        };
-                        d::el(
-                            "subbox row",
-                            vec![
-                                d::el(
-                                    "mw-0 f-1",
-                                    top,
-                                ),
-                                d::el(
-                                    "flex wrap",
-                                    vec![
-                                        d::btn_boxed(
-                                            "btn xs primary",
-                                            "Copy Invite Link".to_string(),
-                                            inactive,
-                                            Box::new(move || {
-                                                copy_to_clipboard(
-                                                    app,
-                                                    &link_copy,
-                                                    "Invite link copied",
-                                                );
-                                            }),
-                                        ),
-                                        d::btn_boxed(
-                                            "btn xs",
-                                            "Copy Code".to_string(),
-                                            inactive,
-                                            Box::new(move || {
-                                                copy_to_clipboard(
-                                                    app,
-                                                    &code_copy,
-                                                    "Invite code copied",
-                                                );
-                                            }),
-                                        ),
-                                        d::btn_boxed(
-                                            "btn xs danger",
-                                            "Revoke".to_string(),
-                                            false,
-                                            Box::new(move || {
-                                                let i = id_sv.get_value();
-                                                app.confirm_delete(
-                                                    "Revoke Invite Link?",
-                                                    sub_del.clone(),
-                                                    "Immediately invalidates this invite link so it can no longer be used to create an account.".to_string(),
-                                                    "Revoke Invite",
-                                                    crate::api::fmt_pre(
-                                                        "/api/v1/auth/invites/",
-                                                        &(url_encode(&i)),
-                                                    ),
-                                                    "Invite revoked",
-                                                );
-                                            }),
-                                        ),
-                                    ],
-                                ),
-                            ],
-                        )
+                            if latest {
+                                top.insert(0, d::status_badge("ok", "Newest invite".into()));
+                            }
+                            let mut details = Vec::new();
+                            if let Some(hint) = linked {
+                                top.push(d::div_s("field-hint", hint));
+                            } else {
+                                let share_url = crate::api::sbuf!(origin, "/requests?invite=", url_encode(&code));
+                                details.push(d::div_t("field-hint mono sensitive-text brk-word", share_url.clone()));
+                                actions.push(d::btn("btn xs primary", "Copy Invite Link", move || {
+                                    copy_to_clipboard(app, &share_url, "Invite link copied");
+                                }));
+                            }
+                            details.push(d::div_t("mono sensitive-text brk-word", code.clone()));
+                            top.push(d::details_box("invite-reveal", "",
+                                d::text(if linked.is_some() { "Show code" } else { "Show link and code" }), details));
+                            actions.push(d::btn(if linked.is_some() { "btn xs primary" } else { "btn xs" }, "Copy Code", move || {
+                                copy_to_clipboard(app, &code, "Invite code copied");
+                            }));
+                        }
+                        actions.push(d::btn_boxed(
+                            "btn xs danger",
+                            "Revoke".to_string(),
+                            id.is_empty(),
+                            Box::new(move || {
+                                app.confirm_delete(
+                                    "Revoke invite?",
+                                    sub_del.clone(),
+                                    "Stops new sign-ups with this invite. Existing accounts keep their access.".to_string(),
+                                    "Revoke Invite",
+                                    crate::api::fmt_pre("/api/v1/auth/invites/", &url_encode(&id)),
+                                    "Invite revoked",
+                                );
+                            }),
+                        ));
+                        d::el2("subbox row", d::el("mw-0 f-1", top), d::el("flex wrap", actions))
                     })
                     .collect();
                 d::el("stack", rows)
@@ -5022,6 +5278,88 @@ mod tests {
         );
         assert!(!super::request_outcome(&json!({"status":"approved"})).contains("is available"));
         assert!(super::request_outcome(&json!({"status":"available"})).contains("is available"));
+    }
+
+    #[test]
+    fn account_role_changes_do_not_copy_previous_grants_into_requester() {
+        use super::{RequestGrants, UserAdminUi};
+        use leptos::prelude::*;
+        Owner::new().with(|| {
+            let ui = UserAdminUi::new();
+            let original = RequestGrants::from_user(&json!({"permissions": 15}));
+            assert_eq!(original, RequestGrants::role_defaults("manager"));
+            ui.original.set(("manager".into(), original));
+            ui.choose_role("requester".into());
+            assert!(!ui.aa_mv.get_untracked() && !ui.aa_tv.get_untracked());
+            assert!(!ui.allow_4k.get_untracked() && !ui.aa_4k.get_untracked());
+            ui.choose_role("manager".into());
+            assert!(ui.allow_4k.get_untracked() && ui.aa_4k.get_untracked());
+            let mut patch = json!({});
+            original.write_changes(ui.baseline("manager"), &mut patch);
+            assert_eq!(patch, json!({}));
+            RequestGrants { movies: false, four_k: false, ..original }.write_changes(original, &mut patch);
+            assert_eq!(patch, json!({"auto_approve_movies":false, "allow_4k_requests":false, "auto_approve_4k":false}));
+
+            let special = json!({"role":"requester","permissions":128,"enabled":true});
+            let admin = RequestGrants::from_user(&special);
+            assert_eq!(admin, RequestGrants::role_defaults("admin"));
+            assert!(!super::enabled_admin_role(&special));
+            assert!(super::enabled_admin_role(&json!({"role":"admin","enabled":true})));
+            assert!(!super::enabled_admin_role(&json!({"role":"admin","enabled":false})));
+            ui.original.set(("requester".into(), admin));
+            assert!(ui.baseline("requester").admin);
+            assert!(!ui.baseline("manager").admin);
+            let mut patch = json!({"display_name":"Renamed"});
+            RequestGrants::default().write_changes(admin, &mut patch);
+            let partial = RequestGrants::from_user(&json!({"role":"requester","permissions":9}));
+            assert!(partial.auto_four_k && !partial.four_k);
+            partial.write_changes(partial, &mut patch);
+            assert_eq!(patch, json!({"display_name":"Renamed"}));
+        });
+    }
+
+    #[test]
+    fn new_enabled_admin_needs_a_browser_login() {
+        use super::new_admin_login_error;
+        assert!(new_admin_login_error("admin", true, "alex", "", "").is_some());
+        assert!(new_admin_login_error("admin", true, "__alex", "", "a-password").is_some());
+        assert!(
+            new_admin_login_error("admin", true, "__alex", "a@example.org", "a-password").is_none()
+        );
+        assert!(new_admin_login_error("admin", false, "alex", "", "").is_none());
+        assert!(new_admin_login_error("requester", true, "alex", "", "").is_none());
+    }
+
+    #[test]
+    fn invite_receipt_describes_the_issued_access_then_resets_the_form() {
+        use leptos::prelude::*;
+        Owner::new().with(|| {
+            let st = super::ReqState::new();
+            st.inv_role.set("manager".into());
+            st.inv_max_uses.set("8".into());
+            let receipt = st.invite_created(
+                &json!({"assigned_role":"manager","max_uses":8}),
+                "requester",
+                1,
+            );
+            assert!(receipt.contains("Manager") && receipt.contains("8 accounts"));
+            assert_eq!(st.inv_role.get_untracked(), "requester");
+            assert_eq!(st.inv_max_uses.get_untracked(), "1");
+            assert!(st
+                .invite_created(&json!({}), "manager", 3)
+                .contains("Manager invite created for 3 accounts"));
+        });
+    }
+
+    #[test]
+    fn invite_links_require_local_redemption() {
+        use super::linked_invite_help;
+        assert!(linked_invite_help(&json!({})).is_none());
+        assert!(linked_invite_help(&json!({"scope":{"allow_playback":true}})).is_none());
+        assert!(linked_invite_help(&json!({"scope":{"provider":"plex"}}))
+            .unwrap()
+            .contains("Plex"));
+        assert!(linked_invite_help(&json!({"scope":{"server_instance":"movies"}})).is_some());
     }
 
     #[test]

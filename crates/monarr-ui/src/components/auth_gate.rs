@@ -69,6 +69,37 @@ fn parse_invite_query() -> Option<String> {
     None
 }
 
+// Match Seerr’s new-password rules. Login still accepts legacy passwords.
+pub(crate) fn new_password_error(password: &str) -> Option<&'static str> {
+    if password.len() > 1024 {
+        Some(
+            "Shorten the password to 1,024 bytes or fewer. Some characters use more than one byte.",
+        )
+    } else if password.chars().count() < 8 {
+        Some("Choose a password with at least 8 characters.")
+    } else {
+        None
+    }
+}
+
+fn invite_error(status: u16, message: &str, code: &str) -> String {
+    let detail = message.to_ascii_lowercase();
+    if status == 429 {
+        "Too many attempts. Wait a few minutes before trying again.".into()
+    } else if detail.contains("expired") || detail.contains("uses exhausted") {
+        "This invite has expired or has no uses left. Ask the server owner for a new link.".into()
+    } else if status == 404 || detail.contains("invite code") && detail.contains("not found") {
+        "This invite wasn’t found. Check the code or ask the server owner for a new link.".into()
+    } else if detail.contains("verified external identity") {
+        "This invite requires a linked media account. Ask the server owner for a local sign-in invite.".into()
+    } else if status == 0 || status >= 500 {
+        "We couldn’t confirm account creation. Try signing in with Password before using the invite again.".into()
+    } else {
+        // Server messages can include the private code verbatim.
+        message.replace(code, "[invite code]")
+    }
+}
+
 fn finish_unlock(
     app: AppState,
     on_unlocked: &std::sync::Arc<dyn Fn() + Send + Sync>,
@@ -247,7 +278,7 @@ pub fn auth_gate(on_unlocked: std::sync::Arc<dyn Fn() + Send + Sync>) -> AnyView
                 | Err(crate::api::ApiError {
                     status: 401 | 403, ..
                 }) => error_msg.set(
-                    "That token didn’t work. Copy the full administrator token for this server."
+                    "That token didn’t work. Check “Where do I find my token?” or sign in with your account."
                         .into(),
                 ),
                 Err(e) => error_msg.set(e.message),
@@ -431,24 +462,28 @@ pub fn auth_gate(on_unlocked: std::sync::Arc<dyn Fn() + Send + Sync>) -> AnyView
             error_msg.set("Complete invite code, username, and password.".to_string());
             return;
         }
+        if let Some(error) = new_password_error(&p) {
+            error_msg.set(error.into());
+            return;
+        }
         busy.set(true);
         error_msg.set(String::new());
         let cb = on_inv.clone();
         spawn_local(async move {
-            let res = api_post(
+            let result = api_post(
                 "/api/v1/auth/invite/redeem",
-                json!({ "code": code, "username": u, "password": p }),
+                json!({ "code": code.clone(), "username": u.clone(), "password": p }),
             )
             .await;
-            let me = match res {
-                Ok(_) => {
-                    invite_code.set(String::new());
-                    invite_pass.set(String::new());
-                    invite_prefilled.set(false);
-                    api_get("/api/v1/auth/me").await
-                }
-                Err(e) => Err(e),
-            };
+            if let Err(e) = result {
+                busy.set(false);
+                error_msg.set(invite_error(e.status, &e.message, &code));
+                return;
+            }
+            invite_code.set(String::new());
+            invite_pass.set(String::new());
+            invite_prefilled.set(false);
+            let me = api_get("/api/v1/auth/me").await;
             busy.set(false);
             match me {
                 Ok(me)
@@ -456,10 +491,15 @@ pub fn auth_gate(on_unlocked: std::sync::Arc<dyn Fn() + Send + Sync>) -> AnyView
                 {
                     finish_unlock(app, &cb, me)
                 }
-                Ok(_) => {
-                    error_msg.set("Invite redeemed. Sign in with your new account.".to_string())
+                _ => {
+                    // Redemption consumed the invite even if the session check failed.
+                    user_in.set(u);
+                    pass_in.set(String::new());
+                    mode.set("password".into());
+                    error_msg.set(
+                        "Your account was created. Enter your new password to sign in.".into(),
+                    );
                 }
-                Err(e) => error_msg.set(e.message),
             }
         });
     };
@@ -535,13 +575,15 @@ pub fn auth_gate(on_unlocked: std::sync::Arc<dyn Fn() + Send + Sync>) -> AnyView
             dom::btn_busy("btn primary","Create account and sign in",busy,submit_invite.clone()),
         ]),
         _ => dom::el("stack",vec![
-            dom::p_s("field-hint","Setting up this server? Use the administrator token. If someone invited you, choose Invite."),
+            dom::p_s("field-hint","Use the admin token for setup. Already have an account? Choose Password or Plex. If you have an invite code, choose Invite."),
             dom::el("auth-token-row",vec![
                 credential("Administrator token", ADMIN_TOKEN_PLACEHOLDER,"off",token_in,Some(reveal_tok),Some(Box::new(submit_token.clone()))),
                 dom::btn_dyn(||"btn",||false,move||if reveal_tok.get() {"Hide token"} else {"Show token"}.to_string(),move||reveal_tok.update(|v|*v=!*v)),
             ]),
             dom::details_box("auth-help","",dom::text("Where do I find my token?"),vec![
-                dom::p_s("field-hint",ADMIN_AUTH_HINT),
+                dom::p_s("field-hint",DOCKER_AUTH_HINT),
+                dom::p_s("field-hint",NATIVE_AUTH_HINT),
+                dom::p_s("field-hint",CONFIGURED_AUTH_HINT),
                 dom::p_s("field-hint","Keep this token private. It gives full access to the server."),
             ]),
             dom::checkbox_row("check-row","Stay signed in on this trusted browser",remember),
@@ -564,7 +606,9 @@ pub fn auth_gate(on_unlocked: std::sync::Arc<dyn Fn() + Send + Sync>) -> AnyView
 }
 
 const ADMIN_TOKEN_PLACEHOLDER: &str = "Paste your token";
-const ADMIN_AUTH_HINT: &str = "For Docker Compose, open ./config/bootstrap.token on the host or /config/bootstrap.token in the container. For a native install, open <data_dir>/bootstrap.token. If you supplied your own token, use MONARR_AUTH_TOKEN or monarr.toml (web.auth_token).";
+const DOCKER_AUTH_HINT: &str = "For first sign-in with Docker Compose, open ./config/bootstrap.token on the host or /config/bootstrap.token in the container.";
+const NATIVE_AUTH_HINT: &str = "For first sign-in on a native install, open <data_dir>/bootstrap.token. This setup token expires when Monarr restarts with an admin who can sign in.";
+const CONFIGURED_AUTH_HINT: &str = "Changed the token in the Vault? Use your saved replacement. A token written directly in monarr.toml (web.auth_token) takes priority on restart. Docker only reads MONARR_AUTH_TOKEN when creating that file.";
 
 async fn gloo_wait_ms(ms: i32) {
     let p = js_sys::Promise::new(&mut |resolve, _| {
@@ -578,6 +622,28 @@ async fn gloo_wait_ms(ms: i32) {
 mod tests {
     use super::{classify_logout_me, is_safe_plex_auth_url, plex_poll_delay_ms, LogoutOutcome};
     use crate::json_lite::json;
+
+    #[test]
+    fn new_password_bounds_count_characters_and_cap_bytes() {
+        assert!(super::new_password_error("caféété").is_some());
+        assert!(super::new_password_error("caféétés").is_none());
+        assert!(super::new_password_error(&"é".repeat(512)).is_none());
+        assert!(super::new_password_error(&"é".repeat(513)).is_some());
+    }
+
+    #[test]
+    fn invite_recovery_distinguishes_exhausted_and_unconfirmed_without_echoing_codes() {
+        for (status, raw, next) in [
+            (404, "invite code 'private' not found", "Check the code"),
+            (403, "invite code max uses exhausted", "new link"),
+            (503, "private", "Password"),
+            (400, "unexpected value private", "[invite code]"),
+        ] {
+            let message = super::invite_error(status, raw, "private");
+            assert!(message.contains(next));
+            assert!(!message.contains("private"));
+        }
+    }
 
     #[test]
     fn classify_logout_me_avoids_lan_bypass_and_open_auth_lockout() {
@@ -635,13 +701,17 @@ mod tests {
     }
 
     #[test]
-    fn admin_auth_copy_cites_bootstrap_token_and_monarr_toml() {
-        use super::{ADMIN_AUTH_HINT, ADMIN_TOKEN_PLACEHOLDER};
+    fn admin_auth_copy_distinguishes_first_sign_in_from_token_recovery() {
+        use super::{
+            ADMIN_TOKEN_PLACEHOLDER, CONFIGURED_AUTH_HINT, DOCKER_AUTH_HINT, NATIVE_AUTH_HINT,
+        };
         assert_eq!(ADMIN_TOKEN_PLACEHOLDER, "Paste your token");
-        assert!(ADMIN_AUTH_HINT.contains("./config/bootstrap.token"));
-        assert!(ADMIN_AUTH_HINT.contains("/config/bootstrap.token"));
-        assert!(ADMIN_AUTH_HINT.contains("<data_dir>/bootstrap.token"));
-        assert!(ADMIN_AUTH_HINT.contains("MONARR_AUTH_TOKEN"));
-        assert!(ADMIN_AUTH_HINT.contains("monarr.toml (web.auth_token)"));
+        assert!(DOCKER_AUTH_HINT.contains("./config/bootstrap.token"));
+        assert!(DOCKER_AUTH_HINT.contains("/config/bootstrap.token"));
+        assert!(NATIVE_AUTH_HINT.contains("<data_dir>/bootstrap.token"));
+        assert!(NATIVE_AUTH_HINT.contains("restarts with an admin who can sign in"));
+        assert!(CONFIGURED_AUTH_HINT.contains("MONARR_AUTH_TOKEN"));
+        assert!(CONFIGURED_AUTH_HINT.contains("monarr.toml (web.auth_token)"));
+        assert!(CONFIGURED_AUTH_HINT.contains("Vault"));
     }
 }
