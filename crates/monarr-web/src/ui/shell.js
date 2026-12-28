@@ -85,6 +85,12 @@ function syncFocus() {
     }
     if (previous?.isConnected && (!next || next.contains(previous))) {
       openers.delete(layer);
+      // A refreshed Home card starts with More actions collapsed. Restore
+      // only the disclosure containing this exact, still-authorized opener.
+      if (key && !changed) {
+        const menu = previous.closest('details');
+        if (menu) menu.open = true;
+      }
       previous.focus();
     }
     if (next && !openers.has(next)) {

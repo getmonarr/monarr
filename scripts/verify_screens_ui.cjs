@@ -51,7 +51,16 @@ runWithBrowserSession(async ({ page, base, errors }) => {
     show('c', 'Winter Crossing', 0, 6, 'wanted', '2026-06-01T00:00:00Z'),
     show('d', 'Tide Pools', 4, 4, 'available', '2026-05-01T00:00:00Z'),
   ];
-  await mock('library', () => ({ items, total: items.length, tv_tags: [], movie_tags: [] }));
+  await page.route(url => url.origin === base && url.pathname === '/api/v1/library', route => {
+    if (route.request().method() !== 'GET') return route.fallback();
+    const params = new URL(route.request().url()).searchParams;
+    const positions = params.get('positions');
+    const rows = positions ? positions.split(',').map(index => items[Number(index)]) : items;
+    return route.fulfill({ json: {
+      items: rows, total: items.length, tv_tags: [], movie_tags: [],
+      cursor: 'fixture-cursor', revision: 'fixture-revision', quality: { items: [] },
+    } });
+  });
   await mock('transfers/wall', () => ({
     titles: items.map(({ id, title, kind }) => ({ id, title, kind, poster_url: '/assets/test-poster.svg' })),
     sheet: { url: '/assets/test-sheet.svg', columns: 4 },
@@ -97,7 +106,7 @@ runWithBrowserSession(async ({ page, base, errors }) => {
   await page.getByRole('button', { name: 'Clear filters' }).click();
   await frames.nth(3).waitFor();
   await page.getByRole('combobox', { name: /sort/i }).selectOption({ label: 'Newest first' });
-  await page.waitForFunction(() => document.querySelector('.title-frame strong').textContent === 'Night Ferry');
+  await page.waitForFunction(() => document.querySelector('.title-frame strong')?.textContent === 'Night Ferry');
   // Choosing several needs checkboxes, then the wall comes back.
   await page.getByRole('button', { name: 'Mass Edit' }).click();
   assert.equal(await page.locator('.poster-card').count(), 4);

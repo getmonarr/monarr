@@ -207,7 +207,7 @@ runWithBrowserSession(async ({ page, base, errors }) => {
   });
   await alert.getByRole('button', {name: 'Request peers'}).waitFor();
   assert.equal(await alert.getByRole('button', { name: 'Remove', exact: true }).count(), 0);
-  await alert.getByText('More actions', {exact:true}).click();
+  await alert.getByText('More actions', { exact: true }).click();
   for (const label of ['Request peers', 'Find release', 'Remove', 'View trackers']) {
     const b = alert.getByRole('button', { name: label, exact: true });
     await b.waitFor();
@@ -283,6 +283,7 @@ runWithBrowserSession(async ({ page, base, errors }) => {
   console.log('PASS Home card direct actions, Interactive Search scoping, Pause-and-continue, attempt resolution, and missing mount UX');
 
   const opener = alert.getByRole('button', { name: 'View trackers' });
+  if (!await opener.isVisible()) await alert.getByText('More actions', { exact: true }).click();
   const homeUrl = page.url();
   await opener.click();
   const report = page.getByRole('dialog', { name: 'Transfer Inspector' });
@@ -376,6 +377,7 @@ runWithBrowserSession(async ({ page, base, errors }) => {
   await page.goto(base + '/overview');
   await page.getByRole('heading', { name: 'One thing needs you. Next ready: Night Ferry in 2m.' }).waitFor();
   await alert.filter({ hasText: 'Glass Harbor Season 1' }).filter({ hasText: 'Stalled at 62%' }).waitFor();
+  await alert.getByText('More actions', { exact: true }).click();
   await alert.getByRole('button', { name: 'View trackers' }).waitFor();
   const arrival = page.getByRole('button', { name: /^Night Ferry 62%\s2m\sleft$/ });
   const opensAndReturns = async button => {

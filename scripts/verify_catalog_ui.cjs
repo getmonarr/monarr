@@ -980,7 +980,9 @@ async function runWithBrowserSession(runner, options = {}) {
     });
   } catch (err) {
     const controlCounts = await collectControlCounts(page);
-    console.error(formatFailureLine({ stage, err, debugState, errors, controlCounts }));
+    const source = String(err?.stack || '').match(/verify_[a-z_]+\.cjs:\d+:\d+/)?.[0];
+    console.error(formatFailureLine({ stage, err, debugState, errors, controlCounts }),
+      source ? 'at=' + source : '');
     process.exitCode = 1;
   } finally {
     clearTimeout(timeoutGuard);
