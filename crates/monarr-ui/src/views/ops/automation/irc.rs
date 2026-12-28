@@ -309,18 +309,35 @@ pub(super) fn render(s: IrcState) -> AnyView {
         } else if filter_cnt == 0 {
             "Monitored titles".to_string()
         } else {
-            crate::api::fmt_suf(&filter_cnt, " filter(s)")
-        };
-
-        let net_stat = if !st_loaded && mod_on {
-            ("Loading…".to_string(), false)
-        } else {
-            (
-                crate::api::sbuf!(connected_nets, "/", enabled_nets),
-                offline > 0,
+            crate::api::fmt_suf(
+                &filter_cnt,
+                if filter_cnt == 1 {
+                    " filter"
+                } else {
+                    " filters"
+                },
             )
         };
 
+        let mut stats = vec![];
+        if enabled_nets > 0 {
+            stats.push((
+                "Networks",
+                crate::api::sbuf!(connected_nets, "/", enabled_nets),
+                offline > 0,
+            ));
+        }
+        stats.push(("Matching", matching_txt, filter_err));
+        if total_24h > 0 {
+            stats.push(("Last 24 hours", total_24h.to_string(), false));
+        }
+        if enabled_nets > 0 || global_ks || net_ks > 0 {
+            stats.push((
+                "Message safety",
+                guard_txt.to_string(),
+                global_ks || net_ks > 0,
+            ));
+        }
         crate::components::dom::el2(
             "auto-irc-bar",
             crate::components::dom::el2(
@@ -328,16 +345,7 @@ pub(super) fn render(s: IrcState) -> AnyView {
                 crate::components::dom::span_s("field-label", "Mode"),
                 mode_switch,
             ),
-            stat_strip(vec![
-                ("Networks", net_stat.0, net_stat.1),
-                ("Matching", matching_txt, filter_err),
-                ("24h", total_24h.to_string(), false),
-                (
-                    "Message safety",
-                    guard_txt.to_string(),
-                    global_ks || net_ks > 0,
-                ),
-            ]),
+            stat_strip(stats),
         )
     }));
 
@@ -375,8 +383,12 @@ pub(super) fn render(s: IrcState) -> AnyView {
             "auto-ledger-head",
             crate::components::dom::el2(
                 "mw-0 f-1",
-                crate::components::dom::h3_s("card-title", "Recent Announces"),
-                d::div_t("card-sub", sub),
+                crate::components::dom::h3_s("card-title", "Release announcements"),
+                if all_ann.is_empty() {
+                    d::empty()
+                } else {
+                    d::div_t("card-sub", sub)
+                },
             ),
         )
     }));
@@ -685,7 +697,7 @@ pub(super) fn render(s: IrcState) -> AnyView {
                     let (tone, st_lbl) = if ks {
                         ("danger", "Safety stop")
                     } else if !en {
-                        ("info", "Disabled")
+                        ("info", "Paused")
                     } else if conn {
                         ("ok", "Connected")
                     } else {
@@ -793,16 +805,17 @@ pub(super) fn render(s: IrcState) -> AnyView {
                     }
 
                     let mut kids = vec![
-                        crate::components::dom::el2("row", crate::components::dom::el2("flex wrap g-6", d::strong_cls("sensitive-text", net.name), d::status_badge(tone, st_lbl.to_string())), reconnect_btn),
+                        crate::components::dom::el2("row", crate::components::dom::el2("flex wrap g-6", d::strong_cls("sensitive-text", net.name), d::status_badge(tone, st_lbl.to_string())), if en || ks {reconnect_btn}else{d::empty()}),
                         d::div_t("field-hint mono sensitive-text", endpoint),
-                        d::div_t("field-hint mono sensitive-text", stats_parts.join(" · ")),
+                        if en {d::div_t("field-hint mono sensitive-text", stats_parts.join(" · "))}else{d::empty()},
                     ];
                     if let Some(original) = editable {
                         let id=s_field(&original,&["id"]).to_string();
+                        let target=s_field(&original,&["name"]).to_string();
                         kids.push(d::el2("flex wrap g-6",
                             d::btn("btn sm","Edit network",move ||edit.set(Some(original.clone()))),
                             d::btn("btn sm","Remove network",move ||open_confirm(
-                                app,("Remove IRC network?","Disconnect this server and remove its saved settings.",
+                                app,("Remove IRC network?",&if app.incognito.get_untracked() {"Disconnect this server and remove its saved settings.".to_string()}else{crate::api::fmt_wrap("Disconnect ",&target," and remove its saved settings.")},
                                 "Passwords used only by this network will be deleted. Your filters and downloaded files will stay.",
                                 "Remove network"),None,("DELETE",crate::api::sbuf!("/api/v1/racer/networks/",url_encode(&id)),Value::Null),"IRC network removed"))));
                     }
@@ -833,7 +846,11 @@ pub(super) fn render(s: IrcState) -> AnyView {
                 crate::components::dom::h3_s("card-title", "IRC Networks"),
                 d::span_t(
                     "field-hint num",
-                    crate::api::sbuf!(connected, "/", enabled, " connected"),
+                    if enabled == 0 {
+                        String::new()
+                    } else {
+                        crate::api::sbuf!(connected, "/", enabled, " connected")
+                    },
                 ),
             ),
             body,
@@ -872,7 +889,11 @@ pub(super) fn render(s: IrcState) -> AnyView {
             "row",
             d::h3_t(
                 "card-title",
-                crate::api::fmt_wrap("Announce Filters (", &flts_len, ")"),
+                if flts_len == 0 {
+                    "Release filters".to_string()
+                } else {
+                    crate::api::fmt_wrap("Release filters (", &flts_len, ")")
+                },
             ),
             crate::components::dom::el2(
                 "flex wrap g-6",

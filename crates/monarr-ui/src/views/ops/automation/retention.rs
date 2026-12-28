@@ -12,37 +12,35 @@ fn retention_status_meta(status: &str) -> (&'static str, &'static str) {
     match status.trim().to_ascii_lowercase().as_str() {
         "queued" => ("warn", "Queued"),
         "blocked" => ("info", "Protected"),
-        "pruned" => ("ok", "Pruned"),
-        "cancelled" | "canceled" => ("info", "Exempt"),
+        "pruned" => ("ok", "Moved to recycle bin"),
+        "exempt" => ("ok", "Protected"),
+        "staging" => ("warn", "Move interrupted"),
+        "restoring" => ("warn", "Restore pending"),
+        "restored" => ("ok", "Restored"),
+        "cancelled" | "canceled" => ("info", "Cancelled"),
         _ => ("info", "Unknown"),
     }
 }
 
-fn open_retention_confirm(app: AppState, preview: Value, total_q: usize, due_q: usize) {
+fn open_retention_confirm(app: AppState, preview: Value) {
     let rd = s_field(&preview, &["review_digest"]).to_string();
     let pd = s_field(&preview, &["policy_digest"]).to_string();
-    let subtitle = if due_q > 0 {
-        crate::api::sbuf!(
-            "Applies reviewed removals to ",
-            due_q,
-            " due item(s) (",
-            total_q,
-            " total queued)"
-        )
-    } else {
-        crate::api::fmt_wrap(
-            "Evaluates ",
-            &total_q,
-            " queued retention item(s) for due removal",
-        )
-    };
+    let count = i_field(&preview, &["would_prune"]);
+    let subtitle = crate::api::fmt_suf(
+        &count,
+        if count == 1 {
+            " title in the preview"
+        } else {
+            " titles in the preview"
+        },
+    );
     open_confirm(
         app,
         (
-            "Execute retention queue (Live)",
+            "Move reviewed titles to the recycle bin?",
             &subtitle,
-            "Enforces HnR locks, hardlink (nlink > 1) safety, and watch-telemetry TOCTOU checks using the previewed review receipt.",
-            "Execute retention",
+            "Monarr checks seeding requirements, shared files and recent viewing again. Protected titles stay in your library.",
+            "Move to recycle bin",
         ),
         None,
         (
@@ -54,7 +52,7 @@ fn open_retention_confirm(app: AppState, preview: Value, total_q: usize, due_q: 
                 "policy_digest": pd,
             }),
         ),
-        "Retention queue executed",
+        "Reviewed titles moved to the recycle bin",
     );
 }
 
@@ -79,17 +77,17 @@ fn open_policy_apply_confirm(app: AppState, preview: Value) {
         payload.insert("content_digest".into(), json!(digest));
     }
     let blast = if summary.is_empty() {
-        "Updates Monarr scoring/quality definitions using the reviewed bundle snapshot."
+        "New searches will use these quality and scoring settings."
     } else {
         &summary
     };
     open_confirm(
         app,
         (
-            &crate::api::fmt_pre("Apply policy bundle — ", &pname),
-            "Applies the previewed quality profile & custom formats",
+            &crate::api::fmt_pre("Apply quality preset — ", &pname),
+            "This updates your quality profile and format preferences.",
             blast,
-            "Apply sync",
+            "Apply preset",
         ),
         None,
         (
@@ -97,7 +95,7 @@ fn open_policy_apply_confirm(app: AppState, preview: Value) {
             "/api/v1/policy/sync".to_string(),
             Value::Object(payload),
         ),
-        "Policy bundle synced",
+        "Quality preset applied",
     );
 }
 
@@ -117,122 +115,187 @@ pub(super) fn render(r: RetentionState) -> AnyView {
         bundle_sync_preview,
     } = r;
 
-    // Left Column: Unwatched Retention (Evaluate -> Preview due -> Execute Live)
+    let threshold = d::sig_str("");
     let left_col = d::dyn_v_boxed(Box::new(move || {
+        if !app.module_active("retention") {
+            return d::empty_state_actions(
+                "Unwatched cleanup is off",
+                "Turn on retention to review older titles and protect the ones you want to keep.",
+                if app.is_module_compiled("retention") {
+                    vec![d::btn("btn", "Open module settings", move || {
+                        app.open_modules("retention")
+                    })]
+                } else {
+                    vec![]
+                },
+            );
+        }
         let rq = retention_q.get();
-        let total_q = rq.len();
         let due_q = rq.iter().filter(|row| retention_due(row)).count();
         let rules = retention_rules.get();
         let exec_prev = retention_exec_preview.get();
-        let exec_ready = exec_prev.as_ref().is_some_and(retention_exec_preview_ready);
-
         let mut kids = vec![
-            crate::components::dom::el1("row", crate::components::dom::el2("mw-0 f-1", crate::components::dom::h3_s("card-title", "Unwatched Retention"), d::div_t(
-                            "card-sub",
-                            crate::api::sbuf!(due_q, " due · ", total_q, " queued · ", rules.len(), " rule(s)"),
-                        ))),
-            crate::components::dom::div_s("field-hint", "Evaluate candidates in Dry-Run, preview due removals to lock a review receipt, then confirm live execution. HnR locks and shared hardlinks always fail-close."),
-            crate::components::dom::el3("ops-action-bar", d::btn_busy_lbl(
-                        "btn sm",
-                        "Evaluate candidates (Dry-Run)",
-                        "Evaluating…",
-                        Box::new(move || retention_busy.get()),
-                        Box::new(move || {
-                            spawn_req_cb(
-                                app,
-                                "POST",
-                                "/api/v1/retention/evaluate".to_string(),
-                                Some(json!({ "dry_run": true })),
-                                Some(retention_busy),
-                                "Retention evaluation failed",
-                                Box::new(move |v| {
-                                    let _ = retention_preview.try_set(Some(v));
-                                    app.toast("ok", "Retention candidate evaluation complete");
-                                }),
-                            );
-                        }),
-                    ), d::btn_busy_dis(
-                        "btn sm primary",
-                        "Preview due removals",
-                        "Previewing…",
-                        Box::new(move || retention_exec_busy.get()),
-                        Box::new(move || total_q == 0 || retention_exec_busy.get()),
-                        Box::new(move || {
-                            spawn_req_cb(
-                                app,
-                                "POST",
-                                "/api/v1/retention/queue/execute".to_string(),
-                                Some(json!({ "dry_run": true })),
-                                Some(retention_exec_busy),
-                                "Preview failed",
-                                Box::new(move |v| {
-                                    let _ = retention_exec_preview.try_set(Some(v));
-                                    app.toast("ok", "Retention execution preview ready");
-                                }),
-                            );
-                        }),
-                    ), d::btn_dyn(
-                        move || "btn sm danger",
-                        move || !exec_ready || total_q == 0,
-                        move || {
-                            if total_q > 0 {
-                                crate::api::fmt_wrap("Execute due removals (Live · ", &due_q, ")")
-                            } else {
-                                "Execute due removals (Live)".to_string()
-                            }
-                        },
-                        move || {
-                            if let Some(prev) = retention_exec_preview.get_untracked() {
-                                if retention_exec_preview_ready(&prev) {
-                                    open_retention_confirm(app, prev, total_q, due_q);
-                                }
-                            }
-                        },
-                    )),
-        ];
-
-        if !exec_ready {
-            kids.push(d::div_t(
+            d::h3_s("card-title", "Unwatched titles"),
+            d::div_s(
                 "field-hint",
-                if total_q == 0 {
-                    "Nothing is queued for removal — live execution stays locked.".to_string()
+                if due_q > 0 {
+                    "Review each title before removal. Choose Keep in library to protect a title from all retention rules."
+                } else if rules.is_empty() && rq.is_empty() {
+                    "Check older titles without changing your library. No cleanup rules are set."
                 } else {
-                    "Run Preview due removals first to generate a server review receipt."
-                        .to_string()
+                    "Rules queue older titles for review after a grace period. Keep in library protects a title from all retention rules."
                 },
-            ));
-        }
-
-        if let Some(ep) = exec_prev {
-            let eval = i_field(&ep, &["evaluated"]);
-            let ready_ok = retention_exec_preview_ready(&ep);
-            let decisions = arr_field(&ep, &["decisions"]).len();
-            let raw_ep = ep;
-            kids.push(crate::components::dom::el2(
-                if ready_ok {
-                    "ops-callout ok"
-                } else {
-                    "ops-callout warn"
-                },
-                crate::components::dom::el3(
-                    "f-1 mw-0 stack g-4",
-                    d::strong_t(if ready_ok {
-                        "Execution receipt ready".to_string()
-                    } else {
-                        "Execution preview incomplete — missing review digests".to_string()
+            ),
+        ];
+        if due_q > 0 {
+            kids.push(d::el2(
+                "ops-action-bar",
+                d::btn_busy_dis(
+                    "btn sm primary",
+                    "Preview due removals",
+                    "Previewing…",
+                    Box::new(move || retention_exec_busy.get()),
+                    Box::new(move || retention_exec_busy.get() || exempting_id.get().is_some()),
+                    Box::new(move || {
+                        retention_exec_preview.set(None);
+                        spawn_req_cb(
+                            app,
+                            "POST",
+                            "/api/v1/retention/queue/execute".into(),
+                            Some(json!({"dry_run":true})),
+                            Some(retention_exec_busy),
+                            "Couldn’t preview removals",
+                            Box::new(move |v| {
+                                let _ = retention_exec_preview.try_set(Some(v));
+                            }),
+                        );
                     }),
-                    d::div_t(
-                        "field-hint mono",
-                        crate::api::sbuf!("Evaluated: ", eval, " · Decisions: ", decisions),
-                    ),
-                    d::raw_json(raw_ep, "Inspect raw execution preview JSON"),
                 ),
-                d::btn("btn xs ghost", "Dismiss", move || {
-                    retention_exec_preview.set(None)
-                }),
+                d::span_t("field-hint", crate::api::fmt_suf(&due_q, " due for review")),
             ));
         }
-
+        if let Some(ep) = exec_prev {
+            let all = arr_field(&ep, &["entries"]);
+            let planned = i_field(&ep, &["would_prune"]);
+            let ok = retention_exec_preview_ready(&ep)
+                && !all.is_empty()
+                && all.len() as i64 == i_field(&ep, &["evaluated"])
+                && planned
+                    == all
+                        .iter()
+                        .filter(|entry| s_field(entry, &["outcome"]) == "would_prune")
+                        .count() as i64
+                && all.iter().all(|entry| {
+                    rq.iter().any(|row| {
+                        !s_field(row, &["id"]).is_empty()
+                            && s_field(row, &["id"]) == s_field(entry, &["id"])
+                            && s_field(row, &["catalog_item_id"])
+                                == s_field(entry, &["catalog_item_id"])
+                    })
+                });
+            let mut review = vec![d::strong_s(if !ok {
+                "Preview incomplete. Refresh the queue and try again."
+            } else if planned == 0 {
+                "No titles can be moved."
+            } else {
+                "Review proposed changes"
+            })];
+            for entry in all {
+                let row = rq
+                    .iter()
+                    .find(|row| s_field(row, &["id"]) == s_field(entry, &["id"]));
+                let label = row.map_or("Unknown title", |v| {
+                    s_field(v, &["title", "catalog_item_id"])
+                });
+                let action = match s_field(entry, &["outcome"]) {
+                    "would_prune" => "Move to recycle bin",
+                    "deferred_watched" => "Keep · watched recently",
+                    "blocked" => "Keep · protected",
+                    _ => "No change",
+                };
+                review.push(d::el2(
+                    "auto-list-row",
+                    d::div_t("sensitive-text", label.into()),
+                    d::strong_s(action),
+                ));
+            }
+            let mut actions = vec![];
+            if ok && planned > 0 {
+                actions.push(d::btn_dyn(
+                    || "btn sm danger",
+                    move || exempting_id.get().is_some() || retention_exec_busy.get(),
+                    || "Review removal".into(),
+                    move || {
+                        if let Some(prev) = retention_exec_preview
+                            .get_untracked()
+                            .filter(retention_exec_preview_ready)
+                        {
+                            open_retention_confirm(app, prev);
+                        }
+                    },
+                ));
+            }
+            actions.push(d::btn("btn xs ghost", "Close preview", move || {
+                retention_exec_preview.set(None)
+            }));
+            review.push(d::el("flex wrap g-6", actions));
+            review.push(d::raw_json(ep, "Technical details"));
+            kids.push(d::el("auto-inline-form", review));
+        }
+        let check = d::el2(
+            "auto-form-pair",
+            d::num_field("Days unwatched", "1", "1", "Use server default", threshold),
+            d::el1(
+                "ops-action-bar mt-a",
+                d::btn_busy_lbl(
+                    if due_q > 0 {
+                        "btn sm"
+                    } else {
+                        "btn primary sm"
+                    },
+                    "Check unwatched titles",
+                    "Checking…",
+                    Box::new(move || retention_busy.get()),
+                    Box::new(move || {
+                        let mut req = json!({"dry_run":true});
+                        let days = threshold.get_untracked();
+                        if !days.trim().is_empty() {
+                            let Ok(value) = days.trim().parse::<u32>() else {
+                                app.toast("warn", "Use a whole number of days, at least 1.");
+                                return;
+                            };
+                            if value == 0 {
+                                app.toast("warn", "Use at least one day.");
+                                return;
+                            }
+                            req["min_unwatched_days"] = json!(value);
+                        }
+                        retention_preview.set(None);
+                        spawn_req_cb(
+                            app,
+                            "POST",
+                            "/api/v1/retention/evaluate".into(),
+                            Some(req),
+                            Some(retention_busy),
+                            "Couldn’t check unwatched titles",
+                            Box::new(move |v| {
+                                let _ = retention_preview.try_set(Some(v));
+                            }),
+                        );
+                    }),
+                ),
+            ),
+        );
+        kids.push(if due_q > 0 {
+            d::details_box(
+                "subbox",
+                "field-label",
+                d::text("Check other unwatched titles"),
+                vec![check],
+            )
+        } else {
+            check
+        });
         if let Some(prev) = retention_preview.get() {
             let thresh = i_field(&prev, &["threshold_days"]);
             let total_eval = i_field(&prev, &["total_evaluated"]);
@@ -243,7 +306,7 @@ pub(super) fn render(r: RetentionState) -> AnyView {
             let body = if cands.is_empty() {
                 crate::components::dom::div_s(
                     "field-hint",
-                    "No catalog items exceeded the unwatched retention threshold.",
+                    "No titles have been unwatched that long.",
                 )
             } else {
                 let rows: Vec<AnyView> = cands
@@ -258,13 +321,13 @@ pub(super) fn render(r: RetentionState) -> AnyView {
                         let hnr = safety.is_some_and(|s| b_field(s, &["hnr_locked"]));
                         let nlink = safety.map_or(1, |s| i_field(s, &["hardlink_count"]));
                         let safety_txt = if hnr && nlink > 1 {
-                            crate::api::fmt_pre("HnR + nlink:", &nlink)
+                            crate::api::fmt_pre("Seeding · links: ", &nlink)
                         } else if hnr {
-                            "HnR locked".to_string()
+                            "Still seeding".to_string()
                         } else if nlink > 1 {
-                            crate::api::fmt_wrap("Hardlinks (", &nlink, ")")
+                            crate::api::fmt_wrap("Shared links (", &nlink, ")")
                         } else {
-                            "No locks".to_string()
+                            "No protection".to_string()
                         };
                         d::tr_cells(vec![
                             d::td_v("", d::span_t("sensitive-text auto-wrap", title)),
@@ -310,22 +373,17 @@ pub(super) fn render(r: RetentionState) -> AnyView {
                     }),
                 ),
                 body,
-                d::raw_json(raw_prev, "Inspect raw candidate JSON"),
+                d::raw_json(raw_prev, "Technical details"),
             ));
         }
 
         // Retention Queue List
-        if rq.is_empty() {
-            kids.push(d::empty_state(
-                "Retention queue is clear",
-                "Use Evaluate candidates (Dry-Run) above to inspect unwatched items.",
-            ));
-        } else {
+        if !rq.is_empty() {
             let rows: Vec<AnyView> = rq
                 .into_iter()
                 .map(|item| {
                     let is_due = retention_due(&item);
-                    let id = s_field(&item, &["id", "catalog_item_id"]).to_string();
+                    let id = s_field(&item, &["catalog_item_id"]).to_string();
                     let title = s_field(&item, &["title", "catalog_item_id"]).to_string();
                     let status = s_field(&item, &["status"]).to_string();
                     let (st_tone, st_lbl) = retention_status_meta(&status);
@@ -349,61 +407,42 @@ pub(super) fn render(r: RetentionState) -> AnyView {
                             if is_due { "Due now" } else { st_lbl }.to_string(),
                         ),
                     )];
-                    if !id.is_empty() {
-                        let id_dis = id.clone();
-                        let id_clk = id;
-                        top_row.push(d::btn_busy_lbl(
-                            "btn xs",
-                            "Exempt",
-                            "Exempting…",
-                            Box::new(move || {
-                                exempting_id.get().as_deref() == Some(id_dis.as_str())
-                            }),
-                            Box::new(move || {
-                                let rid = id_clk.clone();
-                                let _ = exempting_id.try_set(Some(rid.clone()));
-                                spawn_req_res(
-                                    "POST",
-                                    crate::api::fmt_wrap(
-                                        "/api/v1/retention/items/",
-                                        &url_encode(&rid),
-                                        "/exempt",
-                                    ),
-                                    Some(json!({ "exempt": true })),
-                                    Box::new(move |res| {
-                                        let _ = exempting_id.try_set(None);
+                    if !id.is_empty() && status=="queued" {
+                        let target=id.clone();
+                        top_row.push(d::btn_busy_dis(
+                            "btn xs", "Keep in library", "Protecting…",
+                            Box::new(move ||exempting_id.get().as_deref()==Some(target.as_str())),
+                            Box::new(move ||exempting_id.get().is_some() ||retention_exec_busy.get()),
+                            Box::new(move ||{
+                                retention_exec_preview.set(None);
+                                retention_preview.set(None);
+                                exempting_id.set(Some(id.clone()));
+                                spawn_req_res("POST",crate::api::fmt_wrap("/api/v1/retention/items/",&url_encode(&id),"/exempt"),
+                                    Some(json!({"exempt":true})),Box::new(move |res|{
+                                        let _=exempting_id.try_set(None);
                                         match res {
-                                            Ok(_) => {
-                                                app.toast(
-                                                    "ok",
-                                                    "Item marked exempt from retention",
-                                                );
-                                                app.trigger_refresh();
-                                            }
-                                            Err(e) => app.toast("danger", e.to_string()),
+                                            Ok(v) if b_field(&v,&["exempt"])=>app.toast("ok","Title protected from retention rules."),
+                                            Ok(_)=>app.toast("warn","Protection could not be confirmed. Check the queue."),
+                                            Err(e)=>app.toast("danger",e.to_string()),
                                         }
-                                    }),
-                                );
-                            }),
-                        ));
+                                        app.trigger_refresh();
+                                    }));
+                            })));
+                    } else if !id.is_empty() && status=="exempt" {
+                        top_row.push(d::btn("btn xs","Remove protection",move ||{
+                            retention_exec_preview.set(None);
+                            open_confirm(app,("Allow future cleanup?","This title can be considered by retention rules again.",
+                            "The old removal stays cancelled. Any new proposal must go through its grace period.",
+                            "Remove protection"),Some("I want future rules to consider this title."),
+                            ("POST",crate::api::fmt_wrap("/api/v1/retention/items/",&url_encode(&id),"/exempt"),json!({"exempt":false})),
+                            "Protection removed. The previous removal was cancelled.");
+                        }));
                     }
-                    let mut row_kids = vec![
-                        d::el("row", top_row),
-                        super::super::div_safe_title(
-                            app,
-                            if is_due {
-                                "field-hint mono wrong-text"
-                            } else {
-                                "field-hint mono"
-                            },
-                            elig_tip,
-                            if elig_lbl.is_empty() {
-                                "Eligible: immediate".to_string()
-                            } else {
-                                crate::api::fmt_pre("Eligible: ", &elig_lbl)
-                            },
-                        ),
-                    ];
+                    let mut row_kids=vec![d::el("row",top_row)];
+                    if status=="queued" && !is_due {
+                        row_kids.push(super::super::div_safe_title(app,"field-hint",elig_tip,
+                            if elig_lbl.is_empty() {"Review date unavailable".to_string()}else{crate::api::fmt_pre("Review after ",&elig_lbl)}));
+                    }
                     if !reasons.is_empty() {
                         row_kids.push(d::div_t("field-hint sensitive-text", reasons));
                     }
@@ -423,7 +462,7 @@ pub(super) fn render(r: RetentionState) -> AnyView {
         if !rules.is_empty() {
             let mut rkids = vec![crate::components::dom::div_s(
                 "field-label",
-                "Configured Retention Rules",
+                "Cleanup rules",
             )];
             rkids.extend(rules.into_iter().map(|rule| {
                 let rname = s_field(&rule, &["name"]).to_string();
@@ -434,7 +473,10 @@ pub(super) fn render(r: RetentionState) -> AnyView {
                 let dry = b_field(&rule, &["dry_run"]);
                 let mut right = Vec::new();
                 if dry {
-                    right.push(crate::components::dom::span_s("auto-meta-tag", "Dry-Run"));
+                    right.push(crate::components::dom::span_s(
+                        "auto-meta-tag",
+                        "Preview only",
+                    ));
                 }
                 right.push(d::status_badge(
                     if enabled { "ok" } else { "info" },
@@ -473,24 +515,34 @@ pub(super) fn render(r: RetentionState) -> AnyView {
         let b_len = blist.len();
         let n_len = nlist.len();
 
-        let mut kids = vec![crate::components::dom::el2(
-            "mw-0",
-            d::h3_t(
-                "card-title",
-                crate::api::fmt_wrap("Policy Bundles (", &b_len, ")"),
-            ),
-            crate::components::dom::div_s(
-                "card-sub",
-                "TRaSH Guides / Monarr scoring & quality preset bundles",
-            ),
-        )];
-
-        if blist.is_empty() {
-            kids.push(d::empty_state(
-                "No policy bundles loaded",
-                "Enable policy-sync in Settings → Setup to inspect quality bundles.",
-            ));
+        let mut kids = vec![d::h3_s("card-title", "Quality presets")];
+        if !app.module_active("policy-sync") {
+            if app.is_module_compiled("policy-sync") {
+                kids.push(d::div_s(
+                    "field-hint",
+                    "Turn on policy sync to compare your quality settings with presets.",
+                ));
+                kids.push(d::btn("btn", "Open module settings", move || {
+                    app.open_modules("policy-sync")
+                }));
+            } else {
+                kids.push(d::div_s(
+                    "field-hint",
+                    "Quality presets aren’t included in this build.",
+                ));
+            }
+        } else if blist.is_empty() {
+            kids.push(d::div_s("field-hint", "No presets available."));
         } else {
+            kids.push(d::div_s("field-hint","Compare your quality and scoring preferences with a preset. Previewing it won’t change your settings."));
+            let changed = blist
+                .iter()
+                .filter(|b| {
+                    b_field(b, &["drift_detected"]) && !s_field(b, &["synced_revision"]).is_empty()
+                })
+                .count();
+            let pending = syncing_bundle_id.get().is_some();
+            let preview = bundle_sync_preview.get();
             let rows: Vec<AnyView> = blist
                 .into_iter()
                 .map(|b| {
@@ -524,9 +576,8 @@ pub(super) fn render(r: RetentionState) -> AnyView {
                         prof_name
                     }
                     .to_string();
-                    let rev = spec.map_or("", |s| s_field(s, &["revision"])).to_string();
                     let synced_rev = s_field(&b, &["synced_revision"]).to_string();
-                    let drift = b_field(&b, &["drift_detected"]);
+                    let drift = !synced_rev.is_empty() && b_field(&b, &["drift_detected"]);
                     let rule_cnt = {
                         let sc = spec.map_or(0, |s| i_field(s, &["custom_format_count"]));
                         if sc > 0 {
@@ -537,37 +588,42 @@ pub(super) fn render(r: RetentionState) -> AnyView {
                             i_field(&b, &["rule_count"]).max(0) as usize
                         }
                     };
-                    let (st_tone, st_lbl) = if !synced_rev.is_empty() && !drift {
-                        ("ok", crate::api::fmt_pre("Synced · ", &synced_rev))
-                    } else if !synced_rev.is_empty() && drift {
-                        ("warn", "Drift detected".to_string())
-                    } else {
-                        ("info", "Available preset".to_string())
-                    };
-                    let mut meta = vec![target_disp, crate::api::fmt_suf(&rule_cnt, " rules")];
-                    if !rev.is_empty() {
-                        meta.push(crate::api::fmt_pre("v", &rev));
-                    }
-                    if !source.is_empty() {
+                    let mut meta = vec![
+                        target_disp,
+                        crate::api::fmt_suf(
+                            &rule_cnt,
+                            if rule_cnt == 1 { " rule" } else { " rules" },
+                        ),
+                    ];
+                    if !source.is_empty() && !name.contains(source) {
                         meta.push(source.to_string());
                     }
-                    if !prof_name.is_empty() {
-                        meta.push(crate::api::fmt_pre("Profile: ", &prof_name));
+                    if !prof_name.is_empty() && prof_name != name {
+                        meta.push(prof_name);
                     }
-
-                    let mut right = vec![d::status_badge(st_tone, st_lbl)];
+                    let mut right = vec![];
+                    if drift {
+                        right.push(d::status_badge("warn", "Updated preset available".into()));
+                    } else if !synced_rev.is_empty() {
+                        right.push(d::status_badge("ok", "Applied".into()));
+                    }
+                    let for_row = preview
+                        .as_ref()
+                        .filter(|p| !id.is_empty() && s_field(p, &["bundle_id"]) == id);
                     if !id.is_empty() {
                         let bid_dis = id.clone();
                         let bid_clk = id;
-                        right.push(d::btn_busy_lbl(
+                        right.push(d::btn_busy_dis(
                             "btn xs",
-                            "Preview sync",
+                            "Preview preset",
                             "Previewing…",
                             Box::new(move || {
                                 syncing_bundle_id.get().as_deref() == Some(bid_dis.as_str())
                             }),
+                            Box::new(move || syncing_bundle_id.get().is_some()),
                             Box::new(move || {
                                 let bid = bid_clk.clone();
+                                let _ = bundle_sync_preview.try_set(None);
                                 let _ = syncing_bundle_id.try_set(Some(bid.clone()));
                                 spawn_req_res(
                                     "POST",
@@ -578,7 +634,6 @@ pub(super) fn render(r: RetentionState) -> AnyView {
                                         match res {
                                             Ok(v) => {
                                                 let _ = bundle_sync_preview.try_set(Some(v));
-                                                app.toast("ok", "Policy dry-run preview ready");
                                             }
                                             Err(e) => app.toast("danger", e.to_string()),
                                         }
@@ -588,108 +643,131 @@ pub(super) fn render(r: RetentionState) -> AnyView {
                         ));
                     }
 
-                    crate::components::dom::el2(
+                    let mut row = vec![
+                        d::el2("row", d::strong_t(name), d::el("flex wrap g-6", right)),
+                        d::div_t("field-hint", meta.join(" · ")),
+                    ];
+                    if let Some(sp) = for_row {
+                        let mut actions = vec![];
+                        if policy_review_tokens(sp).is_some() {
+                            let approved = sp.clone();
+                            actions.push(d::btn("btn xs primary", "Review changes", move || {
+                                open_policy_apply_confirm(app, approved.clone())
+                            }));
+                        } else {
+                            row.push(d::div_s(
+                                "field-hint wrong-text",
+                                "This preview can’t be verified. Refresh and try again.",
+                            ));
+                        }
+                        actions.push(d::btn("btn xs ghost", "Close preview", move || {
+                            bundle_sync_preview.set(None)
+                        }));
+                        let sum = s_field(sp, &["drift_summary"]);
+                        row.push(d::el2(
+                            "auto-inline-form",
+                            d::div_t(
+                                "field-hint",
+                                crate::api::sbuf!(
+                                    i_field(sp, &["custom_format_count"]),
+                                    " custom formats · ",
+                                    sum
+                                ),
+                            ),
+                            d::el("flex wrap g-6", actions),
+                        ));
+                    }
+                    d::el(
                         if drift {
                             "auto-net-row fault"
                         } else {
                             "auto-net-row"
                         },
-                        crate::components::dom::el2(
-                            "row",
-                            d::strong_t(name),
-                            d::el("flex wrap g-6", right),
-                        ),
-                        d::div_t("field-hint mono", meta.join(" · ")),
+                        row,
                     )
                 })
                 .collect();
-            kids.push(d::el("stack g-6", rows));
-        }
-
-        if let Some(sp) = bundle_sync_preview.get() {
-            let bname = s_field(&sp, &["profile_name", "bundle_id"]).to_string();
-            let sum = s_field(&sp, &["drift_summary"]).to_string();
-            let cf_cnt = i_field(&sp, &["custom_format_count"]);
-            let can_apply = policy_review_tokens(&sp).is_some();
-            let sp_apply = sp;
-            let mut actions = vec![d::btn("btn xs ghost", "Dismiss", move || {
-                bundle_sync_preview.set(None)
-            })];
-            if can_apply {
-                actions.insert(
-                    0,
-                    d::btn("btn xs primary", "Apply sync (Live)", move || {
-                        open_policy_apply_confirm(app, sp_apply.clone())
-                    }),
-                );
-            }
-            kids.push(crate::components::dom::el2(
-                "ops-callout info",
-                crate::components::dom::el2(
-                    "f-1 mw-0",
-                    d::strong_t(crate::api::fmt_pre("Bundle dry-run: ", &bname)),
-                    d::div_t(
-                        "field-hint",
-                        crate::api::sbuf!(cf_cnt, " custom formats · ", sum),
-                    ),
-                ),
-                d::el("flex wrap g-6", actions),
+            kids.push(d::details_box_open(
+                "subbox",
+                "field-label",
+                changed > 0 || pending || preview.is_some(),
+                d::strong_t(if changed > 0 {
+                    crate::api::fmt_suf(
+                        &changed,
+                        if changed == 1 {
+                            " updated preset"
+                        } else {
+                            " updated presets"
+                        },
+                    )
+                } else {
+                    crate::api::fmt_wrap("Browse presets (", &b_len, ")")
+                }),
+                vec![d::el("stack g-6", rows)],
             ));
         }
 
-        // Notification Channels
-        let notif_body = if !app.is_module_running("notifications") {
-            crate::components::dom::div_s("field-hint", "Notifications module is disabled.")
-        } else if nlist.is_empty() {
-            crate::components::dom::div_s("field-hint", "No notification channels configured.")
-        } else {
-            let rows: Vec<AnyView> = nlist
-                .into_iter()
-                .map(|ch| {
-                    let cname = s_field(&ch, &["name", "id"]).to_string();
-                    let ckind = s_field(&ch, &["kind"]).to_string();
-                    let enabled = b_field(&ch, &["enabled"]);
-                    let err = s_field(&ch, &["last_error"]).to_string();
-                    let mut left = vec![crate::components::dom::el2(
-                        "flex wrap g-6",
-                        d::span_t("sensitive-text fw-600", cname),
-                        if !ckind.is_empty() {
-                            d::span_t("mono field-hint", ckind)
-                        } else {
-                            d::empty()
-                        },
-                    )];
-                    if !err.is_empty() {
-                        left.push(d::div_t("field-hint sensitive-text wrong-text", err));
-                    }
-                    crate::components::dom::el2(
-                        "auto-list-row",
-                        d::el("mw-0 f-1", left),
-                        d::status_badge(
-                            if enabled { "ok" } else { "info" },
-                            if enabled { "Enabled" } else { "Disabled" }.to_string(),
-                        ),
-                    )
-                })
-                .collect();
-            d::el("stack g-6", rows)
-        };
+        if n_len > 0 {
+            // Notification Channels
+            let notif_body = if !app.is_module_running("notifications") {
+                crate::components::dom::div_s("field-hint", "Notifications module is disabled.")
+            } else if nlist.is_empty() {
+                crate::components::dom::div_s("field-hint", "No notification channels configured.")
+            } else {
+                let rows: Vec<AnyView> = nlist
+                    .into_iter()
+                    .map(|ch| {
+                        let cname = s_field(&ch, &["name", "id"]).to_string();
+                        let ckind = s_field(&ch, &["kind"]).to_string();
+                        let enabled = b_field(&ch, &["enabled"]);
+                        let err = s_field(&ch, &["last_error"]).to_string();
+                        let mut left = vec![crate::components::dom::el2(
+                            "flex wrap g-6",
+                            d::span_t("sensitive-text fw-600", cname),
+                            if !ckind.is_empty() {
+                                d::span_t("mono field-hint", ckind)
+                            } else {
+                                d::empty()
+                            },
+                        )];
+                        if !err.is_empty() {
+                            left.push(d::div_t("field-hint sensitive-text wrong-text", err));
+                        }
+                        crate::components::dom::el2(
+                            "auto-list-row",
+                            d::el("mw-0 f-1", left),
+                            d::status_badge(
+                                if enabled { "ok" } else { "info" },
+                                if enabled { "Enabled" } else { "Disabled" }.to_string(),
+                            ),
+                        )
+                    })
+                    .collect();
+                d::el("stack g-6", rows)
+            };
 
-        kids.push(crate::components::dom::el2(
-            "stack g-6",
-            crate::components::dom::el2(
-                "row",
-                d::span_t(
-                    "field-label",
-                    crate::api::fmt_wrap("Notification Channels (", &n_len, ")"),
+            kids.push(crate::components::dom::el2(
+                "stack g-6",
+                crate::components::dom::el2(
+                    "row",
+                    d::span_t(
+                        "field-label",
+                        crate::api::fmt_wrap("Notification Channels (", &n_len, ")"),
+                    ),
+                    d::btn("btn xs", "Manage notifications", move || {
+                        app.navigate(Route::Settings(SettingsTab::Notifications))
+                    }),
                 ),
-                d::btn("btn xs", "Manage notifications", move || {
+                notif_body,
+            ));
+        } else if app.is_module_running("notifications") {
+            kids.push(d::el1(
+                "ops-action-bar",
+                d::btn("btn xs ghost", "Set up notifications", move || {
                     app.navigate(Route::Settings(SettingsTab::Notifications))
                 }),
-            ),
-            notif_body,
-        ));
-
+            ));
+        }
         d::el("card", kids)
     }));
 

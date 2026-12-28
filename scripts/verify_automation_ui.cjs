@@ -350,7 +350,9 @@ runWithBrowserSession(async ({ page, base, errors }) => {
     if (p === '/api/v1/hygiene/evaluate' && m === 'POST') {
       calls.hygienePreviews += 1;
       return route.fulfill({
-        json: { deferred: true, reason: '1 active Plex stream (Direct Play)' },
+        json: calls.hygienePreviews === 1
+          ? { deferred: true, reason: '1 active Plex stream (Direct Play)' }
+          : { dry_run: true, evaluated: 2, flagged: 1, outcomes: [{release_title:'Stalled transfer',action_taken:'dry_run',verdict:'stalled'}] },
       });
     }
     if (p === '/api/v1/hygiene/execute' && m === 'POST') {
@@ -363,6 +365,7 @@ runWithBrowserSession(async ({ page, base, errors }) => {
           queue: [
             {
               id: 'ret-1',
+              catalog_item_id: 'title-1',
               title: 'Old Anthology S01',
               status: 'queued',
               eligible_at: agoIso(10),
@@ -405,7 +408,7 @@ runWithBrowserSession(async ({ page, base, errors }) => {
             evaluated: 1,
             review_digest: 'rev-digest-abc',
             policy_digest: 'pol-digest-xyz',
-            decisions: [{ id: 'ret-1', disposition: 'allow' }],
+            would_prune: 1, entries: [{ id: 'ret-1', catalog_item_id: 'title-1', outcome: 'would_prune' }],
           },
         });
       }
@@ -569,37 +572,44 @@ runWithBrowserSession(async ({ page, base, errors }) => {
   await snap('automation-worker-desktop.png');
   assert.ok(jobRequests.length >= 1, 'Expected postprocess jobs fetch');
 
-  // Maintenance: dry-run unlocks Live + preserves Plex playback deferral callout & Open Plex button
+  // A deferred check, a completed preview and an execution have different consequences.
   await page.getByRole('tab', { name: /^Maintenance/ }).click();
-  const execHygiene = page.getByRole('button', { name: 'Execute Hygiene (Live)' });
-  assert.ok(await execHygiene.isDisabled(), 'Execute Hygiene must start locked');
-  await page.getByRole('button', { name: 'Preview Hygiene (Dry-Run)' }).click();
+  const reviewCleanup = page.getByRole('button', { name: 'Review cleanup', exact: true });
+  const previewCleanup = page.getByRole('button', { name: 'Preview cleanup' });
+  assert.equal(await reviewCleanup.count(), 0);
+  await previewCleanup.click();
   await page.getByText('Maintenance Paused During Active Plex Playback').waitFor();
   await page.getByRole('button', { name: 'Open Plex' }).waitFor();
-  assert.equal(await execHygiene.isDisabled(), false, 'Execute Hygiene must unlock after dry-run');
+  assert.equal(await reviewCleanup.count(), 0, 'Deferred checks must keep cleanup locked');
+  await previewCleanup.click();
+  await page.getByRole('cell', {name:'Stalled transfer', exact:true}).waitFor();
+  await reviewCleanup.waitFor();
+  assert.equal(calls.hygieneExecs, 0);
   await checkHealth('desktop-light-maintenance');
 
   // Retention & Policies: Preview due removals -> review digests -> live confirm; Policy bundle preview -> apply
   await page.getByRole('tab', { name: /Retention & Policies/ }).click();
-  const execRet = page.getByRole('button', { name: /Execute due removals/ });
-  assert.ok(await execRet.isDisabled(), 'Execute due removals must start locked');
+  const execRet = page.getByRole('button', { name: 'Review removal' });
+  assert.equal(await execRet.count(), 0, 'Only reviewed removals can proceed');
   await page.getByRole('button', { name: 'Preview due removals' }).click();
-  await page.getByText('Execution receipt ready').waitFor();
+  await page.getByText('Review proposed changes').waitFor();
   assert.equal(await execRet.isDisabled(), false, 'Execute due removals must unlock after preview');
   await execRet.click();
-  await confirm.getByText('Execute retention queue (Live)').waitFor();
+  await confirm.getByText('Move reviewed titles to the recycle bin?').waitFor();
   await confirm.getByRole('checkbox').check();
-  await confirm.getByRole('button', { name: 'Execute retention' }).click();
+  await confirm.getByRole('button', { name: 'Move to recycle bin' }).click();
   await confirm.waitFor({ state: 'detached' });
   assert.equal(calls.retentionExecs.length, 1);
   assert.equal(calls.retentionExecs[0].review_digest, 'rev-digest-abc');
   assert.equal(calls.retentionExecs[0].policy_digest, 'pol-digest-xyz');
 
-  await page.getByRole('button', { name: 'Preview sync' }).click();
-  await page.getByRole('button', { name: 'Apply sync (Live)' }).click();
-  await confirm.getByText('Apply policy bundle — HD Bluray').waitFor();
+  const presets = page.locator('details').filter({hasText:/Browse presets|updated preset/}).first();
+  if (await presets.getAttribute('open') === null) await presets.locator('summary').click();
+  await page.getByRole('button', { name: 'Preview preset' }).click();
+  await page.getByRole('button', { name: 'Review changes' }).click();
+  await confirm.getByText('Apply quality preset — HD Bluray').waitFor();
   await confirm.getByRole('checkbox').check();
-  await confirm.getByRole('button', { name: 'Apply sync' }).click();
+  await confirm.getByRole('button', { name: 'Apply preset' }).click();
   await confirm.waitFor({ state: 'detached' });
   assert.equal(calls.policyApplies.length, 1);
   assert.equal(calls.policyApplies[0].review_id, 'pol-rev-1');

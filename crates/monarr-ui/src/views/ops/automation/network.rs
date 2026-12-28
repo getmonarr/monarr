@@ -304,7 +304,7 @@ pub(super) fn editor(s: IrcState, edit: RwSignal<Option<Value>>) -> AnyView {
             d::h3_s("card-title",if exists {"Edit IRC network"}else{"Add IRC network"}),
             d::div_s("field-hint","Use the connection details supplied by your tracker. Monarr connects over TLS."),
             d::el2("auto-form-pair",preset,d::field_input("Network name","My tracker",name)),
-            d::fieldset_dis("auto-form-pair",Box::new(move ||saved_auth),vec![
+            d::fieldset_dis("auto-form-pair auto-endpoint",Box::new(move ||saved_auth),vec![
                 d::field_input("Server host","irc.example.org",host),
                 d::field_input_ty("TLS port","number","6697",port)]),
             d::el2("auto-form-pair",d::field_input("IRC nickname","Your registered nickname",nick),
@@ -319,10 +319,10 @@ pub(super) fn editor(s: IrcState, edit: RwSignal<Option<Value>>) -> AnyView {
             d::details_box("auto-disclosure","",d::strong_s("Bot names and search source"),vec![
                 d::el2("auto-form-pair",d::field_input("Announcement bots, separated by commas","Use network defaults",bots),
                     d::field_input("Search source ID","Optional",indexer))]),
-            d::checkbox_row("check-row","Keep this network connected after saving",enabled),
+            d::checkbox_row("check-row","Connect when saved",enabled),
             d::dyn_v(move || {
                 let m=mode();
-                if !enabled.get() {d::div_s("field-hint","Saved paused. You can connect later from Edit network.")}
+                if !enabled.get() {d::div_s("field-hint","This network will stay paused until you connect it from Edit network.")}
                 else if m==Some(true) {d::div_s("field-hint","Listen only is on. Announcements won’t start downloads.")}
                 else if m==Some(false) {d::div_s("ops-callout warn","Automatic downloads are on. Matching releases can start downloading as soon as you connect.")}
                 else {d::div_s("ops-callout warn","Download mode unavailable. Save paused or wait for IRC status to refresh.")}

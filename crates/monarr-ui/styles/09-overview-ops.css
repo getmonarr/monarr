@@ -904,6 +904,7 @@
   border: 1px solid var(--border-subtle);
   min-width: 0;
 }
+.auto-endpoint { margin: 0; padding: 0; border: 0; }
 .auto-form-pair {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -942,6 +943,7 @@
 
 @container automation (max-width: 64rem) {
   .auto-irc-grid { grid-template-columns: minmax(0, 1fr); }
+  .auto-irc-grid:has(.auto-ledger-empty) .auto-irc-rail { order: -1; }
 }
 @container automation (max-width: 60rem) {
   .auto-ret-grid { grid-template-columns: minmax(0, 1fr); }

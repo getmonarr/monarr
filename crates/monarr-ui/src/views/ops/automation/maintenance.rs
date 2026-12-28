@@ -12,10 +12,10 @@ fn open_hygiene_confirm(app: AppState) {
     open_confirm(
         app,
         (
-            "Execute queue hygiene (Live)",
-            "Processes stalled, malware-flagged, or failed transfers",
-            "Enforces HnR obligations, protected tags, and shared hardlink safety before removing or quarantining transfers.",
-            "Execute hygiene",
+            "Clean up flagged downloads?",
+            "Monarr checks the queue again before making changes.",
+            "This can remove or quarantine stalled, unsafe or failed transfers. Shared files, protected tags and seeding requirements are checked first.",
+            "Clean up downloads",
         ),
         None,
         (
@@ -23,226 +23,82 @@ fn open_hygiene_confirm(app: AppState) {
             "/api/v1/hygiene/execute".to_string(),
             json!({ "dry_run": false }),
         ),
-        "Live queue hygiene executed",
+        "Download cleanup complete",
     );
 }
 
-fn disabled_module_note(app: AppState, mod_id: &'static str, label: &'static str) -> AnyView {
-    d::show_if_boxed(
-        Box::new(move || !app.modules.get().is_empty() && !app.is_module_running(mod_id)),
-        Box::new(move || {
-            crate::components::dom::el2(
-                "auto-inline-note",
-                d::span_t(
-                    "field-hint",
-                    crate::api::fmt_suf(label, " module is disabled."),
+fn check_card(m: MaintState, kind: MaintKind) -> AnyView {
+    let app = m.app;
+    let (feature,title,hint,start,working,url) = match kind {
+        MaintKind::Hygiene => ("guardian", "Download cleanup",
+            "Check stalled, failed and unsafe transfers. Review the list before removing anything.",
+            "Preview cleanup", "Checking…", "/api/v1/hygiene/evaluate"),
+        MaintKind::Subtitles => ("media-subtitles", "Missing subtitles",
+            "Find files missing subtitles, including separate subtitle files. No downloads will start.",
+            "Check subtitles", "Checking…", "/api/v1/subtitles/scan"),
+        MaintKind::Transcode => ("transcode", "Video conversion",
+            "See which videos could be converted and which need a separate copy. Choose individual files after the preview.",
+            "Preview conversions", "Planning…", "/api/v1/transcode/plan"),
+        MaintKind::Integrity => ("integrity", "File health",
+            "Check for missing files, unexpected sizes and unreadable headers. Files stay unchanged.",
+            "Check files", "Checking…", "/api/v1/integrity/scan"),
+    };
+    d::show_if(
+        move || app.is_module_compiled(feature),
+        move || {
+            d::el3(
+                "card auto-maint-card",
+                d::h3_s("card-title", title),
+                d::div_s("field-hint", hint),
+                d::el1(
+                    "ops-action-bar mt-a",
+                    d::dyn_v(move || {
+                        if !app.is_module_running(feature) {
+                            return d::btn("btn sm", "Open module settings", move || {
+                                app.open_modules(feature)
+                            });
+                        }
+                        d::btn_busy_dis(
+                            "btn sm primary",
+                            start,
+                            working,
+                            Box::new(move || m.maint_busy.get() == Some(title)),
+                            Box::new(move || m.maint_busy.get().is_some()),
+                            Box::new(move || {
+                                let body = if kind == MaintKind::Integrity {
+                                    json!({})
+                                } else {
+                                    json!({"dry_run":true})
+                                };
+                                m.run(kind, url, body, title, true);
+                            }),
+                        )
+                    }),
                 ),
-                d::btn("btn xs ghost", "Open settings", move || {
-                    app.open_modules(mod_id)
-                }),
             )
-        }),
+        },
     )
+}
+
+fn cleanup_ready(v: &Value) -> bool {
+    b_field(v, &["dry_run"])
+        && !b_field(v, &["deferred"])
+        && !b_field(v, &["hydration_degraded"])
+        && i_field(v, &["flagged"]) > 0
+        && !arr_field(v, &["outcomes"]).is_empty()
 }
 
 pub(super) fn render(m: MaintState) -> AnyView {
     let MaintState {
         app,
-        jobs,
-        maint_busy,
         last_maint,
         transcode_jobs,
+        ..
     } = m;
-
-    let hygiene_card = crate::components::dom::el4("card auto-maint-card", crate::components::dom::el2("row", crate::components::dom::h3_s("card-title", "Queue Hygiene"), crate::components::dom::span_s("auto-meta-tag", "Dry-run first")), crate::components::dom::div_s("field-hint", "Evaluates stalled, failed, or malware-flagged downloads against HnR locks and shared hardlink safety."), d::dyn_v_boxed(Box::new(move || {
-                let previewed = last_maint
-                    .get()
-                    .is_some_and(|o| o.kind == MaintKind::Hygiene && o.is_dry_run);
-                if previewed {
-                    d::empty()
-                } else {
-                    crate::components::dom::div_s("field-hint", "Run Preview Hygiene first to unlock live execution.")
-                }
-            })), crate::components::dom::el2("ops-action-bar mt-a", d::btn_busy_dis(
-                        "btn sm primary",
-                        "Preview Hygiene (Dry-Run)",
-                        "Evaluating…",
-                        Box::new(move || maint_busy.get() == Some("Preview Hygiene")),
-                        Box::new(move || maint_busy.get().is_some()),
-                        Box::new(move || {
-                            m.run(
-                                MaintKind::Hygiene,
-                                "/api/v1/hygiene/evaluate",
-                                json!({ "dry_run": true }),
-                                "Preview Hygiene",
-                                true,
-                            );
-                        }),
-                    ), d::btn_dyn(
-                        move || "btn sm danger",
-                        move || {
-                            maint_busy.get().is_some()
-                                || !last_maint
-                                    .get()
-                                    .is_some_and(|o| o.kind == MaintKind::Hygiene && o.is_dry_run)
-                        },
-                        move || "Execute Hygiene (Live)".to_string(),
-                        move || open_hygiene_confirm(app),
-                    )));
-
-    let subtitle_card = crate::components::dom::el4(
-        "card auto-maint-card",
-        crate::components::dom::el2(
-            "row",
-            crate::components::dom::h3_s("card-title", "Subtitle Missing Scan"),
-            crate::components::dom::span_s("auto-meta-tag", "Dry-run"),
-        ),
-        crate::components::dom::div_s(
-            "field-hint",
-            "Scans imported library files to find missing sidecar or embedded subtitle tracks.",
-        ),
-        disabled_module_note(app, "media-subtitles", "media-subtitles"),
-        crate::components::dom::el1(
-            "ops-action-bar mt-a",
-            d::btn_dyn(
-                move || "btn sm primary",
-                move || {
-                    let ok =
-                        app.modules.get().is_empty() || app.is_module_running("media-subtitles");
-                    !ok || maint_busy.get().is_some()
-                },
-                move || {
-                    if maint_busy.get() == Some("Subtitle Missing Scan") {
-                        "Scanning…".to_string()
-                    } else {
-                        "Scan Missing Subtitles".to_string()
-                    }
-                },
-                move || {
-                    m.run(
-                        MaintKind::Subtitles,
-                        "/api/v1/subtitles/scan",
-                        json!({ "dry_run": true }),
-                        "Subtitle Missing Scan",
-                        true,
-                    );
-                },
-            ),
-        ),
-    );
-
-    let transcode_card = d::show_if_boxed(
-        Box::new(move || app.is_module_compiled("transcode")),
-        Box::new(move || {
-            d::el(
-                "card auto-maint-card",
-                vec![
-                    crate::components::dom::el2("row", crate::components::dom::h3_s("card-title", "Transcode Planner"), crate::components::dom::span_s("auto-meta-tag", "Dry-run first")),
-                    crate::components::dom::div_s("field-hint", "Plans codec upgrades and flags files requiring Copy-on-Write (nlink > 1 or HnR) vs In-Place Safe."),
-                    disabled_module_note(app, "transcode", "transcode"),
-                    d::dyn_v_boxed(Box::new(move || {
-                        let has_eligible = !transcode_jobs.get().is_empty()
-                            || jobs.get().iter().any(super::super::transcode_job_eligible);
-                        if !has_eligible && app.is_module_running("transcode") {
-                            crate::components::dom::div_s("field-hint", "Run Plan Transcodes first to queue eligible jobs.")
-                        } else {
-                            d::empty()
-                        }
-                    })),
-                    crate::components::dom::el2("ops-action-bar mt-a", d::btn_dyn(
-                                move || "btn sm primary",
-                                move || {
-                                    !app.is_module_running("transcode")
-                                        || maint_busy.get().is_some()
-                                },
-                                move || {
-                                    if maint_busy.get() == Some("Transcode Plan") {
-                                        "Planning…".to_string()
-                                    } else {
-                                        "Plan Transcodes (Dry-Run)".to_string()
-                                    }
-                                },
-                                move || {
-                                    m.run(
-                                        MaintKind::Transcode,
-                                        "/api/v1/transcode/plan",
-                                        json!({ "dry_run": true }),
-                                        "Transcode Plan",
-                                        true,
-                                    );
-                                },
-                            ), d::btn_dyn(
-                                move || "btn sm danger",
-                                move || {
-                                    let has_eligible = !transcode_jobs.get().is_empty()
-                                        || jobs
-                                            .get()
-                                            .iter()
-                                            .any(super::super::transcode_job_eligible);
-                                    !app.is_module_running("transcode")
-                                        || maint_busy.get().is_some()
-                                        || !has_eligible
-                                },
-                                move || "Execute First (Live)".to_string(),
-                                move || {
-                                    if let Some(first) =
-                                        transcode_jobs.get_untracked().into_iter().next()
-                                    {
-                                        open_transcode_confirm(app, first);
-                                        return;
-                                    }
-                                    if let Some(qjob) = jobs
-                                        .get_untracked()
-                                        .into_iter()
-                                        .find(super::super::transcode_job_eligible)
-                                    {
-                                        let jid = s_field(&qjob, &["id"]).to_string();
-                                        if !jid.is_empty() {
-                                            open_transcode_confirm(
-                                                app,
-                                                json!({ "job_id": jid, "dry_run": false }),
-                                            );
-                                            return;
-                                        }
-                                    }
-                                    app.toast(
-                                        "warn",
-                                        "No eligible queued/pending transcode job found. Run Plan Transcodes first.",
-                                    );
-                                },
-                            )),
-                ],
-            )
-        }),
-    );
-
-    let integrity_card = d::show_if_boxed(
-        Box::new(move || app.is_module_compiled("integrity")),
-        Box::new(move || {
-            crate::components::dom::el4("card auto-maint-card", crate::components::dom::el2("row", crate::components::dom::h3_s("card-title", "Media Integrity Scan"), crate::components::dom::span_s("auto-meta-tag", "Read-only scan")), crate::components::dom::div_s("field-hint", "Verifies file existence, byte sizes, and container magic headers without mutating files."), disabled_module_note(app, "integrity", "integrity"), crate::components::dom::el1("ops-action-bar mt-a", d::btn_dyn(
-                            move || "btn sm primary",
-                            move || {
-                                !app.is_module_running("integrity") || maint_busy.get().is_some()
-                            },
-                            move || {
-                                if maint_busy.get() == Some("Integrity Scan") {
-                                    "Scanning…".to_string()
-                                } else {
-                                    "Run Integrity Scan".to_string()
-                                }
-                            },
-                            move || {
-                                m.run(
-                                    MaintKind::Integrity,
-                                    "/api/v1/integrity/scan",
-                                    json!({}),
-                                    "Integrity Scan",
-                                    true,
-                                );
-                            },
-                        )))
-        }),
-    );
+    let hygiene_card = check_card(m, MaintKind::Hygiene);
+    let subtitle_card = check_card(m, MaintKind::Subtitles);
+    let transcode_card = check_card(m, MaintKind::Transcode);
+    let integrity_card = check_card(m, MaintKind::Integrity);
 
     let planned_table = d::show_if_boxed(
         Box::new(move || app.is_module_compiled("transcode") && !transcode_jobs.get().is_empty()),
@@ -265,7 +121,7 @@ pub(super) fn render(m: MaintState) -> AnyView {
                                 "",
                                 d::status_badge(
                                     if cow { "warn" } else { "ok" },
-                                    if cow { "CoW Required" } else { "In-Place Safe" }.to_string(),
+                                    if cow { "Separate copy" } else { "In place" }.to_string(),
                                 ),
                             ),
                             d::td_t("", st),
@@ -274,7 +130,7 @@ pub(super) fn render(m: MaintState) -> AnyView {
                                 d::btn_dyn(
                                     move || "btn xs danger",
                                     move || !app.is_module_running("transcode"),
-                                    move || "Execute (Live)".to_string(),
+                                    move || "Convert file".to_string(),
                                     move || open_transcode_confirm(app, tj_exec.clone()),
                                 ),
                             ),
@@ -288,9 +144,9 @@ pub(super) fn render(m: MaintState) -> AnyView {
                         "row",
                         d::h3_t(
                             "card-title",
-                            crate::api::fmt_wrap("Planned Transcode Jobs (", &count, ")"),
+                            crate::api::fmt_wrap("Files to review (", &count, ")"),
                         ),
-                        d::btn("btn xs ghost", "Clear", move || {
+                        d::btn("btn xs ghost", "Close list", move || {
                             transcode_jobs.set(Vec::new())
                         }),
                     ),
@@ -311,6 +167,8 @@ pub(super) fn render(m: MaintState) -> AnyView {
 
     crate::components::dom::el3(
         "stack",
+        output_card,
+        planned_table,
         crate::components::dom::el4(
             "auto-maint-grid",
             hygiene_card,
@@ -318,8 +176,6 @@ pub(super) fn render(m: MaintState) -> AnyView {
             transcode_card,
             integrity_card,
         ),
-        planned_table,
-        output_card,
     )
 }
 
@@ -333,7 +189,7 @@ fn render_output(
     let (summary_text, tone) = summarize_maint_detail(out.kind, &v);
     let deferred = b_field(&v, &["deferred"]);
 
-    let body_view = if deferred {
+    let mut body_view = if deferred {
         let reason = s_field(&v, &["reason"]).to_string();
         d::el_role(
             "ops-callout warn",
@@ -341,7 +197,7 @@ fn render_output(
             String::new(),
             false,
             vec![
-                crate::components::dom::el3("stack g-4 mw-0 f-240", crate::components::dom::strong_s("Maintenance Paused During Active Plex Playback"), d::div_t("field-hint sensitive-text", reason), crate::components::dom::div_s("field-hint", "Routine maintenance resumes automatically once Plex playback ends, or you can allow maintenance during playback in Manage → Plex.")),
+                crate::components::dom::el3("stack g-4 mw-0 f-240", crate::components::dom::strong_s("Maintenance Paused During Active Plex Playback"), d::div_t("field-hint sensitive-text", reason), crate::components::dom::div_s("field-hint", "Try again after playback ends. You can also change when maintenance runs in Plex settings.")),
                 crate::components::dom::el1("ops-action-bar", d::btn(
                         "btn xs",
                         "Open Plex",
@@ -361,10 +217,7 @@ fn render_output(
                 let skipped = i_field(&v, &["skipped_count"]);
                 let outcomes = arr_field(&v, &["outcomes"]).to_vec();
                 let detail = if outcomes.is_empty() {
-                    crate::components::dom::div_s(
-                        "field-hint",
-                        "No transfers required hygiene intervention.",
-                    )
+                    crate::components::dom::div_s("field-hint", "No downloads need cleanup.")
                 } else {
                     let rows: Vec<AnyView> = outcomes
                         .into_iter()
@@ -404,7 +257,7 @@ fn render_output(
                         ("Flagged", flagged.to_string(), flagged > 0),
                         ("Removed", removed.to_string(), false),
                         ("Quarantined", quar.to_string(), false),
-                        ("HnR protected", hnr.to_string(), false),
+                        ("Protected by seeding", hnr.to_string(), false),
                         ("Blocklisted", bl.to_string(), false),
                         ("Skipped", skipped.to_string(), false),
                     ]),
@@ -545,22 +398,44 @@ fn render_output(
         }
     };
 
+    if out.kind == MaintKind::Hygiene && out.is_dry_run && !deferred {
+        if b_field(&v, &["hydration_degraded"]) {
+            body_view=d::el2("stack g-8",d::div_s("ops-callout warn","Some transfer details are missing. Check the connection and preview again before cleanup."),body_view);
+        } else if cleanup_ready(&v) && app.is_module_running("guardian") {
+            body_view = d::el2(
+                "stack g-8",
+                body_view,
+                d::el1(
+                    "ops-action-bar",
+                    d::btn("btn danger", "Review cleanup", move || {
+                        open_hygiene_confirm(app)
+                    }),
+                ),
+            );
+        }
+    }
+
     crate::components::dom::el3(
         "card",
         crate::components::dom::el2(
             "row",
             crate::components::dom::el3(
                 "flex wrap g-8",
-                d::h3_t("card-title", crate::api::fmt_pre("Output: ", &out.label)),
+                d::h3_t("card-title", out.label),
                 d::span_t(
                     "auto-meta-tag",
-                    if out.is_dry_run { "Dry-Run" } else { "Live" }.to_string(),
+                    if out.is_dry_run {
+                        "Preview"
+                    } else {
+                        "Completed"
+                    }
+                    .to_string(),
                 ),
                 d::status_badge(tone, summary_text),
             ),
             d::btn("btn xs ghost", "Dismiss", move || last_maint.set(None)),
         ),
         body_view,
-        d::raw_json(raw_clone, "Inspect raw maintenance JSON"),
+        d::raw_json(raw_clone, "Technical details"),
     )
 }

@@ -76,7 +76,6 @@ pub(super) struct WorkerState {
 #[derive(Clone, Copy)]
 pub(super) struct MaintState {
     pub(super) app: AppState,
-    pub(super) jobs: RwSignal<Vec<Value>>,
     pub(super) maint_busy: RwSignal<Option<&'static str>>,
     pub(super) last_maint: RwSignal<Option<MaintOutput>>,
     pub(super) transcode_jobs: RwSignal<Vec<Value>>,
@@ -92,6 +91,11 @@ impl MaintState {
         is_dry: bool,
     ) {
         self.maint_busy.set(Some(lbl));
+        // A failed or postponed check must not leave a prior cleanup action available.
+        self.last_maint.set(None);
+        if kind == MaintKind::Transcode {
+            self.transcode_jobs.set(Vec::new());
+        }
         spawn_req_res(
             "POST",
             ep.to_string(),
@@ -300,7 +304,7 @@ pub(super) fn postprocess_status_query(filter: &str) -> Option<&'static str> {
 }
 
 pub(super) fn retention_due(row: &Value) -> bool {
-    s_field(row, &["status"]).eq_ignore_ascii_case("queued")
+    matches!(s_field(row, &["status"]), "queued" | "staging")
         && js_sys::Date::parse(s_field(row, &["eligible_at"])) <= js_sys::Date::now()
 }
 
@@ -610,61 +614,41 @@ pub(super) struct HeadlineInput {
 pub(super) fn build_automation_headline(i: HeadlineInput) -> (String, bool, String) {
     let disconnected = i.enabled_nets.saturating_sub(i.connected_nets);
     let mut parts = Vec::new();
-    if i.racer_active {
-        if i.racer_loaded {
-            if i.enabled_nets == 0 {
-                parts.push("no IRC networks configured".to_string());
-            } else {
-                let mode = if i.listen_only {
-                    "listen-only"
-                } else {
-                    "auto-snatch"
-                };
-                parts.push(crate::api::sbuf!(
-                    i.connected_nets,
-                    "/",
-                    i.enabled_nets,
-                    " IRC connected (",
-                    mode,
-                    ")"
-                ));
-            }
+    if i.racer_active && i.racer_loaded && i.enabled_nets > 0 {
+        let mode = if i.listen_only {
+            "listen only"
         } else {
-            parts.push("loading IRC status".to_string());
-        }
-    } else {
-        parts.push("IRC announcer off".to_string());
-    }
-
-    if i.failed_jobs > 0 || i.retry_jobs > 0 {
+            "automatic downloads"
+        };
         parts.push(crate::api::sbuf!(
-            i.failed_jobs,
-            " attention · ",
-            i.retry_jobs,
-            " retrying"
+            i.connected_nets,
+            "/",
+            i.enabled_nets,
+            " IRC connected (",
+            mode,
+            ")"
         ));
-    } else if i.active_jobs > 0 {
-        parts.push(crate::api::fmt_suf(&i.active_jobs, " job(s) running"));
-    } else {
-        parts.push("queue clear".to_string());
     }
-
-    if i.due_retention > 0 {
-        parts.push(crate::api::fmt_suf(&i.due_retention, " retention due"));
-    } else {
-        parts.push("nothing due".to_string());
+    if i.active_jobs > 0 {
+        parts.push(crate::api::fmt_suf(
+            &i.active_jobs,
+            if i.active_jobs == 1 {
+                " active job"
+            } else {
+                " active jobs"
+            },
+        ));
     }
-
     let detail = parts.join(" · ");
 
     if i.global_ks {
-        return ("IRC speech guard tripped.".to_string(), true, detail);
+        return ("IRC paused for safety.".to_string(), true, detail);
     }
     if i.net_ks_count > 0 {
         let noun = if i.net_ks_count == 1 {
-            "network kill-switched"
+            "network paused for safety"
         } else {
-            "networks kill-switched"
+            "networks paused for safety"
         };
         return (
             crate::api::sbuf!(i.net_ks_count, " IRC ", noun, "."),
@@ -692,9 +676,13 @@ pub(super) fn build_automation_headline(i: HeadlineInput) -> (String, bool, Stri
         );
     }
     if i.failed_jobs > 0 {
-        let noun = if i.failed_jobs == 1 { "job" } else { "jobs" };
+        let noun = if i.failed_jobs == 1 {
+            "job needs"
+        } else {
+            "jobs need"
+        };
         return (
-            crate::api::sbuf!(i.failed_jobs, " worker ", noun, " need attention."),
+            crate::api::sbuf!(i.failed_jobs, " worker ", noun, " attention."),
             true,
             detail,
         );
@@ -722,7 +710,16 @@ pub(super) fn build_automation_headline(i: HeadlineInput) -> (String, bool, Stri
     if i.racer_active && !i.racer_loaded {
         return ("Checking automation status…".to_string(), false, detail);
     }
-    ("Automation is running.".to_string(), false, detail)
+    (
+        if detail.is_empty() {
+            "Automation"
+        } else {
+            "Automation is running."
+        }
+        .to_string(),
+        false,
+        detail,
+    )
 }
 
 pub(super) fn summarize_maint_detail(kind: MaintKind, v: &Value) -> (String, &'static str) {
@@ -882,6 +879,7 @@ pub fn automation_workspace() -> AnyView {
         let _ = load_err.try_set(None);
         // Clear any prior retention execute preview receipt on refresh so stale digests are never reused.
         let _ = retention_exec_preview.try_set(None);
+        let _ = bundle_sync_preview.try_set(None);
         let (racer_ok, retention_ok, policy_ok) =
             app.modules.with(|mods| automation_fetch_gates(mods));
 
@@ -1204,7 +1202,6 @@ pub fn automation_workspace() -> AnyView {
     };
     let maint_state = MaintState {
         app,
-        jobs,
         maint_busy,
         last_maint,
         transcode_jobs,
@@ -1326,7 +1323,7 @@ pub fn automation_workspace() -> AnyView {
                             if b_field(&st, &["kill_switched"]) || net_ks > 0 {
                                 return crate::components::dom::span_s(
                                     "auto-tab-pill fault",
-                                    "Kill-switched",
+                                    "Paused for safety",
                                 );
                             }
                             let merged = merge_networks(&st, &racer_networks.get());
@@ -1344,8 +1341,6 @@ pub fn automation_workspace() -> AnyView {
                                     "auto-tab-pill",
                                     crate::api::sbuf!(connected, "/", enabled, " live"),
                                 )
-                            } else if b_field(&st, &["listen_only"]) {
-                                crate::components::dom::span_s("auto-tab-pill", "Listen-only")
                             } else {
                                 d::empty()
                             }
@@ -1361,7 +1356,10 @@ pub fn automation_workspace() -> AnyView {
                             let jc = JobCounts::from_response(&job_counts_val.get(), &jobs.get());
                             let wf = jc.waiting_or_failed();
                             if wf > 0 {
-                                d::span_t("auto-tab-pill fault", crate::api::fmt_suf(&wf, " attn"))
+                                d::span_t(
+                                    "auto-tab-pill fault",
+                                    crate::api::fmt_suf(&wf, " to review"),
+                                )
                             } else if jc.running + jc.queued > 0 {
                                 d::span_t(
                                     "auto-tab-pill",
@@ -1410,18 +1408,8 @@ pub fn automation_workspace() -> AnyView {
                                 .iter()
                                 .filter(|r| retention_due(r))
                                 .count();
-                            let drift = bundles
-                                .get()
-                                .iter()
-                                .filter(|b| b_field(b, &["drift_detected"]))
-                                .count();
                             if due > 0 {
                                 d::span_t("auto-tab-pill fault", crate::api::fmt_suf(&due, " due"))
-                            } else if drift > 0 {
-                                d::span_t(
-                                    "auto-tab-pill fault",
-                                    crate::api::fmt_suf(&drift, " drift"),
-                                )
                             } else {
                                 d::empty()
                             }
@@ -1471,7 +1459,7 @@ pub fn automation_workspace() -> AnyView {
             let reason = if global_ks {
                 let r = s_field(&st, &["kill_switch_reason"]);
                 if r.is_empty() {
-                    "Global IRC speech guard tripped.".to_string()
+                    "Global IRC paused for safety.".to_string()
                 } else {
                     crate::api::fmt_pre("Global IRC speech guard tripped: ", r)
                 }
@@ -1485,7 +1473,7 @@ pub fn automation_workspace() -> AnyView {
             };
             let mut kids = vec![crate::components::dom::el2(
                 "f-1 mw-0",
-                crate::components::dom::strong_s("IRC Speech Guard Tripped"),
+                crate::components::dom::strong_s("Outgoing IRC message blocked"),
                 d::div_t("field-hint sensitive-text", reason),
             )];
             if active_tab.get() != AutoSubTab::Irc {
@@ -1687,7 +1675,7 @@ mod tests {
             failed_jobs: 2,
             ..base
         });
-        assert_eq!(h, "1 IRC network kill-switched.");
+        assert_eq!(h, "1 IRC network paused for safety.");
         assert!(fault);
 
         let (h, fault, _) = build_automation_headline(HeadlineInput {
@@ -1695,7 +1683,7 @@ mod tests {
             net_ks_count: 1,
             ..base
         });
-        assert_eq!(h, "IRC speech guard tripped.");
+        assert_eq!(h, "IRC paused for safety.");
         assert!(fault);
 
         let (h, fault, _) = build_automation_headline(HeadlineInput {

@@ -232,7 +232,7 @@ fn parse_danger_preview_ex(
             true,
             String::new(),
             String::new(),
-            "Loading preview receipt...".into(),
+            "Checking for changes…".into(),
         );
     }
     let err = preview_err.trim();
@@ -264,6 +264,28 @@ fn parse_danger_preview_ex(
     let disp = s_field(preview, &["disposition", "verdict"]).trim();
     let note = s_field(preview, &["summary", "message", "error"]);
     let missing = require_digests && (rd.is_empty() || pd.is_empty());
+    // Refresh safety on open, but never silently replace the selection that
+    // the user has already reviewed with a newly returned selection.
+    let prior_review = s_field(payload, &["review_digest"]).trim();
+    let prior_policy = s_field(payload, &["policy_digest"]).trim();
+    if (!prior_review.is_empty() && prior_review != rd)
+        || (!prior_policy.is_empty() && prior_policy != pd)
+    {
+        return (
+            true,
+            String::new(),
+            String::new(),
+            "The selection or its protections changed. Close this dialog and preview again.".into(),
+        );
+    }
+    if b_field(preview, &["deferred"]) || b_field(preview, &["hydration_degraded"]) {
+        return (
+            true,
+            String::new(),
+            String::new(),
+            "This check could not finish. Preview again before continuing.".into(),
+        );
+    }
     let blocked = missing
         || crate::api::is_uncertain_text(disp)
         || crate::api::is_uncertain_text(note)
@@ -271,14 +293,14 @@ fn parse_danger_preview_ex(
         || disp.eq_ignore_ascii_case("protected");
     let msg = if !blocked {
         if !rd.is_empty() && !pd.is_empty() {
-            "Preview receipt verified (review & policy digests ready)."
+            "Preview checked. The selection and its protections are current."
         } else if !note.is_empty() {
             note
         } else {
-            "Dry-run preview completed."
+            "Preview complete. Nothing has changed yet."
         }
     } else if missing {
-        "Safety Unknown: missing review/policy receipt"
+        "Monarr couldn’t verify this preview. Close the dialog and try again."
     } else if !note.is_empty() {
         note
     } else if let Some((why, more)) = held_reason(payload, preview) {
@@ -288,7 +310,7 @@ fn parse_danger_preview_ex(
         }
         return (blocked, rd, pd, msg);
     } else {
-        "Safety Blocked: preview denied apply"
+        "This action is blocked by a safety check."
     };
     (blocked, rd, pd, msg.to_string())
 }
@@ -335,7 +357,7 @@ pub fn danger_confirm_modal() -> AnyView {
         let _ = p_digests.try_set(String::new());
         if needs_preview {
             let _ = p_load.try_set(true);
-            let _ = p_note.try_set("Loading preview receipt...".into());
+            let _ = p_note.try_set("Checking for changes…".into());
             let mut dry_payload = req.payload.clone();
             if let Some(obj) = dry_payload.as_object_mut() {
                 obj.set_bool("dry_run", true);
@@ -379,9 +401,10 @@ pub fn danger_confirm_modal() -> AnyView {
         let subtitle = req.subtitle.clone();
         let blast = req.blast_summary.clone();
         let confirm_label = req.confirm_label.clone();
-        let ack_label = req.ack_label.clone().unwrap_or_else(|| {
-            "I have reviewed the impact above and want to execute this live action.".to_string()
-        });
+        let ack_label = req
+            .ack_label
+            .clone()
+            .unwrap_or_else(|| "I understand what will change and want to continue.".to_string());
 
         let req_exec = req.clone();
         let on_exec = move || {
@@ -715,6 +738,20 @@ mod danger_preview_tests {
         requires_scoped_preview, run_result,
     };
     use crate::json_lite::{json, Value};
+
+    #[test]
+    fn a_second_preview_cannot_expand_the_reviewed_selection() {
+        let payload = json!({"review_digest":"original","policy_digest":"policy"});
+        for preview in [
+            json!({"review_digest":"new","policy_digest":"policy"}),
+            json!({"review_digest":"original","policy_digest":"new"}),
+            json!({"review_digest":"original","policy_digest":"policy","deferred":true}),
+        ] {
+            let (blocked, _, _, _) =
+                parse_danger_preview_ex(&payload, &preview, "", false, true, true);
+            assert!(blocked);
+        }
+    }
 
     #[test]
     fn danger_confirm_enforces_scoped_receipts_for_guardian_and_retention() {

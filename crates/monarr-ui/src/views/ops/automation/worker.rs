@@ -188,10 +188,10 @@ pub(super) fn open_transcode_confirm(app: AppState, mut job_payload: Value) {
     open_confirm(
         app,
         (
-            "Execute transcode job (Live)",
+            "Convert this file?",
             &target_desc,
-            "Runs live ffmpeg transcode with hardlink/HnR safety (copy-on-write when nlink > 1 or HnR locked).",
-            "Execute transcode",
+            "Monarr converts this file now. Shared files and files protected by seeding requirements need a separate copy.",
+            "Convert file",
         ),
         None,
         (
@@ -199,7 +199,7 @@ pub(super) fn open_transcode_confirm(app: AppState, mut job_payload: Value) {
             "/api/v1/transcode/execute".to_string(),
             job_payload,
         ),
-        "Live transcode executed",
+        "File converted",
     );
 }
 
@@ -216,21 +216,30 @@ pub(super) fn render(s: WorkerState) -> AnyView {
 
     d::dyn_v_boxed(Box::new(move || {
         if !app.has_postprocess_worker() {
-            return crate::components::dom::el1("card", d::empty_state(
-                    "Post-process worker inactive",
-                    "Enable media-subtitles, media-feeds, collections, media-server, transcode, or integrity in Settings → Setup.",
-                ));
+            return d::empty_state_actions(
+                "Background jobs are off",
+                "Choose a feature such as subtitles or file checks to run jobs in the background.",
+                vec![d::btn("btn primary", "Choose features", move || {
+                    app.open_modules("")
+                })],
+            );
         }
-
+        let empty = Memo::new(move |_| {
+            job_status_filter.get() == "all"
+                && job_search.get().is_empty()
+                && jobs.with(Vec::is_empty)
+                && JobCounts::from_response(&job_counts_val.get(), &[]).total == 0
+        });
         let head = d::dyn_v_boxed(Box::new(move || {
             let all_jobs = jobs.get();
             let jc = JobCounts::from_response(&job_counts_val.get(), &all_jobs);
             let cur_filter = job_status_filter.get();
             let q = job_search.get().trim().to_ascii_lowercase();
-            let filtered_len = filter_jobs(&all_jobs, &cur_filter, &q).len();
+            let filtered = filter_jobs(&all_jobs, &cur_filter, &q);
+            let filtered_len = filtered.len();
 
             // Exclude "blocked" holds from bulk retry (they need operator resolution, not blind retry).
-            let retryable_ids: Vec<String> = all_jobs
+            let retryable_ids: Vec<String> = filtered
                 .iter()
                 .filter(|j| is_bulk_retryable(j))
                 .filter_map(|j| {
@@ -279,7 +288,7 @@ pub(super) fn render(s: WorkerState) -> AnyView {
 
             let mut head_kids = vec![crate::components::dom::el2(
                 "mw-0 f-1",
-                crate::components::dom::h3_s("card-title", "Background Worker Queue"),
+                crate::components::dom::h3_s("card-title", "Background jobs"),
                 d::div_t("card-sub", summary),
             )];
             if retryable_cnt > 0 {
@@ -358,29 +367,20 @@ pub(super) fn render(s: WorkerState) -> AnyView {
 
         let chips_view = d::dyn_v_boxed(Box::new(move || {
             let jc = JobCounts::from_response(&job_counts_val.get(), &jobs.get());
-            let mut chips = vec![("all", crate::api::fmt_wrap("All (", &jc.total, ")"))];
-            let wf = jc.waiting_or_failed();
-            if wf > 0 {
-                chips.push(("attn", crate::api::fmt_wrap("Needs attention (", &wf, ")")));
-            }
-            chips.extend([
-                (
-                    "running",
-                    crate::api::fmt_wrap("Running (", &jc.running, ")"),
-                ),
-                ("queued", crate::api::fmt_wrap("Queued (", &jc.queued, ")")),
-                (
-                    "retry_wait",
-                    crate::api::fmt_wrap("Retry Wait (", &jc.retry_wait, ")"),
-                ),
-                (
-                    "failed",
-                    crate::api::fmt_wrap("Failed/Blocked (", &jc.failed, ")"),
-                ),
-                ("done", crate::api::fmt_wrap("Done (", &jc.done, ")")),
-            ]);
+            let selected = job_status_filter.get();
+            let chips = [
+                ("all", "All", jc.total),
+                ("attn", "Needs attention", jc.waiting_or_failed()),
+                ("running", "Running", jc.running),
+                ("queued", "Queued", jc.queued),
+                ("retry_wait", "Waiting to retry", jc.retry_wait),
+                ("failed", "Failed or blocked", jc.failed),
+                ("done", "Done", jc.done),
+            ]
+            .into_iter()
+            .filter(|(key, _, count)| *key == "all" || *key == selected || *count > 0)
+            .map(|(key, label, count)| (key, crate::api::sbuf!(label, " (", count, ")")));
             let btns: Vec<AnyView> = chips
-                .into_iter()
                 .map(|(key, lbl)| {
                     d::chip_btn_dyn(
                         Box::new(move || job_status_filter.get() == key),
@@ -422,19 +422,20 @@ pub(super) fn render(s: WorkerState) -> AnyView {
             let q = job_search.get().trim().to_ascii_lowercase();
             let filtered = filter_jobs(&all_jobs, &cur_filter, &q);
 
-            if all_jobs.is_empty() {
-                return crate::components::dom::el1("auto-ledger-empty", d::empty_state(
-                        "No background jobs recorded",
-                        "Subtitle fetches, transcodes, collection syncs, and integrity checks appear here.",
-                    ));
+            if empty.get() {
+                return d::empty_state(
+                    "No background jobs yet",
+                    "Subtitle downloads, file checks and other tasks will appear here as they run.",
+                );
             }
             if filtered.is_empty() {
-                return crate::components::dom::el1(
-                    "auto-ledger-empty",
-                    d::empty_state(
-                        "No jobs match current filter",
-                        "Adjust the status chip or search query above.",
-                    ),
+                return d::empty_state_actions(
+                    "No jobs match these filters",
+                    "Clear the search and status to see all recent jobs.",
+                    vec![d::btn("btn", "Clear filters", move || {
+                        job_search.set(String::new());
+                        job_status_filter.set("all".into());
+                    })],
                 );
             }
 
@@ -458,7 +459,7 @@ pub(super) fn render(s: WorkerState) -> AnyView {
                     let result_info = summarize_job_result(&j);
                     let target_ctx = extract_job_target(&j);
 
-                    let is_tc = (kind == "transcode" || kind == "media_transcode")
+                    let is_tc = super::super::transcode_job_eligible(&j)
                         && app.is_module_compiled("transcode");
                     let can_cancel = !is_done;
                     let show_next =
@@ -472,7 +473,7 @@ pub(super) fn render(s: WorkerState) -> AnyView {
                         left_items.push(d::span_t("mono field-hint", mod_id));
                     }
                     if dry_run {
-                        left_items.push(crate::components::dom::span_s("auto-meta-tag", "Dry-Run"));
+                        left_items.push(crate::components::dom::span_s("auto-meta-tag", "Preview"));
                     }
 
                     let mut action_btns = Vec::new();
@@ -489,7 +490,7 @@ pub(super) fn render(s: WorkerState) -> AnyView {
                         action_btns.push(d::btn_dyn(
                             move || "btn xs danger",
                             move || !app.is_module_running("transcode"),
-                            move || "Execute (Live)".to_string(),
+                            move || "Convert file".to_string(),
                             move || {
                                 open_transcode_confirm(
                                     app,
@@ -634,7 +635,12 @@ pub(super) fn render(s: WorkerState) -> AnyView {
             d::el("auto-ledger-list", rows)
         }));
 
-        crate::components::dom::el3("card auto-ledger", head, filter_bar, list)
+        d::el3(
+            "card auto-ledger",
+            d::hide_when(Box::new(move || empty.get()), head),
+            d::hide_when(Box::new(move || empty.get()), filter_bar),
+            list,
+        )
     }))
 }
 
