@@ -143,7 +143,7 @@ D.addEventListener('click', e => {
   requestAnimationFrame(() => { trigger = null; });
   const button = e.target.closest('.status-toggle');
   if (button) button.setAttribute('aria-expanded', String(button.getAttribute('aria-expanded') !== 'true'));
-  else closeStatus();
+  else if (!e.target.closest('#monarr-workflows-bar summary')) closeStatus();
 });
 D.addEventListener('keydown', e => {
   if (e.target.closest?.('dialog[open]')) return e.stopImmediatePropagation();

@@ -370,8 +370,14 @@ dialog.findOne(e => e.name === 'quota_provider').value = 'eweka-primary';
 dialog.findOne(e => e.name === 'quota_window').value = 'daily';
 dialog.findOne(e => e.name === 'quota_limit').value = '250';
 dialog.findOne(e => e.name === 'quota_unit').value = 'gib';
-dialog.findOne(e => e.tagName === 'BUTTON' && e.textContent === 'Add / Update Provider').click();
-dialog.findOne(e => e.tagName === 'BUTTON' && e.textContent === 'Save Quotas').click();
+assert.equal(dialog.findOne(e => e.name === 'pause_duration').closest('details').open, false);
+dialog.findOne(e => e.name === 'quota_limit').dispatch('input');
+dialog.findOne(e => e.dataset.tab === 'schedule').click();
+await flush();
+dialog.findOne(e => e.dataset.tab === 'quotas').click();
+await flush();
+assert.equal(dialog.findOne(e => e.name === 'quota_limit').value, '250', 'switching tabs must keep unfinished edits');
+dialog.findOne(e => e.tagName === 'BUTTON' && e.textContent === 'Save quotas').click();
 await flush();
 const quotasPut = calls.find(c => c.method === 'PUT' && c.url === '/api/v1/usenet/quotas');
 assert.deepEqual(quotasPut.body, {
@@ -387,8 +393,7 @@ dialog.findOne(e => e.name === 'sched_day_tue').checked = true;
 dialog.findOne(e => e.name === 'sched_time').value = '01:30';
 dialog.findOne(e => e.name === 'sched_action').value = 'speed_limit';
 dialog.findOne(e => e.name === 'sched_action_speed').value = '15';
-dialog.findOne(e => e.tagName === 'BUTTON' && e.textContent === 'Add / Update Rule').click();
-dialog.findOne(e => e.tagName === 'BUTTON' && e.textContent === 'Save Schedule').click();
+dialog.findOne(e => e.tagName === 'BUTTON' && e.textContent === 'Save schedule').click();
 await flush();
 const schedPut = calls.find(c => c.method === 'PUT' && c.url === '/api/v1/usenet/schedule');
 assert.deepEqual(schedPut.body, {
@@ -411,11 +416,12 @@ await flush();
 dialog.findOne(e => e.name === 'quota_provider').value = 'eweka-primary';
 dialog.findOne(e => e.name === 'quota_limit').value = '8';
 dialog.findOne(e => e.name === 'quota_unit').value = 'mib';
-dialog.findOne(e => e.tagName === 'BUTTON' && e.textContent === 'Add / Update Provider').click();
-dialog.findOne(e => e.tagName === 'BUTTON' && e.textContent === 'Save Quotas').click();
+dialog.findOne(e => e.tagName === 'BUTTON' && e.textContent === 'Add quota to list').click();
+dialog.findOne(e => e.tagName === 'BUTTON' && e.textContent === 'Save quotas').click();
 await flush();
 const tinyQuotaPut = calls.find(c => c.method === 'PUT' && c.url === '/api/v1/usenet/quotas');
-assert.deepEqual(tinyQuotaPut.body, {providers: [], expected: {providers: []}}, '<16 MiB quota must not be staged');
+assert.equal(tinyQuotaPut, undefined, 'invalid quota edits must not save a stale or empty list');
+assert.equal(dialog.findOne(e => e.name === 'quota_limit').value, '8');
 
 // 4c. Wave 1.9c Schedule Speed Byte Preservation + Stale editingIdx after splice.
 const seedScheduleRules = () => ([
@@ -443,8 +449,7 @@ dialog.findOne(e => e.tagName === 'BUTTON' && e.getAttribute('data-edit-rule') =
 assert.equal(dialog.findOne(e => e.name === 'sched_action_speed').value, '256');
 assert.equal(dialog.findOne(e => e.name === 'sched_action_unit').value, 'kib');
 dialog.findOne(e => e.name === 'sched_time').value = '03:45';
-dialog.findOne(e => e.tagName === 'BUTTON' && e.textContent === 'Add / Update Rule').click();
-dialog.findOne(e => e.tagName === 'BUTTON' && e.textContent === 'Save Schedule').click();
+dialog.findOne(e => e.tagName === 'BUTTON' && e.textContent === 'Save schedule').click();
 await flush();
 const preservedPut = calls.filter(c => c.method === 'PUT' && c.url === '/api/v1/usenet/schedule').at(-1);
 assert.equal('base_speed_limit_bps' in preservedPut.body, false, 'untouched 262144 B/s base speed must be omitted');
@@ -457,13 +462,13 @@ assert.equal('_uid' in preservedPut.body.rules[1], false, '_uid must be stripped
 // (b) Explicitly change base speed to 512 KiB/s -> sends 524288; then switch to unlimited -> sends null.
 dialog.findOne(e => e.name === 'sched_base_speed').value = '512';
 dialog.findOne(e => e.name === 'sched_base_unit').value = 'kib';
-dialog.findOne(e => e.tagName === 'BUTTON' && e.textContent === 'Save Schedule').click();
+dialog.findOne(e => e.tagName === 'BUTTON' && e.textContent === 'Save schedule').click();
 await flush();
 const updatedBasePut = calls.filter(c => c.method === 'PUT' && c.url === '/api/v1/usenet/schedule').at(-1);
 assert.equal(updatedBasePut.body.base_speed_limit_bps, 524288);
 
 dialog.findOne(e => e.name === 'sched_base_unit').value = 'unlimited';
-dialog.findOne(e => e.tagName === 'BUTTON' && e.textContent === 'Save Schedule').click();
+dialog.findOne(e => e.tagName === 'BUTTON' && e.textContent === 'Save schedule').click();
 await flush();
 const unlimitedBasePut = calls.filter(c => c.method === 'PUT' && c.url === '/api/v1/usenet/schedule').at(-1);
 assert.equal(unlimitedBasePut.body.base_speed_limit_bps, null);
@@ -475,8 +480,8 @@ dialog = document.body.findOne(e => e.tagName === 'DIALOG');
 dialog.findOne(e => e.tagName === 'BUTTON' && e.getAttribute('data-edit-rule') === 'rule-b').click();
 dialog.findOne(e => e.tagName === 'BUTTON' && e.getAttribute('data-remove-rule') === 'rule-a').click();
 dialog.findOne(e => e.name === 'sched_time').value = '04:45';
-dialog.findOne(e => e.tagName === 'BUTTON' && e.textContent === 'Add / Update Rule').click();
-dialog.findOne(e => e.tagName === 'BUTTON' && e.textContent === 'Save Schedule').click();
+dialog.findOne(e => e.tagName === 'BUTTON' && e.textContent === 'Update rule in list').click();
+dialog.findOne(e => e.tagName === 'BUTTON' && e.textContent === 'Save schedule').click();
 await flush();
 const spliceOtherPut = calls.filter(c => c.method === 'PUT' && c.url === '/api/v1/usenet/schedule').at(-1);
 assert.equal(spliceOtherPut.body.rules.length, 2);
@@ -494,8 +499,8 @@ dialog = document.body.findOne(e => e.tagName === 'DIALOG');
 dialog.findOne(e => e.tagName === 'BUTTON' && e.getAttribute('data-edit-rule') === 'rule-b').click();
 dialog.findOne(e => e.tagName === 'BUTTON' && e.getAttribute('data-remove-rule') === 'rule-b').click();
 dialog.findOne(e => e.name === 'sched_rule_id').value = 'rule-b-new';
-dialog.findOne(e => e.tagName === 'BUTTON' && e.textContent === 'Add / Update Rule').click();
-dialog.findOne(e => e.tagName === 'BUTTON' && e.textContent === 'Save Schedule').click();
+dialog.findOne(e => e.tagName === 'BUTTON' && e.textContent === 'Add rule to list').click();
+dialog.findOne(e => e.tagName === 'BUTTON' && e.textContent === 'Save schedule').click();
 await flush();
 const spliceSelfPut = calls.filter(c => c.method === 'PUT' && c.url === '/api/v1/usenet/schedule').at(-1);
 assert.deepEqual(
@@ -521,7 +526,7 @@ assert.equal(dialog.findAll(e => e.tagName === 'BUTTON' && e.textContent === 'Ve
 selAll.checked = true;
 selAll.dispatch('change');
 dialog.findOne(e => e.name === 'file_release_group').value = 'FLUX';
-dialog.findOne(e => e.tagName === 'BUTTON' && e.textContent === 'Apply Metadata Edit (0 Moves)').click();
+dialog.findOne(e => e.tagName === 'BUTTON' && e.textContent === 'Save file details').click();
 await flush();
 const bulkPatch = calls.find(c => c.method === 'PATCH' && c.url === '/api/v1/library/files');
 assert.deepEqual(bulkPatch.body, {
@@ -535,7 +540,9 @@ assert.deepEqual(bulkPatch.body, {
 // 6. Offline Books Import (stage_shadow: true) + Variant Evaluator ({ mode: 'match', target, candidate }).
 calls.length = 0;
 mockHandlers = {
-  'POST /api/v1/transition/import/books': {files_moved: 0, staged: true},
+  'POST /api/v1/transition/import/books': body => body.stage_shadow
+    ? {files_moved: 0, staged: true}
+    : {files_moved: 0, staged: false, preview_digest: 'reviewed', preview: {entry_count: 1, status: 'ok'}},
   'POST /api/v1/books/variants/evaluate': {matched: true, reasons: []},
 };
 await openWorkflow({workflow: 'offline-import'});
@@ -543,14 +550,23 @@ await flush();
 dialog = document.body.findOne(e => e.tagName === 'DIALOG');
 dialog.findOne(e => e.name === 'offline_app').value = 'chaptarr';
 dialog.findOne(e => e.name === 'offline_snapshot_path').value = '/backups/chaptarr.db';
-dialog.findOne(e => e.name === 'offline_stage').checked = true;
-dialog.findOne(e => e.tagName === 'BUTTON' && e.textContent === 'Run Offline Snapshot Import').click();
+const saveBackup = dialog.findOne(e => e.tagName === 'BUTTON' && e.textContent === 'Save to review catalog');
+assert.equal(saveBackup.parentNode.hidden, true);
+saveBackup.click();
 await flush();
-const booksPost = calls.find(c => c.method === 'POST' && c.url === '/api/v1/transition/import/books');
+assert.equal(calls.length, 0, 'no staging before reviewing this backup');
+dialog.findOne(e => e.tagName === 'BUTTON' && e.textContent === 'Preview backup').click();
+await flush();
+assert.equal(saveBackup.parentNode.hidden, false);
+assert.equal(calls[0].body.stage_shadow, false);
+saveBackup.click();
+await flush();
+const booksPost = calls.find(c => c.method === 'POST' && c.url === '/api/v1/transition/import/books' && c.body.stage_shadow);
 assert.deepEqual(booksPost.body, {
   app: 'chaptarr',
   snapshot_path: '/backups/chaptarr.db',
   source_instance: 'chaptarr',
+  reviewed_preview_digest: 'reviewed',
   stage_shadow: true,
   stage: true,
 });
@@ -558,7 +574,7 @@ assert.deepEqual(booksPost.body, {
 dialog.findOne(e => e.name === 'var_work_id').value = 'work-dune';
 dialog.findOne(e => e.name === 'var_t_narrator').value = 'Scott Brick';
 dialog.findOne(e => e.name === 'var_c_narrator').value = 'Scott Brick';
-dialog.findOne(e => e.tagName === 'BUTTON' && e.textContent === 'Evaluate Variants').click();
+dialog.findOne(e => e.tagName === 'BUTTON' && e.textContent === 'Compare editions').click();
 await flush();
 const varPost = calls.find(c => c.method === 'POST' && c.url === '/api/v1/books/variants/evaluate');
 assert.equal(varPost.body.mode, 'match');
@@ -609,7 +625,7 @@ mockHandlers['GET /api/v1/watchlist'] = [];
 button('Watchlist').click();
 await flush();
 field('watchlist_kind').value = 'tv';
-field('watchlist_auto_request').checked = false;
+assert.equal(field('watchlist_auto_request').checked, false, 'saving a title does not also request it by default');
 field('watchlist_tmdb').value = '81';
 button('Add to Watchlist').click();
 await flush();
@@ -640,10 +656,15 @@ field('filter_domain').dispatch('change');
 await flush();
 assert.equal(field('filter_label').value, '');
 assert.equal(JSON.parse(raw().value).label, '');
-button('Save Filter').click();
+button('Save filter').click();
 await flush();
 button('Edit').click();
 assert.equal(field('filter_label').value, 'Movie');
+button('Use monitored items only').click();
+field('cond_field').value = 'year';
+button('Update filter').click();
+await flush();
+assert.ok(dialog.findOne(e => e.textContent.includes('pending condition')));
 await open('media', 'files');
 raw().value = JSON.stringify({domain: 'tv', updates: [{id: 1, releaseGroup: 'BAD'}]});
 button('Submit Raw Bulk File Edit JSON').click();
@@ -662,45 +683,155 @@ for (const value of ['-10', '0.5', '', '999999999999']) {
 }
 field('quota_provider').value = '__custom__';
 field('quota_custom_provider').value = 'local';
-button('Add / Update Provider').click();
+field('quota_limit').value = '500';
+button('Add quota to list').click();
 assert.equal(JSON.parse(raw().value).providers[0].provider_name, 'local');
 raw().value = '';
 button('Save Raw Quotas JSON').click();
 await flush();
-button('Recurring Schedule').click();
+button('Schedule').click();
 await flush();
 button('Weekdays').click();
-button('Add / Update Rule').click();
+button('Add rule to list').click();
 assert.equal(JSON.parse(raw().value).rules[0].days.length, 5);
 raw().value = '{"rules":[]}';
-button('Add / Update Rule').click();
+button('Every day').click();
+button('Add rule to list').click();
 button('Save Raw Schedule JSON').click();
 await flush();
 assert.equal(calls.filter(c => c.method !== 'GET').length, 0, 'invalid inputs must not mutate state');
 
-// 6d. Never probe providers implicitly or submit the same import twice.
+// Usenet previews show the result directly and never show results for old inputs.
+let finishPreview;
+mockHandlers['POST /api/v1/usenet/rss/preview'] = () => new Promise(resolve => { finishPreview = resolve; });
+await open('usenet', 'rss');
+assert.deepEqual(field('rss_action').options.map(o => o.value), ['accept', 'reject', 'require']);
+assert.deepEqual(field('rss_match_kind').options.map(o => o.value), ['substring', 'regex']);
+button('Preview RSS rule').click();
+await flush();
+field('rss_pattern').value = '1080p';
+field('rss_pattern').dispatch('input');
+const sampleRSS = {items: [{title: 'Sample', decision: 'hold'}]};
+finishPreview(sampleRSS);
+await flush();
+assert.equal(dialog.findAll(e => e.tagName === 'PRE').length, 0);
+mockHandlers['POST /api/v1/usenet/rss/preview'] = sampleRSS;
+button('Preview RSS rule').click();
+await flush();
+assert.ok(dialog.findOne(e => e.textContent === 'Would hold · Sample'));
+assert.equal(dialog.findOne(e => e.tagName === 'PRE').closest('details').open, false);
+raw().dispatch('input');
+assert.equal(dialog.findAll(e => e.tagName === 'PRE').length, 0);
+mockHandlers['GET /api/v1/config'] = {storage: {download_roots: ['/downloads']}};
+mockHandlers['POST /api/v1/usenet/sorting/preview'] = {safe: true, resolved_path: '/downloads/Sample.mkv'};
+button('Sorting preview').click();
+await flush();
+assert.equal(field('sort_root').value, '/downloads');
+button('Preview file path').click();
+await flush();
+assert.ok(dialog.findOne(e => e.textContent === '/downloads/Sample.mkv'));
+field('sort_kind').value = 'series';
+field('sort_kind').dispatch('change');
+assert.equal(dialog.findAll(e => e.textContent === '/downloads/Sample.mkv').length, 0);
+assert.ok(field('sort_template').value.includes('{season:02}'));
+calls.length = 0;
+
+// Editing an existing filter keeps its type, typed values and target.
+mockHandlers['GET /api/v1/filters?domain=tv'] = [{id: 5, type: 'series', label: 'TV', filters: []}];
+await open('media', 'filters');
+button('Edit').click();
+button('Use monitored items only').click();
+button('Update filter').click();
+await flush();
+assert.deepEqual(calls.find(c => c.url === '/api/v1/filters/5?domain=tv').body,
+  {id: 5, type: 'series', label: 'TV', filters: [{key: 'monitored', type: 'equal', value: true}]});
+
+// Parser limits use UTF-8 bytes. Never show a result for a discarded name.
+await open('media', 'parse');
+const releaseInput = field('parse_title');
+releaseInput.value = 'é'.repeat(513);
+button('Check name').click();
+await flush();
+assert.ok(!calls.some(c => c.url.endsWith('/library/parse')));
+const parsed = {title: 'Sample', parsed: {season: 2, episodes: [1]}, quality: '720p', languages: ['english'], custom_formats: []};
+mockHandlers['POST /api/v1/library/parse'] = () => new Promise(resolve => { finishLoad = resolve; });
+releaseInput.value = 'Old';
+button('Check name').click();
+releaseInput.value = 'Sample.S02E01';
+releaseInput.dispatch('input');
+finishLoad(parsed);
+await flush();
+assert.equal(dialog.findAll(e => e.tagName === 'PRE').length, 0);
+mockHandlers['POST /api/v1/library/parse'] = parsed;
+releaseInput.dispatch('keydown', {key: 'Enter'});
+await flush();
+assert.ok(dialog.findOne(e => e.textContent === 'Sample · Season 2 · Episode 1'));
+assert.equal(dialog.findOne(e => e.tagName === 'PRE').closest('details').open, false);
+
+// 6d. Never probe providers implicitly or report a partial failure as success.
+mockHandlers['POST /api/v1/indexers/test-all'] = {results: [{name: 'One', ok: true}, {name: 'Two', ok: false, error: 'Timeout'}]};
 await open('indexers');
 await open('indexers');
 assert.equal(calls.filter(c => c.url.endsWith('test-all')).length, 0);
-button('Run Test-All Now').click();
-button('Run Test-All Now').click();
+button('Check enabled sources').click();
+button('Check enabled sources').click();
 await flush();
 assert.equal(calls.filter(c => c.url.endsWith('test-all')).length, 1);
+assert.ok(dialog.findOne(e => e.classList.contains('danger') && e.textContent.includes('1 of 2 checks failed')));
+assert.equal(dialog.findAll(e => e.classList.contains('badge'))[0].textContent, 'Failed');
+
+// Reach albums beyond the first screen. Only monitoring writes to the server.
+calls.length = 0;
+mockHandlers['GET /api/v1/music/artists'] = {artists: [{id: 9, artistName: 'Artist'}]};
+mockHandlers['GET /api/v1/music/albums'] = {albums: Array.from({length: 61}, (_, i) =>
+  ({id: i + 1, artistId: 9, title: 'Album ' + i, monitored: false}))};
+mockHandlers['POST /api/v1/music/albums/monitor'] = {updated: 1, monitored: true};
+mockHandlers['GET /api/v1/music/retag-preview'] = {items: [{path: '/music/sample.flac',
+  changes: [{field: 'albumArtist', newValue: 'Artist'}]}]};
+mockHandlers['GET /api/v1/music/history?page=1&page_size=50'] = {totalRecords: 51, records: [{
+  date: '2026-03-01T12:00:00Z', eventType: 'downloadFailed', sourceTitle: 'Track',
+}]};
+mockHandlers['GET /api/v1/music/history?page=2&page_size=50'] = {totalRecords: 51, records: []};
 await open('music');
 assert.equal(dialog.findAll(e => ['RSS Sync', 'Refresh Metadata'].includes(e.textContent)).length, 0);
-mockHandlers['POST /api/v1/transition/import/books'] = {staged: true, files_moved: 0};
+button('Show more').click();
+dialog.findOne(e => e.getAttribute('aria-label') === 'Monitor Artist · Album 60').click();
+await flush();
+assert.ok(dialog.findOne(e => e.textContent === 'Artist · Album 60 · Monitored'));
+button('Preview tags').click();
+await flush();
+assert.ok(dialog.findOne(e => e.textContent === 'album artist · Artist'));
+button('History').click();
+await flush();
+assert.ok(dialog.findOne(e => e.textContent.endsWith('download failed · Track')));
+button('Older events').click();
+await flush();
+assert.ok(button('Newer events'));
+assert.deepEqual(calls.filter(c => c.method === 'POST').map(c => c.body), [{album_ids: ['61'], monitored: true}]);
+
+// Never submit the same import twice.
+mockHandlers['POST /api/v1/transition/import/books'] = body => body.stage_shadow
+  ? {files_moved: 0, staged: true}
+  : {files_moved: 0, staged: false, preview_digest: 'ok', preview: {entry_count: 2, status: 'ok'}};
 await open('offline-import');
 field('offline_snapshot_path').value = '/fixture.db';
-field('offline_stage').checked = true;
-button('Run Offline Snapshot Import').click();
-assert.equal(field('offline_stage').disabled, true);
-field('offline_stage').checked = false;
-button('Run Offline Snapshot Import').click();
+button('Preview backup').click();
+assert.equal(field('offline_snapshot_path').disabled, true);
+await flush();
+field('offline_snapshot_path').value = '/different.db';
+field('offline_snapshot_path').dispatch('input');
+button('Save to review catalog').click();
 await flush();
 assert.equal(calls.filter(c => c.url.endsWith('import/books')).length, 1);
+button('Preview backup').click();
+await flush();
+button('Save to review catalog').click();
+button('Save to review catalog').click();
+await flush();
+assert.equal(calls.filter(c => c.url.endsWith('import/books') && c.body.stage_shadow).length, 1);
 assert.ok(dialog.findOne(e => e.getAttribute('role') === 'status').textContent.includes('staged'));
 
-// 7. Real execution test of monarr_boot.js heredoc: zero eager imports/fetches, inline bar, click-only lazy load.
+// 7. Real execution test of monarr_boot.js heredoc: zero eager imports/fetches and click-only lazy loading from the admin tools menu.
 const buildScriptPath = path.resolve(here, '../scripts/build_ui_wasm.sh');
 const buildScript = fs.readFileSync(buildScriptPath, 'utf8');
 const bootParts = [...buildScript.matchAll(/cat >>? "\$DIST_DIR\/monarr_boot\.js" << 'EOF'\n([\s\S]*?)\nEOF/g)];
@@ -797,7 +928,7 @@ async function runBootHarness(sourceText) {
   return {importedUrls, observers, appEl, gate};
 }
 
-// (7a) Clean monarr_boot.js startup: 0 eager imports, 0 fetches, inline bar mounted & gated by .auth-gate / .app-shell.
+// (7a) Clean monarr_boot.js startup: 0 eager imports, 0 fetches. The admin shell owns tool visibility.
 mockHandlers = {
   'GET /api/v1/usenet/status': {pause_state: 'running', providers: []},
   'GET /api/v1/usenet/quotas': {providers: []},
@@ -808,35 +939,27 @@ assert.equal(cleanBoot.importedUrls.length, 0, 'clean startup must perform 0 dyn
 assert.equal(calls.length, 0, 'clean startup must perform 0 fetches');
 assert.equal(document.getElementById('monarr-boot-splash'), null, 'boot splash must be removed');
 
-const wfNav = document.getElementById('monarr-workflows-bar');
-assert.ok(wfNav, '#monarr-workflows-bar must be mounted inline by monarr_boot.js');
-assert.equal(wfNav.findOne(e => e.tagName === 'SUMMARY').textContent, 'More tools');
-assert.equal(wfNav.hidden, true, 'workflows bar must stay hidden while .auth-gate is shown');
-const pillLabels = wfNav.findAll(e => e.tagName === 'BUTTON').map(b => [b.dataset.workflow, b.textContent]);
-assert.deepEqual(pillLabels, [
-  ['requests', 'Requests'],
-  ['usenet', 'Usenet'],
-  ['media', 'Media Files'],
-  ['music', 'Music'],
-  ['offline-import', 'Offline Import'],
-  ['indexers', 'Indexers'],
+assert.equal(document.getElementById('monarr-workflows-bar'), null, 'boot must not inject admin controls onto the sign-in screen');
+// The Rust shell mounts the controls, including role and module gates. Exercise the
+// delegated event with the same data attributes as its real buttons.
+const menuSource = fs.readFileSync(path.resolve(here, '../crates/monarr-ui/src/shell/tools.rs'), 'utf8');
+const registrations = [...menuSource.matchAll(/id:\s*"([^"]+)",\s*label:\s*"([^"]+)"/g)].map(m => [m[1], m[2]]);
+assert.deepEqual(registrations, [
+  ['requests', 'Watchlist and requests'],
+  ['usenet', 'Usenet limits and schedules'],
+  ['media', 'Library file tools'],
+  ['music', 'Albums and tags'],
+  ['offline-import', 'Book and comic backups'],
+  ['indexers', 'Check search sources'],
 ]);
-
-// Remove .auth-gate, mount .app-shell, navigate to /pipeline, trigger MutationObserver -> bar shows & highlights Usenet.
+assert.match(menuSource, /data-workflow=tool.id/);
 cleanBoot.gate.remove();
 const shellEl = document.createElement('div');
 shellEl.className = 'app-shell';
 cleanBoot.appEl.append(shellEl);
-globalThis.location.pathname = '/pipeline';
-for (const obs of cleanBoot.observers) obs.trigger();
-assert.equal(wfNav.hidden, false, 'workflows bar must show when .app-shell is present and .auth-gate is absent');
-const usenetPill = wfNav.findOne(e => e.dataset.workflow === 'usenet');
-const mediaPill = wfNav.findOne(e => e.dataset.workflow === 'media');
-assert.ok(usenetPill.className.includes('primary'), 'active /pipeline route must highlight Usenet pill');
-assert.equal(mediaPill.className.includes('primary'), false);
-globalThis.location.pathname = '/pipeline/transfers';
-for (const obs of cleanBoot.observers) obs.trigger();
-assert.equal(usenetPill.className.includes('primary'), false, 'Transfers is not the Usenet tool');
+const usenetPill = document.createElement('button');
+usenetPill.dataset.workflow = 'usenet';
+shellEl.append(usenetPill);
 assert.equal(cleanBoot.importedUrls.length, 0, 'still 0 eager imports before user click');
 assert.equal(calls.length, 0, 'still 0 fetches before user click');
 

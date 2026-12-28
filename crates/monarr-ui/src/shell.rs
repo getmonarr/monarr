@@ -1,6 +1,7 @@
 pub(crate) mod nav;
 pub(crate) mod services;
 mod speed;
+pub(crate) mod tools;
 
 use crate::api::{
     api_get, api_post, arr_field, b_field, clear_token, fetch_qbit_instances, fetch_qbit_ip_audit,
@@ -686,7 +687,7 @@ pub fn admin_shell(children: AnyView) -> AnyView {
                         <span class="tool-word">"Private"</span>
                     </button>
                     <button class="status-toggle" type="button" aria-expanded="false" aria-controls="runtime-tools"
-                        aria-label="Controls" title="Speeds, services, display and help">
+                        aria-label="Controls" title="Speed limits, services, tools, display and help">
                         {dom::icon(IconKind::Sliders, 18)}
                         <span class="tool-word" aria-hidden="true">"Controls"</span>
                         <span class="transfer-notice">
@@ -730,7 +731,7 @@ pub fn admin_shell(children: AnyView) -> AnyView {
                                 }
                                 dom::btn_kids(
                                     "qbit-fleet-btn",
-                                    "qBittorrent session is paused — click to resume or inspect speed control".to_string(),
+                                    "Open speed limits to review the paused qBittorrent session".to_string(),
                                     "Review paused clients".to_string(),
                                     Box::new(move || {
                                         app.modules_popover_open.set(false);
@@ -742,102 +743,42 @@ pub fn admin_shell(children: AnyView) -> AnyView {
                                         }
                                         app.speed_popover_open.set(true);
                                     }),
-                                    vec![dom::badge_icon("warn", "Session Paused".to_string(), IconKind::Warn)],
+                                    vec![dom::badge_icon("warn", "Review paused clients".to_string(), IconKind::Warn)],
                                 )
                             }))}
                             {dom::dyn_v_boxed(Box::new(move || {
-                                let audit = app.qbit_ip_audit.get();
-                                let audit_err = app.qbit_ip_audit_error.get();
-                                if audit.is_null() && audit_err.is_none() {
-                                    return dom::empty();
-                                }
-                                if let Some(err) = audit_err {
-                                    let lbl = if audit.is_null() {
-                                        "IP Audit Err".to_string()
-                                    } else {
-                                        let ips = arr_field(&audit, &["distinct_ips"]);
-                                        let max_ip = i_field(&audit, &["max_allowed"]).max(3) as usize;
-                                        crate::api::sbuf!(ips.len(), "/", max_ip, " IPs · Stale")
-                                    };
+                                if !app.module_active("bt-external") {return dom::empty();}
+                                if app.qbit_ip_audit_error.with(Option::is_some){
                                     return dom::btn_kids(
                                         "qbit-fleet-btn",
-                                        crate::api::fmt_pre(
-                                            "3-IP fleet audit failed (click to retry): ",
-                                            &err,
-                                        ),
-                                        "Retry 3-IP Fleet Egress Audit".to_string(),
-                                        Box::new(move || fetch_qbit_ip_audit(app)),
-                                        vec![dom::badge_icon("warn", lbl, IconKind::Warn)],
+                                        "Could not check the addresses used for seeding.".to_string(),
+                                        "Retry seeding IP check".into(),
+                                        Box::new(move ||fetch_qbit_ip_audit(app)),
+                                        vec![dom::badge_icon("warn","Retry seeding IP check".into(),IconKind::Warn)]
                                     );
                                 }
-                                let ips = arr_field(&audit, &["distinct_ips"]);
-                                let max_ip = i_field(&audit, &["max_allowed"]).max(3) as usize;
-                                let exceeded = b_field(&audit, &["exceeded"]) || ips.len() > max_ip;
-                                let tone = if exceeded {
-                                    "danger"
-                                } else if ips.is_empty() {
-                                    "info"
-                                } else {
-                                    "ok"
-                                };
-                                let lbl = if exceeded {
-                                    crate::api::sbuf!(ips.len(), "/", max_ip, " IPs!")
-                                } else {
-                                    crate::api::sbuf!(ips.len(), "/", max_ip, " IPs")
-                                };
-                                let tip = if app.incognito.get() {
-                                    "Strict-tracker 3-IP egress audit (IPs masked in Privacy Mode) — click for details".to_string()
-                                } else if ips.is_empty() {
-                                    "Strict-tracker 3-IP egress audit: no external IPs reported yet".to_string()
-                                } else {
-                                    let joined = ips
-                                        .iter()
-                                        .filter_map(Value::as_str)
-                                        .collect::<Vec<_>>()
-                                        .join(", ");
-                                    crate::api::sbuf!(
-                                        "Fleet egress IPs (",
-                                        ips.len(),
-                                        "/",
-                                        max_ip,
-                                        " BTN/PTP max): ",
-                                        joined
-                                    )
-                                };
-                                dom::btn_kids(
-                                    "qbit-fleet-btn",
-                                    tip,
-                                    "Check qBittorrent network addresses".to_string(),
-                                    Box::new(move || {
-                                        app.open_setup(crate::state::SetupTarget::Connections);
-                                    }),
-                                    vec![dom::badge_icon(
-                                        tone,
-                                        lbl,
-                                        if exceeded { IconKind::Alert } else { IconKind::Shield },
-                                    )],
-                                )
+                                let audit=app.qbit_ip_audit.get();
+                                let ips=arr_field(&audit,&["distinct_ips"]);
+                                let limit=i_field(&audit,&["max_allowed"]);
+                                if !b_field(&audit,&["exceeded"]) && (limit<=0 || ips.len()<=limit as usize) {
+                                    return dom::empty();
+                                }
+                                dom::btn_kids("qbit-fleet-btn","Check seeding addresses and VPN settings.".into(),
+                                    "Review seeding IP limit".into(),Box::new(move ||{
+                                        app.qbit_drawer_open.set(true);
+                                        app.navigate(Route::Pipeline(PipelineTab::Transfers));
+                                    }),vec![dom::badge_icon("danger","Review seeding IP limit".into(),IconKind::Alert)])
                             }))}
                             {dom::dyn_v_boxed(Box::new(move || {
                                 let insts = app.qbit_instances.get();
-                                if !app.module_active("bt-external") {
-                                    return dom::empty();
-                                }
-                                if let Some(err) = app.qbit_fleet_error.get() {
-                                    let lbl = if insts.is_empty() {
-                                        "qBit Poll Err".to_string()
-                                    } else {
-                                        "qBit Stale".to_string()
-                                    };
+                                if !app.module_active("bt-external") {return dom::empty();}
+                                if app.qbit_fleet_error.with(Option::is_some) {
                                     return dom::btn_kids(
                                         "qbit-fleet-btn",
-                                        crate::api::fmt_pre(
-                                            "qBit fleet poll failed (click to retry): ",
-                                            &err,
-                                        ),
-                                        "Retry qBittorrent Fleet Poll".to_string(),
+                                        "Could not get the latest client status.".into(),
+                                        "Retry qBittorrent status".into(),
                                         Box::new(move || fetch_qbit_instances(app)),
-                                        vec![dom::badge_icon("warn", lbl, IconKind::Warn)],
+                                        vec![dom::badge_icon("warn", "Retry qBittorrent status".into(), IconKind::Warn)],
                                     );
                                 }
                                 qbit_topbar_summary(&insts)
@@ -845,12 +786,12 @@ pub fn admin_shell(children: AnyView) -> AnyView {
                                         dom::btn_kids(
                                             "qbit-fleet-btn",
                                             incognito_title(app, &tip),
-                                            "Open qBittorrent Fleet, VPN & Preferences".to_string(),
+                                            "qBittorrent settings".to_string(),
                                             Box::new(move || {
                                                 app.qbit_drawer_open.set(true);
                                                 app.navigate(Route::Pipeline(PipelineTab::Transfers));
                                             }),
-                                            vec![dom::badge_icon(tone, lbl, icon)],
+                                            vec![dom::badge_icon(tone, if tone=="ok" {"qBittorrent settings".into()} else if app.incognito.get() {"Check qBittorrent".into()} else {format!("qBittorrent · {lbl}")}, icon)],
                                         )
                                     })
                                     .unwrap_or_else(dom::empty)
@@ -858,6 +799,7 @@ pub fn admin_shell(children: AnyView) -> AnyView {
                         }
                     }}
                     {services::button(app)}
+                    {tools::menu(app)}
                     <button
                         class="btn sm ghost"
                         type="button"
@@ -920,7 +862,6 @@ pub fn admin_shell(children: AnyView) -> AnyView {
                 {shell_sync_banner(app)}
                 {tv_nag_banner()}
                 {children}
-                <div id="monarr-workflows-slot" class="workflows-slot"></div>
             </main>
             {nav::tab_bar(app)}
 

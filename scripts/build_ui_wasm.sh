@@ -172,7 +172,7 @@ echo "==> Concatenating & minifying CSS token stylesheets"
 
 cat > "$DIST_DIR/monarr_boot.js" << 'EOF'
 import init from '/assets/monarr-ui.js?v=__WASM_JS_V__';
-const D = document, Q = s => D.querySelector(s), C = 'btn xs';
+const D = document, Q = s => D.querySelector(s);
 const M = (t, c, x) => { const n = D.createElement(t); n.className = c; if (x) n.textContent = x; return n; };
 EOF
 cat "$ROOT_DIR/crates/monarr-web/src/ui/shell.js" >> "$DIST_DIR/monarr_boot.js"
@@ -253,41 +253,17 @@ D.addEventListener('click', async e => {
     await primary;
     const sp = Q('#monarr-boot-splash');
     if (sp) sp.remove();
-    const nav = M('details', 'card');
-    nav.id = 'monarr-workflows-bar';
-    const tools = M('nav', 'flex wrap g-6');
-    tools.setAttribute('aria-label', 'More tools');
-    nav.append(M('summary', '', 'More tools'), tools);
-    const pills = 'requests,Requests,|usenet,Usenet,/pipeline|media,Media Files,/library|music,Music,|offline-import,Offline Import,/settings/transition|indexers,Indexers,/settings/indexers'
-      .split('|')
-      .map(s => {
-        const [k, l, p] = s.split(','), b = M('button', C, l);
-        b.type = 'button';
-        b.dataset.workflow = k;
-        tools.append(b);
-        return [b, k, p || '/' + k];
-      });
-    const app = Q('#app');
-    const hit = (p, k, x) => p === x || (k === 'usenet' ? p.startsWith('/pipeline/usenet') : k === 'offline-import' ? p === '/transition' || p.startsWith(x + '/') : k === 'indexers' ? p === '/settings' || p.startsWith(x + '/') : p.startsWith(x + '/'));
-    const sync = () => {
-      const sh = Q('.app-shell'), host = Q('#monarr-workflows-slot') || Q('main.app-main') || sh || app || D.body;
-      if (host && nav.parentElement !== host) host.append(nav);
-      const p = location.pathname || '', show = !Q('.auth-gate') && !!sh && !p.startsWith('/globe') && !Q('#tab-globe,.mass-bar,.confirm-layer');
-      nav.hidden = !show;
-      nav.style.display = show ? '' : 'none';
-      for (const [b, k, x] of pills) b.className = hit(p, k, x) ? C + ' primary' : C;
-    };
-    sync();
-    window.addEventListener('popstate', sync);
-    D.addEventListener('click', sync);
-    if (app && typeof MutationObserver !== 'undefined') new MutationObserver(sync).observe(app, { childList: true, subtree: true });
   } catch (err) {
     console.error(err);
     const r = Q('#app') || D.body, box = M('div', 'boot-error-box');
     r.replaceChildren();
+    const retry = M('button', 'btn primary', 'Try again');
+    retry.type = 'button';
+    retry.addEventListener('click', () => location.reload());
     box.append(
-      M('h2', 'boot-error-title', 'Monarr UI failed to initialize'),
-      M('p', 'boot-error-msg', String(err && err.message ? err.message : err))
+      M('h2', 'boot-error-title', 'Couldn’t open Monarr'),
+      M('p', 'boot-error-msg', 'Check your connection to the server, then try again.'),
+      retry
     );
     r.append(box);
   }
@@ -303,7 +279,7 @@ cat > "$DIST_DIR/index.html" << 'EOF'
   <meta name="theme-color" content="#0c0c0c" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
-  <title>Monarr — Media &amp; Acquisition Control Plane</title>
+  <title>Monarr</title>
   <link rel="icon" type="image/svg+xml" href="/favicon.ico" />
   <link rel="manifest" href="/manifest.webmanifest" />
   <link rel="stylesheet" href="/assets/monarr-ui.css?v=__CSS_V__" />
@@ -312,7 +288,7 @@ cat > "$DIST_DIR/index.html" << 'EOF'
   <div id="monarr-boot-splash" class="auth-gate">
     <div class="auth-card boot-splash-card">
       <div class="brand-title">MONARR</div>
-      <div class="field-hint">Loading WebAssembly interface...</div>
+      <div class="field-hint">Opening Monarr…</div>
     </div>
   </div>
   <div id="app"></div>

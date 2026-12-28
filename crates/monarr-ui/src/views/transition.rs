@@ -617,10 +617,14 @@ pub fn transition_workspace() -> AnyView {
                         }
                     }),
                 ),
-                btn_busy("btn sm", "Refresh", ctx.busy, move || {
-                    ctx.action_err.set(None);
-                    refresh_tx_state(ctx, None);
-                }),
+                el2(
+                    "flex wrap g-6",
+                    crate::shell::tools::button("offline-import", "Book and comic backups"),
+                    btn_busy("btn sm", "Refresh", ctx.busy, move || {
+                        ctx.action_err.set(None);
+                        refresh_tx_state(ctx, None);
+                    }),
+                ),
             ),
             dyn_v(move || {
                 if ctx.live_cfg.with(|c| !c.is_null()) && changes_locked(ctx, app) {

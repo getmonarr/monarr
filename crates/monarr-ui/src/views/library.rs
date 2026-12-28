@@ -1083,6 +1083,14 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
                     )
                 },
             ),
+            crate::components::dom::el2(
+                "toolbar-group",
+                crate::shell::tools::button("media", "Library file tools"),
+                show_if(
+                    move || app.module_active("media-music"),
+                    move || crate::shell::tools::button("music", "Albums and tags"),
+                ),
+            ),
             bucket_bar(app),
         ],
     );

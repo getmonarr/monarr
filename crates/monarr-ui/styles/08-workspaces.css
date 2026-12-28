@@ -150,9 +150,6 @@
 .removal-files { overflow-wrap:anywhere; font-size:var(--text-sm); }
 .removal-files summary { cursor:pointer; color:var(--accent-fg); padding:8px 0; }
 .removal-files .sensitive-text { padding-block:5px; border-bottom:1px solid var(--border); }
-#monarr-workflows-bar { padding:0 14px; background:transparent; }
-#monarr-workflows-bar summary { cursor:pointer; line-height:44px; color:var(--ink-2); }
-#monarr-workflows-bar nav { padding-bottom:12px; justify-content:center; }
 @media (max-width:900px), (pointer:coarse) {
   .app-shell { --workspace-target:44px; }
   :root[data-density="compact"] .subnav-tab { min-height:44px; }

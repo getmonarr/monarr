@@ -80,6 +80,7 @@ enum CmdAction {
     ResumeAllTransfers,
     SpeedControls,
     Help,
+    Tool(crate::shell::tools::Tool),
     AddKind(&'static str),
     Module(&'static str),
     Folders,
@@ -687,6 +688,16 @@ pub fn cmd_palette() -> AnyView {
         }
 
         if is_admin {
+            for tool in crate::shell::tools::TOOLS {
+                if tool.enabled(app) {
+                    all.push(CmdEntry {
+                        group: "Tool",
+                        title: tool.label.into(),
+                        subtitle: tool.detail.into(),
+                        action: CmdAction::Tool(tool),
+                    });
+                }
+            }
             for (title, sub, action) in [
                 (
                     "Find & Add",
@@ -937,6 +948,7 @@ pub fn cmd_palette() -> AnyView {
             CmdAction::SpeedControls => app.speed_popover_open.set(true),
             CmdAction::Help => app.help_ctx.set(Some(app.route.get_untracked())),
             CmdAction::Module(key) => app.open_modules(key),
+            CmdAction::Tool(tool) => tool.open(app),
             CmdAction::AddKind(source) => {
                 app.find_add_open.set(Some(crate::state::FindAddTarget {
                     query: String::new(),

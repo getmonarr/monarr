@@ -3310,42 +3310,64 @@ fn transfers_workspace(app: AppState) -> AnyView {
     );
 
     let tools = d::show_if(
-        move || active.get().0 && (clients.get().qbit || clients.get().torrent || populated.get()),
+        move || {
+            active.get().1
+                || (active.get().0
+                    && (clients.get().qbit || clients.get().torrent || populated.get()))
+        },
         move || {
             d::details_box(
                 "queue-tools",
                 "",
                 d::text("Client tools"),
                 vec![
-                    crate::components::dom::el4(
-                        "queue-actions",
-                        d::show_if(
-                            move || clients.get().qbit,
-                            move || {
-                                crate::components::dom::el2(
-                                    "queue-actions",
-                                    sk::btn_icon(
-                                        "btn sm",
-                                        IconKind::Sliders,
-                                        15,
-                                        "qBittorrent settings",
-                                        move || app.qbit_drawer_open.set(true),
-                                    ),
-                                    d::btn("btn sm", "Categories and tags", move || {
-                                        app.qbit_cats_open.set(true)
-                                    }),
-                                )
-                            },
-                        ),
-                        d::btn("btn sm", "Create .torrent", move || {
-                            app.torrent_create_open.set(true)
-                        }),
-                        sk::btn_icon("btn sm", IconKind::Globe, 15, "Swarm globe", move || {
-                            app.navigate(Route::Globe)
-                        }),
-                        setup("btn sm"),
+                    d::show_if(
+                        move || active.get().1,
+                        move || {
+                            crate::shell::tools::button("usenet", "Usenet limits and schedules")
+                        },
                     ),
-                    render_qbit_fleet_strip(app, instance_filter, scroll_top),
+                    d::show_if(
+                        move || active.get().0,
+                        move || {
+                            crate::components::dom::el4(
+                                "queue-actions",
+                                d::show_if(
+                                    move || clients.get().qbit,
+                                    move || {
+                                        crate::components::dom::el2(
+                                            "queue-actions",
+                                            sk::btn_icon(
+                                                "btn sm",
+                                                IconKind::Sliders,
+                                                15,
+                                                "qBittorrent settings",
+                                                move || app.qbit_drawer_open.set(true),
+                                            ),
+                                            d::btn("btn sm", "Categories and tags", move || {
+                                                app.qbit_cats_open.set(true)
+                                            }),
+                                        )
+                                    },
+                                ),
+                                d::btn("btn sm", "Create .torrent", move || {
+                                    app.torrent_create_open.set(true)
+                                }),
+                                sk::btn_icon(
+                                    "btn sm",
+                                    IconKind::Globe,
+                                    15,
+                                    "Swarm globe",
+                                    move || app.navigate(Route::Globe),
+                                ),
+                                setup("btn sm"),
+                            )
+                        },
+                    ),
+                    d::show_if(
+                        move || active.get().0,
+                        move || render_qbit_fleet_strip(app, instance_filter, scroll_top),
+                    ),
                 ],
             )
         },

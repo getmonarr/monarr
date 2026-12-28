@@ -2829,9 +2829,10 @@ pub fn indexers_workspace() -> AnyView {
         cards.append(&mut disabled);
         crate::components::dom::el2(
             "stack",
-            crate::components::dom::el2(
+            crate::components::dom::el3(
                 "flex wrap",
                 d::strong_t(counts),
+                crate::shell::tools::button("indexers", "Check search sources"),
                 d::btn_icon("btn sm", IconKind::Refresh, 14, "Refresh", move || {
                     app.trigger_refresh()
                 }),

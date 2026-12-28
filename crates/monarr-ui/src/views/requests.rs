@@ -756,9 +756,13 @@ fn discover_workspace(app: AppState, st: ReqState, sug: suggestions::Suggestions
         ],
     )];
     if is_admin(app) {
-        heading_items.push(d::btn("btn", "Add directly to library", move || {
-            app.open_find_add(st.discover_q.get_untracked().trim());
-        }));
+        heading_items.push(d::el2(
+            "flex wrap g-6",
+            crate::shell::tools::button("requests", "Watchlist and requests"),
+            d::btn("btn", "Add directly to library", move || {
+                app.open_find_add(st.discover_q.get_untracked().trim());
+            }),
+        ));
     }
     let heading = d::el("workspace-heading", heading_items);
     let search = d::el_role(
