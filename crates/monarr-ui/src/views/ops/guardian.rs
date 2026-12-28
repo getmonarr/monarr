@@ -2133,8 +2133,12 @@ fn rules_tab(
         d::el("guard-rule-list", cards)
     });
 
-    let tracker_card =
-        crate::components::dom::el3("card", tracker_head, tracker_create_form, tracker_list);
+    let tracker_card = crate::components::dom::el3(
+        "card",
+        tracker_head,
+        tracker_create_form,
+        d::hide_when(Box::new(move || add_tracker_open.get()), tracker_list),
+    );
 
     // -----------------------------------------------------------------------
     // Card 2: Share Limit Rules
@@ -2155,7 +2159,7 @@ fn rules_tab(
             ),
             crate::components::dom::div_s(
                 "card-sub",
-                "Optional category, tag, or tracker caps that override default share limits.",
+                "Set different sharing limits for certain trackers, categories or tags.",
             ),
         ),
         crate::components::dom::el1(
@@ -2252,9 +2256,15 @@ fn rules_tab(
                     ),
                     crate::components::dom::el3(
                         "three-col",
-                        d::num_field("Min Seed Minutes", "0", "1", "1440", sl_min_seed_mins),
                         d::num_field(
-                            "Max Seed Minutes (optional)",
+                            "Minimum sharing time (minutes)",
+                            "0",
+                            "1",
+                            "1440",
+                            sl_min_seed_mins,
+                        ),
+                        d::num_field(
+                            "Maximum minutes (optional)",
                             "0",
                             "1",
                             "e.g. 20160",
@@ -2264,8 +2274,16 @@ fn rules_tab(
                     ),
                     crate::components::dom::el3(
                         "flex wrap g-14",
-                        d::checkbox_row("check-row", "Eligible for Cleanup When Met", sl_cleanup),
-                        d::checkbox_row("check-row", "Resume Torrent After Change", sl_resume),
+                        d::checkbox_row(
+                            "check-row",
+                            "Allow cleanup after the limit is met",
+                            sl_cleanup,
+                        ),
+                        d::checkbox_row(
+                            "check-row",
+                            "Resume sharing after applying the rule",
+                            sl_resume,
+                        ),
                         d::checkbox_row("check-row", "Enabled", sl_enabled),
                     ),
                     crate::components::dom::el2(
@@ -2302,7 +2320,7 @@ fn rules_tab(
                                     };
                                     let min_mins = match super::parse_req_i64(
                                         &sl_min_seed_mins.get_untracked(),
-                                        "Min Seed Minutes",
+                                        "Minimum sharing time (minutes)",
                                         Some(0),
                                         None,
                                     ) {
@@ -2425,10 +2443,7 @@ fn rules_tab(
     let sl_table = d::dyn_v(move || {
         let share_rules = rules_val.with(|raw| split_rule_groups(raw).1);
         if share_rules.is_empty() {
-            return crate::components::dom::div_s(
-                "field-hint",
-                "No share limit rules configured. Tracker rules and defaults apply.",
-            );
+            return d::empty();
         }
         let rows: Vec<AnyView> = share_rules
             .into_iter()
@@ -2570,7 +2585,12 @@ fn rules_tab(
         )
     });
 
-    let share_card = crate::components::dom::el3("card", sl_head, sl_form, sl_table);
+    let share_card = crate::components::dom::el3(
+        "card",
+        sl_head,
+        sl_form,
+        d::hide_when(Box::new(move || sl_form_open.get()), sl_table),
+    );
 
     // -----------------------------------------------------------------------
     // Card 3: Tag Automation Rules
@@ -2582,7 +2602,7 @@ fn rules_tab(
                                         split_rule_groups(raw).2.len().to_string()
                                     })
                                 }),
-                            )), crate::components::dom::div_s("card-sub", "Apply tags or categories to transfers that match your rules. Preview the changes before applying them.")), crate::components::dom::el2("ops-action-bar", d::btn_busy_lbl(
+                            )), crate::components::dom::div_s("card-sub", "Apply tags or categories to transfers that match your rules. Preview the changes before applying them.")), crate::components::dom::el2("ops-action-bar", d::hide_when(Box::new(move ||auto_form_open.get() || rules_val.with(|v|split_rule_groups(v).2.is_empty())), d::btn_busy_lbl(
                         "btn sm",
                         "Preview Tag Automation",
                         "Evaluating…",
@@ -2601,7 +2621,7 @@ fn rules_tab(
                                 }),
                             );
                         }),
-                    ), super::btn_expanded_kids(
+                    )), super::btn_expanded_kids(
                         Box::new(|| "btn sm primary"),
                         Box::new(move || auto_form_open.get()),
                         Box::new(move || {
@@ -2758,14 +2778,14 @@ fn rules_tab(
                             "Rule Type",
                             au_kind,
                             &[
-                                ("no_hardlinks", "No Hardlinks"),
-                                ("tracker_tag", "Tracker Tag"),
-                                ("category_map", "Category Map"),
-                                ("issue_tag", "Issue Tag"),
-                                ("paused_tag", "Paused Tag"),
-                                ("stalled_tag", "Stalled Tag"),
-                                ("cross_seed_tag", "Cross-Seed Tag"),
-                                ("superseded_pack", "Superseded Pack"),
+                                ("no_hardlinks", "No shared file links"),
+                                ("tracker_tag", "Match a tracker"),
+                                ("category_map", "Match a category"),
+                                ("issue_tag", "Transfers with an issue"),
+                                ("paused_tag", "Paused transfers"),
+                                ("stalled_tag", "Stalled transfers"),
+                                ("cross_seed_tag", "Cross-seeded transfers"),
+                                ("superseded_pack", "Replaced packs"),
                             ],
                         ),
                         d::num_field("Priority (lower runs first)", "0", "1", "10", au_priority),
@@ -2937,10 +2957,7 @@ fn rules_tab(
     let auto_table = d::dyn_v(move || {
         let auto_rules = rules_val.with(|raw| split_rule_groups(raw).2);
         if auto_rules.is_empty() {
-            return crate::components::dom::div_s(
-                "field-hint",
-                "No tag automation rules configured.",
-            );
+            return d::empty();
         }
         let rows: Vec<AnyView> = auto_rules
             .into_iter()
@@ -3055,12 +3072,38 @@ fn rules_tab(
         )
     });
 
-    let auto_card =
-        crate::components::dom::el4("card", auto_head, auto_dry_callout, auto_form, auto_table);
+    let auto_card = crate::components::dom::el4(
+        "card",
+        auto_head,
+        d::hide_when(Box::new(move || auto_form_open.get()), auto_dry_callout),
+        auto_form,
+        d::hide_when(Box::new(move || auto_form_open.get()), auto_table),
+    );
 
     let raw_disclosure = d::dyn_v(move || d::raw_json(rules_val.get(), "Inspect raw rules JSON"));
 
-    crate::components::dom::el4("stack", tracker_card, share_card, auto_card, raw_disclosure)
+    // Keep one editor in view. Do not reset its draft when background rule
+    // or audit data refreshes.
+    let tracker_edit = move || add_tracker_open.get() || editing_tracker_id.with(Option::is_some);
+    d::el4(
+        "stack",
+        d::hide_when(
+            Box::new(move || sl_form_open.get() || auto_form_open.get()),
+            tracker_card,
+        ),
+        d::hide_when(
+            Box::new(move || tracker_edit() || auto_form_open.get()),
+            share_card,
+        ),
+        d::hide_when(
+            Box::new(move || tracker_edit() || sl_form_open.get()),
+            auto_card,
+        ),
+        d::hide_when(
+            Box::new(move || tracker_edit() || sl_form_open.get() || auto_form_open.get()),
+            raw_disclosure,
+        ),
+    )
 }
 
 fn is_monarr_internal_orphan_path(path: &str) -> bool {
