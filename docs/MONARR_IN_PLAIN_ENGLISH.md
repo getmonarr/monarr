@@ -1,17 +1,23 @@
 # Monarr in plain English
 
-Imagine you ask Monarr to find the next episode of a show, put it on the right shelf, and tell you when you can watch it. You should be able to walk away. When you come back, you should know where the episode went. If something got stuck, Monarr should tell you what happened and what you can do next.
+Imagine Monarr is a librarian who looks after your shows, movies, music and books. You ask for an episode. The librarian finds it, puts it on the right shelf and tells you when it’s ready. I worked on what happens when something goes wrong along the way.
 
-That starts on your first visit. Imagine opening a toy box and finding nine instruction books. Which one do you read first? Setup now gives you five steps and points to the first unfinished one. Four optional connections can wait until you need them. You can still see when one needs attention. Saving a password and proving a connection works are two different things.
+Suppose the lights go out just as the librarian throws away an extra copy. The notebook still says “throw away the extra copy.” What if someone has put a different file in the same spot?
 
-Now try finding a movie. Suppose you ask three friends to look for it. If all three look and come back empty, trying another name makes sense. If nobody answers the phone, changing the name probably will not help. Monarr now tells you when the search failed, when only some places answered, and when a search really found nothing. You can try again.
+Monarr now checks the shelves first. It remembers which two files you reviewed, where they lived and what was inside them. If the original disappeared and the right replacement survived, Monarr can fix the notebook. It never repeats the deletion to find out what happened. If a drive is missing, it protects both files and explains what to check. If the notebook is too damaged to identify the pair, duplicate removal pauses. Privacy mode hides paths during that check.
 
-Next, picture a puzzle arriving in the mail. You have every piece, but the puzzle still needs putting together. Monarr had a similar problem. Its private download service could say a file was ready to share because it had counted every piece. Now, when you resume a completed download, it checks the finished files before telling other computers it is ready to share them.
+I also made Monarr easier to use. Setup asks what you want to do. If you only want to watch movies you already own, you can skip setting up a downloader. When thirty downloads need attention because one app stopped answering, Home shows one problem you can open.
 
-Imagine choosing twelve shows and then filtering your list until just one is visible. You press a button to stop following the show. What should happen to the other eleven? They should stay exactly as they were. Monarr now leaves those hidden shows out of the change and tells you how many it left out. You can clear them too.
+Search tells you whether anyone actually answered. Adding a show, asking Monarr to follow it and downloading something immediately have separate choices. When Seerr asks for one network, Monarr now requests only shows on that network. Blocking a movie collection no longer risks blocking an unrelated movie with the same number.
 
-Cleaning up needs even more care. Two copies of an episode might look the same, but only one might have captions your family uses. Monarr now checks for extra tracks before deleting the larger copy of two television files at the same resolution. The review shows which file stays, which goes, and which subtitles go with it. You can also see whether removing one episode will stop sharing others. Pressing Stop lets work already happening finish.
+Imagine picking twelve shows, then filtering until you can see only one. Changing that one leaves the hidden eleven alone. If someone changes the library while you’re deciding, Monarr asks you to review again. In a practice library with 10,000 titles, one click updated 9,999 of them together. The last one was already correct.
 
-There is still an important problem to solve. Imagine the lights go out just after you throw something away but before you cross it off your list. The list says you still have it. Monarr needs to check the shelf before telling you what happened. If it cannot tell, it should say so and leave everything else alone.
+A separate 10,000-title example used about 76% less catalog data to open the library. Monarr loads sixty detailed cards first. You can still search the whole list.
 
-Here is how we will know the changes help. Give someone a small library and ask them to find a show, fix a stuck download and clean up a copy. Before they press a button, ask what they think will happen. Then watch what happens. Every surprise tells us exactly where to improve Monarr next.
+Behind the scenes, settings save together. One slow app can wait while another finishes bringing in your episode. If a service says it’s temporarily too busy, Monarr remembers when to retry. If the message might already have arrived, it holds off to avoid sending it twice.
+
+When you close a book or stop a video, Monarr saves your place. Reopen it to continue where you left off, or choose **Start over** to go back to the beginning.
+
+I fixed how Monarr counts downloaded pieces. Two files could both look half finished when one is complete and the other is empty. Now you can see the difference and rebuild verified pieces without overwriting another file.
+
+I committed everything to local `main`, including Swarm, and practiced upgrading and rolling back with disposable data. Swarm stayed off during that rehearsal. Nothing went live. The next measure of success is whether a newcomer can predict what each button will do before pressing it.
