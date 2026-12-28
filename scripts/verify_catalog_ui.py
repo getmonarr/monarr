@@ -48,6 +48,8 @@ def parse_args(argv):
                       help="Measure first render, filtering and cross-page selection on disposable catalogs.")
     mode.add_argument("--screens", action="store_true",
                       help="Check the Library wall, the seeding rule and the Calendar with mocked data.")
+    mode.add_argument("--first-use", action="store_true",
+                      help="Measure the first visit to all 35 routes in an empty disposable profile.")
     mode.add_argument("--automation", action="store_true",
                       help="Check Manage -> Automation HFE rebuild, CSP, responsive layout and workflows with mocked data.")
     args = parser.parse_args(argv)
@@ -65,7 +67,7 @@ def validate_assets_dir(assets_arg):
     return str(assets_dir.resolve(strict=True))
 
 
-def write_catalog_ui_config(profile_root, port, auth_token, db_path):
+def write_catalog_ui_config(profile_root, port, auth_token, db_path, *, first_use=False):
     q = json.dumps
     data_dir = profile_root / "data"
     music_root = profile_root / "music"
@@ -75,6 +77,16 @@ def write_catalog_ui_config(profile_root, port, auth_token, db_path):
     for folder in (data_dir, music_root, book_root, dl_root, staging_dir):
         folder.mkdir(mode=0o700, exist_ok=True)
         os.chmod(folder, 0o700)
+
+    # Expose the first-use screens without providers or automatic media imports.
+    enabled = q(first_use)
+    extra_modules = "swarm = false\n" if first_use else ""
+    extra_roots = ""
+    if first_use:
+        for key, name in (("tv_root", "tv"), ("movie_root", "movies")):
+            folder = profile_root / name
+            folder.mkdir(mode=0o700)
+            extra_roots += f"{key} = {q(str(folder))}\n"
 
     config_path = profile_root / "monarr.toml"
     config_path.write_text(
@@ -86,32 +98,32 @@ log_level = "warn"
 lock_runtime_mutations = false
 
 [modules]
-indexers = false
-bt_external = false
-usenet = false
-media_tv = false
-media_movies = false
-media_subtitles = false
-media_feeds = false
+{extra_modules}indexers = {enabled}
+bt_external = {enabled}
+usenet = {enabled}
+media_tv = {enabled}
+media_movies = {enabled}
+media_subtitles = {enabled}
+media_feeds = {enabled}
 music_catalog = true
 book_catalog = true
 illustrated_catalog = true
-crossseed = false
-guardian = false
-racer = false
-transcode = false
-integrity = false
-collections = false
-policy_sync = false
-requests = false
-retention = false
-notifications = false
-live_tv = false
-horizon = false
-mediaserver = false
-plex = false
+crossseed = {enabled}
+guardian = {enabled}
+racer = {enabled}
+transcode = {enabled}
+integrity = {enabled}
+collections = {enabled}
+policy_sync = {enabled}
+requests = {enabled}
+retention = {enabled}
+notifications = {enabled}
+live_tv = {enabled}
+horizon = {enabled}
+mediaserver = {enabled}
+plex = {enabled}
 web = true
-mcp = false
+mcp = {enabled}
 
 [globe]
 auto_detect_wan_home = false
@@ -124,7 +136,7 @@ enable_ui = true
 enable_mcp_http = false
 enable_sonarr_compat = false
 enable_radarr_compat = false
-enable_requests_portal = false
+enable_requests_portal = {enabled}
 enable_seerr_compat = false
 assistant_auto_triage = false
 assistant_native_incidents = false
@@ -135,7 +147,7 @@ media_roots = [{q(str(music_root))}, {q(str(book_root))}]
 staging_dir = {q(str(staging_dir))}
 
 [media]
-music_root = {q(str(music_root))}
+{extra_roots}music_root = {q(str(music_root))}
 book_root = {q(str(book_root))}
 auto_import_on_complete = false
 tv_automation_enabled = false
@@ -205,7 +217,8 @@ def run_catalog_ui_fixture(binary, assets_dir=None, *, race=None, screen=None, c
         db_path = root / "data" / "monarr.db"
         port = vb.free_loopback_port()
         auth_token = secrets.token_hex(32)
-        cfg_path = write_catalog_ui_config(root, port, auth_token, db_path)
+        first_use = screen == "first_use"
+        cfg_path = write_catalog_ui_config(root, port, auth_token, db_path, first_use=first_use)
         if race == "search":
             movies = root / "movies"
             movies.mkdir(mode=0o700)
@@ -246,7 +259,7 @@ def run_catalog_ui_fixture(binary, assets_dir=None, *, race=None, screen=None, c
             stdin=sp.DEVNULL,
             cwd=str(cwd),
             env=node_env,
-            timeout=120,
+            timeout=480 if first_use else 120,
         )
         if res.returncode != 0:
             raise RuntimeError(f"{helper.name} exited with status {res.returncode}")
@@ -300,6 +313,20 @@ def run_self_tests():
 
         assert (root / "music").is_dir()
         assert (root / "books").is_dir()
+
+        # Exercise the optional profile independently. First-use must not start
+        # a public swarm, import files automatically or skip authentication.
+        full = root / "first-use"
+        full.mkdir(mode=0o700)
+        full_cfg = write_catalog_ui_config(full, port, token, full / "data" / "monarr.db", first_use=True)
+        first_use_lines = full_cfg.read_text(encoding="utf-8").splitlines()
+        for expected in (
+            "requests = true", "enable_requests_portal = true", "media_subtitles = true",
+            "swarm = false", "auto_import_on_complete = false", "auth_bypass_local_lan = false",
+            "auto_detect_wan_home = false", f'bind_addr = "{vb.HOST}:{port}"',
+        ):
+            assert expected in first_use_lines, expected
+        assert (full / "movies").is_dir() and (full / "tv").is_dir()
 
         assets_dir = root / "assets"
         assets_dir.mkdir()
@@ -375,6 +402,8 @@ def main(argv=None):
             if args.activity
             else "screens"
             if args.screens
+            else "first_use"
+            if args.first_use
             else "automation"
             if args.automation
             else None

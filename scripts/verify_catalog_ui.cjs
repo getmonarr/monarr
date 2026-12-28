@@ -1,7 +1,7 @@
 // Offline loopback browser verification for native catalog direct entry and detail drawer.
 // Env: MONARR_TEST_URL=http://127.0.0.1:<port> MONARR_TEST_TOKEN=<token> CHROME_BIN=/path/to/chromium
 // Set MONARR_TEST_BROWSER=webkit to run in Safari's engine, with PLAYWRIGHT_BROWSERS_PATH for its folder.
-// Optional env: MONARR_TEST_ASSETS=/path/to/dir (with monarr_ui.js and monarr_ui_bg.wasm)
+// Optional env: MONARR_TEST_ASSETS=/path/to/ui/dist (one complete UI build)
 // Optional env: MONARR_UI_TV_PILOT=1 (run TV interactive-search & grab pilot instead of music)
 // Stdin fallback (when env vars omitted): { "base": "http://127.0.0.1:<port>", "token": "<token>" }
 'use strict';
@@ -138,6 +138,17 @@ const OVERRIDE_ASSET_FILES = {
   },
 };
 
+// A first-use walk also opens the globe and Mycelium. Keep the normal
+// catalog-only fixture compatible with its smaller six-file overlay.
+const MAP_AND_SWARM_ASSETS = {
+  '/assets/globe.js': { file: 'globe.min.js', contentType: 'application/javascript; charset=utf-8' },
+  '/assets/monarr-globe.js': { file: 'monarr_globe.js', contentType: 'application/javascript; charset=utf-8' },
+  '/assets/monarr-globe.wasm': { file: 'monarr_globe_bg.wasm', contentType: 'application/wasm' },
+  '/assets/monarr-swarm.css': { file: 'monarr_swarm.css', contentType: 'text/css; charset=utf-8' },
+  '/assets/monarr-swarm.js': { file: 'monarr_swarm.js', contentType: 'application/javascript; charset=utf-8' },
+  '/assets/monarr-swarm.wasm': { file: 'monarr_swarm_bg.wasm', contentType: 'application/wasm' },
+};
+
 function parseLoopbackBase(raw) {
   assert.equal(typeof raw, 'string', 'MONARR_TEST_URL required');
   const trimmed = raw.trim().replace(/\/+$/, '');
@@ -156,12 +167,13 @@ function parseLoopbackBase(raw) {
   return u.origin;
 }
 
-function loadOverrideAssets(dirRaw) {
+function loadOverrideAssets(dirRaw, { includeMapAndSwarm = false } = {}) {
   if (!dirRaw || !dirRaw.trim()) return null;
   const dir = path.resolve(dirRaw.trim());
   assert.ok(statSync(dir).isDirectory(), 'MONARR_TEST_ASSETS must be a directory');
   const loaded = Object.create(null);
-  for (const [routePath, spec] of Object.entries(OVERRIDE_ASSET_FILES)) {
+  const files = includeMapAndSwarm ? { ...OVERRIDE_ASSET_FILES, ...MAP_AND_SWARM_ASSETS } : OVERRIDE_ASSET_FILES;
+  for (const [routePath, spec] of Object.entries(files)) {
     const fullPath = path.join(dir, spec.file);
     assert.ok(statSync(fullPath).isFile(), `missing override asset: ${spec.file}`);
     const body = readFileSync(fullPath);
@@ -193,7 +205,7 @@ function readConfigFromEnvOrStdin(options = {}) {
   if (browserKind === 'chromium') {
     assert.ok(process.env.CHROME_BIN, 'CHROME_BIN required');
   }
-  const assets = loadOverrideAssets(process.env.MONARR_TEST_ASSETS || '');
+  const assets = loadOverrideAssets(process.env.MONARR_TEST_ASSETS || '', options);
   return { base, token, assets, browserKind };
 }
 
