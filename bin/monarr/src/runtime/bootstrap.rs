@@ -4780,6 +4780,7 @@ mod tests {
                     roots: None,
                     sync_arr: Some(true),
                     dry_run: Some(true),
+                    ..Default::default()
                 })
                 .await
                 .expect("discover_and_catalog");

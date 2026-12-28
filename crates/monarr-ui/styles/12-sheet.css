@@ -42,9 +42,9 @@
 .transfer-alert.pictured > .transfer-actions .btn { flex: none; }
 .pictured .transfer-status { display: block; }
 .pictured .transfer-state::after { content: none; }
-.overview-attention .btn { background: none; border-color: transparent; padding-inline: 0; color: var(--accent-fg); }
-.overview-attention :is(.banner, .transfer-alert) .btn:first-child { border: 2px solid var(--danger); padding-inline: 13px; color: var(--danger-fg); font-weight: 600; }
-.overview-attention :is(.banner, .transfer-alert) .btn:first-child:hover:not(:disabled) { background: var(--danger); color: var(--danger-solid-ink); }
+.overview-attention .btn:not(.home-welcome .btn) { background: none; border-color: transparent; padding-inline: 0; color: var(--accent-fg); }
+.overview-attention :is(.banner.danger, .transfer-alert) .btn:first-child { border: 2px solid var(--danger); padding-inline: 13px; color: var(--danger-fg); font-weight: 600; }
+.overview-attention :is(.banner.danger, .transfer-alert) .btn:first-child:hover:not(:disabled) { background: var(--danger); color: var(--danger-solid-ink); }
 .arriving { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; align-content: start; }
 .arrivals { display: grid; grid-template-columns: repeat(auto-fill, minmax(5.5rem, 1fr)); gap: 14px 12px; }
 .arrival { display: grid; align-content: start; gap: 2px; min-width: 0; padding: 0; border: 0; background: none; color: var(--ink-1); text-align: start; overflow-wrap: anywhere; }

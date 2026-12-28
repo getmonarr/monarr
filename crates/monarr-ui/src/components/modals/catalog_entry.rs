@@ -496,6 +496,8 @@ pub(super) fn native_manual_add_panel(
     sel_bucket: RwSignal<String>,
     monitored: RwSignal<bool>,
     open_tick: RwSignal<u64>,
+    source: String,
+    options: AnyView,
 ) -> AnyView {
     let kinds = untrack(|| active_native_kinds(app));
     if kinds.is_empty() {
@@ -505,7 +507,11 @@ pub(super) fn native_manual_add_panel(
         );
     }
 
-    let default_kind = kinds[0].0;
+    let default_kind = kinds
+        .iter()
+        .find(|(id, _)| *id == source)
+        .unwrap_or(&kinds[0])
+        .0;
     let kind = dom::sig_str(default_kind);
     let title = dom::sig_str("");
     let year = dom::sig_str("");
@@ -568,10 +574,6 @@ pub(super) fn native_manual_add_panel(
     dom::el(
         "subbox stack g-8",
         vec![
-            dom::div_t(
-                "field-hint",
-                "Only enabled media types with available dependencies are shown.".to_string(),
-            ),
             dom::el(
                 "flex wrap g-8",
                 vec![
@@ -590,6 +592,7 @@ pub(super) fn native_manual_add_panel(
                     ),
                 ],
             ),
+            options,
             err_banner(err_msg),
             dom::el1(
                 "flex jc-end",

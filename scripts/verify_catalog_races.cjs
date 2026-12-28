@@ -251,8 +251,8 @@ async function search(session) {
   assert.equal(replay.id, firstId);
   assert.equal(replay.already_in_library, true);
   console.log('PASS LB01 lost response and UI retry reused committed movie');
-  await button(dialog,'+ New Bucket').click();
-  const bucket = dialog.getByPlaceholder(/Bucket name/);
+  await button(dialog,'New group').click();
+  const bucket = dialog.getByPlaceholder(/Group name/);
   const hold = Promise.withResolvers();
   await page.route(base+'/api/v1/buckets',async route => {
     if (route.request().method()==='POST') {
@@ -269,7 +269,7 @@ async function search(session) {
   await bucket.waitFor({state:'hidden'});
   assert.deepEqual(bucketWrites,['Burn Cycle']);
   console.log('PASS LB05 repeated Enter one accepted bucket write');
-  await button(dialog,'+ New Bucket').click();
+  await button(dialog,'New group').click();
   await bucket.fill('Burn Cycle');
   const conflict = page.waitForResponse(r =>
     r.url() === base+'/api/v1/buckets' && r.request().method() === 'POST');

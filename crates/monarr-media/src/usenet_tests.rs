@@ -1261,6 +1261,7 @@ async fn usenet_publication_process_exit_and_startup_timer_replay() -> Result<()
                     roots: Some(vec![path]),
                     sync_arr: Some(false),
                     dry_run: Some(dry_run),
+                    ..Default::default()
                 })
             };
             let tv = root.join("tv");
@@ -1620,6 +1621,7 @@ async fn concurrent_rescan_while_installed_before_commit_grants_no_credit_and_re
                 roots: Some(vec![tv_root.clone()]),
                 sync_arr: Some(false),
                 dry_run: Some(false),
+                ..Default::default()
             }),
         )
         .await
@@ -1673,6 +1675,7 @@ async fn concurrent_rescan_while_installed_before_commit_grants_no_credit_and_re
                     roots: Some(vec![tv_root.clone()]),
                     sync_arr: Some(false),
                     dry_run: Some(false),
+                    ..Default::default()
                 }),
             )
             .await

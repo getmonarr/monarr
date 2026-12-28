@@ -19,6 +19,7 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::{spawn_local, JsFuture};
 
 mod duplicates;
+mod folder_import;
 mod frames;
 mod paging;
 mod quality;
@@ -320,7 +321,7 @@ fn bucket_select_inline(app: AppState, current_bucket: String, patch_ep: String)
     let selector = select_ex(
         "",
         "input-sm bucket-inline-sel",
-        "Assign bucket",
+        "Assign group",
         Box::new(move || cur.get()),
         Box::new(move |next| {
             if saving.get_untracked() {
@@ -344,11 +345,11 @@ fn bucket_select_inline(app: AppState, current_bucket: String, patch_ep: String)
                         let _ = cur.try_set(previous);
                         app.toast(
                             "danger",
-                            crate::api::fmt_pre("Could not update the bucket. ", &e),
+                            crate::api::fmt_pre("Could not update the group. ", &e),
                         );
                         return;
                     }
-                    app.toast("ok", "Bucket updated");
+                    app.toast("ok", "Group updated");
                     app.refresh_buckets();
                     app.trigger_refresh();
                 }),
@@ -377,7 +378,7 @@ fn bucket_bar(app: AppState) -> AnyView {
     let do_create = move || {
         let name = new_name.get_untracked().trim().to_string();
         if name.is_empty() {
-            app.toast("warn", "Enter a bucket name");
+            app.toast("warn", "Enter a group name");
             return;
         }
         let color = new_color.get_untracked();
@@ -387,7 +388,7 @@ fn bucket_bar(app: AppState) -> AnyView {
             "/api/v1/buckets".to_string(),
             Some(json!({ "name": name, "color": color })),
             Some(busy),
-            "Failed to create bucket",
+            "Could not create the group",
             Box::new(move |v| {
                 let nid = s_field(&v, &["id"]).to_string();
                 let _ = new_name.try_set(String::new());
@@ -396,7 +397,7 @@ fn bucket_bar(app: AppState) -> AnyView {
                     app.active_bucket.set(nid);
                 }
                 app.refresh_buckets();
-                app.toast("ok", "Bucket created");
+                app.toast("ok", "Group created");
             }),
         );
     };
@@ -415,7 +416,7 @@ fn bucket_bar(app: AppState) -> AnyView {
                     }
                 },
                 || false,
-                || "All Buckets".to_string(),
+                || "All groups".to_string(),
                 move || app.active_bucket.set(String::new()),
             )];
 
@@ -435,7 +436,7 @@ fn bucket_bar(app: AppState) -> AnyView {
                 };
                 pills.push(btn_kids(
                     pill_cls,
-                    crate::api::sbuf!("Filter by bucket: ", &name),
+                    crate::api::sbuf!("Filter by group: ", &name),
                     name.clone(),
                     Box::new(move || {
                         if app.active_bucket.get_untracked() == bid_sel {
@@ -453,15 +454,15 @@ fn bucket_bar(app: AppState) -> AnyView {
                 if is_act {
                     pills.push(btn_s(
                             "btn xs ghost bucket-del-btn",
-                            "Delete Bucket".to_string(),
+                            "Delete group".to_string(),
                             move || {
                                 app.confirm_delete(
-                                    "Delete Library Bucket?",
+                                    "Delete this library group?",
                                     name_del.clone(),
-                                    "Deletes this bucket grouping only. Media items and files remain in your library.".to_string(),
-                                    "Delete Bucket",
+                                    "All titles and files will stay in your library. This only removes the group.".to_string(),
+                                    "Delete group",
                                     crate::api::fmt_pre("/api/v1/buckets/", &(url_encode(&bid_del))),
-                                    "Bucket deleted (items kept)",
+                                    "Group deleted. Titles kept.",
                                 );
                             },
                         ));
@@ -475,7 +476,7 @@ fn bucket_bar(app: AppState) -> AnyView {
                     if create_open.get() {
                         "Cancel".to_string()
                     } else {
-                        "+ New Bucket".to_string()
+                        "New group".to_string()
                     }
                 },
                 move || create_open.update(|o| *o = !*o),
@@ -491,13 +492,13 @@ fn bucket_bar(app: AppState) -> AnyView {
                     enter_input(
                         Box::new(|| "text"),
                         "input-sm f-160",
-                        "Bucket name (e.g. Kids' Shows)",
+                        "Group name, e.g. Cooking",
                         new_name,
                         Box::new(do_create),
                     ),
                     select_static(
                         "input-sm",
-                        "Bucket color",
+                        "Group color",
                         new_color,
                         &[
                             ("sky", "Sky"),
@@ -695,7 +696,7 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
     let batch_message = sig_str("");
     let tag_index = crate::components::show_tags::TagIndexes::new();
     let tag_filter = sig_str("");
-    let importing = sig_bool(false);
+    let folders = folder_import::FolderImport::new(app);
     let selected = crate::components::dom::sig_set_str();
     let epoch = crate::components::dom::sig_u64(0);
     let total = crate::components::dom::sig_usize(0);
@@ -949,57 +950,16 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
         });
     };
 
-    let import = move |sync_arr: bool| {
-        spawn_req_cb(
-            app,
-            "POST",
-            "/api/v1/library/discover".into(),
-            Some(json!({ "sync_arr": sync_arr })),
-            Some(importing),
-            "Folder import failed",
-            Box::new(move |report| {
-                let added = i_field(&report, &["fs_added"]);
-                let errors = report
-                    .get("errors")
-                    .and_then(Value::as_object)
-                    .map_or(0, |e| e.len());
-                if errors > 0 {
-                    app.toast(
-                        "warn",
-                        crate::api::sbuf!(
-                            "Added ",
-                            added,
-                            " from folders · ",
-                            errors,
-                            " import errors"
-                        ),
-                    );
-                } else {
-                    app.toast(
-                        "ok",
-                        crate::api::sbuf!("Added ", added, " from configured media folders"),
-                    );
-                }
-                app.trigger_refresh();
-            }),
-        );
-    };
-
     let actions = move || {
-        crate::components::dom::el2(
+        el2(
             "toolbar library-actions",
             btn_icon("btn primary", IconKind::Plus, 16, "Find & Add", move || {
-                app.open_find_add("")
+                app.find_add_open.set(Some(crate::state::FindAddTarget {
+                    query: String::new(),
+                    source: kind,
+                }));
             }),
-            show_if(can_scan, move || {
-                btn_busy_lbl(
-                    "btn",
-                    "Import folders",
-                    "Importing…",
-                    Box::new(move || importing.get()),
-                    Box::new(move || import(false)),
-                )
-            }),
+            show_if(can_scan, move || folders.trigger(false)),
         )
     };
     let heading = crate::components::dom::el2(
@@ -1051,7 +1011,7 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
                         "toolbar-group",
                         btn_busy_lbl(
                             "btn sm",
-                            "RSS Sync",
+                            "Check release feeds",
                             "Syncing…",
                             Box::new(move || rss_busy.get()),
                             Box::new(move || fanout_media_post(true)),
@@ -1063,10 +1023,10 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
                             Box::new(move || meta_busy.get()),
                             Box::new(move || fanout_media_post(false)),
                         ),
-                        btn_busy("btn sm", "Discover Disk", importing, move || import(true)),
+                        folders.trigger(true),
                         crate::components::dom::span_s(
                             "field-hint",
-                            "Discover Disk also syncs configured external catalogs.",
+                            "Also checks enabled Lidarr and Readarr settings. For Sonarr and Radarr, use Migration.",
                         ),
                     )
                 },
@@ -1309,6 +1269,7 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
     let mut page_kids = vec![
         heading,
         notice,
+        folders.panel(),
         series_views::triage_strip(
             app,
             kind,
@@ -1393,7 +1354,7 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
                         ],
                     );
                 }
-                if disabled() {
+                if disabled() || folders.visible() {
                     return empty();
                 }
                 return crate::components::dom::el4(
@@ -1418,9 +1379,9 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
                     p_t(
                         "workspace-description",
                         if can_scan() {
-                            "Search for a title or import media from your configured folders."
+                            "Search by title or preview all your media folders before importing."
                         } else {
-                            "Search for a title or enter the details manually."
+                            "Find & Add lets you search by name or enter the details yourself."
                         }
                         .into(),
                     ),

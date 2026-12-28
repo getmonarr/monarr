@@ -85,7 +85,7 @@ pub(super) fn profile_options(
 
 #[inline(never)]
 pub(super) fn bucket_options(app: AppState) -> Vec<(String, String)> {
-    let mut opts = vec![(String::new(), "No Bucket".to_string())];
+    let mut opts = vec![(String::new(), "No group".to_string())];
     for b in app.buckets.get() {
         let bid = s_field(&b, &["id"]).to_string();
         if !bid.is_empty() {
@@ -1200,17 +1200,17 @@ impl BulkAction {
                 }
                 if let Some(id) = body["bucket_id"].as_str() {
                     if id.is_empty() {
-                        return "Remove from bucket".into();
+                        return "Remove from group".into();
                     }
                     if masked {
-                        return "Change bucket".into();
+                        return "Change group".into();
                     }
                     let name = bucket_options(app)
                         .into_iter()
                         .find(|(k, _)| k == id)
                         .map(|(_, name)| name)
                         .unwrap_or_else(|| id.to_string());
-                    return format!("Move to bucket “{name}”");
+                    return format!("Move to group “{name}”");
                 }
                 if masked && body["quality_profile"].as_str().is_some() {
                     return "Set quality profile".into();
@@ -1737,7 +1737,7 @@ pub(super) fn mass_tray(actions: CatalogActions, kind: &'static str) -> AnyView 
                     select_ex(
                         "",
                         "input-sm",
-                        "Bucket to assign",
+                        "Group to assign",
                         Box::new(move || bucket_pick.get()),
                         Box::new(move |v| bucket_pick.set(v)),
                         Box::new(move || bucket_options(actions.app)),
@@ -1745,12 +1745,12 @@ pub(super) fn mass_tray(actions: CatalogActions, kind: &'static str) -> AnyView 
                     bulk_btn(
                         actions,
                         "btn sm",
-                        "Assign to bucket",
+                        "Assign to group",
                         Box::new(move || {
                             bulk_patch(
                                 actions,
                                 json!({ "bucket_id": bucket_pick.get_untracked() }),
-                                "Bucket",
+                                "Group",
                             );
                         }),
                     ),

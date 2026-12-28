@@ -1091,6 +1091,8 @@ impl AppState {
 
     pub fn refresh_buckets(&self) {
         let buckets = self.buckets;
+        let active = self.active_bucket;
+        let at_request = active.get_untracked();
         crate::api::spawn_req_res(
             "GET",
             "/api/v1/buckets".to_string(),
@@ -1098,6 +1100,17 @@ impl AppState {
             Box::new(move |res| {
                 if let Ok(v) = res {
                     let list = crate::api::arr_field(&v, &["buckets", "items"]).to_vec();
+                    // A deleted group must not leave the library filtered to a
+                    // choice that no longer appears on screen. Ignore a changed
+                    // selection while the request was in flight.
+                    if !at_request.is_empty()
+                        && active.try_get_untracked().as_ref() == Some(&at_request)
+                        && !list
+                            .iter()
+                            .any(|group| crate::api::s_field(group, &["id"]) == at_request)
+                    {
+                        let _ = active.try_set(String::new());
+                    }
                     let _ = buckets.try_set(list);
                 }
             }),

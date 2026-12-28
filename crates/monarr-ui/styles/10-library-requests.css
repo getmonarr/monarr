@@ -1384,3 +1384,6 @@ dialog.duplicate-review {
   .qual-cell.compact { flex-wrap: wrap; }
   .table-title-cell { min-width: 0; }
 }
+
+#folder-import-title { margin: 0; scroll-margin-top: 110px; }
+.library-catalog .setup-paths { overflow-wrap: anywhere; }

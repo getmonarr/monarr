@@ -285,6 +285,9 @@ pub struct DiscoverLibraryRequest {
     pub roots: Option<Vec<PathBuf>>,
     #[serde(default)]
     pub sync_arr: Option<bool>,
+    /// Apply only to new filesystem entries. Older callers monitor by default.
+    #[serde(default)]
+    pub monitor_new: Option<bool>,
     #[serde(default)]
     pub dry_run: Option<bool>,
 }
@@ -6679,7 +6682,7 @@ impl MediaManager {
                 title: entry.title,
                 year: entry.year,
                 external_id: None,
-                monitored: true,
+                monitored: req.monitor_new.unwrap_or(true),
                 quality_profile: quality_profile.to_string(),
                 root_path: entry.child_path,
                 status: status.to_string(),
@@ -8920,9 +8923,13 @@ mod tests {
         assert!(mgr.list_items(None).await.unwrap().is_empty());
         assert!(db.list_media_files(None).await.unwrap().is_empty());
 
-        // First real run persists all 3 items.
+        // A library-only import registers all playable files without enrolling
+        // their titles in automatic downloads.
         let first = mgr
-            .discover_and_catalog(DiscoverLibraryRequest::default())
+            .discover_and_catalog(DiscoverLibraryRequest {
+                monitor_new: Some(false),
+                ..Default::default()
+            })
             .await
             .unwrap();
         assert!(!first.dry_run);
@@ -8934,6 +8941,7 @@ mod tests {
         assert_eq!(first.by_kind.get("tv").copied(), Some(1));
 
         let items = mgr.list_items(None).await.unwrap();
+        assert!(items.iter().all(|item| !item.monitored));
         let years_later = items
             .iter()
             .find(|i| i.title == "28 Years Later")
@@ -9100,6 +9108,13 @@ mod tests {
         .await
         .unwrap();
         let old_file = db.list_media_files(None).await.unwrap().pop().unwrap();
+        assert!(
+            db.get_catalog_item(&old_file.catalog_item_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .monitored
+        );
 
         let now = Utc::now();
         let sev_profile = ArrQualityProfile::preset("hd-1080p", MediaKind::Tv);

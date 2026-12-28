@@ -2215,16 +2215,16 @@ fn detail_drawer(app: AppState) -> AnyView {
                         let bucket_sel = dom::el(
                             "field",
                             vec![
-                                dom::div_t("field-label", "Library Bucket".to_string()),
+                                dom::div_t("field-label", "Library group".to_string()),
                                 dom::select_ex(
                                     "",
                                     "input-sm",
-                                    "Library Bucket",
+                                    "Library group",
                                     Box::new(move || bucket_edit.get()),
                                     Box::new(move |v| bucket_edit.set(v)),
                                     Box::new(move || {
                                         let mut opts =
-                                            vec![(String::new(), "No Bucket".to_string())];
+                                            vec![(String::new(), "No group".to_string())];
                                         for b in app.buckets.get() {
                                             let bid = s_field(&b, &["id"]).to_string();
                                             let bname = s_field(&b, &["name"]).to_string();
@@ -2295,7 +2295,7 @@ fn detail_drawer(app: AppState) -> AnyView {
                             vec![
                                 k::div_text(
                                     "card-title",
-                                    "Edit Monitoring, Quality & Bucket".to_string(),
+                                    "Edit downloads, quality and group".to_string(),
                                 ),
                                 folder_view,
                                 k::check("Allow automatic downloads and upgrades", mon_edit),
@@ -3647,7 +3647,7 @@ fn find_add_modal(app: AppState) -> AnyView {
             .to_string();
         if q.is_empty() {
             err_msg.set(Some(
-                "Enter a title, YouTube @handle/URL, or podcast/RSS URL.".to_string(),
+                "Enter a name, title or feed address to search.".to_string(),
             ));
             return;
         }
@@ -3726,16 +3726,16 @@ fn find_add_modal(app: AppState) -> AnyView {
                         k::div(
                             "flex wrap ai-c g-8",
                             vec![
-                                dom::span_t("field-label", "Add to Bucket:".to_string()),
+                                dom::label_for("target-bucket", "Group (optional)".into()),
                                 dom::select_ex(
-                                    "",
+                                    "target-bucket",
                                     "input-sm",
-                                    "Target bucket",
+                                    "Group (optional)",
                                     Box::new(move || sel_bucket.get()),
                                     Box::new(move |v| sel_bucket.set(v)),
                                     Box::new(move || {
                                         let mut opts =
-                                            vec![(String::new(), "No Bucket".to_string())];
+                                            vec![(String::new(), "No group".to_string())];
                                         for b in app.buckets.get() {
                                             let bid = s_field(&b, &["id"]).to_string();
                                             let bname = s_field(&b, &["name"]).to_string();
@@ -3753,7 +3753,7 @@ fn find_add_modal(app: AppState) -> AnyView {
                                         if new_bucket_open.get() {
                                             "Cancel".to_string()
                                         } else {
-                                            "+ New Bucket".to_string()
+                                            "New group".to_string()
                                         }
                                     },
                                     move || new_bucket_open.update(|o| *o = !*o),
@@ -3767,7 +3767,7 @@ fn find_add_modal(app: AppState) -> AnyView {
                                     dom::div_s(
                                         "field-hint",
                                         if monitored.get() {
-                                            "Monarr can download matching releases and upgrades automatically. Turn this off to save titles only."
+                                            "Includes new releases and upgrades. Turn off to save titles only."
                                         } else {
                                             "Save to the library without starting automatic downloads."
                                         },
@@ -3785,7 +3785,7 @@ fn find_add_modal(app: AppState) -> AnyView {
                                     let session = open_tick.get_untracked();
                                     let name = new_bucket_name.get_untracked().trim().to_string();
                                     if name.is_empty() {
-                                        app.toast("warn", "Enter a bucket name");
+                                        app.toast("warn", "Enter a group name");
                                         return;
                                     }
                                     let color = new_bucket_color.get_untracked();
@@ -3795,10 +3795,10 @@ fn find_add_modal(app: AppState) -> AnyView {
                                         "/api/v1/buckets".to_string(),
                                         Some(json!({ "name": name, "color": color })),
                                         Some(new_bucket_busy),
-                                        "Failed to create bucket",
+                                        "Could not create the group",
                                         Box::new(move |v| {
                                             app.refresh_buckets();
-                                            app.toast("ok", "Bucket created");
+                                            app.toast("ok", "Group created");
                                             if open_tick.try_get_untracked() != Some(session) {
                                                 return;
                                             }
@@ -3817,13 +3817,13 @@ fn find_add_modal(app: AppState) -> AnyView {
                                         dom::enter_input(
                                             Box::new(|| "text"),
                                             "input-sm f-160",
-                                            "Bucket name (e.g. Kids' Shows)",
+                                            "Group name, e.g. Cooking",
                                             new_bucket_name,
                                             Box::new(create_bucket),
                                         ),
                                         dom::select_static(
                                             "input-sm",
-                                            "Bucket color",
+                                            "Group color",
                                             new_bucket_color,
                                             &[
                                                 ("sky", "Sky"),
@@ -3857,7 +3857,7 @@ fn find_add_modal(app: AppState) -> AnyView {
                         "Find and Add mode".to_string(),
                         false,
                         vec![
-                            dom::tab_btn(mode, "search", "Search & Lookup"),
+                            dom::tab_btn(mode, "search", "Search by name"),
                             dom::tab_btn_dyn(
                                 Box::new(move || mode.get() == "manual"),
                                 Box::new(|| "Add manually".to_string()),
@@ -3878,17 +3878,26 @@ fn find_add_modal(app: AppState) -> AnyView {
                     let search_bar = k::div(
                         "find-media-search",
                         vec![
-                            dom::label_for("find-media", "Title, channel or feed URL".into()),
+                            k::dyn_v(Box::new(move || {
+                                dom::label_for(
+                                    "find-media",
+                                    match src_filter.get().as_str() {
+                                        "tv" => "Series title",
+                                        "movie" => "Movie title",
+                                        "youtube" => "Channel name, @handle or URL",
+                                        "podcast" => "Podcast name or feed URL",
+                                        _ => "Title, channel or feed URL",
+                                    }
+                                    .into(),
+                                )
+                            })),
                             dom::input_ex(dom::InputCfg {
                                 id: "find-media",
                                 cls: "f-180 sensitive-text",
                                 min: "",
                                 step: "",
                                 ty: Box::new(|| "search"),
-                                placeholder: Box::new(|| {
-                                    "Search TV, movies, YouTube @handle/URL, or podcasts/RSS..."
-                                        .to_string()
-                                }),
+                                placeholder: Box::new(|| "Enter a name or title".into()),
                                 value: Box::new(move || query.get()),
                                 on_input: Box::new(move |value| {
                                     invalidate_search();
@@ -3898,7 +3907,7 @@ fn find_add_modal(app: AppState) -> AnyView {
                             }),
                             dom::btn_dyn(
                                 || "btn primary",
-                                move || busy.get(),
+                                move || busy.get() || query.with(|s| s.trim().is_empty()),
                                 move || {
                                     if busy.get() {
                                         "Searching...".to_string()
@@ -3913,33 +3922,38 @@ fn find_add_modal(app: AppState) -> AnyView {
 
                     let src_chips: Vec<AnyView> = [
                         ("all", "All"),
-                        ("tv", "TV"),
+                        ("tv", "Series"),
                         ("movie", "Movies"),
-                        ("youtube", "YouTube feeds"),
+                        ("youtube", "YouTube"),
                         ("podcast", "Podcasts"),
                     ]
                     .into_iter()
                     .map(|(val, lbl)| {
-                        dom::btn_dyn(
-                            move || {
-                                if src_filter.get() == val {
-                                    "chip active"
-                                } else {
-                                    "chip"
+                        dom::btn_pressed_dyn(
+                            "chip",
+                            "chip active",
+                            Box::new(move || src_filter.get() == val),
+                            lbl.into(),
+                            Box::new(move || {
+                                if src_filter.get_untracked() != val {
+                                    src_filter.set(val.to_string());
+                                    refilter();
                                 }
-                            },
-                            || false,
-                            move || lbl.to_string(),
-                            move || {
-                                src_filter.set(val.to_string());
-                                refilter();
-                            },
+                            }),
                         )
                     })
                     .collect();
 
                     let channels = k::show_if(
-                        Box::new(move || matches!(src_filter.get().as_str(), "all" | "youtube")),
+                        Box::new(move || {
+                            src_filter.get() == "youtube"
+                                || (src_filter.get() == "all"
+                                    && ran.get()
+                                    && src_status.with(|rows| {
+                                        rows.iter()
+                                            .any(|row| s_field(row, &["source"]) == "youtube")
+                                    }))
+                        }),
                         Box::new(move || {
                             k::div(
                                 "channel-options flex wrap g-6",
@@ -4308,7 +4322,10 @@ fn find_add_modal(app: AppState) -> AnyView {
                         vec![
                             search_bar,
                             k::div("row", vec![k::div("chip-bar", src_chips), channels]),
-                            bucket_bar(),
+                            k::show_if(
+                                Box::new(move || results.with(|rows| !rows.is_empty())),
+                                Box::new(bucket_bar),
+                            ),
                             k::show_if(
                                 Box::new(move || {
                                     src_filter.get() == "youtube"
@@ -4334,12 +4351,14 @@ fn find_add_modal(app: AppState) -> AnyView {
                 Box::new(move || {
                     k::div(
                         "stack",
-                        vec![
+                        vec![catalog_entry::native_manual_add_panel(
+                            app,
+                            sel_bucket,
+                            monitored,
+                            open_tick,
+                            src_filter.get_untracked(),
                             bucket_bar(),
-                            catalog_entry::native_manual_add_panel(
-                                app, sel_bucket, monitored, open_tick,
-                            ),
-                        ],
+                        )],
                     )
                 }),
             );
@@ -4356,7 +4375,7 @@ fn find_add_modal(app: AppState) -> AnyView {
                             h3_el("", "Find & Add".to_string()),
                             k::div_text(
                                 "card-sub",
-                                "Search for a title first. You choose whether Monarr can download it automatically."
+                                "Search first or add a title by hand. You choose whether it downloads automatically."
                                     .to_string(),
                             ),
                         ],
