@@ -13,8 +13,8 @@ const IMPORT_GALLERY: &[ImportProviderMeta] = &[
     ImportProviderMeta {
         id: "plex_watchlist",
         name: "Plex Watchlist",
-        badge: "Linked Plex account",
-        desc: "Sync titles from your linked Plex account watchlist with zero extra setup.",
+        badge: "Plex required",
+        desc: "Bring in titles from your Plex watchlist.",
         ext_url: None,
         ext_label: "",
     },
@@ -29,15 +29,15 @@ const IMPORT_GALLERY: &[ImportProviderMeta] = &[
     ImportProviderMeta {
         id: "trakt",
         name: "Trakt",
-        badge: "Client ID / Token",
-        desc: "Follow Trakt trending charts, personal watchlists, or curated user lists.",
+        badge: "Client ID",
+        desc: "Follow public Trakt charts or a user’s public list.",
         ext_url: Some("https://trakt.tv/oauth/applications"),
         ext_label: "Create Trakt App",
     },
     ImportProviderMeta {
         id: "mdblist",
         name: "MDBList",
-        badge: "Free · Optional key",
+        badge: "Public lists",
         desc: "Import custom MDBList URLs or username/slug collections.",
         ext_url: Some("https://mdblist.com"),
         ext_label: "Open MDBList",
@@ -46,14 +46,14 @@ const IMPORT_GALLERY: &[ImportProviderMeta] = &[
         id: "imdb",
         name: "IMDb Lists",
         badge: "No key needed",
-        desc: "Paste any public IMDb list URL or ls-prefixed list ID.",
+        desc: "Use a public list URL or a list ID starting with ls.",
         ext_url: None,
         ext_label: "",
     },
     ImportProviderMeta {
         id: "stevenlu",
         name: "StevenLu Popular Movies",
-        badge: "Movies · 1-click",
+        badge: "Movies",
         desc: "Curated popular movies feed — no account or API key required.",
         ext_url: None,
         ext_label: "",
@@ -225,6 +225,7 @@ struct ImportWizardState {
     raw_paste: RwSignal<String>,
     preview_key: RwSignal<String>,
     preview_busy: RwSignal<bool>,
+    preview_version: RwSignal<u64>,
     preview_res: RwSignal<Value>,
     preview_err: RwSignal<String>,
     root_options: RwSignal<Vec<String>>,
@@ -242,6 +243,7 @@ impl ImportWizardState {
             raw_paste: sig_str(""),
             preview_key: sig_str(""),
             preview_busy: sig_bool(false),
+            preview_version: RwSignal::new(0),
             preview_res: sig_null(),
             preview_err: sig_str(""),
             root_options: RwSignal::new(Vec::new()),
@@ -253,6 +255,8 @@ impl ImportWizardState {
     }
 
     fn reset_preview(self) {
+        self.preview_version.update(|n| *n = n.wrapping_add(1));
+        self.preview_busy.set(false);
         self.preview_res.set(Value::Null);
         self.preview_err.set(String::new());
     }
@@ -289,21 +293,6 @@ impl ImportWizardState {
         self.preset.set(preset.to_string());
         f.name.set(name.to_string());
         f.cfg_endpoint.set(ep);
-        let roots = self.root_options.get_untracked();
-        if let Some(best) = roots
-            .iter()
-            .find(|r| {
-                let low = r.to_ascii_lowercase();
-                if default_kind == "movie" {
-                    low.contains("movie")
-                } else {
-                    low.contains("tv") || low.contains("show") || low.contains("series")
-                }
-            })
-            .or_else(|| roots.first())
-        {
-            f.root_path.set(best.clone());
-        }
         self.step.set(1);
     }
 
@@ -363,7 +352,6 @@ const TRAKT_PRESETS: &[(&str, &str)] = &[
     ("popular", "Popular"),
     ("anticipated", "Anticipated"),
     ("watched_weekly", "Most Watched (Week)"),
-    ("watchlist", "My Watchlist"),
     ("custom_user", "Custom user list"),
 ];
 
@@ -375,31 +363,54 @@ const TMDB_PRESETS: &[(&str, &str)] = &[
     ("custom_list", "Custom TMDB List ID"),
 ];
 
-const LIST_KIND_OPTS: &[(&str, &str)] = &[("tv", "TV Series"), ("movie", "Movies"), ("any", "Any")];
-
 #[inline(never)]
-fn sync_custom_endpoint(f: ImportListForm, wz: ImportWizardState) {
+fn validate_source(f: ImportListForm, wz: ImportWizardState) -> Result<(), &'static str> {
     let prov = f.provider.get_untracked();
     let preset = wz.preset.get_untracked();
-    let ep = if prov == "trakt" && preset == "custom_user" {
-        trakt_preset_endpoint(
-            "custom_user",
-            &f.kind.get_untracked(),
-            &f.cfg_user.get_untracked(),
-            &f.cfg_slug.get_untracked(),
-        )
-    } else if prov == "tmdb" && preset == "custom_list" {
-        tmdb_preset_endpoint(
-            "custom_list",
-            &f.kind.get_untracked(),
-            &f.cfg_list_id.get_untracked(),
-        )
-    } else {
-        String::new()
-    };
-    if !ep.is_empty() {
-        f.cfg_endpoint.set(ep);
+    let url = f.cfg_url.get_untracked();
+    if !url.trim().is_empty() {
+        if crate::views::ops::parse_req_http_url(url.trim(), "Source URL").is_err() {
+            return Err("Enter a full source URL starting with https:// or http://.");
+        }
+        return Ok(());
     }
+    let id = f.cfg_list_id.get_untracked();
+    let user = f.cfg_user.get_untracked();
+    let slug = f.cfg_slug.get_untracked();
+    match prov.as_str() {
+        "trakt" => {
+            if f.cfg_client_id.get_untracked().trim().is_empty() {
+                return Err("Enter the client ID from your Trakt app.");
+            }
+            if preset == "custom_user" {
+                let ep =
+                    trakt_preset_endpoint("custom_user", &f.kind.get_untracked(), &user, &slug);
+                if ep.is_empty() {
+                    return Err("Enter the Trakt username and list slug.");
+                }
+                f.cfg_endpoint.set(ep);
+            }
+        }
+        "tmdb" if preset == "custom_list" => {
+            if !id.trim().parse::<u64>().is_ok_and(|id| id > 0) {
+                return Err("Enter the numeric ID of your TMDB list.");
+            }
+            f.cfg_endpoint.set(tmdb_preset_endpoint(
+                "custom_list",
+                &f.kind.get_untracked(),
+                &id,
+            ));
+        }
+        "imdb" if extract_imdb_list_id(&id).is_none() => {
+            return Err("Enter an IMDb list URL or list ID starting with ls.")
+        }
+        "mdblist" if id.trim().is_empty() && (user.trim().is_empty() || slug.trim().is_empty()) => {
+            return Err("Paste an MDBList link or fill in both username and list slug.");
+        }
+        "rss" => return Err("Enter the full RSS, Atom or JSON feed URL."),
+        _ => {}
+    }
+    Ok(())
 }
 
 #[inline(never)]
@@ -422,24 +433,11 @@ fn preview_key_field(label: &'static str, hint: &'static str, wz: ImportWizardSt
 }
 
 #[inline(never)]
-fn radio_sync_btn(label: &'static str, f: ImportListForm, search_on_add: bool) -> AnyView {
-    sk::btn_pressed_dyn(
-        "btn xs",
-        "btn xs primary",
-        Box::new(move || f.search_on_add.get() == search_on_add),
-        label.into(),
-        Box::new(move || {
-            f.enable_auto_add.set(true);
-            f.search_on_add.set(search_on_add);
-        }),
-    )
-}
-
-#[inline(never)]
-fn render_provider_gallery(on_pick: Box<dyn Fn(&'static str)>) -> AnyView {
+fn render_provider_gallery(kind: &str, on_pick: Box<dyn Fn(&'static str)>) -> AnyView {
     let on_pick = std::rc::Rc::new(on_pick);
     let cards: Vec<AnyView> = IMPORT_GALLERY
         .iter()
+        .filter(|p| p.id != "stevenlu" || kind == "movie")
         .map(|p| {
             let pid = p.id;
             let cb = on_pick.clone();
@@ -471,19 +469,18 @@ fn render_wizard_modal(ctx: ProfilesCtx, wz: ImportWizardState) -> AnyView {
         move || {
             let editing = !f.id.get().trim().is_empty();
             if editing {
-                crate::api::fmt_pre("Edit Import List — ", &f.name.get())
+                crate::api::fmt_pre("Edit Import List — ", &f.name.get_untracked())
             } else if wz.step.get() == 0 {
-                "Add Import List — Step 1 of 2".to_string()
+                "Choose a list provider".to_string()
             } else {
                 crate::api::fmt_pre("Add Import List — ", provider_meta(&f.provider.get()).name)
             }
         },
         move || {
             if !f.id.get().trim().is_empty() || wz.step.get() == 1 {
-                "Configure source, destination folder, and preview matches before saving"
-                    .to_string()
+                "Save paused to check your list before allowing automatic updates.".to_string()
             } else {
-                "Choose a curated list, watchlist, or feed provider".to_string()
+                "Choose a watchlist, chart or feed.".to_string()
             }
         },
         move || {
@@ -497,21 +494,19 @@ fn render_wizard_modal(ctx: ProfilesCtx, wz: ImportWizardState) -> AnyView {
                         .first()
                         .map(|p| s_field(p, &["name"]).to_string())
                         .unwrap_or_default();
-                    return sk::el2(
-                        "stack",
-                        sk::p_s(
-                            "field-hint",
-                            "Pick a provider to connect. You can dry-run preview titles before anything is added to your library.",
-                        ),
-                        render_provider_gallery(Box::new(move |pid| {
+                    return render_provider_gallery(
+                        &ctx.kind.get_untracked(),
+                        Box::new(move |pid| {
                             wz.select_provider(f, pid, &ctx.kind.get_untracked(), &first_qp);
-                        })),
+                        }),
                     );
                 }
-
                 let prov = f.provider.get();
                 let meta = provider_meta(&prov);
-                let kind_opts = pair_opts(LIST_KIND_OPTS);
+                let request_list = f
+                    .saved_config
+                    .with_untracked(|v| v.get("request_user_id").is_some());
+                let imports = !request_list && f.enable_auto_add.get_untracked();
 
                 let banner_acts = if !editing {
                     sk::btn("btn xs ghost", "← Change provider", move || {
@@ -564,7 +559,7 @@ fn render_wizard_modal(ctx: ProfilesCtx, wz: ImportWizardState) -> AnyView {
                                 ctrl_field("Trakt List", "", preset_sel),
                                 ctrl_field(
                                     "Trakt Client ID",
-                                    "Paste Client ID from your Trakt app",
+                                    "From the settings of your Trakt app",
                                     sig_input("text", "Client ID", f.cfg_client_id),
                                 ),
                             ),
@@ -588,7 +583,7 @@ fn render_wizard_modal(ctx: ProfilesCtx, wz: ImportWizardState) -> AnyView {
                             ),
                             details_box(
                                 "debug-raw",
-                                "Custom endpoint",
+                                "Advanced · custom endpoint",
                                 ctrl_field(
                                     "Endpoint Path",
                                     "e.g. shows/trending",
@@ -616,13 +611,24 @@ fn render_wizard_modal(ctx: ProfilesCtx, wz: ImportWizardState) -> AnyView {
                             }),
                             Box::new(|| pair_opts(TMDB_PRESETS)),
                         );
-                        let status_badge = match wz.tmdb_configured.get() {
-                            Some(true) => sk::span_s("badge ok", "TMDB key sealed in Vault"),
-                            Some(false) => {
-                                sk::span_s("badge warn", "TMDB key not configured yet")
-                            }
+                        let status_badge = sk::dyn_v(move || match wz.tmdb_configured.get() {
+                            Some(true) => sk::span_s("badge ok", "TMDB key saved for syncing"),
+                            Some(false) => sk::el2(
+                                "flex wrap g-6",
+                                sk::span_s(
+                                    "field-hint",
+                                    "Save a TMDB key before scheduling syncs.",
+                                ),
+                                sk::btn("btn xs", "Open TMDB setup", move || {
+                                    f.open.set(false);
+                                    crate::views::settings::open_vault(
+                                        ctx.app,
+                                        "media.tmdb_api_key",
+                                    );
+                                }),
+                            ),
                             None => sk::empty(),
-                        };
+                        });
                         sk::el3(
                             "stack",
                             status_badge,
@@ -641,8 +647,8 @@ fn render_wizard_modal(ctx: ProfilesCtx, wz: ImportWizardState) -> AnyView {
                                 ),
                             ),
                             preview_key_field(
-                                "One-off TMDB Key for Preview (optional)",
-                                "Used only for dry-run preview; never saved here",
+                                "TMDB key for preview",
+                                "Optional. Paste a key to preview now, or save paused and check the list with your stored key.",
                                 wz,
                             ),
                         )
@@ -678,13 +684,16 @@ fn render_wizard_modal(ctx: ProfilesCtx, wz: ImportWizardState) -> AnyView {
                             "stack",
                             ctrl_field(
                                 "IMDb List URL or ID",
-                                "Paste a full IMDb list link — we automatically extract the ls ID",
+                                "A public list link or an ID starting with ls",
                                 paste_input,
                             ),
                             sk::dyn_v(move || {
                                 let id = f.cfg_list_id.get();
                                 if id.starts_with("ls") {
-                                    sk::span_t("badge ok mono", crate::api::fmt_pre("Detected ", &id))
+                                    sk::span_t(
+                                        "badge ok mono",
+                                        crate::api::fmt_pre("Detected ", &id),
+                                    )
                                 } else {
                                     sk::empty()
                                 }
@@ -721,29 +730,36 @@ fn render_wizard_modal(ctx: ProfilesCtx, wz: ImportWizardState) -> AnyView {
                             sk::el2(
                                 "two-col",
                                 ctrl_field("Username", "", sig_input("text", "alice", f.cfg_user)),
-                                ctrl_field("List Slug", "", sig_input("text", "top-movies", f.cfg_slug)),
+                                ctrl_field(
+                                    "List Slug",
+                                    "",
+                                    sig_input("text", "top-movies", f.cfg_slug),
+                                ),
                             ),
                             preview_key_field(
                                 "Optional API Key for Preview",
-                                "Only needed for private lists or higher rate limits",
+                                "For this preview only. Scheduled syncs use the public list.",
                                 wz,
                             ),
                         )
                     }
-                    "plex_watchlist" => match wz.plex_linked.get() {
+                    "plex_watchlist" => sk::dyn_v(move || {
+                        match wz.plex_linked.get() {
                         Some(true) => sk::el1(
                             "banner ok",
-                            sk::span_s("", "Plex account linked — watchlist is ready to sync."),
+                            sk::span_s("", "Plex token saved. Save paused, then choose Check list to fetch your watchlist without adding titles."),
                         ),
-                        Some(false) => sk::el1(
+                        Some(false) => sk::el2(
                             "banner warn",
-                            sk::span_s(
-                                "",
-                                "Plex account is not linked yet. Connect Plex in Settings → System or Secrets Vault.",
-                            ),
+                            sk::span_s("", "Connect your Plex account before syncing a watchlist."),
+                            sk::btn("btn xs", "Open Plex setup", move || {
+                                f.open.set(false);
+                                ctx.app.navigate(crate::state::Route::Ops(crate::state::OpsTab::Plex));
+                            }),
                         ),
-                        None => sk::div_s("field-hint", "Uses your linked Plex account watchlist."),
-                    },
+                        None => sk::div_s("field-hint", "Uses your linked Plex account. Save paused to check the list first."),
+                    }
+                    }),
                     _ => ctrl_field(
                         if prov == "stevenlu" {
                             "Feed URL (pre-filled)"
@@ -788,12 +804,13 @@ fn render_wizard_modal(ctx: ProfilesCtx, wz: ImportWizardState) -> AnyView {
                         };
                         sk::el2(
                             "stack g-4",
-                            sig_input("text", "/media/tv", f.root_path),
+                            sig_input("text", "Default media folder", f.root_path),
                             back,
                         )
                     } else {
                         let mut opts: Vec<(String, String)> =
                             roots.into_iter().map(|r| (r.clone(), r)).collect();
+                        opts.insert(0, (String::new(), "Default media folder".to_string()));
                         let cur = f.root_path.get_untracked();
                         if !cur.is_empty() && !opts.iter().any(|(v, _)| v == &cur) {
                             opts.push((cur.clone(), cur));
@@ -816,12 +833,42 @@ fn render_wizard_modal(ctx: ProfilesCtx, wz: ImportWizardState) -> AnyView {
                     }
                 });
 
-                let sync_behavior = sk::el2(
-                    "flex wrap",
-                    radio_sync_btn("Add & monitor only", f, false),
-                    radio_sync_btn("Add, monitor & search immediately", f, true),
-                );
-
+                let sync_behavior = if imports {
+                    let mode = sk::select_ex(
+                        "",
+                        "",
+                        "When new titles appear",
+                        Box::new(move || {
+                            if f.monitor_mode.get() == "none" && !f.search_on_add.get() {
+                                "none".into()
+                            } else if f.search_on_add.get() {
+                                "search".into()
+                            } else {
+                                "monitor".into()
+                            }
+                        }),
+                        Box::new(move |value| {
+                            f.monitor_mode
+                                .set(if value == "none" { "none" } else { "all" }.into());
+                            f.search_on_add.set(value == "search");
+                        }),
+                        Box::new(|| {
+                            pair_opts(&[
+                                ("none", "Add without automatic downloads"),
+                                ("monitor", "Add and watch for future releases"),
+                                ("search", "Monitor and search now (up to 5 per sync)"),
+                            ])
+                        }),
+                    );
+                    ctrl_field("When new titles appear", "", mode)
+                } else if request_list {
+                    sk::div_s("banner info", "New titles go to Requests for the linked user. This list cannot directly add titles to the library.")
+                } else {
+                    sk::div_s(
+                        "banner info",
+                        "This list only fetches titles. It does not add them to your library.",
+                    )
+                };
                 let preview_box = sk::dyn_v(move || {
                     let err = wz.preview_err.get();
                     if !err.is_empty() {
@@ -862,64 +909,111 @@ fn render_wizard_modal(ctx: ProfilesCtx, wz: ImportWizardState) -> AnyView {
                     sk::el("subbox stack g-4", rows)
                 });
 
-                let advanced = details_box(
-                    "debug-raw",
-                    "Advanced",
-                    sk::el2(
-                        "stack mt-8",
-                        sk::el2(
-                            "two-col",
-                            ctrl_field(
-                                "Sync Interval (minutes, min 5)",
-                                "",
-                                sig_input("number", "360", f.sync_interval_mins),
-                            ),
-                            ctrl_field(
-                                "Tags (CSV)",
-                                "",
-                                sig_input("text", "import, curated", f.tags),
-                            ),
-                        ),
-                        sk::el2(
-                            "two-col",
-                            ctrl_field(
-                                "Override URL (optional)",
-                                "Only set if self-hosting a mirror",
-                                sig_input("url", "https://...", f.cfg_url),
-                            ),
-                            ctrl_field(
-                                "Monitor Mode",
-                                "",
-                                sig_select(pair_opts(MONITOR_MODES), f.monitor_mode),
-                            ),
-                        ),
+                let mut extra = vec![sk::el2(
+                    "two-col",
+                    ctrl_field(
+                        "Minutes between syncs (at least 5)",
+                        "",
+                        sig_input("number", "360", f.sync_interval_mins),
                     ),
+                    ctrl_field(
+                        "Tags (separate with commas)",
+                        "",
+                        sig_input("text", "import, curated", f.tags),
+                    ),
+                )];
+                if !matches!(prov.as_str(), "rss" | "stevenlu") {
+                    extra.push(ctrl_field(
+                        "Use a different source URL",
+                        "Overrides the provider address. Leave blank to use the source above.",
+                        sig_input("url", "https://...", f.cfg_url),
+                    ));
+                }
+                let advanced = sk::details_box_open(
+                    "debug-raw",
+                    "",
+                    !matches!(prov.as_str(), "rss" | "stevenlu")
+                        && !f.cfg_url.get_untracked().is_empty(),
+                    sk::text("Sync interval, tags and advanced settings"),
+                    vec![sk::el("stack mt-8", extra)],
                 );
-
-                sk::el(
+                let picker_kind = ctx.kind.get_untracked();
+                let one_kind = matches!(prov.as_str(), "tmdb" | "trakt" | "stevenlu");
+                let current = f.kind.get_untracked();
+                let kind_control = if one_kind && current != "any" {
+                    sk::div_s(
+                        "field-hint",
+                        if current == "tv" {
+                            "TV series"
+                        } else {
+                            "Movies"
+                        },
+                    )
+                } else {
+                    let mut options = vec![("any".to_string(), "TV series and movies".to_string())];
+                    options.insert(
+                        0,
+                        (
+                            picker_kind.clone(),
+                            if picker_kind == "tv" {
+                                "TV series"
+                            } else {
+                                "Movies"
+                            }
+                            .to_string(),
+                        ),
+                    );
+                    ctrl_field("Import", "", sig_select(options, f.kind))
+                };
+                let source = sk::el(
                     "stack",
                     vec![
                         banner,
                         sk::el2(
                             "two-col",
                             ctrl_field(
-                                "List Name",
+                                "List name",
                                 "",
                                 sig_input("text", "My Import List", f.name),
                             ),
-                            ctrl_field("Media Kind", "", sig_select(kind_opts, f.kind)),
+                            kind_control,
                         ),
                         source_fields,
-                        sk::el2(
-                            "two-col",
-                            ctrl_field("Quality Profile", "", qp_select),
-                            ctrl_field("Root Folder", "", root_picker),
-                        ),
-                        sync_behavior,
-                        sig_check("Enabled", f.enabled),
                         preview_box,
-                        advanced,
                     ],
+                );
+                let source = view! {
+                    <div on:input=move |_| wz.reset_preview() on:change=move |_| wz.reset_preview()>
+                        {source}
+                    </div>
+                }
+                .into_any();
+                let mut fields = vec![source, sync_behavior];
+                if imports {
+                    fields.push(sk::el2(
+                        "two-col",
+                        ctrl_field("Quality profile", "", qp_select),
+                        ctrl_field(
+                            "Folder for new titles",
+                            "Leave blank to use your configured media folder.",
+                            root_picker,
+                        ),
+                    ));
+                }
+                fields.push(advanced);
+                fields.push(sig_check("Enable scheduled syncs", f.enabled));
+                fields.push(sk::dyn_v(move || {
+                    if !f.enabled.get() {
+                        sk::div_s("field-hint", "Paused. Saving won’t add any titles. Choose Check list after saving to test the connection.")
+                    } else {
+                        let interval = f.sync_interval_mins.get();
+                        sk::div_t("field-hint", crate::api::fmt_wrap("Monarr will check this list every ", &interval, " minutes."))
+                    }
+                }));
+                sk::fieldset_dis(
+                    "import-list-fields stack",
+                    Box::new(move || ctx.modal_saving.get()),
+                    fields,
                 )
             })
         },
@@ -928,20 +1022,30 @@ fn render_wizard_modal(ctx: ProfilesCtx, wz: ImportWizardState) -> AnyView {
             if !editing && wz.step.get() == 0 {
                 return Some(sk::btn("btn", "Cancel", move || f.open.set(false)));
             }
-            Some(sk::el3(
-                "flex wrap",
-                sk::btn("btn", "Cancel", move || f.open.set(false)),
+            let provider = f.provider.get();
+            let show_preview = provider != "plex_watchlist";
+            let needs_preview_key = provider == "tmdb";
+            let preview = if show_preview {
                 sk::btn_busy_dis(
                     "btn",
-                    "Preview List",
+                    "Preview list",
                     "Previewing…",
                     Box::new(move || wz.preview_busy.get()),
-                    Box::new(move || wz.preview_busy.get() || ctx.modal_saving.get()),
+                    Box::new(move || {
+                        wz.preview_busy.get()
+                            || ctx.modal_saving.get()
+                            || (needs_preview_key
+                                && wz.preview_key.with(|key| key.trim().is_empty()))
+                    }),
                     Box::new(move || {
                         if wz.preview_busy.get_untracked() {
                             return;
                         }
-                        sync_custom_endpoint(f, wz);
+                        if let Err(reason) = validate_source(f, wz) {
+                            wz.reset_preview();
+                            wz.preview_err.set(reason.into());
+                            return;
+                        }
                         let prov = f.provider.get_untracked();
                         let mut cfg_m = Map::new();
                         for (k, sig) in [
@@ -968,12 +1072,18 @@ fn render_wizard_modal(ctx: ProfilesCtx, wz: ImportWizardState) -> AnyView {
                             body_pairs.push(("preview_api_key", j_s(pkey)));
                         }
                         wz.reset_preview();
+                        let version = wz.preview_version.get_untracked();
                         wz.preview_busy.set(true);
                         spawn_req_res(
                             "POST",
                             "/api/v1/import-lists/preview".into(),
                             Some(j_obj(&body_pairs)),
                             Box::new(move |res| {
+                                if wz.preview_version.try_get_untracked() != Some(version)
+                                    || f.open.try_get_untracked() != Some(true)
+                                {
+                                    return;
+                                }
                                 let _ = wz.preview_busy.try_set(false);
                                 match res {
                                     Ok(v) => {
@@ -986,15 +1096,45 @@ fn render_wizard_modal(ctx: ProfilesCtx, wz: ImportWizardState) -> AnyView {
                             }),
                         );
                     }),
-                ),
+                )
+            } else {
+                sk::empty()
+            };
+            Some(sk::el3(
+                "flex wrap",
+                sk::btn("btn", "Cancel", move || f.open.set(false)),
+                preview,
                 sk::btn_busy_dis(
                     "btn primary",
-                    "Save Import List",
+                    if f.enabled.get() {
+                        if editing {
+                            "Save active list"
+                        } else {
+                            "Save and enable"
+                        }
+                    } else {
+                        "Save paused"
+                    },
                     "Saving…",
                     Box::new(move || ctx.modal_saving.get()),
-                    Box::new(move || ctx.modal_saving.get()),
+                    Box::new(move || ctx.modal_saving.get() || wz.preview_busy.get()),
                     Box::new(move || {
-                        sync_custom_endpoint(f, wz);
+                        if let Err(reason) = validate_source(f, wz) {
+                            wz.reset_preview();
+                            wz.preview_err.set(reason.into());
+                            return;
+                        }
+                        if !editing
+                            && f.enabled.get_untracked()
+                            && f.cfg_url.get_untracked().trim().is_empty()
+                            && ((f.provider.get_untracked() == "plex_watchlist"
+                                && wz.plex_linked.get_untracked() == Some(false))
+                                || (f.provider.get_untracked() == "tmdb"
+                                    && wz.tmdb_configured.get_untracked() == Some(false)))
+                        {
+                            wz.preview_err.set("Connect the provider first or turn off scheduled syncs to save paused.".into());
+                            return;
+                        }
                         let existing_id = f.id.get_untracked().trim().to_string();
                         match f.to_payload() {
                             Ok(body) => save_by_id(
@@ -1032,14 +1172,14 @@ pub(super) fn render_import_lists_tab(ctx: ProfilesCtx) -> AnyView {
 
             let head = sk::card_head(
                 "Import Lists",
-                "Automatically monitor and add titles from watchlists, charts, and curated feeds",
-                vec![sk::btn("btn sm primary", "+ Add Import List", move || {
+                "Check a watchlist, chart or feed for new titles. You choose when to start importing.",
+                if lists.is_empty() { Vec::new() } else { vec![sk::btn("btn sm primary", "+ Add Import List", move || {
                     wz.sync_cfg_meta();
                     wz.reset_preview();
                     ctx.list_form.id.set(String::new());
                     wz.step.set(0);
                     ctx.list_form.open.set(true);
-                })],
+                })] },
             );
 
             let body = if lists.is_empty() {
@@ -1049,9 +1189,9 @@ pub(super) fn render_import_lists_tab(ctx: ProfilesCtx) -> AnyView {
                     "stack",
                     sk::div_s(
                         "field-hint",
-                        "No import lists configured yet. Pick a provider below to get started:",
+                        "Choose a provider to start. New lists are paused until you turn on scheduled syncs.",
                     ),
-                    render_provider_gallery(Box::new(move |pid| {
+                    render_provider_gallery(&kind, Box::new(move |pid| {
                         wz.sync_cfg_meta();
                         wz.select_provider(ctx.list_form, pid, &k_pick, &qp_pick);
                     })),
@@ -1090,13 +1230,26 @@ pub(super) fn render_import_lists_tab(ctx: ProfilesCtx) -> AnyView {
                                 sk::el3(
                                     "flex wrap",
                                     sk::strong_cls("trunc sensitive-text", name),
-                                    sk::span_t("badge accent", prov),
-                                    sk::span_t("badge mono", lkind),
+                                    sk::span_s("badge accent", provider_meta(&prov).name),
+                                    sk::span_s(
+                                        "badge",
+                                        match lkind.as_str() {
+                                            "tv" => "TV",
+                                            "movie" => "Movies",
+                                            _ => "TV and movies",
+                                        },
+                                    ),
                                 ),
                                 div_title(
                                     "field-hint trunc sensitive-text",
                                     tip,
-                                    crate::api::sbuf!(qp, " · ", root, " · ", synced_lbl),
+                                    crate::api::sbuf!(
+                                        qp,
+                                        " · ",
+                                        str_or_fallback(&root, "Default folder"),
+                                        " · ",
+                                        synced_lbl
+                                    ),
                                 ),
                             ),
                             sk::el2(
@@ -1104,12 +1257,12 @@ pub(super) fn render_import_lists_tab(ctx: ProfilesCtx) -> AnyView {
                                 sk::status_badge(
                                     if enabled { "ok" } else { "info" },
                                     if enabled {
-                                        "Enabled".to_string()
+                                        "Active".to_string()
                                     } else {
-                                        "Disabled".to_string()
+                                        "Paused".to_string()
                                     },
                                 ),
-                                if auto_add {
+                                if auto_add && enabled {
                                     sk::span_s("badge", "Auto-Add")
                                 } else {
                                     sk::empty()
@@ -1124,7 +1277,7 @@ pub(super) fn render_import_lists_tab(ctx: ProfilesCtx) -> AnyView {
                             "flex wrap",
                             sk::btn_busy_dis(
                                 "btn xs primary",
-                                "Sync Now",
+                                if enabled { "Sync now" } else { "Check list" },
                                 "Syncing…",
                                 Box::new(move || ctx.modal_saving.get()),
                                 Box::new(move || ctx.modal_saving.get()),

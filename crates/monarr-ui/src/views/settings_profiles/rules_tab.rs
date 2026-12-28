@@ -529,7 +529,7 @@ pub(super) fn render_definitions_rules_tab(ctx: ProfilesCtx) -> AnyView {
             .collect();
         let rel_card = rule_section_card(
             "Release Profiles",
-            "Require, block or prefer words in release names.",
+            "Require or block words in release names.",
             "+ Add Release Profile",
             Box::new(move || ctx.rel_form.open_blank(&k_rel)),
             rel_rows,

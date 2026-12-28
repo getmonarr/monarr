@@ -55,7 +55,11 @@ pub(super) fn summarize_qp_rule(
             s.push_str(" or score ≥ ");
             s.push_str(cs);
         }
-        let mg = min_gain.trim();
+        let mg = if scored_cf_count > 0 {
+            min_gain.trim()
+        } else {
+            ""
+        };
         let mg_n: i32 = mg.parse().unwrap_or(0);
         if !mg.is_empty() && mg_n > 0 {
             s.push_str(" (+");
@@ -64,6 +68,9 @@ pub(super) fn summarize_qp_rule(
         }
     } else {
         s.push_str("Upgrades disabled");
+    }
+    if scored_cf_count == 0 {
+        return s;
     }
     s.push_str(" · ");
     out = fmt_count(scored_cf_count, "custom format", "custom formats");
@@ -189,7 +196,7 @@ fn live_summary(f: QpForm) -> String {
     )
 }
 
-fn render_rules_tab(f: QpForm) -> AnyView {
+fn render_rules_tab(ctx: ProfilesCtx, f: QpForm) -> AnyView {
     let cutoff_select = sk::dyn_v(move || {
         let kind_s = f.kind.get();
         let items = f.items.get();
@@ -243,31 +250,12 @@ fn render_rules_tab(f: QpForm) -> AnyView {
         ),
     );
 
-    let upgrades_fieldset = sk::fieldset_dis(
-        "qp-upgrade-fields",
-        Box::new(move || !f.upgrade_allowed.get()),
-        vec![
-            sk::el2(
-                "two-col",
-                ctrl_field(
-                    "Upgrade Until Quality",
-                    "Stops quality upgrades once this quality or group is reached.",
-                    cutoff_select,
-                ),
-                ctrl_field(
-                    "Upgrade Until Score",
-                    "Stops upgrades once a release reaches this custom format score.",
-                    sig_input("number", "1800", f.cutoff_format_score),
-                ),
-            ),
-            ctrl_field(
-                "Min Score Gain",
-                "Minimum custom format score increase required to replace an existing release.",
-                sig_input("number", "1", f.min_upgrade_format_score),
-            ),
-        ],
+    let cutoff = ctrl_field(
+        "Upgrade until",
+        "Monarr stops looking for better video quality once it reaches this version.",
+        cutoff_select,
     );
-
+    let upgrades_fieldset = sk::hide_when(Box::new(move || !f.upgrade_allowed.get()), cutoff);
     let upgrades_card = sk::el2(
         "subbox stack",
         render_qp_switch(
@@ -278,17 +266,43 @@ fn render_rules_tab(f: QpForm) -> AnyView {
         upgrades_fieldset,
     );
 
-    let min_card = sk::el2(
-        "subbox stack",
-        sk::strong_s("Minimum release threshold"),
-        ctrl_field(
-            "Min Format Score",
-            "Releases below this custom format total are rejected even on initial grab.",
-            sig_input("number", "0", f.min_format_score),
-        ),
-    );
-
-    sk::el3("stack qp-pane", basics, upgrades_card, min_card)
+    let scores = if ctx.cfs.with_untracked(Vec::is_empty)
+        && untrack(|| count_scored_cfs(f)) == 0
+        && f.min_format_score.get_untracked() == "0"
+        && f.cutoff_format_score.get_untracked() == "0"
+    {
+        sk::empty()
+    } else {
+        sk::details_box(
+            "subbox naming-options",
+            "",
+            sk::strong_s("Custom format scores"),
+            vec![
+                ctrl_field(
+                    "Minimum score",
+                    "Reject releases with fewer points, including the first download.",
+                    sig_input("number", "0", f.min_format_score),
+                ),
+                sk::hide_when(
+                    Box::new(move || !f.upgrade_allowed.get()),
+                    sk::el2(
+                        "two-col",
+                        ctrl_field(
+                            "Target score",
+                            "Stop score upgrades at this many points.",
+                            sig_input("number", "1800", f.cutoff_format_score),
+                        ),
+                        ctrl_field(
+                            "Minimum score gain",
+                            "How many extra points a replacement needs.",
+                            sig_input("number", "1", f.min_upgrade_format_score),
+                        ),
+                    ),
+                ),
+            ],
+        )
+    };
+    sk::el3("stack qp-pane", basics, upgrades_card, scores)
 }
 
 fn render_qualities_tab(f: QpForm, ui: QpModalUi) -> AnyView {
@@ -751,15 +765,21 @@ fn render_qualities_tab(f: QpForm, ui: QpModalUi) -> AnyView {
 }
 
 fn render_cf_tab(ctx: ProfilesCtx, f: QpForm, ui: QpModalUi) -> AnyView {
+    if ctx.cfs.with_untracked(Vec::is_empty) {
+        return sk::empty_state("No custom formats to score",
+            "Save this profile first. In Media preferences, choose Custom formats to create a rule, then return here to set its points.");
+    }
     let toolbar = sk::el2(
         "qp-cf-toolbar",
         sk::el2(
             "qp-cf-toolbar-left",
-            sk::input_sig(
+            sk::input_aria(
                 "search",
                 "input-sm qp-cf-search",
-                "Filter custom formats or specs...",
+                "Search names or conditions",
+                "Search custom formats",
                 f.cf_search,
+                None,
             ),
             sk::dyn_v(move || {
                 let map = f.cf_scores.get();
@@ -963,7 +983,7 @@ pub(super) fn render_qp_editor_modal(ctx: ProfilesCtx) -> AnyView {
             let pane = sk::dyn_v(move || match ui.active_tab.get() {
                 "qualities" => render_qualities_tab(f, ui),
                 "cf" => render_cf_tab(ctx, f, ui),
-                _ => render_rules_tab(f),
+                _ => render_rules_tab(ctx, f),
             });
 
             let foot = vec![sk::el2(

@@ -524,13 +524,6 @@ const RADARR_TOKENS: &[&str] = &[
     "{ImdbId}",
 ];
 
-const MONITOR_MODES: &[(&str, &str)] = &[
-    ("all", "All Episodes / Item"),
-    ("future", "Future Episodes"),
-    ("missing", "Missing Only"),
-    ("none", "Unmonitored"),
-];
-
 fn pair_opts(slice: &[(&str, &str)]) -> Vec<(String, String)> {
     slice
         .iter()
@@ -1750,7 +1743,11 @@ impl CfForm {
     }
 
     fn apply_value(&self, v: &Value, fallback_kind: &str, clone_mode: bool, keep_id: bool) {
-        let kind = kind_or_fallback(v, fallback_kind);
+        let kind = if keep_id {
+            fallback_kind.to_string()
+        } else {
+            kind_or_fallback(v, fallback_kind)
+        };
         let is_movie = kind == "movie";
         let mut specs: Vec<CfSpecRow> = arr_field(v, &["specs_json", "specifications", "specs"])
             .iter()
@@ -1772,8 +1769,6 @@ impl CfForm {
             } else {
                 s_field(v, &["id"]).to_string()
             });
-        } else if !s_field(v, &["id"]).is_empty() {
-            self.id.set(s_field(v, &["id"]).to_string());
         }
         self.name.set(if clone_mode {
             crate::api::fmt_suf(&(orig_name), " (Copy)")
@@ -1830,6 +1825,24 @@ impl CfForm {
         obj.insert("default_score".to_string(), score_val);
         obj.insert("specifications".to_string(), Value::Array(specs_json));
         Ok(Value::Object(obj))
+    }
+
+    fn editor_json(self, raw: &str) -> Result<Value, String> {
+        let mut body = crate::json_lite::from_str(raw)
+            .map_err(|err| crate::api::fmt_pre("Invalid JSON: ", &err))?;
+        let obj = body
+            .as_object_mut()
+            .ok_or_else(|| "Paste one custom format object.".to_string())?;
+        // The open editor determines the destination. A pasted export can
+        // carry a different library's kind or an unrelated local ID.
+        obj.insert("kind".into(), j_s(self.kind.get_untracked()));
+        let id = self.id.get_untracked();
+        if id.trim().is_empty() {
+            obj.remove("id");
+        } else {
+            obj.insert("id".into(), j_s(id));
+        }
+        Ok(body)
     }
 
     fn refresh_json(&self) {
@@ -1989,7 +2002,7 @@ impl RelForm {
             &self.air_date_grace_hours.get_untracked(),
             "Air date grace period (hours)",
             Some(0),
-            None,
+            Some(i32::MAX as i64),
         )? as i32;
         let body = wrap_profile_payload(
             &id,
@@ -2145,9 +2158,9 @@ impl DelForm {
         }
         let order_idx = crate::views::ops::parse_req_i64(
             &self.order_index.get_untracked(),
-            "Order index",
+            "Priority",
             Some(0),
-            None,
+            Some(i32::MAX as i64),
         )? as i32;
         let t_delay = crate::views::ops::parse_req_u64(
             &self.torrent_delay_mins.get_untracked(),
@@ -2164,8 +2177,8 @@ impl DelForm {
         let min_cf = crate::views::ops::parse_req_i64(
             &self.min_cf_score.get_untracked(),
             "Minimum custom format score",
-            None,
-            None,
+            Some(i32::MIN as i64),
+            Some(i32::MAX as i64),
         )? as i32;
         let id = self.id.get_untracked().trim().to_string();
         let kind = self.kind.get_untracked();
@@ -2179,7 +2192,11 @@ impl DelForm {
                 ("enable_torrent", j_b(self.enable_torrent.get_untracked())),
                 (
                     "preferred_protocol",
-                    j_s(self.preferred_protocol.get_untracked()),
+                    j_s(match (en_usenet, en_torrent) {
+                        (true, false) => "usenet".into(),
+                        (false, true) => "torrent".into(),
+                        _ => self.preferred_protocol.get_untracked(),
+                    }),
                 ),
                 ("usenet_delay_mins", Value::from(u_delay)),
                 ("torrent_delay_mins", Value::from(t_delay)),
@@ -2487,6 +2504,7 @@ struct ImportListForm {
     tags: RwSignal<String>,
     sync_interval_mins: RwSignal<String>,
     vault_secret_key: RwSignal<String>,
+    saved_config: RwSignal<Value>,
     cfg_url: RwSignal<String>,
     cfg_user: RwSignal<String>,
     cfg_slug: RwSignal<String>,
@@ -2503,15 +2521,16 @@ impl ImportListForm {
             name: sig_str(""),
             kind: sig_str("tv"),
             provider: sig_str("trakt"),
-            enabled: sig_bool(true),
+            enabled: sig_bool(false),
             enable_auto_add: sig_bool(true),
             search_on_add: sig_bool(false),
             monitor_mode: sig_str("all"),
             quality_profile: sig_str("HD-1080p"),
-            root_path: sig_str("/media/tv"),
+            root_path: sig_str(""),
             tags: sig_str(""),
             sync_interval_mins: sig_str("360"),
             vault_secret_key: sig_str(""),
+            saved_config: sig_null(),
             cfg_url: sig_str(""),
             cfg_user: sig_str(""),
             cfg_slug: sig_str(""),
@@ -2535,17 +2554,15 @@ impl ImportListForm {
         ]);
         self.kind.set(kind.to_string());
         self.provider.set("trakt".to_string());
-        self.enabled.set(true);
+        self.saved_config.set(Value::Null);
+        self.enabled.set(false);
         self.enable_auto_add.set(true);
         self.search_on_add.set(false);
         self.monitor_mode.set("all".to_string());
         self.quality_profile
             .set(str_or_fallback(default_qp, "HD-1080p"));
-        self.root_path.set(if kind == "movie" {
-            "/media/movies".to_string()
-        } else {
-            "/media/tv".to_string()
-        });
+        // An empty value uses the configured root for the item's media type.
+        self.root_path.set(String::new());
         self.sync_interval_mins.set("360".to_string());
         self.cfg_endpoint.set(if kind == "movie" {
             "movies/trending".to_string()
@@ -2557,6 +2574,7 @@ impl ImportListForm {
 
     fn open_from_value(&self, v: &Value, fallback_kind: &str) {
         let cfg = v.get("config_json").unwrap_or(&Value::Null);
+        self.saved_config.set(cfg.clone());
         let secs = i_field(v, &["sync_interval_secs"]).max(300);
 
         self.id.set(s_field(v, &["id"]).to_string());
@@ -2603,17 +2621,29 @@ impl ImportListForm {
             Some(5),
             None,
         )?;
-        let secs = mins * 60;
+        let secs = mins
+            .checked_mul(60)
+            .ok_or_else(|| "Choose a shorter sync interval.".to_string())?;
         let provider = self.provider.get_untracked();
         let raw_url = self.cfg_url.get_untracked();
         let url_trimmed = raw_url.trim();
-        if matches!(provider.as_str(), "rss" | "stevenlu") && url_trimmed.is_empty() {
-            return Err("Feed URL is required for RSS / StevenLu import lists.".to_string());
+        if provider == "rss" && url_trimmed.is_empty() {
+            return Err("Enter the full RSS, Atom or JSON feed URL.".to_string());
         }
         if !url_trimmed.is_empty() {
             crate::views::ops::parse_req_http_url(url_trimmed, "Feed URL")?;
         }
-        let mut cfg = Map::new();
+        // Editing ordinary fields must preserve account bindings and provider
+        // settings the form does not manage (especially request_user_id).
+        let mut cfg = self
+            .saved_config
+            .get_untracked()
+            .as_object()
+            .cloned()
+            .unwrap_or_default();
+        if cfg.contains_key("request_user_id") && self.enable_auto_add.get_untracked() {
+            return Err("A watchlist linked to a requester must stay in request mode.".into());
+        }
         for (k, sig) in [
             ("url", self.cfg_url),
             ("user", self.cfg_user),
@@ -2626,6 +2656,8 @@ impl ImportListForm {
             let trimmed = v.trim();
             if !trimmed.is_empty() {
                 cfg.insert(k.to_string(), j_s(trimmed.to_string()));
+            } else if cfg.get(k).is_some_and(|v| v.as_str().is_some()) {
+                cfg.remove(k);
             }
         }
         let mut obj = Map::new();
@@ -2887,7 +2919,6 @@ struct ProfilesCtx {
     del_form: DelForm,
     naming_form: NamingForm,
     naming_raw: RwSignal<String>,
-    naming_preview: RwSignal<Value>,
     active_naming_field: RwSignal<&'static str>,
     list_form: ImportListForm,
     list_sync_report: RwSignal<Value>,
@@ -2947,7 +2978,6 @@ pub fn profiles_workspace() -> AnyView {
         del_form: DelForm::new(),
         naming_form: NamingForm::new(),
         naming_raw: sig_str(""),
-        naming_preview: sig_null(),
         active_naming_field: RwSignal::new("standard_episode"),
         list_form: ImportListForm::new(),
         list_sync_report: sig_null(),
@@ -3013,7 +3043,6 @@ pub fn profiles_workspace() -> AnyView {
         } else {
             "standard_episode"
         });
-        ctx.naming_preview.set(Value::Null);
         ctx.aux_err.set(None);
         ctx.qdefs_loaded.set(false);
         ctx.naming_loaded.set(false);
@@ -3686,8 +3715,8 @@ fn render_quality_profiles_tab(ctx: ProfilesCtx) -> AnyView {
 fn render_cf_spec_value_inputs(sp: CfSpecRow) -> AnyView {
     sk::dyn_v(move || match sp.kind.get().as_str() {
         "release_title" | "release_group" | "edition" => ctrl_field(
-            "Regex Pattern (case-insensitive)",
-            "",
+            "Pattern (regular expression)",
+            "A word such as Atmos matches anywhere in the name, ignoring case.",
             sig_input("text", r"\b(dv|dovi)\b", sp.pattern),
         ),
         "source" => ctrl_field(
@@ -3745,7 +3774,7 @@ fn render_cf_editor_modal(ctx: ProfilesCtx) -> AnyView {
         f.open,
         true,
         move || {
-            let n = f.name.get();
+            let n = f.name.get_untracked();
             if f.id.get().trim().is_empty() {
                 "Add Custom Format".to_string()
             } else {
@@ -3753,7 +3782,7 @@ fn render_cf_editor_modal(ctx: ProfilesCtx) -> AnyView {
             }
         },
         || {
-            "OR within identical types, AND across different types (Sonarr/Radarr semantics)"
+            "Match each condition type. Within one type, a match on any option is enough unless marked required."
                 .to_string()
         },
         move || {
@@ -3780,8 +3809,10 @@ fn render_cf_editor_modal(ctx: ProfilesCtx) -> AnyView {
                                     aria-selected=move || if f.json_mode.get() { "true" } else { "false" }
                                     class=move || if f.json_mode.get() { "btn xs primary" } else { "btn xs" }
                                     on:click=move |_| {
-                                        f.refresh_json();
-                                        f.json_mode.set(true);
+                                        if !f.json_mode.get_untracked() {
+                                            f.refresh_json();
+                                            f.json_mode.set(true);
+                                        }
                                     }
                                 >"JSON Import / Export"</button>
                             }
@@ -3802,25 +3833,24 @@ fn render_cf_editor_modal(ctx: ProfilesCtx) -> AnyView {
 
             let content = sk::dyn_v(move || {
                 if f.json_mode.get() {
-                    return crate::components::dom::el3("stack", crate::components::dom::div_s("field-hint", "Paste TRaSH Guides, Sonarr/Radarr v3, or Monarr JSON and apply to the builder."), sk::textarea_sig("14", "mono", "{}", f.raw_json), sk::btn("btn sm primary", "Apply JSON to Builder", move || {
-                                let raw = f.raw_json.get_untracked();
-                                let k = f.kind.get_untracked();
-                                match crate::json_lite::from_str(&raw) {
-                                    Ok(v) => {
-                                        f.apply_value(&v, &k, false, true);
-                                        ctx.app.toast("ok", "Applied JSON to builder");
-                                    }
-                                    Err(e) => toast_json_err(ctx.app, e),
+                    return sk::el2("stack",
+                        ctrl_field("Custom format JSON", "Paste one format to replace the fields in this editor. The media type stays the same.", sk::textarea_sig("14", "mono", "{}", f.raw_json)),
+                        sk::btn("btn sm", "Load JSON into builder", move || {
+                            match f.editor_json(&f.raw_json.get_untracked()) {
+                                Ok(v) => {
+                                    f.apply_value(&v, &f.kind.get_untracked(), false, true);
+                                    ctx.app.toast("ok", "Loaded into the builder. Save to apply the format.");
                                 }
-                            }));
+                                Err(e) => ctx.app.toast("warn", e),
+                            }
+                        }));
                 }
-
                 let top_fields = crate::components::dom::el2(
                     "two-col",
                     ctrl_field("Name", "", sig_input("text", "e.g. DV (WEBDL)", f.name)),
                     ctrl_field(
-                        "Default Score (Optional)",
-                        "",
+                        "Default score (optional)",
+                        "Positive points favor a match. Negative points lower its rank.",
                         sig_input("number", "e.g. 1500", f.default_score),
                     ),
                 );
@@ -3857,8 +3887,8 @@ fn render_cf_editor_modal(ctx: ProfilesCtx) -> AnyView {
                                     "row",
                                     crate::components::dom::el2(
                                         "flex wrap",
-                                        sig_check("Negate", sp.negate),
-                                        sig_check("Required", sp.required),
+                                        sig_check("Match when absent", sp.negate),
+                                        sig_check("Always require this condition", sp.required),
                                     ),
                                     sk::btn_dis(
                                         "btn xs danger",
@@ -3914,20 +3944,7 @@ fn render_cf_editor_modal(ctx: ProfilesCtx) -> AnyView {
                     Box::new(move || ctx.modal_saving.get()),
                     Box::new(move || {
                         let body = if f.json_mode.get_untracked() {
-                            match crate::json_lite::from_str(&f.raw_json.get_untracked()) {
-                                Ok(mut v) => {
-                                    if let Some(o) = v.as_object_mut() {
-                                        o.entry("kind".to_string())
-                                            .or_insert_with(|| j_s(f.kind.get_untracked()));
-                                        let orig_id = f.id.get_untracked();
-                                        if !orig_id.trim().is_empty() && !o.contains_key("id") {
-                                            o.insert("id".to_string(), j_s(orig_id));
-                                        }
-                                    }
-                                    Ok(v)
-                                }
-                                Err(e) => Err(crate::api::fmt_pre("Invalid JSON: ", &(e))),
-                            }
+                            f.editor_json(&f.raw_json.get_untracked())
                         } else {
                             f.to_payload()
                         };
@@ -3957,12 +3974,8 @@ fn render_cf_import_modal(ctx: ProfilesCtx) -> AnyView {
         || "Import Custom Format JSON".to_string(),
         String::new,
         move || {
-            crate::components::dom::el2("stack", crate::components::dom::div_s("field-hint", "Paste a single TRaSH Guides / Sonarr / Radarr Custom Format JSON object, or an array of objects."), sk::textarea_sig(
-                        "10",
-                        "mono",
-                        r#"{"name": "TrueHD ATMOS", "specifications": [...]}"#,
-                        ctx.cf_import_txt,
-                    ))
+            ctrl_field("Custom format JSON", "Paste one format or an array of formats. Matching IDs can update saved formats for this media type.",
+                sk::textarea_sig("10", "mono", r#"{"name": "TrueHD ATMOS", "specifications": [...]}"#, ctx.cf_import_txt))
         },
         move || {
             Some(crate::components::dom::el2(
@@ -3994,6 +4007,14 @@ fn render_cf_import_modal(ctx: ProfilesCtx) -> AnyView {
                             return;
                         }
                         let mut items = items;
+                        if items
+                            .iter()
+                            .any(|v| !v.is_object() || s_field(v, &["name"]).trim().is_empty())
+                        {
+                            ctx.app
+                                .toast("warn", "Each format must be a JSON object with a name.");
+                            return;
+                        }
                         for item in &mut items {
                             if let Some(o) = item.as_object_mut() {
                                 o.insert("kind".to_string(), j_s(kind.clone()));
@@ -4039,67 +4060,79 @@ fn render_release_editor_modal(ctx: ProfilesCtx) -> AnyView {
         f.open,
         false,
         move || {
-            let n = f.name.get();
+            let n = f.name.get_untracked();
             if f.id.get().trim().is_empty() {
                 "Add Release Profile".to_string()
             } else {
                 crate::api::fmt_pre("Edit Release Profile — ", &(n))
             }
         },
-        String::new,
+        || {
+            "Filter releases by words in their names. Separate terms with commas or put one on each line.".into()
+        },
         move || {
-            sk::el(
-                "stack",
+            let scoped = [f.indexer_ids, f.tags, f.excluded_tags]
+                .iter()
+                .any(|v| !v.get_untracked().is_empty());
+            let scope = sk::details_box_open(
+                "subbox naming-options",
+                "",
+                scoped,
+                sk::strong_s("Limit by search source or tag"),
                 vec![
-                    crate::components::dom::el2(
-                        "two-col",
-                        ctrl_field(
-                            "Name",
-                            "",
-                            sig_input("text", "e.g. Avoid LQ Groups", f.name),
-                        ),
-                        ctrl_field(
-                            "Indexer IDs (CSV, optional)",
-                            "",
-                            sig_input("text", "btn-rpc, ptp", f.indexer_ids),
-                        ),
-                    ),
-                    sig_check("Enabled", f.enabled),
                     ctrl_field(
-                        "Must Contain (one per line or comma-separated)",
-                        "Supports substrings or /regex/i",
-                        sk::textarea_sig("3", "mono", "/x265|hevc/i", f.required),
+                        "Search source IDs",
+                        "Leave blank for all sources. Separate IDs with commas.",
+                        sig_input("text", "btn-rpc, ptp", f.indexer_ids),
                     ),
                     ctrl_field(
-                        "Must Not Contain (one per line or comma-separated)",
-                        "Releases matching any term here are rejected",
-                        sk::textarea_sig("3", "mono", r"YIFY, BrRip, /\.cam\./i", f.ignored),
-                    ),
-                    crate::components::dom::el2(
-                        "two-col",
-                        ctrl_field(
-                            "Include Tags (CSV)",
-                            "",
-                            sig_input("text", "anime, 4k", f.tags),
-                        ),
-                        ctrl_field(
-                            "Excluded Tags (CSV)",
-                            "",
-                            sig_input("text", "archive", f.excluded_tags),
-                        ),
-                    ),
-                    crate::components::dom::el2(
-                        "flex wrap",
-                        sig_check("Air Date Restriction", f.air_date_restriction),
-                        sig_check("Allow Season Pack Before All Aired", f.allow_season_pack),
+                        "Only these tags",
+                        "Match at least one tag. Leave blank for all titles.",
+                        sig_input("text", "anime, 4k", f.tags),
                     ),
                     ctrl_field(
-                        "Air Date Grace Period (hours)",
-                        "",
-                        sig_input("number", "0", f.air_date_grace_hours),
+                        "Skip these tags",
+                        "Excluded tags take priority.",
+                        sig_input("text", "archive", f.excluded_tags),
                     ),
                 ],
-            )
+            );
+            let timing = if f.kind.get_untracked() == "tv" {
+                sk::details_box_open(
+                    "subbox naming-options",
+                    "",
+                    f.air_date_restriction.get_untracked() || f.allow_season_pack.get_untracked(),
+                    sk::strong_s("Air dates and season packs"),
+                    vec![
+                        sig_check(
+                            "Reject releases published before the air date",
+                            f.air_date_restriction,
+                        ),
+                        sk::hide_when(
+                            Box::new(move || !f.air_date_restriction.get()),
+                            ctrl_field(
+                                "Extra hours after airing",
+                                "Episodes with no known air date are also rejected.",
+                                sig_input("number", "0", f.air_date_grace_hours),
+                            ),
+                        ),
+                        sig_check(
+                            "Allow a season pack before all episodes air",
+                            f.allow_season_pack,
+                        ),
+                    ],
+                )
+            } else {
+                sk::empty()
+            };
+            sk::el("stack", vec![
+                ctrl_field("Name", "", sig_input("text", "Avoid low quality copies", f.name)),
+                ctrl_field("Require at least one of these terms", "Leave blank to allow any name.",
+                    sk::textarea_sig("2", "mono", "x265, HEVC", f.required)),
+                ctrl_field("Block any of these terms", "A match rejects the release. Both fields also accept patterns like /sample/i.",
+                    sk::textarea_sig("2", "mono", "YIFY, CAM", f.ignored)),
+                scope, timing, sig_check("Enable this release rule", f.enabled),
+            ])
         },
         move || {
             Some(crate::components::dom::el2(
@@ -4135,64 +4168,105 @@ fn render_delay_editor_modal(ctx: ProfilesCtx) -> AnyView {
         f.open,
         false,
         move || {
-            let n = f.name.get();
+            let n = f.name.get_untracked();
             if f.id.get().trim().is_empty() {
                 "Add Delay Profile".to_string()
             } else {
                 crate::api::fmt_pre("Edit Delay Profile — ", &(n))
             }
         },
-        String::new,
+        || {
+            "Wait before downloading so a better release can appear. Use zero minutes to start immediately.".into()
+        },
         move || {
-            let proto_opts = vec![
-                ("torrent".to_string(), "Torrent".to_string()),
-                ("usenet".to_string(), "Usenet".to_string()),
-            ];
-            crate::components::dom::el3(
-                "stack",
-                sk::el(
-                    "two-col",
-                    vec![
-                        ctrl_field("Name", "", sig_input("text", "Default Delay", f.name)),
+            let proto_opts = pair_opts(&[("torrent", "Torrent"), ("usenet", "Usenet")]);
+            let both = move || f.enable_torrent.get() && f.enable_usenet.get();
+            let timing = sk::el2(
+                "two-col",
+                sk::el2(
+                    "stack g-8",
+                    sig_check("Allow torrents", f.enable_torrent),
+                    sk::hide_when(
+                        Box::new(move || !f.enable_torrent.get()),
                         ctrl_field(
-                            "Preferred Protocol",
-                            "",
-                            sig_select(proto_opts, f.preferred_protocol),
-                        ),
-                        ctrl_field(
-                            "Torrent Delay (minutes)",
+                            "Torrent delay (minutes)",
                             "",
                             sig_input("number", "0", f.torrent_delay_mins),
                         ),
+                    ),
+                ),
+                sk::el2(
+                    "stack g-8",
+                    sig_check("Allow Usenet", f.enable_usenet),
+                    sk::hide_when(
+                        Box::new(move || !f.enable_usenet.get()),
                         ctrl_field(
-                            "Usenet Delay (minutes)",
+                            "Usenet delay (minutes)",
                             "",
                             sig_input("number", "0", f.usenet_delay_mins),
                         ),
+                    ),
+                ),
+            );
+            let exceptions = sk::details_box_open(
+                "subbox naming-options",
+                "",
+                f.bypass_highest.get_untracked() || f.bypass_cf.get_untracked(),
+                sk::strong_s("When to skip the wait"),
+                vec![
+                    sk::div_s(
+                        "field-hint",
+                        "These shortcuts apply to the preferred download method.",
+                    ),
+                    sig_check("Skip for the highest allowed quality", f.bypass_highest),
+                    sig_check("Skip at a custom format score", f.bypass_cf),
+                    sk::hide_when(
+                        Box::new(move || !f.bypass_cf.get()),
                         ctrl_field(
-                            "Order Priority",
-                            "Lower numbers evaluate first",
-                            sig_input("number", "10", f.order_index),
-                        ),
-                        ctrl_field(
-                            "Min CF Score to Bypass",
-                            "",
+                            "Minimum score",
+                            "A score at or above this value skips the wait.",
                             sig_input("number", "0", f.min_cf_score),
                         ),
-                    ],
-                ),
-                ctrl_field(
-                    "Tags (CSV, empty = default untagged)",
-                    "",
-                    sig_input("text", "4k, anime", f.tags),
-                ),
-                crate::components::dom::el4(
-                    "flex wrap",
-                    sig_check("Enable Torrent", f.enable_torrent),
-                    sig_check("Enable Usenet", f.enable_usenet),
-                    sig_check("Bypass if Highest Quality", f.bypass_highest),
-                    sig_check("Bypass if Above CF Score", f.bypass_cf),
-                ),
+                    ),
+                ],
+            );
+            sk::el(
+                "stack",
+                vec![
+                    ctrl_field("Name", "", sig_input("text", "Wait for Usenet", f.name)),
+                    timing,
+                    sk::hide_when(
+                        Box::new(move || !both()),
+                        ctrl_field(
+                            "Preferred download method",
+                            "",
+                            sig_select(proto_opts, f.preferred_protocol),
+                        ),
+                    ),
+                    sk::show_if(
+                        move || !f.enable_torrent.get() && !f.enable_usenet.get(),
+                        || sk::div_s("banner warn", "Allow at least one download method."),
+                    ),
+                    exceptions,
+                    sk::details_box_open(
+                        "subbox naming-options",
+                        "",
+                        !f.tags.get_untracked().is_empty(),
+                        sk::strong_s("Tags and priority"),
+                        vec![
+                            ctrl_field(
+                                "Tags",
+                                "Separate tags with commas. Leave blank for untagged titles.",
+                                sig_input("text", "4k, anime", f.tags),
+                            ),
+                            ctrl_field(
+                                "Priority",
+                                "Lower numbers run first.",
+                                sig_input("number", "10", f.order_index),
+                            ),
+                        ],
+                    ),
+                ],
             )
         },
         move || {
@@ -4237,7 +4311,7 @@ fn naming_field_box(
             sk::label_for(field_key, label.to_string()),
             sk::dyn_v(move || {
                 if ctx.active_naming_field.get() == field_key {
-                    crate::components::dom::span_s("badge accent", "Active target for token pills")
+                    crate::components::dom::span_s("badge accent", "Selected")
                 } else {
                     sk::empty()
                 }
@@ -5182,6 +5256,49 @@ mod tests {
                     .and_then(Value::as_str),
                 Some("del-1")
             );
+        });
+    }
+
+    #[test]
+    fn editing_a_request_watchlist_keeps_the_user_and_does_not_start_auto_import() {
+        Owner::new().with(|| {
+            let lf = ImportListForm::new();
+            lf.open_blank("movie", "");
+            assert!(!lf.enabled.get_untracked());
+            assert!(lf.root_path.get_untracked().is_empty());
+            let cfg = j_obj(&[
+                ("request_user_id", j_s("requester".into())),
+                ("custom_flag", j_b(true)),
+            ]);
+            lf.open_from_value(
+                &j_obj(&[
+                    ("provider", j_s("plex_watchlist".into())),
+                    ("name", j_s("My watchlist".into())),
+                    ("enable_auto_add", j_b(false)),
+                    ("config_json", cfg.clone()),
+                ]),
+                "movie",
+            );
+            lf.name.set("Updated watchlist".into());
+            let body = lf.to_payload().expect("edit request-only list");
+            assert_eq!(body.get("config_json"), Some(&cfg));
+            lf.enable_auto_add.set(true);
+            assert!(lf.to_payload().is_err());
+        });
+    }
+
+    #[test]
+    fn editor_uses_the_selected_format_instead_of_the_pasted_id() {
+        Owner::new().with(|| {
+            let form = CfForm::new();
+            form.open_blank("movie");
+            let raw = r#"{"id":"other","kind":"tv","name":"Test"}"#;
+            let creating = form.editor_json(raw).unwrap();
+            assert!(creating.get("id").is_none());
+            assert_eq!(s_field(&creating, &["kind"]), "movie");
+            form.id.set("editing".into());
+            let editing = form.editor_json(raw).unwrap();
+            assert_eq!(s_field(&editing, &["id"]), "editing");
         });
     }
 

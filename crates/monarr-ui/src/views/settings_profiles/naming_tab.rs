@@ -11,7 +11,6 @@ struct GenericNamingState {
     f3: RwSignal<String>,
     f4: RwSignal<String>,
     active_slot: RwSignal<&'static str>,
-    synced_raw: RwSignal<String>,
 }
 
 impl GenericNamingState {
@@ -26,7 +25,6 @@ impl GenericNamingState {
             f3: sig_str(""),
             f4: sig_str(""),
             active_slot: RwSignal::new("f1"),
-            synced_raw: sig_str(""),
         }
     }
 }
@@ -394,69 +392,244 @@ fn generic_to_json(st: GenericNamingState, schema: &KindNamingSchema) -> Value {
     Value::Object(m)
 }
 
-#[inline(never)]
-fn render_raw_json_drawer(ctx: ProfilesCtx, on_apply: Box<dyn Fn(&Value)>) -> AnyView {
-    let on_apply = std::rc::Rc::new(on_apply);
-    let on_apply_save = on_apply.clone();
-    details_box(
-        "debug-raw",
-        "Advanced Raw JSON",
-        sk::el2(
-            "stack mt-8",
-            sk::textarea_sig("8", "mono", "{}", ctx.naming_raw),
-            sk::el2(
-                "flex wrap",
-                sk::btn("btn xs", "Load Into Form", move || {
-                    let raw = ctx.naming_raw.get_untracked();
-                    match crate::json_lite::from_str(&raw) {
-                        Ok(v) => {
-                            on_apply(&v);
-                            ctx.app.toast("ok", "Applied JSON to naming form");
+#[derive(Clone, Copy)]
+struct NamingEditor {
+    ctx: ProfilesCtx,
+    generic: Option<GenericNamingState>,
+    preview: RwSignal<Value>,
+    preview_busy: RwSignal<bool>,
+    version: RwSignal<u64>,
+    raw: RwSignal<String>,
+}
+
+impl NamingEditor {
+    fn new(ctx: ProfilesCtx, generic: Option<GenericNamingState>) -> Self {
+        let editor = Self {
+            ctx,
+            generic,
+            preview: sig_null(),
+            preview_busy: sig_bool(false),
+            version: RwSignal::new(0),
+            raw: sig_str_owned(ctx.naming_raw.get_untracked()),
+        };
+        // Direct typing, choosing a variable and loading JSON all write the
+        // same form signals. None may leave an older example on screen.
+        Effect::new(move |_| {
+            if let Some(st) = generic {
+                st.rename_enabled.track();
+                st.replace_illegal.track();
+                for field in [st.colon_mode, st.custom_colon, st.f1, st.f2, st.f3, st.f4] {
+                    field.track();
+                }
+            } else {
+                let nf = ctx.naming_form;
+                nf.rename_enabled.track();
+                nf.replace_illegal.track();
+                for field in [
+                    nf.colon_mode,
+                    nf.custom_colon,
+                    nf.multi_ep_style,
+                    nf.standard_movie,
+                    nf.movie_folder,
+                    nf.standard_episode,
+                    nf.daily_episode,
+                    nf.anime_episode,
+                    nf.series_folder,
+                    nf.season_folder,
+                    nf.specials_folder,
+                ] {
+                    field.track();
+                }
+            }
+            editor.version.update(|id| *id = id.wrapping_add(1));
+            editor.preview.set(Value::Null);
+            editor.preview_busy.set(false);
+        });
+        editor
+    }
+
+    fn body(self, preview: bool) -> Option<Value> {
+        let kind = self.ctx.kind.get_untracked();
+        if let Some(st) = self.generic {
+            Some(generic_to_json(st, &non_video_schema(&kind)?))
+        } else if preview {
+            Some(self.ctx.naming_form.to_preview_json(&kind))
+        } else {
+            Some(self.ctx.naming_form.to_canonical_json(&kind))
+        }
+    }
+
+    fn apply(self, v: &Value) {
+        let kind = self.ctx.kind.get_untracked();
+        if let Some(st) = self.generic {
+            if let Some(schema) = non_video_schema(&kind) {
+                apply_generic_json(st, &schema, v);
+            }
+        } else {
+            self.ctx.naming_form.apply_value(v, &kind);
+        }
+    }
+
+    fn preview(self) {
+        let ctx = self.ctx;
+        if self.preview_busy.get_untracked() || !ctx.naming_loaded.get_untracked() {
+            return;
+        }
+        let Some(body) = self.body(true) else { return };
+        let kind = ctx.kind.get_untracked();
+        let version = self.version.get_untracked();
+        self.preview.set(Value::Null);
+        self.preview_busy.set(true);
+        spawn_req_res(
+            "POST",
+            crate::api::fmt_wrap("/api/v1/naming/", &kind, "/preview"),
+            Some(body),
+            Box::new(move |res| {
+                if self.version.try_get_untracked() != Some(version)
+                    || ctx.kind.try_get_untracked().as_ref() != Some(&kind)
+                {
+                    return;
+                }
+                self.preview_busy.set(false);
+                match res {
+                    Ok(v) => self.preview.set(v),
+                    Err(e) => toast_api_err(ctx.app, e),
+                }
+            }),
+        );
+    }
+
+    fn save(self, body: Value) {
+        let ctx = self.ctx;
+        if ctx.modal_saving.get_untracked() || !ctx.naming_loaded.get_untracked() {
+            return;
+        }
+        let kind = ctx.kind.get_untracked();
+        ctx.modal_saving.set(true);
+        spawn_req_res(
+            "PUT",
+            crate::api::fmt_pre("/api/v1/naming/", &kind),
+            Some(body),
+            Box::new(move |res| {
+                let _ = ctx.modal_saving.try_set(false);
+                match res {
+                    Ok(v) => {
+                        if ctx.kind.try_get_untracked().as_ref() == Some(&kind) {
+                            set_pretty(ctx.naming_raw, &v);
+                            if self.version.try_get_untracked().is_some() {
+                                self.apply(&v);
+                                set_pretty(self.raw, &v);
+                            }
                         }
-                        Err(e) => toast_json_err(ctx.app, e),
+                        ctx.app.toast("ok", "File naming saved");
+                    }
+                    Err(e) => toast_api_err(ctx.app, e),
+                }
+            }),
+        );
+    }
+
+    fn raw_action(self, save: bool) {
+        match crate::json_lite::from_str(&self.raw.get_untracked()) {
+            Ok(v) if v.as_object().is_some_and(|m| !m.is_empty()) => {
+                if save {
+                    self.save(v);
+                } else {
+                    self.apply(&v);
+                    self.ctx.app.toast(
+                        "ok",
+                        "JSON loaded into the form. Preview or save your changes above.",
+                    );
+                }
+            }
+            Ok(_) => self
+                .ctx
+                .app
+                .toast("warn", "Enter a JSON object with naming settings."),
+            Err(e) => toast_json_err(self.ctx.app, e),
+        }
+    }
+
+    fn raw_editor(self) -> AnyView {
+        details_box("debug-raw", "Advanced · edit JSON",
+            sk::el2("stack mt-8",
+                ctrl_field("Naming settings (JSON)", "This is a separate draft. Copy the form here before editing, or load this JSON into the form for a preview.",
+                    sk::textarea_sig("8", "mono", "{}", self.raw)),
+                sk::el3("flex wrap g-8",
+                    sk::btn("btn xs", "Copy form into JSON", move || {
+                        if let Some(body) = self.body(false) { set_pretty(self.raw, &body); }
+                    }),
+                    sk::btn("btn xs", "Load JSON into form", move || self.raw_action(false)),
+                    sk::btn("btn xs", "Save JSON directly", move || self.raw_action(true)))))
+    }
+
+    fn actions(self) -> AnyView {
+        sk::el2(
+            "flex wrap g-8",
+            sk::btn_busy_dis(
+                "btn",
+                "Preview file names",
+                "Generating examples…",
+                Box::new(move || self.preview_busy.get()),
+                Box::new(move || self.preview_busy.get() || self.ctx.modal_saving.get()),
+                Box::new(move || self.preview()),
+            ),
+            sk::btn_busy_dis(
+                "btn primary",
+                "Save naming settings",
+                "Saving…",
+                Box::new(move || self.ctx.modal_saving.get()),
+                Box::new(move || self.ctx.modal_saving.get()),
+                Box::new(move || {
+                    if let Some(body) = self.body(false) {
+                        self.save(body);
                     }
                 }),
-                sk::btn_busy_dis(
-                    "btn xs primary",
-                    "Save Raw JSON",
-                    "Saving…",
-                    Box::new(move || ctx.modal_saving.get()),
-                    Box::new(move || !ctx.naming_loaded.get() || ctx.modal_saving.get()),
-                    Box::new(move || {
-                        if !ctx.naming_loaded.get_untracked() || ctx.modal_saving.get_untracked() {
-                            return;
-                        }
-                        let raw = ctx.naming_raw.get_untracked();
-                        let k = ctx.kind.get_untracked();
-                        let cb = on_apply_save.clone();
-                        match crate::json_lite::from_str(&raw) {
-                            Ok(body) => {
-                                ctx.modal_saving.set(true);
-                                spawn_req_res(
-                                    "PUT",
-                                    crate::api::fmt_pre("/api/v1/naming/", &k),
-                                    Some(body),
-                                    Box::new(move |res| {
-                                        let _ = ctx.modal_saving.try_set(false);
-                                        match res {
-                                            Ok(v) => {
-                                                if ctx.kind.try_get_untracked().as_ref() == Some(&k)
-                                                {
-                                                    cb(&v);
-                                                }
-                                                ctx.app.toast("ok", "Raw naming JSON saved");
-                                            }
-                                            Err(e) => toast_api_err(ctx.app, e),
-                                        }
-                                    }),
-                                );
-                            }
-                            Err(e) => toast_json_err(ctx.app, e),
-                        }
-                    }),
-                ),
             ),
-        ),
+        )
+    }
+}
+
+fn variables(label: Box<dyn Fn() -> String + Send + Sync>, chips: Vec<AnyView>) -> AnyView {
+    sk::details_box("subbox naming-options", "", sk::span_dyn("field-label", label), vec![
+        sk::div_s("field-hint", "Select a format field, then choose a detail to add at the end. Monarr fills in the text in braces for each file."),
+        sk::el("chip-bar", chips),
+    ])
+}
+
+fn naming_card(
+    editor: NamingEditor,
+    head: AnyView,
+    toggle: AnyView,
+    inputs: AnyView,
+    variables: AnyView,
+    extra: Vec<AnyView>,
+    preview: AnyView,
+) -> AnyView {
+    sk::fieldset_dis(
+        "card stack naming-editor",
+        Box::new(move || editor.ctx.modal_saving.get()),
+        vec![
+            head,
+            toggle,
+            inputs,
+            variables,
+            sk::details_box(
+                "subbox naming-options",
+                "",
+                sk::strong_s("Character replacement and more"),
+                extra,
+            ),
+            editor.actions(),
+            sk::el_role(
+                "naming-examples",
+                "status",
+                String::new(),
+                false,
+                vec![preview],
+            ),
+            editor.raw_editor(),
+        ],
     )
 }
 
@@ -465,81 +638,12 @@ fn render_generic_naming(ctx: ProfilesCtx, kind: String, st: GenericNamingState)
     let Some(schema) = non_video_schema(&kind) else {
         return sk::empty();
     };
-    let raw_now = ctx.naming_raw.get();
-    let sync_key = crate::api::sbuf!(kind, "|", raw_now);
-    if st.synced_raw.get_untracked() != sync_key {
-        st.synced_raw.set(sync_key);
-        let parsed = crate::json_lite::from_str(&raw_now).unwrap_or_else(|_| j_obj(&[]));
-        apply_generic_json(st, &schema, &parsed);
-    }
-
-    let k_prev = kind.clone();
-    let k_save = kind.clone();
-    let head = sk::card_head(
-        schema.heading,
-        schema.subtitle,
-        vec![
-            sk::btn("btn sm", "Preview Naming", move || {
-                let Some(sc) = non_video_schema(&k_prev) else {
-                    return;
-                };
-                let req_ver = ctx.quality.request.get_untracked();
-                let body = generic_to_json(st, &sc);
-                spawn_req_res(
-                    "POST",
-                    crate::api::fmt_wrap("/api/v1/naming/", &k_prev, "/preview"),
-                    Some(body),
-                    Box::new(move |res| {
-                        if ctx.quality.request.try_get_untracked() != Some(req_ver) {
-                            return;
-                        }
-                        match res {
-                            Ok(v) => {
-                                let _ = ctx.naming_preview.try_set(v);
-                            }
-                            Err(e) => toast_api_err(ctx.app, e),
-                        }
-                    }),
-                );
-            }),
-            sk::btn_busy_dis(
-                "btn sm primary",
-                "Save Naming",
-                "Saving…",
-                Box::new(move || ctx.modal_saving.get()),
-                Box::new(move || !ctx.naming_loaded.get() || ctx.modal_saving.get()),
-                Box::new(move || {
-                    if !ctx.naming_loaded.get_untracked() || ctx.modal_saving.get_untracked() {
-                        return;
-                    }
-                    let Some(sc) = non_video_schema(&k_save) else {
-                        return;
-                    };
-                    let body = generic_to_json(st, &sc);
-                    set_pretty(ctx.naming_raw, &body);
-                    ctx.modal_saving.set(true);
-                    spawn_req_res(
-                        "PUT",
-                        crate::api::fmt_pre("/api/v1/naming/", &k_save),
-                        Some(body),
-                        Box::new(move |res| {
-                            let _ = ctx.modal_saving.try_set(false);
-                            match res {
-                                Ok(_) => ctx.app.toast("ok", "Media naming saved"),
-                                Err(e) => toast_api_err(ctx.app, e),
-                            }
-                        }),
-                    );
-                }),
-            ),
-        ],
-    );
-
-    let toggles = sk::el2(
-        "flex wrap",
-        sig_check(schema.rename_label, st.rename_enabled),
-        sig_check("Replace Illegal Characters", st.replace_illegal),
-    );
+    let raw_now = ctx.naming_raw.get_untracked();
+    let parsed = crate::json_lite::from_str(&raw_now).unwrap_or_else(|_| j_obj(&[]));
+    apply_generic_json(st, &schema, &parsed);
+    let editor = NamingEditor::new(ctx, Some(st));
+    let head = sk::card_head(schema.heading, schema.subtitle, Vec::new());
+    let toggle = sig_check(schema.rename_label, st.rename_enabled);
     let colon_row = ctrl_field(
         "Colon Replacement",
         "",
@@ -569,7 +673,7 @@ fn render_generic_naming(ctx: ProfilesCtx, kind: String, st: GenericNamingState)
                     sk::label_for(spec.json_key, spec.label.to_string()),
                     sk::dyn_v(move || {
                         if st.active_slot.get() == slot_key {
-                            sk::span_s("badge accent", "Active target for token pills")
+                            sk::span_s("badge accent", "Selected")
                         } else {
                             sk::empty()
                         }
@@ -601,26 +705,24 @@ fn render_generic_naming(ctx: ProfilesCtx, kind: String, st: GenericNamingState)
             })
         })
         .collect();
-    let token_bar = sk::el2(
-        "subbox stack",
-        sk::div_s(
-            "field-label",
-            "Click a token to append to the active format input above",
-        ),
-        sk::el("chip-bar", token_chips),
+    let token_bar = variables(
+        Box::new(move || {
+            let current = st.active_slot.get();
+            let label = schema
+                .fields
+                .iter()
+                .find(|f| f.slot == current)
+                .map(|f| f.label)
+                .unwrap_or("this format");
+            crate::api::fmt_pre("Add a detail to ", label)
+        }),
+        token_chips,
     );
-
     let preview_keys = schema.preview_keys;
     let preview_panel = sk::dyn_v(move || {
-        let preview = ctx.naming_preview.get();
+        let preview = editor.preview.get();
         if preview.is_null() {
-            return sk::el1(
-                "subbox",
-                sk::div_s(
-                    "field-hint",
-                    "Click 'Preview Naming' to render sample target paths from your live format templates.",
-                ),
-            );
+            return sk::empty();
         }
         let rows: Vec<AnyView> = preview_keys
             .iter()
@@ -645,28 +747,18 @@ fn render_generic_naming(ctx: ProfilesCtx, kind: String, st: GenericNamingState)
         }
     });
 
-    let k_raw = kind;
-    let raw_details = render_raw_json_drawer(
-        ctx,
-        Box::new(move |v| {
-            if let Some(sc) = non_video_schema(&k_raw) {
-                apply_generic_json(st, &sc, v);
-            }
-        }),
-    );
-
-    sk::el(
-        "card",
+    naming_card(
+        editor,
+        head,
+        toggle,
+        sk::el("stack", inputs),
+        token_bar,
         vec![
-            head,
-            toggles,
+            sig_check("Replace unsupported characters", st.replace_illegal),
             colon_row,
             custom_colon_box,
-            sk::el("stack", inputs),
-            token_bar,
-            preview_panel,
-            raw_details,
         ],
+        preview_panel,
     )
 }
 
@@ -676,79 +768,34 @@ pub(super) fn render_naming_tab(ctx: ProfilesCtx) -> AnyView {
     let generic_state = GenericNamingState::new();
     sk::dyn_v(move || {
         let kind = ctx.kind.get();
+        if !ctx.naming_loaded.get() {
+            return sk::div_s(
+                "field-hint",
+                if ctx.aux_err.get().is_some() {
+                    "File naming settings are unavailable. Retry above to load them."
+                } else {
+                    "Loading file naming settings…"
+                },
+            );
+        }
         if !matches!(kind.as_str(), "tv" | "movie") {
             return render_generic_naming(ctx, kind, generic_state);
         }
         let is_movie = kind == "movie";
+        let editor = NamingEditor::new(ctx, None);
         let head = sk::card_head(
             naming_heading_for_kind(&kind),
-            "Structured format templates with live organizer sample preview",
-            vec![
-                sk::btn("btn sm", "Preview Naming", move || {
-                    let k = ctx.kind.get_untracked();
-                    let req_ver = ctx.quality.request.get_untracked();
-                    let body = nf.to_preview_json(&k);
-                    spawn_req_res(
-                        "POST",
-                        crate::api::fmt_wrap("/api/v1/naming/", &k, "/preview"),
-                        Some(body),
-                        Box::new(move |res| {
-                            if ctx.quality.request.try_get_untracked() != Some(req_ver) {
-                                return;
-                            }
-                            match res {
-                                Ok(v) => {
-                                    let _ = ctx.naming_preview.try_set(v);
-                                }
-                                Err(e) => toast_api_err(ctx.app, e),
-                            }
-                        }),
-                    );
-                }),
-                sk::btn_busy_dis(
-                    "btn sm primary",
-                    "Save Naming",
-                    "Saving…",
-                    Box::new(move || ctx.modal_saving.get()),
-                    Box::new(move || !ctx.naming_loaded.get() || ctx.modal_saving.get()),
-                    Box::new(move || {
-                        if !ctx.naming_loaded.get_untracked() || ctx.modal_saving.get_untracked() {
-                            return;
-                        }
-                        let k = ctx.kind.get_untracked();
-                        let body = nf.to_canonical_json(&k);
-                        set_pretty(ctx.naming_raw, &body);
-                        ctx.modal_saving.set(true);
-                        spawn_req_res(
-                            "PUT",
-                            crate::api::fmt_pre("/api/v1/naming/", &k),
-                            Some(body),
-                            Box::new(move |res| {
-                                let _ = ctx.modal_saving.try_set(false);
-                                match res {
-                                    Ok(_) => ctx.app.toast("ok", "Media naming saved"),
-                                    Err(e) => toast_api_err(ctx.app, e),
-                                }
-                            }),
-                        );
-                    }),
-                ),
-            ],
+            "Use the text in braces as placeholders. Preview sample paths before saving.",
+            Vec::new(),
         );
-
-        let toggles = sk::el2(
-            "flex wrap",
-            sig_check(
-                if is_movie {
-                    "Rename Movies"
-                } else {
-                    "Rename Episodes"
-                },
-                nf.rename_enabled,
-            ),
-            sig_check("Replace Illegal Characters", nf.replace_illegal),
+        let toggle = sig_check(
+            if is_movie {
+                "Rename movies"
+            } else {
+                "Rename episodes"
+            },
+            nf.rename_enabled,
         );
-
         let mut select_row = vec![ctrl_field(
             "Colon Replacement",
             "",
@@ -852,25 +899,26 @@ pub(super) fn render_naming_tab(ctx: ProfilesCtx) -> AnyView {
             .copied()
             .map(|tok| sk::btn("chip mono", tok, move || append_naming_token(ctx, tok)))
             .collect();
-        let token_bar = sk::el2(
-            "subbox stack",
-            sk::div_s(
-                "field-label",
-                "Click a token to append to the active format input above",
-            ),
-            sk::el("chip-bar", token_chips),
+        let token_bar = variables(
+            Box::new(move || {
+                let label = match ctx.active_naming_field.get() {
+                    "daily_episode" => "Daily Episode Format",
+                    "anime_episode" => "Anime Episode Format",
+                    "series_folder" => "Series Folder Format",
+                    "season_folder" => "Season Folder Format",
+                    "specials_folder" => "Specials Folder Format",
+                    "movie_folder" => "Movie Folder Format",
+                    "standard_movie" => "Standard Movie Format",
+                    _ => "Standard Episode Format",
+                };
+                crate::api::fmt_pre("Add a detail to ", label)
+            }),
+            token_chips,
         );
-
         let preview_panel = sk::dyn_v(move || {
-            let preview = ctx.naming_preview.get();
+            let preview = editor.preview.get();
             if preview.is_null() {
-                return sk::el1(
-                    "subbox",
-                    sk::div_s(
-                        "field-hint",
-                        "Click 'Preview Naming' to render sample target paths from your live format templates.",
-                    ),
-                );
+                return sk::empty();
             }
             let entries: Vec<(&str, &str)> = if is_movie {
                 vec![("Movie Path", s_field(&preview, &["movie_path", "movie"]))]
@@ -902,26 +950,24 @@ pub(super) fn render_naming_tab(ctx: ProfilesCtx) -> AnyView {
                     )
                 })
                 .collect();
-            sk::el("subbox stack", rows)
+            if rows.is_empty() {
+                sk::div_s("field-hint", "Monarr could not generate an example. Check the format fields and preview again.")
+            } else {
+                sk::el("subbox stack", rows)
+            }
         });
-
-        let raw_details = render_raw_json_drawer(
-            ctx,
-            Box::new(move |v| nf.apply_value(v, &ctx.kind.get_untracked())),
-        );
-
-        sk::el(
-            "card",
+        naming_card(
+            editor,
+            head,
+            toggle,
+            format_inputs,
+            token_bar,
             vec![
-                head,
-                toggles,
+                sig_check("Replace unsupported characters", nf.replace_illegal),
                 sk::el("two-col", select_row),
                 custom_colon_box,
-                format_inputs,
-                token_bar,
-                preview_panel,
-                raw_details,
             ],
+            preview_panel,
         )
     })
 }

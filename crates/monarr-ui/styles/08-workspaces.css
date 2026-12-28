@@ -450,3 +450,12 @@
 .size-limits > summary { cursor: pointer; }
 .size-limits[open] > summary { margin-bottom: 12px; }
 .size-limit-table { border: 0; margin: 0; padding: 0; min-width: 0; }
+
+.naming-editor { min-inline-size: 0; margin-inline: 0; }
+.naming-editor .field label { white-space: normal; }
+.naming-options > summary { cursor: pointer; }
+.naming-options[open] > * + * { margin-top: 10px; }
+.naming-examples:empty { display: none; }
+.naming-editor .endpoint-url { overflow-wrap: anywhere; white-space: normal; }
+
+.import-list-fields { border: 0; min-width: 0; margin: 0; padding: 0; }
