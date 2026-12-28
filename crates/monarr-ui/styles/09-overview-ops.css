@@ -343,6 +343,7 @@
   .guardian-page .ops-header-bar .seg-btn { white-space: normal; justify-content: center; padding-inline: .3rem; line-height: 1.25; }
   .guardian-page .ops-header-bar .badge { flex: none; }
 }
+.source-fields { min-width: 0; border: 0; padding: 0; margin: 0; }
 .indexer-page .indexer-list { grid-template-columns: repeat(auto-fill,minmax(min(22rem,100%),1fr)); }
 .indexer-page .card-title { font-size: 1.08rem; overflow-wrap: anywhere; }
 .indexer-page .indexer-list .field-hint { font-size: .88rem; }

@@ -405,18 +405,8 @@ impl IndexerForm {
     }
 
     fn open_custom_source(self) {
-        self.preset_id.set(String::new());
-        self.name.set(String::new());
-        self.url.set(String::new());
-        self.url_redacted.set(false);
-        self.url_redacted_preview.set(String::new());
-        self.kind.set("torznab".to_string());
-        self.privacy.set("private".to_string());
-        self.selected_cats.set(vec![2000, 5000]);
-        self.custom_cats_csv.set(String::new());
-        self.clear_secret_inputs();
-        self.form_error.set(None);
-        self.verify_result.set(None);
+        // Start clean even when returning from a preset with its own rate limits.
+        self.open_add();
         self.step.set(1);
     }
 
@@ -806,7 +796,7 @@ fn submit_indexer(app: AppState, form: IndexerForm, presets: Vec<Value>, verify:
     let privacy = form.privacy.get_untracked().trim().to_ascii_lowercase();
     if name.is_empty() {
         form.form_error
-            .set(Some("Indexer name is required.".to_string()));
+            .set(Some("Enter a name for this search source.".to_string()));
         return;
     }
     let editing_existing = form.editing_id.get_untracked().is_some();
@@ -815,13 +805,13 @@ fn submit_indexer(app: AppState, form: IndexerForm, presets: Vec<Value>, verify:
     if !keep_stored_url {
         if !(url_low.starts_with("http://") || url_low.starts_with("https://")) {
             form.form_error.set(Some(
-                "Base URL must start with http:// or https://.".to_string(),
+                "Enter a full address starting with http:// or https://.".to_string(),
             ));
             return;
         }
         if crate::views::ops::url_has_redaction(&url) {
             form.form_error.set(Some(
-                "Base URL cannot contain [REDACTED]; leave blank to keep the stored URL or enter the full URL.".to_string(),
+                "Enter the full address without [REDACTED], or leave it blank to keep the saved address.".to_string(),
             ));
             return;
         }
@@ -1028,14 +1018,15 @@ fn submit_indexer(app: AppState, form: IndexerForm, presets: Vec<Value>, verify:
                             let base_msg = if ok {
                                 let m = s_field(vr, &["message"]);
                                 if m.is_empty() {
-                                    "Live probe passed.".to_string()
+                                    "Connection succeeded.".to_string()
                                 } else {
                                     m.to_string()
                                 }
                             } else {
                                 let e = s_field(vr, &["error", "message"]);
                                 if e.is_empty() {
-                                    "Live probe failed.".to_string()
+                                    "Couldn’t connect. Check the address and credentials."
+                                        .to_string()
                                 } else {
                                     e.to_string()
                                 }
@@ -1054,10 +1045,9 @@ fn submit_indexer(app: AppState, form: IndexerForm, presets: Vec<Value>, verify:
                             let _ = form.verify_result.try_set(Some((ok, msg.clone())));
                             app.toast(if ok { "ok" } else { "warn" }, msg);
                         } else {
-                            let _ = form
-                                .verify_result
-                                .try_set(Some((true, "Search source saved.".to_string())));
-                            app.toast("ok", "Search source saved");
+                            let msg="The server saved this source but returned no test result. Test the connection again.";
+                            let _ = form.verify_result.try_set(Some((false, msg.into())));
+                            app.toast("warn", msg);
                         }
                     } else {
                         let _ = form.open.try_set(false);
@@ -1546,33 +1536,15 @@ fn render_preset_picker(
     preset_groups: RwSignal<Vec<Value>>,
     existing_indexers: RwSignal<Option<Vec<Value>>>,
 ) -> AnyView {
-    crate::components::dom::el4(
+    d::el2(
         "stack g-10",
-        crate::components::dom::el2(
-            "row",
-            crate::components::dom::span_s("field-label", "Choose a Tracker or Usenet Source"),
-            d::dyn_v_boxed(Box::new(move || {
-                d::span_t(
-                    "badge mono",
-                    crate::api::fmt_suf(&(presets.get().len()), " sources"),
-                )
-            })),
-        ),
-        crate::components::dom::el1(
-            "flex wrap g-8",
-            d::input_sig(
+        d::el2(
+            "two-col",
+            d::field_input_ty(
+                "Search by name or protocol",
                 "search",
-                "f-220",
-                "Search by name, protocol, or adapter...",
+                "Find a source",
                 form.preset_search,
-            ),
-        ),
-        crate::components::dom::el2(
-            "chip-bar",
-            d::chip_btn_dyn(
-                Box::new(move || form.preset_group.get() == "all"),
-                Box::new(move || crate::api::fmt_wrap("All (", &(presets.get().len()), ")")),
-                Box::new(move || form.preset_group.set("all".to_string())),
             ),
             d::dyn_v_boxed(Box::new(move || {
                 let list = presets.get();
@@ -1606,24 +1578,20 @@ fn render_preset_picker(
                     }
                     seen
                 };
-                group_items
-                    .into_iter()
-                    .map(|(gid, glbl)| {
-                        let cnt = list
-                            .iter()
-                            .filter(|p| s_field(p, &["group"]) == gid)
-                            .count();
-                        let g_cmp = gid.clone();
-                        let g_set = gid;
-                        let lbl = crate::api::sbuf!(glbl, " (", cnt, ")");
-                        d::chip_btn_dyn(
-                            Box::new(move || form.preset_group.get() == g_cmp),
-                            Box::new(move || lbl.clone()),
-                            Box::new(move || form.preset_group.set(g_set.clone())),
-                        )
-                    })
-                    .collect::<Vec<AnyView>>()
-                    .into_any()
+                let mut options = vec![(
+                    "all".into(),
+                    crate::api::fmt_wrap("All sources (", &list.len(), ")"),
+                )];
+                for (id, label) in group_items {
+                    let count = list.iter().filter(|p| s_field(p, &["group"]) == id).count();
+                    if count > 0 {
+                        options.push((id, crate::api::sbuf!(label, " (", count, ")")));
+                    }
+                }
+                d::labelled_control(
+                    "Source group",
+                    d::select_sig("", options, form.preset_group),
+                )
             })),
         ),
         crate::components::dom::el1(
@@ -1633,30 +1601,25 @@ fn render_preset_picker(
                 let grp = form.preset_group.get();
                 let sel = form.preset_id.get();
                 let existing = existing_indexers.get().unwrap_or_default();
-                let mut cards: Vec<AnyView> = vec![d::btn_kids(
-                    "provider-card",
-                    "Add custom or manual feed".to_string(),
-                    "Custom or Manual Feed".to_string(),
-                    Box::new(move || form.open_custom_source()),
-                    vec![
-                        crate::components::dom::el1(
-                            "provider-card-head",
-                            crate::components::dom::span_s(
-                                "provider-card-title",
-                                "+ Custom / Manual Feed",
+                let custom = || {
+                    d::btn_kids(
+                        "provider-card",
+                        "Enter a feed URL".to_string(),
+                        String::new(),
+                        Box::new(move || form.open_custom_source()),
+                        vec![
+                            d::span_s("provider-card-title", "Enter a feed URL"),
+                            d::div_s(
+                                "provider-card-desc",
+                                "Torznab, Newznab or torrent RSS / Atom",
                             ),
-                        ),
-                        crate::components::dom::div_s(
-                            "provider-card-desc",
-                            "Connect any Torznab, Newznab, or RSS feed URL manually.",
-                        ),
-                        crate::components::dom::el2(
-                            "provider-card-meta",
-                            crate::components::dom::span_s("badge", "Torznab / Newznab / RSS"),
-                            crate::components::dom::span_s("badge info", "Manual"),
-                        ),
-                    ],
-                )];
+                        ],
+                    )
+                };
+                let mut cards = Vec::new();
+                if q.is_empty() && grp == "all" {
+                    cards.push(custom());
+                }
                 let filtered: Vec<Value> = presets
                     .get()
                     .into_iter()
@@ -1679,11 +1642,16 @@ fn render_preset_picker(
                         .any(|s| s.to_ascii_lowercase().contains(&q))
                     })
                     .collect();
-                if filtered.is_empty() && !q.is_empty() {
-                    cards.push(crate::components::dom::div_s(
-                        "field-hint",
-                        "No presets match that filter. Use Custom / Manual Feed to enter any URL.",
+                if filtered.is_empty() && (!q.is_empty() || grp != "all") {
+                    cards.push(d::el2(
+                        "stack g-6",
+                        d::div_s("field-hint", "No presets match this search."),
+                        d::btn("btn sm", "Show all sources", move || {
+                            form.preset_search.set(String::new());
+                            form.preset_group.set("all".into());
+                        }),
                     ));
+                    cards.push(custom());
                     return cards.into_any();
                 }
                 for p in filtered {
@@ -1797,9 +1765,9 @@ fn render_cred_field_row(
                 let (sealed, hint) = sealed_now();
                 let badge_label = if sealed {
                     if hint.is_empty() {
-                        "Sealed in Vault".to_string()
+                        "Stored".to_string()
                     } else {
-                        crate::api::fmt_wrap("Sealed in Vault (", &(hint), ")")
+                        crate::api::fmt_wrap("Stored (", &(hint), ")")
                     }
                 } else {
                     "Not set".to_string()
@@ -1902,11 +1870,11 @@ fn render_indexer_modal(
             d::div_t(
                 "card-sub",
                 if form.editing_id.get().is_some() {
-                    "Step 2 of 2 · Connect & verify"
+                    "Step 2 of 2 · Enter connection details"
                 } else if form.step.get() == 0 {
-                    "Step 1 of 2 · Choose a tracker or Usenet provider"
+                    "Step 1 of 2 · Choose a source or enter a feed URL"
                 } else {
-                    "Step 2 of 2 · Connect & verify"
+                    "Step 2 of 2 · Enter connection details"
                 }
                 .to_string(),
             ),
@@ -1937,7 +1905,7 @@ fn render_indexer_modal(
                 .unwrap_or_else(|| {
                     let cur = form.name.get();
                     if cur.trim().is_empty() {
-                        "Custom / Manual Feed".to_string()
+                        "Custom feed".to_string()
                     } else {
                         cur
                     }
@@ -1974,79 +1942,138 @@ fn render_indexer_modal(
                     hint.into_any(),
                 ));
             }
-            let right = if !is_edit {
-                d::btn_boxed(
-                    "btn xs shrink-0",
-                    "← Change source".to_string(),
-                    false,
-                    Box::new(move || form.step.set(0)),
-                )
-            } else {
-                d::empty()
-            };
             crate::components::dom::el1(
                 "explainer-banner accent",
                 crate::components::dom::el2(
                     "flex wrap ai-start jc-sb g-8 w-full",
                     d::el("explainer-banner-body f-1 mw-0", left),
-                    right,
+                    d::empty(),
                 ),
             )
         }));
 
-        let creds_section = crate::components::dom::el2(
-            "subbox stack g-8",
-            crate::components::dom::el2(
-                "flex wrap ai-c jc-sb g-6",
-                crate::components::dom::span_s("field-label", "Vault Credentials"),
-                d::badge_icon(
-                    "info",
-                    "Write-only AES-256-GCM Vault".to_string(),
-                    IconKind::Lock,
-                ),
-            ),
-            d::dyn_v_boxed(Box::new(move || {
-                let list = presets.get();
-                let pid = form.preset_id.get();
-                let eid_opt = form.editing_id.get();
-                let is_edit = eid_opt.is_some();
-                let eid = eid_opt.unwrap_or_default();
-                let kind = form.kind.get();
-                let url = form.url.get_untracked();
-                let matched = resolve_preset(&list, &pid, &eid, &kind, &url, is_edit);
-                let fields = cred_fields_for(matched, &kind);
-                if fields.is_empty() {
-                    return crate::components::dom::div_s(
-                        "field-hint",
-                        "No API credentials required for this public feed.",
-                    );
-                }
-                let mut kids = Vec::new();
-                if is_edit {
-                    kids.push(crate::components::dom::div_s(
-                        "field-hint",
-                        "Leave blank to keep existing Vault secret.",
-                    ));
-                }
-                kids.push(d::el(
-                    "two-col",
-                    fields
-                        .into_iter()
-                        .map(|f| render_cred_field_row(f, form, is_edit, secrets))
-                        .collect(),
-                ));
-                d::el("stack g-8", kids)
-            })),
-        );
+        let creds_section = d::dyn_v_boxed(Box::new(move || {
+            let list = presets.get();
+            let pid = form.preset_id.get();
+            let eid_opt = form.editing_id.get();
+            let is_edit = eid_opt.is_some();
+            let eid = eid_opt.unwrap_or_default();
+            let kind = form.kind.get();
+            let url = form.url.get_untracked();
+            let matched = resolve_preset(&list, &pid, &eid, &kind, &url, is_edit);
+            let fields = cred_fields_for(matched, &kind);
+            if fields.is_empty() {
+                return d::div_s(
+                    "field-hint",
+                    if kind == "torrent_rss" {
+                        "Use the full RSS or Atom feed address, including any access token in the URL."
+                    } else {
+                        "This source doesn’t need separate sign-in details."
+                    },
+                );
+            }
 
-        let essential_section = crate::components::dom::el3(
+            let mut kids = vec![d::el2(
+                "flex wrap ai-c jc-sb g-6",
+                d::span_s("field-label", "Sign-in details"),
+                d::badge_icon("info", "Stored in the vault".to_string(), IconKind::Lock),
+            )];
+            if is_edit {
+                kids.push(crate::components::dom::div_s(
+                    "field-hint",
+                    "Leave any saved credential blank to keep it.",
+                ));
+            }
+            kids.push(d::el(
+                "two-col",
+                fields
+                    .into_iter()
+                    .map(|f| render_cred_field_row(f, form, is_edit, secrets))
+                    .collect(),
+            ));
+            d::el("subbox stack g-8", kids)
+        }));
+        let manual =
+            form.preset_id.get_untracked().is_empty() && form.editing_id.get_untracked().is_none();
+        let source_kind = move || {
+            crate::components::dom::el2(
+                "field",
+                d::label_for("idx-adapter-kind", "Source type".to_string()),
+                d::select_ex(
+                    "idx-adapter-kind",
+                    "",
+                    "",
+                    Box::new(move || form.kind.get()),
+                    Box::new(move |raw| {
+                        let next_k = normalize_kind_str(&raw);
+                        form.kind.set(next_k.clone());
+                        let cur_pid = form.preset_id.get_untracked();
+                        if !cur_pid.is_empty() {
+                            let matches_preset = presets.get_untracked().iter().any(|p| {
+                                s_field(p, &["id"]).eq_ignore_ascii_case(&cur_pid)
+                                    && normalize_kind_str(s_field(p, &["kind"])) == next_k
+                            });
+                            if !matches_preset {
+                                form.preset_id.set(String::new());
+                            }
+                        }
+                        if matches!(next_k.as_str(), "btn_json_rpc" | "ptp") {
+                            form.flaresolverr_enabled.set(false);
+                        }
+                    }),
+                    Box::new(move || {
+                        let mut opts: Vec<(String, String)> = ADAPTER_KINDS
+                            .iter()
+                            .map(|&(v, lbl)| (v.to_string(), lbl.to_string()))
+                            .collect();
+                        if form.kind.get() == "cardigann" {
+                            opts.push(("cardigann".to_string(), "Cardigann".to_string()));
+                        }
+                        opts
+                    }),
+                ),
+            )
+        };
+        let privacy = move || {
+            d::field_select(
+                "Privacy",
+                form.privacy,
+                &[
+                    ("private", "Private"),
+                    ("semi-private", "Semi-private"),
+                    ("public", "Public"),
+                ],
+            )
+        };
+        let essential_section = d::el4(
             "subbox stack g-10",
+            if manual {
+                d::el2("two-col", source_kind(), privacy())
+            } else {
+                d::empty()
+            },
             crate::components::dom::el2(
                 "two-col sensitive-text",
                 d::field_input_ty("Name", "text", "e.g. BroadcasTheNet (BTN)", form.name),
                 crate::components::dom::el2(
                     "stack g-4",
-                    d::field_input_ty("Base URL", "url", "https://tracker.example.org", form.url),
+                    d::dyn_v_boxed(Box::new(move || {
+                        if form.kind.get() == "torrent_rss" {
+                            d::field_input_ty(
+                                "Feed URL",
+                                "url",
+                                "https://tracker.example.org/rss",
+                                form.url,
+                            )
+                        } else {
+                            d::field_input_ty(
+                                "Base URL",
+                                "url",
+                                "https://tracker.example.org",
+                                form.url,
+                            )
+                        }
+                    })),
                     d::dyn_v_boxed(Box::new(move || {
                         if form.editing_id.get().is_some() && form.url_redacted.get() {
                             let pv = form.url_redacted_preview.get();
@@ -2067,7 +2094,7 @@ fn render_indexer_modal(
             creds_section,
             d::checkbox_row(
                 "check-row",
-                "Enabled for automated search & RSS",
+                "Use for automatic searches and feed updates",
                 form.enabled,
             ),
         );
@@ -2098,7 +2125,7 @@ fn render_indexer_modal(
                         .collect(),
                 ),
                 d::field_input_ty(
-                    "Custom Category IDs (CSV)",
+                    "Other category IDs, separated by commas",
                     "text",
                     "e.g. 2040, 2045, 5040",
                     form.custom_cats_csv,
@@ -2130,57 +2157,8 @@ fn render_indexer_modal(
                     })),
                     crate::components::dom::el3(
                         "three-col",
-                        crate::components::dom::el2(
-                            "field",
-                            d::label_for("idx-adapter-kind", "Adapter Kind".to_string()),
-                            d::select_ex(
-                                "idx-adapter-kind",
-                                "",
-                                "",
-                                Box::new(move || form.kind.get()),
-                                Box::new(move |raw| {
-                                    let next_k = normalize_kind_str(&raw);
-                                    form.kind.set(next_k.clone());
-                                    let cur_pid = form.preset_id.get_untracked();
-                                    if !cur_pid.is_empty() {
-                                        let matches_preset =
-                                            presets.get_untracked().iter().any(|p| {
-                                                s_field(p, &["id"]).eq_ignore_ascii_case(&cur_pid)
-                                                    && normalize_kind_str(s_field(p, &["kind"]))
-                                                        == next_k
-                                            });
-                                        if !matches_preset {
-                                            form.preset_id.set(String::new());
-                                        }
-                                    }
-                                    if matches!(next_k.as_str(), "btn_json_rpc" | "ptp") {
-                                        form.flaresolverr_enabled.set(false);
-                                    }
-                                }),
-                                Box::new(move || {
-                                    let mut opts: Vec<(String, String)> = ADAPTER_KINDS
-                                        .iter()
-                                        .map(|&(v, lbl)| (v.to_string(), lbl.to_string()))
-                                        .collect();
-                                    if form.kind.get() == "cardigann" {
-                                        opts.push((
-                                            "cardigann".to_string(),
-                                            "Cardigann".to_string(),
-                                        ));
-                                    }
-                                    opts
-                                }),
-                            ),
-                        ),
-                        d::field_select(
-                            "Privacy",
-                            form.privacy,
-                            &[
-                                ("private", "private"),
-                                ("semi-private", "semi-private"),
-                                ("public", "public"),
-                            ],
-                        ),
+                        if manual { d::empty() } else { source_kind() },
+                        if manual { d::empty() } else { privacy() },
                         d::num_field("Priority (1 = highest)", "", "", "", form.priority),
                     ),
                     crate::components::dom::el2(
@@ -2286,9 +2264,9 @@ fn render_indexer_modal(
                     d::status_badge(
                         if ok { "ok" } else { "warn" },
                         if ok {
-                            "Saved & Probe Passed"
+                            "Saved and connected"
                         } else {
-                            "Saved (Probe Failed)"
+                            "Saved · connection unverified"
                         }
                         .to_string(),
                     ),
@@ -2298,14 +2276,24 @@ fn render_indexer_modal(
             None => d::empty(),
         }));
 
-        vec![
-            preset_banner,
-            essential_section,
-            visible_cats,
-            advanced_section,
-            err_banner,
-            verify_banner,
-        ]
+        let reset_result = move || {
+            if form.verify_result.with_untracked(Option::is_some) {
+                form.verify_result.set(None);
+            }
+            if form.form_error.with_untracked(Option::is_some) {
+                form.form_error.set(None);
+            }
+        };
+        vec![view! {
+            <fieldset class="source-fields stack g-10" disabled=move ||form.saving.get()
+                on:input=move |_|reset_result() on:change=move |_|reset_result()>
+                {if manual {d::div_s("field-hint","Use Torznab for torrents, Newznab for Usenet, or RSS / Atom for a feed. Choose the type your provider lists.")}else{preset_banner}}
+                {essential_section}
+                {visible_cats}
+                {advanced_section}
+                {d::div_s("field-hint","Save & Test stores the settings, then contacts this provider to check the connection.")}
+            </fieldset>
+        }.into_any(),err_banner,verify_banner]
     });
 
     let foot = Box::new(move || {
@@ -2567,7 +2555,11 @@ pub fn indexers_workspace() -> AnyView {
         confirm_delete_id: crate::components::dom::sig_opt_str(),
     };
     let form = IndexerForm::new();
-
+    crate::components::modals::ui_kit::effect(Box::new(move || {
+        if !form.open.get() {
+            form.clear_secret_inputs();
+        }
+    }));
     let aux_seq = crate::components::dom::sig_u64(0);
     let prof_seq = crate::components::dom::sig_u64(0);
     let aux_err = d::sig_opt_str();
@@ -2695,7 +2687,9 @@ pub fn indexers_workspace() -> AnyView {
     }));
 
     let toolbar = d::show_if_boxed(
-        Box::new(move || active.get()),
+        Box::new(move || {
+            active.get() && indexers.with(|v| v.as_ref().is_some_and(|list| !list.is_empty()))
+        }),
         Box::new(move || {
             crate::components::dom::el4(
                 "flex wrap",
@@ -2706,11 +2700,11 @@ pub fn indexers_workspace() -> AnyView {
                     Box::new(move || form.open_add()),
                 ),
                 d::btn("btn", "Tracker seeding rules", move || {
-                    app.navigate(Route::Library(crate::state::LibraryTab::Storage))
+                    app.navigate(Route::Ops(crate::state::OpsTab::Guardian))
                 }),
                 d::btn_busy_lbl(
                     "btn",
-                    "Reload indexers",
+                    "Reload sources",
                     "Reloading...",
                     Box::new(move || syncing_arr.get()),
                     Box::new(move || {
@@ -2792,29 +2786,19 @@ pub fn indexers_workspace() -> AnyView {
                     String::new(),
                     false,
                     vec![
-                        crate::components::dom::strong_s("Couldn’t load configured indexers."),
+                        crate::components::dom::strong_s("Couldn’t load your search sources."),
                         d::btn("btn", "Retry", move || app.trigger_refresh()),
                     ],
                 );
             }
-            return crate::components::dom::p_s("workspace-description", "Loading your indexers…");
+            return crate::components::dom::p_s("workspace-description", "Loading search sources…");
         };
         if list.is_empty() {
-            return d::section(
-                "card",
-                vec![
-                    crate::components::dom::h3_s("card-title", "Connect your first indexer"),
-                    crate::components::dom::p_s(
-                        "workspace-description",
-                        "Choose Add Search Source for a preset or a custom Torznab or Newznab feed.",
-                    ),
-                    crate::components::dom::p_s(
-                        "workspace-description",
-                        "Testing a connection contacts the provider and updates its status.",
-                    ),
-                ],
-            );
+            return d::empty_state_actions("Connect a search source",
+                "Choose a tracker or Usenet provider to search for releases. You can also enter your own feed URL.",
+                vec![d::btn("btn primary","Add Search Source",move || form.open_add())]);
         }
+
         // Keep source ordering within each group without sorting large records.
         let mut issues = Vec::new();
         let mut enabled = Vec::new();
@@ -2859,7 +2843,7 @@ pub fn indexers_workspace() -> AnyView {
     let advanced = d::details_box(
         "work-disclosure",
         "",
-        d::text("Advanced settings · Check a release name"),
+        d::text("Check how a release name scores"),
         vec![render_scorer_lab(tv_profiles, movie_profiles)],
     );
     crate::components::dom::el4(
