@@ -45,7 +45,12 @@ fn cmd_match_rank(title: &str, subtitle: &str, group: &str, q: &str) -> Option<u
     }
 }
 
-fn rank_cmd_entries(all: Vec<CmdEntry>, q: &str, limit: usize) -> Vec<CmdEntry> {
+fn rank_cmd_entries(
+    all: Vec<CmdEntry>,
+    q: &str,
+    limit: usize,
+    selected: Option<&CmdAction>,
+) -> Vec<CmdEntry> {
     let mut ranked: Vec<(u8, CmdEntry)> = all
         .into_iter()
         .filter_map(|e| {
@@ -65,7 +70,23 @@ fn rank_cmd_entries(all: Vec<CmdEntry>, q: &str, limit: usize) -> Vec<CmdEntry> 
         })
         .collect();
     crate::api::sort_slice_by_key(&mut ranked, |(r, _)| *r);
+    // A late match can push the highlighted command below the result limit.
+    // Keep it visible only if it's still available for the current search.
+    if let Some(action) = selected.filter(|_| limit > 0 && ranked.len() > limit) {
+        if let Some(pos) = ranked.iter().position(|(_, item)| &item.action == action) {
+            if pos >= limit {
+                ranked.swap(pos, limit - 1);
+            }
+        }
+    }
     ranked.into_iter().map(|(_, e)| e).take(limit).collect()
+}
+
+fn selected_index(entries: &[CmdEntry], selected: Option<&CmdAction>) -> Option<usize> {
+    match selected {
+        Some(action) => entries.iter().position(|item| &item.action == action),
+        None => (!entries.is_empty()).then_some(0),
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -347,7 +368,7 @@ fn search_page(
 pub fn cmd_palette() -> AnyView {
     let app = expect_context::<AppState>();
     let query = RwSignal::new(String::new());
-    let selected = RwSignal::new(0u64);
+    let selected = RwSignal::new(None::<CmdAction>);
     let catalog_cache = RwSignal::new(Vec::<Value>::new());
     let transfer_cache = RwSignal::new(Vec::<Value>::new());
     let livetv_channels = RwSignal::new(Vec::<Value>::new());
@@ -361,11 +382,11 @@ pub fn cmd_palette() -> AnyView {
         }
         let id = seq.get_untracked().wrapping_add(1);
         seq.set(id);
-        selected.set(0);
         for result in [catalog_cache, transfer_cache, livetv_channels] {
             result.set(Vec::new());
         }
         if !open || app.incognito.get() {
+            selected.set(None);
             query.set(String::new());
             return;
         }
@@ -851,6 +872,9 @@ pub fn cmd_palette() -> AnyView {
                 let hash = s_field(tr, &["info_hash", "hash"]);
                 let tracker = s_field(tr, &["tracker_domain", "tracker_host", "category"]);
                 if !hash.is_empty()
+                    && !all.iter().any(
+                        |entry| matches!(&entry.action, CmdAction::TransferInspect(h) if h == hash),
+                    )
                     && (name.to_ascii_lowercase().contains(&q)
                         || hash.to_ascii_lowercase().contains(&q)
                         || tracker.to_ascii_lowercase().contains(&q))
@@ -899,7 +923,9 @@ pub fn cmd_palette() -> AnyView {
             }
         }
 
-        let mut out = rank_cmd_entries(all, &q, 14);
+        // Arrow presses move within the current list. Only a change to the
+        // search or its sources should rebuild the ranking.
+        let mut out = selected.with_untracked(|s| rank_cmd_entries(all, &q, 14, s.as_ref()));
         let raw_q = query.get().trim().to_string();
         if is_admin && !raw_q.is_empty() && !app.incognito.get() {
             out.push(CmdEntry {
@@ -911,7 +937,9 @@ pub fn cmd_palette() -> AnyView {
         }
         out
     });
-    let entries = move || results.get();
+    let active = Memo::new(move |_| {
+        results.with(|list| selected.with(|s| selected_index(list, s.as_ref())))
+    });
 
     let run_action = move |act: CmdAction| {
         app.cmd_open.set(false);
@@ -1000,37 +1028,40 @@ pub fn cmd_palette() -> AnyView {
                                     aria-expanded="true"
                                     aria-controls="command-list"
                                     aria-label="Search commands" aria-autocomplete="list" autocomplete="off"
-                                    aria-activedescendant=move || (!entries().is_empty()).then(|| crate::api::fmt_pre("command-", &selected.get()))
+                                    aria-activedescendant=move || active.get().map(|index| crate::api::fmt_pre("command-", &index))
                                     placeholder="Find a page, task or title"
                                     prop:value=move || query.get()
                                     on:input=move |ev| {
                                         query.set(event_target_value(&ev));
-                                        selected.set(0);
+                                        selected.set(None);
                                     }
                                     on:keydown=move |ev| {
                                         if ev.is_composing(){return;}
-                                        let list = entries();
                                         match ev.key().as_str() {
                                             "Escape" => {
                                                 app.cmd_open.set(false);
                                             }
-                                            "ArrowDown" => {
+                                            "ArrowDown" | "ArrowUp" => {
                                                 ev.prevent_default();
-                                                if !list.is_empty() {
-                                                    selected.update(|i| *i = (*i + 1) % (list.len() as u64));
-                                                }
-                                            }
-                                            "ArrowUp" => {
-                                                ev.prevent_default();
-                                                if !list.is_empty() {
-                                                    selected.update(|i| *i = if *i == 0 { (list.len() - 1) as u64 } else { *i - 1 });
-                                                }
+                                                let current = active.get_untracked();
+                                                let next = results.with_untracked(|list| {
+                                                    let last = list.len().checked_sub(1)?;
+                                                    let index = if ev.key() == "ArrowUp" {
+                                                        current.unwrap_or(0).checked_sub(1).unwrap_or(last)
+                                                    } else {
+                                                        current.map_or(0, |i| (i + 1) % list.len())
+                                                    };
+                                                    list.get(index).map(|item| item.action.clone())
+                                                });
+                                                selected.set(next);
                                             }
                                             "Enter" => {
                                                 ev.prevent_default();
-                                                let idx = selected.get_untracked() as usize;
-                                                if let Some(item) = list.get(idx) {
-                                                    run_action(item.action.clone());
+                                                let action = active.get_untracked().and_then(|index| {
+                                                    results.with_untracked(|list| list.get(index).map(|item| item.action.clone()))
+                                                });
+                                                if let Some(action) = action {
+                                                    run_action(action);
                                                 }
                                             }
                                             _ => {}
@@ -1039,24 +1070,29 @@ pub fn cmd_palette() -> AnyView {
                                 />
                                 <button class="btn sm ghost" type="button" aria-label="Close search" on:click=move |_|app.cmd_open.set(false)>"Close"</button>
                             </div>
+                            {dom::show_if(
+                                move || active.get().is_none() && selected.with(Option::is_some) && !results.with(Vec::is_empty),
+                                || view! { <p class="field-hint" role="status">"That result is unavailable. Use the arrow keys to choose another."</p> }.into_any(),
+                            )}
                             <div id="command-list" role="listbox" aria-label="Search results" class="modal-body cmd-palette-body">
                                 {move || {
-                                    let list = entries();
-                                    let sel = selected.get() as usize;
+                                    let list = results.get();
+                                    let sel = active.get();
                                     if list.is_empty() {
                                         return view! { <div class="empty-state">"No matches. Try another word."</div> }.into_any();
                                     }
                                     list.into_iter()
                                         .enumerate()
                                         .map(|(idx, item)| {
-                                            let cls = if idx == sel { "cmd-item selected" } else { "cmd-item" };
+                                            let highlighted = Some(idx) == sel;
+                                            let cls = if highlighted { "cmd-item selected" } else { "cmd-item" };
                                             let is_sensitive = matches!(item.group, "Library" | "Transfer" | "Live TV" | "Find & Add");
                                             let title_cls = if is_sensitive { "sensitive-text fw-600 fs-135" } else { "fw-600 fs-135" };
                                             let sub_cls = if is_sensitive { "field-hint sensitive-text" } else { "field-hint" };
                                                     let badge=if matches!(item.group,"Library"|"Transfer"|"Live TV"){dom::span_s("badge",item.group)}else{dom::empty()};
                                             let act = item.action.clone();
                                             view! {
-                                                <button id=crate::api::fmt_pre("command-", &idx) role="option" aria-selected=(idx == sel).to_string() tabindex="-1" class=cls type="button" on:click=move |_| run_action(act.clone())>
+                                                <button id=crate::api::fmt_pre("command-", &idx) role="option" aria-selected=highlighted.to_string() tabindex="-1" class=cls type="button" on:click=move |_| run_action(act.clone())>
                                                     <div class="mw-0 ta-l">
                                                         <div class=title_cls>{item.title}</div>
                                                         <div class=sub_cls>{item.subtitle}</div>
@@ -1168,7 +1204,7 @@ mod tests {
                 "AES-256-GCM Credentials & Passkey Extractor",
             ),
         ];
-        let ranked = rank_cmd_entries(entries, "vault", 23);
+        let ranked = rank_cmd_entries(entries, "vault", 23, None);
         assert_eq!(ranked.len(), 2);
         assert_eq!(ranked[0].title, "Manage · Secrets Vault");
         assert_eq!(
@@ -1206,11 +1242,31 @@ mod tests {
             .collect();
         all.push(entry("Workspace", "Manage · Secrets Vault", "AES"));
         all.push(entry("Workspace", "Manage · Vault", "Exact segment"));
-        let ranked = rank_cmd_entries(all, "vault", 23);
+        let ranked = rank_cmd_entries(all, "vault", 23, None);
         assert_eq!(ranked.len(), 23);
         assert_eq!(ranked[0].title, "Manage · Vault");
         assert_eq!(ranked[1].title, "Manage · Secrets Vault");
         assert_eq!(ranked[2].title, "Item 0");
+    }
+
+    #[test]
+    fn late_matches_preserve_the_chosen_command_without_selecting_a_replacement() {
+        let choice = CmdAction::Tool(crate::shell::tools::TOOLS[0]);
+        let mut tool = entry("Tool", "Watchlist and requests", "");
+        tool.action = choice.clone();
+        let mut titles = vec![
+            entry("Library", "Watchlist", ""),
+            entry("Transfer", "Watchlist", ""),
+        ];
+        let mut all = titles.clone();
+        all.push(tool);
+        let results = rank_cmd_entries(all, "watchlist", 2, Some(&choice));
+        assert_eq!(results.len(), 2);
+        assert_eq!(selected_index(&results, Some(&choice)), Some(1));
+        assert_eq!(selected_index(&results, None), Some(0));
+        titles.truncate(1);
+        assert_eq!(selected_index(&titles, Some(&choice)), None);
+        assert_eq!(selected_index(&[], None), None);
     }
 
     #[test]

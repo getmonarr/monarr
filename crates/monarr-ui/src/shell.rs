@@ -667,9 +667,10 @@ pub fn admin_shell(children: AnyView) -> AnyView {
                     <button
                         class="cmd-trigger"
                         type="button"
-                        aria-label=move || if app.incognito.get() { "Browse pages" } else { "Search or jump to…" }
+                        aria-label=move || if app.incognito.get() { "Find a page in Private mode" } else { "Find a page, task or title" }
+                        aria-haspopup="dialog"
                         on:click=move |_| app.cmd_open.set(true)
-                        title="Find a page, action or title (Ctrl+K or ⌘K)"
+                        title=move || if app.incognito.get() { "Find a page (Ctrl+K or ⌘K)" } else { "Find a page, task or title (Ctrl+K or ⌘K)" }
                     >
                         {dom::icon(IconKind::Search, 18)}
                         <span class="tool-word">"Find"</span>
