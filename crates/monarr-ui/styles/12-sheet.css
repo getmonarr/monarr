@@ -424,11 +424,7 @@
 
 /* Discover. Nothing here is yours yet, so nothing shouts. */
 .request-search.card { align-items: stretch; padding: 0; border: 0; background: none; box-shadow: none; text-align: start; }
-.request-search .workspace-heading, .request-search .workspace-heading:has(> .btn) { grid-template-columns: minmax(0, 1fr) auto; justify-items: start; }
-.request-search .workspace-heading:has(> .btn) > :first-child { grid-column: 1; justify-self: start; }
-.request-search .workspace-heading > .btn { grid-column: 2; }
 .request-search .portal-search-bar { justify-content: flex-start; margin-inline: 0; }
-@media (max-width: 768px) { .request-search .workspace-heading:has(> .btn) { grid-template-columns: minmax(0, 1fr); } .request-search .workspace-heading > .btn { grid-column: 1; justify-self: start; } }
 .request-discovery .poster-card { border: 0; border-radius: 0; background: none; box-shadow: none; }
 .request-discovery .poster-card .poster-meta { padding: 8px 0; background: none; }
 .request-discovery .poster-card .poster-title { margin: 0; font-weight: 600; }

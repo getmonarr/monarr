@@ -371,9 +371,9 @@ pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
         vec![dom::btn_dyn(
             move || {
                 if ep.show_wizard.get() {
-                    "btn sm primary"
-                } else {
                     "btn sm"
+                } else {
+                    "btn sm primary"
                 }
             },
             move || false,
