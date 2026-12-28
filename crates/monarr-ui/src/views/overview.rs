@@ -46,11 +46,11 @@ pub(crate) fn transfer_title(name: &str) -> String {
 /// Deep links should open the selected tool, even after a long Overview agenda.
 pub(crate) fn open_workspace(app: AppState, target: Route) {
     let win = crate::api::window();
+    app.navigate(target);
     if let Some(root) = win.document().and_then(|doc| doc.get_element_by_id("app")) {
         root.set_scroll_top(0);
     }
     win.scroll_to_with_x_and_y(0., 0.);
-    app.navigate(target);
 }
 
 pub(crate) fn count(n: u64) -> String {
@@ -122,6 +122,29 @@ fn load(path: &'static str, done: Box<dyn FnOnce(Option<Value>)>) {
 #[inline(never)]
 pub fn overview_view() -> AnyView {
     let app = expect_context::<AppState>();
+    let top = app.home_top.get_untracked();
+    if top > 0.0 {
+        // Allow the asynchronous cards to settle. A user scroll takes
+        // precedence over a delayed restore.
+        let last = RwSignal::new(crate::api::window().scroll_y().unwrap_or_default());
+        for ms in [0, 150, 500] {
+            set_timeout(
+                move || {
+                    let Some(previous) = last.try_get_untracked() else {
+                        return;
+                    };
+                    let win = crate::api::window();
+                    if app.route.get_untracked() == Route::Overview
+                        && (win.scroll_y().unwrap_or_default() - previous).abs() < 2.0
+                    {
+                        win.scroll_to_with_x_and_y(0., top);
+                        last.set(win.scroll_y().unwrap_or_default());
+                    }
+                },
+                std::time::Duration::from_millis(ms),
+            );
+        }
+    }
     let transition_status = sig_null();
     let tx_seq = RwSignal::new(0u64);
     let tx_banner_dismissed =
@@ -388,7 +411,19 @@ pub fn overview_view() -> AnyView {
         if let Some(swarm) = reports.get().swarm.filter(|s| s.urgent_count > 0) {
             list.push(attention::swarm_card(app, swarm));
         }
-        let (unread, rows, blocked) = listed.get();
+        let (unread, mut rows, blocked) = listed.get();
+        let offline = queue.offline.get();
+        let blocked = crate::shell::nav::ungrouped(blocked.max(0) as usize, &offline) as i64;
+        rows.retain(|row| !offline.iter().any(|client| client.owns(row)));
+        rows.sort_by_key(|row| {
+            (
+                s_field(row, &["state"]) != "Error",
+                !b_field(row, &["missing_files"]),
+            )
+        });
+        for client in offline {
+            list.push(attention::offline_card(app, client));
+        }
         if unread {
             let time = queue.checked.get_untracked();
             list.push(el(

@@ -598,8 +598,24 @@ pub struct TransferRemoveTarget {
     pub tracker: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PeerRequest {
+    Sending,
+    Sent,
+    Unconfirmed,
+}
+
+// In-memory navigation state only. Never persist a private search, selection
+// or inspection target to local storage or carry it to a different account.
+#[derive(Clone, Debug)]
+pub(crate) struct TransferView {
+    pub filters: [String; 7],
+    pub top: f64,
+}
+
 #[derive(Clone, Debug)]
 pub enum TransferFocus {
+    Client { backend: String, instance: String },
     Inspect { hash: String, tab: &'static str },
     Attention,
 }
@@ -745,6 +761,9 @@ pub struct AppState {
     pub delete_target: RwSignal<Option<DeleteTarget>>,
     pub transfer_remove_target: RwSignal<Option<TransferRemoveTarget>>,
     pub transfer_focus: RwSignal<Option<TransferFocus>>,
+    pub(crate) transfer_view: RwSignal<Option<TransferView>>,
+    pub(crate) peer_requests: RwSignal<std::collections::BTreeMap<String, PeerRequest>>,
+    pub(crate) home_top: RwSignal<f64>,
     pub request_filter: RwSignal<String>,
     pub transfer_add_open: RwSignal<bool>,
     pub torrent_create_open: RwSignal<bool>,
@@ -836,6 +855,9 @@ impl AppState {
             delete_target: RwSignal::new(None),
             transfer_remove_target: RwSignal::new(None),
             transfer_focus: RwSignal::new(None),
+            transfer_view: RwSignal::new(None),
+            peer_requests: RwSignal::new(Default::default()),
+            home_top: RwSignal::new(0.0),
             request_filter: RwSignal::new(String::new()),
             transfer_add_open: RwSignal::new(false),
             torrent_create_open: RwSignal::new(false),
@@ -867,6 +889,17 @@ impl AppState {
         }
     }
 
+    pub(crate) fn remember_home(&self) {
+        if self.route.get_untracked() == Route::Overview {
+            self.home_top
+                .set(crate::api::window().scroll_y().unwrap_or_default().max(0.0));
+        }
+    }
+
+    pub(crate) fn current_session(&self) -> bool {
+        self.session_generation.try_get_untracked() == Some(self.view_generation)
+    }
+
     pub fn navigate(&self, target: Route) {
         let cur = self.route.get_untracked();
         if cur == target {
@@ -876,6 +909,7 @@ impl AppState {
             self.display_popover_open.set(false);
             return;
         }
+        self.remember_home();
         if cur != Route::Globe {
             self.prev_non_globe_route.set(cur);
         }
@@ -897,6 +931,10 @@ impl AppState {
 
     pub fn end_session_notifications(&self) {
         self.request_filter.set(String::new());
+        self.peer_requests.set(Default::default());
+        self.transfer_view.set(None);
+        self.transfer_focus.set(None);
+        self.home_top.set(0.0);
         self.session_generation.update(|n| *n = n.wrapping_add(1));
         self.module_epoch.update(|n| *n += 1);
         self.module_change.set(None);

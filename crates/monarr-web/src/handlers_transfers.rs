@@ -731,17 +731,32 @@ pub(crate) async fn api_transfers_list(
         let mut attention = Vec::new();
         let mut arriving = Vec::new();
         let mut blocked = 0;
+        // Count the visible rows before capping the Home previews. Client
+        // health comes from the existing status probe, never inferred from
+        // the number of stalled transfers.
+        let mut clients = std::collections::BTreeMap::new();
         for t in matched {
             if p.attention {
                 let stalled = t
                     .client_state
                     .as_deref()
                     .is_some_and(|v| v.eq_ignore_ascii_case("stalledDL"));
-                if t.state == TransferState::Error || stalled {
+                let fault = t.state == TransferState::Error || stalled;
+                if p.frames && !t.instance_id.trim().is_empty() {
+                    let counts = clients
+                        .entry((t.backend.to_string(), t.instance_id.as_str()))
+                        .or_insert((0usize, 0usize));
+                    counts.0 += 1;
+                    counts.1 += usize::from(fault);
+                }
+                if fault {
                     blocked += 1;
                     if attention.len() < 3 {
                         let mut row = attention_row(t, stalled);
                         if p.frames {
+                            if !t.instance_id.trim().is_empty() {
+                                row["instance_id"] = json!(t.instance_id);
+                            }
                             row["progress"] = json!(t.progress);
                             if t.is_private {
                                 row["is_private"] = json!(true);
@@ -779,6 +794,10 @@ pub(crate) async fn api_transfers_list(
             summary["attention"] = json!(attention);
             summary["blocked"] = json!(blocked);
             if p.frames {
+                summary["client_counts"] =
+                    json!(clients.into_iter().map(|((backend,id),(total,blocked))|
+                    json!({"backend":backend,"instance_id":id,"total":total,"blocked":blocked})
+                ).collect::<Vec<_>>());
                 add_frames(&st, &mut summary, arriving).await;
             }
         }

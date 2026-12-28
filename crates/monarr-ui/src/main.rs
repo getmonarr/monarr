@@ -96,6 +96,7 @@ fn App() -> impl IntoView {
     // Browser back / forward (popstate)
     {
         let on_pop = Closure::<dyn FnMut()>::new(move || {
+            app.remember_home();
             app.route.set(resolve_route_and_canonicalize());
         });
         let _ =

@@ -2171,6 +2171,7 @@ async fn home_frames_add_titles_progress_and_the_soonest_arrivals() {
     *tc.library.write().await = vec![show, film];
     let mut stuck = make_transfer("stuck", "Glass.Harbor.S01E04.WEB", None, &[], "error", None);
     stuck.progress = 0.62;
+    stuck.instance_id = "archive".into();
     let mut transfers = vec![
         stuck,
         make_transfer("done", "Done", None, &[], "seeding", None),
@@ -2220,11 +2221,16 @@ async fn home_frames_add_titles_progress_and_the_soonest_arrivals() {
         body["attention"],
         json!([{
             "info_hash": "stuck", "name": "Glass.Harbor.S01E04.WEB", "state": "Error",
-            "backend": "qbittorrent", "progress": 0.62, "is_private": true,
+            "backend": "qbittorrent", "progress": 0.62, "is_private": true, "instance_id":"archive",
             "title": "Glass Harbor", "item_id": "stuck", "item_kind": "tv",
             "part": "S01E04", "poster_url": signed,
         }])
     );
+    assert!(body["client_counts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|c| c["instance_id"] == "archive" && c["total"] == 1 && c["blocked"] == 1));
     let arriving = body["arriving"].as_array().unwrap();
     let order: Vec<_> = arriving.iter().map(|t| t["info_hash"].as_str()).collect();
     assert_eq!(

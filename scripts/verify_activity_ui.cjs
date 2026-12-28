@@ -205,6 +205,9 @@ runWithBrowserSession(async ({ page, base, errors }) => {
   page.on('console', msg => {
     if (/Content Security Policy/i.test(msg.text())) cspErrors.push(msg.text());
   });
+  await alert.getByRole('button', {name: 'Request peers'}).waitFor();
+  assert.equal(await alert.getByRole('button', { name: 'Remove', exact: true }).count(), 0);
+  await alert.getByText('More actions', {exact:true}).click();
   for (const label of ['Request peers', 'Find release', 'Remove', 'View trackers']) {
     const b = alert.getByRole('button', { name: label, exact: true });
     await b.waitFor();

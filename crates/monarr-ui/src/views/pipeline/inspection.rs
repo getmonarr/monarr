@@ -3,18 +3,14 @@
 use super::*;
 use std::collections::BTreeMap;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Request {
-    Sending,
-    Sent,
-    Unconfirmed,
-}
+pub(crate) use crate::state::PeerRequest as Request;
 
 #[derive(Clone, Copy)]
 pub(crate) struct PeerRequests {
     // Home banners rebuild as unrelated widgets finish loading. Keep the request
     // attached to the transfer across refreshes and changes in queue order.
     by_hash: RwSignal<BTreeMap<String, Request>>,
+    app: AppState,
     pub writable: Memo<bool>,
     pub refresh: RwSignal<()>,
 }
@@ -31,12 +27,14 @@ impl PeerRequests {
                     && !readiness
                         .is_some_and(|r| r.with(|v| b_field(v, &["lock_runtime_mutations"])))
             }),
-            by_hash: RwSignal::new(BTreeMap::new()),
+            by_hash: app.peer_requests,
+            app,
             refresh: RwSignal::new(()),
         }
     }
 
     pub fn status(self, hash: String) -> Memo<Option<Request>> {
+        let hash = hash.to_ascii_lowercase();
         Memo::new(move |_| self.by_hash.with(|m| m.get(&hash).copied()))
     }
 
@@ -44,25 +42,26 @@ impl PeerRequests {
         self.by_hash.update(|m| {
             m.retain(|hash, request| {
                 *request == Request::Sending
-                    || rows.iter().any(|row| {
-                        s_field(row, &["info_hash"]) == hash
-                            && s_field(row, &["state"]) == "Stalled"
+                    // The Home response is capped. Omission is not proof of recovery.
+                    || !rows.iter().any(|row| {
+                        s_field(row, &["info_hash"]).eq_ignore_ascii_case(hash)
+                            && s_field(row, &["state"]) != "Stalled"
                     })
             });
         });
     }
 
     pub fn send(self, hash: &str) {
-        if !self.writable.get_untracked() || !valid_hash(hash) {
+        if !self.app.current_session() || !self.writable.get_untracked() || !valid_hash(hash) {
             return;
         }
+        let hash = hash.to_ascii_lowercase();
         if self
             .by_hash
-            .with_untracked(|m| matches!(m.get(hash), Some(Request::Sending | Request::Sent)))
+            .with_untracked(|m| matches!(m.get(&hash), Some(Request::Sending | Request::Sent)))
         {
             return;
         }
-        let hash = hash.to_string();
         self.by_hash.update(|m| {
             m.insert(hash.clone(), Request::Sending);
         });
@@ -71,6 +70,9 @@ impl PeerRequests {
             transfer_ep(&hash, "/reannounce"),
             Some(json!({})),
             Box::new(move |result| {
+                if !self.app.current_session() {
+                    return;
+                }
                 let confirmed = result.is_ok_and(|v| {
                     b_field(&v, &["ok"]) && s_field(&v, &["info_hash"]).eq_ignore_ascii_case(&hash)
                 });
@@ -79,7 +81,23 @@ impl PeerRequests {
                 } else {
                     Request::Unconfirmed
                 };
-                let _ = self.by_hash.try_update(|m| m.insert(hash, state));
+                let _ = self.by_hash.try_update(|m| m.insert(hash.clone(), state));
+                // Permit a fresh, explicit request after a cooldown. Elapsed
+                // time never sends a request or treats it as successful.
+                if state == Request::Sent {
+                    set_timeout(
+                        move || {
+                            if self.app.current_session() {
+                                let _ = self.by_hash.try_update(|m| {
+                                    if m.get(&hash) == Some(&Request::Sent) {
+                                        m.remove(&hash);
+                                    }
+                                });
+                            }
+                        },
+                        std::time::Duration::from_secs(300),
+                    );
+                }
                 // Let the four-second queue cache expire. Only a new snapshot
                 // can tell us whether the download has actually resumed.
                 set_timeout(

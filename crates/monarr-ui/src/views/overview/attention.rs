@@ -126,6 +126,60 @@ fn guidance(row: &Value) -> Guidance {
     }
 }
 
+pub(super) fn offline_card(app: AppState, client: crate::shell::nav::OfflineClient) -> AnyView {
+    let kind = if client.backend == "transmission" {
+        "Transmission"
+    } else {
+        "qBittorrent"
+    };
+    let label = if app.incognito.get() || client.id.eq_ignore_ascii_case(kind) {
+        format!("{kind} is offline")
+    } else {
+        format!("{kind} · {} is offline", client.id)
+    };
+    let n = client.total;
+    let note = match n {
+        0 => "No current list. Check the connection before acting.".into(),
+        1 => "One transfer was last seen here. Its status may have changed.".into(),
+        _ => format!("{n} transfers were last seen here. Their status may have changed."),
+    };
+    let button = if n > 1 {
+        format!("View all {n}")
+    } else {
+        "View queue".into()
+    };
+    alert_row(
+        false,
+        vec![strong_t(label), div_t("field-hint", note)],
+        btn_aria(
+            "btn sm",
+            button.clone(),
+            button,
+            String::new(),
+            false,
+            move || {
+                app.transfer_focus.set(Some(TransferFocus::Client {
+                    backend: client.backend.clone(),
+                    instance: client.id.clone(),
+                }));
+                open_workspace(app, Route::Pipeline(PipelineTab::Transfers));
+            },
+        ),
+    )
+}
+
+fn alternatives(buttons: Vec<AnyView>) -> AnyView {
+    if buttons.is_empty() {
+        return empty();
+    }
+    details_box(
+        "",
+        "btn sm",
+        text("More actions"),
+        vec![el("flex wrap g-6 mt-10", buttons)],
+    )
+}
+
 pub(super) fn card(
     app: AppState,
     row: &Value,
@@ -138,27 +192,47 @@ pub(super) fn card(
     let error = state == "Error";
     let blocklisted = b_field(row, &["blocklisted"]);
     let guide = guidance(row);
-    let name = s_field(row, &["name"]);
+    let masked = app.incognito.get();
+    let name = if masked { "" } else { s_field(row, &["name"]) };
     let (picture, title, state) = match poster {
+        _ if masked => (None, "Hidden transfer".to_string(), state.into()),
         Some(fault) => (Some(fault.poster), fault.title, fault.state),
         None => (None, transfer_title(name), state.into()),
     };
-    let can_search = app.auth.with(|auth| auth.is_admin);
+    let can_search = !masked && app.auth.with(|auth| auth.is_admin);
     let search_target = can_search
         .then(|| search_target_from_attention(row, &title))
         .flatten();
-    let remove_target = can_request
+    let remove_target = (can_request && !masked)
         .then(|| remove_target_from_attention(row, &title))
         .flatten();
-    let (hint, actions) = if can_request && guide.ask_tracker && valid_hash(&hash) {
+    let (hint, actions) = if masked {
+        (
+            div_t(
+                "field-hint",
+                "Turn off Incognito to inspect this transfer.".into(),
+            ),
+            empty(),
+        )
+    } else if s_field(row, &["backend"]) == "monarr_swarm" && can_search {
+        (
+            div_t(
+                "field-hint",
+                "Check private transfer status and available file repairs.".into(),
+            ),
+            btn("btn sm", "Open Mycelium", move || {
+                open_workspace(app, Route::Pipeline(PipelineTab::Swarm))
+            }),
+        )
+    } else if can_request && guide.ask_tracker && valid_hash(&hash) {
         peer_actions(app, requests, hash, guide, search_target, remove_target)
     } else {
         let mut buttons = Vec::new();
-        buttons.push(if hash.is_empty() {
+        let primary = if hash.is_empty() {
             btn("btn sm", "View queue", move || open_queue(app))
         } else {
             inspect(app, &hash, guide.label, guide.tab)
-        });
+        };
         if let Some(target) = search_target {
             buttons.push(titled_btn(
                 "btn sm",
@@ -175,7 +249,10 @@ pub(super) fn card(
                 move || app.transfer_remove_target.set(Some(target.clone())),
             ));
         }
-        (div_t("field-hint", guide.hint.into()), buttons.into_any())
+        (
+            div_t("field-hint", guide.hint.into()),
+            vec![primary, alternatives(buttons)].into_any(),
+        )
     };
     let release = if name.is_empty() || title == name {
         strong_cls("sensitive-text", title)
@@ -336,6 +413,12 @@ fn peer_actions(
         String::new(),
         false,
         vec![dyn_v(move || {
+            if request.get().is_none() {
+                return text_s(format!(
+                    "{} Request peers asks the tracker for more connections.",
+                    guide.hint
+                ));
+            }
             text(match request.get() {
                 Some(Request::Sending) => "Contacting the tracker…",
                 Some(Request::Sent) => {
@@ -376,12 +459,11 @@ fn peer_actions(
             })
         };
         let mut buttons = Vec::new();
+        let mut more = Vec::new();
         match request.get() {
             None => {
                 buttons.push(send("btn sm primary", "Request peers"));
-                buttons.extend(find_btn("btn sm"));
-                buttons.extend(remove_btn("btn sm"));
-                buttons.push(details());
+                more.push(details());
             }
             Some(Request::Sending) => {
                 buttons.push(btn_dis("btn sm", "Requesting…".into(), true, || {}));
@@ -389,25 +471,17 @@ fn peer_actions(
             }
             Some(Request::Sent) => {
                 buttons.push(inspect(app, &hash, "View peers", "peers"));
-                buttons.push(trackers());
-                let mut alternatives = Vec::new();
-                alternatives.extend(find_btn("btn sm"));
-                alternatives.extend(remove_btn("btn sm"));
-                if !alternatives.is_empty() {
-                    buttons.push(details_box(
-                        "",
-                        "btn sm",
-                        text("More actions"),
-                        vec![el("flex wrap g-6 mt-10", alternatives)],
-                    ));
-                }
+                more.push(trackers());
             }
             Some(Request::Unconfirmed) => {
-                buttons.push(send("btn sm", "Retry request"));
-                buttons.extend(find_btn("btn sm"));
-                buttons.extend(remove_btn("btn sm"));
                 buttons.push(trackers());
+                more.push(send("btn sm", "Retry request"));
             }
+        }
+        if request.get() != Some(Request::Sending) {
+            more.extend(find_btn("btn sm"));
+            more.extend(remove_btn("btn sm"));
+            buttons.push(alternatives(more));
         }
         buttons.into_any()
     });

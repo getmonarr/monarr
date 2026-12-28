@@ -2484,6 +2484,27 @@ fn transfers_workspace(app: AppState) -> AnyView {
     let filters = filters::Filters::new();
     let instance_filter = hk::sig_str("all");
     let backend_filter = hk::sig_str("all");
+    let remembered =
+        if app.transfer_focus.with_untracked(Option::is_none) && !app.incognito.get_untracked() {
+            app.transfer_view.get_untracked()
+        } else {
+            None
+        };
+    let controls = [
+        search_raw,
+        filters.state,
+        filters.category,
+        filters.tag,
+        filters.tracker,
+        backend_filter,
+        instance_filter,
+    ];
+    if let Some(saved) = &remembered {
+        for (field, value) in controls.iter().zip(&saved.filters) {
+            field.set(value.clone());
+        }
+        search_debounced.set(search_raw.get_untracked());
+    }
     let qbit_categories = hk::sig_vals();
     let batch_cat_in = hk::sig_str("");
     let batch_tag_in = hk::sig_str("");
@@ -2521,7 +2542,15 @@ fn transfers_workspace(app: AppState) -> AnyView {
     });
     on_cleanup(move || resize.remove());
     let layout = columns::Layout::new(cards, app.density.get_untracked() == "compact");
-    let scroll_top = RwSignal::new(0.0f64);
+    let scroll_top = RwSignal::new(remembered.map_or(0.0, |v| v.top));
+    on_cleanup(move || {
+        if app.current_session() && !app.incognito.get_untracked() {
+            app.transfer_view.set(Some(crate::state::TransferView {
+                filters: controls.map(|signal| signal.get_untracked()),
+                top: scroll_top.get_untracked(),
+            }));
+        }
+    });
     let selection = crate::components::dom::sig_set_str();
     let focused_key = crate::components::dom::sig_opt_str();
     let batch_busy = hk::sig_bool(false);
@@ -2553,6 +2582,7 @@ fn transfers_workspace(app: AppState) -> AnyView {
         let _tick = app.refresh_tick.get();
         let enabled = active.get();
         if enabled != previous.get_untracked() {
+            let first = previous.get_untracked() == (false, false, false);
             previous.set(enabled);
             route_seq.update(|n| *n = n.wrapping_add(1));
             feed.request.update(|r| *r = (r.0.wrapping_add(1), false));
@@ -2563,7 +2593,9 @@ fn transfers_workspace(app: AppState) -> AnyView {
             selection.set(BTreeSet::new());
             inspected_hash.set(None);
             focused_key.set(None);
-            instance_filter.set("all".into());
+            if !first {
+                instance_filter.set("all".into());
+            }
             qbit_categories.set(Vec::new());
         }
         if enabled == (false, false, false) {
@@ -2736,7 +2768,7 @@ fn transfers_workspace(app: AppState) -> AnyView {
                     if !chosen.matches(t) {
                         return false;
                     }
-                    if inf != "all" && !t.instance_id.is_empty() && t.instance_id != inf {
+                    if inf != "all" && !t.instance_id.eq_ignore_ascii_case(&inf) {
                         return false;
                     }
                     if bf != "all" && !t.backend.to_ascii_lowercase().contains(&bf) {
@@ -2793,6 +2825,12 @@ fn transfers_workspace(app: AppState) -> AnyView {
         app.transfer_focus.set(None);
         match target {
             TransferFocus::Inspect { hash, tab } => inspector.open(hash, tab),
+            TransferFocus::Client { backend, instance } => {
+                filters.clear();
+                backend_filter.set(backend);
+                instance_filter.set(instance);
+                arrange.set(boards::LIST.into());
+            }
             TransferFocus::Attention => {
                 filters.state.set("attention".into());
                 arrange.set(boards::LIST.into());
@@ -2830,6 +2868,20 @@ fn transfers_workspace(app: AppState) -> AnyView {
                 .flatten()
         })
     };
+    let restore = RwSignal::new(scroll_top.get_untracked() > 0.);
+    k::effect(Box::new(move || {
+        if restore.get() && !filtered_rows.with(Vec::is_empty) {
+            restore.set(false);
+            request_animation_frame(move || {
+                if let Some(top) = scroll_top.try_get_untracked() {
+                    if let Some(table) = queue_element() {
+                        table.set_scroll_top(top as i32);
+                        scroll_top.set(table.scroll_top() as f64);
+                    }
+                }
+            });
+        }
+    }));
     // Filtering or sorting must rewind the DOM as well as the virtual window.
     k::effect(Box::new(move || {
         if scroll_top.get() == 0.0 {
@@ -3054,6 +3106,9 @@ fn transfers_workspace(app: AppState) -> AnyView {
                             if active.get().0 {
                                 opts.push(("qbittorrent".into(), "qBittorrent".into()));
                                 opts.push(("transmission".into(), "Transmission".into()));
+                            }
+                            if active.get().2 {
+                                opts.push(("monarr_swarm".into(), "Mycelium".into()));
                             }
                             if active.get().1 {
                                 opts.push(("usenet".into(), "Usenet".into()));
@@ -3755,6 +3810,19 @@ fn transfers_workspace(app: AppState) -> AnyView {
         "page-wrap pipeline-transfers",
         vec![
             heading,
+            d::dyn_v(move||{
+                let id=instance_filter.get();
+                if id=="all" {return d::empty();}
+                let name=if app.incognito.get(){"One client".into()}else{id};
+                let msg=if clients.get().offline {
+                    format!("Filtered to {name}. Offline clients may show old or missing transfers.")
+                }else{format!("Filtered to {name}")};
+                d::el2("banner info",d::div_t("f-1",msg),d::btn("btn sm","Show all clients",move||{
+                    backend_filter.set("all".into());
+                    instance_filter.set("all".into());
+                    scroll_top.set(0.);
+                }))
+            }),
             client_warning,
             d::show_if(
                 move || populated.get() && !boards.listed(),
@@ -3805,11 +3873,6 @@ fn transfer_inspector_drawer(
         tab: inspect_tab,
         requests,
     } = inspector;
-    if transfers.is_some() {
-        // A fresh queue inspection can request peers again. Keep any in-flight
-        // request across closes. Home manages its own state from attention rows.
-        requests.reconcile(&[]);
-    }
     refresh_inspector(hash.clone(), inspected_hash, inspect_data, inspect_diag);
     let selected_files = RwSignal::new(BTreeSet::<usize>::new());
     let batch_prio = hk::sig_str("1");
