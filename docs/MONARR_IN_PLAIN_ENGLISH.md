@@ -1,23 +1,39 @@
 # Monarr in plain English
 
-Imagine Monarr is a librarian who looks after your shows, movies, music and books. You ask for an episode. The librarian finds it, puts it on the right shelf and tells you when it’s ready. I worked on what happens when something goes wrong along the way.
+Imagine Monarr is a librarian for your movies, shows, music and books. It keeps track of what you own. With your permission, it can find missing episodes and ask another app to download them.
 
-Suppose the lights go out just as the librarian throws away an extra copy. The notebook still says “throw away the extra copy.” What if someone has put a different file in the same spot?
+## I already have my shows
 
-Monarr now checks the shelves first. It remembers which two files you reviewed, where they lived and what was inside them. If the original disappeared and the right replacement survived, Monarr can fix the notebook. It never repeats the deletion to find out what happened. If a drive is missing, it protects both files and explains what to check. If the notebook is too damaged to identify the pair, duplicate removal pauses. Privacy mode hides paths during that check.
+On **Home**, choose **Set up Monarr**, then **Browse my existing library**. Check that Monarr can read your folder. You can skip the downloader.
 
-I also made Monarr easier to use. Setup asks what you want to do. If you only want to watch movies you already own, you can skip setting up a downloader. When thirty downloads need attention because one app stopped answering, Home shows one problem you can open.
+Open **Library**, choose **All Media**, then **Import folders**. Check the folder paths and title counts in the preview. Leave **Allow automatic downloads for new titles** off if you only want to browse. Choose **Import to library** to scan again and save the results. If you cancel and reopen the preview instead, the box is unchecked again.
 
-Search tells you whether anyone actually answered. Adding a show, asking Monarr to follow it and downloading something immediately have separate choices. When Seerr asks for one network, Monarr now requests only shows on that network. Blocking a movie collection no longer risks blocking an unrelated movie with the same number.
+You can search the whole library after the first sixty cards load. In one 10,000-title example, this used 76% less catalog data than loading every card.
 
-Imagine picking twelve shows, then filtering until you can see only one. Changing that one leaves the hidden eleven alone. If someone changes the library while you’re deciding, Monarr asks you to review again. In a practice library with 10,000 titles, one click updated 9,999 of them together. The last one was already correct.
+## I want a missing episode
 
-A separate 10,000-title example used about 76% less catalog data to open the library. Monarr loads sixty detailed cards first. You can still search the whole list.
+Search in **Find & Add**. When results appear, turn **Allow automatic downloads** off to see **Add to library**, or on to see **Add and monitor** for new releases and upgrades.
 
-Behind the scenes, settings save together. One slow app can wait while another finishes bringing in your episode. If a service says it’s temporarily too busy, Monarr remembers when to retry. If the message might already have arrived, it holds off to avoid sending it twice.
+Open the saved show. In **Seasons & Episodes** (**Episodes** on phones), use the magnifying glass beside the missing episode. Choose **Download now** beside the release you want.
 
-When you close a book or stop a video, Monarr saves your place. Reopen it to continue where you left off, or choose **Start over** to go back to the beginning.
+Using a household account? Open **Discover** to request a show. Choose **Track this title** to see how it’s going. An approved show might still be downloading. Wait for **Available**.
 
-I fixed how Monarr counts downloaded pieces. Two files could both look half finished when one is complete and the other is empty. Now you can see the difference and rebuild verified pieces without overwriting another file.
+When one offline app stalls thirty downloads, Home shows one problem. Open it to see the affected downloads. When a service says it’s too busy to accept a notification, Monarr remembers when to try again, even after a restart.
 
-I committed everything to local `main`, including Swarm, and practiced upgrading and rolling back with disposable data. Swarm stayed off during that rehearsal. Nothing went live. The next measure of success is whether a newcomer can predict what each button will do before pressing it.
+## I want to change something
+
+Suppose you pick twelve shows. Filter the list until one matches. Changing automatic downloads leaves the other eleven alone. If someone changes the library while you decide, Monarr asks you to review again.
+
+Subtitles appearing too early? Open **Subtitles**, choose the video or episode and expand its **Manage** row. **Adjust timing** rewrites the subtitle file. **Block download** skips that result in future automatic searches for this video and keeps your file. **Allow download** reverses the block. **Delete file** permanently removes the separate subtitle. Keep your own backup.
+
+## What if the power goes out during cleanup?
+
+Imagine the librarian’s notebook says “throw away the extra copy.” Did that happen before the lights went out?
+
+Monarr remembers both files you reviewed. It checks which copies survived before fixing its records. It never repeats a deletion to find out what happened. If a drive is missing, Monarr protects both paths. Reconnect it and choose **Check files again**. If the record is too damaged to identify the pair, duplicate removal pauses.
+
+Files in recovery still use disk space. Read the [cleanup guide](DUPLICATE_REVIEW.md) before permanently deleting copies.
+
+## Where did the other choices go?
+
+Less common settings open when you need them. At phone width, Monarr shows [40% fewer controls](MONARR_FIRST_USE_REVIEW.md#what-changed-on-a-phone) across its main pages and sign-in. [Find a task by screen](MONARR_FIRST_USE_REVIEW.md#walk-through-the-screens) or [see how the checks work](MONARR_RELIABILITY_PLAN.md).

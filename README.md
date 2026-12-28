@@ -69,7 +69,7 @@ Open [Monarr on this computer](http://127.0.0.1:8787). If you set an administrat
 | I want to… | Where to start |
 |---|---|
 | Watch or read something I own | Open a title in **Library**. If your shows or movies are missing, choose **Browse my existing library** in Setup and check that Monarr can read the folders. Choose **Import folders** to review folder paths and title counts across your library. **Import to library** scans those folders again. Leave automatic downloads off to browse new titles without monitoring them. |
-| Find something new | In **Find & Add**, choose **Add to library** to save a title or **Add and monitor** to allow automatic downloads. For a specific release, open the saved title, choose **Interactive Search** and select **Download now** beside that release. |
+| Find something new | Search for a title in **Find & Add**. When results appear, turn **Allow automatic downloads** off to see **Add to library**, or on to see **Add and monitor**. To pick a release yourself, open the saved title and choose **Interactive Search**, then **Download now**. |
 | Connect qBittorrent | [Check one series](./docs/TV_WITH_QBITTORRENT.md) or [try a separate movie profile](./docs/TV_WITH_QBITTORRENT.md#check-an-independent-movie-profile). [Check the category and providers](./docs/TV_WITH_QBITTORRENT.md#check-the-category-and-provider) before downloading. |
 | Free space or check interrupted cleanup | In **Library → All Media**, choose **Review duplicates** on a title to move copies to recovery. **Library → Duplicates** handles [permanent deletion](./docs/DUPLICATE_REVIEW.md#delete-replaced-files-across-the-library) and [checks after an interruption](./docs/DUPLICATE_REVIEW.md#if-cleanup-was-interrupted). |
 
