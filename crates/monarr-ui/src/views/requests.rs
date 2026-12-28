@@ -7,6 +7,7 @@ use crate::json_lite::{json, Value};
 use crate::state::{AppState, AuthSession, DetailTarget, RequestsTab, Route};
 use leptos::prelude::*;
 
+mod channels;
 mod suggestions;
 
 // ---------------------------------------------------------------------------
@@ -3920,6 +3921,7 @@ fn delivery_history(app: AppState, history: PortalRead) -> AnyView {
 
 pub(crate) fn render_notifications_workspace(app: AppState) -> AnyView {
     let email_st = d::sig_null();
+    let email_error = d::sig_bool(false);
     let email_busy = RwSignal::new(Option::<&'static str>::None);
     let email_feedback = d::sig_null();
     let em_enabled = d::sig_bool(false);
@@ -3948,16 +3950,11 @@ pub(crate) fn render_notifications_workspace(app: AppState) -> AnyView {
     let channels = PortalRead::new();
     let history = PortalRead::new();
     let channel_epoch = RwSignal::new(0u64);
-    let channel_busy = d::sig_bool(false);
+    let editor = channels::Editor::new();
     let ch_action_busy_id = RwSignal::new(Option::<String>::None);
     let email_revision = RwSignal::new(0u64);
     let email_dirty = d::sig_bool(false);
     let email_epoch = RwSignal::new(0u64);
-    let ch_name = d::sig_str("");
-    let ch_kind = d::sig_str("discord");
-    let ch_target = d::sig_str("");
-    let ch_secret = d::sig_str("");
-
     let local_tick = RwSignal::new(0u64);
 
     let hydrate_email = move |v: &Value| {
@@ -3965,10 +3962,25 @@ pub(crate) fn render_notifications_workspace(app: AppState) -> AnyView {
             return;
         }
         email_dirty.set(false);
+        email_error.set(false);
         em_enabled.set(b_field(v, &["enabled"]));
         em_notify.set(b_field(v, &["notify_on_events"]));
         let m = s_field(v, &["mode"]);
-        if !m.is_empty() {
+        let blank = !b_field(v, &["enabled"])
+            && !b_field(v, &["has_password"])
+            && !b_field(
+                v,
+                &[
+                    "has_capmail_provision_token",
+                    "has_muddlemail_provision_token",
+                ],
+            )
+            && ["address", "smtp_host", "capmail_url", "muddlemail_url"]
+                .iter()
+                .all(|key| s_field(v, &[*key]).trim().is_empty());
+        if blank {
+            em_mode.set("imap_pop".into());
+        } else if !m.is_empty() {
             em_mode.set(if m.eq_ignore_ascii_case("imap_pop") {
                 "imap_pop".into()
             } else {
@@ -4016,6 +4028,7 @@ pub(crate) fn render_notifications_workspace(app: AppState) -> AnyView {
         if email_dirty.get_untracked() || email_busy.get_untracked().is_some() {
             return;
         }
+        email_error.set(false);
         email_epoch.update(|id| *id += 1);
         let epoch = email_epoch.get_untracked();
         fetch_json(
@@ -4027,7 +4040,11 @@ pub(crate) fn render_notifications_workspace(app: AppState) -> AnyView {
             }),
             Some(Box::new(move |e| {
                 if email_epoch.try_get_untracked() == Some(epoch) {
-                    app.toast("danger", crate::api::fmt_pre("Email status failed: ", &(e)));
+                    email_error.set(true);
+                    app.toast(
+                        "danger",
+                        crate::api::fmt_pre("Couldn’t load email settings. ", &(e)),
+                    );
                 }
             })),
             None,
@@ -4038,7 +4055,7 @@ pub(crate) fn render_notifications_workspace(app: AppState) -> AnyView {
         let _t = app.refresh_tick.get();
         let _lt = local_tick.get();
         channel_epoch.update(|e| *e += 1);
-        if app.is_module_running("notifications") {
+        if app.module_active("notifications") {
             read_portal(
                 "/api/v1/notifications/channels".into(),
                 channels,
@@ -4056,9 +4073,33 @@ pub(crate) fn render_notifications_workspace(app: AppState) -> AnyView {
     });
 
     let save_email = move || {
+        if email_st.with_untracked(Value::is_null) || email_error.get_untracked() {
+            return;
+        }
         let mode = em_mode.get_untracked();
         let proto = em_in_proto.get_untracked();
-        let (smtp_port, in_port) = if mode == "capmail" {
+        let capmail = mode == "capmail";
+        if em_enabled.get_untracked() {
+            let saved = email_st.get_untracked();
+            let problem = if em_addr.get_untracked().trim().is_empty()
+                && em_user.get_untracked().trim().is_empty()
+            {
+                Some("Enter a sender address.")
+            } else if capmail && !b_field(&saved, &["has_password"]) {
+                Some("Create and enable your CapMail mailbox first, or save these settings with email off.")
+            } else if !capmail && em_smtp_host.get_untracked().trim().is_empty() {
+                Some("Enter the outgoing SMTP server.")
+            } else if !b_field(&saved, &["has_password"]) && em_pass.get_untracked().is_empty() {
+                Some("Enter your mailbox password.")
+            } else {
+                None
+            };
+            if let Some(problem) = problem {
+                set_email_feedback(email_feedback, "warn", "Email setup is incomplete", problem);
+                return;
+            }
+        }
+        let (smtp_port, in_port) = if capmail {
             (
                 valid_port(&em_smtp_port.get_untracked()).unwrap_or(587),
                 valid_port(&em_in_port.get_untracked()).unwrap_or(993),
@@ -4098,21 +4139,16 @@ pub(crate) fn render_notifications_workspace(app: AppState) -> AnyView {
             "address": em_addr.get_untracked().trim(),
             "display_name": em_name.get_untracked().trim(),
             "notify_to": split_csv(&em_to.get_untracked()),
-            "username": em_user.get_untracked().trim(),
         });
         if let Some(obj) = body.as_object_mut() {
-            if mode == "capmail" || !mm_url.is_empty() {
+            if capmail {
                 obj.insert("capmail_url".into(), json!(mm_url));
-            }
-            if mode == "capmail" || !mm_domain.is_empty() {
                 obj.insert("capmail_domain".into(), json!(mm_domain));
-            }
-            if mode != "capmail" || !smtp_host.is_empty() {
+            } else {
+                obj.insert("username".into(), json!(em_user.get_untracked().trim()));
                 obj.insert("smtp_host".into(), json!(smtp_host));
                 obj.insert("smtp_port".into(), json!(smtp_port));
                 obj.insert("smtp_tls".into(), json!(em_smtp_tls.get_untracked()));
-            }
-            if mode != "capmail" || !in_host.is_empty() {
                 obj.insert("incoming_protocol".into(), json!(proto));
                 if proto == "pop3" {
                     obj.insert("pop3_host".into(), json!(in_host));
@@ -4129,11 +4165,13 @@ pub(crate) fn render_notifications_workspace(app: AppState) -> AnyView {
                 obj.insert("password".into(), json!(pw));
             }
         }
-        insert_nonempty_str(
-            &mut body,
-            "capmail_provision_token",
-            &em_mm_tok.get_untracked(),
-        );
+        if capmail {
+            insert_nonempty_str(
+                &mut body,
+                "capmail_provision_token",
+                &em_mm_tok.get_untracked(),
+            );
+        }
         run_email_api(
             app,
             email_busy,
@@ -4173,7 +4211,7 @@ pub(crate) fn render_notifications_workspace(app: AppState) -> AnyView {
                 ],
             );
             let tok_lbl = if has_tok {
-                "CapMail Provisioning Token (Sealed — leave blank to reuse)"
+                "Provisioning token (leave blank to keep the saved token)"
             } else {
                 "CapMail Provisioning Token"
             };
@@ -4186,14 +4224,14 @@ pub(crate) fn render_notifications_workspace(app: AppState) -> AnyView {
                             d::el(
                                 "mw-0",
                                 vec![
-                                    d::strong_t("Recommended: muddlEmail".into()),
+                                    d::strong_t("Create a mailbox with CapMail".into()),
                                     d::div_t(
                                         "field-hint",
-                                        "1. Create a domain-scoped provisioning token (zero mail.read/send scopes). 2. Paste it below and click Provision Mailbox.".into(),
+                                        "Use a provisioning token for this domain without mail read or send permissions. Creating the mailbox saves these settings and enables email immediately.".into(),
                                     ),
                                 ],
                             ),
-                            d::btn("btn xs", "Fill muddlEmail defaults", move || {
+                            d::btn("btn xs", "Use muddlEmail server", move || {
                                 em_mode.set("capmail".into());
                                 em_mm_url.set("https://mail.muddlemail.com".into());
                                 email_dirty.set(true);
@@ -4210,7 +4248,7 @@ pub(crate) fn render_notifications_workspace(app: AppState) -> AnyView {
                                 "https://mail.muddlemail.com",
                                 em_mm_url,
                             ),
-                            d::field_input_ty("Domain", "text", "example.com", em_mm_domain),
+                            d::field_input_ty("Domain (optional)", "text", "From the sender address", em_mm_domain),
                         ],
                     ),
                     d::field_input_ty(
@@ -4221,12 +4259,20 @@ pub(crate) fn render_notifications_workspace(app: AppState) -> AnyView {
                     ),
                     busy_btn(
                         "btn sm",
-                        "Provision Mailbox",
+                        "Create mailbox and enable email",
                         "Provisioning...",
                         "provision",
                         email_busy,
                         Box::new(move || {
+                            if !em_addr.get_untracked().contains('@') || em_mm_url.get_untracked().trim().is_empty()
+                                || (!has_tok && em_mm_tok.get_untracked().trim().is_empty()) {
+                                set_email_feedback(email_feedback, "warn", "Check your mailbox details", "Enter a sender address, CapMail server URL and provisioning token.");
+                                return;
+                            }
                             let mut payload = json!({
+                                "notify_to": split_csv(&em_to.get_untracked()),
+                                "notify_on_events": em_notify.get_untracked(),
+                                "display_name": em_name.get_untracked().trim(),
                                 "capmail_url": em_mm_url.get_untracked().trim(),
                                 "capmail_domain": em_mm_domain.get_untracked().trim(),
                                 "address": em_addr.get_untracked().trim(),
@@ -4236,6 +4282,9 @@ pub(crate) fn render_notifications_workspace(app: AppState) -> AnyView {
                                 "capmail_provision_token",
                                 &em_mm_tok.get_untracked(),
                             );
+                            if !em_pass.get_untracked().is_empty() {
+                                payload["password"] = json!(em_pass.get_untracked());
+                            }
                             email_epoch.update(|id| *id += 1);
                             let revision = email_revision.get_untracked();
                             run_email_api(
@@ -4252,6 +4301,7 @@ pub(crate) fn render_notifications_workspace(app: AppState) -> AnyView {
                                     let em = v.get("email").unwrap_or(&v);
                                     if email_revision.try_get_untracked() == Some(revision) {
                                         em_mm_tok.set(String::new());
+                                        em_pass.set(String::new());
                                         hydrate_email(em);
                                     }
                                     let addr = s_field(em, &["address"]);
@@ -4294,28 +4344,72 @@ pub(crate) fn render_notifications_workspace(app: AppState) -> AnyView {
                             d::field_input_ty("SMTP Port", "number", "587", em_smtp_port),
                         ],
                     ),
-                    d::checkbox_row("check-row", "SMTP TLS / STARTTLS", em_smtp_tls),
-                    d::el(
-                        "two-col",
+                    d::checkbox_row("check-row", "Use TLS for outgoing mail", em_smtp_tls),
+                    d::details_box(
+                        "debug-raw",
+                        "",
+                        d::text("Incoming mail (optional)"),
                         vec![
-                            d::field_select(
-                                "Incoming Protocol",
-                                em_in_proto,
-                                &[("imap", "IMAP"), ("pop3", "POP3")],
+                            d::div_s(
+                                "field-hint",
+                                "Sending alerts only requires outgoing mail settings.",
                             ),
-                            d::field_input_ty(
-                                "Incoming Host",
-                                "text",
-                                "imap.example.com",
-                                em_in_host,
+                            d::el2(
+                                "two-col",
+                                d::labelled_control(
+                                    "Protocol",
+                                    d::select_ex(
+                                        "",
+                                        "",
+                                        "Incoming mail protocol",
+                                        Box::new(move || em_in_proto.get()),
+                                        Box::new(move |proto| {
+                                            if proto == em_in_proto.get_untracked() {
+                                                return;
+                                            }
+                                            let st = email_st.get_untracked();
+                                            let (host, port, tls, default) = if proto == "pop3" {
+                                                ("pop3_host", "pop3_port", "pop3_tls", 995)
+                                            } else {
+                                                ("imap_host", "imap_port", "imap_tls", 993)
+                                            };
+                                            em_in_proto.set(proto);
+                                            em_in_host.set(s_field(&st, &[host]).to_string());
+                                            let stored = i_field(&st, &[port]);
+                                            em_in_port.set(
+                                                if stored > 0 { stored } else { default }
+                                                    .to_string(),
+                                            );
+                                            em_in_tls.set(
+                                                st.get(tls)
+                                                    .and_then(Value::as_bool)
+                                                    .unwrap_or(true),
+                                            );
+                                        }),
+                                        Box::new(|| {
+                                            vec![
+                                                ("imap".into(), "IMAP".into()),
+                                                ("pop3".into(), "POP3".into()),
+                                            ]
+                                        }),
+                                    ),
+                                ),
+                                d::field_input_ty(
+                                    "Incoming server",
+                                    "text",
+                                    "imap.example.com",
+                                    em_in_host,
+                                ),
                             ),
-                        ],
-                    ),
-                    d::el(
-                        "two-col",
-                        vec![
-                            d::field_input_ty("Incoming Port", "number", "993", em_in_port),
-                            d::checkbox_row("check-row", "Incoming TLS", em_in_tls),
+                            d::el2(
+                                "two-col",
+                                d::field_input_ty("Incoming port", "number", "993", em_in_port),
+                                d::checkbox_row(
+                                    "check-row",
+                                    "Use TLS for incoming mail",
+                                    em_in_tls,
+                                ),
+                            ),
                         ],
                     ),
                 ],
@@ -4323,384 +4417,364 @@ pub(crate) fn render_notifications_workspace(app: AppState) -> AnyView {
         }
     }));
 
-    let email_card = d::el(
-        "card",
+    let test_connection = busy_btn(
+        "btn sm",
+        "Test connection",
+        "Testing...",
+        "test",
+        email_busy,
+        Box::new(move || {
+            run_email_api(
+                app,
+                email_busy,
+                email_feedback,
+                "test",
+                "Testing email connection...",
+                "Connection test failed",
+                "POST",
+                "/api/v1/email/test",
+                json!({}),
+                Box::new(move |v| {
+                    let ok = v.get("ok").and_then(Value::as_bool) == Some(true);
+                    let checks = arr_field(&v, &["checks"]).to_vec();
+                    let summary = s_field(
+                        &v,
+                        if ok {
+                            &["summary", "error", "message", "detail"]
+                        } else {
+                            &["error", "summary", "message", "detail"]
+                        },
+                    )
+                    .to_string();
+                    let msg = if summary.is_empty() {
+                        if ok {
+                            "Email connection test passed"
+                        } else {
+                            "Email connection test failed"
+                        }
+                        .to_string()
+                    } else {
+                        summary
+                    };
+                    let (tone, title) = if ok {
+                        ("ok", "Connection test passed")
+                    } else {
+                        ("danger", "Connection test failed")
+                    };
+                    let _ = email_feedback.try_set(json!({
+                        "tone": tone,
+                        "title": title,
+                        "detail": &msg,
+                        "checks": checks,
+                    }));
+                    app.toast(tone, msg);
+                }),
+            );
+        }),
+    );
+    let send_message = busy_btn(
+        "btn sm",
+        "Send test email",
+        "Sending...",
+        "send",
+        email_busy,
+        Box::new(move || {
+            let to_list = split_csv(&send_to.get_untracked());
+            if to_list.is_empty()
+                && email_st.with_untracked(|st| arr_field(st, &["notify_to"]).is_empty())
+            {
+                set_email_feedback(
+                    email_feedback,
+                    "warn",
+                    "Choose a recipient",
+                    "Enter an email address for this test.",
+                );
+                return;
+            }
+            let mut payload = json!({
+                "subject": send_subj.get_untracked().trim(),
+                "body": send_body.get_untracked(),
+            });
+            if !to_list.is_empty() {
+                if let Some(o) = payload.as_object_mut() {
+                    o.insert("to".into(), json!(to_list));
+                }
+            }
+            run_email_api(
+                app,
+                email_busy,
+                email_feedback,
+                "send",
+                "Sending test email...",
+                "Send test email failed",
+                "POST",
+                "/api/v1/email/send",
+                payload,
+                Box::new(move |v| {
+                    let to_csv = join_str_arr(&v, &["to"]);
+                    let reply = s_field(&v, &["smtp_reply"]);
+                    let detail = if reply.is_empty() {
+                        crate::api::fmt_pre("Delivered to ", &(to_csv))
+                    } else {
+                        crate::api::sbuf!("To: ", to_csv, " · ", reply)
+                    };
+                    set_email_feedback(email_feedback, "ok", "Test email sent", &detail);
+                    app.toast("ok", crate::api::fmt_pre("Test email sent to ", &(to_csv)));
+                }),
+            );
+        }),
+    );
+    let inputs = d::fieldset_dis(
+        "channel-fields stack",
+        Box::new(move || {
+            email_error.get() || email_st.with(Value::is_null) || email_busy.get().is_some()
+        }),
         vec![
-            d::el(
-                "card-head",
-                vec![
-                    d::el(
-                        "",
+            d::labelled_control(
+                "Mailbox setup",
+                d::select_ex(
+                    "",
+                    "",
+                    "Mailbox setup",
+                    Box::new(move || em_mode.get()),
+                    Box::new(move |choice| {
+                        if choice != em_mode.get_untracked() {
+                            // Never carry credentials typed for one service to another.
+                            em_pass.set(String::new());
+                            em_mm_tok.set(String::new());
+                            em_mode.set(choice);
+                        }
+                    }),
+                    Box::new(|| {
                         vec![
-                            d::div_t("card-title", "Email Provider (CapMail / SMTP)".to_string()),
-                            d::div_t(
-                                "field-hint",
-                                "Automated mailbox provisioning requires a CapMail-compatible email server (capability-scoped MCP provisioning + SMTP/IMAP). Tests use saved settings."
-                                    .to_string(),
-                            ),
-                        ],
-                    ),
-                    d::dyn_v_boxed(Box::new(move || {
-                        let st = email_st.get();
-                        let on = b_field(&st, &["enabled"]);
-                        let has_pw = b_field(&st, &["has_password"]);
-                        d::el(
-                            "flex wrap",
-                            vec![
-                                d::span_t(
-                                    if on { "badge ok" } else { "badge info" },
-                                    if on {
-                                        "Enabled".to_string()
-                                    } else {
-                                        "Disabled".to_string()
-                                    },
-                                ),
-                                d::span_t(
-                                    if has_pw { "badge ok" } else { "badge warn" },
-                                    if has_pw {
-                                        "Password Sealed".to_string()
-                                    } else {
-                                        "No Password".to_string()
-                                    },
-                                ),
-                            ],
-                        )
-                    })),
-                ],
+                            ("imap_pop".into(), "Existing mailbox (SMTP)".into()),
+                            ("capmail".into(), "CapMail provisioning".into()),
+                        ]
+                    }),
+                ),
             ),
-            d::el(
-                "flex wrap",
-                vec![
-                    d::checkbox_row("check-row", "Enable Email", em_enabled),
-                    d::checkbox_row("check-row", "Notify on Events", em_notify),
-                ],
-            ),
-            d::el(
+            d::el2(
                 "two-col",
-                vec![
-                    d::field_select(
-                        "Mode",
-                        em_mode,
-                        &[
-                            ("capmail", "CapMail (Recommended)"),
-                            ("imap_pop", "Manual SMTP / IMAP"),
-                        ],
-                    ),
-                    d::field_input_ty("From Address", "email", "monarr@example.com", em_addr),
-                ],
+                d::field_input_ty("Sender address", "email", "monarr@example.com", em_addr),
+                d::field_input("Display name", "Monarr", em_name),
             ),
-            d::el(
-                "two-col",
-                vec![
-                    d::field_input_ty("Display Name", "text", "Monarr", em_name),
-                    d::field_input_ty(
-                        "Notify Recipients (CSV)",
-                        "text",
-                        "admin@example.com",
-                        em_to,
-                    ),
-                ],
+            d::hide_when(
+                Box::new(move || em_mode.get() == "capmail"),
+                d::field_input("Username", "Defaults to the sender address", em_user),
             ),
-            d::el(
-                "two-col",
-                vec![
-                    d::field_input_ty("Username", "text", "SMTP/IMAP username", em_user),
-                    d::field_input_ty(
-                        "Password (Vault write-only)",
-                        "password",
-                        "Leave blank to keep existing",
-                        em_pass,
-                    ),
-                ],
+            d::field_input_ty(
+                "Mailbox password",
+                "password",
+                "Leave blank to keep a saved password",
+                em_pass,
+            ),
+            d::show_if(
+                move || em_mode.get() == "capmail",
+                || {
+                    d::div_s(
+                        "field-hint",
+                        "Leave the password blank to let CapMail generate one for a new mailbox.",
+                    )
+                },
+            ),
+            d::show_if(
+                move || email_st.with(|v| b_field(v, &["has_password"])),
+                || {
+                    d::div_s("field-hint","Password saved. Enter a new password if you change the mailbox or mail server.")
+                },
+            ),
+            d::checkbox_row("check-row", "Send automatic email alerts", em_notify),
+            d::hide_when(
+                Box::new(move || !em_notify.get()),
+                d::field_input(
+                    "Alert recipients (separate with commas)",
+                    "admin@example.com",
+                    em_to,
+                ),
+            ),
+            d::show_if(
+                move || em_notify.get() && em_to.with(|s| s.trim().is_empty()),
+                || {
+                    d::div_s(
+                        "field-hint",
+                        "Automatic alerts start once you add recipients and enable email.",
+                    )
+                },
             ),
             mode_panel,
-            d::el(
-                "flex wrap",
-                vec![
-                    busy_btn(
-                        "btn sm primary",
-                        "Save Email Config",
-                        "Saving...",
-                        "save",
-                        email_busy,
-                        Box::new(save_email),
-                    ),
-                    busy_btn(
-                        "btn sm",
-                        "Test Connection",
-                        "Testing...",
-                        "test",
-                        email_busy,
-                        Box::new(move || {
-                            run_email_api(
-                                app,
-                                email_busy,
-                                email_feedback,
-                                "test",
-                                "Testing email connection...",
-                                "Connection test failed",
-                                "POST",
-                                "/api/v1/email/test",
-                                json!({}),
-                                Box::new(move |v| {
-                                    let ok = v.get("ok").and_then(Value::as_bool) == Some(true);
-                                    let checks = arr_field(&v, &["checks"]).to_vec();
-                                    let summary = s_field(
-                                        &v,
-                                        if ok {
-                                            &["summary", "error", "message", "detail"]
-                                        } else {
-                                            &["error", "summary", "message", "detail"]
-                                        },
-                                    )
-                                    .to_string();
-                                    let msg = if summary.is_empty() {
-                                        if ok {
-                                            "Email connection test passed"
-                                        } else {
-                                            "Email connection test failed"
-                                        }
-                                        .to_string()
-                                    } else {
-                                        summary
-                                    };
-                                    let (tone, title) = if ok {
-                                        ("ok", "Connection test passed")
-                                    } else {
-                                        ("danger", "Connection test failed")
-                                    };
-                                    let _ = email_feedback.try_set(json!({
-                                        "tone": tone,
-                                        "title": title,
-                                        "detail": &msg,
-                                        "checks": checks,
-                                    }));
-                                    app.toast(tone, msg);
-                                }),
-                            );
-                        }),
-                    ),
-                ],
+            d::checkbox_row("check-row", "Enable email", em_enabled),
+            d::show_if(
+                move || email_dirty.get(),
+                || {
+                    d::div_s(
+                        "field-hint",
+                        "Unsaved email settings. Save before testing your changes.",
+                    )
+                },
             ),
-            render_email_feedback(email_feedback),
-            d::el(
-                "subbox stack",
-                vec![
-                    d::div_t("field-label", "Send Test Email".to_string()),
-                    d::input_aria(
-                        "text",
-                        "sensitive-text",
-                        "To (optional CSV; defaults to Notify Recipients)",
-                        "Test email recipients",
-                        send_to,
-                        None,
-                    ),
-                    d::input_aria("text", "", "Subject", "Test email subject", send_subj, None),
-                    d::input_aria(
-                        "text",
-                        "",
-                        "Message body...",
-                        "Test email message body",
-                        send_body,
-                        None,
-                    ),
-                    busy_btn(
-                        "btn sm",
-                        "Send Email",
-                        "Sending...",
-                        "send",
-                        email_busy,
-                        Box::new(move || {
-                            let to_list = split_csv(&send_to.get_untracked());
-                            let mut payload = json!({
-                                "subject": send_subj.get_untracked().trim(),
-                                "body": send_body.get_untracked(),
-                            });
-                            if !to_list.is_empty() {
-                                if let Some(o) = payload.as_object_mut() {
-                                    o.insert("to".into(), json!(to_list));
-                                }
-                            }
-                            run_email_api(
-                                app,
-                                email_busy,
-                                email_feedback,
-                                "send",
-                                "Sending test email...",
-                                "Send test email failed",
-                                "POST",
-                                "/api/v1/email/send",
-                                payload,
-                                Box::new(move |v| {
-                                    let to_csv = join_str_arr(&v, &["to"]);
-                                    let reply = s_field(&v, &["smtp_reply"]);
-                                    let detail = if reply.is_empty() {
-                                        crate::api::fmt_pre("Delivered to ", &(to_csv))
-                                    } else {
-                                        crate::api::sbuf!("To: ", to_csv, " · ", reply)
-                                    };
-                                    set_email_feedback(
-                                        email_feedback,
-                                        "ok",
-                                        "Test email sent",
-                                        &detail,
-                                    );
-                                    app.toast(
-                                        "ok",
-                                        crate::api::fmt_pre("Test email sent to ", &(to_csv)),
-                                    );
-                                }),
-                            );
-                        }),
-                    ),
-                ],
+            d::el2(
+                "flex wrap g-8",
+                busy_btn(
+                    "btn primary",
+                    "Save email settings",
+                    "Saving…",
+                    "save",
+                    email_busy,
+                    Box::new(save_email),
+                ),
+                d::show_if(
+                    move || email_dirty.get(),
+                    move || {
+                        d::btn("btn", "Discard changes", move || {
+                            em_pass.set(String::new());
+                            em_mm_tok.set(String::new());
+                            email_feedback.set(Value::Null);
+                            hydrate_email(&email_st.get_untracked());
+                        })
+                    },
+                ),
             ),
         ],
     );
-
-    let channels_card = d::el(
-        "card",
-        vec![
-            d::div_t(
-                "card-title",
-                "Notification Channels (Webhooks & Push)".to_string(),
+    let mark_dirty = move || {
+        email_dirty.set(true);
+        email_revision.update(|n| *n += 1);
+        email_feedback.set(Value::Null);
+    };
+    let edit = view! {
+        <div class="mail-fields" on:input=move |_| mark_dirty() on:change=move |_| mark_dirty()>{inputs}</div>
+    }.into_any();
+    let test = d::details_box(
+        "debug-raw",
+        "",
+        d::text("Send a test email"),
+        vec![d::el(
+            "stack mt-8",
+            vec![
+                d::dyn_v(move || {
+                    let saved = email_st.with(|st| join_str_arr(st, &["notify_to"]));
+                    if saved.is_empty() || !send_to.with(|s| s.trim().is_empty()) {
+                        d::div_s(
+                            "field-hint",
+                            "This sends a real message to the address below.",
+                        )
+                    } else {
+                        d::div_t(
+                            "field-hint sensitive-text",
+                            crate::api::fmt_pre(
+                                "With the recipient field blank, this sends a real message to ",
+                                &saved,
+                            ),
+                        )
+                    }
+                }),
+                d::field_input(
+                    "Test recipients",
+                    "Use saved alert recipients if blank",
+                    send_to,
+                ),
+                d::field_input("Subject", "Test alert", send_subj),
+                d::labelled_control(
+                    "Message",
+                    d::textarea_sig("3", "", "Test message", send_body),
+                ),
+                send_message,
+            ],
+        )],
+    );
+    let tests = d::hide_when(
+        Box::new(move || email_dirty.get() || email_error.get() || email_st.with(Value::is_null)),
+        d::el2(
+            "stack",
+            d::hide_when(
+                Box::new(move || {
+                    email_st
+                        .with(|st| s_field(st, &["smtp_host", "imap_host", "pop3_host"]).is_empty())
+                }),
+                d::el1("flex", test_connection),
             ),
-            d::dyn_v_boxed(Box::new(move || {
-                if !app.is_module_running("notifications") {
-                    let compiled = app.is_module_compiled("notifications");
-                    return d::empty_state(
-                        if compiled {
-                            "Notifications module disabled"
-                        } else {
-                            "Webhook/push module not compiled"
-                        },
-                        if compiled {
-                            "Enable the notifications module in Settings -> Setup to manage Discord/Webhook/Push channels. Email works independently."
-                        } else {
-                            "This build supports email separately from push."
-                        },
-                    );
-                }
-                let add_form = d::el(
-                    "subbox stack",
-                    vec![
-                        d::div_t("field-label", "Add Notification Channel".to_string()),
-                        d::el(
-                            "two-col",
-                            vec![
-                                d::input_aria(
-                                    "text",
-                                    "sensitive-text",
-                                    "Channel name",
-                                    "Notification channel name",
-                                    ch_name,
-                                    None,
-                                ),
-                                d::select_static(
-                                    "",
-                                    "Notification channel kind",
-                                    ch_kind,
-                                    &[
-                                        ("discord", "Discord"),
-                                        ("webhook", "Webhook"),
-                                        ("slack", "Slack"),
-                                        ("telegram", "Telegram"),
-                                        ("gotify", "Gotify"),
-                                        ("pushover", "Pushover"),
-                                        ("ntfy", "ntfy"),
-                                    ],
-                                ),
-                            ],
-                        ),
-                        d::input_aria(
-                            "url",
-                            "sensitive-text",
-                            "Webhook URL or target endpoint",
-                            "Webhook URL or target endpoint",
-                            ch_target,
-                            None,
-                        ),
-                        d::input_aria(
-                            "password",
-                            "",
-                            "Optional secret / token",
-                            "Optional notification channel secret",
-                            ch_secret,
-                            None,
-                        ),
-                        d::btn_busy_lbl(
-                            "btn sm primary",
-                            "+ Add Channel",
-                            "Saving…",
-                            Box::new(move || channel_busy.get()),
-                            Box::new(move || {
-                                if channel_busy.get_untracked() {
-                                    return;
-                                }
-                                let name = ch_name.get_untracked().trim().to_string();
-                                let target = ch_target.get_untracked().trim().to_string();
-                                if name.is_empty() || target.is_empty() {
-                                    app.toast("warn", "Enter channel name and target URL");
-                                    return;
-                                }
-                                let mut body = json!({
-                                    "name": name,
-                                    "kind": ch_kind.get_untracked(),
-                                    "target": target,
-                                    "enabled": true,
-                                });
-                                insert_nonempty_str(
-                                    &mut body,
-                                    "secret",
-                                    &ch_secret.get_untracked(),
-                                );
-                                let original = (
-                                    ch_name.get_untracked(),
-                                    ch_kind.get_untracked(),
-                                    ch_target.get_untracked(),
-                                    ch_secret.get_untracked(),
-                                );
-                                channel_busy.set(true);
-                                run_api(
-                                    "POST",
-                                    "/api/v1/notifications/channels".to_string(),
-                                    body,
-                                    Box::new(move |_| {
-                                        if channel_busy.is_disposed() {
-                                            return;
-                                        }
-                                        if original
-                                            == (
-                                                ch_name.get_untracked(),
-                                                ch_kind.get_untracked(),
-                                                ch_target.get_untracked(),
-                                                ch_secret.get_untracked(),
-                                            )
-                                        {
-                                            ch_name.set(String::new());
-                                            ch_target.set(String::new());
-                                            ch_secret.set(String::new());
-                                        }
-                                        local_tick.update(|n| *n += 1);
-                                        app.toast("ok", "Channel saved");
-                                    }),
-                                    Box::new(move |e| app.toast("danger", e)),
-                                    Some(Box::new(move || {
-                                        let _ = channel_busy.try_set(false);
-                                    })),
-                                );
-                            }),
-                        ),
-                    ],
-                );
-                let list = match portal_response(app, channels, "Loading channels…") {
-                    Ok(v) => arr_field(&v, &["channels", "items"]).to_vec(),
-                    Err(view) => return d::el("stack", vec![add_form, view]),
-                };
-                let items = if list.is_empty() {
-                    d::empty_state("No notification channels configured", "")
-                } else {
-                    let rows: Vec<AnyView> = list
+            d::hide_when(
+                Box::new(move || {
+                    !email_st.with(|st| b_field(st, &["enabled"]) && b_field(st, &["has_password"]))
+                }),
+                test,
+            ),
+        ),
+    );
+    let mail_summary = d::span_dyn(
+        "field-label",
+        Box::new(move || {
+            if email_error.get() {
+                "Email · unavailable"
+            } else if email_dirty.get() {
+                "Email · unsaved changes"
+            } else if email_st.with(|v| b_field(v, &["enabled"])) {
+                "Email · enabled"
+            } else if email_st.with(|v| !s_field(v, &["address", "smtp_host"]).is_empty()) {
+                "Email · off"
+            } else {
+                "Set up email"
+            }
+            .into()
+        }),
+    );
+    let email_editor = d::details_box(
+        "card mail-editor",
+        "",
+        mail_summary,
+        vec![d::el(
+            "stack mt-8",
+            vec![
+                d::dyn_v(move || {
+                    if email_error.get() {
+                        d::el2(
+                            "banner warn",
+                            d::text("Couldn’t load email settings."),
+                            d::btn("btn xs", "Retry", move || app.trigger_refresh()),
+                        )
+                    } else if email_st.with(Value::is_null) {
+                        d::text("Loading email settings…")
+                    } else {
+                        d::div_s("field-hint", "Choose an existing mailbox or create one with CapMail. Tests use saved settings.")
+                    }
+                }),
+                edit,
+                tests,
+                render_email_feedback(email_feedback),
+            ],
+        )],
+    );
+
+    let channels_card = d::dyn_v(move || {
+        if !app.module_active("notifications") {
+            if !app.is_module_compiled("notifications") {
+                return d::div_s("field-hint", "This build supports email only.");
+            }
+            return d::el3("card stack",
+                        d::strong_s("Push and chat alerts are off"),
+                        d::div_s("field-hint", "Turn on Notifications to use chat apps and webhooks. You can set up email independently."),
+                        d::btn("btn", "Open notification module", move || app.open_modules("notifications")));
+        }
+        let add = move || {
+            d::btn_dis_fn(
+                "btn primary",
+                "Add channel",
+                Box::new(move || editor.saving.get() || ch_action_busy_id.get().is_some()),
+                "",
+                Box::new(move || editor.edit(&Value::Null)),
+            )
+        };
+        let list = match portal_response(app, channels, "Loading channels…") {
+            Ok(v) => arr_field(&v, &["channels", "items"]).to_vec(),
+            Err(view) => return d::el1("card", view),
+        };
+        if list.is_empty() {
+            return d::el3("card stack", d::h3_t("card-title","Push, chat and webhooks".into()),
+                        d::div_s("field-hint", "Send alerts to Discord, Slack, Telegram, Gotify, Pushover, ntfy or a webhook. New channels start paused."),
+                        d::el1("flex", add()));
+        }
+        let items = {
+            let rows: Vec<AnyView> = list
                         .into_iter()
                         .map(|n| {
                             let id = s_field(&n, &["id"]).to_string();
@@ -4710,9 +4784,17 @@ pub(crate) fn render_notifications_workspace(app: AppState) -> AnyView {
                             let masked = app.incognito.get();
                             let name = if masked { "Notification channel".to_owned() } else { name };
                             let target = if masked { String::new() } else {
-                                s_field(&n, &["target", "webhook_url", "url"]).to_string()
+                                channels::destination_host(s_field(&n, &["target", "webhook_url", "url"])).to_string()
                             };
                             let enabled = b_field(&n, &["enabled"]);
+                        let can_edit = channels::provider(&kind).is_some();
+                        let label = channels::provider(&kind).unwrap_or(&kind).to_string();
+                        let severity = match s_field(&n,&["min_severity"]) {
+                            "error" => "Errors only",
+                            "warning" => "Warnings and errors",
+                            "debug" => "All messages",
+                            _ => "Updates, warnings and errors",
+                        };
                             let id_t = StoredValue::new(id.clone());
                             let id_tog = StoredValue::new(id.clone());
                             let id_del = id;
@@ -4726,13 +4808,13 @@ pub(crate) fn render_notifications_workspace(app: AppState) -> AnyView {
                                 "flex wrap",
                                 vec![
                                     d::strong_cls("sensitive-text", name),
-                                    d::span_t("badge", kind),
+                                    d::span_t("badge", label),
                                     d::span_t(
                                         if enabled { "badge ok" } else { "badge info" },
                                         if enabled {
                                             "On".to_string()
                                         } else {
-                                            "Off".to_string()
+                                            "Paused".to_string()
                                         },
                                     ),
                                 ],
@@ -4740,13 +4822,20 @@ pub(crate) fn render_notifications_workspace(app: AppState) -> AnyView {
                             if !target.is_empty() {
                                 left.push(d::div_t("field-hint trunc mono sensitive-text", target));
                             }
-                            let acts = d::el(
-                                "flex",
-                                vec![
-                                    id_busy_btn(
+                            left.push(d::div_s("field-hint", severity));
+                        let edit = if can_edit {
+                            d::btn_dis_fn("btn xs", "Edit",
+                                Box::new(move || editor.saving.get() || ch_action_busy_id.get().is_some()), "",
+                                Box::new(move || editor.edit(&n)))
+                        } else { d::empty() };
+                        let acts = d::el(
+                                                            "flex wrap g-6",
+                            vec![
+                                edit,
+                                id_busy_btn(
                                         "btn xs",
-                                        "Test",
-                                        "Testing...",
+                                        "Send test message",
+                                    "Sending…",
                                         ch_action_busy_id,
                                         id_t,
                                         Box::new(move || {
@@ -4778,7 +4867,7 @@ pub(crate) fn render_notifications_workspace(app: AppState) -> AnyView {
                                     ),
                                     id_busy_btn(
                                         "btn xs",
-                                        if enabled { "Disable" } else { "Enable" },
+                                        if enabled { "Pause" } else { "Enable" },
                                         "Saving...",
                                         ch_action_busy_id,
                                         id_tog,
@@ -4796,7 +4885,7 @@ pub(crate) fn render_notifications_workspace(app: AppState) -> AnyView {
                                                     app.toast(
                                                         "ok",
                                                         if enabled {
-                                                            "Channel disabled"
+                                                            "Channel paused"
                                                         } else {
                                                             "Channel enabled"
                                                         },
@@ -4830,37 +4919,43 @@ pub(crate) fn render_notifications_workspace(app: AppState) -> AnyView {
                                     ),
                                 ],
                             );
-                            d::el("subbox row", vec![d::el("", left), acts])
+                            d::el("subbox stack", vec![d::el("stack g-4 mw-0", left), acts])
                         })
                         .collect();
-                    d::el("stack", rows)
-                };
-                d::el("stack", vec![add_form, items])
-            })),
-        ],
-    );
+            d::el("stack", rows)
+        };
+        d::el3(
+            "card stack",
+            d::el2(
+                "row",
+                d::h3_t("card-title", "Notification channels".into()),
+                add(),
+            ),
+            d::div_s(
+                "field-hint",
+                "Sending a test contacts the destination, even when automatic alerts are paused.",
+            ),
+            items,
+        )
+    });
 
-    let email_editor = view! {
-        <div class="mw-0" on:input=move |_| {
-            email_dirty.set(true);
-            email_revision.update(|n| *n += 1);
-        }>{email_card}</div>
-    }
-    .into_any();
     d::el(
-        "stack",
+        "page-wrap notification-settings",
         vec![
-            d::show_if_boxed(
-                Box::new(move || email_dirty.get()),
-                Box::new(move || {
-                    d::div_t("banner warn", "Unsaved email settings. Save before leaving this page or testing your changes.".into())
-                }),
+            d::h2_cls("workspace-title", vec![d::text("Notifications")]),
+            channels_card,
+            email_editor,
+            d::show_if(
+                move || {
+                    app.module_active("notifications")
+                        && (history.error.with(Option::is_some)
+                            || history
+                                .data
+                                .with(|v| !arr_field(v, &["deliveries"]).is_empty()))
+                },
+                move || delivery_history(app, history),
             ),
-            d::show_if_boxed(
-                Box::new(move || app.is_module_running("notifications")),
-                Box::new(move || delivery_history(app, history)),
-            ),
-            d::el("two-col", vec![email_editor, channels_card]),
+            editor.modal(app, local_tick),
         ],
     )
 }

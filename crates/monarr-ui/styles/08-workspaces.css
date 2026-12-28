@@ -459,3 +459,10 @@
 .naming-editor .endpoint-url { overflow-wrap: anywhere; white-space: normal; }
 
 .import-list-fields { border: 0; min-width: 0; margin: 0; padding: 0; }
+
+.channel-fields { border: 0; padding: 0; margin: 0; min-width: 0; }
+
+.notification-settings { max-width: 980px; display: flex; flex-direction: column; gap: var(--gap-section); }
+.mail-editor > summary { cursor: pointer; }
+.mail-editor > summary > span { font-size: var(--text-md); }
+.mail-editor .debug-raw > * + * { margin-top: .6rem; }
