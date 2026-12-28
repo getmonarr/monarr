@@ -88,9 +88,10 @@ const MIGRATION_0073: &str = include_str!("../migrations/0073_actor_speedup_inde
 const MIGRATION_0074: &str = include_str!("../migrations/0074_tv_series_locations.sql");
 const MIGRATION_0075: &str = include_str!("../migrations/0075_user_invites_code_hash.sql");
 const MIGRATION_0076: &str = include_str!("../migrations/0076_livetv_vod_explorer_indexes.sql");
+const MIGRATION_0077: &str = include_str!("../migrations/0077_notification_retry_deadlines.sql");
 
 /// Latest schema migration version applied by [`Database::open`].
-pub const LATEST_SCHEMA_VERSION: i64 = 76;
+pub const LATEST_SCHEMA_VERSION: i64 = 77;
 
 /// SQLite `PRAGMA application_id` stamped on `monarr.db` (`"MNRD"` = `0x4d4e5244`).
 pub const MONARR_DB_APPLICATION_ID: i32 = 0x4D4E_5244;
@@ -2045,6 +2046,9 @@ impl Database {
         if max_version >= 76 {
             apply_sql_migration_tx(conn, 76, "migration 0076", MIGRATION_0076)?;
         }
+        if max_version >= 77 {
+            apply_sql_migration_tx(conn, 77, "migration 0077", MIGRATION_0077)?;
+        }
         Ok(())
     }
 }
@@ -3169,6 +3173,26 @@ mod tests {
             Database::current_applied_schema_version(&snapshot).unwrap(),
             75
         );
+    }
+
+    #[test]
+    fn notification_retry_upgrade_holds_legacy_attempts_and_keeps_confirmations() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        Database::run_migrations_up_to(&mut conn, 76).unwrap();
+        conn.execute_batch(
+            "INSERT INTO notification_deliveries(id,channel_name,channel_kind,event_kind,title,message,status,attempts,created_at)
+             VALUES ('retry','a','webhook','import','','','retrying',1,'now'),
+                    ('ok','b','webhook','import','','','sent',2,'now')"
+        ).unwrap();
+        for _ in 0..2 {
+            Database::run_migrations_up_to(&mut conn, 77).unwrap();
+        }
+        let preserved: i64 = conn.query_row(
+            "SELECT count(*) FROM notification_deliveries WHERE retry_at_ms IS NULL AND
+             ((id='retry' AND attempts=1 AND status='uncertain') OR (id='ok' AND attempts=2 AND status='sent'))",
+            [], |row| row.get(0)
+        ).unwrap();
+        assert_eq!(preserved, 2);
     }
 
     #[test]

@@ -1304,56 +1304,12 @@ impl NotificationsEngine {
     /// advances confirmed recipients to `sent`/`done`, re-arms explicit retries
     /// only for unconfirmed targets, and leaves uncertain recipients visibly `held`.
     pub async fn reconcile_held_import_effects(&self) -> Result<usize> {
-        let held = self.db.reconcilable_import_effects().await?;
-        let mut updated = 0usize;
-        for (id, reason, unresolved) in held {
-            if reason == "smtp_unconfirmed" || unresolved.is_empty() {
-                continue;
-            }
-            for rkey in unresolved {
-                let id_owned = id.clone();
-                let rkey_owned = rkey.clone();
-                let delivery_row: Option<(String, String, Option<String>)> = self
-                    .db
-                    .with_conn(move |conn| {
-                        conn.query_row(
-                            "SELECT d.id, d.status, d.error_detail
-                             FROM import_notification_claims c
-                             JOIN notification_deliveries d ON d.id = c.delivery_id
-                             WHERE c.media_file_id = ?1 AND c.channel_digest = ?2",
-                            params![id_owned, rkey_owned],
-                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                        )
-                        .optional()
-                        .map_err(|e| MonarrError::Database(e.to_string()))
-                    })
-                    .await?;
-                if let Some((did, status, err_detail)) = delivery_row {
-                    match status.as_str() {
-                        "sent" => {
-                            let _ = self
-                                .db
-                                .reconcile_import_recipient(&id, &rkey, "sent", Some(&did), None)
-                                .await?;
-                            updated += 1;
-                        }
-                        "retrying" => {
-                            let _ = self
-                                .db
-                                .reconcile_import_recipient(
-                                    &id,
-                                    &rkey,
-                                    "retrying",
-                                    Some(&did),
-                                    err_detail.as_deref(),
-                                )
-                                .await?;
-                            updated += 1;
-                        }
-                        _ => {}
-                    }
-                }
-            }
+        let mut updated = 0;
+        for (file, route, id, state) in self.db.confirmed_import_deliveries().await? {
+            self.db
+                .reconcile_import_recipient(&file, &route, &state, Some(&id), None)
+                .await?;
+            updated += 1;
         }
         Ok(updated)
     }
@@ -1397,7 +1353,10 @@ impl NotificationsEngine {
         let mut deliveries = Vec::with_capacity(channels.len());
         let mut newly_sent = Vec::with_capacity(channels.len());
         for (ch, route) in channels.iter().zip(&routes) {
-            if prior_states.get(route).map(String::as_str) == Some("sent") {
+            if matches!(
+                prior_states.get(route).map(String::as_str),
+                Some("sent" | "uncertain" | "failed" | "suppressed")
+            ) {
                 continue;
             }
             let delivery = self
@@ -1622,8 +1581,33 @@ impl NotificationsEngine {
             )
             .await?;
         if delivery.id != claim_id {
-            self.stats.deduped.fetch_add(1, Ordering::Relaxed);
-            return Ok(delivery);
+            // Only a durable event can reconstruct a recipient after restart.
+            // A lost reply, missing deadline or altered payload is never a
+            // basis to send another message.
+            if effect_claim.is_none() || delivery.status != "retrying" {
+                self.stats.deduped.fetch_add(1, Ordering::Relaxed);
+                return Ok(delivery);
+            }
+            if delivery.attempts == 0
+                || !matches!(delivery.http_status, Some(429 | 503))
+                || delivery.retry_at.is_none()
+                || !delivery.id.starts_with(&format!("{scope}-"))
+            {
+                delivery.status = "uncertain".into();
+                delivery.error_detail = Some("Check the destination before sending again.".into());
+                delivery.retry_at = None;
+                self.update_delivery_row(&delivery).await?;
+                return Ok(delivery);
+            }
+            if delivery.attempts >= max_attempts {
+                delivery.status = "failed".into();
+                delivery.retry_at = None;
+                self.update_delivery_row(&delivery).await?;
+                return Ok(delivery);
+            }
+            if delivery.retry_at.is_some_and(|at| at > Utc::now()) {
+                return Ok(delivery);
+            }
         }
 
         // A replay must not spend rate budget or consume a circuit probe.
@@ -1647,7 +1631,7 @@ impl NotificationsEngine {
         let mut last_http_status: Option<u16> = None;
         let mut last_err: Option<String> = None;
 
-        for attempt in 1..=max_attempts {
+        for attempt in delivery.attempts.saturating_add(1)..=max_attempts {
             if let Some(DurableEffectClaim::Availability(id, route)) = effect_claim {
                 if let Some((status, reason)) = self
                     .availability_send_hold(id, route, ch, &sanitized)
@@ -1661,11 +1645,12 @@ impl NotificationsEngine {
                     return Ok(delivery);
                 }
             }
-            delivery.attempts = attempt;
-            delivery.status = "uncertain".into();
-            delivery.error_detail = Some("dispatch started, confirmation pending".into());
-            delivery.http_status = None;
-            self.update_delivery_row(&delivery).await?;
+            if !self.begin_delivery_attempt(&mut delivery).await? {
+                // A concurrent wake won the claim. Never publish a stale outcome.
+                return Err(MonarrError::Database(
+                    "Notification attempt already claimed".into(),
+                ));
+            }
             match self.send_single_attempt(ch, notif, &delivery.id).await {
                 SendOutcome::Success { status_code } => {
                     breaker.record_success();
@@ -1728,14 +1713,32 @@ impl NotificationsEngine {
                     if attempt < max_attempts {
                         self.stats.retried.fetch_add(1, Ordering::Relaxed);
                         delivery.status = "retrying".to_string();
-                        self.update_delivery_row(&delivery).await?;
                         let shift = (attempt - 1).min(4);
                         let exp_backoff = self.retry_base_delay.saturating_mul(1u32 << (shift * 2));
                         let capped_exp = exp_backoff.min(Duration::from_secs(30));
-                        let sleep_dur = retry_after
-                            .map(|d| d.min(Duration::from_secs(MAX_RETRY_AFTER_SECS)))
-                            .unwrap_or(capped_exp);
-                        tokio::time::sleep(sleep_dur).await;
+                        let sleep_dur = retry_after.unwrap_or(capped_exp);
+                        // Never shorten the receiver's refusal period. Durable
+                        // work can release its worker for a longer wait.
+                        if sleep_dur > Duration::from_secs(MAX_RETRY_AFTER_SECS)
+                            && (effect_claim.is_none() || sleep_dur > Duration::from_secs(86_400))
+                        {
+                            break;
+                        }
+                        let delay = sleep_dur.max(Duration::from_millis(1));
+                        let due = Utc::now()
+                            .timestamp_millis()
+                            .saturating_add(delay.as_millis() as i64);
+                        delivery.retry_at = DateTime::from_timestamp_millis(due);
+                        self.update_delivery_row(&delivery).await?;
+                        // Imports already have a persistent scheduler. Release
+                        // the worker so later files and recipients can proceed.
+                        if matches!(effect_claim, Some(DurableEffectClaim::Import(..)))
+                            || (effect_claim.is_some()
+                                && delay > Duration::from_secs(MAX_RETRY_AFTER_SECS))
+                        {
+                            return Ok(delivery);
+                        }
+                        tokio::time::sleep(delay).await;
                     }
                 }
             }
@@ -1857,8 +1860,17 @@ impl NotificationsEngine {
             .headers()
             .get(reqwest::header::RETRY_AFTER)
             .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.trim().parse::<u64>().ok())
-            .map(Duration::from_secs);
+            .and_then(|s| {
+                let value = s.trim();
+                value
+                    .parse::<u64>()
+                    .ok()
+                    .map(Duration::from_secs)
+                    .or_else(|| {
+                        let until = DateTime::parse_from_rfc2822(value).ok()?;
+                        (until.with_timezone(&Utc) - Utc::now()).to_std().ok()
+                    })
+            });
 
         let body_bytes = read_bounded_bytes(resp, 64 * 1024)
             .await
@@ -1942,6 +1954,8 @@ impl NotificationsEngine {
             attempts,
             http_status,
             error_detail: error_detail.map(redact_embedded_urls),
+            retry_at: None,
+            last_attempt_at: None,
             created_at,
             delivered_at,
         };
@@ -2090,26 +2104,77 @@ impl NotificationsEngine {
             .await
     }
 
+    /// The immutable ID and monotonic attempt number form the send claim.
+    /// A crash from this commit through receipt persistence is ambiguous.
+    async fn begin_delivery_attempt(
+        &self,
+        delivery: &mut NotificationDeliveryRecord,
+    ) -> Result<bool> {
+        let id = delivery.id.clone();
+        let generation = delivery.attempts;
+        let previous_due = delivery.retry_at.map(|d| d.timestamp_millis());
+        let started = Utc::now();
+        let claimed = self
+            .db
+            .with_conn(move |conn| {
+                conn.execute(
+                    "UPDATE notification_deliveries
+                 SET status='uncertain', attempts=attempts+1, last_attempt_at=?3,
+                     http_status=NULL, retry_at_ms=NULL, error_detail='Awaiting confirmation'
+                 WHERE id=?1 AND attempts=?2 AND (
+                    (attempts=0 AND status='uncertain' AND retry_at_ms IS NULL) OR
+                    (attempts>0 AND status='retrying' AND http_status IN (429,503)
+                     AND retry_at_ms=?4 AND retry_at_ms<=?5))",
+                    params![
+                        id,
+                        generation,
+                        started.to_rfc3339(),
+                        previous_due,
+                        started.timestamp_millis()
+                    ],
+                )
+                .map(|n| n == 1)
+                .map_err(|e| MonarrError::Database(e.to_string()))
+            })
+            .await?;
+        if claimed {
+            delivery.attempts += 1;
+            delivery.status = "uncertain".into();
+            delivery.last_attempt_at = Some(started);
+            delivery.retry_at = None;
+            delivery.http_status = None;
+            delivery.error_detail = None;
+        }
+        Ok(claimed)
+    }
+
     async fn update_delivery_row(&self, rec: &NotificationDeliveryRecord) -> Result<()> {
         let r = rec.clone();
         self.db
             .with_conn(move |conn| {
-                let changed = conn.execute(
-                    "UPDATE notification_deliveries
-                     SET status = ?2, attempts = ?3, http_status = ?4, error_detail = ?5, delivered_at = ?6
-                     WHERE id = ?1",
-                    params![
-                        r.id,
-                        r.status,
-                        i64::from(r.attempts),
-                        r.http_status.map(i64::from),
-                        r.error_detail,
-                        r.delivered_at.map(|d| d.to_rfc3339()),
-                    ],
-                )
-                .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let due = if r.status == "retrying" {
+                    r.retry_at.map(|d| d.timestamp_millis())
+                } else {
+                    None
+                };
+                let changed = conn
+                    .execute(
+                        "UPDATE notification_deliveries
+                 SET status=?2, http_status=?4, error_detail=?5, delivered_at=?6, retry_at_ms=?7
+                 WHERE id=?1 AND attempts=?3 AND status IN ('uncertain','retrying')",
+                        params![
+                            r.id,
+                            r.status,
+                            r.attempts,
+                            r.http_status.map(i64::from),
+                            r.error_detail,
+                            r.delivered_at.map(|d| d.to_rfc3339()),
+                            due
+                        ],
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
                 if changed != 1 {
-                    return Err(MonarrError::Database("notification claim missing".into()));
+                    return Err(MonarrError::Database("Notification attempt changed".into()));
                 }
                 Ok(())
             })
@@ -3348,7 +3413,7 @@ const CHANNEL_SELECT_SQL: &str = "SELECT
 const DELIVERY_SELECT_SQL: &str = "SELECT
     id, channel_id, channel_name, channel_kind, event_kind, severity,
     title, message, status, attempts, http_status, error_detail,
-    created_at, delivered_at
+    created_at, delivered_at, retry_at_ms, last_attempt_at
  FROM notification_deliveries";
 
 fn parse_dt(raw: &str) -> DateTime<Utc> {
@@ -3416,6 +3481,10 @@ fn map_delivery_row(
         error_detail: row.get(11)?,
         created_at: parse_dt(&row.get::<_, String>(12)?),
         delivered_at: row.get::<_, Option<String>>(13)?.map(|s| parse_dt(&s)),
+        retry_at: row
+            .get::<_, Option<i64>>(14)?
+            .and_then(DateTime::from_timestamp_millis),
+        last_attempt_at: row.get::<_, Option<String>>(15)?.map(|s| parse_dt(&s)),
     })
 }
 
@@ -4013,6 +4082,84 @@ pub(crate) mod tests {
         assert!(captures
             .iter()
             .all(|(_, _, body)| !String::from_utf8_lossy(body).contains("never-save-this")));
+    }
+
+    #[tokio::test]
+    async fn import_effect_restarts_at_the_retry_deadline_with_one_generation() -> Result<()> {
+        let (addr, received, calls) = spawn_mock_receiver().await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("retry.db");
+        let db = Database::open(&path)?;
+        db.record_import_event(&import_fixture(&db, dir.path(), "retry").await)
+            .await?;
+        let mut cfg = import_channels(addr);
+        cfg.channels.truncate(1);
+        cfg.channels[0].target = format!("http://{addr}/flaky");
+        cfg.max_retries = 3;
+        let engine = NotificationsEngine::new(cfg.clone(), db.clone(), EventBus::default())
+            .with_retry_base_delay(Duration::from_secs(30));
+        engine.dispatch_import("retry").await?;
+        let before = engine.list_deliveries(None, 1).await?.pop().unwrap();
+        assert_eq!(before.status, "retrying");
+        assert_eq!(before.http_status, Some(503));
+        assert_eq!(before.attempts, 1);
+        assert!(before.retry_at > before.last_attempt_at);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        drop((engine, db));
+        let db = Database::open(&path)?;
+        let engine = NotificationsEngine::new(cfg, db.clone(), EventBus::default());
+        assert!(db.due_import_effects().await?.is_empty());
+        // Even a duplicate wake before the deadline spends no rate budget.
+        engine.dispatch_import("retry").await?;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(db.due_import_effects().await?.is_empty());
+        db.with_conn(|c| {
+            c.execute_batch(
+                "UPDATE notification_deliveries SET retry_at_ms=0 WHERE status='retrying';",
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))
+        })
+        .await?;
+        assert_eq!(db.due_import_effects().await?, vec!["retry"]);
+        engine.dispatch_import("retry").await?;
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(received.lock().await.len(), 1);
+        let mut after = engine.list_deliveries(None, 1).await?.pop().unwrap();
+        assert_eq!(after.id, before.id);
+        assert_eq!(after.attempts, 2);
+        assert_eq!(after.status, "sent");
+        assert!(after.retry_at.is_none());
+        assert!(!engine.begin_delivery_attempt(&mut after).await?);
+        assert!(engine.update_delivery_row(&before).await.is_err());
+        assert_eq!(import_state(&db, "retry").await, "done");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn import_effect_confirmed_receipt_advances_behind_manual_holds() -> Result<()> {
+        let db = Database::open_in_memory()?;
+        db.with_conn(|c| c.execute_batch(
+            "WITH RECURSIVE n(v) AS(VALUES(1) UNION ALL SELECT v+1 FROM n WHERE v<33)
+             INSERT INTO import_effects(media_file_id,catalog_item_id,kind,revision,imported_at,state,reason,updated_at)
+             SELECT printf('%02d',v),'series','tv',zeroblob(32),'now','held','smtp_unconfirmed',v FROM n;
+             UPDATE import_effects SET reason='check_delivery_history' WHERE media_file_id='33';
+             INSERT INTO notification_deliveries(id,channel_name,channel_kind,event_kind,title,message,status,attempts,created_at)
+             VALUES ('delivered','test','webhook','import','','','sent',1,'now');"
+        ).map_err(|e| MonarrError::Database(e.to_string()))).await?;
+        db.record_import_recipient_outcome(
+            "33",
+            &"f".repeat(64),
+            "uncertain",
+            Some("delivered"),
+            None,
+        )
+        .await?;
+        let engine = NotificationsEngine::new(Default::default(), db.clone(), EventBus::default());
+        assert_eq!(engine.reconcile_held_import_effects().await?, 1);
+        assert_eq!(import_state(&db, "33").await, "done");
+        assert_eq!(engine.reconcile_held_import_effects().await?, 0);
+        assert_eq!(db.reconcilable_import_effects().await?.len(), 32);
+        Ok(())
     }
 
     #[tokio::test]

@@ -3683,6 +3683,111 @@ fn valid_port(raw: &str) -> Option<u16> {
     raw.trim().parse::<u16>().ok().filter(|p| *p != 0)
 }
 
+fn delivery_status(row: &Value) -> (&'static str, &'static str, &'static str) {
+    match s_field(row, &["status"]) {
+        "sent" => ("Delivered", "badge ok", ""),
+        "retrying" if !s_field(row, &["retry_at"]).is_empty() => (
+            "Retry scheduled",
+            "badge info",
+            "Monarr will try again automatically.",
+        ),
+        "dry_run" => ("Preview", "badge", "No message was sent."),
+        "failed" => (
+            "Delivery failed",
+            "badge danger",
+            "Check the channel settings before testing again.",
+        ),
+        "revoked" | "suppressed_opt_out" | "suppressed" => (
+            "Skipped",
+            "badge",
+            "The recipient or channel no longer accepts this alert.",
+        ),
+        "rate_limited" => (
+            "Rate limited",
+            "badge warn",
+            "The channel has reached its sending limit.",
+        ),
+        _ => (
+            "Delivery uncertain",
+            "badge warn",
+            "Check the destination before sending again.",
+        ),
+    }
+}
+
+fn delivery_history(app: AppState, history: PortalRead) -> AnyView {
+    let summary = d::dyn_v_boxed(Box::new(move || {
+        let (checks, scheduled) = history.data.with(|data| {
+            let mut checks = 0;
+            let mut scheduled = 0;
+            for row in arr_field(data, &["deliveries"]) {
+                match delivery_status(row).0 {
+                    "Delivery uncertain" | "Delivery failed" => checks += 1,
+                    "Retry scheduled" => scheduled += 1,
+                    _ => {}
+                }
+            }
+            (checks, scheduled)
+        });
+        let mut title = "Recent deliveries".to_string();
+        if checks > 0 {
+            title.push_str(&format!(" · {checks} to check"));
+        }
+        if scheduled > 0 {
+            title.push_str(&format!(" · {scheduled} scheduled"));
+        }
+        if history.error.get().is_some() {
+            title.push_str(" · History unavailable");
+        }
+        d::strong_t(title)
+    }));
+    let body = d::dyn_v_boxed(Box::new(move || {
+        let data = match portal_response(app, history, "Loading delivery history…") {
+            Ok(data) => data,
+            Err(view) => return view,
+        };
+        let rows = arr_field(&data, &["deliveries"]);
+        if rows.is_empty() {
+            return d::div_s("field-hint", "Channel tests and alerts will appear here.");
+        }
+        let masked = app.incognito.get();
+        let mut items = Vec::new();
+        for row in rows {
+            let (label, tone, help) = delivery_status(row);
+            let channel = if masked {
+                "Notification"
+            } else {
+                s_field(row, &["channel_name", "channel_kind"])
+            };
+            let when = if label == "Retry scheduled" {
+                format!(
+                    "Next attempt · {}",
+                    crate::api::short_iso_time(s_field(row, &["retry_at"]))
+                )
+            } else {
+                crate::api::short_iso_time(s_field(
+                    row,
+                    &["delivered_at", "last_attempt_at", "created_at"],
+                ))
+            };
+            let mut detail = vec![
+                d::strong_t(channel.to_string()),
+                d::div_t("field-hint", when),
+            ];
+            if !help.is_empty() {
+                detail.push(d::div_s("field-hint", help));
+            }
+            items.push(d::el2(
+                "subbox row",
+                d::el("mw-0 f-1", detail),
+                d::span_t(tone, label.into()),
+            ));
+        }
+        d::el("stack", items)
+    }));
+    d::details_box("card", "card-title", summary, vec![body])
+}
+
 pub(crate) fn render_notifications_workspace(app: AppState) -> AnyView {
     let email_st = d::sig_null();
     let email_busy = RwSignal::new(Option::<&'static str>::None);
@@ -3711,6 +3816,7 @@ pub(crate) fn render_notifications_workspace(app: AppState) -> AnyView {
     let send_body = d::sig_str("Test notification from Monarr.");
 
     let channels = PortalRead::new();
+    let history = PortalRead::new();
     let channel_epoch = RwSignal::new(0u64);
     let channel_busy = d::sig_bool(false);
     let ch_action_busy_id = RwSignal::new(Option::<String>::None);
@@ -3808,7 +3914,13 @@ pub(crate) fn render_notifications_workspace(app: AppState) -> AnyView {
                 channels,
                 channel_epoch,
             );
+            read_portal(
+                "/api/v1/notifications/deliveries?limit=12".into(),
+                history,
+                channel_epoch,
+            );
         } else {
+            history.reset();
             channels.reset();
         }
     });
@@ -4465,7 +4577,11 @@ pub(crate) fn render_notifications_workspace(app: AppState) -> AnyView {
                             let name = s_field(&n, &["name", "kind"]).to_string();
                             let kind =
                                 s_field(&n, &["kind", "channel_type", "provider"]).to_string();
-                            let target = s_field(&n, &["target", "webhook_url", "url"]).to_string();
+                            let masked = app.incognito.get();
+                            let name = if masked { "Notification channel".to_owned() } else { name };
+                            let target = if masked { String::new() } else {
+                                s_field(&n, &["target", "webhook_url", "url"]).to_string()
+                            };
                             let enabled = b_field(&n, &["enabled"]);
                             let id_t = StoredValue::new(id.clone());
                             let id_tog = StoredValue::new(id.clone());
@@ -4515,14 +4631,12 @@ pub(crate) fn render_notifications_workspace(app: AppState) -> AnyView {
                                                 ),
                                                 json!({}),
                                                 Box::new(move |v| {
+                                                    let _ = local_tick.try_update(|n| *n += 1);
                                                     match s_field(&v, &["status"]) {
                                                         "sent" => app.toast("ok", "Test notification sent"),
                                                         "dry_run" => app.toast("info", "Dry run completed. No notification was sent."),
-                                                        "failed" => {
-                                                            let err = s_field(&v, &["error_detail", "error", "message"]);
-                                                            app.toast("danger", if err.is_empty() { "Test notification failed" } else { err });
-                                                        }
-                                                        _ => app.toast("warn", "Notification delivery unconfirmed"),
+                                                        "failed" => app.toast("danger", "Test failed. Check the channel settings."),
+                                                        _ => app.toast("warn", "Delivery uncertain. Check the destination before sending again."),
                                                     }
                                                 }),
                                                 Box::new(move |e| app.toast("danger", e)),
@@ -4612,6 +4726,10 @@ pub(crate) fn render_notifications_workspace(app: AppState) -> AnyView {
                     d::div_t("banner warn", "Unsaved email settings. Save before leaving this page or testing your changes.".into())
                 }),
             ),
+            d::show_if_boxed(
+                Box::new(move || app.is_module_running("notifications")),
+                Box::new(move || delivery_history(app, history)),
+            ),
             d::el("two-col", vec![email_editor, channels_card]),
         ],
     )
@@ -4627,6 +4745,18 @@ mod tests {
     use crate::api::{arr_field, s_field};
     use crate::json_lite::json;
     use crate::state::AuthSession;
+
+    #[test]
+    fn notification_history_never_promises_an_unconfirmed_retry() {
+        let state = |row| super::delivery_status(&row).0;
+        assert_eq!(
+            state(json!({"status":"retrying","retry_at":"2026-12-28T12:00:00Z"})),
+            "Retry scheduled"
+        );
+        assert_eq!(state(json!({"status":"retrying"})), "Delivery uncertain");
+        assert_eq!(state(json!({"status":"uncertain"})), "Delivery uncertain");
+        assert_eq!(state(json!({"status":"sent"})), "Delivered");
+    }
 
     #[test]
     fn details_keep_the_original_language_and_deduplicate_other_spoken_languages() {

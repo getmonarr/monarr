@@ -1346,6 +1346,40 @@ impl Database {
         .await
     }
 
+    /// The manual review list can be arbitrarily long. Select only
+    /// outstanding recipients with *new* confirmed evidence before LIMIT.
+    /// Resolving a row removes it from this ordered page, including when a
+    /// sibling on the same message remains uncertain.
+    pub async fn confirmed_import_deliveries(
+        &self,
+    ) -> Result<Vec<(String, String, String, String)>> {
+        self.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT e.media_file_id,c.channel_digest,d.id,d.status
+                 FROM import_effects e
+                 JOIN import_notification_claims c USING(media_file_id)
+                 JOIN notification_deliveries d ON d.id=c.delivery_id
+                 JOIN kv_settings k ON k.key=?1||e.media_file_id
+                 JOIN json_each(k.value_json,'$.recipients') r ON r.key=c.channel_digest
+                 WHERE e.state='held' AND e.reason IN ('check_delivery_history','delivery_failed')
+                   AND json_extract(r.value,'$.state') IN ('uncertain','retrying','pending')
+                   AND (d.status='sent' OR (
+                     d.status='retrying' AND d.http_status IN (429,503) AND d.attempts>0
+                     AND d.retry_at_ms IS NOT NULL AND json_extract(r.value,'$.state')<>'retrying'))
+                 ORDER BY e.updated_at,e.media_file_id,c.channel_digest LIMIT 32",
+                )
+                .map_err(db_error)?;
+            let rows = stmt
+                .query_map([IMPORT_RECIPIENTS_PREFIX], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                })
+                .map_err(db_error)?;
+            rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db_error)
+        })
+        .await
+    }
+
     /// Discovers held/uncertain import effects that still require per-recipient
     /// reconciliation, keeping accepted notifications discoverable past broadcast lag.
     pub async fn reconcilable_import_effects(&self) -> Result<Vec<(String, String, Vec<String>)>> {
@@ -2063,7 +2097,7 @@ fn recompute_import_effect_aggregate_tx(
     let has_pending = ledger.recipients.values().any(|r| r.state == "pending");
     let has_failed = ledger.recipients.values().any(|r| r.state == "failed");
 
-    if has_uncertain {
+    if has_uncertain && !has_retrying {
         conn.execute(
             "UPDATE import_effects
              SET state = 'held',
@@ -2077,8 +2111,14 @@ fn recompute_import_effect_aggregate_tx(
         conn.execute(
             "UPDATE import_effects
              SET state = 'pending', reason = 'retry', attempts = attempts + 1,
-                 next_attempt = unixepoch(), updated_at = unixepoch()
-             WHERE media_file_id = ?1 AND state IN ('pending', 'held')",
+                 next_attempt = coalesce((
+                   SELECT min((d.retry_at_ms+999)/1000)
+                   FROM import_notification_claims c
+                   JOIN notification_deliveries d ON d.id=c.delivery_id
+                   WHERE c.media_file_id=?1 AND d.status='retrying' AND d.http_status IN (429,503)
+                     AND d.attempts>0 AND d.retry_at_ms IS NOT NULL
+                 ),unixepoch()), updated_at = unixepoch()
+             WHERE media_file_id = ?1 AND state IN ('pending', 'held') AND coalesce(reason,'')<>'smtp_unconfirmed'",
             params![media_file_id],
         )
         .map_err(db_error)?;

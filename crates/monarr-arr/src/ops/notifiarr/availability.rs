@@ -832,6 +832,11 @@ impl NotificationsEngine {
                 }
                 Err(e) => return Err(e),
             };
+            // A prior worker scheduled this retry before interruption.
+            // The transaction already set the next wake. Keep it pending.
+            if delivery.status == "retrying" {
+                return Ok(());
+            }
             let ledger_status = match delivery.status.as_str() {
                 "sent" => "sent",
                 "uncertain" => "uncertain",

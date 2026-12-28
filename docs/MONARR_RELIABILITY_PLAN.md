@@ -58,11 +58,13 @@ A rejected candidate never changes a live engine. After commit, a dropped task o
 
 In a local file-backed debug fixture, **1,024** due rows were each claimed and deferred once in **343 ms**. Previously, periodic wakeups alone separated the first and last page starts by 930 seconds. The fixture measures scheduling and database writes, excluding real client or disk transfer time. A stalled client withheld its reply until a second client's verified episode was present in the library. The unconfirmed receipt stayed unresolved. Both orders of the event and receipt race produced one publication. Page depth, oldest due age, lock wait and failed client count are available in tracing without file names.
 
-### 4. Make notification retries survive restart
+### 4. Retry confirmed notification refusals after restart · implemented on local main
 
-[Delivery](../crates/monarr-arr/src/ops/notifiarr.rs) writes “retrying” before sleeping. After interruption, a previous attempt can return the old delivery claim without issuing another send. [Import effects](../crates/monarr-db/src/import_effects.rs) can mark the retry due immediately. A worker can repeatedly revisit the same row. Separately, the oldest 32 held entries can be occupied by rows the automatic reconciler skips.
+[Migration 77](../crates/monarr-db/migrations/0077_notification_retry_deadlines.sql) adds the next eligible time and last attempt time. [Delivery](../crates/monarr-arr/src/ops/notifiarr.rs) uses the same receipt ID and a monotonically increasing attempt number. The send claim checks the current attempt, exact deadline and confirmed 429 or 503 before marking a retry in progress. A lost reply or a legacy retry without that evidence stays uncertain. Reopening never replays arbitrary one-off messages. Durable import and availability notifications rebuild their destinations from current settings.
 
-Persist next eligible time, attempt number and claim generation together. Permit retry only for a confirmed retryable outcome. Hold ambiguous sends for review, including older records with insufficient evidence. Filter automatic candidates before the limit and use a stable cursor. Show **Retry scheduled**, **Delivery uncertain** or **Delivered** with the last known time. After interruption during backoff require zero sends before due, one eligible retry afterward, no automatic replay of uncertain sends and progress for a recoverable row behind 32 manual holds. Start with reporting and schedule generation before enabling sends.
+The import worker releases its slot during backoff. Confirmation checks [filter automatic candidates before taking 32](../crates/monarr-db/src/import_effects.rs). Manual holds remain available for inspection. **Settings → Notifications → Recent deliveries** shows the latest 12 outcomes, how many need checking and the scheduled local time. It omits message bodies, destinations and raw errors.
+
+The file-backed restart check recorded no second request before the deadline, one afterward and one accepted message. A stale completion could not replace that result. A separate fixture resolved a receipt behind 32 manual holds. A version 76 upgrade preserved a confirmed delivery and held the old retry for review.
 
 ### 5. Make transfer progress and recovery trustworthy
 
