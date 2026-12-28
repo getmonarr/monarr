@@ -1579,6 +1579,27 @@ async fn cross_branch_ui_web_additive_json_contracts_hold() {
     assert_eq!(rotated["raw_token"], rotated["token_once"]);
     assert_eq!(rotated["raw_xc_password"], rotated["xc_password_once"]);
     assert!(rotated["xc_username"].as_str().unwrap().starts_with("u_"));
+    assert_ne!(rotated["token_once"], created_cli["token_once"]);
+    engine.livetv_revoke_client(&cli_id).await.unwrap();
+    assert!(engine.livetv_rotate_client(&cli_id).await.is_err());
+    let revoked = engine
+        .db()
+        .get_livetv_client_token(&cli_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!revoked.enabled && revoked.revoked_at.is_some());
+    for constraints in [
+        json!({"enabled": false}),
+        json!({"expires_at": "2000-01-01T00:00:00Z"}),
+        json!({"expires_at": "invalid"}),
+    ] {
+        let mut input = constraints;
+        input["name"] = json!("Inactive player");
+        let client = engine.livetv_upsert_client(input).await.unwrap();
+        let id = client["client"]["id"].as_str().unwrap();
+        assert!(engine.livetv_rotate_client(id).await.is_err());
+    }
 
     // 7. livetv_endpoints_preview exposes top-level `hdhr_url`, `m3u_url`, `xmltv_url`, `xc_url`
     let eps = engine

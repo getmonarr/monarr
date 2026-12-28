@@ -226,11 +226,7 @@ pub fn ip_matches_cidr(ip: IpAddr, cidr: &str) -> bool {
     }
 }
 
-pub fn is_token_active_and_scoped(
-    row: &LiveTvClientTokenRow,
-    scope: ClientProtocolScope,
-    peer_ip: Option<IpAddr>,
-) -> bool {
+pub(crate) fn is_client_active(row: &LiveTvClientTokenRow) -> bool {
     if !row.enabled || row.revoked_at.is_some() {
         return false;
     }
@@ -242,6 +238,17 @@ pub fn is_token_active_and_scoped(
         if exp_dt.with_timezone(&Utc) <= Utc::now() {
             return false;
         }
+    }
+    true
+}
+
+pub fn is_token_active_and_scoped(
+    row: &LiveTvClientTokenRow,
+    scope: ClientProtocolScope,
+    peer_ip: Option<IpAddr>,
+) -> bool {
+    if !is_client_active(row) {
+        return false;
     }
     let scope_ok = match scope {
         ClientProtocolScope::Hdhr => row.allow_hdhr,

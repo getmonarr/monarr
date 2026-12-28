@@ -251,7 +251,7 @@ pub struct LiveTvChannelProfileItemRow {
     pub custom_number: Option<f64>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LiveTvClientTokenRow {
     pub id: String,
     pub name: String,
@@ -2951,9 +2951,43 @@ impl Database {
     }
 
     pub async fn upsert_livetv_client_token(&self, row: &LiveTvClientTokenRow) -> Result<()> {
-        let row = row.clone();
+        let existing = self.get_livetv_client_token(&row.id).await?;
+        self.save_livetv_client_token(row, existing.as_ref()).await
+    }
+
+    /// Check the version read before generating credentials in the same transaction as the write.
+    /// A concurrent client connection may update last-used details without invalidating the edit.
+    pub async fn save_livetv_client_token(
+        &self,
+        row: &LiveTvClientTokenRow,
+        expected: Option<&LiveTvClientTokenRow>,
+    ) -> Result<()> {
+        let mut row = row.clone();
+        let mut expected = expected.cloned();
         self.with_conn(move |conn| {
-            conn.execute(
+            let tx = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let current = tx
+                .query_row(
+                    &format!("SELECT {CLIENT_TOKEN_COLS} FROM livetv_client_tokens WHERE id = ?1"),
+                    params![row.id],
+                    map_client_token,
+                )
+                .optional()
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            if let (Some(before), Some(now)) = (&mut expected, &current) {
+                before.last_ip.clone_from(&now.last_ip);
+                before.last_used_at.clone_from(&now.last_used_at);
+                row.last_ip.clone_from(&now.last_ip);
+                row.last_used_at.clone_from(&now.last_used_at);
+            }
+            if current != expected {
+                return Err(MonarrError::Policy(
+                    "Live TV client changed. Reload Client Links before trying again.".into(),
+                ));
+            }
+            tx.execute(
                 "INSERT INTO livetv_client_tokens (
                     id, name, user_id, profile_id, stream_profile_id, token_prefix, token_hash,
                     xc_username, xc_password_hash, allowed_cidrs_json, max_concurrent_streams,
@@ -3007,7 +3041,7 @@ impl Database {
                 ],
             )
             .map_err(|e| MonarrError::Database(e.to_string()))?;
-            Ok(())
+            tx.commit().map_err(|e| MonarrError::Database(e.to_string()))
         })
         .await
     }
@@ -4659,10 +4693,34 @@ mod tests {
             .await
             .unwrap());
 
+        let mut rotated = by_hash.clone();
+        rotated.token_hash = "replacement".into();
+        db.save_livetv_client_token(&rotated, Some(&by_hash))
+            .await
+            .unwrap();
+        let saved = db.get_livetv_client_token("tok-1").await.unwrap().unwrap();
+        assert_eq!(saved.last_ip.as_deref(), Some("192.168.1.50"));
+        assert!(db
+            .save_livetv_client_token(&by_hash, Some(&by_hash))
+            .await
+            .is_err());
+        assert!(db.save_livetv_client_token(&by_hash, None).await.is_err());
+
         assert!(db.revoke_livetv_client_token("tok-1").await.unwrap());
+        assert!(db
+            .save_livetv_client_token(&by_hash, Some(&saved))
+            .await
+            .is_err());
         let revoked = db.get_livetv_client_token("tok-1").await.unwrap().unwrap();
         assert!(!revoked.enabled);
         assert!(revoked.revoked_at.is_some());
+        assert_eq!(revoked.token_hash, "replacement");
+        assert!(db.delete_livetv_client_token("tok-1").await.unwrap());
+        assert!(db
+            .save_livetv_client_token(&by_hash, Some(&saved))
+            .await
+            .is_err());
+        assert!(db.get_livetv_client_token("tok-1").await.unwrap().is_none());
 
         // Pepper derivation is deterministic.
         let v = VaultKey::from_raw_key([0x77; 32]);

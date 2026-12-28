@@ -732,7 +732,11 @@ pub(crate) fn check_ws_query_token(cfg: &WebConfig, token: Option<&str>) -> bool
 
 pub(crate) fn err_status(e: &MonarrError) -> StatusCode {
     match e {
-        MonarrError::Policy(msg) if msg.starts_with("duplicate catalog item:") => {
+        MonarrError::Policy(msg)
+            if msg.starts_with("duplicate catalog item:")
+                || msg.starts_with("Live TV client changed.")
+                || msg.starts_with("Live TV client is inactive.") =>
+        {
             StatusCode::CONFLICT
         }
         MonarrError::Policy(_) => StatusCode::FORBIDDEN,

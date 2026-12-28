@@ -2209,7 +2209,9 @@ impl LiveTvEngine {
                 .map(|e| e.created_at.clone())
                 .unwrap_or(now),
         };
-        self.db.upsert_livetv_client_token(&row).await?;
+        self.db
+            .save_livetv_client_token(&row, existing.as_ref())
+            .await?;
         Ok(json!({
             "client": row,
             "token_once": raw_token_once,
@@ -2226,11 +2228,15 @@ impl LiveTvEngine {
             .get_livetv_client_token(id)
             .await?
             .ok_or_else(|| MonarrError::NotFound(format!("client token '{id}' not found")))?;
+        if !protocols::auth::is_client_active(&row) {
+            return Err(MonarrError::Policy(
+                "Live TV client is inactive. Issue a new token to grant access.".into(),
+            ));
+        }
+        let existing = row.clone();
         let (raw_token, prefix, hash) = generate_client_token()?;
         row.token_prefix = prefix;
         row.token_hash = hash;
-        row.enabled = true;
-        row.revoked_at = None;
         let xc_password_once = if row.xc_username.is_some() {
             let (pw, pw_hash) = generate_xc_password(&self.vault)?;
             row.xc_password_hash = Some(pw_hash);
@@ -2238,7 +2244,9 @@ impl LiveTvEngine {
         } else {
             None
         };
-        self.db.upsert_livetv_client_token(&row).await?;
+        self.db
+            .save_livetv_client_token(&row, Some(&existing))
+            .await?;
         Ok(json!({
             "client": row,
             "token_once": raw_token,
