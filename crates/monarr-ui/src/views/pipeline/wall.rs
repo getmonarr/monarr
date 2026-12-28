@@ -709,9 +709,9 @@ pub(crate) fn home_wall(app: AppState) -> AnyView {
         }
     };
     view! {
-        <section class="wall-block" aria-label="Everything you have">
+        <section class="wall-block" aria-label="Recent transfers">
             <div class="sheet-head">
-                <h3>"Everything you have"</h3>
+                <h3>"Recent transfers"</h3>
                 <span>{summary}</span>
                 {d::btn("btn sm", "Open Activity", move || {
                     open_workspace(app, Route::Pipeline(PipelineTab::Transfers))

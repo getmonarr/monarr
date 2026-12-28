@@ -972,3 +972,11 @@
   .automation-page .check-row { min-height: 44px; }
   .guardian-page .subbox :is(.btn, .work-disclosure > summary) { min-height: 44px; }
 }
+
+.home-welcome { padding: clamp(18px, 3vw, 32px); gap: 20px; }
+.home-welcome strong { font-size: var(--text-md); }
+.home-welcome .workspace-description { max-width: 60ch; }
+.home-welcome .btn { min-height: 40px; padding-inline: 14px; }
+@media (max-width: 480px) {
+  .home-welcome .btn { width: 100%; min-height: 44px; }
+}

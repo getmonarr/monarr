@@ -44,6 +44,9 @@ pub(super) fn view(app: AppState, queue: Queue) -> AnyView {
         if report.is_null() && has_client && needs == 0 {
             return text("Checking your downloads…");
         }
+        if report.as_bool() == Some(false) && needs == 0 {
+            return text("Download status unavailable");
+        }
         let mut line = vec![text_s(needs_sentence(needs))];
         if report.as_bool() == Some(false) {
             line.push(span_t(
@@ -59,8 +62,10 @@ pub(super) fn view(app: AppState, queue: Queue) -> AnyView {
                     text_s(after),
                 ],
             ));
-        } else if !report.is_null() {
-            line.push(span_t("quiet", " Nothing is downloading.".into()));
+        } else if i_field(&report, &["active"]) > 0 {
+            let active = i_field(&report, &["active"]);
+            let noun = if active == 1 { "transfer" } else { "transfers" };
+            line.push(span_t("quiet", format!(" {active} active {noun}.")));
         }
         line.into_any()
     };

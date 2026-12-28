@@ -95,6 +95,11 @@ pub fn week_shelf(app: AppState) -> AnyView {
             Some(Err(())) => crate::components::dom::el2("flex wrap", text("The calendar could not be read."), btn("btn sm", "Try again", move || app.trigger_refresh())),
             Some(Ok(events)) => {
                 let today = local_today();
+                if !events.iter().any(|event| {
+                    event.date.is_some_and(|day| day >= today && day < today.add_days(DAYS as i64))
+                }) {
+                    return crate::components::dom::div_s("field-hint","No releases scheduled in the next seven days.");
+                }
                 let days = (0..DAYS as i64)
                     .map(|n| {
                         let day = today.add_days(n);

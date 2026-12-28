@@ -235,6 +235,15 @@ pub fn overview_view() -> AnyView {
             )
         })
     });
+    let first_run = Memo::new(move |_| {
+        !tx_banner_dismissed.get()
+            && transition_status.with(|v| b_field(v, &["first_boot_recommended"]))
+    });
+    let welcome = Memo::new(move |_| {
+        first_run.get()
+            && queue.needs.get() == 0
+            && attention.with(|r| r.as_bool() != Some(false) && i_field(r, &["total"]) == 0)
+    });
     let banners = dyn_v(move || {
         let st = app.status.get();
         let read_only = (!st.is_null() && super::settings_setup::runtime_locked(&st))
@@ -246,12 +255,13 @@ pub fn overview_view() -> AnyView {
         ));
         let tx = transition_status.get();
         let tx_phase = s_field(&tx, &["phase"]).to_string();
-        let tx_first_boot = b_field(&tx, &["first_boot_recommended"]);
+        let tx_first_boot = first_run.get();
         let tx_in_progress = matches!(
             tx_phase.as_str(),
             "discovered" | "shadow_synced" | "parity_verified" | "cutover_ready"
         );
-        let show_tx_banner = !tx_banner_dismissed.get() && (tx_first_boot || tx_in_progress);
+        // Hiding the initial invitation must never hide a subsequent migration.
+        let show_tx_banner = tx_first_boot || tx_in_progress;
         let tx_score = tx
             .get("parity")
             .map(|p| i_field(p, &["overall_score"]))
@@ -260,11 +270,11 @@ pub fn overview_view() -> AnyView {
         let mut list = Vec::<AnyView>::new();
         if show_tx_banner {
             let msg = if tx_first_boot {
-                span_kids(
+                el(
                     "",
                     vec![
-                        strong_t("Set up your stack".to_string()),
-                        text(" · Configure storage roots, download clients & indexers, or migrate an existing *arr stack."),
+                        strong_t("Start with your library".to_string()),
+                        p_s("workspace-description","Choose what you want to do. You can browse files you already own without connecting a downloader."),
                     ],
                 )
             } else {
@@ -276,17 +286,17 @@ pub fn overview_view() -> AnyView {
                 span_kids(
                     "flex wrap",
                     vec![
-                        strong_t("Transition in progress".to_string()),
+                        strong_t("Migration in progress".to_string()),
                         status_badge("accent", lbl),
                     ],
                 )
             };
             let mut actions = if tx_first_boot {
                 vec![
-                    btn("btn sm primary", "Set up new stack", move || {
+                    btn("btn sm primary", "Set up Monarr", move || {
                         app.navigate(Route::Settings(SettingsTab::Setup))
                     }),
-                    btn("btn sm", "Migrate *arr stack", move || {
+                    btn("btn sm", "Move from another app", move || {
                         app.navigate(Route::Settings(SettingsTab::Transition))
                     }),
                 ]
@@ -295,16 +305,20 @@ pub fn overview_view() -> AnyView {
                     app.navigate(Route::Settings(SettingsTab::Transition))
                 })]
             };
-            actions.push(btn("btn sm ghost", "Dismiss", move || {
-                set_stored("monarr_tx_banner_dismissed", "true", true);
-                tx_banner_dismissed.set(true);
-            }));
+            if tx_first_boot {
+                actions.push(btn("btn sm ghost", "Set up later", move || {
+                    set_stored("monarr_tx_banner_dismissed", "true", true);
+                    tx_banner_dismissed.set(true);
+                    app.toast("info", "You can return to setup from Manage.");
+                }));
+            }
             list.push(el(
-                "banner info",
-                vec![
-                    el("flex wrap", vec![icon(IconKind::Play, 16), msg]),
-                    el("flex wrap", actions),
-                ],
+                if tx_first_boot {
+                    "card stack home-welcome"
+                } else {
+                    "banner info"
+                },
+                vec![msg, el("flex wrap", actions)],
             ));
         }
         let setup = list;
@@ -451,6 +465,7 @@ pub fn overview_view() -> AnyView {
                 peer_requests,
             ));
         }
+        let setup_only = list.is_empty() && !setup.is_empty();
         list.extend(setup);
         let current = incidents.get();
         if let Some(Err(ref err)) = current {
@@ -471,6 +486,9 @@ pub fn overview_view() -> AnyView {
         }
         if list.is_empty() && matches!(current, None | Some(Ok(_))) {
             return empty();
+        }
+        if setup_only && list.len() == 1 && queue.needs.get() == 0 {
+            return el("overview-alerts", list);
         }
         let name = if queue.needs.get() > 0 {
             "Needs you"
@@ -635,7 +653,13 @@ pub fn overview_view() -> AnyView {
             el(
                 "workspace-heading",
                 vec![
-                    headline::view(app, queue),
+                    dyn_v(move || {
+                        if welcome.get() {
+                            h2_cls("workspace-title headline", vec![text("Welcome to Monarr")])
+                        } else {
+                            headline::view(app, queue)
+                        }
+                    }),
                     el(
                         "flex wrap",
                         vec![
@@ -657,7 +681,7 @@ pub fn overview_view() -> AnyView {
                     el("overview-attention", vec![banners, incident_rows]),
                     frames::arriving(app, attention),
                     show_if(
-                        move || dashboard.shows(Widget::Calendar),
+                        move || !welcome.get() && dashboard.shows(Widget::Calendar),
                         move || {
                             dyn_v(move || {
                                 admin
@@ -707,7 +731,7 @@ pub fn overview_view() -> AnyView {
                         }),
                     )
                 }),
-                Widget::Playing => now_playing(app),
+                Widget::Playing => show_if(move || !welcome.get(), move || now_playing(app)),
                 // Shown beside what needs you, not as a tile.
                 Widget::Calendar => empty(),
                 Widget::Find => find_and_add(app),
@@ -721,7 +745,7 @@ pub fn overview_view() -> AnyView {
                 Widget::Events => event_viewer(app),
             }),
             show_if(
-                move || app.has_transfer_client(),
+                move || app.has_transfer_client() && attention.with(|v| i_field(v, &["total"]) > 0),
                 move || {
                     dyn_v(move || {
                         admin
