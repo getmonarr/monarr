@@ -695,7 +695,22 @@ async fn onboarding_status_reports_full_stack_readiness() {
     let tmp = TempDirGuard::new("monarr-onboard");
     let rt = build_test_runtime(&tmp.0).await;
 
+    let missing = tmp.0.join("unmounted");
+    {
+        let mut cfg = rt.config.write().await;
+        cfg.storage.media_roots = vec![tmp.0.clone()];
+        cfg.storage.download_roots = vec![missing.clone()];
+    }
     let initial = rt.onboarding_status().await.expect("onboarding_status");
+    assert_eq!(
+        initial["folders"]["media"],
+        json!({"configured":1,"readable":1})
+    );
+    assert_eq!(
+        initial["folders"]["downloads"],
+        json!({"configured":1,"readable":0})
+    );
+    assert!(!missing.exists());
     assert_eq!(initial["vault"]["ready"], false);
     assert_eq!(initial["metadata"]["ready"], false);
     assert_eq!(initial["indexers"]["ready"], false);

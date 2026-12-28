@@ -1,3 +1,4 @@
+mod goals;
 use crate::api::{
     arr_field, b_field, f_field, fetch_qbit_instances, fetch_qbit_ip_audit, fmt_fixed1, i_field,
     join_arr_str, qbit_freshness_visual, qbit_vpn_visual, s_field, spawn_req_cb, spawn_req_res,
@@ -13,6 +14,7 @@ use crate::views::qbit_drawers::{
     is_valid_qbit_api_key_fmt, render_instance_diag, render_ip_audit_card,
     render_path_verify_report, render_whitelist_badges,
 };
+use goals::Goal;
 use leptos::prelude::*;
 
 /// Temporary bridge while remaining view files migrate to `crate::components::dom`.
@@ -721,7 +723,6 @@ fn summarize_root_folders(cfg: &Value) -> RootFoldersSummary {
 #[derive(Debug, Default, PartialEq, Eq)]
 struct DownloadClientsSummary {
     qbit_configured: usize,
-    qbit_reachable: usize,
     transmission_configured: usize,
     usenet_servers: usize,
     swarm_active: bool,
@@ -734,11 +735,6 @@ impl DownloadClientsSummary {
             + self.usenet_servers
             + usize::from(self.swarm_active)
     }
-
-    fn reachable(&self) -> bool {
-        // Setup only receives live connection results for qBittorrent.
-        self.qbit_reachable > 0
-    }
 }
 
 fn summarize_download_clients(
@@ -747,10 +743,6 @@ fn summarize_download_clients(
     swarm_active: bool,
 ) -> DownloadClientsSummary {
     let qbit_configured = collect_cfg_qbit_instances(cfg).len().max(qbit_snaps.len());
-    let qbit_reachable = qbit_snaps
-        .iter()
-        .filter(|s| b_field(s, &["reachable"]))
-        .count();
     let mut transmission_configured = 0usize;
     if let Some(clients) = cfg.get("clients") {
         if clients
@@ -775,23 +767,18 @@ fn summarize_download_clients(
         .unwrap_or(0);
     DownloadClientsSummary {
         qbit_configured,
-        qbit_reachable,
         transmission_configured,
         usenet_servers,
         swarm_active,
     }
 }
 
-fn setup_next_step(steps: [bool; 5], has_client: bool) -> &'static str {
-    match steps {
-        [false, ..] => "Next, open the vault to add or check your credentials.",
-        [_, false, ..] => "Next, choose folders for your library and downloads.",
-        [_, _, false, ..] if has_client => "Next, check your download connection in Transfers.",
-        [_, _, false, ..] => "Next, add a download client below.",
-        [_, _, _, false, _] => "Next, enable a search source in Indexers.",
-        [_, _, _, _, false] => "Next, add your TMDB key in the vault for titles and artwork.",
-        _ => "Try searching for a title and review the results before downloading.",
-    }
+#[derive(Clone, Copy)]
+struct SetupChecks {
+    choice: RwSignal<String>,
+    client: RwSignal<String>,
+    routing: RwSignal<Value>,
+    swarm: RwSignal<Value>,
 }
 
 fn render_readiness_section(
@@ -800,6 +787,7 @@ fn render_readiness_section(
     cfg: &Value,
     qbit_snaps: &[Value],
     optional_open: RwSignal<bool>,
+    checks: SetupChecks,
 ) -> AnyView {
     let safety = ob.get("safety").cloned().unwrap_or(Value::Null);
     let vault = ob.get("vault").cloned().unwrap_or(Value::Null);
@@ -851,13 +839,18 @@ fn render_readiness_section(
         .iter()
         .filter(|item| b_field(item, &["enabled"]))
         .count();
-    let idx_ready = idx_enabled > 0;
+    let checked = goals::checked_source(&indexers);
+    let idx_ready = app.module_active("indexers") && checked.is_some();
     let idx_total = i_field(&indexers, &["total_count"]);
     let btn_native = b_field(&indexers, &["btn_native"]);
     let ptp_native = b_field(&indexers, &["ptp_native"]);
     let dup_prowlarr = b_field(&indexers, &["duplicate_prowlarr_detected"]);
 
-    let meta_ready = b_field(&metadata, &["ready"]);
+    let meta_saved = b_field(&metadata, &["tmdb_configured", "ready"]);
+    let meta_ready = meta_saved
+        && credentials.iter().any(|c| {
+            s_field(c, &["key"]) == "media.tmdb_api_key" && s_field(c, &["status"]) == "verified"
+        });
     let poster_pct = f_field(&metadata, &["poster_coverage_pct"]).clamp(0.0, 100.0);
     let fanart_pct = f_field(&metadata, &["fanart_coverage_pct"]).clamp(0.0, 100.0);
     let meta_total = i_field(&metadata, &["total_items"]);
@@ -890,12 +883,34 @@ fn render_readiness_section(
     let ai_url = s_field(&assistant, &["url"]).to_string();
     let ai_err = ptr_str(&assistant, "/health/error");
 
-    let vault_ok = configured > 0 && attention.is_empty();
-    let roots_ok = roots.ready();
-    let clients_ok = clients.reachable();
-    let steps = [vault_ok, roots_ok, clients_ok, idx_ready, meta_ready];
-    let done = steps.iter().filter(|ok| **ok).count() as i64;
-    let total = steps.len() as i64;
+    let goal = goals::current(app, checks.choice);
+    let selected = checks.client.get();
+    let routing = checks.routing.get();
+    let swarm = checks.swarm.get();
+    let frozen = b_field(&swarm, &["cryo_active"]);
+    let locked = lock_mut || app.status.with(runtime_locked);
+    let mut probe = goals::probe(
+        goal,
+        &selected,
+        arr_field(&routing, &["clients"]),
+        if qbit_active && !fleet_error {
+            qbit_snaps
+        } else {
+            &[]
+        },
+        locked,
+    );
+    if goal.private() {
+        probe.ready &= clients.swarm_active
+            && !frozen
+            && swarm.get("cryo_active").and_then(Value::as_bool) == Some(false);
+        if goal == Goal::Share {
+            probe.ready &= b_field(&swarm, &["peer_transport_available"]);
+        }
+    }
+    let roots_ok = goals::folders_ready(&ob, goal);
+    let clients_ok = probe.ready;
+    let (done, total, hint) = goal.meter(roots_ok, clients_ok, idx_ready, meta_ready);
     let meter = readiness_meter_tile(ReadinessMeter {
         title: "Setup progress",
         badge_tone: if done == total { "ok" } else { "info" },
@@ -904,14 +919,11 @@ fn render_readiness_section(
         bar_tone: if done == total { "ok" } else { "accent" },
         now: done,
         max: total,
-        hint: if !cfg_ready {
-            "Waiting for folder and download settings."
-        } else {
-            setup_next_step(steps, clients.total_configured() > 0 || fleet_error)
-        },
+        hint,
     });
 
-    let blocked_view = if blocked_chans.is_empty() {
+    let blocked_chans_empty = blocked_chans.is_empty();
+    let blocked_view = if blocked_chans_empty {
         crate::components::dom::div_s("field-hint", "Blocked Outbound Channels: 0")
     } else {
         let cnt = blocked_chans.len();
@@ -965,20 +977,24 @@ fn render_readiness_section(
                     "Guardian Dry-Run",
                     "Guardian Live",
                 ),
-                d::status_badge(
-                    if qbit_ro { "info" } else { "accent" },
-                    if qbit_ro {
-                        "qBit Read-Only".to_string()
-                    } else if qbit_cats.is_empty() {
-                        "qBit Live".to_string()
-                    } else {
-                        crate::api::fmt_wrap(
-                            "qBit writes limited to ",
-                            &(qbit_cats.len()),
-                            " categories",
-                        )
-                    },
-                ),
+                if clients.qbit_configured == 0 {
+                    d::empty()
+                } else {
+                    d::status_badge(
+                        if qbit_ro { "info" } else { "accent" },
+                        if qbit_ro {
+                            "qBit Read-Only".to_string()
+                        } else if qbit_cats.is_empty() {
+                            "qBit Live".to_string()
+                        } else {
+                            crate::api::fmt_wrap(
+                                "qBit writes limited to ",
+                                &(qbit_cats.len()),
+                                " categories",
+                            )
+                        },
+                    )
+                },
                 bool_badge(
                     racer_listen,
                     "info",
@@ -1023,7 +1039,7 @@ fn render_readiness_section(
         })
         .collect();
     let vault_tile = readiness_tile(
-        "1. Credentials",
+        "Saved credentials",
         vault_badge,
         vec![
             d::div_t(
@@ -1058,14 +1074,19 @@ fn render_readiness_section(
             )
         })
         .collect();
-    root_preview.extend(roots.download_roots.iter().take(2).map(|p| {
-        d::span_t(
-            "badge mono trunc sensitive-text",
-            crate::api::fmt_pre("dl: ", p),
-        )
-    }));
+    if goal != Goal::Browse {
+        root_preview.extend(roots.download_roots.iter().take(2).map(|p| {
+            d::span_t(
+                "badge mono trunc sensitive-text",
+                crate::api::fmt_pre("dl: ", p),
+            )
+        }));
+    }
+    if app.incognito.get() {
+        root_preview.clear();
+    }
     let roots_tile = readiness_tile(
-        "2. Folders",
+        "Library folders",
         d::status_badge(
             if roots_ok {
                 "ok"
@@ -1075,16 +1096,11 @@ fn render_readiness_section(
                 "warn"
             },
             if roots_ok {
-                crate::api::sbuf!(
-                    roots.media_roots.len(),
-                    " media · ",
-                    roots.download_roots.len(),
-                    " download"
-                )
+                "Readable".into()
             } else if !cfg_ready {
                 "Loading".to_string()
             } else {
-                "Choose folders".to_string()
+                "Check folders".to_string()
             },
         ),
         vec![
@@ -1092,10 +1108,24 @@ fn render_readiness_section(
                 "field-hint",
                 if !cfg_ready {
                     "Loading folders…".to_string()
+                } else if ob.get("folders").is_none_or(Value::is_null) {
+                    "Could not check access. Check the mounts and refresh.".into()
+                } else if goal == Goal::Browse {
+                    if roots_ok {
+                        "Monarr can read your library folders."
+                    } else {
+                        "Check that the library folders exist and Monarr can open them."
+                    }
+                    .into()
                 } else if roots_ok {
-                    crate::api::fmt_pre("Import mode: ", &(roots.import_mode))
+                    format!(
+                        "All library and download folders opened. Import mode is {}.",
+                        roots.import_mode.replace('_', " ")
+                    )
+                } else if roots.ready() {
+                    "Monarr could not open every folder. Check mounts and permissions.".into()
                 } else {
-                    "Set media_roots and download_roots under [storage] in monarr.toml.".to_string()
+                    "Set media_roots and download_roots under [storage] in monarr.toml.".into()
                 },
             ),
             d::el("flex wrap", root_preview),
@@ -1109,74 +1139,127 @@ fn render_readiness_section(
     );
 
     let (tone, status, hint) = if clients_ok {
-        (
-            "ok",
-            "Reachable",
-            "qBittorrent responded to the last check.",
-        )
-    } else if fleet_error {
+        if goal == Goal::Stage && !probe.answered {
+            (
+                "ok",
+                "Local staging ready",
+                "Files can wait here without connecting to peers.",
+            )
+        } else if goal == Goal::Monitor {
+            (
+                "ok",
+                "Connected",
+                "You can follow progress without changing downloads.",
+            )
+        } else {
+            (
+                "ok",
+                "Connected",
+                "The selected client responded and permits changes.",
+            )
+        }
+    } else if goal.private() && !clients.swarm_active {
         (
             "warn",
-            "Check failed",
-            "Refresh qBittorrent below to try again.",
+            "Disabled",
+            "Set swarm = true under [modules] in monarr.toml and restart Monarr.",
         )
-    } else if !cfg_ready {
-        ("info", "Loading", "Checking download settings…")
-    } else if qbit_active
-        && qbit_snaps
-            .iter()
-            .any(|s| s.get("reachable").and_then(Value::as_bool) == Some(false))
-    {
+    } else if goal.private() && frozen {
+        (
+            "warn",
+            "Sharing frozen",
+            "Lift the hold in Mycelium before continuing.",
+        )
+    } else if locked && goal != Goal::Monitor {
+        (
+            "warn",
+            "Changes locked",
+            "Review Safety settings. You can still monitor downloads.",
+        )
+    } else if goal == Goal::Share && probe.staging && !probe.answered {
+        (
+            "warn",
+            "Peers unavailable",
+            "Private torrents can wait locally. Check your connection in Mycelium.",
+        )
+    } else if routing.is_null() || (goal.private() && swarm.is_null()) {
+        ("info", "Checking", "Waiting for the client check…")
+    } else if probe.offline {
         (
             "warn",
             "Check connection",
-            "qBittorrent did not respond. Review its settings below.",
+            "Check the client address and credentials. Refresh to check again.",
         )
-    } else if clients.total_configured() > 0 {
+    } else if probe.answered && !goal.private() {
+        (
+            "warn",
+            "Read-only",
+            "Allow changes on this client or choose Monitor existing downloads.",
+        )
+    } else if clients.total_configured() > 0 || fleet_error {
         (
             "info",
             "Unverified",
-            "Only qBittorrent can be checked here. Review other connections in Transfers.",
+            "Check the selected client in Transfers, then refresh Setup.",
         )
     } else {
         (
             "warn",
             "Not set up",
-            "Add qBittorrent below or configure another download client.",
+            "Add a client in Download settings or configure Transmission in monarr.toml.",
         )
     };
-    let mut client_info = Vec::new();
-    if clients.qbit_configured > 0 {
-        client_info.push(format!(
-            "qBittorrent · {} configured",
-            clients.qbit_configured
+    let mut info = Vec::new();
+    if !goal.private() {
+        info.push(d::el2(
+            "field",
+            d::label_for("setup-client", "Check a connection".into()),
+            d::select_ex(
+                "setup-client",
+                "select",
+                "",
+                Box::new(move || checks.client.get()),
+                Box::new(move |new| checks.client.set(new)),
+                Box::new(|| {
+                    [
+                        ("any", "Any download client"),
+                        ("qbittorrent", "qBittorrent"),
+                        ("transmission", "Transmission"),
+                        ("usenet", "Usenet"),
+                    ]
+                    .map(|(v, l)| (v.into(), l.into()))
+                    .into()
+                }),
+            ),
         ));
     }
-    if clients.transmission_configured > 0 {
-        client_info.push(format!(
-            "Transmission · {} configured",
-            clients.transmission_configured
-        ));
+    if !probe.checked.is_empty() {
+        info.push(d::div_t("field-hint", probe.checked.join(" · ")));
     }
-    if clients.usenet_servers > 0 {
-        client_info.push(format!("Usenet · {} configured", clients.usenet_servers));
-    }
-    if clients.swarm_active {
-        client_info.push("Mycelium enabled".to_owned());
-    }
+    info.push(d::div_t("field-hint", hint.into()));
     let clients_tile = readiness_tile(
-        "3. Download client",
+        if goal.private() {
+            "Mycelium"
+        } else {
+            "Download client"
+        },
         d::status_badge(tone, status.into()),
-        vec![
-            d::div_t("field-hint", client_info.join(" / ")),
-            d::div_t("field-hint", hint.into()),
-        ],
-        nav_footer(
-            "btn xs",
-            "Open Transfers",
-            app,
-            Route::Pipeline(PipelineTab::Transfers),
-        ),
+        info,
+        if goal.private() && !clients_ok && clients.swarm_active {
+            nav_footer(
+                "btn xs",
+                "Open Mycelium",
+                app,
+                Route::Pipeline(PipelineTab::Swarm),
+            )
+        } else {
+            nav_footer(
+                "btn xs",
+                "Open Transfers",
+                app,
+                Route::Pipeline(PipelineTab::Transfers),
+            )
+        },
     );
 
     let mut idx_body = vec![d::div_t(
@@ -1187,6 +1270,29 @@ fn render_readiness_section(
             format!("{idx_enabled} of {idx_total} sources enabled")
         },
     )];
+    if let Some(source) = checked.filter(|_| idx_ready) {
+        let name = if app.incognito.get() {
+            "A source"
+        } else {
+            s_field(source, &["name"])
+        };
+        let at = source
+            .pointer("/stats/lastSuccessAt")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        idx_body.push(d::div_t(
+            "field-hint",
+            format!(
+                "{name} last responded at {}",
+                crate::api::format_local_time_parts(at).1
+            ),
+        ));
+    } else if idx_enabled > 0 {
+        idx_body.push(d::div_s(
+            "field-hint",
+            "Enable Indexers and test a source to confirm that it responds.",
+        ));
+    }
     if btn_native || ptp_native {
         let mut badges = Vec::new();
         if btn_native {
@@ -1207,8 +1313,18 @@ fn render_readiness_section(
         ));
     }
     let idx_tile = readiness_tile(
-        "4. Indexers",
-        bool_badge(idx_ready, "info", "warn", "Enabled", "None enabled"),
+        "Search sources",
+        bool_badge(
+            idx_ready,
+            "ok",
+            "warn",
+            "Response recorded",
+            if idx_enabled > 0 {
+                "Test needed"
+            } else {
+                "None enabled"
+            },
+        ),
         idx_body,
         nav_footer(
             "btn xs",
@@ -1242,13 +1358,17 @@ fn render_readiness_section(
     })
     .collect();
     let meta_tile = readiness_tile(
-        "5. Titles and artwork",
+        "Titles and artwork",
         bool_badge(
             meta_ready,
             "info",
             "warn",
-            "TMDB key saved",
-            "TMDB key missing",
+            "TMDB verified",
+            if meta_saved {
+                "TMDB key saved · test needed"
+            } else {
+                "TMDB key missing"
+            },
         ),
         vec![
             d::el("stack g-6", meta_bars),
@@ -1279,9 +1399,15 @@ fn render_readiness_section(
                     Route::Library(LibraryTab::All),
                 )
             } else {
-                d::btn("btn xs", "Add TMDB key", move || {
-                    crate::views::settings::open_vault(app, "media.tmdb_api_key")
-                })
+                d::btn(
+                    "btn xs",
+                    if meta_saved {
+                        "Check TMDB key"
+                    } else {
+                        "Add TMDB key"
+                    },
+                    move || crate::views::settings::open_vault(app, "media.tmdb_api_key"),
+                )
             },
         ),
     );
@@ -1439,19 +1565,37 @@ fn render_readiness_section(
     }
     .into_any();
 
-    d::el(
-        "stack",
-        vec![
-            meter,
-            safety_box,
-            d::el(
-                "auto-grid",
-                vec![vault_tile, roots_tile, clients_tile, idx_tile, meta_tile],
-            ),
-            integrations,
-            d::raw_json(ob, "Inspect raw onboarding JSON"),
-        ],
-    )
+    let tiles = match goal {
+        Goal::Download => vec![roots_tile, clients_tile, idx_tile, meta_tile],
+        Goal::Browse => vec![roots_tile],
+        _ => vec![clients_tile],
+    };
+    let mut content = vec![meter, d::el("auto-grid", tiles)];
+    if locked || (app.module_active("guardian") && !guardian_dry) || !blocked_chans_empty {
+        content.push(safety_box);
+    } else {
+        content.push(d::details_box(
+            "debug-raw",
+            "",
+            d::text("Safety settings"),
+            vec![safety_box],
+        ));
+    }
+    if attention.is_empty() {
+        content.push(d::details_box(
+            "debug-raw",
+            "",
+            d::text("Credentials"),
+            vec![vault_tile],
+        ));
+    } else {
+        content.push(vault_tile);
+    }
+    content.push(integrations);
+    if !app.incognito.get() {
+        content.push(d::raw_json(ob, "Inspect setup details"));
+    }
+    d::el("stack", content)
 }
 
 fn import_incomplete(out: &Value) -> bool {
@@ -2485,6 +2629,12 @@ pub fn setup_workspace() -> AnyView {
     let live_cfg = d::sig_null();
     let cfg_err = d::sig_opt_str();
     let optional_open = d::sig_bool(false);
+    let checks = SetupChecks {
+        choice: RwSignal::new(crate::api::get_stored("monarr_setup_goal").unwrap_or_default()),
+        client: d::sig_str("any"),
+        routing: d::sig_null(),
+        swarm: d::sig_null(),
+    };
     let onboarding = d::sig_null();
     let onboarding_err = d::sig_opt_str();
     let eco = d::sig_null();
@@ -2500,6 +2650,33 @@ pub fn setup_workspace() -> AnyView {
         let _tick = app.refresh_tick.get();
         let seq = setup_seq.get_untracked().wrapping_add(1);
         setup_seq.set(seq);
+        for (path, signal, active) in [
+            (
+                "/api/v1/transfers/routing",
+                checks.routing,
+                app.has_transfer_client(),
+            ),
+            (
+                "/api/v1/swarm/status",
+                checks.swarm,
+                app.module_active("swarm") && app.auth.get().is_admin,
+            ),
+        ] {
+            if !active {
+                signal.set(Value::Bool(false));
+                continue;
+            }
+            spawn_req_res(
+                "GET",
+                path.into(),
+                None,
+                Box::new(move |result| {
+                    if setup_seq.try_get_untracked() == Some(seq) {
+                        signal.set(result.unwrap_or(Value::Bool(false)));
+                    }
+                }),
+            );
+        }
         spawn_req_res(
             "GET",
             "/api/v1/onboarding/status".to_string(),
@@ -2560,11 +2737,11 @@ pub fn setup_workspace() -> AnyView {
         );
     });
 
-    let onboarding_card = d::el2(
+    let onboarding_card = d::el3(
         "card",
         d::card_head(
             "Set up Monarr",
-            "Start with these five steps. Optional integrations can wait.",
+            "Choose a task to see which checks matter. This leaves your download settings unchanged.",
             vec![d::btn_icon(
                 "btn sm",
                 IconKind::Refresh,
@@ -2573,9 +2750,10 @@ pub fn setup_workspace() -> AnyView {
                 Box::new(move || app.trigger_refresh()),
             )],
         ),
+        goals::selector(checks.choice,app),
         d::dyn_v_boxed(Box::new(move || {
             let ob = onboarding.get();
-            let mut content = Vec::new();
+            let mut content=Vec::new();
             if let Some(err) = onboarding_err.get() {
                 let prefix = if ob.is_null() {
                     "Could not load setup. "
@@ -2606,6 +2784,7 @@ pub fn setup_workspace() -> AnyView {
                     &live_cfg.get(),
                     &app.qbit_instances.get(),
                     optional_open,
+                    checks,
                 ));
             } else if content.is_empty() {
                 return d::el2(
@@ -2868,9 +3047,24 @@ pub fn setup_workspace() -> AnyView {
     crate::components::dom::el4(
         "page-wrap",
         onboarding_card,
-        qbit_fleet_card,
-        modules_card,
-        discover_card,
+        d::details_box(
+            "card",
+            "",
+            d::text("Download settings · qBittorrent"),
+            vec![qbit_fleet_card],
+        ),
+        d::details_box(
+            "card",
+            "",
+            d::text("Modules and services"),
+            vec![modules_card],
+        ),
+        d::details_box(
+            "card",
+            "",
+            d::text("Import settings from other apps"),
+            vec![discover_card],
+        ),
     )
 }
 
@@ -3022,12 +3216,12 @@ mod tests {
         let snaps = vec![json!({ "instance_id": "primary", "reachable": true })];
         let clients = summarize_download_clients(&cfg, &snaps, false);
         assert_eq!(clients.qbit_configured, 1);
-        assert_eq!(clients.qbit_reachable, 1);
+
         assert_eq!(clients.transmission_configured, 1);
         assert_eq!(clients.usenet_servers, 1);
         assert_eq!(clients.total_configured(), 3);
-        assert!(clients.reachable());
-        assert!(!summarize_download_clients(&cfg, &[], false).reachable());
+        assert!(goals::probe(Goal::Monitor, "any", &[], &snaps, false).ready);
+        assert!(!goals::probe(Goal::Monitor, "any", &[], &[], false).ready);
 
         // Missing media_roots or unreachable sole qBit client blocks core readiness.
         let incomplete_roots = summarize_root_folders(&json!({
@@ -3041,28 +3235,16 @@ mod tests {
         );
         let swarm_only = summarize_download_clients(&json!({}), &[], true);
         assert_eq!(swarm_only.total_configured(), 1);
-        assert!(!swarm_only.reachable());
-        assert!(!unreachable_qbit.reachable());
-    }
-
-    #[test]
-    fn setup_next_step_follows_the_first_gap() {
-        let mut steps = [false; 5];
-        for (index, hint) in [
-            "vault",
-            "folders",
-            "add a download client",
-            "Indexers",
-            "TMDB",
-        ]
-        .iter()
-        .enumerate()
-        {
-            assert!(setup_next_step(steps, false).contains(*hint));
-            steps[index] = true;
-        }
-        assert!(setup_next_step(steps, false).contains("searching"));
-        steps[2] = false;
-        assert!(setup_next_step(steps, true).contains("check your download connection"));
+        assert_eq!(unreachable_qbit.total_configured(), 1);
+        assert!(
+            !goals::probe(
+                Goal::Download,
+                "any",
+                &[],
+                &[json!({"reachable":false})],
+                false
+            )
+            .ready
+        );
     }
 }

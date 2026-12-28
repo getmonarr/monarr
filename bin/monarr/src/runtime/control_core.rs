@@ -2119,6 +2119,34 @@ impl MonarrRuntime {
 
     pub(super) async fn cp_onboarding_status(&self) -> Result<Value> {
         let cfg = self.config.read().await.clone();
+        // Only probe the server's configured folders. Do not create files to
+        // test permissions, or let an unresponsive mount hang all of Setup.
+        let media = if cfg.storage.media_roots.is_empty() {
+            cfg.media.discovery_roots.clone()
+        } else {
+            cfg.storage.media_roots.clone()
+        };
+        let downloads = cfg.storage.download_roots.clone();
+        // A timed out blocking call can still be waiting in the kernel.
+        // Bound outstanding checks across repeated refreshes.
+        static PROBES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+        let folder_check = PROBES.try_acquire().ok().map(|permit| {
+            tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                let counts = |paths: &[std::path::PathBuf]| {
+                    let readable = paths
+                        .iter()
+                        .filter(|p| {
+                            !p.as_os_str().is_empty()
+                                && std::fs::read_dir(p)
+                                    .is_ok_and(|mut entries| entries.next().transpose().is_ok())
+                        })
+                        .count();
+                    json!({"configured":paths.len(),"readable":readable})
+                };
+                json!({"media":counts(&media),"downloads":counts(&downloads)})
+            })
+        });
         let email_val = crate::email::redacted_email_status(&cfg.email);
         let email_ready = cfg.email.enabled
             && cfg.email.address.as_deref().is_some_and(|s| !s.is_empty())
@@ -2399,7 +2427,17 @@ impl MonarrRuntime {
             .count();
         let optional_total_count = 3usize;
 
+        let folders = if let Some(check) = folder_check {
+            tokio::time::timeout(std::time::Duration::from_secs(2), check)
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+                .unwrap_or(Value::Null)
+        } else {
+            Value::Null
+        };
         Ok(json!({
+            "folders":folders,
             "vault": {
                 "ready": vault_ready,
                 "configured_count": configured_count,
