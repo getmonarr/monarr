@@ -10,6 +10,7 @@ use crate::state::{
     canonical_mod_id, parse_module_status, AppState, LibraryTab, ModuleStatus, OpsTab, PipelineTab,
     Route, SettingsTab,
 };
+use crate::views::library::{is_catalog_module, ALL_MEDIA_FILTER};
 use crate::views::qbit_drawers::{
     is_valid_qbit_api_key_fmt, render_instance_diag, render_ip_audit_card,
     render_path_verify_report, render_whitelist_badges,
@@ -157,13 +158,17 @@ fn human_sidecar_policy(raw: &str) -> &'static str {
 }
 
 #[inline(never)]
-fn mod_matches_query(m: &Value, arch_title: &str, arch_slug: &str, q: &str) -> bool {
+fn mod_matches_query(m: &Value, group_names: &[&str], q: &str) -> bool {
     if q.is_empty() {
         return true;
     }
+    if q.eq_ignore_ascii_case(ALL_MEDIA_FILTER) {
+        return is_catalog_module(module_id(m));
+    }
     if module_id(m).eq_ignore_ascii_case(q)
-        || arch_title.to_ascii_lowercase().contains(q)
-        || arch_slug.to_ascii_lowercase().contains(q)
+        || group_names
+            .iter()
+            .any(|name| name.to_ascii_lowercase().contains(q))
     {
         return true;
     }
@@ -232,7 +237,7 @@ fn build_ecosystem_groups(eco: &Value, live_modules: &[Value], query: &str) -> V
                 .iter()
                 .find(|m| module_id(m).eq_ignore_ascii_case(id));
             let m = merge_module_with_live(row, live);
-            if mod_matches_query(&m, title, slug, &q) || heading.to_ascii_lowercase().contains(&q) {
+            if mod_matches_query(&m, &[title, slug, heading], &q) {
                 let st = parse_module_status(&m);
                 modules.push((m, st));
             }
@@ -254,7 +259,7 @@ fn build_ecosystem_groups(eco: &Value, live_modules: &[Value], query: &str) -> V
             .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case(slug))
             .map_or("Other features", |(_, label)| *label);
-        if !mod_matches_query(m, title, slug, &q) {
+        if !mod_matches_query(m, &[title, slug], &q) {
             continue;
         }
         let entry = (m.clone(), parse_module_status(m));
@@ -269,7 +274,6 @@ fn build_ecosystem_groups(eco: &Value, live_modules: &[Value], query: &str) -> V
     }
 
     // Exact IDs from shortcuts take priority over text in group names and descriptions.
-    // A partial search and the multi-feature "media-" shortcut still return all matches.
     if !q.is_empty()
         && groups
             .iter()
@@ -2189,12 +2193,6 @@ fn save_qbit_vault_secret(
     );
 }
 
-fn open_qbit_prefs(app: AppState, id: String) {
-    app.qbit_active_instance.set(id);
-    app.qbit_drawer_open.set(true);
-    app.navigate(Route::Pipeline(PipelineTab::Transfers));
-}
-
 #[inline(never)]
 // Keep the existing draft mounted when following a setup link.
 fn focus_connection() {
@@ -2257,7 +2255,6 @@ fn render_qbit_fleet_card(
     let verify_out = d::sig_null();
     let diag_inst = d::sig_str("");
     let diag_seq = crate::components::dom::sig_u64(0);
-    let last_esc = RwSignal::new(app.escape_tick.get_untracked());
 
     let reload_cfg = move || {
         let seq = cfg_seq.get_untracked().wrapping_add(1);
@@ -2299,21 +2296,6 @@ fn render_qbit_fleet_card(
         reload_cfg();
     });
 
-    Effect::new(move |_| {
-        let esc = app.escape_tick.get();
-        if esc != last_esc.get_untracked() {
-            last_esc.set(esc);
-            if form_open.get_untracked()
-                && !testing.get_untracked()
-                && !busy.get_untracked()
-                && app.danger_confirm.get_untracked().is_none()
-            {
-                form.clear_secrets();
-                form_open.set(false);
-            }
-        }
-    });
-
     let patch_fleet_list = move |list: Vec<Value>, ok_msg: &'static str| {
         spawn_req_cb(
             app,
@@ -2331,7 +2313,38 @@ fn render_qbit_fleet_card(
         );
     };
 
+    let in_progress = move || busy.get() || testing.get();
+    let edit_disabled = move || !cfg_loaded.get() || in_progress();
+    let return_to_draft = move |warning: Option<&'static str>| {
+        if !form_open.get_untracked() {
+            return false;
+        }
+        if let Some(message) = warning {
+            app.toast("warn", message);
+        }
+        focus_connection();
+        true
+    };
+
+    // Both VPN buttons leave Setup and unmount the connection editor.
+    let open_qbit_prefs = move |id: String| {
+        if return_to_draft(Some(
+            "Save or cancel the open connection before opening VPN settings.",
+        )) {
+            return;
+        }
+        app.qbit_active_instance.set(id);
+        app.qbit_drawer_open.set(true);
+        app.navigate(Route::Pipeline(PipelineTab::Transfers));
+    };
+
     let open_edit_for = move |id: String| {
+        let switching = editing_orig_id.get_untracked().as_deref() != Some(id.as_str());
+        if return_to_draft(
+            switching.then_some("Save or cancel the open connection before editing another one."),
+        ) {
+            return;
+        }
         if !cfg_loaded.get_untracked() {
             app.toast(
                 "warn",
@@ -2342,16 +2355,6 @@ fn render_qbit_fleet_card(
         let cfg = live_cfg.get_untracked();
         let cfg_list = collect_cfg_qbit_instances(&cfg);
         if busy.get_untracked() || testing.get_untracked() {
-            return;
-        }
-        if form_open.get_untracked() {
-            if editing_orig_id.get_untracked().as_deref() != Some(&id) {
-                app.toast(
-                    "warn",
-                    "Save or cancel the open connection before editing another one.",
-                );
-            }
-            focus_connection();
             return;
         }
         let Some(v) = cfg_list.iter().find(|v| s_field(v, &["id"]) == id) else {
@@ -2373,23 +2376,27 @@ fn render_qbit_fleet_card(
     };
 
     Effect::new(move |_| {
-        if !checks.connect.get() || !cfg_loaded.get() || busy.get() {
+        if !checks.connect.get() {
+            return;
+        }
+        if return_to_draft(None) {
+            checks.connect.set(false);
+            return;
+        }
+        if edit_disabled() {
             return;
         }
         checks.connect.set(false);
-        if !form_open.get_untracked() {
-            let existing = collect_cfg_qbit_instances(&live_cfg.get_untracked());
-            let next = next_connection_id(&existing);
-            editing_orig_id.set(None);
-            form.reset_for_new(next);
-            if goals::current(app, checks.choice) == Goal::Monitor {
-                form.ro.set(true);
-            }
-            map_rem_in.set(String::new());
-            map_loc_in.set(String::new());
-            test_out.set(Value::Null);
-            form_open.set(true);
+        let existing = collect_cfg_qbit_instances(&live_cfg.get_untracked());
+        editing_orig_id.set(None);
+        form.reset_for_new(next_connection_id(&existing));
+        if goals::current(app, checks.choice) == Goal::Monitor {
+            form.ro.set(true);
         }
+        map_rem_in.set(String::new());
+        map_loc_in.set(String::new());
+        test_out.set(Value::Null);
+        form_open.set(true);
         focus_connection();
     });
 
@@ -2444,7 +2451,7 @@ fn render_qbit_fleet_card(
                 vec![
                     d::btn_dyn(
                         || "btn sm primary",
-                        move || !cfg_loaded.get() || busy.get() || testing.get(),
+                        move || !form_open.get() && edit_disabled(),
                         move || {
                             if form_open.get() {
                                 "Return to form"
@@ -2565,38 +2572,22 @@ fn render_qbit_fleet_card(
                                                 ), d::div_t(
                                                     "field-hint mono sensitive-text trunc",
                                                     crate::api::sbuf!(url, " · ", t_cnt, " torrent(s) · ", m_cnt, " path map(s)"),
-                                                )), crate::components::dom::el4("flex wrap g-4", d::btn_aria_boxed(
-                                                    "btn xs primary",
-                                                    "Check connection and folders".to_string(),
-                                                    id_lbl_diag,
-                                                    String::new(),
-                                                    busy.get_untracked(),
-                                                    Box::new(move || run_full_diag(id_diag.clone())),
-                                                ), d::btn_aria_boxed(
-                                                    "btn xs",
-                                                    "VPN and settings".to_string(),
-                                                    id_lbl_pref,
-                                                    String::new(),
-                                                    false,
-                                                    Box::new(move || {
-                                                        open_qbit_prefs(app, id_pref.clone());
-                                                    }),
-                                                ), d::btn_aria_boxed(
-                                                    "btn xs",
-                                                    "Edit".to_string(),
-                                                    id_lbl_ed,
-                                                    String::new(),
-                                                    !cfg_loaded.get_untracked(),
-                                                    Box::new(move || {
-                                                        open_edit_for(id_ed.clone());
-                                                    }),
-                                                ), d::btn_aria_boxed(
-                                                    "btn xs danger",
-                                                    "Disconnect".to_string(),
-                                                    id_lbl_del,
-                                                    String::new(),
-                                                    !cfg_loaded.get_untracked() || busy.get_untracked(),
-                                                    Box::new(move || {
+                                                )), view! {
+                                            <div class="flex wrap g-4">
+                                                <button type="button" class="btn xs primary" aria-label=id_lbl_diag
+                                                    disabled=in_progress on:click=move |_| run_full_diag(id_diag.clone())>
+                                                    "Check connection and folders"
+                                                </button>
+                                                <button type="button" class="btn xs" aria-label=id_lbl_pref
+                                                    on:click=move |_| open_qbit_prefs(id_pref.clone())>
+                                                    "VPN and settings"
+                                                </button>
+                                                <button type="button" class="btn xs" aria-label=id_lbl_ed
+                                                    disabled=edit_disabled on:click=move |_| open_edit_for(id_ed.clone())>
+                                                    "Edit"
+                                                </button>
+                                                <button type="button" class="btn xs danger" aria-label=id_lbl_del
+                                                    disabled=edit_disabled on:click=move |_| {
                                                         if busy.get_untracked() || testing.get_untracked() {return;}
                                                         if !cfg_loaded.get_untracked() {
                                                             app.toast("warn", "Configuration is not loaded yet; retry before removing.");
@@ -2633,8 +2624,11 @@ fn render_qbit_fleet_card(
                                                             payload: crate::views::ops::qbit_fleet_patch(&remaining),
                                                             on_done_msg: "qBittorrent disconnected".to_string(),
                                                         }));
-                                                    }),
-                                                ))))
+                                                    }>
+                                                    "Disconnect"
+                                                </button>
+                                            </div>
+                                        }.into_any()))
                     }));
                 d::el("stack g-8", cards)
             })),
@@ -2905,7 +2899,7 @@ fn render_qbit_fleet_card(
                             open_edit_for(id_edit.clone());
                         }),
                         d::btn("btn xs", "Open VPN and settings", move || {
-                            open_qbit_prefs(app, id_prefs.clone());
+                            open_qbit_prefs(id_prefs.clone());
                         }),
                         d::btn("btn xs ghost", "Dismiss", move || {
                             diag_err.set(None);
@@ -3553,6 +3547,22 @@ mod tests {
         );
         let fallback = build_ecosystem_groups(&Value::Null, &live, "unknown-id");
         assert_eq!(module_id(&fallback[0].modules[0].0), "unknown-id");
+    }
+
+    #[test]
+    fn all_media_shortcut_only_offers_modules_that_open_the_library() {
+        let eco = json!({"archetypes":[{
+            "display_name":"All media",
+            "modules":[{"id":"media-tv"},{"id":"media-subtitles"}]
+        }]});
+        let live = [json!({"id":"media-server"}), json!({"id":"book_catalog"})];
+        let groups = build_ecosystem_groups(&eco, &live, ALL_MEDIA_FILTER);
+        let ids = groups
+            .iter()
+            .flat_map(|group| &group.modules)
+            .map(|(row, _)| module_id(row))
+            .collect::<Vec<_>>();
+        assert_eq!(ids, ["media-tv", "media-books"]);
     }
 
     #[test]

@@ -614,6 +614,22 @@ enum LibraryAccess {
     Active,
 }
 
+pub(super) const ALL_MEDIA_FILTER: &str = "All media";
+
+// Setup should offer only the modules that can make All Media available.
+pub(super) fn is_catalog_module(id: &str) -> bool {
+    [
+        "media-tv",
+        "media-movies",
+        "media-music",
+        "media-books",
+        "media-illustrated",
+        "media-feeds",
+    ]
+    .iter()
+    .any(|key| id.eq_ignore_ascii_case(key))
+}
+
 fn library_access(app: AppState, target: &'static str) -> Memo<LibraryAccess> {
     use crate::state::{canonical_mod_id, parse_module_status, ModuleStatus};
     Memo::new(move |_| {
@@ -625,17 +641,8 @@ fn library_access(app: AppState, target: &'static str) -> Memo<LibraryAccess> {
                 .iter()
                 .filter(|m| {
                     let id = canonical_mod_id(s_field(m, &["id", "name"]));
-                    if target == "media-" {
-                        [
-                            "media-tv",
-                            "media-movies",
-                            "media-music",
-                            "media-books",
-                            "media-illustrated",
-                            "media-feeds",
-                        ]
-                        .iter()
-                        .any(|key| id.eq_ignore_ascii_case(key))
+                    if target == ALL_MEDIA_FILTER {
+                        is_catalog_module(id)
                     } else {
                         id.eq_ignore_ascii_case(target)
                     }
@@ -703,7 +710,7 @@ fn library_notice(app: AppState, target: &'static str, access: LibraryAccess) ->
         "Setup & modules"
     };
     let mut actions = vec![btn("btn primary", label, move || app.open_modules(target))];
-    if target != "media-" {
+    if target != ALL_MEDIA_FILTER {
         actions.push(btn("btn", "Open All Media", move || {
             app.navigate(Route::Library(LibraryTab::All))
         }));
@@ -840,7 +847,7 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
     let target = match kind {
         "tv" => "media-tv",
         "movie" => "media-movies",
-        _ => "media-",
+        _ => ALL_MEDIA_FILTER,
     };
     let access = library_access(app, target);
     let disabled = move || access.get() != LibraryAccess::Active;
