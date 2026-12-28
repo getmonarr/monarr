@@ -577,6 +577,64 @@ pub(crate) async fn api_library_add(
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct MonitorSelection {
+    revision: String,
+    item_ids: Vec<String>,
+    monitored: bool,
+}
+
+/// Only accept IDs from the same visible, deduplicated list used for review.
+/// Never expand an empty or partially unavailable selection into a wider edit.
+pub(crate) async fn api_library_monitor_selection(
+    State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
+    headers: HeaderMap,
+    Json(body): Json<MonitorSelection>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let requested = body.item_ids.len();
+    let ids: std::collections::HashSet<_> = body.item_ids.iter().map(String::as_str).collect();
+    if ids.is_empty() || ids.len() != requested || ids.iter().any(|id| id.trim().is_empty()) {
+        return json_err(StatusCode::BAD_REQUEST, "Select distinct library titles.");
+    }
+    match cache.sync_catalog(&st).await {
+        Ok(Some(revision)) if revision == body.revision => {}
+        Ok(_) => return window::stale(),
+        Err(e) => return monarr_err_response(&e),
+    }
+    let catalog = match cache.catalog_window(&st).await {
+        Ok(c) => c,
+        Err(e) => return monarr_err_response(&e),
+    };
+    let items: Vec<_> = catalog
+        .items
+        .iter()
+        .filter(|item| ids.contains(item.id.as_str()))
+        .collect();
+    if items.len() != requested {
+        return window::stale();
+    }
+    match st
+        .control
+        .set_library_monitoring(&body.revision, &items, body.monitored)
+        .await
+    {
+        Ok(Some(updated)) => {
+            if updated > 0 {
+                cache.invalidate_library_and_wanted().await;
+            }
+            Json(json!({"requested":requested, "updated":updated, "monitored":body.monitored}))
+                .into_response()
+        }
+        Ok(None) => window::stale(),
+        Err(e) => monarr_err_response(&e),
+    }
+}
+
 pub(crate) async fn api_library_update(
     State(st): State<WebAppState>,
     Extension(cache): Extension<Arc<WebReadCache>>,

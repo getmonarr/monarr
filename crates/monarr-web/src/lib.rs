@@ -511,6 +511,10 @@ fn build_router_with_telemetry_live_config_and_livetv_and_swarm(
         )
         .route("/api/v1/library", get(api_library_list))
         .route("/api/v1/library", post(api_library_add))
+        .route(
+            "/api/v1/library/bulk/monitor",
+            post(handlers_media::api_library_monitor_selection),
+        )
         .route("/api/v1/library/discover", post(api_library_discover))
         .route("/api/v1/storage/stats", get(api_storage_stats))
         .route("/api/v1/storage/scan", post(api_storage_scan))

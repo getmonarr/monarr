@@ -1322,6 +1322,39 @@ impl ControlPlane for MonarrRuntime {
     }
 
     #[cfg(feature = "media-library")]
+    async fn set_library_monitoring(
+        &self,
+        revision: &str,
+        items: &[&CatalogItem],
+        monitored: bool,
+    ) -> Result<Option<usize>> {
+        // Keep the enabled-module mask and the per-kind write policies stable
+        // through the commit. The database rechecks its own stamp under IMMEDIATE.
+        let action = "set_library_monitoring";
+        let _transition = self.try_acquire_transition_read_gate(action)?;
+        let _settings = self.config_patch_lock.lock().await;
+        if self.catalog_revision().await?.as_deref() != Some(revision) {
+            return Ok(None);
+        }
+        let Some((stamp, _)) = revision.rsplit_once('-') else {
+            return Ok(None);
+        };
+        let mut checked = std::collections::HashSet::new();
+        for item in items {
+            if checked.insert(item.kind) {
+                self.gate_media_kind(Some(item.kind))?;
+                self.ensure_mutations_allowed_for_kind(item.kind, action)
+                    .await?;
+                self.media
+                    .ensure_domain_mutation_allowed(item.kind, action)?;
+            }
+        }
+        self.db
+            .set_catalog_monitoring(stamp, items, monitored)
+            .await
+    }
+
+    #[cfg(feature = "media-library")]
     async fn library_window_artwork(&self, items: &[&CatalogItem]) -> Result<Value> {
         self.catalog_artwork_for(items, true).await
     }

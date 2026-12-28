@@ -246,7 +246,7 @@ impl MediaFileEntry {
 impl Database {
     // ---- Catalog Items ----
 
-    fn prepare_catalog_item_write(item: &CatalogItem) -> Result<PreparedCatalogItem> {
+    fn check_catalog_write_scope(item: &CatalogItem) -> Result<()> {
         item.kind.ensure_public_catalog()?;
         if let Some(o) = movie_owner::current()? {
             if (item.id == o.item_id && (item.kind != MediaKind::Movie || item.root_path != o.root))
@@ -255,6 +255,11 @@ impl Database {
                 return Err(movie_owner::denied());
             }
         }
+        Ok(())
+    }
+
+    fn prepare_catalog_item_write(item: &CatalogItem) -> Result<PreparedCatalogItem> {
+        Self::check_catalog_write_scope(item)?;
         let meta_str = serde_json::to_string(&item.metadata_json)
             .map_err(|e| MonarrError::Database(e.to_string()))?;
         Ok(PreparedCatalogItem {
@@ -905,14 +910,88 @@ impl Database {
         Ok(())
     }
 
+    fn read_catalog_revision(conn: &Connection) -> Result<String> {
+        conn.query_row(
+            "SELECT origin || '-' || revision FROM catalog_revision WHERE singleton=1",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| MonarrError::Database(e.to_string()))
+    }
+
     pub async fn catalog_revision(&self) -> Result<String> {
-        self.with_conn(|conn| {
-            conn.query_row(
-                "SELECT origin || '-' || revision FROM catalog_revision WHERE singleton=1",
-                [],
-                |r| r.get(0),
+        self.with_conn(|conn| Self::read_catalog_revision(conn))
+            .await
+    }
+
+    /// Apply one reviewed, title-level monitoring change. None means the
+    /// reviewed selection expired. An existing episode choice is never reset.
+    pub async fn set_catalog_monitoring(
+        &self,
+        revision: &str,
+        items: &[&CatalogItem],
+        monitored: bool,
+    ) -> Result<Option<usize>> {
+        let mut seen = HashSet::new();
+        let mut selection = Vec::with_capacity(items.len());
+        for item in items {
+            if item.id.trim().is_empty() || !seen.insert(item.id.as_str()) {
+                return Err(MonarrError::Parse(
+                    "Choose distinct titles to monitor".into(),
+                ));
+            }
+            // Root ownership can resolve paths. Do it before taking the database
+            // actor, then bind the same roots and kinds in the transaction.
+            Self::check_catalog_write_scope(item)?;
+            selection.push((&item.id, item.kind.as_str(), &item.root_path));
+        }
+        let total = selection.len();
+        if total == 0 {
+            return Err(MonarrError::Parse("Select one or more titles".into()));
+        }
+        let raw =
+            serde_json::to_string(&selection).map_err(|e| MonarrError::Parse(e.to_string()))?;
+        let expected = revision.to_owned();
+        self.with_conn(move |conn| {
+            let db_err = |e: rusqlite::Error| MonarrError::Database(e.to_string());
+            let tx = rusqlite::Transaction::new_unchecked(
+                conn,
+                rusqlite::TransactionBehavior::Immediate,
             )
-            .map_err(|e| MonarrError::Database(e.to_string()))
+            .map_err(db_err)?;
+            if Self::read_catalog_revision(&tx)? != expected {
+                return Ok(None);
+            }
+            let (found, changes): (usize, usize) = tx
+                .query_row(
+                    "SELECT COUNT(*), COALESCE(SUM(c.monitored IS NOT ?2), 0)
+                 FROM json_each(?1) AS s JOIN catalog_items AS c
+                   ON c.id = json_extract(s.value, '$[0]')
+                 WHERE c.kind = json_extract(s.value, '$[1]')
+                   AND c.root_path = json_extract(s.value, '$[2]')
+                   AND NOT monarr_restricted_kind(c.kind)",
+                    params![raw, monitored],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .map_err(db_err)?;
+            if found != total {
+                return Ok(None);
+            }
+            if changes > 0 {
+                let written = tx
+                    .execute(
+                        "UPDATE catalog_items SET monitored=?2, updated_at=?3
+                     WHERE id IN (SELECT json_extract(value, '$[0]') FROM json_each(?1))
+                       AND monitored IS NOT ?2 AND NOT monarr_restricted_kind(kind)",
+                        params![raw, monitored, Utc::now().to_rfc3339()],
+                    )
+                    .map_err(db_err)?;
+                if written != changes {
+                    return Ok(None);
+                }
+            }
+            tx.commit().map_err(db_err)?;
+            Ok(Some(changes))
         })
         .await
     }
@@ -4445,6 +4524,102 @@ mod node_owner_tests {
 
     fn find<'a>(nodes: &'a [CatalogNode], id: &str) -> Option<&'a CatalogNode> {
         nodes.iter().find(|n| n.id == id)
+    }
+
+    #[tokio::test]
+    async fn reviewed_monitoring_is_atomic_across_kinds_and_rejects_stale_or_hidden_targets() {
+        let db = Database::open_in_memory().unwrap();
+        let movie = item("a", 41);
+        let series = CatalogItem {
+            kind: MediaKind::Tv,
+            ..item("b", 42)
+        };
+        let hidden = item("c", 43);
+        db.upsert_catalog_items_batch(&[movie.clone(), series.clone(), hidden.clone()])
+            .await
+            .unwrap();
+        db.upsert_catalog_nodes_batch(&[node("ep", "b", "Pilot")])
+            .await
+            .unwrap();
+        let revision = db.catalog_revision().await.unwrap();
+        let both = [&movie, &series];
+        let moved = CatalogItem {
+            root_path: "/elsewhere".into(),
+            ..series.clone()
+        };
+        assert_eq!(
+            db.set_catalog_monitoring(&revision, &[&movie, &moved], false)
+                .await
+                .unwrap(),
+            None
+        );
+        let restricted = CatalogItem {
+            kind: MediaKind::Adult,
+            ..series.clone()
+        };
+        assert!(db
+            .set_catalog_monitoring(&revision, &[&movie, &restricted], false)
+            .await
+            .is_err());
+        assert!(db
+            .set_catalog_monitoring(&revision, &[&movie, &movie], false)
+            .await
+            .is_err());
+        // Simulate a late write veto. SQLite's IGNORE can skip one row without
+        // failing the statement, so require the complete changed count.
+        db.with_conn(|c| {
+            c.execute_batch(
+                "CREATE TRIGGER veto_one BEFORE UPDATE OF monitored ON catalog_items
+             WHEN OLD.id='b' BEGIN SELECT RAISE(IGNORE); END;",
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            db.set_catalog_monitoring(&revision, &both, false)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(db.catalog_revision().await.unwrap(), revision);
+        assert!(db.get_catalog_item("a").await.unwrap().unwrap().monitored);
+        db.with_conn(|c| {
+            c.execute_batch("DROP TRIGGER veto_one")
+                .map_err(|e| MonarrError::Database(e.to_string()))
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(
+            db.set_catalog_monitoring(&revision, &both, false)
+                .await
+                .unwrap(),
+            Some(2)
+        );
+        let updated = db.catalog_revision().await.unwrap();
+        assert_ne!(updated, revision);
+        assert_eq!(
+            db.set_catalog_monitoring(&revision, &both, true)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            db.set_catalog_monitoring(&updated, &both, false)
+                .await
+                .unwrap(),
+            Some(0)
+        );
+        assert_eq!(db.catalog_revision().await.unwrap(), updated);
+        for id in ["a", "b"] {
+            assert!(!db.get_catalog_item(id).await.unwrap().unwrap().monitored);
+        }
+        assert!(db.get_catalog_item("c").await.unwrap().unwrap().monitored);
+        assert_eq!(
+            db.list_catalog_nodes("b").await.unwrap()[0].monitored,
+            node("ep", "b", "Pilot").monitored
+        );
     }
 
     #[tokio::test]

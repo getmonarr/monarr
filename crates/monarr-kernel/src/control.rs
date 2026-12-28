@@ -312,6 +312,17 @@ pub trait ControlPlane: Send + Sync {
     async fn catalog_revision(&self) -> Result<Option<String>> {
         Ok(None)
     }
+    /// Atomically change title monitoring for an exact selection. None signals
+    /// a stale review, including a module change or missing title.
+    async fn set_library_monitoring(
+        &self,
+        _revision: &str,
+        _items: &[&CatalogItem],
+        _monitored: bool,
+    ) -> Result<Option<usize>> {
+        Err(MonarrError::ModuleUnavailable("library monitoring".into()))
+    }
+
     /// Only called with already-authorized catalog rows from a versioned reader.
     async fn library_window_artwork(&self, _items: &[&CatalogItem]) -> Result<Value> {
         self.library_artwork_enrichment().await
