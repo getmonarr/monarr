@@ -41,22 +41,22 @@ pub(super) fn words(item: &Value) -> String {
     let episodes = i_field(meta, &["episode_count"]);
     let files = meta.get("episode_file_count").and_then(Value::as_i64);
     match here(item) {
-        Here::All => "All here".into(),
+        Here::All => "Complete".into(),
         Here::Part(percent) => match files {
             Some(files) if episodes > 0 => crate::api::sbuf!(files, " of ", episodes, " episodes"),
             _ if s_field(item, &["status"]).starts_with("partial")
                 && item_completion_pct(item) <= 0.0 =>
             {
-                "Part of it is here".into()
+                "Partially available".into()
             }
-            _ => crate::api::fmt_suf(&percent, "% here"),
+            _ => crate::api::fmt_suf(&percent, "% complete"),
         },
         Here::Nothing => match s_field(item, &["status"]) {
-            "downloading" => "On its way",
+            "downloading" => "Downloading",
             "tba" | "upcoming" | "in_cinemas" | "announced" => "Not released yet",
-            _ if !b_field(item, &["monitored"]) => "Not here, not looking",
-            "wanted" | "missing" => "Looking for it",
-            _ => "Not here yet",
+            _ if !b_field(item, &["monitored"]) => "No files · Unmonitored",
+            "wanted" | "missing" => "Waiting for download",
+            _ => "No files yet",
         }
         .into(),
     }
@@ -83,14 +83,20 @@ pub(super) fn summary<'a>(items: impl Iterator<Item = &'a Value>) -> String {
     }
     let count = crate::views::overview::count;
     if part == 0 && none == 0 {
-        return "All of it is here.".into();
+        return "All complete.".into();
     }
-    let mut parts = vec![crate::api::fmt_suf(&count(all), " complete")];
+    if all == 0 && part == 0 {
+        return "No files yet.".into();
+    }
+    let mut parts = Vec::new();
+    if all > 0 {
+        parts.push(crate::api::fmt_suf(&count(all), " complete"));
+    }
     if part > 0 {
-        parts.push(crate::api::fmt_suf(&count(part), " filling in"));
+        parts.push(crate::api::fmt_suf(&count(part), " partial"));
     }
     if none > 0 {
-        parts.push(crate::api::fmt_suf(&count(none), " not here"));
+        parts.push(crate::api::fmt_suf(&count(none), " without files"));
     }
     crate::api::fmt_suf(&parts.join(", "), ".")
 }
@@ -172,7 +178,12 @@ impl Frames {
             distance: RwSignal::new(distance),
             art: RwSignal::new(Arc::default()),
         };
+        let transfers = Memo::new(move |_| app.has_transfer_client());
         Effect::new(move |_| {
+            if !transfers.get() {
+                frames.art.set(Arc::default());
+                return;
+            }
             let _ = app.refresh_tick.get();
             crate::api::spawn_req_res(
                 "GET",
@@ -181,6 +192,9 @@ impl Frames {
                 Box::new(move |res| {
                     // The library is complete without this. Keep what is shown.
                     let Ok(v) = res else { return };
+                    if transfers.try_get_untracked() != Some(true) {
+                        return;
+                    }
                     let origin = crate::api::window().location().origin().unwrap_or_default();
                     let next = Art::parse(&v, &origin);
                     if frames.art.try_with_untracked(|now| **now != next) == Some(true) {
@@ -257,9 +271,9 @@ impl Frames {
             .collect();
         let range = view! {
             <label class="distance-slider">
-                <span>"Distance"</span>
+                <span>"Poster size"</span>
                 <input type="range" min="0" max="100" step="1"
-                    aria-label="Distance, from the whole library to a few posters close up"
+                    aria-label="Poster size, from small to large"
                     prop:value=move || to_step(self.distance.get()).to_string()
                     on:input=move |ev| {
                         if let Ok(step) = event_target_value(&ev).parse::<f64>() {
@@ -344,6 +358,7 @@ impl Frames {
             Here::Nothing => vec![layer("gone")],
             Here::Part(_) => vec![layer("gone"), layer("here")],
         };
+        let cover = title.clone();
         let caption = move || match wrong.get() {
             Some(true) => "Files are missing".to_string(),
             Some(false) => "A transfer stopped".to_string(),
@@ -378,8 +393,15 @@ impl Frames {
             String::new()
         };
         let app = self.app;
+        let accessible_title = crate::api::sbuf!(&title, " ", &by_year);
+        let describe = caption.clone();
         view! {
             <button type="button" class="title-frame" data-title-initial=initial
+                aria-label=move || if app.incognito.get() {
+                    "Open title".to_string()
+                } else {
+                    crate::api::sbuf!(&accessible_title, &describe())
+                }
                 on:click=move |_| app.detail_target.set(Some(DetailTarget {
                     item_id: id.clone(),
                     initial_tab: "overview".to_string(),
@@ -389,6 +411,7 @@ impl Frames {
                     style:--column=move || place.get().map(|p| p.0.to_string())
                     style:--row=move || place.get().map(|p| p.1.to_string())>
                     {layers}
+                    <span class="cover-fallback sensitive-text" data-title=cover></span>
                 </span>
                 <span class="title-caption">
                     <strong class="sensitive-text">{title}</strong>
@@ -436,7 +459,7 @@ mod tests {
     #[test]
     fn a_frame_says_how_much_is_here_in_words() {
         let cases = [
-            (show(10, 10, "available"), Here::All, "All here"),
+            (show(10, 10, "available"), Here::All, "Complete"),
             (show(8, 10, "partial"), Here::Part(80), "8 of 10 episodes"),
             // Nearly there must not look finished, and barely begun not empty.
             (
@@ -449,7 +472,7 @@ mod tests {
                 Here::Part(1),
                 "1 of 1000 episodes",
             ),
-            (show(0, 10, "wanted"), Here::Nothing, "Looking for it"),
+            (show(0, 10, "wanted"), Here::Nothing, "Waiting for download"),
         ];
         for (item, state, said) in cases {
             assert_eq!((here(&item), words(&item).as_str()), (state, said));
@@ -457,9 +480,9 @@ mod tests {
         let film = |status: &str, monitored: bool| json!({ "kind": "movie", "title": "Night Ferry", "status": status, "monitored": monitored });
         assert_eq!(here(&film("available", true)), Here::All);
         assert_eq!(words(&film("in_cinemas", true)), "Not released yet");
-        assert_eq!(words(&film("unmonitored", false)), "Not here, not looking");
-        assert_eq!(words(&film("partial", true)), "Part of it is here");
-        assert_eq!(words(&film("downloading", true)), "On its way");
+        assert_eq!(words(&film("unmonitored", false)), "No files · Unmonitored");
+        assert_eq!(words(&film("partial", true)), "Partially available");
+        assert_eq!(words(&film("downloading", true)), "Downloading");
     }
 
     #[test]
@@ -471,9 +494,11 @@ mod tests {
         ];
         assert_eq!(
             summary(items.iter()),
-            "1 complete, 1 filling in, 1 not here."
+            "1 complete, 1 partial, 1 without files."
         );
-        assert_eq!(summary(items[..1].iter()), "All of it is here.");
+        assert_eq!(summary(items[..1].iter()), "All complete.");
+        assert_eq!(summary(items[2..].iter()), "No files yet.");
+        assert_eq!(summary(items[1..].iter()), "1 partial, 1 without files.");
         let kept = |filter| items.iter().filter(|i| matches(i, filter)).count();
         assert_eq!(
             ["", "all_here", "filling", "nothing"].map(kept),

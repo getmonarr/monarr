@@ -73,14 +73,14 @@ runWithBrowserSession(async ({ page, base, errors }) => {
   const frames = page.locator('.title-frame');
   await frames.nth(3).waitFor();
   assert.deepEqual((await frames.allInnerTexts()).map(t => t.replace(/\s+/g, ' ').trim()), [
-    'Glass Harbor 2024 · All here', 'Night Ferry 2024 · 8 of 10 episodes',
-    'Tide Pools 2024 · A transfer stopped', 'Winter Crossing 2024 · Looking for it',
+    'Glass Harbor 2024 · Complete', 'Night Ferry 2024 · 8 of 10 episodes',
+    'Tide Pools 2024 · A transfer stopped', 'Winter Crossing 2024 · Waiting for download',
   ]);
-  await page.getByRole('heading', { name: '4 titles. 2 complete, 1 filling in, 1 not here.' }).waitFor();
+  await page.getByRole('heading', { name: '4 titles. 2 complete, 1 partial, 1 without files.' }).waitFor();
   console.log('PASS Library wall says what is here in words and in its headline');
 
   // Far away the posters shrink to tiles, and the focused one still names itself.
-  const slider = page.getByRole('slider', { name: /^Distance/ });
+  const slider = page.getByRole('slider', { name: /^Poster size/ });
   const width = () => frames.first().evaluate(el => el.getBoundingClientRect().width);
   const before = await width();
   await slider.focus();
@@ -99,8 +99,8 @@ runWithBrowserSession(async ({ page, base, errors }) => {
   await page.waitForFunction(() => document.querySelector('.title-frame').getBoundingClientRect().width > 200);
   console.log('PASS Library distance by keyboard, names on focus and a remembered choice');
 
-  const here = page.getByRole('combobox', { name: 'How much is here' });
-  await here.selectOption({ label: 'Filling in' });
+  const here = page.getByRole('combobox', { name: 'File availability' });
+  await here.selectOption({ label: 'Partial' });
   await page.getByText('1 of 4 titles').waitFor();
   assert.equal(await frames.count(), 1);
   await page.getByRole('button', { name: 'Clear filters' }).click();

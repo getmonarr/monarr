@@ -599,7 +599,7 @@ pub(super) fn triage_strip(
         for (show, lbl, n, active, fault, act) in [
             (
                 filling > 0 || prog == "filling",
-                "Filling in",
+                "Partial",
                 filling,
                 prog == "filling",
                 false,
@@ -607,7 +607,7 @@ pub(super) fn triage_strip(
             ),
             (
                 nothing > 0 || prog == "nothing",
-                "Not here",
+                "No files",
                 nothing,
                 prog == "nothing",
                 false,

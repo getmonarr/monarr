@@ -746,6 +746,7 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
                 .any(|id| app.module_active(id)),
             }
     };
+    let tv_active = Memo::new(move |_| app.module_active("media-tv"));
     let can_scan = move || app.module_active("media-tv") || app.module_active("media-movies");
 
     Effect::new(move |_| {
@@ -755,7 +756,8 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
         loading.set(true);
         error.set(String::new());
         quality.reset();
-        if matches!(kind, "tv" | "all") && profiles.with_untracked(Vec::is_empty) {
+        if matches!(kind, "tv" | "all") && tv_active.get() && profiles.with_untracked(Vec::is_empty)
+        {
             crate::api::spawn_req_res(
                 "GET",
                 "/api/v1/profiles/quality?kind=tv".into(),
@@ -1157,13 +1159,13 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
     let subfilter_items = vec![
         select_static(
             "input-sm",
-            "How much is here",
+            "File availability",
             progress,
             &[
-                ("", "Here or not"),
-                ("all_here", "All here"),
-                ("filling", "Filling in"),
-                ("nothing", "Not here"),
+                ("", "All availability"),
+                ("all_here", "Complete"),
+                ("filling", "Partial"),
+                ("nothing", "No files"),
             ],
         ),
         quality.resolution_control(),

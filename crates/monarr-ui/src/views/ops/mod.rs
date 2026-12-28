@@ -11,7 +11,6 @@ use crate::components::modals::ui_kit as k;
 use crate::json_lite::{json, Map, Value};
 use crate::state::{AppState, LiveTvSubTab, OpsTab, Route, SettingsTab};
 use crate::views::schedule::kit as sk;
-use crate::views::settings_setup::set_kit as hk;
 use automation::automation_workspace;
 use guardian::guardian_workspace;
 use leptos::prelude::*;
@@ -495,59 +494,39 @@ pub(super) fn manage_nav(app: AppState) -> AnyView {
 pub fn OpsView(tab: Signal<OpsTab>) -> impl IntoView {
     let app = expect_context::<AppState>();
 
+    let live_tv = Memo::new(move |_| {
+        (!app.modules.with(Vec::is_empty)).then(|| {
+            (
+                app.is_module_compiled("live-tv"),
+                app.module_active("live-tv"),
+            )
+        })
+    });
     let body = k::dyn_v(Box::new(move || match tab.get() {
         OpsTab::Guardian => guardian_workspace(),
         OpsTab::Automation => automation_workspace(),
         OpsTab::Plex => plex_workspace(),
         OpsTab::LiveTv(sub) => {
-            if !app.is_module_compiled("live-tv") {
-                if app.modules.get().is_empty() {
-                    return k::div(
-                        "page-wrap",
-                        vec![sk::empty_state(
-                            "Checking Live TV module status...",
-                            "Waiting for runtime module manifest before initializing Live TV.",
-                        )],
-                    );
-                }
+            let Some((compiled, active)) = live_tv.get() else {
                 return k::div(
                     "page-wrap",
-                    vec![
-                        hk::div_role(
-                            "banner warn",
-                            "",
-                            "alert",
-                            "",
-                            vec![
-                                k::div(
-                                    "flex wrap",
-                                    vec![
-                                        sk::status_badge(
-                                            "warn",
-                                            "Live TV Not Compiled".to_string(),
-                                        ),
-                                        k::span(
-                                            "field-hint",
-                                            "This build excludes the live-tv module. Live TV streams, EPG, and HDHomeRun/XC endpoints are offline."
-                                                .to_string(),
-                                        ),
-                                    ],
-                                ),
-                                k::btn(
-                                    "btn sm primary",
-                                    "Open Setup & Modules",
-                                    Box::new(move || {
-                                        app.open_modules("live-tv")
-                                    }),
-                                ),
-                            ],
-                        ),
-                        sk::empty_state(
-                            "Live TV module is not compiled in this build",
-                            "Use HnR Guardian, Automation, or Plex Server above, or deploy a build with the live-tv feature enabled.",
-                        ),
-                    ],
+                    vec![dom::div_t("field-hint", "Checking Live TV…".into())],
                 );
+            };
+            if !active {
+                let notice = if compiled {
+                    dom::empty_state_actions(
+                        "Live TV is off",
+                        "Turn on Live TV in Setup to add a provider, browse channels and schedule recordings.",
+                        vec![dom::btn("btn primary", "Open Live TV setup", move || app.open_modules("live-tv"))],
+                    )
+                } else {
+                    sk::empty_state(
+                        "Live TV is unavailable",
+                        "This installation does not include Live TV. Use a build with Live TV support to watch or record channels.",
+                    )
+                };
+                return k::div("page-wrap", vec![notice]);
             }
             let sub_sig = Signal::derive(move || match tab.get() {
                 OpsTab::LiveTv(cur) => cur,
