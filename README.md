@@ -18,57 +18,32 @@
 
 ---
 
-## Why Monarr?
+<a id="60-second-quick-start"></a>
 
-Self-hosted media automation typically spreads across a dozen `.NET`, Python, and Go containers—each maintaining its own SQLite database, polling loop, API key bridge, and fragile filesystem path mapping. **Monarr** collapses that stack into a single pure-Rust binary (`#![forbid(unsafe_code)]`, pure-Rust `rustls` + `ring`, zero Node.js runtime) built on a shared `PRAGMA locking_mode = EXCLUSIVE` (`PRAGMA synchronous = FULL`) SQLite WAL substrate, a write-only AES-256-GCM `SecretVault`, and an in-process `EventBus`:
+## Start here
 
-- **Deep qBittorrent 4.x & 5.x Fleet Integration:** Monarr speaks the full qBittorrent WebUI API v2 natively—incremental `sync/maindata` (`rid` delta state machine) and per-hash `sync/torrentPeers`, automatic 4.x/5.x capability negotiation (`torrents/stop`+`start` vs `pause`+`resume`, zero 404 round-trips), multi-instance fleet control, native batch `h1|h2` mutations, categories/tags/pieces/rename/queue/webseeds/logs, VPN interface watchdog & submission gate, strict safe-allowlist preferences control, and verified `remote_prefix <-> local_prefix` hardlink path mappings.
-- **Unified `monarr` (`0.1.3`) control plane:** Modular single-binary automation for the `*arr` ecosystem (`default = ["full"]` or lean `nas-mediacenter` / `arr-ecosystem` Cargo profiles), toggleable cleanly via `[modules]` in `monarr.toml`, the Web UI, or MCP.
-- **Hardlink & HnR safety by construction:** Every import, deletion, prune, and transcode plan verifies POSIX `(dev, ino, nlink)` link counts, Copy-on-Write breaks, `O_NOFOLLOW` symlink-escape guards, and Guardian hit-and-run locks before modifying disk state.
-- **Agent-native & browser-native:** Operate headlessly via native **Model Context Protocol (MCP)** (`stdio` or Bearer HTTP `POST /mcp`) and authenticated `/api/v1/*`, or via the embedded **Leptos CSR WebAssembly UI** (`<= 2 MiB` gzipped).
+Choose one way to start Monarr. You can browse an existing library without connecting a downloader. [What Monarr does in plain English](./docs/MONARR_IN_PLAIN_ENGLISH.md)
 
-> **Mycelium (Swarm)** is an optional private transfer service. The full and NAS builds include the [local engine](./crates/monarr-bt) and leave Swarm disabled by default. Keep it disabled in production while the [release checks](./docs/design/monarr-swarm-handoff.md) remain open.
+### Docker Compose
 
-```mermaid
-flowchart LR
-  Monarr["monarr (0.1.3)<br/>Unified *arr + Web UI + MCP"] --> Sub["Shared Rust Substrate<br/>SQLite WAL (EXCLUSIVE) · AES-256-GCM Vault<br/>EventBus · StorageEngine (dev, ino, nlink)"]
-  Sub --> Caps["27 Runtime Modules (6 Archetypes)<br/>indexers · bt-external (qBit 4.x/5.x, Transmission) · usenet · swarm<br/>media-tv / media-movies / media-music / media-books / media-illustrated<br/>media-feeds · crossseed · guardian · racer · horizon · web · mcp"]
-  Sub --> Qbit["Deep qBittorrent Fleet Engine<br/>sync/maindata (rid) · 4.x/5.x Capabilities<br/>VPN Watchdog & Submission Gate · RemotePathMapping · SafeHardlink"]
-  Sub --> UI["Embedded Leptos/WASM UI<br/>(<= 2 MiB gz · WebGL2 Globe · /requests PWA)"]
-```
-
----
-
-## Deep qBittorrent 4.x & 5.x Integration Highlights
-
-- **Single-Source-of-Truth Delta Sync (`sync/maindata` + `sync/torrentPeers`):** One authoritative incremental `rid` store per qBittorrent instance with adaptive active/idle polling, explicit `Fresh | Stale | Degraded | Offline` freshness telemetry, automatic full resync on `full_update: true` / session expiry / config hot-reload, and live `/ws/events` delta push to the Web UI.
-- **Automatic qBit 4.x / 5.x Version Negotiation:** Probes `app/version`, `app/webapiVersion`, and `app/buildInfo` once per session—automatically selecting `torrents/stop` & `torrents/start` (`WebAPI >= 2.11.0`, qBit 5.x) vs `torrents/pause` & `torrents/resume` (qBit 4.x), plus `stopped`/`paused`, `setTags`, `shareLimitAction`, `popularity`, `has_metadata`, `root_path`, and `private`.
-- **Full Power-Console & Automation Surface:** Categories CRUD (`savePath` + `downloadPath`), Tags CRUD, Piece States map, File & Folder Rename, Tracker CRUD (with BEP-27 private-torrent guards), Queue Priority (`top`/`up`/`down`/`bottom`), Export `.torrent`, WebSeeds, multi-hash batch mutations, live redacted `log/main` + `log/peers`, VPN interface watchdog & submission gate (`networkInterfaceList` vs `current_network_interface`, blocking `add_transfer`/resume fail-closed when a bound VPN interface disconnects or disappears), and strict safe-allowlist preferences editor (hard-blocking `web_ui_*` and `autorun_*`).
-- **Verified Path Mapping & `SafeHardlink`:** Multi-instance `RemotePathMapping` (`remote_prefix <-> local_prefix`) with live hardlink/`EXDEV` verification (`POST /api/v1/qbit/instances/{id}/verify-paths`), unified `SafeHardlink` unshared-file cleanup on removal, and fail-closed BTN external client version whitelist enforcement.
-
----
-
-## 60-Second Quick Start
-
-For TV with an existing qBittorrent client, [check the connection and try a single series](docs/TV_WITH_QBITTORRENT.md). The native TV module can run with all compatibility services disabled. For movies, [check a separate movie profile](docs/TV_WITH_QBITTORRENT.md#check-an-independent-movie-profile). Both commands support read-only category and provider checks with `--check-sources`.
-
-### Path A: Unified `monarr` via Docker Compose & Unraid
-
-Keep downloads and media under one shared `/data` mount so imports execute as atomic POSIX hardlinks (`stop_grace_period: 25s` ensures SQLite WAL checkpoints cleanly on shutdown). See [`docker-compose.yml`](./docker-compose.yml) and [`docker/unraid/my-monarr.xml`](./docker/unraid/my-monarr.xml).
+From the repository folder, start the default service with [Docker Compose](./docker-compose.yml). The default configuration keeps settings in `./config` and mounts `./data` as `/data`. Keep downloads and media on the same filesystem if you want hard links.
 
 ```bash
 mkdir -p config data
-
-# Build and start locally (override MONARR_FEATURES=nas-mediacenter for a lean build,
-# or set MONARR_IMAGE=ghcr.io/getmonarr/monarr:latest to run a published image)
 docker compose up -d --build
-
-# Open http://127.0.0.1:8787
 ```
 
-> **Unraid:** Import `https://raw.githubusercontent.com/getmonarr/monarr/main/docker/unraid/my-monarr.xml` and map `/data` to your unified TRaSH-compatible share (`/mnt/user/data`).
+<details>
+<summary>Use the smaller NAS build or a published image</summary>
 
-### Path B: Build Unified `monarr` from Source (`cargo`)
+For the smaller build, run `MONARR_FEATURES=nas-mediacenter docker compose up -d --build` in place of the second command. To use a published version, run `MONARR_IMAGE=ghcr.io/getmonarr/monarr:latest docker compose up -d --no-build --pull always`. A published version can differ from this checkout.
+
+</details>
+
+On **Unraid**, import the [Monarr template](https://raw.githubusercontent.com/getmonarr/monarr/main/docker/unraid/my-monarr.xml) and map `/data` to your media share, for example `/mnt/user/data`.
+
+<details>
+<summary>Build from source with Cargo instead</summary>
 
 Requires **Rust 1.99+** (pinned via [`rust-toolchain.toml`](./rust-toolchain.toml)) and, if rebuilding the WASM UI via [`scripts/build_ui_wasm.sh`](./scripts/build_ui_wasm.sh), `wasm32-unknown-unknown`, `wasm-bindgen-cli` (`0.2.130`), **Binaryen** (`wasm-opt` + `wasm-split`), and `node` (build-time syntax & WebAssembly module preflight only).
 
@@ -79,18 +54,40 @@ cargo run --locked -p monarr -- init-config --output monarr.toml
 # 2. Verify SQLite WAL health, same-filesystem hardlink preflight, and compiled modules
 cargo run --locked -p monarr -- check
 
-# 3. Start the unified daemon (Web UI + /api/v1/* + HTTP /mcp + /media)
+# 3. Start the server on this computer
 cargo run --locked -p monarr -- serve --bind 127.0.0.1:8787
+```
 
-# 4. Run native MCP over stdio for headless agent control
+Leave the server running. Open a second terminal for other commands.
+
+</details>
+
+### Sign in and choose a task
+
+Open [Monarr on this computer](http://127.0.0.1:8787). If you set an administrator token, use it to sign in. Otherwise, look for the first-run token in `./config/bootstrap.token` with the default Compose setup or `./monarr-data/bootstrap.token` with the example source configuration. Keep it private. See [first sign-in and credential storage](./docs/OPERATIONS.md#1-day-0-bootstrap--credential-custody) if your paths differ.
+
+| I want to… | Where to start |
+|---|---|
+| Watch or read something I own | In Setup, select **Browse my existing library**. Open **Library** and select a title. |
+| Find something new | Use **Find & Add**. **Add to library** saves the title. **Add and monitor** allows Monarr to follow it. **Download now** asks for an immediate download. |
+| Connect qBittorrent | [Check one series](./docs/TV_WITH_QBITTORRENT.md) or [try a separate movie profile](./docs/TV_WITH_QBITTORRENT.md#check-an-independent-movie-profile). [Check the category and providers](./docs/TV_WITH_QBITTORRENT.md#check-the-category-and-provider) before downloading. |
+| Free space or check interrupted cleanup | Open **Library → Duplicates**. [Compare both copies and check the effect on sharing](./docs/DUPLICATE_REVIEW.md). |
+
+> **Mycelium (Swarm)** is an optional private transfer service. The full and NAS builds include its [local engine](./crates/monarr-bt). Monarr reads `swarm` under `[modules]` in `monarr.toml` at startup. Changes require a restart. Keep `swarm = false` in production while the [release checks](./docs/design/monarr-swarm-handoff.md) remain open.
+
+<details>
+<summary>Optional commands, backups, health checks and remote control</summary>
+
+```bash
+# Run native MCP over stdio for headless agent control
 cargo run --locked -p monarr -- mcp
 
-# 5. Inspect release parsing & custom-format scoring against a quality profile
+# Inspect release parsing & custom-format scoring against a quality profile
 cargo run --locked -p monarr -- explain-release \
   "Dune.Part.Two.2024.2160p.UHD.BluRay.REMUX.DV.TrueHD.Atmos-FraMeSToR" \
   --profile uhd-remux
 
-# 6. Create a BEP-27 private .torrent with automatic piece sizing
+# Create a BEP-27 private .torrent with automatic piece sizing
 cargo run --locked -p monarr -- make-torrent /path/to/release \
   --announce https://tracker.example/announce \
   --source MYTAG
@@ -100,7 +97,34 @@ Read the [implementation plan and acceptance checks](./docs/IMPLEMENTATION_PLAN.
 
 Use `GET /livez` to check that the HTTP listener responds and `GET /readyz` for the drain- and database-aware readiness check (`503` while draining or when SQLite is unavailable). Configure `[mcp].http_path` to change the default `/mcp` endpoint. Remote HTTP `/mcp` is disabled by default and requires both `[web].enable_mcp_http = true` and `[mcp].enable_http = true`.
 
-> **Lean builds:** Compile a smaller profile with `cargo build --release --locked -p monarr --no-default-features --features nas-mediacenter`. Additional CLI workflows include `status`, `transfers`, `guardian-audit`, `modules`, `import-arr`, `bt-route`, `bt-migrate`, `secrets`, `db`, `transition`, `horizon`, `plex`, `metadata`, `feeds`, `collections`, `policy`, `cross-seed`, and `guardian`.
+Compile a smaller profile with `cargo build --release --locked -p monarr --no-default-features --features nas-mediacenter`. Additional CLI workflows include `status`, `transfers`, `guardian-audit`, `modules`, `import-arr`, `bt-route`, `bt-migrate`, `secrets`, `db`, `transition`, `horizon`, `plex`, `metadata`, `feeds`, `collections`, `policy`, `cross-seed`, and `guardian`.
+
+</details>
+
+## Why Monarr?
+
+The same application handles requests, downloads, imports, playback and cleanup. The browser, command line and MCP tools use a shared catalog. Guardian checks whether removing a file could disrupt sharing. The [reliability review](./docs/MONARR_RELIABILITY_PLAN.md) explains what happens when a client stops responding or a task is interrupted.
+
+<details>
+<summary>Architecture and qBittorrent integration details</summary>
+
+```mermaid
+flowchart LR
+  Monarr["monarr (0.1.3)<br/>Unified *arr + Web UI + MCP"] --> Sub["Shared Rust Substrate<br/>SQLite WAL (EXCLUSIVE) · AES-256-GCM Vault<br/>EventBus · StorageEngine (dev, ino, nlink)"]
+  Sub --> Caps["27 Runtime Modules (6 Archetypes)<br/>indexers · bt-external (qBit 4.x/5.x, Transmission) · usenet · swarm<br/>media-tv / media-movies / media-music / media-books / media-illustrated<br/>media-feeds · crossseed · guardian · racer · horizon · web · mcp"]
+  Sub --> Qbit["Deep qBittorrent Fleet Engine<br/>sync/maindata (rid) · 4.x/5.x Capabilities<br/>VPN Watchdog & Submission Gate · RemotePathMapping · SafeHardlink"]
+  Sub --> UI["Embedded Leptos/WASM UI<br/>(<= 2 MiB gz · WebGL2 Globe · /requests PWA)"]
+```
+
+
+### qBittorrent 4.x and 5.x
+
+- **Single-Source-of-Truth Delta Sync (`sync/maindata` + `sync/torrentPeers`):** One authoritative incremental `rid` store per qBittorrent instance with adaptive active/idle polling, explicit `Fresh | Stale | Degraded | Offline` freshness telemetry, automatic full resync on `full_update: true` / session expiry / config hot-reload, and live `/ws/events` delta push to the Web UI.
+- **Automatic qBit 4.x / 5.x Version Negotiation:** Probes `app/version`, `app/webapiVersion`, and `app/buildInfo` once per session—automatically selecting `torrents/stop` & `torrents/start` (`WebAPI >= 2.11.0`, qBit 5.x) vs `torrents/pause` & `torrents/resume` (qBit 4.x), plus `stopped`/`paused`, `setTags`, `shareLimitAction`, `popularity`, `has_metadata`, `root_path`, and `private`.
+- **Full Power-Console & Automation Surface:** Categories CRUD (`savePath` + `downloadPath`), Tags CRUD, Piece States map, File & Folder Rename, Tracker CRUD (with BEP-27 private-torrent guards), Queue Priority (`top`/`up`/`down`/`bottom`), Export `.torrent`, WebSeeds, multi-hash batch mutations, live redacted `log/main` + `log/peers`, VPN interface watchdog & submission gate (`networkInterfaceList` vs `current_network_interface`, blocking `add_transfer`/resume fail-closed when a bound VPN interface disconnects or disappears), and strict safe-allowlist preferences editor (hard-blocking `web_ui_*` and `autorun_*`).
+- **Verified Path Mapping & `SafeHardlink`:** Multi-instance `RemotePathMapping` (`remote_prefix <-> local_prefix`) with live hardlink/`EXDEV` verification (`POST /api/v1/qbit/instances/{id}/verify-paths`), unified `SafeHardlink` unshared-file cleanup on removal, and fail-closed BTN external client version whitelist enforcement.
+
+</details>
 
 ---
 

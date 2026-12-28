@@ -116,7 +116,7 @@ If `[mcp].toolsets` is empty, all toolsets are enabled (mutating calls are still
 
 Start with `tools/list`. For Monarr configuration call `monarr_settings` with `{"prefix":"plex"}` or `{"prefix":"clients.qbittorrent"}`. Omit the prefix to browse every section. Continue at `next_offset` until it is null. Each row describes the type, default, redacted current value, change method and any restart requirement. Lists of objects show their member values in order. A patch replaces list membership.
 
-Use `monarr_config_patch` with nested objects such as `{"patch":{"general":{"instance_name":"Media"}}}`. Read the setting back after confirmation. A setting can require a vault entry, a module toggle or a configuration file edit and restart. Agent grants and Plex history links require offline configuration. Use the native qBittorrent and Plex tools below for preferences stored by those servers.
+Use `monarr_config_patch` with nested objects such as `{"patch":{"general":{"instance_name":"Media"}}}`. Read the setting back after confirmation. A setting can require a vault entry, a module toggle or a configuration file edit and restart. Agent grants and Plex history links require offline configuration. To change Mycelium, edit `swarm` under `[modules]` in `monarr.toml` and restart Monarr. Live switches cannot override this value. Use the native qBittorrent and Plex tools below for preferences stored by those servers.
 
 For other commands search the operator directory. The following examples show the arguments for three separate calls.
 

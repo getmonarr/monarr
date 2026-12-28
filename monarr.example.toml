@@ -11,10 +11,12 @@ lock_runtime_mutations = false
 allow_tv_mutations_in_shadow = false
 allow_movie_mutations_in_shadow = false
 
-# Runtime feature toggles — turn any compiled module on or off cleanly.
+# Choose which compiled modules to start. Some changes require a restart.
 [modules]
 indexers = true
 bt_external = true
+# Mycelium private transfers. Monarr reads this switch only at startup.
+# Leave it off in production. After editing this file, restart Monarr.
 swarm = false
 usenet = false
 media_tv = true
