@@ -138,15 +138,8 @@ pub(super) fn series_network(item: &Value) -> &str {
 pub(super) fn episode_counts(item: &Value) -> Option<(i64, i64)> {
     let meta = &item["metadata_json"];
     let total = i_field(meta, &["episode_count"]);
-    (total > 0)
-        .then(|| meta.get("episode_file_count").and_then(Value::as_i64))
-        .flatten()
-        .map(|have| (have.max(0), total))
-}
-
-#[cfg(test)]
-pub(super) fn missing_episodes(item: &Value) -> i64 {
-    episode_counts(item).map_or(0, |(have, total)| (total - have).max(0))
+    let have = meta.get("episode_file_count")?.as_i64()?;
+    (total > 0 && (0..=total).contains(&have)).then_some((have, total))
 }
 
 pub(super) fn season_count(item: &Value) -> i64 {
@@ -179,24 +172,26 @@ pub(super) fn visible_selection(
         .collect()
 }
 
-fn availability_text(item: &Value, compact: bool) -> (String, i64) {
-    if let Some((have, total)) = episode_counts(item) {
-        let miss = (total - have).max(0);
-        let txt = match (miss > 0, compact) {
-            (true, true) => crate::api::sbuf!(have, " / ", total, " · ", miss, " miss"),
-            (true, false) => crate::api::sbuf!(have, " / ", total, " eps · ", miss, " missing"),
-            (false, true) => crate::api::sbuf!(have, " / ", total),
-            (false, false) => crate::api::sbuf!(have, " / ", total, " eps"),
-        };
-        return (txt, (have.saturating_mul(100) / total.max(1)).clamp(0, 100));
-    }
-    (
-        frames::words(item),
-        (item_completion_pct(item).round() as i64).clamp(0, 100),
-    )
+fn availability_text(item: &Value) -> (String, Option<i64>) {
+    // Totals can include unaired episodes. Only the episode drawer has dates
+    // and monitoring information to decide whether an episode is missing.
+    let counts = episode_counts(item);
+    let label = match counts {
+        Some((1, 1)) => "1 episode".into(),
+        Some((have, total)) if have > 0 => crate::api::sbuf!(have, " of ", total, " episodes"),
+        _ => frames::words(item),
+    };
+    let pct = match frames::here(item) {
+        frames::Here::All => Some(100),
+        frames::Here::Nothing => Some(0),
+        frames::Here::Part(_) if counts.is_none() && item_completion_pct(item) <= 0.0 => None,
+        frames::Here::Part(percent) => Some(percent),
+    };
+    (label, pct)
 }
 
-fn prog_bar(pct: i64) -> AnyView {
+fn prog_bar(pct: Option<i64>) -> AnyView {
+    let Some(pct) = pct else { return empty() };
     el1(
         "series-prog-wrap",
         progress_bar_i(
@@ -287,7 +282,7 @@ struct RowInfo {
     network: String,
     status_k: &'static str,
     avail_txt: String,
-    pct: i64,
+    pct: Option<i64>,
     bytes: u64,
     qp: String,
     k_cls: &'static str,
@@ -297,9 +292,9 @@ struct RowInfo {
 }
 
 #[inline(never)]
-fn row_info(it: &Value, actions: CatalogActions, compact_ep: bool) -> RowInfo {
+fn row_info(it: &Value, actions: CatalogActions) -> RowInfo {
     let id = s_field(it, &["id"]).to_string();
-    let (avail_txt, pct) = availability_text(it, compact_ep);
+    let (avail_txt, pct) = availability_text(it);
     let (k_cls, k_lbl) = kind_badge_spec(it);
     RowInfo {
         is_sel: actions.selected.with(|s| s.contains(&id)),
@@ -365,22 +360,15 @@ impl CatalogActions {
         let id = s_field(item, &["id"]).to_string();
         let title = s_field(item, &["title"]);
         let mon = b_field(item, &["monitored"]);
-        let aria = if self.app.incognito.get() {
-            if mon {
-                "Pause monitoring"
-            } else {
-                "Enable monitoring"
-            }
-            .to_string()
+        let label = if mon {
+            "Stop monitoring"
         } else {
-            crate::api::fmt_pre(
-                if mon {
-                    "Pause monitoring for "
-                } else {
-                    "Monitor "
-                },
-                title,
-            )
+            "Start monitoring"
+        };
+        let aria = if self.app.incognito.get() {
+            label.to_owned()
+        } else {
+            crate::api::sbuf!(label, " for ", title)
         };
         let id_busy = id.clone();
         let inner = act_btn(
@@ -390,11 +378,7 @@ impl CatalogActions {
                 "btn xs ghost mon-toggle"
             },
             if mon { IconKind::Eye } else { IconKind::EyeOff },
-            if mon {
-                "Stop monitoring"
-            } else {
-                "Start monitoring"
-            },
+            label,
             compact,
             aria,
             Box::new(move || self.toggle_monitored(id.clone(), mon)),
@@ -416,8 +400,7 @@ impl CatalogActions {
         let id = s_field(item, &["id"]).to_string();
         let title = s_field(item, &["title"]).to_string();
         let kind = canonical_item_kind(item);
-        let prefer_youtube = b_field(&item["metadata_json"], &["is_youtube"])
-            || series_network(item).eq_ignore_ascii_case("youtube");
+        let prefer_youtube = kind == "youtube";
         let aria = if self.app.incognito.get() {
             "Interactive search".to_string()
         } else {
@@ -473,7 +456,6 @@ pub(super) struct TriageSignals {
 
 #[derive(Clone, Copy)]
 enum TriageAct {
-    Clear,
     Prog(&'static str),
     Fault,
     Dups,
@@ -487,13 +469,6 @@ impl TriageAct {
             sig.set(if sig.get_untracked() == on { off } else { on }.into());
         };
         match self {
-            Self::Clear => {
-                t.progress.set(String::new());
-                t.mon_filter.set("all".into());
-                t.status_filter.set(String::new());
-                t.fault_only.set(false);
-                t.copies.set(String::new());
-            }
             Self::Prog(v) => flip(t.progress, v, ""),
             Self::Fault => t.fault_only.update(|v| *v = !*v),
             Self::Dups => flip(t.copies, "duplicates", ""),
@@ -587,18 +562,11 @@ pub(super) fn triage_strip(
             triage.fault_only.get(),
             triage.copies.get(),
         );
-        let is_all = prog.is_empty() && mon == "all" && st.is_empty() && !f_only && cp.is_empty();
-        let mut chips = vec![triage_chip(
-            "All",
-            all_n,
-            is_all,
-            false,
-            triage,
-            TriageAct::Clear,
-        )];
-        for (show, lbl, n, active, fault, act) in [
+        // A one-title library used to offer several filters with the same
+        // single result. Keep active filters reversible even after a refresh.
+        let mut chips = Vec::new();
+        for (lbl, n, active, fault, act) in [
             (
-                filling > 0 || prog == "filling",
                 "Partial",
                 filling,
                 prog == "filling",
@@ -606,23 +574,14 @@ pub(super) fn triage_strip(
                 TriageAct::Prog("filling"),
             ),
             (
-                nothing > 0 || prog == "nothing",
                 "No files",
                 nothing,
                 prog == "nothing",
                 false,
                 TriageAct::Prog("nothing"),
             ),
+            ("Transfer issues", faults, f_only, true, TriageAct::Fault),
             (
-                faults > 0 || f_only,
-                "Faults",
-                faults,
-                f_only,
-                true,
-                TriageAct::Fault,
-            ),
-            (
-                dups > 0 || cp == "duplicates",
                 "Duplicates",
                 dups,
                 cp == "duplicates",
@@ -630,7 +589,6 @@ pub(super) fn triage_strip(
                 TriageAct::Dups,
             ),
             (
-                unmon > 0 || mon == "unmonitored",
                 "Unmonitored",
                 unmon,
                 mon == "unmonitored",
@@ -638,7 +596,6 @@ pub(super) fn triage_strip(
                 TriageAct::Unmon,
             ),
             (
-                kind == "tv" && (cont > 0 || st == "continuing"),
                 "Continuing",
                 cont,
                 st == "continuing",
@@ -646,7 +603,6 @@ pub(super) fn triage_strip(
                 TriageAct::Status("continuing"),
             ),
             (
-                kind == "tv" && (ended > 0 || st == "ended"),
                 "Ended",
                 ended,
                 st == "ended",
@@ -654,16 +610,19 @@ pub(super) fn triage_strip(
                 TriageAct::Status("ended"),
             ),
         ] {
-            if show {
+            if active || (n > 0 && n < all_n) {
                 chips.push(triage_chip(lbl, n, active, fault, triage, act));
             }
         }
         if dups > 0 {
             chips.push(btn_s(
                 "btn xs ghost triage-cleanup",
-                "Clean up →".into(),
+                "Review duplicates".into(),
                 move || app.navigate(Route::Library(LibraryTab::Duplicates)),
             ));
+        }
+        if chips.is_empty() {
+            return empty();
         }
         el_role(
             "triage-strip",
@@ -685,7 +644,7 @@ pub(super) fn overview_list(
     let rows = list
         .into_iter()
         .map(|it| {
-            let r = row_info(&it, actions, false);
+            let r = row_info(&it, actions);
             let type_k = series_type_key(&it);
             let seasons_n = season_count(&it);
             let mut head_bits = vec![library_title(
@@ -812,48 +771,36 @@ fn selected_summary(actions: CatalogActions, vis_count: Option<usize>) -> String
     summary
 }
 
-fn sort_th_btn(
-    label: &'static str,
-    asc_key: &'static str,
-    desc_key: &'static str,
-    sort: RwSignal<String>,
-) -> AnyView {
-    btn_dyn(
-        || "th-sort",
-        || false,
-        move || {
-            let cur = sort.get();
-            let arrow = if cur == asc_key {
-                " ↑"
-            } else if (!desc_key.is_empty() && cur == desc_key)
-                || (asc_key.is_empty() && cur == "title_desc")
-            {
-                " ↓"
-            } else {
-                ""
-            };
-            crate::api::fmt_pre(label, arrow)
-        },
-        move || {
-            let cur = sort.get_untracked();
-            if asc_key.is_empty() {
-                sort.set(if cur.is_empty() { "title_desc" } else { "" }.into());
-            } else if cur == asc_key {
-                sort.set(desc_key.into());
-            } else {
-                sort.set(asc_key.into());
-            }
-        },
-    )
-}
-
-fn sort_th(
-    label: &'static str,
-    asc_key: &'static str,
-    desc_key: &'static str,
-    sort: RwSignal<String>,
-) -> AnyView {
-    th_cell("", "", sort_th_btn(label, asc_key, desc_key, sort))
+// A column always sorts its own values. Other metrics, such as duplicate
+// counts and missing episodes, remain available in the Sort library menu.
+fn sort_th(label: &'static str, key: &'static str, sort: RwSignal<String>) -> AnyView {
+    let current = sort.get();
+    let (direction, arrow) = match (key, current.as_str()) {
+        ("", "") | ("completion_asc", "completion_asc") => (Some("ascending"), " ↑"),
+        ("", "title_desc") | ("size_desc", "size_desc") | ("resolution", "resolution") => {
+            (Some("descending"), " ↓")
+        }
+        _ => (None, ""),
+    };
+    let next = if key.is_empty() && current.is_empty() {
+        "title_desc"
+    } else {
+        key
+    };
+    let hint = match next {
+        "title_desc" => "Sort by title Z–A",
+        "completion_asc" => "Sort by availability, least complete first",
+        "resolution" => "Sort by quality, highest resolution first",
+        "size_desc" => "Sort by size, largest first",
+        _ => "Sort by title A–Z",
+    };
+    view! {
+        <th scope="col" class:col-size=key=="size_desc" aria-sort=direction>
+            <button type="button" class="th-sort" title=hint aria-label=hint
+                on:click=move |_| sort.set(next.into())>{label}{arrow}</button>
+        </th>
+    }
+    .into_any()
 }
 
 #[inline(never)]
@@ -869,54 +816,29 @@ pub(super) fn power_table(
     let mass = actions.mass_edit.get();
     let mut head_cells = Vec::new();
     if mass {
-        let all_checked = !vis.is_empty()
-            && actions
-                .selected
-                .with(|s| vis.iter().all(|id| s.contains(id)));
-        let vis_hdr = Rc::clone(&vis);
-        head_cells.push(th_cell(
-            "col-chk",
-            "Select all matching titles across all pages",
-            sel_chk(
-                all_checked,
-                format!("Select all {} matches across all pages", vis.len()),
-                Box::new(move |_| {
-                    actions.selected.update(|sel| {
-                        let full = vis_hdr.iter().all(|id| sel.contains(id));
-                        for id in vis_hdr.iter() {
-                            if full {
-                                sel.remove(id);
-                            } else {
-                                sel.insert(id.clone());
-                            }
-                        }
-                    });
-                }),
-            ),
-        ));
+        // The selection bar already offers a labeled, all-page action.
+        head_cells.push(th_cell("col-chk", "", text("Select")));
     }
-    head_cells.push(sort_th("Title", "", "title_desc", sort));
+    head_cells.push(sort_th("Title", "", sort));
     if show_kind {
         head_cells.push(th_cell("", "", text("Kind")));
     }
     if is_tv {
         head_cells.push(th_cell("", "", text("Status")));
     }
-    head_cells.push(sort_th("Episodes", "missing", "completion_asc", sort));
-    head_cells.push(sort_th("Quality", "resolution", "duplicate_count", sort));
-    head_cells.push(th_cell(
-        "col-size",
-        "",
-        sort_th_btn("Size", "size_desc", "", sort),
-    ));
+    head_cells.push(sort_th("Availability", "completion_asc", sort));
+    head_cells.push(sort_th("Quality", "resolution", sort));
+    head_cells.push(sort_th("Size", "size_desc", sort));
     head_cells.push(th_cell("", "", text("Profile")));
-    head_cells.push(th_cell("col-mon", "Monitored", text("Mon")));
-    head_cells.push(th_cell("col-act", "", text("Actions")));
+    if !mass {
+        head_cells.push(th_cell("col-mon", "", text("Monitoring")));
+        head_cells.push(th_cell("col-act", "", text("Actions")));
+    }
 
     let rows: Vec<AnyView> = list
         .into_iter()
         .map(|it| {
-            let r = row_info(&it, actions, true);
+            let r = row_info(&it, actions);
             let sub_meta = match (r.yr > 0, r.network.is_empty()) {
                 (true, false) => crate::api::sbuf!(r.yr, " · ", r.network),
                 (true, true) => r.yr.to_string(),
@@ -987,12 +909,14 @@ pub(super) fn power_table(
                     span_t_title("prof-trunc", r.qp.clone(), r.qp)
                 },
             ));
-            cells.push(td_v("col-mon", actions.monitor_btn(&it, true)));
-            cells.push(td_stop(el2(
-                "flex g-4 ai-c jc-end col-act",
-                actions.search_btn(&it, true),
-                play_button(actions.app, &it),
-            )));
+            if !mass {
+                cells.push(td_v("col-mon", actions.monitor_btn(&it, true)));
+                cells.push(td_stop(el2(
+                    "flex g-4 ai-c jc-end col-act",
+                    actions.search_btn(&it, true),
+                    play_button(actions.app, &it),
+                )));
+            }
             tr_clickable_cls(
                 if r.is_sel {
                     "clickable selected"
@@ -1017,7 +941,7 @@ pub(super) fn details_grid(
     let cards = list
         .into_iter()
         .map(|it| {
-            let r = row_info(&it, actions, true);
+            let r = row_info(&it, actions);
             let mut right_corner = Vec::new();
             if show_kind_badge {
                 right_corner.push(span_t(r.k_cls, r.k_lbl.to_string()));
@@ -1981,6 +1905,32 @@ mod tests {
     }
 
     #[test]
+    fn catalog_views_report_coverage_without_guessing_which_episodes_are_missing() {
+        // Importers may mark any series with files as available, even when
+        // they have no calculated percentage. Counts still describe coverage.
+        let show = json!({"kind":"tv", "status":"available", "metadata_json":{
+            "percent_of_episodes":0, "episode_count":10, "episode_file_count":8
+        }});
+        assert_eq!(
+            availability_text(&show),
+            ("8 of 10 episodes".into(), Some(80))
+        );
+        assert_eq!(frames::words(&show), "8 of 10 episodes");
+        assert!(frames::matches(&show, "filling"));
+        assert!(!frames::matches(&show, "all_here"));
+        let queued = json!({"status":"downloading", "metadata_json":{"episode_count":8,"episode_file_count":0}});
+        assert_eq!(availability_text(&queued), ("Downloading".into(), Some(0)));
+        assert_eq!(
+            availability_text(&json!({"status":"available"})),
+            ("Complete".into(), Some(100))
+        );
+        assert_eq!(
+            availability_text(&json!({"status":"partial"})),
+            ("Partially available".into(), None)
+        );
+    }
+
+    #[test]
     fn series_metadata_and_range_selection_behave_accurately() {
         let show = json!({
             "kind": "tv",
@@ -1999,7 +1949,10 @@ mod tests {
         assert_eq!(series_network(&show), "NHK");
         assert_eq!(season_count(&show), 4);
         assert_eq!(episode_counts(&show), Some((73, 100)));
-        assert_eq!(missing_episodes(&show), 27);
+        assert_eq!(
+            availability_text(&show),
+            ("73 of 100 episodes".into(), Some(73))
+        );
         assert_eq!(
             series_status_key(&json!({"status":"ended","metadata_json":{}})),
             "ended"

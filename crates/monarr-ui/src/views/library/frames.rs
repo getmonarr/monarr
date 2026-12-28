@@ -9,18 +9,28 @@ const STORAGE: &str = "monarr_library_distance";
 const TILE: f64 = 64.0;
 const NEAREST: f64 = 260.0;
 const USUAL: f64 = 156.0;
-const PRESETS: &[(f64, &str)] = &[(84.0, "Small"), (156.0, "Medium"), (224.0, "Large")];
 
 /// What of a title is here.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Here {
     All,
-    /// Percent of the released episodes or files.
+    /// Percent of the cataloged episodes or files.
     Part(i64),
     Nothing,
 }
 
 pub(super) fn here(item: &Value) -> Here {
+    // A series with any files can be marked "available" by an importer. Use
+    // the counts before that status or a rounded, sometimes zero, percentage.
+    if let Some((have, total)) = series_views::episode_counts(item) {
+        return if have == 0 {
+            Here::Nothing
+        } else if have == total {
+            Here::All
+        } else {
+            Here::Part((have.saturating_mul(100) / total).clamp(1, 99))
+        };
+    }
     let percent = item_completion_pct(item);
     let status = s_field(item, &["status"]);
     if percent >= 100.0 || (percent <= 0.0 && status == "available") {
@@ -37,13 +47,10 @@ pub(super) fn here(item: &Value) -> Here {
 
 /// In words, with episode counts when they are known.
 pub(super) fn words(item: &Value) -> String {
-    let meta = &item["metadata_json"];
-    let episodes = i_field(meta, &["episode_count"]);
-    let files = meta.get("episode_file_count").and_then(Value::as_i64);
     match here(item) {
         Here::All => "Complete".into(),
-        Here::Part(percent) => match files {
-            Some(files) if episodes > 0 => crate::api::sbuf!(files, " of ", episodes, " episodes"),
+        Here::Part(percent) => match series_views::episode_counts(item) {
+            Some((files, episodes)) => crate::api::sbuf!(files, " of ", episodes, " episodes"),
             _ if s_field(item, &["status"]).starts_with("partial")
                 && item_completion_pct(item) <= 0.0 =>
             {
@@ -82,6 +89,9 @@ pub(super) fn summary<'a>(items: impl Iterator<Item = &'a Value>) -> String {
         }
     }
     let count = crate::views::overview::count;
+    if all == 0 && part == 0 && none == 0 {
+        return String::new();
+    }
     if part == 0 && none == 0 {
         return "All complete.".into();
     }
@@ -253,22 +263,6 @@ impl Frames {
         // Even steps to the eye are even ratios, not even pixels.
         let to_step = move |w: f64| ((w / far).ln() / (near / far).ln() * 100.0).round();
         let to_width = move |step: f64| far * (near / far).powf(step / 100.0);
-        let presets: Vec<AnyView> = PRESETS
-            .iter()
-            .map(|&(w, lbl)| {
-                btn_pressed_dyn(
-                    "btn xs",
-                    "btn xs active",
-                    Box::new(move || (self.distance.get() - w).abs() < 18.0),
-                    lbl.to_string(),
-                    Box::new(move || {
-                        let clamped = w.clamp(far, near);
-                        self.distance.set(clamped);
-                        crate::api::set_stored(STORAGE, &crate::api::fmt_fixed1(clamped), true);
-                    }),
-                )
-            })
-            .collect();
         let range = view! {
             <label class="distance-slider">
                 <span>"Poster size"</span>
@@ -285,27 +279,18 @@ impl Frames {
             </label>
         }
         .into_any();
-        el2(
-            "distance",
-            range,
-            el_role(
-                "distance-presets",
-                "group",
-                "Poster size presets".into(),
-                false,
-                presets,
-            ),
-        )
+        el1("distance", range)
     }
 
     pub(super) fn grid(self, list: Vec<Value>) -> AnyView {
         let near = Memo::new(move |_| self.distance.get() > TILE);
         let sheet = move || self.art.with(|a| a.sheet.clone());
+        let single_series = list.len() == 1 && canonical_item_kind(&list[0]) == "tv";
         let frames = list
             .into_iter()
             .map(|item| self.frame(&item, near))
             .collect::<Vec<_>>();
-        view! {
+        let wall = view! {
             <div class="title-wall" class:near=move || near.get()
                 style:--far=move || crate::api::fmt_suf(&crate::api::fmt_fixed1(self.distance.get()), "px")
                 style:--sheet=move || sheet().map(|(url, _)| crate::api::fmt_wrap("url(\"", &url, "\")"))
@@ -313,7 +298,16 @@ impl Frames {
                 {frames}
             </div>
         }
-        .into_any()
+        .into_any();
+        if single_series {
+            el2(
+                "stack g-6",
+                span_s("field-hint", "Open the series to see seasons and episodes."),
+                wall,
+            )
+        } else {
+            wall
+        }
     }
 
     fn frame(self, item: &Value, near: Memo<bool>) -> AnyView {
@@ -393,7 +387,12 @@ impl Frames {
             String::new()
         };
         let app = self.app;
-        let accessible_title = crate::api::sbuf!(&title, " ", &by_year);
+        let open = if canonical_item_kind(item) == "tv" {
+            "Open seasons and episodes for "
+        } else {
+            "Open "
+        };
+        let accessible_title = crate::api::sbuf!(open, &title, " ", &by_year);
         let describe = caption.clone();
         view! {
             <button type="button" class="title-frame" data-title-initial=initial
@@ -496,6 +495,7 @@ mod tests {
             summary(items.iter()),
             "1 complete, 1 partial, 1 without files."
         );
+        assert_eq!(summary(items[..0].iter()), "");
         assert_eq!(summary(items[..1].iter()), "All complete.");
         assert_eq!(summary(items[2..].iter()), "No files yet.");
         assert_eq!(summary(items[1..].iter()), "1 partial, 1 without files.");

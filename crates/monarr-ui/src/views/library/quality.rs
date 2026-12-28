@@ -131,7 +131,7 @@ impl CatalogQuality {
             &[
                 ("", "Title A–Z"),
                 ("title_desc", "Title Z–A"),
-                ("missing", "Most missing episodes"),
+                ("missing", "Most episodes without files"),
                 ("completion_asc", "Least complete"),
                 ("size_desc", "Largest on disk"),
                 ("duplicate_count", "Most duplicates"),
@@ -247,19 +247,6 @@ fn bytes_from(item: &Value, summary: &Value) -> u64 {
         .unwrap_or(0)
 }
 
-fn missing_ep_count(item: &Value) -> i64 {
-    let meta = &item["metadata_json"];
-    let total = i_field(meta, &["episode_count"]);
-    let Some(have) = meta.get("episode_file_count").and_then(Value::as_i64) else {
-        return 0;
-    };
-    if total > 0 {
-        (total - have).max(0)
-    } else {
-        0
-    }
-}
-
 pub(super) fn sort_positions(
     positions: &mut [usize],
     items: &[Value],
@@ -286,8 +273,26 @@ pub(super) fn sort_positions(
 fn rank(item: &Value, q: &Value, sort: &str) -> i64 {
     match sort {
         "" | "title_desc" => 0,
-        "missing" => missing_ep_count(item).saturating_neg(),
-        "completion_asc" => (item_completion_pct(item) * 100.0).round() as i64,
+        // The catalog includes future episodes. Rank only known file counts.
+        "missing" => series_views::episode_counts(item)
+            .map_or(i64::MAX, |(have, total)| have - total),
+        "completion_asc" => match frames::here(item) {
+            frames::Here::Nothing => 0,
+            frames::Here::All => 10_000,
+            frames::Here::Part(percent) => {
+                // Keep precision for long series without letting rounding
+                // classify a partial series as complete or completely absent.
+                let pct = series_views::episode_counts(item).map_or_else(
+                    || item_completion_pct(item),
+                    |(have, total)| 100.0 * have as f64 / total as f64,
+                );
+                if pct > 0.0 {
+                    ((pct * 100.0).round() as i64).clamp(1, 9_999)
+                } else {
+                    percent * 100
+                }
+            }
+        },
         "size_desc" => (bytes_from(item, q).min(i64::MAX as u64) as i64).saturating_neg(),
         "year_desc" => i_field(item, &["year"]).saturating_neg(),
         "resolution" => -arr_field(q, &["resolutions"])
@@ -416,6 +421,21 @@ pub(super) fn badges(item: &Value, compact: bool) -> AnyView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn coverage_sort_matches_the_series_counts_and_availability_labels() {
+        let show = |have: i64| json!({
+            "status":"available",
+            "metadata_json":{"episode_count":1000,"episode_file_count":have,"percent_of_episodes":0}
+        });
+        let by_coverage = |it: &Value| rank(it, &Value::Null, "completion_asc");
+        assert_eq!(by_coverage(&show(0)), 0);
+        assert!(by_coverage(&show(1)) < by_coverage(&show(2)));
+        assert!(by_coverage(&show(999)) < by_coverage(&show(1000)));
+        assert_eq!(by_coverage(&show(1000)), by_coverage(&json!({"status":"available"})));
+        assert_eq!(rank(&show(1), &Value::Null, "missing"), -999);
+        assert!(rank(&show(1000), &Value::Null, "missing") < rank(&show(1001), &Value::Null, "missing"));
+    }
+
     #[test]
     fn mixed_resolutions_do_not_imply_duplicates_or_savings() {
         let rank = |it: &Value, sort: &str| super::rank(it, &it["video_quality"], sort);
