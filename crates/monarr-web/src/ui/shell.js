@@ -172,6 +172,8 @@ D.addEventListener('keydown', e => {
     && !e.metaKey && !e.ctrlKey) return;
   const key = e.key.toLowerCase();
   if (e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey && key === 'i') return;
+  // Let the same shortcut close its own list, ignoring a held opening key.
+  if (key === '?' && !e.repeat && layer.id === 'keyboard-shortcuts') return;
   if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && key === 'k'
     && (layer.matches('.cmd-palette,#cmd-palette') || layer.querySelector('.cmd-palette,#cmd-palette,.cmd-input,#command-list'))) return;
   e.stopImmediatePropagation();

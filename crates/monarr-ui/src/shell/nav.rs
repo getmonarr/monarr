@@ -317,12 +317,12 @@ pub(super) fn needs_you(app: AppState) -> AnyView {
     dom::dyn_v(move || match shown.get() {
         0 => dom::empty(),
         n => {
-            let verb = if n == 1 { "needs" } else { "need" };
+            let alerts = if n == 1 { "alert" } else { "alerts" };
             view! {
-                <button type="button" class="needs-you" title="See what needs you"
-                    aria-label=format!("{n} {verb} you")
+                <button type="button" class="needs-you" title="Review alerts on Home"
+                    aria-label=format!("{n} {alerts} · Review on Home")
                     on:click=move |_| open_workspace(app, Route::Overview)>
-                    {n} <span class="needs-word">{format!(" {verb} you")}</span>
+                    {n} <span class="needs-word">{format!(" {alerts}")}</span>
                 </button>
             }
             .into_any()

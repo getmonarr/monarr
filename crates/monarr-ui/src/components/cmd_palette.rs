@@ -1116,7 +1116,7 @@ pub fn cmd_palette() -> AnyView {
             move || {
                 view! {
                     <div class="backdrop" on:click=move |_| app.shortcuts_open.set(false)>
-                        <div class="modal-card narrow" role="dialog" aria-modal="true" on:click=move |ev| ev.stop_propagation()>
+                        <div id="keyboard-shortcuts" class="modal-card narrow" role="dialog" aria-modal="true" on:click=move |ev| ev.stop_propagation()>
                             <div class="modal-head">
                                 <h3>"Keyboard shortcuts"</h3>
                                 <button class="btn sm ghost" type="button" aria-label="Close keyboard shortcuts" on:click=move |_| app.shortcuts_open.set(false)>

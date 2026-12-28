@@ -411,6 +411,15 @@ runWithBrowserSession(async ({ page, base, errors }) => {
   await opensAndReturns(frames.first());
   console.log('PASS wall of every transfer, one Tab stop, arrow keys and focus restoration');
 
+  // Header actions need visible names on touch screens too.
+  assert.deepEqual(await page.locator('.topbar-right .tool-word:visible').allInnerTexts(),
+    ['Find', 'Private', 'Controls']);
+  await page.keyboard.press('?');
+  const shortcutList = page.getByRole('dialog', { name: 'Keyboard shortcuts', exact: true });
+  await shortcutList.waitFor();
+  await page.keyboard.press('?');
+  await shortcutList.waitFor({ state: 'detached' });
+
   // A phone keeps four places in reach and the rest one tap away.
   const tabs = page.getByRole('navigation', { name: 'Main tabs' });
   assert.deepEqual(await tabs.locator('a,button').allInnerTexts(), ['Home', 'Library', 'Calendar', 'Activity', 'More']);
@@ -426,7 +435,7 @@ runWithBrowserSession(async ({ page, base, errors }) => {
   await tabs.getByRole('link', { name: 'Library' }).click();
   await page.waitForURL(base + '/library**');
   // Away from Home, the header carries the count back to it.
-  await page.getByRole('button', { name: '1 needs you' }).click();
+  await page.getByRole('button', { name: '1 alert · Review on Home', exact: true }).click();
   await page.waitForURL(base + '/overview');
   assert.deepEqual(errors, []);
   console.log('PASS phone tabs, More sheet and the way back to what needs you');
