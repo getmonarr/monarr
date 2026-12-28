@@ -68,8 +68,8 @@ Open [Monarr on this computer](http://127.0.0.1:8787). If you set an administrat
 
 | I want to… | Where to start |
 |---|---|
-| Watch or read something I own | In Setup, select **Browse my existing library**. Open **Library** and select a title. |
-| Find something new | Use **Find & Add**. **Add to library** saves the title. **Add and monitor** allows Monarr to follow it. **Download now** asks for an immediate download. |
+| Watch or read something I own | Open a title in **Library**. If your shows or movies are missing, choose **Browse my existing library** in Setup and check that Monarr can read the folders. In **Library**, choose **Import folders**, review the matches and choose **Import to library**. Leave automatic downloads off to avoid monitoring the new titles. |
+| Find something new | In **Find & Add**, choose **Add to library** to save a title or **Add and monitor** to allow automatic downloads. For a specific release, open the saved title, choose **Interactive Search** and select **Download now** beside that release. |
 | Connect qBittorrent | [Check one series](./docs/TV_WITH_QBITTORRENT.md) or [try a separate movie profile](./docs/TV_WITH_QBITTORRENT.md#check-an-independent-movie-profile). [Check the category and providers](./docs/TV_WITH_QBITTORRENT.md#check-the-category-and-provider) before downloading. |
 | Free space or check interrupted cleanup | Open **Library → Duplicates**. [Compare both copies and check the effect on sharing](./docs/DUPLICATE_REVIEW.md). |
 
