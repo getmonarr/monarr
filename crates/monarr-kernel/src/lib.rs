@@ -442,6 +442,9 @@ impl ModuleRegistry {
         }
 
         let _toggle_guard = self.toggle_lock.lock().await;
+        if self.root_cancel.is_cancelled() {
+            return Err(MonarrError::Policy("Monarr is shutting down".into()));
+        }
         let bit = module_bit(id);
         let mut map = self.modules.write().await;
         let entry = map.get_mut(&id).ok_or(MonarrError::ModuleNotCompiled(id))?;
@@ -680,12 +683,28 @@ impl ModuleRegistry {
             if let Some(tok) = entry.cancel.take() {
                 tok.cancel();
             }
-            if let Some(mut handle) = entry.task.take() {
+            if let Some(task) = entry.task.take() {
+                let generation = entry.generation;
+                // Keep ownership even if the request that disabled the module
+                // disappears. Dropping a bare JoinHandle detaches the worker.
+                let mut handle = tokio_util::task::AbortOnDropHandle::new(task);
                 drop(map);
-                if tokio::time::timeout(Duration::from_secs(5), &mut handle)
-                    .await
-                    .is_err()
-                {
+                let result = tokio::select! {
+                    // A normal disable can wait five seconds. A simultaneous
+                    // service stop must drain this worker on its own deadline.
+                    _ = self.root_cancel.cancelled() => {
+                        let mut map = self.modules.write().await;
+                        if let Some(current) = map.get_mut(&id) {
+                            if current.generation == generation && current.task.is_none() {
+                                current.task = Some(handle.detach());
+                                current.state = ModuleState::Stopping;
+                            }
+                        }
+                        return Err(MonarrError::Policy("Monarr is shutting down".into()));
+                    }
+                    result = tokio::time::timeout(Duration::from_secs(5), &mut handle) => result,
+                };
+                if result.is_err() {
                     warn!(module = %id, "module did not stop within 5s timeout; aborting task");
                     handle.abort();
                     let _ = handle.await;
@@ -737,6 +756,7 @@ impl ModuleRegistry {
     /// Terminal shutdown. After the workers join, release the modules as well.
     /// Web and MCP both own a reference to the runtime that owns this registry.
     pub async fn shutdown_all(&self, timeout: Duration) {
+        let deadline = tokio::time::Instant::now() + timeout;
         self.root_cancel.cancel();
         let _toggle_guard = self.toggle_lock.lock().await;
         self.enabled_bits.store(0, Ordering::SeqCst);
@@ -750,7 +770,6 @@ impl ModuleRegistry {
                 })
                 .collect()
         };
-        let deadline = tokio::time::Instant::now() + timeout;
         for (id, mut h) in handles {
             if h.is_finished() {
                 let _ = h.await;
@@ -1021,6 +1040,42 @@ mod tests {
         assert_eq!(stopped.state, ModuleState::Disabled);
         assert!(!reg.is_enabled_sync(ModuleId::Horizon));
         assert_eq!(active.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn registry_shutdown_takes_over_a_pending_disable() {
+        let reg = ModuleRegistry::new(EventBus::default(), CancellationToken::new());
+        let module = Arc::new(CountingModule {
+            id: ModuleId::Horizon,
+            active: Arc::new(AtomicUsize::new(0)),
+            max_active: Arc::new(AtomicUsize::new(0)),
+            stop_delay: Duration::from_secs(30),
+        });
+        let owner = Arc::downgrade(&module);
+        reg.register(module, true).await;
+        reg.start_enabled().await;
+
+        let disable = reg.set_enabled(ModuleId::Horizon, false);
+        tokio::pin!(disable);
+        // Poll once, so the disable already owns the worker and the toggle lock.
+        tokio::select! {
+            biased;
+            _ = &mut disable => panic!("worker should still be stopping"),
+            _ = std::future::ready(()) => {}
+        }
+        assert!(!reg.is_enabled_sync(ModuleId::Horizon));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let (result, ()) = tokio::join!(disable, reg.shutdown_all(Duration::from_millis(10)));
+            assert!(result.is_err());
+            // The supervisor aborts its inner worker when it is dropped.
+            while owner.upgrade().is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("shutdown must not wait for the five-second toggle timeout");
+        assert!(!reg.is_compiled_sync(ModuleId::Horizon));
+        assert!(reg.set_enabled(ModuleId::Horizon, true).await.is_err());
     }
 
     #[tokio::test]
