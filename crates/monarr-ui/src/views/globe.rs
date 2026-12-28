@@ -65,11 +65,12 @@ pub fn globe_view() -> AnyView {
     });
 
     let exit_label = move || app.prev_non_globe_route.get().title();
+    let tools = dom::sig_bool(false);
 
     view! {
         <div class="page-wrap full-bleed">
             <section id="tab-globe" class="globe-section" aria-label="Swarm Globe">
-                <div id="globe-stage" class="globe-stage" data-bt=move || app.module_active("bt-external").to_string() data-swarm=move || app.module_active("swarm").to_string()>
+                <div id="globe-stage" class="globe-stage" data-tools=move || tools.get().to_string() data-bt=move || app.module_active("bt-external").to_string() data-swarm=move || app.module_active("swarm").to_string()>
                     <canvas id="globe-canvas"></canvas>
                     <canvas id="globe-2d-canvas" node_ref=c2d_ref></canvas>
                     <canvas id="globe-label-canvas"></canvas>
@@ -127,17 +128,23 @@ pub fn globe_view() -> AnyView {
                                     <span id="globe-stat-swarm" class="globe-kpi mono is-muted hidden">"Private Swarm: 0"</span>
                                 </div>
                                 <div class="globe-actions">
+                                    <button type="button" class="globe-act-btn globe-tools-btn"
+                                        aria-controls="globe-filters globe-backend-seg globe-map-key globe-camera"
+                                        aria-expanded=move || tools.get().to_string()
+                                        on:click=move |_| tools.update(|v| *v = !*v)>
+                                        {move || if tools.get() { "Hide controls" } else { "Map controls" }}
+                                    </button>
                                     <button id="globe-proj-btn" class="globe-act-btn" type="button" data-gaction="toggleProjection" title="Switch 3D Globe / 2D Equal Earth Map (M)">"2D Map"</button>
                                     <button id="globe-table-btn" aria-controls="globe-table-drawer" aria-expanded="false" class="globe-act-btn" type="button" data-gaction="toggleTable" title="Toggle Synchronized Peer List">"Peers"</button>
-                                    <button id="globe-settings-btn" aria-controls="globe-settings-popover" aria-expanded="false" class="globe-act-btn primary" type="button" data-gaction="toggleSettings" title="City Atlas, Location & Map Layers">
-                                        <span>"Setup"</span>
+                                    <button id="globe-settings-btn" aria-controls="globe-settings-popover" aria-expanded="false" class="globe-act-btn" type="button" data-gaction="toggleSettings" title="City Atlas, Location & Map Layers">
+                                        <span>"Map setup"</span>
                                         <span id="globe-setup-dot" class="globe-setup-dot hidden"></span>
                                     </button>
                                 </div>
                             </div>
                         </header>
 
-                        <div class="globe-filter-bar" aria-label="Torrent and direction filters">
+                        <div id="globe-filters" class="globe-filter-bar" aria-label="Torrent and direction filters">
                             <select id="globe-torrent-select" class="globe-select" aria-label="Filter by torrent">
                                 <option value="">"All Active Torrents (0)"</option>
                             </select>
@@ -148,8 +155,8 @@ pub fn globe_view() -> AnyView {
                                 <button class="globe-seg-btn" type="button" data-gdir="choked">"Idle"</button>
                             </div>
                             <div class="globe-seg compact" role="group" aria-label="Route geometry">
-                                <button class="globe-seg-btn active" type="button" data-groute="fiber">"Fiber"</button>
-                                <button class="globe-seg-btn" type="button" data-groute="arc">"Arcs"</button>
+                                <button class="globe-seg-btn active" type="button" data-groute="fiber" title="Estimated network routes">"Fiber"</button>
+                                <button class="globe-seg-btn" type="button" data-groute="arc" title="Direct curves between locations">"Arcs"</button>
                             </div>
                         </div>
 
@@ -162,6 +169,16 @@ pub fn globe_view() -> AnyView {
                                 <div id="globe-empty-title" class="globe-empty-title">"No visible peers"</div>
                                 <div id="globe-empty-desc" class="globe-empty-desc"></div>
                                 <div id="globe-empty-actions" class="globe-empty-actions"></div>
+                                <button type="button" id="globe-open-connection" class="btn sm hidden"
+                                    on:click=move |_| {
+                                        if app.module_active("bt-external") {
+                                            app.open_setup(crate::state::SetupTarget::Connections)
+                                        } else {
+                                            app.open_modules("bt-external")
+                                        }
+                                    }>
+                                    "Open connection setup"
+                                </button>
                             </div>
                         </div>
                     </div>
@@ -198,8 +215,8 @@ pub fn globe_view() -> AnyView {
                                 <div id="globe-home-search-results" class="globe-search-results hidden" role="group" aria-label="Select a location" aria-live="polite"></div>
                             </div>
                             <div class="flex wrap g-6">
-                                <button id="globe-droppin-btn" class="btn" type="button" data-gaction="startDropPin">"Click globe"</button>
-                                <button id="globe-reset-wan-btn" class="btn" type="button" data-gaction="resetHomeWan">"Use WAN"</button>
+                                <button id="globe-droppin-btn" class="btn" type="button" data-gaction="startDropPin">"Pick on map"</button>
+                                <button id="globe-reset-wan-btn" class="btn" type="button" data-gaction="resetHomeWan">"Use server IP"</button>
                             </div>
                             <details><summary>"Popular cities"</summary><div id="globe-home-presets" class="flex wrap g-4"></div></details>
                             <div class="globe-coordinates">
@@ -244,7 +261,7 @@ pub fn globe_view() -> AnyView {
 
                     <div id="globe-table-drawer" class="globe-table-drawer hidden">
                         <div class="row mb-6">
-                            <strong class="fs-125">"Synchronized Peer List (Zero-IP Privacy)"</strong>
+                            <strong class="fs-125">"Connected peers"</strong>
                             <button class="btn xs" type="button" data-gaction="toggleTable">"Hide"</button>
                         </div>
                         <div class="table-wrap">
@@ -255,20 +272,20 @@ pub fn globe_view() -> AnyView {
                         </div>
                     </div>
 
-                    <div class="globe-legend" aria-label="Map Legend and Privacy Mask">
+                    <div id="globe-map-key" class="globe-legend" aria-label="Map Legend and Privacy Mask">
                         <span class="globe-leg-item"><span class="globe-glyph is-in" aria-hidden="true">"↓"</span><span class="globe-swatch is-in"></span>"Inbound"</span>
                         <span class="globe-leg-item"><span class="globe-glyph is-out" aria-hidden="true">"↑"</span><span class="globe-swatch is-out"></span>"Outbound"</span>
                         <span class="globe-leg-item"><span class="globe-glyph is-both" aria-hidden="true">"⇅"</span><span class="globe-swatch is-both"></span>"Both"</span>
                         <span class="globe-leg-item"><span class="globe-glyph is-idle" aria-hidden="true">"◦"</span><span class="globe-swatch is-idle"></span>"Idle"</span>
                         <span class="globe-leg-item"><span class="globe-glyph is-home" aria-hidden="true">"⌂"</span><span class="globe-swatch is-home"></span>"Home"</span>
-                        <button id="globe-priv-btn" class="globe-priv-pill" type="button" data-gaction="togglePrivacy">"Zero-IP"</button>
+                        <button id="globe-priv-btn" class="globe-priv-pill" type="button" data-gaction="togglePrivacy" aria-pressed="false" title="Hide torrent names, networks and location details on this map">"Hide details"</button>
                     </div>
 
                     <div class="globe-dock">
                         <div id="globe-live-bar" class="flex g-10">
                             <span id="globe-replay-label" class="globe-live-badge mono">"LIVE"</span>
                             <button id="globe-live-pause-btn" class="btn xs" type="button" data-gaction="toggleLivePause">"Pause"</button>
-                            <span class="field-hint">"60s Buffer"</span>
+                            <span class="field-hint">"Last 60s"</span>
                             <input id="globe-replay-slider" aria-label="Replay recent connections" class="w-150" type="range" min="0" max="0" value="0" />
                         </div>
                         <div id="globe-tl-bar" class="stack hidden g-6 mw-320">
@@ -308,12 +325,12 @@ pub fn globe_view() -> AnyView {
                         </button>
                     </div>
 
-                    <div class="globe-cam-rail" aria-label="Camera Controls">
+                    <div id="globe-camera" class="globe-cam-rail" aria-label="Camera Controls">
                         <button class="globe-cam-btn" type="button" data-gaction="zoomIn" title="Zoom In (+)" aria-label="Zoom In">"+"</button>
                         <button class="globe-cam-btn" type="button" data-gaction="zoomOut" title="Zoom Out (-)" aria-label="Zoom Out">"−"</button>
-                        <button class="globe-cam-btn" type="button" data-gaction="flyHome" title="Home Anchor (H)" aria-label="Home Anchor">"⌂"</button>
-                        <button class="globe-cam-btn" type="button" data-gaction="flyTopFlow" title="Focus Top Peer" aria-label="Focus Top Peer">"⚡"</button>
-                        <button id="globe-orbit-btn" class="globe-cam-btn active" type="button" data-gaction="toggleOrbit" title="Auto-Orbit" aria-label="Auto-Orbit">"↻"</button>
+                        <button class="globe-cam-btn" type="button" data-gaction="flyHome" title="Home Anchor (H)" aria-label="Center on home">"⌂"</button>
+                        <button class="globe-cam-btn" type="button" data-gaction="flyTopFlow" title="Focus busiest connection" aria-label="Focus busiest connection">"⚡"</button>
+                        <button id="globe-orbit-btn" class="globe-cam-btn active" type="button" data-gaction="toggleOrbit" title="Rotate automatically" aria-label="Rotate automatically">"↻"</button>
                         <button class="globe-cam-btn" type="button" data-gaction="resetView" title="Reset View" aria-label="Reset View">"⟲"</button>
                     </div>
                 </div>

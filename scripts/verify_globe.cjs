@@ -744,7 +744,7 @@ async function verifyGlobeSetup(page, fixture) {
   assert.deepEqual(await fields(), city);
   stage = 'wan_lookup_failure';
   await useWan(true);
-  await page.locator('#globe-home-feedback').filter({ hasText: 'WAN lookup failed' }).waitFor();
+  await page.locator('#globe-home-feedback').filter({ hasText: 'Server IP lookup failed' }).waitFor();
   assert.deepEqual(fixture.homePosts, [city, { lookup_once: true }]);
   assert.deepEqual(await fields(), city);
   assert.equal(await page.locator('#globe-home-search').isEnabled(), true);
@@ -1197,13 +1197,22 @@ if (process.argv.includes('--self-test')) {
       await page.keyboard.press('p');
       await page.waitForFunction(() => {
         const btn = document.getElementById('globe-priv-btn');
-        return btn && btn.textContent === 'Masked';
+        return btn && btn.getAttribute('aria-pressed') === 'true' && btn.textContent === 'Show details';
       });
       await page.keyboard.press('p');
       await page.waitForFunction(() => {
         const btn = document.getElementById('globe-priv-btn');
-        return btn && btn.textContent === 'Zero-IP';
+        return btn && btn.getAttribute('aria-pressed') === 'false' && btn.textContent === 'Hide details';
       });
+      // The local shortcut cannot override the global privacy switch.
+      const privacy = page.locator('#globe-priv-btn');
+      await page.evaluate(() => { document.documentElement.dataset.incognito = 'true'; });
+      await page.waitForFunction(() => document.getElementById('globe-priv-btn').disabled);
+      await page.keyboard.press('p');
+      assert.equal(await privacy.getAttribute('aria-pressed'), 'true');
+      await page.evaluate(() => { document.documentElement.dataset.incognito = 'false'; });
+      await page.waitForFunction(() => !document.getElementById('globe-priv-btn').disabled);
+
 
       await page.locator('#globe-settings-btn').click();
       await page.locator('#globe-settings-popover').waitFor({ state: 'visible' });

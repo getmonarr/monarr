@@ -410,3 +410,37 @@
 @media (max-width: 520px) {
   .workspace-empty .btn { min-height:44px; white-space:normal; }
 }
+
+/* Keep the empty map navigable. Replay and transfer controls need data. */
+.globe-tools-btn { display:none; }
+.globe-stage.no-live-data :is(.globe-kpi-strip, #globe-backend-seg, .globe-filter-bar, .globe-dock, [data-gaction="flyTopFlow"]) { display:none; }
+.globe-stage .globe-priv-pill:disabled { opacity:1; }
+.globe-cam-btn:focus-visible, .globe-priv-pill:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
+@media (max-width:900px) {
+  #app .page-wrap.full-bleed:has(.globe-section) {
+    height:calc(100dvh - var(--topbar-h) - var(--notice-space) - 68px - env(safe-area-inset-bottom));
+  }
+  .globe-section { min-height:0; }
+  .globe-stage { cursor:auto; }
+  .globe-stage .globe-tools-btn { display:inline-flex; }
+  .globe-tools-btn[aria-expanded=true] { background:var(--accent-bg); border-color:var(--accent-border); }
+  .globe-stage[data-tools="false"] :is(.globe-filter-bar,.globe-cam-rail,.globe-legend,.globe-leaderboard,#globe-backend-seg) { display:none; }
+  .globe-stage[data-tools="false"] .globe-dock:has(#globe-live-bar:not(.hidden)) { display:none; }
+  .globe-stage .globe-dock { margin-top:auto; }
+  .globe-stage[data-tools="true"] .globe-dock { margin-top:0; }
+  .globe-stage[data-tools="true"] .globe-legend { margin-top:auto; }
+  .globe-stage .globe-topbar .globe-actions { flex-wrap:wrap; gap:4px; }
+  .globe-stage .globe-topbar .globe-act-btn { padding-inline:8px; }
+  .globe-stage .globe-topbar .globe-topbar-left:has(#globe-backend-seg) { order:0; }
+  .globe-stage[data-tools="false"] .globe-topbar-left, .globe-stage.no-live-data .globe-topbar-left { display:none; }
+  .globe-stage .globe-topbar .globe-topbar-right { flex-basis:100%; }
+  .globe-stage .globe-cam-rail .globe-cam-btn { width:auto; min-width:40px; flex:1; }
+  .globe-stage .globe-cam-rail .globe-cam-btn:not(:is([data-gaction="zoomIn"],[data-gaction="zoomOut"])) {
+    font-size:0; min-width:6rem; padding:0 5px;
+  }
+  .globe-stage .globe-cam-rail .globe-cam-btn:not(:is([data-gaction="zoomIn"],[data-gaction="zoomOut"]))::after {
+    content:attr(aria-label); font-size:var(--text-xs);
+  }
+  .globe-stage .globe-legend, .globe-stage .globe-cam-rail, .globe-stage .globe-dock { position:relative; z-index:13; }
+  .globe-stage.pinning :is(.globe-filter-bar, .globe-cam-rail, .globe-legend, .globe-leaderboard, .globe-topbar, .globe-dock) { display:none; }
+}

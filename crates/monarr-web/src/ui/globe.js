@@ -1690,7 +1690,12 @@
 
     _syncOrbitBtn() {
       const btn = $id('globe-orbit-btn');
-      if (btn) btn.classList.toggle('active', this._autoOrbit && !this._reducedMotion);
+      if (btn) {
+        const rotating = this.proj === '3d' && this._autoOrbit && !this._reducedMotion;
+        btn.classList.toggle('active', rotating);
+        btn.setAttribute('aria-pressed', String(rotating));
+        btn.title = this._reducedMotion ? 'Rotation is off while reduced motion is on' : 'Rotate automatically';
+      }
     }
 
     _flyToLatLon(lat, lon, targetDist = 2.4) {
@@ -1752,8 +1757,12 @@
     }
 
     setPrivacyMask(enabled) {
-      const next = Boolean(enabled);
-      if (this._privacyMask === next) return;
+      const locked = document.documentElement.dataset.incognito === 'true';
+      const next = locked || Boolean(enabled);
+      if (this._privacyMask === next) {
+        this._syncPrivacyBtn();
+        return;
+      }
       this._privacyMask = next;
       this._homeDraft = this._dropPinMode = false;
       this._clearSearch();
@@ -1762,6 +1771,16 @@
       this._syncControls();
       this._renderInspector();
       this._renderTable();
+    }
+
+    _syncPrivacyBtn() {
+      const btn = $id('globe-priv-btn');
+      if (!btn) return;
+      btn.disabled = document.documentElement.dataset.incognito === 'true';
+      btn.setAttribute('aria-pressed', String(this._privacyMask));
+      $txt('globe-priv-btn', btn.disabled ? 'Private mode on' : this._privacyMask ? 'Show details' : 'Hide details');
+      $tog('globe-priv-btn', 'active', this._privacyMask);
+      $txt('globe-privacy-note', btn.disabled ? 'Turn off Private mode to change your location.' : 'Choose Show details on the map before changing your location.');
     }
 
     togglePrivacy() {
@@ -2009,7 +2028,7 @@
       if (this._privacyMask || field.disabled) return;
       if (!this._armedWan) {
         this._armedWan = true;
-        $txt('globe-home-feedback', 'External lookup sees server IP. Click Use WAN again within 4s to confirm.');
+        $txt('globe-home-feedback', 'External lookup sees server IP. Choose Use server IP again within 4 seconds to confirm.');
         clearTimeout(this._armedWanT);
         this._armedWanT = setTimeout(() => { this._armedWan = false; }, 4000);
         return;
@@ -2021,7 +2040,7 @@
       try {
         const res = await this._post('/api/v1/globe/home', { lookup_once: true });
         if (this._settingsOpen && field.isConnected) this._pickHome(res.lat, res.lon, res.label);
-      } catch (e) { $txt('globe-home-feedback', 'WAN lookup failed. Choose a city or click the globe.'); }
+      } catch (e) { $txt('globe-home-feedback', 'Server IP lookup failed. Choose a city or pick a point on the map.'); }
       finally { field.disabled = false; }
     }
 
@@ -3270,11 +3289,11 @@
       const noCity = Boolean(this.atlas && !this.atlas.city_loaded);
       $tog('globe-pin-prompt', 'hidden', !this._dropPinMode);
       $tog('globe-stage', 'pinning', this._dropPinMode);
-      $tog('globe-setup-dot', 'hidden', !noCity);
+      $tog('globe-setup-dot', 'hidden', !noCity || !this.stats.unmapped_peers);
       const emptyCard = $id('globe-empty-banner');
       if (!emptyCard) return;
 
-      let showEmpty = false, title = '', desc = '';
+      let showEmpty = false, offerSetup = false, title = '', desc = '';
       const actions = [], addAct = (label, fn, primary = true) => actions.push({ label, fn, primary });
 
       if (this.mode === 'live') {
@@ -3290,9 +3309,10 @@
           const backendKey = (b) => ((b.instance_id && b.instance_id.trim()) || b.backend || '').toLowerCase();
           const otherWithPeers = this.backends.find((b) => backendKey(b) !== this.backendFilter && (b.mapped_peers || 0) > 0);
           if ($id('globe-stage')?.dataset.bt === 'false' && $id('globe-stage')?.dataset.swarm !== 'true' && !this.backends.length) {
-            [title, desc] = ['No live client', 'Connect a torrent client in Settings to see peers.'];
+            offerSetup = true;
+            [title, desc] = ['No torrent client connected', 'Connect a client to see the people exchanging files with you.'];
           } else if (this._dirFilter !== 'all' && (this.stats.mapped_peers || 0) > 0) {
-            [title, desc] = ['No peers match "' + this._dirFilter.replace('_', ' ') + '" filter', `${this.stats.mapped_peers} mapped peers are connected under ${activeName}.`];
+            [title, desc] = ['No peers match "' + ({feeding_us:'Inbound', we_feed:'Outbound', choked:'Idle'})[this._dirFilter] + '" filter', `${this.stats.mapped_peers} mapped peers are connected under ${activeName}.`];
             addAct('Show All Directions', () => this.setDirFilter('all'));
           } else if (this.backendFilter !== 'all' && otherWithPeers) {
             const otherLabel = maskClient(otherWithPeers.label);
@@ -3300,38 +3320,49 @@
             addAct(`Switch to ${otherLabel} (${otherWithPeers.mapped_peers})`, () => this.setBackendFilter(backendKey(otherWithPeers)));
             addAct('Show All Clients', () => this.setBackendFilter('all'), false);
           } else if (hidden > 0) {
-            [title, desc] = [`${hidden} peer(s) hidden or unmapped`, 'Private/LAN IPs are excluded by Zero-IP privacy, or lacked GeoIP location.'];
+            [title, desc] = [`${hidden} peer(s) hidden or unmapped`, 'Private addresses and connections without a known location stay off the map.'];
             if (noCity) addAct('Globe setup', () => this.toggleSettings());
           } else if (this.backends.some(b => b.reachable)) {
             [title, desc] = ['Waiting for peers', 'Connections appear as transfers start.'];
           } else if ($id('globe-stage')?.dataset.swarm === 'true') {
             [title, desc] = ['Private swarm active', 'Mycelium peer IPs stay hidden on the public map.'];
           } else {
-            [title, desc] = ['No live client', 'Check the connection in Pipeline. You can still explore the map.'];
+            offerSetup = true;
+            [title, desc] = ['No live connection', 'Explore the map or check your torrent client in Setup.'];
           }
         }
       } else if (this.mode === 'timelapse' && !(this.timelapse?.buckets || []).length) {
         showEmpty = true;
-        [title, desc] = ['No Time-Lapse samples in ' + this._historyRange, 'Flow deltas flush to SQLite every 60s during transfer traffic.'];
+        [title, desc] = ['No Time-Lapse samples in ' + this._historyRange, 'During transfers, Monarr saves a sample once a minute. Try a longer time range.'];
         addAct('Back to Live View', () => this.setMode('live'));
       } else if (this.mode === 'cumulative' && !(this.cumulative?.flows || []).length) {
         showEmpty = true;
-        [title, desc] = ['No historical flows in ' + this._historyRange, 'Historical city totals accumulate during transfer traffic.'];
+        [title, desc] = ['No historical flows in ' + this._historyRange, 'City totals appear after a transfer. Try a longer time range.'];
         addAct('Back to Live View', () => this.setMode('live'));
       }
 
+      $tog('globe-open-connection', 'hidden', !offerSetup);
+      $tog('globe-stage', 'no-live-data', this.mode === 'live' && showEmpty && !this._livePaused && this._replayIdx < 0 &&
+        !this.stats.total_peers && !this.stats.active_torrents && !this._hashFilter && this._dirFilter === 'all' && this.backendFilter === 'all');
       emptyCard.classList.toggle('hidden', !showEmpty || this._dropPinMode || this._settingsOpen);
       if (showEmpty) {
         $txt('globe-empty-title', title);
         $txt('globe-empty-desc', desc);
         const actEl = $id('globe-empty-actions');
         if (actEl) {
-          actEl.replaceChildren(...actions.map((a) => {
-            const b = $el('button', a.primary ? 'btn sm primary' : 'btn sm', a.label);
-            b.type = 'button';
+          // Keep keyboard focus when another snapshot offers the same action.
+          actions.forEach((a, i) => {
+            let b = actEl.children[i];
+            if (!b) {
+              b = $el('button', '', a.label);
+              b.type = 'button';
+              actEl.append(b);
+            }
+            b.className = a.primary ? 'btn sm primary' : 'btn sm';
+            if (b.textContent !== a.label) b.textContent = a.label;
             b.onclick = a.fn;
-            return b;
-          }));
+          });
+          while (actEl.childElementCount > actions.length) actEl.lastElementChild.remove();
         }
       }
     }
@@ -3380,8 +3411,7 @@
 
       $txt('globe-proj-btn', this.proj === '3d' ? '2D Map' : '3D Globe');
       $tog('globe-proj-btn', 'active', this.proj === '2d');
-      $txt('globe-priv-btn', this._privacyMask ? 'Masked' : 'Zero-IP');
-      $tog('globe-priv-btn', 'active', this._privacyMask);
+      this._syncPrivacyBtn();
       $id('globe-settings-btn')?.setAttribute('aria-expanded', String(this._settingsOpen));
       $id('globe-table-btn')?.setAttribute('aria-expanded', String(this._tableOpen));
       $tog('globe-location', 'hidden', this._privacyMask);
