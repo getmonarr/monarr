@@ -656,7 +656,6 @@ impl ControlPlane for MonarrRuntime {
 
     async fn toggle_module(&self, id: ModuleId, enabled: bool) -> Result<ModuleDescriptor> {
         let _mutation_guard = self.try_acquire_transition_read_gate("toggle_module")?;
-        let _module_guard = self.module_change.lock().await;
         self.ensure_mutations_allowed("toggle_module").await?;
         self.cp_toggle_module(id, enabled).await
     }
@@ -5878,8 +5877,7 @@ impl ControlPlane for MonarrRuntime {
         self.gate(ModuleId::Racer)?;
         self.ensure_mutations_allowed("racer_set_listen_only")
             .await?;
-        self.racer_store.set_listen_only(listen_only).await?;
-        self.racer.set_listen_only(listen_only);
+        Box::pin(self.cp_patch_config(json!({"racer": {"listen_only": listen_only}}))).await?;
         Ok(json!({ "listen_only": listen_only }))
     }
 

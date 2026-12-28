@@ -351,7 +351,7 @@ impl MonarrRuntime {
                 }
             }
         }
-        if let Ok(Some(val)) = db.get_kv("runtime:config_overlay").await {
+        if let Some(val) = db.get_kv("runtime:config_overlay").await? {
             let prepared = prepare_overlay_for_apply(&val, &cfg);
             if !local_secrets {
                 validate_persisted_runtime_overlay(&prepared, &cfg)?;
@@ -1812,6 +1812,7 @@ impl MonarrRuntime {
             transition_mutation_gate: Arc::new(RwLock::new(())),
             module_change: tokio::sync::Mutex::new(()),
             config_patch_lock: tokio::sync::Mutex::new(()),
+            settings_recovery_required: std::sync::atomic::AtomicBool::new(false),
             artwork_enrichment_cache,
             poster_sheet_build: tokio::sync::Mutex::new(()),
             #[cfg(all(feature = "media-library", feature = "guardian"))]
@@ -2604,7 +2605,20 @@ impl MonarrRuntime {
         roots
     }
 
+    pub(super) fn ensure_settings_ready(&self) -> Result<()> {
+        if self
+            .settings_recovery_required
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Err(MonarrError::Policy(
+                control_core::SETTINGS_RECOVERY_MESSAGE.into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub(crate) async fn ensure_mutations_allowed(&self, action: &str) -> Result<()> {
+        self.ensure_settings_ready()?;
         if self.config.read().await.general.lock_runtime_mutations {
             return Err(MonarrError::Policy(format!(
                 "runtime mutations are locked in config; '{action}' refused"
@@ -2619,6 +2633,7 @@ impl MonarrRuntime {
         kind: MediaKind,
         action: &str,
     ) -> Result<()> {
+        self.ensure_settings_ready()?;
         self.config
             .read()
             .await

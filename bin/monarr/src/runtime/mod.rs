@@ -633,6 +633,8 @@ pub struct MonarrRuntime {
     module_change: tokio::sync::Mutex<()>,
     // Serialize config patches so self.config.write() is never held across async SQLite I/O.
     pub(crate) config_patch_lock: tokio::sync::Mutex<()>,
+    // A dropped save can leave a committed revision awaiting publication.
+    settings_recovery_required: std::sync::atomic::AtomicBool,
     artwork_enrichment_cache: Arc<ArtworkEnrichmentCache>,
     /// Only one poster sheet is drawn at a time.
     #[allow(dead_code)]

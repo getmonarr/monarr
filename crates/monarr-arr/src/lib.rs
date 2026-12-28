@@ -783,6 +783,12 @@ impl ArrEcosystemRegistry {
                 &["modules.web", "web.bind", "web.tls", "web.enable_ui"],
                 "Core HTTP/UI listener cannot be disabled at runtime; stop the daemon or set [modules] web = false before boot.",
             ),
+            ModuleId::Swarm => (
+                false,
+                true,
+                &["modules.swarm"],
+                "Restart required. Change swarm under [modules] in monarr.toml, then restart Monarr.",
+            ),
             ModuleId::Mcp => (
                 true,
                 false,

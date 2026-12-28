@@ -1443,7 +1443,12 @@ impl QbittorrentBackend {
     }
 
     pub fn try_update_config(&self, next: QbittorrentConfig) -> Result<()> {
-        let _ = monarr_core::validate_qbit_instance_url(&next.url)?;
+        monarr_core::validate_qbit_instance_url(&next.url)?;
+        self.apply_validated_config(next);
+        Ok(())
+    }
+
+    fn apply_validated_config(&self, next: QbittorrentConfig) {
         let mut g = self.cfg.write().unwrap_or_else(|e| e.into_inner());
         let connection_changed = g.url != next.url
             || g.username != next.username
@@ -1545,7 +1550,6 @@ impl QbittorrentBackend {
         *g = next;
         drop(g);
         self.set_vpn_policy(next_req_vpn, next_exp_iface);
-        Ok(())
     }
 
     pub fn update_config(&self, next: QbittorrentConfig) {
@@ -5759,6 +5763,14 @@ impl WeakTransferRouter {
     }
 }
 
+/// Prepared clients are private until their settings transaction commits.
+/// In particular a reused client must keep its old paths and VPN policy if
+/// another entry in the same batch fails validation.
+pub struct PreparedQbitInstances {
+    clients: Vec<Arc<QbittorrentBackend>>,
+    updates: Vec<(Arc<QbittorrentBackend>, QbittorrentConfig)>,
+}
+
 #[derive(Clone)]
 pub struct TransferRouter {
     cfg: Arc<StdRwLock<ExternalClientsConfig>>,
@@ -6360,7 +6372,16 @@ impl TransferRouter {
     /// with an isolated cookie jar so RFC 6265 host-scoped `SID` cookies and sync
     /// caches can never leak to a replaced endpoint or rotated session.
     pub async fn replace_qbit_instances(&self, configs: Vec<QbittorrentConfig>) -> Result<usize> {
+        let prepared = self.prepare_qbit_instances(configs).await?;
+        Ok(self.publish_instances(prepared, None).await.len())
+    }
+
+    pub async fn prepare_qbit_instances(
+        &self,
+        configs: Vec<QbittorrentConfig>,
+    ) -> Result<PreparedQbitInstances> {
         let mut next_qbits: Vec<Arc<QbittorrentBackend>> = Vec::with_capacity(configs.len());
+        let mut updates = Vec::new();
         let existing_qbits = self.qbit_backends.read().await.clone();
 
         for cfg in configs {
@@ -6377,7 +6398,8 @@ impl TransferRouter {
                             == cfg.api_key.as_ref().map(|s| s.expose_secret())
                 });
             if let Some(existing) = reuse {
-                existing.try_update_config(cfg)?;
+                monarr_core::validate_qbit_instance_url(&cfg.url)?;
+                updates.push((Arc::clone(existing), cfg));
                 next_qbits.push(Arc::clone(existing));
             } else {
                 let cfg_has_vpn_policy =
@@ -6402,20 +6424,50 @@ impl TransferRouter {
             }
         }
 
-        let count = next_qbits.len();
-        {
-            let mut qg = self.qbit_backends.write().await;
-            *qg = next_qbits.clone();
+        Ok(PreparedQbitInstances {
+            clients: next_qbits,
+            updates,
+        })
+    }
+
+    /// Replace both sets under one route-table guard so a lookup never sees
+    /// one half of a changed fleet. None leaves Transmission alone.
+    pub async fn publish_instances(
+        &self,
+        prepared: PreparedQbitInstances,
+        transmissions: Option<&[Arc<TransmissionBackend>]>,
+    ) -> Vec<Arc<QbittorrentBackend>> {
+        let mut qbits = self.qbit_backends.write().await;
+        let mut trans = if transmissions.is_some() {
+            Some(self.transmission_backends.write().await)
+        } else {
+            None
+        };
+        let mut backends = self.backends.write().await;
+        for (qb, cfg) in prepared.updates {
+            qb.apply_validated_config(cfg);
         }
-        {
-            let mut bg = self.backends.write().await;
-            bg.retain(|b| b.kind() != TransferBackendKind::Qbittorrent);
-            for qb in next_qbits {
-                bg.push(qb);
+        *qbits = prepared.clients;
+        backends.retain(|b| {
+            b.kind() != TransferBackendKind::Qbittorrent
+                && (transmissions.is_none() || b.kind() != TransferBackendKind::Transmission)
+        });
+        for qb in qbits.iter() {
+            backends.push(qb.clone());
+        }
+        if let (Some(tg), Some(next)) = (trans.as_mut(), transmissions) {
+            **tg = next.to_vec();
+            for client in next {
+                self.attach_transmission_completion_events(client);
+                backends.push(client.clone());
             }
         }
+        let installed = qbits.clone();
+        drop(backends);
+        drop(trans);
+        drop(qbits);
         *self.version_cache.write().await = None;
-        Ok(count)
+        installed
     }
 
     pub async fn backend_for_instance(
@@ -12972,6 +13024,26 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(n1, 2);
+        assert_eq!(router.qbit_instances_snapshot().await.len(), 2);
+
+        // The first existing instance must stay unchanged if the second
+        // constructor fails. Even routing an unchanged endpoint is observable.
+        let first = router.qbit_backends().await[0].clone();
+        let before = first.cfg().display_name.clone();
+        let mut modified = first.cfg();
+        modified.display_name = Some("Uncommitted".into());
+        assert!(router
+            .replace_qbit_instances(vec![
+                modified,
+                QbittorrentConfig {
+                    id: Some("bad".into()),
+                    url: "invalid".into(),
+                    ..Default::default()
+                }
+            ])
+            .await
+            .is_err());
+        assert_eq!(first.cfg().display_name, before);
         assert_eq!(router.qbit_instances_snapshot().await.len(), 2);
 
         // Hot-reload drops box-b and updates box-a in-place.

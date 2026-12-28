@@ -482,6 +482,13 @@ fn module_block(m: &Value, st: ModuleStatus, locked: bool) -> Option<String> {
     let id = canonical_mod_id(s_field(m, &["id"]));
     if st == ModuleStatus::NotCompiled {
         Some("Not included in this build".into())
+    } else if id == "swarm" {
+        let value = if enabled == Some(true) {
+            "false"
+        } else {
+            "true"
+        };
+        Some(format!("Restart required. Set swarm = {value} under [modules] in monarr.toml, then restart Monarr."))
     } else if id == "web" || b_field(m, &["stop_requires_daemon_shutdown"]) {
         Some("Web keeps this console available and must stay on.".into())
     } else if m.get("runtime_toggleable").and_then(Value::as_bool) != Some(true)
@@ -2889,6 +2896,9 @@ mod tests {
         assert!(!runtime_locked(&json!({"runtime_mutations_locked":false})));
         let mut row = json!({"id":"web", "enabled":true,"runtime_toggleable":true});
         assert!(module_block(&row, ModuleStatus::Running, false).is_some());
+        row["id"] = json!("swarm");
+        let restart = module_block(&row, ModuleStatus::Running, false).unwrap();
+        assert!(restart.contains("swarm = false") && restart.contains("Restart required"));
         row["id"] = json!("requests");
         assert!(module_block(&row, ModuleStatus::Running, false).is_none());
         assert!(module_block(&row, ModuleStatus::Running, true).is_some());

@@ -15,6 +15,14 @@ fn is_unplayable_incomplete(tr: &TransferInfo) -> bool {
             .all(|f| std::fs::symlink_metadata(&f.path).is_err())
 }
 
+#[cfg(feature = "bt-external")]
+pub(super) struct PreparedExternal {
+    qbits: monarr_clients::PreparedQbitInstances,
+    routed: Vec<Arc<TransmissionBackend>>,
+    offline: Vec<Arc<dyn monarr_core::TransferBackend>>,
+    tuner_keys: std::collections::HashSet<String>,
+}
+
 impl MonarrRuntime {
     #[cfg(feature = "bt-external")]
     pub(super) fn configured_transmissions(
@@ -32,7 +40,24 @@ impl MonarrRuntime {
         &self,
         cfg: &MonarrConfig,
     ) -> Result<()> {
-        let enabled = self.registry.is_enabled_sync(ModuleId::BtExternal);
+        let mut guard = self.bt_external_backends.write().await;
+        let prepared = self
+            .prepare_external_transfer_backends(
+                cfg,
+                self.registry.is_enabled_sync(ModuleId::BtExternal),
+            )
+            .await?;
+        self.publish_external_transfer_backends(&mut guard, prepared)
+            .await;
+        Ok(())
+    }
+
+    #[cfg(feature = "bt-external")]
+    pub(super) async fn prepare_external_transfer_backends(
+        &self,
+        cfg: &MonarrConfig,
+        enabled: bool,
+    ) -> Result<PreparedExternal> {
         let mut qbit_cfgs = cfg.clients.all_qbittorrent_configs();
         for qb_cfg in &mut qbit_cfgs {
             let pw_raw = qb_cfg.password.expose_secret().trim();
@@ -51,7 +76,7 @@ impl MonarrRuntime {
                 .into_iter()
                 .chain(qb_cfg.vault_api_key_keys())
             {
-                if let Ok(Some(sec)) = self.open_vault_secret_opt(&key).await {
+                if let Some(sec) = self.open_vault_secret_opt(&key).await? {
                     vault_map.insert(key, sec);
                 }
             }
@@ -64,7 +89,7 @@ impl MonarrRuntime {
                     "clients.qbittorrent.{}.api_key",
                     qb_cfg.effective_instance_id()
                 );
-                if let Ok(Some(sec)) = self.open_vault_secret_opt(&explicit_slot).await {
+                if let Some(sec) = self.open_vault_secret_opt(&explicit_slot).await? {
                     qb_cfg.api_key = Some(sec);
                 }
             }
@@ -72,45 +97,62 @@ impl MonarrRuntime {
 
         let transmissions = Self::configured_transmissions(cfg)?;
 
-        // Backend objects update their endpoint in place. Tuner writes take
-        // a shared lease across read/modify/verify, so a reload cannot redirect
-        // the second half of a transaction to a different client.
-        let mut backends = self.bt_external_backends.write().await;
-        let tuner_keys: std::collections::HashSet<_> = qbit_cfgs
+        let tuner_keys = qbit_cfgs
             .iter()
             .filter(|_| enabled)
             .map(Self::qbit_tuner_key)
             .collect();
-        let mut next_ext: Vec<Arc<dyn monarr_core::TransferBackend>> = Vec::new();
-        if enabled {
-            self.transfers.replace_qbit_instances(qbit_cfgs).await?;
-            for qb in self.transfers.qbit_backends().await {
-                next_ext.push(qb);
-            }
-            self.transfers
-                .replace_transmission_instances(&transmissions)
-                .await;
+        let mut offline: Vec<Arc<dyn monarr_core::TransferBackend>> = Vec::new();
+        let routed = if enabled {
+            transmissions
         } else {
-            self.transfers.replace_qbit_instances(Vec::new()).await?;
-            for qb_cfg in qbit_cfgs {
-                let req_vpn = qb_cfg.require_vpn_bound;
-                let exp_iface = qb_cfg.require_vpn_interface.clone();
-                if let Ok(qb) = QbittorrentBackend::new(qb_cfg) {
-                    next_ext.push(Arc::new(qb.with_vpn_policy(req_vpn, exp_iface)));
-                }
+            for cfg in qbit_cfgs.drain(..) {
+                let vpn = (cfg.require_vpn_bound, cfg.require_vpn_interface.clone());
+                offline.push(Arc::new(
+                    QbittorrentBackend::new(cfg)?.with_vpn_policy(vpn.0, vpn.1),
+                ));
             }
-            self.transfers.replace_transmission_instances(&[]).await;
+            for client in transmissions {
+                offline.push(client);
+            }
+            Vec::new()
+        };
+        let qbits = self.transfers.prepare_qbit_instances(qbit_cfgs).await?;
+        Ok(PreparedExternal {
+            qbits,
+            routed,
+            offline,
+            tuner_keys,
+        })
+    }
+
+    /// The write lease also fences tuner read/modify/verify operations.
+    #[cfg(feature = "bt-external")]
+    pub(super) async fn publish_external_transfer_backends(
+        &self,
+        backends: &mut Vec<Arc<dyn monarr_core::TransferBackend>>,
+        prepared: PreparedExternal,
+    ) {
+        let PreparedExternal {
+            qbits,
+            routed,
+            mut offline,
+            tuner_keys,
+        } = prepared;
+        // A just-enabled module still has its old registry bit here.
+        // Use the installed handles directly, before the public route gate.
+        for qb in self.transfers.publish_instances(qbits, Some(&routed)).await {
+            offline.push(qb);
         }
-        for client in transmissions {
-            next_ext.push(client);
+        for client in routed {
+            offline.push(client);
         }
-        *backends = next_ext;
+        *backends = offline;
         self.qbit_tuners
             .lock()
             .await
             .retain(|key, _| tuner_keys.contains(key));
         self.globe_inputs_cache.invalidate();
-        Ok(())
     }
 
     #[cfg(feature = "bt-external")]

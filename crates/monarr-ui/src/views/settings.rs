@@ -19,9 +19,19 @@ const SETTINGS_SECTIONS: [(SettingsTab, &str); 7] = [
 #[inline(never)]
 pub fn settings_view(tab: Signal<SettingsTab>) -> AnyView {
     let app = expect_context::<AppState>();
-    sk::el3(
+    sk::el4(
         "",
         super::ops::manage_nav(app),
+        sk::dyn_v(move || {
+            if app
+                .status
+                .with(|status| b_field(status, &["settings_recovery_required"]))
+            {
+                sk::div_s("banner warn", "Settings need recovery. Restart Monarr to reload the saved settings before making changes.")
+            } else {
+                sk::empty()
+            }
+        }),
         sk::el1(
             "subnav-bar sections",
             sk::el_role(

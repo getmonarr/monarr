@@ -5399,9 +5399,9 @@ fn enrich_modules_with_ecosystem(
                 obj.entry("restart_required".to_string())
                     .or_insert_with(|| json!(restart_required));
                 obj.entry("runtime_toggleable".to_string())
-                    .or_insert_with(|| json!(desc.id != ModuleId::Web));
+                    .or_insert_with(|| json!(!matches!(desc.id, ModuleId::Web | ModuleId::Swarm)));
                 obj.entry("stop_requires_daemon_shutdown".to_string())
-                    .or_insert_with(|| json!(desc.id == ModuleId::Web));
+                    .or_insert_with(|| json!(matches!(desc.id, ModuleId::Web | ModuleId::Swarm)));
                 obj.entry("available_actions".to_string())
                     .or_insert_with(|| json!(desc.compiled && desc.enabled && dep_ok));
             }

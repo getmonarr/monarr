@@ -345,6 +345,26 @@ async fn primary_transmission_patch_rejected_by_overlay_failure_changes_nothing(
             .map_err(|e| MonarrError::Database(e.to_string()))
         })
         .await?;
+    let plex_snapshot = rt.db.get_kv("plex:runtime_config").await?;
+    let racer_snapshot = rt.db.get_kv("racer.listen_only").await?;
+    let hold = rt.config.read().await.racer.listen_only;
+    let plex_enabled = rt.config.read().await.plex.enabled;
+    assert!(rt.registry.is_enabled_sync(ModuleId::BtExternal));
+    let mixed = json!({
+        "clients":{"transmission":{"url":b_url,"password":B_SECRET}},
+        "modules":{"bt_external":false},
+        "plex":{"enabled":!plex_enabled},
+        "racer":{"listen_only":!hold}
+    });
+    let err = rt.cp_patch_config(mixed).await.unwrap_err();
+    assert!(err.to_string().contains("overlay denied"), "{err}");
+    assert_eq!(rt.db.get_kv("plex:runtime_config").await?, plex_snapshot);
+    assert_eq!(rt.db.get_kv("racer.listen_only").await?, racer_snapshot);
+    assert!(rt.registry.is_enabled_sync(ModuleId::BtExternal));
+    assert!(rt.config.read().await.modules.bt_external);
+    assert_eq!(rt.config.read().await.plex.enabled, plex_enabled);
+    assert_eq!(rt.config.read().await.racer.listen_only, hold);
+    assert_primary_state(&rt, &vaulted, &a_logins, &unrelated).await?;
     for update in [
         json!({"url":b_url,"password":null}),
         json!({"url":b_url,"password":B_SECRET}),

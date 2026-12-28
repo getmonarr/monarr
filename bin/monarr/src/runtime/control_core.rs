@@ -92,6 +92,30 @@ enum PrimaryTransmissionSlot {
     },
 }
 
+pub(super) const SETTINGS_RECOVERY_MESSAGE: &str =
+    "Settings need recovery. Restart Monarr to reload the saved settings before making changes.";
+
+const SWARM_RESTART_MESSAGE: &str =
+    "Restart required. Set swarm under [modules] in monarr.toml, then restart Monarr.";
+
+/// SQLite can finish a queued transaction after its caller disconnects.
+/// When the result is unknown, fence edits until startup reloads the one
+/// durable revision. Ordinary validation and SQL failures leave no fence.
+struct SettingsPublication<'a> {
+    recovery: &'a std::sync::atomic::AtomicBool,
+    complete: bool,
+}
+
+impl Drop for SettingsPublication<'_> {
+    fn drop(&mut self) {
+        if !self.complete {
+            self.recovery
+                .store(true, std::sync::atomic::Ordering::Release);
+            tracing::error!("{SETTINGS_RECOVERY_MESSAGE}");
+        }
+    }
+}
+
 impl MonarrRuntime {
     fn primary_transmission_slot(
         &self,
@@ -151,60 +175,86 @@ impl MonarrRuntime {
         &self,
         patch: Value,
         slot: PrimaryTransmissionSlot,
+        listen_only: Option<bool>,
+        plex: Option<Value>,
     ) -> Result<bool> {
         use monarr_db::rusqlite::{params, OptionalExtension, TransactionBehavior};
         if patch.as_object().is_none_or(|obj| obj.is_empty())
             && matches!(slot, PrimaryTransmissionSlot::Keep)
+            && listen_only.is_none()
+            && plex.is_none()
         {
             return Ok(false);
         }
-        self.db.with_conn(move |conn| {
-            let db_error = |e: monarr_db::rusqlite::Error| MonarrError::Database(e.to_string());
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(db_error)?;
-            let old: Option<String> = tx.query_row(
-                "SELECT value_json FROM kv_settings WHERE key='runtime:config_overlay'",
-                [], |row| row.get(0)
-            ).optional().map_err(db_error)?;
-            let mut overlay: Value = old.map(|v| serde_json::from_str(&v)).transpose()
-                .map_err(|_| MonarrError::Database("invalid stored configuration overlay".into()))?
-                .unwrap_or_else(|| json!({}));
-            if !overlay.is_object() || !patch.is_object() {
-                return Err(MonarrError::Config("configuration overlay must be an object".into()));
-            }
-            merge_json_overlay(&mut overlay, &patch);
-            let now = chrono::Utc::now().to_rfc3339();
-            let mut deleted_primary_slot = false;
-            if let PrimaryTransmissionSlot::Replace { binding, sealed } = slot {
-                let key = PRIMARY_TRANSMISSION_PASSWORD_SLOT;
-                if let Some((ciphertext, nonce, label, hint)) = sealed {
-                    tx.execute(
-                        "INSERT INTO secrets_vault(key,ciphertext,nonce,label,hint,updated_at)
+        self.db
+            .with_conn(move |conn| {
+                let db_error = |e: monarr_db::rusqlite::Error| MonarrError::Database(e.to_string());
+                let tx = conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(db_error)?;
+                let old: Option<String> = tx
+                    .query_row(
+                        "SELECT value_json FROM kv_settings WHERE key='runtime:config_overlay'",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .map_err(db_error)?;
+                let mut overlay: Value = old
+                    .map(|v| serde_json::from_str(&v))
+                    .transpose()
+                    .map_err(|_| {
+                        MonarrError::Database("invalid stored configuration overlay".into())
+                    })?
+                    .unwrap_or_else(|| json!({}));
+                if !overlay.is_object() || !patch.is_object() {
+                    return Err(MonarrError::Config(
+                        "configuration overlay must be an object".into(),
+                    ));
+                }
+                merge_json_overlay(&mut overlay, &patch);
+                let now = chrono::Utc::now().to_rfc3339();
+                let mut deleted_primary_slot = false;
+                if let PrimaryTransmissionSlot::Replace { binding, sealed } = slot {
+                    let key = PRIMARY_TRANSMISSION_PASSWORD_SLOT;
+                    if let Some((ciphertext, nonce, label, hint)) = sealed {
+                        tx.execute(
+                            "INSERT INTO secrets_vault(key,ciphertext,nonce,label,hint,updated_at)
                          VALUES(?1,?2,?3,?4,?5,?6)
                          ON CONFLICT(key) DO UPDATE SET ciphertext=excluded.ciphertext,
                          nonce=excluded.nonce,label=excluded.label,hint=excluded.hint,
                          updated_at=excluded.updated_at",
-                        params![key, ciphertext, nonce, label, hint, now],
-                    ).map_err(db_error)?;
-                } else {
-                    deleted_primary_slot = tx
-                        .execute("DELETE FROM secrets_vault WHERE key=?1", [key])
-                        .map_err(db_error)?
-                        > 0;
+                            params![key, ciphertext, nonce, label, hint, now],
+                        )
+                        .map_err(db_error)?;
+                    } else {
+                        deleted_primary_slot = tx
+                            .execute("DELETE FROM secrets_vault WHERE key=?1", [key])
+                            .map_err(db_error)?
+                            > 0;
+                    }
+                    let obj = overlay.as_object_mut().expect("object overlay");
+                    obj.remove(PRIMARY_TRANSMISSION_BINDING_KEY);
+                    if let Some(binding) = binding {
+                        obj.insert(PRIMARY_TRANSMISSION_BINDING_KEY.into(), binding);
+                    }
                 }
-                let obj = overlay.as_object_mut().expect("object overlay");
-                obj.remove(PRIMARY_TRANSMISSION_BINDING_KEY);
-                if let Some(binding) = binding {
-                    obj.insert(PRIMARY_TRANSMISSION_BINDING_KEY.into(), binding);
+                #[cfg(feature = "racer")]
+                if let Some(hold) = listen_only {
+                    monarr_db::Database::set_kv_tx(
+                        &tx,
+                        monarr_racer::KV_RACER_LISTEN_ONLY,
+                        &json!(hold),
+                    )?;
                 }
-            }
-            tx.execute(
-                "INSERT INTO kv_settings(key,value_json,updated_at) VALUES('runtime:config_overlay',?1,?2)
-                 ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at",
-                params![overlay.to_string(), now],
-            ).map_err(db_error)?;
-            tx.commit().map_err(db_error)?;
-            Ok(deleted_primary_slot)
-        }).await
+                if let Some(snapshot) = plex {
+                    monarr_db::Database::set_kv_tx(&tx, "plex:runtime_config", &snapshot)?;
+                }
+                monarr_db::Database::set_kv_tx(&tx, "runtime:config_overlay", &overlay)?;
+                tx.commit().map_err(db_error)?;
+                Ok(deleted_primary_slot)
+            })
+            .await
     }
 }
 
@@ -269,6 +319,9 @@ fn globe_history_cutoff(range: &str, use_hourly: bool) -> Option<String> {
 
 impl MonarrRuntime {
     pub(super) async fn cp_status_json(&self) -> Result<Value> {
+        let settings_recovery = self
+            .settings_recovery_required
+            .load(std::sync::atomic::Ordering::Acquire);
         let (instance_name, lock_runtime_mutations, compat_shims) = {
             let cfg = self.config.read().await;
             let shim_enabled =
@@ -334,7 +387,8 @@ impl MonarrRuntime {
                 "waiting": adm.byte_verify_waiting,
                 "available": adm.byte_verify_available,
             },
-            "runtime_mutations_locked": lock_runtime_mutations,
+            "runtime_mutations_locked": lock_runtime_mutations || settings_recovery,
+            "settings_recovery_required": settings_recovery,
             "postprocess_available": postprocess_available,
             "compat_shims": compat_shims,
         });
@@ -441,18 +495,6 @@ impl MonarrRuntime {
         *feeds_cfg = next;
     }
 
-    /// Listen-only is stored beside the racer's filters and that value wins at startup.
-    /// Holding grabs takes effect before the write, allowing them only after it.
-    #[cfg(feature = "racer")]
-    async fn apply_racer_listen_only(&self, listen_only: bool) -> Result<()> {
-        if listen_only {
-            self.racer.set_listen_only(true);
-        }
-        self.racer_store.set_listen_only(listen_only).await?;
-        self.racer.set_listen_only(listen_only);
-        Ok(())
-    }
-
     /// Remove a mutation lock saved from the web page or API, so the value in monarr.toml
     /// applies again. Offline only: a running daemon holds the database, and no HTTP or MCP
     /// route may release the lock. Returns whether a saved lock was removed.
@@ -497,47 +539,29 @@ impl MonarrRuntime {
         id: ModuleId,
         enabled: bool,
     ) -> Result<ModuleDescriptor> {
-        // Keep Web file-controlled. An overlay enabling it would override an
-        // offline disable and the live self-disable guard prevents undo.
-        if id == ModuleId::Web {
-            return self.apply_module_toggle(id, enabled).await;
-        }
         if !self.registry.is_compiled_sync(id) {
             return Err(MonarrError::ModuleNotCompiled(id));
         }
+        if id == ModuleId::Swarm {
+            return Err(MonarrError::Policy(SWARM_RESTART_MESSAGE.into()));
+        }
+        if id == ModuleId::Web {
+            let _module_guard = self.module_change.lock().await;
+            let _patch_guard = self.config_patch_lock.lock().await;
+            self.ensure_mutations_allowed("toggle_module").await?;
+            return self.apply_module_toggle(id, enabled).await;
+        }
         let key = monarr_transition::module_config_key(id);
         let patch = json!({ "modules": { (key): enabled } });
-        let configured = {
-            let mut candidate = self.config.read().await.clone();
-            let previous = candidate.modules.is_enabled(id);
-            candidate.apply_json_patch(&patch)?;
-            previous
-        };
-        let was_enabled = self.registry.is_enabled_sync(id);
-        let result = async {
-            let descriptor = self.apply_module_toggle(id, enabled).await?;
-            self.persist_config_overlay(patch, PrimaryTransmissionSlot::Keep)
-                .await?;
-            Ok(descriptor)
-        }
-        .await;
-        if result.is_err() {
-            // Backend reconciliation can fail after the registry changed.
-            if self.registry.is_enabled_sync(id) != was_enabled {
-                self.apply_module_toggle(id, was_enabled).await?;
-            }
-            self.config
-                .write()
-                .await
-                .modules
-                .set_enabled(id, configured);
-        }
-        result
+        Box::pin(self.apply_config_patch_with_primary_meta(patch, None, false, Some(id)))
+            .await?
+            .2
+            .ok_or(MonarrError::ModuleNotCompiled(id))
     }
 
     pub(super) async fn cp_patch_config(&self, patch: Value) -> Result<Value> {
-        let (redacted, _) =
-            Box::pin(self.apply_config_patch_with_primary_meta(patch, None, false)).await?;
+        let (redacted, _, _) =
+            Box::pin(self.apply_config_patch_with_primary_meta(patch, None, false, None)).await?;
         Ok(redacted)
     }
 
@@ -546,12 +570,14 @@ impl MonarrRuntime {
         patch: Value,
         primary_meta: Option<(&str, &str)>,
         require_primary_transmission: bool,
-    ) -> Result<(Value, bool)> {
+        single_module: Option<ModuleId>,
+    ) -> Result<(Value, bool, Option<ModuleDescriptor>)> {
         let _module_guard = if patch.get("modules").is_some() {
             Some(self.module_change.lock().await)
         } else {
             None
         };
+        let _patch_guard = self.config_patch_lock.lock().await;
         self.ensure_mutations_allowed("patch_config").await?;
         if let Some(mods_obj) = patch.get("modules").and_then(Value::as_object) {
             for (raw_key, raw_val) in mods_obj {
@@ -570,19 +596,10 @@ impl MonarrRuntime {
                 }
             }
         }
-        // Module toggles persist only after they start, everything else is
-        // persisted before the candidate is published.
         let mut overlay_patch = sanitize_config_patch_for_overlay(&patch);
-        let modules_overlay = overlay_patch
-            .as_object_mut()
-            .and_then(|root| root.remove("modules"))
-            .map(|modules| json!({ "modules": modules }));
-        let _patch_guard = self.config_patch_lock.lock().await;
         let prev_cfg = Box::new(self.config.read().await.clone());
-        let prev_overlay = self.db.get_kv("runtime:config_overlay").await?;
         let (
             mut redacted,
-            prev_modules,
             module_toggles,
             plex_snapshot_opt,
             proxy_cfg_opt,
@@ -591,7 +608,7 @@ impl MonarrRuntime {
             feed_roots_cfg_opt,
             feed_roots_changed,
             disable_share_limits_now,
-            deleted_primary_slot,
+            primary_slot,
             applied_cfg,
         ) = {
             let cfg = &*prev_cfg;
@@ -698,7 +715,19 @@ impl MonarrRuntime {
                 for &id in ModuleId::ALL {
                     let prev_enabled = prev_modules.is_enabled(id);
                     let next_enabled = candidate.modules.is_enabled(id);
-                    if id == ModuleId::Web && prev_enabled && !next_enabled {
+                    if single_module.is_some_and(|only| only != id) {
+                        continue;
+                    }
+                    if id == ModuleId::Swarm {
+                        if prev_enabled != next_enabled {
+                            return Err(MonarrError::Policy(SWARM_RESTART_MESSAGE.into()));
+                        }
+                        continue;
+                    }
+                    if id == ModuleId::Web
+                        && (prev_enabled || self.registry.is_enabled_sync(id))
+                        && !next_enabled
+                    {
                         return Err(MonarrError::Policy(
                             "cannot disable core 'web' module at runtime; stop the daemon or set [modules] web = false before boot".into(),
                         ));
@@ -709,7 +738,8 @@ impl MonarrRuntime {
                         }
                         continue;
                     }
-                    if prev_enabled != next_enabled
+                    if single_module.is_some()
+                        || prev_enabled != next_enabled
                         || self.registry.is_enabled_sync(id) != next_enabled
                     {
                         module_toggles.push((id, next_enabled));
@@ -724,9 +754,26 @@ impl MonarrRuntime {
                 &patch,
                 primary_meta,
             )?;
-            let deleted_primary_slot = self
-                .persist_config_overlay(overlay_patch, primary_slot)
-                .await?;
+            #[cfg(any(
+                feature = "bt-external",
+                feature = "usenet",
+                feature = "crossseed",
+                feature = "guardian"
+            ))]
+            if patch.get("clients").is_some() {
+                // The new slot is deliberately still private. Do not rehydrate
+                // an explicit clear or a newly bound route from the old one.
+                let primary = candidate.clients.transmission.clone();
+                crate::transition::hydrate_vault_secrets_into_config(
+                    &self.db,
+                    &self.vault,
+                    &mut candidate,
+                )
+                .await;
+                if matches!(&primary_slot, PrimaryTransmissionSlot::Replace { .. }) {
+                    candidate.clients.transmission = primary;
+                }
+            }
             let feed_roots_changed = cfg.arr.feeds.root_path != candidate.arr.feeds.root_path
                 || cfg.arr.feeds.allowed_output_roots != candidate.arr.feeds.allowed_output_roots;
             let redacted = candidate.to_redacted_json()?;
@@ -759,18 +806,8 @@ impl MonarrRuntime {
                 && !candidate.guardian.dry_run
                 && !candidate.guardian.general_cleanup_locked()
                 && !candidate.general.lock_runtime_mutations;
-            // Brief lock acquisition solely for the in-memory config swap (no async I/O under write guard).
-            {
-                let mut write_cfg = self.config.write().await;
-                *write_cfg = (*candidate).clone();
-            }
-            if patch.get("web").is_some() || patch.get("mcp").is_some() {
-                *self.live_web_cfg.write().await = candidate.web.clone();
-            }
-            self.apply_engine_configs_for_patch(&candidate, &patch);
             (
                 redacted,
-                prev_modules,
                 module_toggles,
                 plex_rt,
                 proxy_cfg_opt,
@@ -779,7 +816,7 @@ impl MonarrRuntime {
                 feed_roots_cfg_opt,
                 feed_roots_changed,
                 disable_share_limits_now,
-                deleted_primary_slot,
+                primary_slot,
                 candidate,
             )
         };
@@ -790,65 +827,73 @@ impl MonarrRuntime {
             &applied_cfg.to_redacted_json()?,
         );
         #[cfg(feature = "racer")]
-        let was_listen_only = self.racer.is_listen_only();
-        #[cfg(feature = "racer")]
         let listen_only = patch
             .pointer("/racer/listen_only")
             .map(|_| applied_cfg.racer.listen_only);
-        // Hold grabs before any module starts. Allow them only once every module change worked.
-        #[cfg(feature = "racer")]
-        if listen_only == Some(true) {
-            self.apply_racer_listen_only(true).await?;
-        }
+        #[cfg(not(feature = "racer"))]
+        let listen_only = None;
         let media_feeds_toggled = module_toggles
             .iter()
             .any(|(id, _)| *id == ModuleId::MediaFeeds);
-        if !module_toggles.is_empty() {
-            let mut applied: Vec<ModuleId> = Vec::new();
-            for (id, next_enabled) in module_toggles {
-                if let Err(err) = self.apply_module_toggle(id, next_enabled).await {
-                    for prev_id in applied.into_iter().rev() {
-                        let _ = self
-                            .apply_module_toggle(prev_id, prev_modules.is_enabled(prev_id))
-                            .await;
-                    }
-                    {
-                        let mut write_cfg = self.config.write().await;
-                        *write_cfg = (*prev_cfg).clone();
-                    }
-                    if patch.get("web").is_some() || patch.get("mcp").is_some() {
-                        *self.live_web_cfg.write().await = prev_cfg.web.clone();
-                    }
-                    self.apply_engine_configs_for_patch(&prev_cfg, &patch);
-                    #[cfg(feature = "racer")]
-                    if listen_only == Some(true) {
-                        let _ = self.apply_racer_listen_only(was_listen_only).await;
-                    }
-                    match prev_overlay {
-                        Some(ref ov) => {
-                            let _ = self.db.set_kv("runtime:config_overlay", ov).await;
-                        }
-                        None => {
-                            let _ = self.db.delete_kv("runtime:config_overlay").await;
-                        }
-                    }
-                    #[cfg(feature = "media-feeds")]
-                    if feed_roots_cfg_opt.is_some() {
-                        self.sync_live_feed_roots(&prev_cfg).await;
-                    }
-                    #[cfg(feature = "mediaserver")]
-                    if feed_roots_changed {
-                        self.mediaserver.revalidate_active_feed_sessions().await;
-                    }
-                    return Err(err);
-                }
-                applied.push(id);
+        // Nothing visible changes during preparation. Keep the tuner lease
+        // through publication, so a read/modify/verify cannot change clients.
+        #[cfg(feature = "bt-external")]
+        let external = {
+            let target = module_toggles
+                .iter()
+                .find(|(id, _)| *id == ModuleId::BtExternal);
+            if target.is_some() || patch.get("clients").is_some() {
+                let enabled = target
+                    .map(|(_, value)| *value)
+                    .unwrap_or_else(|| self.registry.is_enabled_sync(ModuleId::BtExternal));
+                let lease = self.bt_external_backends.write().await;
+                let prepared = self
+                    .prepare_external_transfer_backends(&applied_cfg, enabled)
+                    .await?;
+                Some((lease, prepared))
+            } else {
+                None
             }
-            redacted = self.config.read().await.to_redacted_json()?;
-        }
+        };
+
+        let mut publication = SettingsPublication {
+            recovery: &self.settings_recovery_required,
+            complete: false,
+        };
+        let deleted_primary_slot = match self
+            .persist_config_overlay(overlay_patch, primary_slot, listen_only, plex_snapshot_opt)
+            .await
+        {
+            Ok(deleted) => deleted,
+            Err(err) => {
+                publication.complete = true;
+                return Err(err);
+            }
+        };
+        // This is the commit point. Startup consumes the same revision if
+        // the process stops at any point below. Hold grabs before startup.
         #[cfg(feature = "racer")]
-        if listen_only == Some(false) {
-            self.apply_racer_listen_only(false).await?;
+        if listen_only == Some(true) {
+            self.racer.set_listen_only(true);
+        }
+        *self.config.write().await = (*applied_cfg).clone();
+        if patch.get("web").is_some() || patch.get("mcp").is_some() {
+            *self.live_web_cfg.write().await = applied_cfg.web.clone();
+        }
+        self.apply_engine_configs_for_patch(&applied_cfg, &patch);
+        #[cfg(any(
+            feature = "bt-external",
+            feature = "usenet",
+            feature = "crossseed",
+            feature = "guardian"
+        ))]
+        if patch.get("clients").is_some() {
+            self.transfers.update_cfg(applied_cfg.clients.clone());
+        }
+        #[cfg(feature = "bt-external")]
+        if let Some((mut lease, prepared)) = external {
+            self.publish_external_transfer_backends(&mut lease, prepared)
+                .await;
         }
         #[cfg(feature = "indexers")]
         {
@@ -879,33 +924,28 @@ impl MonarrRuntime {
         }
         #[cfg(not(feature = "mediaserver"))]
         let _ = (feed_roots_changed, media_feeds_toggled);
-        #[cfg(any(
-            feature = "bt-external",
-            feature = "usenet",
-            feature = "crossseed",
-            feature = "guardian"
-        ))]
-        if patch.get("clients").is_some() {
-            let mut cfg_snap = self.config.read().await.clone();
-            crate::transition::hydrate_vault_secrets_into_config(
-                &self.db,
-                &self.vault,
-                &mut cfg_snap,
-            )
-            .await;
-            {
-                let mut cfg = self.config.write().await;
-                *cfg = cfg_snap.clone();
+        let mut single_descriptor = None;
+        for (id, enabled) in module_toggles {
+            // External routes are already prepared and published as a unit.
+            let result = if id == ModuleId::BtExternal {
+                self.registry.set_enabled(id, enabled).await
+            } else {
+                self.apply_module_toggle(id, enabled).await
+            };
+            let descriptor =
+                result.map_err(|_| MonarrError::Policy(SETTINGS_RECOVERY_MESSAGE.into()))?;
+            if self.registry.is_enabled_sync(id) != enabled {
+                return Err(MonarrError::Policy(SETTINGS_RECOVERY_MESSAGE.into()));
             }
-            let hydrated_cfg = cfg_snap;
-            self.transfers.update_cfg(hydrated_cfg.clients.clone());
-            #[cfg(feature = "bt-external")]
-            {
-                self.reconcile_external_transfer_backends(&hydrated_cfg)
-                    .await?;
+            if single_module == Some(id) {
+                single_descriptor = Some(descriptor);
             }
-            redacted = hydrated_cfg.to_redacted_json()?;
         }
+        #[cfg(feature = "racer")]
+        if listen_only == Some(false) {
+            self.racer.set_listen_only(false);
+        }
+        publication.complete = true;
         #[cfg(any(
             feature = "bt-external",
             feature = "usenet",
@@ -923,13 +963,6 @@ impl MonarrRuntime {
             feature = "guardian"
         )))]
         let _ = disable_share_limits_now;
-        if let Some(plex_rt) = plex_snapshot_opt {
-            let _ = self.db.set_kv("plex:runtime_config", &plex_rt).await;
-        }
-        if let Some(modules_overlay) = modules_overlay {
-            self.persist_config_overlay(modules_overlay, PrimaryTransmissionSlot::Keep)
-                .await?;
-        }
         if patch.get("clients").is_some() || patch.get("globe").is_some() {
             self.globe_inputs_cache.invalidate();
         }
@@ -944,7 +977,7 @@ impl MonarrRuntime {
         if !restart_required.is_empty() {
             redacted["restart_required"] = json!(restart_required);
         }
-        Ok((redacted, deleted_primary_slot))
+        Ok((redacted, deleted_primary_slot, single_descriptor))
     }
 
     fn apply_engine_configs_for_patch(&self, cfg: &MonarrConfig, patch: &Value) {
@@ -1985,23 +2018,24 @@ impl MonarrRuntime {
                     .get("recommended_modules")
                     .and_then(|v| v.as_array())
                 {
-                    let _mod_guard = self.module_change.lock().await;
-                    let mut modules_overlay = serde_json::Map::new();
-                    for slug in recs.iter().filter_map(|v| v.as_str()) {
-                        if let Some(id) = ModuleId::parse(slug) {
-                            if self.apply_module_toggle(id, true).await.is_ok() {
-                                modules_overlay.insert(id.as_str().to_string(), json!(true));
-                                modules_toggled.push(id.as_str().to_string());
-                            }
+                    let mut modules = serde_json::Map::new();
+                    for id in recs
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .filter_map(ModuleId::parse)
+                    {
+                        if self.registry.is_compiled_sync(id)
+                            && !matches!(id, ModuleId::Web | ModuleId::Swarm)
+                        {
+                            modules.insert(
+                                monarr_transition::module_config_key(id).into(),
+                                json!(true),
+                            );
+                            modules_toggled.push(id.as_str().to_string());
                         }
                     }
-                    if !modules_overlay.is_empty() {
-                        let _ = self
-                            .persist_config_overlay(
-                                json!({ "modules": modules_overlay }),
-                                PrimaryTransmissionSlot::Keep,
-                            )
-                            .await;
+                    if !modules.is_empty() {
+                        Box::pin(self.cp_patch_config(json!({"modules": modules}))).await?;
                     }
                 }
             }
@@ -2858,6 +2892,7 @@ impl MonarrRuntime {
                 json!({"clients": {"transmission": {"password": raw_value}}}),
                 Some((&label, &hint)),
                 true,
+                None,
             ))
             .await?;
             let verify_result = if !verify {
@@ -3040,10 +3075,11 @@ impl MonarrRuntime {
             ));
         }
         if key == PRIMARY_TRANSMISSION_PASSWORD_SLOT {
-            let (_, deleted) = Box::pin(self.apply_config_patch_with_primary_meta(
+            let (_, deleted, _) = Box::pin(self.apply_config_patch_with_primary_meta(
                 json!({"clients": {"transmission": {"password": Value::Null}}}),
                 None,
                 true,
+                None,
             ))
             .await?;
             return Ok(json!({
@@ -6183,6 +6219,82 @@ mod config_patch_tests {
             db.get_kv("runtime:config_overlay").await.unwrap(),
             Some(overlay)
         );
+    }
+
+    #[tokio::test]
+    async fn patch_config_interrupted_after_commit_fences_edits_until_reopen() {
+        let tmp = TempDirGuard::new("monarr-interrupted-settings");
+        let cfg = test_cfg(&tmp);
+        let rt = MonarrRuntime::build(cfg.clone()).await.unwrap();
+        let lease = rt.live_web_cfg.read().await;
+        let worker = rt.clone();
+        let save = tokio::spawn(async move {
+            worker
+                .cp_patch_config(json!({"general":{"instance_name":"saved"},"web":{}}))
+                .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while rt.config.read().await.general.instance_name != "saved" {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("committed revision");
+        save.abort();
+        assert!(save.await.unwrap_err().is_cancelled());
+        drop(lease);
+        let status = rt.cp_status_json().await.unwrap();
+        assert_eq!(status["runtime_mutations_locked"], true);
+        assert_eq!(status["settings_recovery_required"], true);
+        let err = rt
+            .cp_patch_config(json!({"general":{"instance_name":"lost"}}))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("Settings need recovery"));
+        stop(rt).await;
+
+        let rt = MonarrRuntime::build(cfg).await.unwrap();
+        assert_eq!(rt.config.read().await.general.instance_name, "saved");
+        assert_eq!(
+            rt.cp_status_json().await.unwrap()["settings_recovery_required"],
+            false
+        );
+        rt.cp_patch_config(json!({"general":{"instance_name":"editable"}}))
+            .await
+            .unwrap();
+        stop(rt).await;
+    }
+
+    #[cfg(feature = "swarm")]
+    #[tokio::test]
+    async fn patch_config_swarm_requires_a_file_change_and_restart() {
+        let tmp = TempDirGuard::new("monarr-swarm-boot-only");
+        let cfg = test_cfg(&tmp);
+        let rt = MonarrRuntime::build(cfg.clone()).await.unwrap();
+        let before = rt.db.get_kv("runtime:config_overlay").await.unwrap();
+        let err = rt
+            .cp_patch_config(
+                json!({"modules":{"swarm":true},"general":{"instance_name":"rejected"}}),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("Restart required"), "{err}");
+        let err = rt
+            .cp_toggle_module(ModuleId::Swarm, true)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("Restart required"), "{err}");
+        assert!(!rt.registry.is_enabled_sync(ModuleId::Swarm));
+        assert_eq!(
+            rt.db.get_kv("runtime:config_overlay").await.unwrap(),
+            before
+        );
+        let overlay = prepare_overlay_for_apply(
+            &json!({"modules":{"swarm":true,"monarr_swarm":true,"collections":false}}),
+            &cfg,
+        );
+        assert_eq!(overlay["modules"], json!({"collections":false}));
+        stop(rt).await;
     }
 
     #[tokio::test]

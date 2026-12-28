@@ -1266,6 +1266,9 @@ pub(crate) fn sanitize_config_patch_for_overlay(val: &Value) -> Value {
     let mut sanitized = sanitize_config_patch_for_overlay_inner(&normalized);
     if let Some(root) = sanitized.as_object_mut() {
         root.remove(PRIMARY_TRANSMISSION_BINDING_KEY);
+        if let Some(mods) = root.get_mut("modules").and_then(Value::as_object_mut) {
+            mods.remove("swarm");
+        }
     }
     sanitized
 }
@@ -1410,6 +1413,10 @@ pub(crate) fn prepare_overlay_for_apply(overlay: &Value, base: &MonarrConfig) ->
     let Some(root) = prepared.as_object_mut() else {
         return prepared;
     };
+    // A stale live toggle must not override the startup network policy.
+    if let Some(mods) = root.get_mut("modules").and_then(Value::as_object_mut) {
+        mods.retain(|key, _| ModuleId::parse(key) != Some(ModuleId::Swarm));
+    }
     let binding = root.remove(PRIMARY_TRANSMISSION_BINDING_KEY);
     if let Some(arr_sync) = root.get_mut("arr_sync").and_then(Value::as_array_mut) {
         for item in arr_sync {

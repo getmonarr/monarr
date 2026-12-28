@@ -42,14 +42,13 @@ The server checks at startup and on explicit **Check files again**. Both paths o
 
 An injected interruption after unlinking a video and one subtitle left another subtitle in place. Two real database reopens produced one retirement and one subtitle history row. Missing folders, symlink substitution, a reused name, playback and changed replacement contents all prevented repair. An interruption before unlink kept the original and recorded zero removed bytes.
 
-### 2. Give each settings change one recoverable result
+### 2. One saved settings revision · implemented on local main
 
-**Evidence.** [Bulk patch](../bin/monarr/src/runtime/control_core.rs) persists non-module settings and a credential slot, publishes live configuration, applies toggles, then persists module settings. [apply_module_toggle](../bin/monarr/src/runtime/shutdown.rs) updates the registry and config before fallible backend registration. The bulk rollback loop covers previously successful toggles. The failing toggle itself can already have changed state. The final overlay write is another failure point.
+[Settings saves](../bin/monarr/src/runtime/control_core.rs) previously published settings, changed a password and attempted module changes in separate steps. A failed route or second write could leave them inconsistent. Bulk saves, individual module switches, setup imports and Racer’s listen-only switch now use the same serialized path. [Client preparation](../crates/monarr-clients/src/lib.rs) validates the entire fleet before updating even a reused client. One SQLite transaction stores the existing overlay, module selection, sealed credential or clear, Plex snapshot and Racer hold. The format stays compatible with the existing reader.
 
-1. Record one candidate revision, old slot references and the intended enabled IDs. Validate dependencies and prepare clients before making them visible. Retain old credentials until the new revision commits. Keep secrets out of diagnostics.
-2. Track every touched module including the failing one. Restore in reverse order and check the actual registry, routes and stored revision. If reversal fails, expose **Settings need recovery** and prevent concurrent conflicting edits. Recover unfinished revisions on boot.
-3. [Swarm startup](../bin/monarr/src/runtime/bootstrap.rs) builds its initial enabled state and starts network services. [The bridge](../bin/monarr/src/runtime/swarm_bridge.rs) also checks the initial configuration. Show **Restart required** for that change until one supervisor owns startup, readiness, drain and shutdown. Keep automatic publication off. A missed event must revalidate current permission before it can publish anything.
-4. Force one backend registration failure and one final write failure. Read back the UI, API, registry, routes and persisted settings before and after restart. Require one coherent revision, or a clearly blocked recovery state. Preserve the old reader until the new revision format is proven.
+A rejected candidate never changes a live engine. After commit, a dropped task or unexpected registry failure fences edits. **Settings need recovery** tells the operator to restart Monarr. Startup reads the saved revision and stops on an unreadable overlay. A database trigger rejected a mixed client, password, module, Plex and Racer save. The prior route and credential still worked after reopening. A second check stopped publication after commit, observed the recovery flag and confirmed that reopening restored the new settings and accepted edits.
+
+[Swarm](../bin/monarr/src/runtime/bootstrap.rs) reads `swarm = true` or `false` under `[modules]` in `monarr.toml` at startup. A previous live switch can no longer override the file. The console says **Restart required** and the API rejects live changes. Automatic publication stays opt-in. The listener skips missed imports and checks policy on each new one.
 
 ### 3. Keep a slow client from holding up unrelated imports
 
