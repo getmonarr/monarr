@@ -446,3 +446,7 @@
   .globe-stage .globe-legend, .globe-stage .globe-cam-rail, .globe-stage .globe-dock { position:relative; z-index:13; }
   .globe-stage.pinning :is(.globe-filter-bar, .globe-cam-rail, .globe-legend, .globe-leaderboard, .globe-topbar, .globe-dock) { display:none; }
 }
+
+.size-limits > summary { cursor: pointer; }
+.size-limits[open] > summary { margin-bottom: 12px; }
+.size-limit-table { border: 0; margin: 0; padding: 0; min-width: 0; }

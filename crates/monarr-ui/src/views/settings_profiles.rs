@@ -2867,7 +2867,7 @@ struct ProfilesCtx {
     local_tick: RwSignal<u64>,
     qp: RwSignal<Vec<Value>>,
     cfs: RwSignal<Vec<Value>>,
-    qdefs: RwSignal<Vec<QdRowData>>,
+    qdefs: [RwSignal<Vec<QdRowData>>; 2],
     release_profiles: RwSignal<Vec<Value>>,
     delay_profiles: RwSignal<Vec<Value>>,
     import_lists: RwSignal<Vec<Value>>,
@@ -2927,7 +2927,7 @@ pub fn profiles_workspace() -> AnyView {
         local_tick: crate::components::dom::sig_u64(0),
         qp: RwSignal::new(Vec::new()),
         cfs: RwSignal::new(Vec::new()),
-        qdefs: RwSignal::new(Vec::new()),
+        qdefs: std::array::from_fn(|_| RwSignal::new(Vec::new())),
         release_profiles: RwSignal::new(Vec::new()),
         delay_profiles: RwSignal::new(Vec::new()),
         import_lists: RwSignal::new(Vec::new()),
@@ -3097,6 +3097,7 @@ pub fn profiles_workspace() -> AnyView {
             );
         }
         if video {
+            let definitions = ctx.qdefs[usize::from(k == "movie")];
             spawn_req_res(
                 "GET",
                 crate::api::fmt_pre("/api/v1/profiles/quality-definitions?kind=", &(k)),
@@ -3111,7 +3112,18 @@ pub fn profiles_workspace() -> AnyView {
                                 .iter()
                                 .map(QdRowData::from_value)
                                 .collect();
-                            let _ = ctx.qdefs.try_set(rows);
+                            // Keep unsaved edits when other profile changes cause a reload.
+                            let mut rows: Vec<QdRowData> = rows;
+                            definitions.with_untracked(|prev| {
+                                for old in prev.iter().filter(|r| r.dirty.get_untracked()) {
+                                    if let Some(row) = rows.iter_mut().find(|r| {
+                                        r.id == old.id && r.quality_name == old.quality_name
+                                    }) {
+                                        *row = old.clone();
+                                    }
+                                }
+                            });
+                            let _ = definitions.try_set(rows);
                             let _ = ctx.qdefs_loaded.try_set(true);
                         }
                         Err(e) => {
@@ -3121,8 +3133,6 @@ pub fn profiles_workspace() -> AnyView {
                     }
                 }),
             );
-        } else {
-            ctx.qdefs.set(Vec::new());
         }
         let k_name = k.clone();
         spawn_req_res(

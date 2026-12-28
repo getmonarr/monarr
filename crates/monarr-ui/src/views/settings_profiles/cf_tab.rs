@@ -221,7 +221,7 @@ pub(super) fn render_custom_formats_tab(ctx: ProfilesCtx) -> AnyView {
 
     let head = sk::card_head(
         "Custom Formats",
-        "Match releases by title regex, group, codec, HDR, language, size & flags",
+        "Match details such as HDR, language or release group. Set the points each match earns in a quality profile.",
         vec![
             sk::btn("btn sm", "Import JSON", move || {
                 ctx.cf_import_txt.set(String::new());
@@ -238,11 +238,13 @@ pub(super) fn render_custom_formats_tab(ctx: ProfilesCtx) -> AnyView {
         "cf-toolbar stack g-10",
         sk::el2(
             "cf-toolbar-top",
-            sk::input_sig(
+            sk::input_aria(
                 "search",
                 "input-sm cf-search",
-                "Search format, spec term, or profile name...",
+                "Search by name, condition or profile",
+                "Search custom formats",
                 ctx.cf_search,
+                None,
             ),
             sk::span_dyn(
                 "field-hint cf-count-lbl",
@@ -316,16 +318,19 @@ pub(super) fn render_custom_formats_tab(ctx: ProfilesCtx) -> AnyView {
             .collect();
 
         if filtered.is_empty() {
-            return sk::empty_state(
-                if q.is_empty() && uf == "all" && cf_cat == "all" {
-                    "No custom formats yet"
-                } else {
-                    "No matching custom formats"
-                },
-                "Adjust filters, add a custom format manually, import JSON, or sync TRaSH Guides.",
+            if ctx.cfs.with(Vec::is_empty) {
+                return sk::div_s("field-hint", "No formats yet. Start with a detail you care about, such as a preferred audio language.");
+            }
+            return sk::empty_state_actions(
+                "No formats match these filters",
+                "Try a different search or show all formats.",
+                vec![sk::btn("btn", "Clear filters", move || {
+                    ctx.cf_search.set(String::new());
+                    usage_filter.set("all");
+                    cat_filter.set("all");
+                })],
             );
         }
-
         let rows: Vec<AnyView> = filtered
             .into_iter()
             .map(|c| {
@@ -341,7 +346,7 @@ pub(super) fn render_custom_formats_tab(ctx: ProfilesCtx) -> AnyView {
 
                 let mut spec_views: Vec<AnyView> = vec![sk::span_t(
                     "field-hint cf-spec-count",
-                    fmt_count(specs.len(), "spec", "specs"),
+                    fmt_count(specs.len(), "condition", "conditions"),
                 )];
                 for sp in specs.iter().take(3) {
                     spec_views.push(sk::span_t("badge cf-spec-chip", spec_chip_label(sp)));
@@ -503,7 +508,8 @@ pub(super) fn render_custom_formats_tab(ctx: ProfilesCtx) -> AnyView {
         sk::el("cf-list", rows)
     });
 
-    sk::el3("card stack", head, toolbar, list)
+    let filters = sk::hide_when(Box::new(move || ctx.cfs.with(Vec::is_empty)), toolbar);
+    sk::el3("card stack", head, filters, list)
 }
 
 #[cfg(test)]

@@ -330,8 +330,10 @@ fn render_qd_row(d: QdRowData, kind: String) -> AnyView {
 
 fn save_quality_definitions(ctx: ProfilesCtx) {
     let k_cur = ctx.kind.get_untracked();
-    let dirty_rows: Vec<QdRowData> = ctx
-        .qdefs
+    if !ctx.qdefs_loaded.get_untracked() {
+        return;
+    }
+    let dirty_rows: Vec<QdRowData> = ctx.qdefs[usize::from(k_cur == "movie")]
         .get_untracked()
         .into_iter()
         .filter(|r| r.dirty.get_untracked())
@@ -370,7 +372,7 @@ fn save_quality_definitions(ctx: ProfilesCtx) {
             ctx.app.toast(
                 "warn",
                 crate::api::fmt_pre(
-                    "Invalid size bounds (require 0 <= Min <= Preferred <= Max) for ",
+                    "Use a preferred size between the minimum and maximum (0 means no maximum) for ",
                     &r.quality_name,
                 ),
             );
@@ -399,12 +401,23 @@ fn save_quality_definitions(ctx: ProfilesCtx) {
             if let Some(err) = first_err {
                 ctx.app.toast(
                     "danger",
-                    crate::api::sbuf!("Saved ", saved, "; error: ", err),
+                    crate::api::sbuf!(
+                        "Saved ",
+                        saved,
+                        " size limits. Check your changes and retry. ",
+                        err
+                    ),
                 );
             } else {
+                for row in &dirty_rows {
+                    let _ = row.dirty.try_set(false);
+                }
                 ctx.app.toast(
                     "ok",
-                    crate::api::fmt_wrap("Saved ", &saved, " quality definition(s)"),
+                    crate::api::fmt_pre(
+                        "Saved size limits for ",
+                        &fmt_count(saved, "quality", "qualities"),
+                    ),
                 );
             }
             bump_local_tick(ctx);
@@ -446,8 +459,6 @@ fn rule_section_card(
     sub: &'static str,
     add_lbl: &'static str,
     on_add: Box<dyn Fn()>,
-    empty_t: &'static str,
-    empty_s: &'static str,
     rows: Vec<AnyView>,
 ) -> AnyView {
     sk::el2(
@@ -463,7 +474,7 @@ fn rule_section_card(
             )],
         ),
         if rows.is_empty() {
-            sk::empty_state(empty_t, empty_s)
+            sk::empty()
         } else {
             sk::el("stack g-8", rows)
         },
@@ -518,11 +529,9 @@ pub(super) fn render_definitions_rules_tab(ctx: ProfilesCtx) -> AnyView {
             .collect();
         let rel_card = rule_section_card(
             "Release Profiles",
-            "Must-match, blocked & preferred release terms",
+            "Require, block or prefer words in release names.",
             "+ Add Release Profile",
             Box::new(move || ctx.rel_form.open_blank(&k_rel)),
-            "No release profiles configured",
-            "Add terms to require or block specific release groups or tags.",
             rel_rows,
         );
 
@@ -585,11 +594,9 @@ pub(super) fn render_definitions_rules_tab(ctx: ProfilesCtx) -> AnyView {
             .collect();
         let del_card = rule_section_card(
             "Delay Profiles",
-            "Protocol preference, grab wait timers & bypass rules",
+            "Wait for a preferred download method or a better version.",
             "+ Add Delay Profile",
             Box::new(move || ctx.del_form.open_blank(&k_del)),
-            "No delay profiles configured",
-            "Use delay profiles to wait for a preferred protocol or higher quality.",
             del_rows,
         );
 
@@ -616,128 +623,151 @@ pub(super) fn render_definitions_rules_tab(ctx: ProfilesCtx) -> AnyView {
         )
     };
 
-    let qd_body = sk::dyn_v(move || {
-        let mut defs = ctx.qdefs.get();
-        if defs.is_empty() {
-            return sk::empty_state(
-                "No quality definitions loaded",
-                "Reload preferences or verify the media module is running.",
-            );
-        }
-        crate::api::sort_slice_by_key(&mut defs, |d| quality_sort_key(d.res, &d.quality_name));
-        let kind = ctx.kind.get();
-        let filt = res_filter.get();
-
-        let mut primary_rows = Vec::new();
-        let mut legacy_rows = Vec::new();
-        for d in defs {
-            let bucket = quality_res_bucket(d.res, &d.quality_name);
-            let show = match filt {
-                "all" => true,
-                "sd" => bucket == "sd" || bucket == "legacy",
-                _ => bucket == filt,
-            };
-            if !show {
-                continue;
-            }
-            if bucket == "legacy" {
-                legacy_rows.push(render_qd_row(d, kind.clone()));
-            } else {
-                primary_rows.push(render_qd_row(d, kind.clone()));
-            }
-        }
-
-        let headers = [
-            "Quality",
-            "Min MB/min",
-            "Preferred",
-            "Max (0 = ∞)",
-            "Live Size Preview",
-        ];
-        let main_view = if primary_rows.is_empty() && legacy_rows.is_empty() {
-            sk::empty_state("No qualities in this filter", "")
-        } else if primary_rows.is_empty() {
-            sk::empty()
-        } else {
-            sk::table_wrap(&headers, "qd-table-wrap", primary_rows)
-        };
-
-        let legacy_view = if legacy_rows.is_empty() {
-            sk::empty()
-        } else {
-            let cnt = legacy_rows.len();
-            let tbl = sk::table_wrap(&headers, "qd-table-wrap", legacy_rows);
-            sk::details_box(
-                "qd-legacy-box",
-                "qd-legacy-summary",
-                sk::text_s(crate::api::fmt_wrap(
-                    "Pre-release / Legacy qualities (",
-                    &cnt,
-                    ")",
-                )),
-                vec![tbl],
-            )
-        };
-
-        sk::el2("stack g-10", main_view, legacy_view)
-    });
-
-    let qd_action_bar = sk::el2(
-        "qd-action-bar",
-        sk::span_dyn(
-            "field-hint qd-dirty-summary",
-            Box::new(move || {
-                let n = ctx.qdefs.get().iter().filter(|r| r.dirty.get()).count();
-                if n == 0 {
-                    "All size limits saved".to_string()
-                } else {
-                    crate::api::fmt_suf(&fmt_count(n, "quality", "qualities"), " changed")
-                }
-            }),
-        ),
-        sk::el2(
-            "flex wrap",
-            sk::btn_dyn(
-                || "btn sm",
-                move || {
-                    !ctx.qdefs_loaded.get()
-                        || ctx.modal_saving.get()
-                        || !ctx.qdefs.get().iter().any(|r| r.dirty.get())
-                },
-                || "Reset".to_string(),
-                move || bump_local_tick(ctx),
-            ),
-            sk::btn_dyn(
-                || "btn sm primary",
-                move || {
-                    !ctx.qdefs_loaded.get()
-                        || ctx.modal_saving.get()
-                        || !ctx.qdefs.get().iter().any(|r| r.dirty.get())
-                },
-                move || {
-                    let n = ctx.qdefs.get().iter().filter(|r| r.dirty.get()).count();
-                    if n > 0 {
-                        crate::api::fmt_wrap("Save Definitions (", &n, ")")
+    let defs_for_kind = move || ctx.qdefs[usize::from(ctx.kind.get() == "movie")];
+    let qd_body = move || {
+        sk::dyn_v(move || {
+            if !ctx.qdefs_loaded.get() {
+                return sk::div_s(
+                    "field-hint",
+                    if ctx.aux_err.get().is_some() {
+                        "Size limits are unavailable. Retry above to load them."
                     } else {
-                        "Save Definitions".to_string()
-                    }
-                },
-                move || save_quality_definitions(ctx),
-            ),
-        ),
-    );
+                        "Loading size limits…"
+                    },
+                );
+            }
+            let mut defs = defs_for_kind().get();
+            if defs.is_empty() {
+                return sk::empty_state(
+                    "No quality definitions loaded",
+                    "Reload preferences or verify the media module is running.",
+                );
+            }
+            crate::api::sort_slice_by_key(&mut defs, |d| quality_sort_key(d.res, &d.quality_name));
+            let kind = ctx.kind.get();
+            let filt = res_filter.get();
 
-    let qd_card = sk::el3(
-        "card stack",
-        sk::card_head(
-            "Quality Size Limits",
-            "MB per minute of runtime (0 Max = Unlimited)",
-            vec![filter_bar],
-        ),
-        qd_body,
-        qd_action_bar,
-    );
+            let mut primary_rows = Vec::new();
+            let mut legacy_rows = Vec::new();
+            for d in defs {
+                let bucket = quality_res_bucket(d.res, &d.quality_name);
+                let show = match filt {
+                    "all" => true,
+                    "sd" => bucket == "sd" || bucket == "legacy",
+                    _ => bucket == filt,
+                };
+                if !show {
+                    continue;
+                }
+                if bucket == "legacy" {
+                    legacy_rows.push(render_qd_row(d, kind.clone()));
+                } else {
+                    primary_rows.push(render_qd_row(d, kind.clone()));
+                }
+            }
 
+            let headers = [
+                "Quality",
+                "Min MB/min",
+                "Preferred",
+                "Max (0 = ∞)",
+                "Live Size Preview",
+            ];
+            let main_view = if primary_rows.is_empty() && legacy_rows.is_empty() {
+                sk::div_s(
+                    "field-hint",
+                    "No sizes in this group. Choose All to see every quality.",
+                )
+            } else if primary_rows.is_empty() {
+                sk::empty()
+            } else {
+                sk::table_wrap(&headers, "qd-table-wrap", primary_rows)
+            };
+
+            let legacy_view = if legacy_rows.is_empty() {
+                sk::empty()
+            } else {
+                let cnt = legacy_rows.len();
+                let tbl = sk::table_wrap(&headers, "qd-table-wrap", legacy_rows);
+                sk::details_box(
+                    "qd-legacy-box",
+                    "qd-legacy-summary",
+                    sk::text_s(crate::api::fmt_wrap(
+                        "Pre-release / Legacy qualities (",
+                        &cnt,
+                        ")",
+                    )),
+                    vec![tbl],
+                )
+            };
+
+            sk::el2("stack g-10", main_view, legacy_view)
+        })
+    };
+
+    let dirty_count = Memo::new(move |_| {
+        defs_for_kind().with(|defs| defs.iter().filter(|r| r.dirty.get()).count())
+    });
+    let summary = sk::span_dyn(
+        "field-label",
+        Box::new(move || match dirty_count.get() {
+            0 => "File size limits by quality".into(),
+            n => crate::api::fmt_wrap("File size limits · ", &n, " unsaved"),
+        }),
+    );
+    let qd_action_bar = sk::show_if(
+        move || dirty_count.get() > 0,
+        move || {
+            let locked = move || !ctx.qdefs_loaded.get() || ctx.modal_saving.get();
+            sk::el2(
+                "qd-action-bar",
+                sk::btn_dyn(
+                    || "btn sm",
+                    locked,
+                    || "Discard size changes".into(),
+                    move || {
+                        defs_for_kind().with_untracked(|rows| {
+                            for row in rows {
+                                row.dirty.set(false);
+                            }
+                        });
+                        bump_local_tick(ctx);
+                    },
+                ),
+                sk::btn_dyn(
+                    || "btn sm primary",
+                    locked,
+                    move || crate::api::fmt_wrap("Save size limits (", &dirty_count.get(), ")"),
+                    move || save_quality_definitions(ctx),
+                ),
+            )
+        },
+    );
+    // Construct the editable table only when requested. Drafts live in
+    // ProfilesCtx, so folding this section never discards an edit.
+    let opened = RwSignal::new(false);
+    let body = sk::show_if(
+        move || opened.get(),
+        move || {
+            sk::fieldset_dis(
+                "size-limit-table",
+                Box::new(move || ctx.modal_saving.get()),
+                vec![qd_body()],
+            )
+        },
+    );
+    let qd_card = view! {
+        <details class="card size-limits" on:toggle=move |ev| {
+            let target = event_target::<web_sys::HtmlElement>(&ev);
+            opened.set(target.has_attribute("open"));
+        }>
+            <summary>{summary}</summary>
+            <div class="stack g-10">
+                <p class="field-hint">"Sizes are in megabytes per minute of video. Use 0 for no maximum. The preview estimates the size of one file."</p>
+                {filter_bar}{body}{qd_action_bar}
+            </div>
+        </details>
+    }.into_any();
     sk::el2("stack", rules_top, qd_card)
 }
 
