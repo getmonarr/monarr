@@ -160,7 +160,7 @@ async function classifyStageFailure(page, stage) {
       if ((await requestsCard.getByText('Requests module is disabled', { exact: true }).count()) > 0) {
         return 'requests_disabled';
       }
-      if ((await requestsCard.getByText('No media requests yet', { exact: true }).count()) > 0) {
+      if ((await requestsCard.getByText('No requests yet', { exact: true }).count()) > 0) {
         return 'empty';
       }
       const requestsTable = requestsCard.locator('.table-wrap table');
@@ -701,7 +701,7 @@ async function runSuggestionsSelfTest() {
       'alice_watched_render'
     ),
     classifyStageFailure(
-      makeMockPage({ '.card': 1, '.card>text:No media requests yet': 1 }),
+      makeMockPage({ '.card': 1, '.card>text:No requests yet': 1 }),
       'alice_watched_render'
     ),
     classifyStageFailure(

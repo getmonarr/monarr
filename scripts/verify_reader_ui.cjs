@@ -404,8 +404,13 @@ async function runReaderVerification() {
       await page.setViewportSize({width,height:844});
       const accessible = await readerDialog.evaluate(dialog => {
         const bounds = dialog.getBoundingClientRect();
-        const controls = dialog.querySelectorAll('.modal-head button, .modal-head select');
-        return controls.length === 2 && Array.from(controls).every(control => {
+        // Start over stays mounted but hidden on page one.
+        const controls = [
+          dialog.querySelector('.modal-head select[aria-label="Select book"]'),
+          dialog.querySelector('.modal-head button[aria-label="Close reader"]'),
+        ];
+        return controls.every(control => {
+          if (!control || control.hidden || control.disabled) return false;
           const rect = control.getBoundingClientRect();
           const hit = document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2);
           return rect.width > 0 && rect.left >= bounds.left && rect.right <= bounds.right &&

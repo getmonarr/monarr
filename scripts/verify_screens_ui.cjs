@@ -690,11 +690,12 @@ runWithBrowserSession(async ({ page, base, errors }) => {
   await deferChk.waitFor();
   assert.equal(await deferChk.isChecked(), false);
   await deferChk.check();
-  await page.getByRole('button', { name: 'Save', exact: true }).click();
+  await page.getByRole('button', { name: 'Save Plex connection', exact: true }).click();
   await pausedCallout.waitFor();
   assert.equal(configPatches.length, 2);
   assert.equal(configPatches[1].plex.defer_maintenance_during_streams, true);
-  await page.getByRole('button', { name: 'Collapse' }).click();
+  await page.getByRole('button', { name: 'Close settings', exact: true }).click();
+  await deferChk.waitFor({ state: 'hidden' });
 
   await page.setViewportSize({ width: 390, height: 844 });
   await pausedCallout.waitFor();
