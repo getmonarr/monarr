@@ -4,13 +4,17 @@
 use super::*;
 use crate::withdrawal::preference::tagged_language;
 use monarr_core::mediainfo::MediaSubtitleTrack;
+use monarr_storage::VerifiedCompanion;
 
 pub(super) const FOREIGN: Held =
     Cow::Borrowed("Other files share its name that Monarr did not add.");
 pub(super) const CHANGED: Held =
     Cow::Borrowed("Its subtitle files changed after Monarr saved them.");
+pub(super) const UNVERIFIED: Held = Cow::Borrowed(
+    "Monarr has no valid checksum for an original subtitle. Keep both copies and check the subtitle file.",
+);
 pub(super) const UNMATCHED: Held =
-    Cow::Borrowed("The smaller copy lacks one of its subtitle languages.");
+    Cow::Borrowed("Monarr can’t verify a matching subtitle on the copy to keep.");
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize)]
 pub(super) struct Subtitle {
@@ -118,21 +122,55 @@ fn companions(video: &Path) -> Option<Vec<PathBuf>> {
     Some(found)
 }
 
+/// One original and the exact separate file that covers it, if needed.
+/// These live checks never enter the review fingerprint or a recovery receipt.
+pub(super) struct VerifiedSubtitle {
+    original: VerifiedCompanion,
+    kept: Option<VerifiedCompanion>,
+}
+
+impl VerifiedSubtitle {
+    pub(super) fn check_current(&self) -> Result<()> {
+        self.original
+            .check_current()
+            .map_err(|_| MonarrError::Policy(CHANGED.into()))?;
+        if let Some(kept) = &self.kept {
+            kept.check_current()
+                .map_err(|_| MonarrError::Policy(UNMATCHED.into()))?;
+        }
+        Ok(())
+    }
+}
+
 impl Subtitle {
-    /// Exactly the file Monarr recorded. `read` also compares its contents.
-    fn on_disk(&self, root: &PathBuf, read: bool) -> Option<FileIdentity> {
+    /// Require a saved checksum even for the review, before a torrent can be
+    /// stopped. A legacy record with only a path and size cannot prove ownership.
+    fn on_disk(
+        &self,
+        root: &PathBuf,
+        read: bool,
+    ) -> std::result::Result<(FileIdentity, Option<VerifiedCompanion>), Held> {
+        let sha = self
+            .sha256
+            .as_deref()
+            .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            .ok_or(UNVERIFIED)?;
         let roots = std::slice::from_ref(root);
-        let id = StorageEngine::catalog_source_identity(&self.path, roots).ok()?;
-        let same = |sha: &String| {
-            StorageEngine::catalog_source_sha256(&self.path, roots).is_ok_and(|now| now == *sha)
+        let id = StorageEngine::catalog_source_identity(&self.path, roots).map_err(|_| CHANGED)?;
+        if self.path.canonicalize().map_err(|_| CHANGED)? != self.path
+            || id.ino == 0
+            || id.nlink != 1
+            || id.size_bytes == 0
+            || id.size_bytes != self.size_bytes
+        {
+            return Err(CHANGED);
+        }
+        let proof = if read {
+            Some(VerifiedCompanion::verify(&self.path, roots, &id, sha).map_err(|_| CHANGED)?)
+        } else {
+            None
         };
-        (self.path.canonicalize().ok()? == self.path
-            && id.ino != 0
-            && id.nlink == 1
-            && id.size_bytes != 0
-            && id.size_bytes == self.size_bytes
-            && (!read || self.sha256.as_ref().is_none_or(same)))
-        .then_some(id)
+        Ok((id, proof))
     }
 
     fn same_kind(&self, forced: bool, hearing_impaired: bool) -> bool {
@@ -159,7 +197,7 @@ impl Subtitles {
     pub(super) fn inspect(
         &self,
         pair: &LocalPair,
-        read: bool,
+        mut checks: Option<&mut Vec<VerifiedSubtitle>>,
     ) -> std::result::Result<Vec<FileIdentity>, Held> {
         let found = companions(&pair.original).ok_or(FOREIGN)?;
         if !found.iter().all(|f| self.own.iter().any(|s| s.path == *f)) {
@@ -171,23 +209,32 @@ impl Subtitles {
         if found.is_empty() {
             return Ok(Vec::new());
         }
-        let ids = self
-            .own
-            .iter()
-            .map(|s| s.on_disk(&pair.root, read).ok_or(CHANGED))
-            .collect::<std::result::Result<Vec<_>, _>>()?;
         let beside = companions(&pair.kept).unwrap_or_default();
-        let covered = |s: &Subtitle| {
-            self.embedded.iter().any(|t| s.embedded_in(t))
-                || self.kept.iter().any(|k| {
-                    s.same_kind(k.forced, k.hearing_impaired)
-                        && s.language.eq_ignore_ascii_case(&k.language)
-                        && beside.contains(&k.path)
-                        && k.on_disk(&pair.root, read).is_some()
-                })
-        };
-        if !self.own.iter().all(covered) {
-            return Err(UNMATCHED);
+        let mut ids = Vec::with_capacity(self.own.len());
+        let read = checks.is_some();
+        for s in &self.own {
+            let (id, original) = s.on_disk(&pair.root, read)?;
+            let kept = if self.embedded.iter().any(|t| s.embedded_in(t)) {
+                None
+            } else {
+                self.kept
+                    .iter()
+                    .filter(|k| {
+                        s.same_kind(k.forced, k.hearing_impaired)
+                            && s.language.eq_ignore_ascii_case(&k.language)
+                            && beside.contains(&k.path)
+                    })
+                    .find_map(|k| k.on_disk(&pair.root, read).ok())
+                    .ok_or(UNMATCHED)?
+                    .1
+            };
+            if let Some(proofs) = &mut checks {
+                proofs.push(VerifiedSubtitle {
+                    original: original.ok_or(CHANGED)?,
+                    kept,
+                });
+            }
+            ids.push(id);
         }
         Ok(ids)
     }

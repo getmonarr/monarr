@@ -45,9 +45,13 @@ A file is ready when all of these are true:
 
 **Subtitles go with their video.** Subtitle files that Monarr saved for the larger file are deleted right after it. The copy you keep and its subtitles are never touched. A companion file that Monarr did not add, such as artwork or your own subtitle, keeps the larger file in place.
 
+**If Monarr cannot verify a subtitle**, keep both videos and back up the subtitle you want. Older entries can lack a saved checksum. Refreshing cannot tell Monarr whether someone edited that file. A subtitle without a valid checksum cannot be deleted with the original or serve as the only matching subtitle on the copy you keep. Another verified match, including a suitable text track inside the video, can still cover that language.
+
 **A torrent stops as a whole.** Deleting one episode of a season pack stops the entire pack. The other episodes stay in your library without seeding, and the review lists them. They remain available to delete later.
 
-Before each deletion Monarr reads both files and the subtitles in full and compares them with the recorded checksums, compares their tracks, and confirms that qBittorrent no longer has the torrent. A failed check before deletion keeps that file. Some problems, such as losing contact with a download client, stop the run. If the process was interrupted, check the files on disk before retrying. A review expires after 15 minutes, works once, and covers one exact list. If anything changes, you get a new review and nothing is deleted. A restart ends the run. Files that were not reached are listed again.
+Before deletion Monarr verifies both videos against their saved checksums, compares tracks and checks that the torrent has left the download client. It can reuse a previous video check when it can confirm that the file is unchanged. It reads the separate subtitles needed for this decision and checks again before removing each file.
+
+A review expires after 15 minutes, works once and covers one exact list. A changed list requires a fresh review. If a later check fails during cleanup, earlier deletions still count. Losing contact with a download client can stop the run. A restart ends the run and lists files it did not reach. If the outcome is unclear, check the files before retrying.
 
 ## If cleanup was interrupted
 

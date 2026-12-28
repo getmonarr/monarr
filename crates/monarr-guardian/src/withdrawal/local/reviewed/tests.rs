@@ -531,6 +531,45 @@ async fn subtitles_go_with_the_original_only_when_the_kept_copy_has_them() -> Re
     let first = f.review(4).await?.unwrap();
     assert_eq!(first.subtitles, [es.clone(), fr.clone()]);
 
+    // A path and size without a trusted digest identify neither the file to
+    // delete nor a valid replacement. Hold both before detaching a torrent.
+    let checksum = |media: &'static str, sha: Option<String>| {
+        f.db.with_conn(move |c| {
+            let count = c
+                .execute(
+                    "UPDATE subtitle_tracks SET sha256=?1
+                     WHERE media_file_id=?2 AND language='es'",
+                    params![sha, media],
+                )
+                .map_err(db_error)?;
+            assert_eq!(count, 1);
+            Ok(())
+        })
+    };
+    let original_sha = StorageEngine::catalog_source_sha256(&es, &[])?;
+    let kept_sha = StorageEngine::catalog_source_sha256(&kept_es, &[])?;
+    for invalid in [None, Some("1234".into()), Some("z".repeat(64))] {
+        checksum(id, invalid.clone()).await?;
+        assert_eq!(held(f.review(4).await?), subtitles::UNVERIFIED);
+        assert!(f.delete(4, &first.fingerprint).await.is_err());
+        checksum(id, Some(original_sha.clone())).await?;
+
+        checksum(new, invalid).await?;
+        assert_eq!(held(f.review(4).await?), subtitles::UNMATCHED);
+        assert!(f.delete(4, &first.fingerprint).await.is_err());
+    }
+    // A verified embedded equivalent still covers the language, even when
+    // a separate keeper subtitle cannot be verified.
+    tracks(json!([{"codec":"subrip","language":"fre"},{"codec":"subrip","language":"spa"}]))
+        .await?;
+    assert!(f.review(4).await?.is_ok());
+    tracks(json!([{"codec":"subrip","language":"fre"}])).await?;
+    checksum(new, Some("0".repeat(64))).await?;
+    assert!(f.delete(4, &first.fingerprint).await.is_err());
+    assert!([&old, &kept, &es, &fr, &kept_es].iter().all(|p| p.exists()));
+    checksum(new, Some(kept_sha)).await?;
+    assert_eq!(f.review(4).await?.unwrap(), first);
+
     // A file Monarr did not add, or a second name for one it did.
     let notes = old.with_extension("nfo");
     fs::write(&notes, "notes")?;
@@ -587,6 +626,72 @@ async fn subtitles_go_with_the_original_only_when_the_kept_copy_has_them() -> Re
         .await?;
     assert_eq!(rows, [0, 2, 3]);
     f.server.abort();
+    Ok(())
+}
+
+/// Change a verified subtitle during the real retirement transaction, either
+/// before the video unlink or between the two separate subtitle unlinks.
+#[tokio::test]
+async fn reviewed_cleanup_rechecks_each_subtitle_after_the_byte_pass() -> Result<()> {
+    use monarr_db::rusqlite::functions::FunctionFlags;
+    for after_first in [false, true] {
+        let f = Fixture::new().await?;
+        f.client.present.store(false, Ordering::SeqCst);
+        let (old, kept) = (f.lib.old(4), f.lib.kept(4));
+        let id = "sonarr:ef:4";
+        let es = f.subtitle(id, &old, "es", "text").await;
+        let fr = f.subtitle(id, &old, "fr", "text").await;
+        let kept_es = f.subtitle("new4", &kept, "es", "text").await;
+        let kept_fr = f.subtitle("new4", &kept, "fr", "text").await;
+        let review = f.review(4).await?.unwrap();
+        let change = if after_first {
+            fr.clone()
+        } else {
+            kept_es.clone()
+        };
+        let modified = fs::metadata(&change)?.modified()?;
+        let edited = change.clone();
+        f.db.with_conn(move |c| {
+            c.create_scalar_function("edit_subtitle", 0, FunctionFlags::SQLITE_UTF8, move |_| {
+                fs::write(&change, "edit").unwrap();
+                fs::File::options()
+                    .write(true)
+                    .open(&change)
+                    .unwrap()
+                    .set_modified(modified)
+                    .unwrap();
+                Ok(0_i64)
+            })
+            .map_err(db_error)?;
+            c.execute_batch(if after_first {
+                "CREATE TEMP TRIGGER change_sub AFTER INSERT ON subtitle_history
+                 WHEN NEW.media_file_id='sonarr:ef:4'
+                 BEGIN SELECT edit_subtitle(); END;"
+            } else {
+                "CREATE TEMP TRIGGER change_sub AFTER UPDATE OF superseded ON media_files
+                 WHEN NEW.id='sonarr:ef:4' AND NEW.superseded=1
+                 BEGIN SELECT edit_subtitle(); END;"
+            })
+            .map_err(db_error)?;
+            Ok(())
+        })
+        .await?;
+
+        let err = f.delete(4, &review.fingerprint).await.unwrap_err();
+        assert!(err.to_string().contains("interrupted"), "{err}");
+        assert_eq!(fs::read(&edited)?, b"edit");
+        assert_eq!(fs::metadata(&edited)?.modified()?, modified);
+        assert_eq!(old.exists(), !after_first);
+        assert_eq!(es.exists(), !after_first);
+        assert!(fr.exists() && kept.exists() && kept_fr.exists() && kept_es.exists());
+        let key = format!("{DELETED}{id}");
+        assert_eq!(f.db.get_kv(&key).await?.unwrap()["state"], "pending");
+        let _ = f.g.reconcile_reviewed_cleanup().await?;
+        let expected = if after_first { "deleted" } else { "retained" };
+        assert_eq!(f.db.get_kv(&key).await?.unwrap()["state"], expected);
+        assert_eq!(fs::read(edited)?, b"edit");
+        f.server.abort();
+    }
     Ok(())
 }
 

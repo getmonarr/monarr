@@ -435,7 +435,7 @@ impl LocalPair {
             return Err("More than one other file shares its data.".into());
         }
         Ok(Verified {
-            subtitle_files: subtitles.inspect(&self, false)?,
+            subtitle_files: subtitles.inspect(&self, None)?,
             subtitles,
             released: released.filter(|_| files[0].nlink == 2),
             pair: self,
@@ -947,8 +947,8 @@ impl GuardianEngine {
     }
 
     /// Permanently delete one reviewed original with its own subtitles, and
-    /// return the video's size. Everything is read in full first, and the
-    /// verified copy and its subtitles are never touched.
+    /// return the video's size. Verify both video revisions and the subtitle
+    /// contents. Leave the kept copy and its subtitles untouched.
     pub async fn delete_reviewed(
         &self,
         policy: &StoragePolicy,
@@ -1077,7 +1077,11 @@ impl GuardianEngine {
             self.db.verify_original_for_deletion(&a, &p.original_digest),
             self.db.verify_kept_file_revision(&b, &p.kept_sha256),
             streams_fut,
-            tokio::task::spawn_blocking(move || subs_clone.inspect(&pair_sub, true)),
+            tokio::task::spawn_blocking(move || {
+                let mut checks = Vec::new();
+                let read = subs_clone.inspect(&pair_sub, Some(&mut checks));
+                (read, checks)
+            }),
         );
         let ra = ra_res?;
         let rb = rb_res?;
@@ -1098,8 +1102,8 @@ impl GuardianEngine {
             )
             .into());
         }
-        let read = sub_read.map_err(|e| MonarrError::Internal(e.to_string()))?;
-        if read.as_ref() != Ok(&subtitle_files) {
+        let (read, subtitle_checks) = sub_read.map_err(|e| MonarrError::Internal(e.to_string()))?;
+        if read.as_ref() != Ok(&subtitle_files) || subtitle_checks.len() != subtitles.own.len() {
             return Err(
                 MonarrError::Policy("Its subtitles changed after the review.".into()).into(),
             );
@@ -1204,9 +1208,14 @@ impl GuardianEngine {
                 record_retirement(&tx, &old, &new, &p, &subtitles, verified_same_res)?;
                 Database::set_kv_tx(&tx, &key, &receipt)?;
                 let last = || {
+                    // Downloads and the write lock can take time. A replacement
+                    // with the same length and timestamps still needs proof.
+                    for check in &subtitle_checks {
+                        check.check_current()?;
+                    }
                     if playing()
                         || p.inspect_videos(&a.path).as_ref() != Some(&files)
-                        || subtitles.inspect(&p, false).as_ref() != Ok(&subtitle_files)
+                        || subtitles.inspect(&p, None).as_ref() != Ok(&subtitle_files)
                     {
                         return Err(held());
                     }
@@ -1227,19 +1236,21 @@ impl GuardianEngine {
                 }
                 // Keep the pending evidence on any sidecar failure too. Recovery
                 // retires only names proven absent, without retrying a purge.
-                for ((s, id), lock) in subtitles
+                for (((s, id), lock), check) in subtitles
                     .own
                     .iter()
                     .zip(&subtitle_files)
                     .zip(&subtitle_locks)
+                    .zip(&subtitle_checks)
                 {
-                    StorageEngine::purge_archived_original(
-                        &s.path,
-                        &recovery,
-                        id,
-                        lock,
-                        || Ok(()),
-                    )?;
+                    StorageEngine::purge_archived_original(&s.path, &recovery, id, lock, || {
+                        // Earlier names are already gone. Check this pair only.
+                        check.check_current()?;
+                        if playing() {
+                            return Err(held());
+                        }
+                        rb.check_current(&b)
+                    })?;
                     subtitles::forget(&tx, &old, s)?;
                 }
                 tx.commit().map_err(db_error)

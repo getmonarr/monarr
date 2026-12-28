@@ -4,7 +4,9 @@ mod publication;
 mod superseded;
 
 pub use artwork::ArtworkStore;
-pub use publication::{PreparedFile, PublicationMode, PublicationReceipt, VerifiedPlacement};
+pub use publication::{
+    PreparedFile, PublicationMode, PublicationReceipt, VerifiedCompanion, VerifiedPlacement,
+};
 
 use chrono::{DateTime, Utc};
 use monarr_core::{

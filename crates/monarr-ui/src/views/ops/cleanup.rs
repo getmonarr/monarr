@@ -236,6 +236,11 @@ fn reason_guidance(reason: &str) -> (&'static str, Option<(&'static str, ReasonN
             "Seeding protection rules are holding this file until goals and seeder minimums are met.",
             Some(("Storage & seeding rules", ReasonNav::StorageRules)),
         )
+    } else if low.contains("subtitle") && low.contains("checksum") {
+        (
+            "Keep both videos. Back up the subtitle and check it before removing anything by hand.",
+            None,
+        )
     } else if low.contains("checksum") || low.contains("not verified") {
         (
             "Wait for verification to finish, then refresh the list.",
@@ -253,7 +258,7 @@ fn reason_guidance(reason: &str) -> (&'static str, Option<(&'static str, ReasonN
         )
     } else if low.contains("audio language") || low.contains("subtitle") {
         (
-            "Monarr keeps both files when the smaller copy is missing audio or subtitle tracks.",
+            "Check that the smaller copy has the audio and subtitles you need. Monarr keeps both videos until it can verify a match.",
             None,
         )
     } else {

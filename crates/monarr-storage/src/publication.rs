@@ -217,27 +217,34 @@ fn preparation_digest(path: &Path) -> Result<(String, Option<StagedDigest>)> {
     #[cfg(unix)]
     {
         let file = StorageEngine::open_source_for_read(path, true)?;
-        let watch = monarr_db::InodeWatch::start(&file);
-        let stamp = StageStamp::read(&file.metadata()?);
-        let sha256 = hash_file(&file)?;
-        #[cfg(test)]
-        read_test_hooks::record(path, stamp.len);
-        if stamp != StageStamp::read(&file.metadata()?) || !stamp.matches_path(path) {
-            return Err(conflict(path));
-        }
-        let proof = watch
-            .filter(|w| stamp.precise() && w.clean())
-            .map(|watch| StagedDigest {
-                stamp,
-                sha256: sha256.clone(),
-                watch,
-            });
-        Ok((sha256, proof))
+        let (sha256, proof) = preparation_digest_open(path, &file)?;
+        Ok((
+            sha256,
+            proof.filter(|p| p.stamp.precise() && p.watch.clean()),
+        ))
     }
     #[cfg(not(unix))]
     {
         Ok((digest(path)?, None))
     }
+}
+
+#[cfg(unix)]
+fn preparation_digest_open(path: &Path, file: &File) -> Result<(String, Option<StagedDigest>)> {
+    let watch = monarr_db::InodeWatch::start(file);
+    let stamp = StageStamp::read(&file.metadata()?);
+    let sha256 = hash_file(file)?;
+    #[cfg(test)]
+    read_test_hooks::record(path, stamp.len);
+    if stamp != StageStamp::read(&file.metadata()?) || !stamp.matches_path(path) {
+        return Err(conflict(path));
+    }
+    let proof = watch.map(|watch| StagedDigest {
+        stamp,
+        sha256: sha256.clone(),
+        watch,
+    });
+    Ok((sha256, proof))
 }
 
 fn hash_file(mut file: &File) -> Result<String> {
@@ -310,6 +317,130 @@ impl StorageEngine {
     pub fn catalog_source_sha256(path: &Path, roots: &[PathBuf]) -> Result<String> {
         validated(path, roots, "source")?;
         digest(path)
+    }
+}
+
+/// Short-lived byte verification for a companion being removed or kept.
+/// A saved receipt cannot recreate the live evidence required by this check.
+pub struct VerifiedCompanion {
+    path: PathBuf,
+    root: PathBuf,
+    root_id: (u64, u64),
+    parent_id: (u64, u64),
+    expected: FileIdentity,
+    sha256: String,
+    evidence: Mutex<CompanionEvidence>,
+}
+
+enum CompanionEvidence {
+    Watched(StagedDigest),
+    Rehash,
+    Invalid,
+}
+
+impl VerifiedCompanion {
+    /// Verify the actual bytes of one unaliased file beneath a configured root.
+    pub fn verify(
+        path: &Path,
+        roots: &[PathBuf],
+        expected: &FileIdentity,
+        sha256: &str,
+    ) -> Result<Self> {
+        if expected.nlink != 1
+            || expected.dev == 0
+            || expected.ino == 0
+            || expected.size_bytes == 0
+            || sha256.len() != 64
+            || !sha256.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err(conflict(path));
+        }
+        let root = StorageEngine::validate_path_under_roots(path, roots, "subtitle")?.matched_root;
+        if !roots.contains(&root) {
+            return Err(conflict(path));
+        }
+        let mut verified = Self {
+            path: path.to_owned(),
+            root_id: StorageEngine::reviewed_directory(&root)?,
+            root,
+            parent_id: StorageEngine::reviewed_directory(parent(path)?)?,
+            expected: expected.clone(),
+            sha256: sha256.to_ascii_lowercase(),
+            evidence: Mutex::new(CompanionEvidence::Invalid),
+        };
+        verified.evidence = Mutex::new(verified.verify_bytes()?);
+        Ok(verified)
+    }
+
+    fn check_name(&self) -> Result<()> {
+        if StorageEngine::reviewed_directory(&self.root)? != self.root_id
+            || StorageEngine::reviewed_name(&self.path, self.parent_id)?.as_ref()
+                != Some(&self.expected)
+        {
+            return Err(conflict(&self.path));
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn verify_bytes(&self) -> Result<CompanionEvidence> {
+        use rustix::fs::{openat, FileType, Mode, OFlags};
+        self.check_name()?;
+        // Walk from / so even the configured root cannot be swapped for a
+        // symlink between the identity check and the open of the final name.
+        let (dir, leaf, id, kind) =
+            StorageEngine::open_parent_dirfd_under_root_inner(Path::new("/"), &self.path, true)?
+                .ok_or_else(|| conflict(&self.path))?;
+        if kind != FileType::RegularFile || id != self.expected {
+            return Err(conflict(&self.path));
+        }
+        let file = File::from(
+            openat(
+                &dir,
+                &leaf,
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(std::io::Error::from)?,
+        );
+        let meta = file.metadata()?;
+        if !meta.is_file() || StorageEngine::identity_from_metadata(&meta) != self.expected {
+            return Err(conflict(&self.path));
+        }
+        let (actual, proof) = preparation_digest_open(&self.path, &file)?;
+        self.check_name()?;
+        if actual != self.sha256 {
+            return Err(conflict(&self.path));
+        }
+        match proof {
+            Some(p) if !p.watch.clean() => Err(conflict(&self.path)),
+            Some(p) if p.stamp.precise() => Ok(CompanionEvidence::Watched(p)),
+            _ => Ok(CompanionEvidence::Rehash),
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn verify_bytes(&self) -> Result<CompanionEvidence> {
+        Err(conflict(&self.path))
+    }
+
+    /// Revalidate immediately before deleting the video or this companion.
+    /// A failed check is permanent. macOS consumes a change event on read.
+    pub fn check_current(&self) -> Result<()> {
+        let mut state = self.evidence.lock().map_err(|_| conflict(&self.path))?;
+        *state = match std::mem::replace(&mut *state, CompanionEvidence::Invalid) {
+            #[cfg(unix)]
+            CompanionEvidence::Watched(proof) => {
+                self.check_name()?;
+                if !proof.stamp.matches_path(&self.path) || !proof.watch.clean() {
+                    return Err(conflict(&self.path));
+                }
+                CompanionEvidence::Watched(proof)
+            }
+            CompanionEvidence::Rehash => self.verify_bytes()?,
+            _ => return Err(conflict(&self.path)),
+        };
+        Ok(())
     }
 }
 
@@ -882,6 +1013,47 @@ impl PublicationReceipt {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn companion_checks_reject_edits_with_restored_mtime_even_without_a_watch() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().canonicalize()?;
+        let roots = std::slice::from_ref(&root);
+        let path = root.join("video.en.srt");
+        fs::write(&path, b"text")?;
+        let id = StorageEngine::inspect_file(&path)?;
+        let modified = path.metadata()?.modified()?;
+        let sha = digest(&path)?;
+        let verify = || VerifiedCompanion::verify(&path, roots, &id, &sha);
+        assert!(VerifiedCompanion::verify(&path, roots, &id, &"0".repeat(64)).is_err());
+        assert!(VerifiedCompanion::verify(&path, &[], &id, &sha).is_err());
+        let link = root.join("alias.srt");
+        std::os::unix::fs::symlink(&path, &link)?;
+        assert!(VerifiedCompanion::verify(&link, roots, &id, &sha).is_err());
+
+        let live = verify()?;
+        live.check_current()?;
+        let mut fallback = verify()?;
+        read_test_hooks::measure(&path);
+        *fallback.evidence.get_mut().unwrap() = CompanionEvidence::Rehash;
+        fallback.check_current()?;
+        assert_eq!(read_test_hooks::measure(&path), id.size_bytes);
+        *fallback.evidence.get_mut().unwrap() = CompanionEvidence::Rehash;
+
+        for text in [b"edit", b"text"] {
+            fs::write(&path, text)?;
+            File::options()
+                .write(true)
+                .open(&path)?
+                .set_modified(modified)?;
+            assert_eq!(StorageEngine::inspect_file(&path)?, id);
+            // Even restoring the original bytes cannot revive a failed proof.
+            assert!(live.check_current().is_err());
+            assert!(fallback.check_current().is_err());
+        }
+        verify()?.check_current()?;
+        Ok(())
+    }
 
     #[test]
     fn publication_digest_covers_short_tail_after_multiple_buffers() -> Result<()> {
