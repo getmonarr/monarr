@@ -2417,6 +2417,13 @@ pub trait ControlPlane: Send + Sync {
         name: &str,
         opts: QbitCategoryOptions,
     ) -> Result<Value> {
+        if opts.write_mode != monarr_core::QbitCategoryWriteMode::Upsert
+            || opts.expected_current.is_some()
+        {
+            return Err(MonarrError::Policy(
+                "This backend does not support separate category creation and editing.".into(),
+            ));
+        }
         self.bt_upsert_category(
             instance_id,
             name,
@@ -3101,6 +3108,27 @@ mod tests {
 
         async fn patch_config(&self, _patch: Value) -> Result<Value> {
             unimplemented!()
+        }
+    }
+
+    #[tokio::test]
+    async fn legacy_category_control_never_downgrades_explicit_writes_to_upserts() {
+        use monarr_core::QbitCategoryWriteMode::{Create, Edit, Upsert};
+        let cp = MinimalControlPlane;
+        for write_mode in [Create, Edit, Upsert] {
+            let opts = QbitCategoryOptions {
+                write_mode,
+                ..Default::default()
+            };
+            let result = cp.bt_upsert_category_with_options(None, "tv", opts).await;
+            if write_mode == Upsert {
+                assert!(matches!(
+                    result,
+                    Err(MonarrError::ModuleNotCompiled(ModuleId::BtExternal))
+                ));
+            } else {
+                assert!(matches!(result, Err(MonarrError::Policy(_))));
+            }
         }
     }
 

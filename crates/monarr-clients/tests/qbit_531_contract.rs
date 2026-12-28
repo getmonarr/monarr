@@ -19,8 +19,8 @@ use monarr_core::config::{ExternalClientsConfig, QbittorrentConfig, QbittorrentM
 use monarr_core::{
     is_prerelease_version, is_valid_qbit_api_key, validate_safe_qbit_preferences_json,
     AddTransferRequest, MonarrError, QbitAddOptions, QbitBatchTransferAction, QbitCapabilities,
-    QbitCategoryOptions, QbitSpeedLimitsV2, QbitTorrentCreatorRequest, SecretString,
-    TransferBackend, TransferSource, TransferState, TransferTuningPatch,
+    QbitCategoryOptions, QbitCategoryWriteMode, QbitSpeedLimitsV2, QbitTorrentCreatorRequest,
+    SecretString, TransferBackend, TransferSource, TransferState, TransferTuningPatch,
 };
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -460,11 +460,25 @@ async fn spawn_mock(st: MockState) -> (String, tokio::task::JoinHandle<()>) {
             "/api/v2/torrents/createCategory",
             post(
                 |State(s): State<MockState>, Form(f): Form<HashMap<String, String>>| async move {
+                    let exists = f["category"] == "tv/4k";
                     s.recorded_forms
                         .lock()
                         .unwrap()
                         .push(("/api/v2/torrents/createCategory".into(), f));
-                    StatusCode::OK
+                    if exists { StatusCode::CONFLICT } else { StatusCode::OK }
+                },
+            ),
+        )
+        .route(
+            "/api/v2/torrents/editCategory",
+            post(
+                |State(s): State<MockState>, Form(f): Form<HashMap<String, String>>| async move {
+                    let exists = f["category"] == "tv/4k";
+                    s.recorded_forms
+                        .lock()
+                        .unwrap()
+                        .push(("/api/v2/torrents/editCategory".into(), f));
+                    if exists { StatusCode::OK } else { StatusCode::CONFLICT }
                 },
             ),
         )
@@ -831,6 +845,120 @@ fn capability_matrix_and_btn_ptp_validators_cover_all_releases() {
 }
 
 #[tokio::test]
+async fn category_writes_never_change_intent_when_the_list_is_stale() {
+    use QbitCategoryWriteMode::{Create, Edit, Upsert};
+    const CREATE: &str = "/api/v2/torrents/createCategory";
+    const EDIT: &str = "/api/v2/torrents/editCategory";
+    let st = MockState::new("v5.3.1", "2.16.2");
+    let (url, server) = spawn_mock(st.clone()).await;
+    let qb = QbittorrentBackend::new(QbittorrentConfig {
+        url,
+        api_key: Some(SecretString::new(VALID_API_KEY)),
+        ..Default::default()
+    })
+    .unwrap();
+
+    // tv/4k already exists. A missing category must never be recreated by Edit.
+    for (mode, name, succeeds, paths) in [
+        (Create, "tv/4k", false, vec![CREATE]),
+        (Edit, "removed", false, vec![EDIT]),
+        (Create, "new", true, vec![CREATE]),
+        (Edit, "tv/4k", true, vec![EDIT]),
+        (Upsert, "tv/4k", true, vec![CREATE, EDIT]),
+    ] {
+        let result = qb
+            .upsert_category_with_options(
+                name,
+                &QbitCategoryOptions {
+                    write_mode: mode,
+                    save_path: "/data/new".into(),
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert_eq!(result.is_ok(), succeeds, "{mode:?} {name}: {result:?}");
+        let writes = std::mem::take(&mut *st.recorded_forms.lock().unwrap());
+        assert_eq!(
+            writes
+                .iter()
+                .map(|(path, _)| path.as_str())
+                .collect::<Vec<_>>(),
+            paths
+        );
+        for (_, form) in writes {
+            assert_eq!(form["category"], name);
+            assert_eq!(form["savePath"], "/data/new");
+            assert!(!form.contains_key("write_mode"));
+        }
+    }
+    // Both the folder and the hidden seeding settings belong to the reviewed snapshot.
+    let current = qb.list_categories_fresh().await.unwrap().pop().unwrap();
+    let mut stale_folder = current.clone();
+    stale_folder.save_path = "/data/old".into();
+    let mut stale_limit = current.clone();
+    stale_limit.ratio_limit = Some(3.0);
+    for original in [stale_folder, stale_limit, current.clone()] {
+        let result = qb
+            .upsert_category_with_options(
+                "tv/4k",
+                &QbitCategoryOptions {
+                    write_mode: Edit,
+                    expected_current: Some(original.clone()),
+                    save_path: "/data/new".into(),
+                    ..Default::default()
+                },
+            )
+            .await;
+        let writes = std::mem::take(&mut *st.recorded_forms.lock().unwrap());
+        if original == current {
+            result.unwrap();
+            assert_eq!(writes.len(), 1);
+            assert_eq!(writes[0].0, EDIT);
+            assert!(!writes[0].1.contains_key("expected_current"));
+        } else {
+            assert!(
+                matches!(result, Err(MonarrError::Policy(message)) if message == QbitCategoryOptions::EDIT_CONFLICT)
+            );
+            assert!(writes.is_empty());
+        }
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn category_writes_never_save_only_the_folder_when_limits_are_unsupported() {
+    let st = MockState::new("v5.2.4", "2.15.1");
+    let (url, server) = spawn_mock(st.clone()).await;
+    let qb = QbittorrentBackend::new(QbittorrentConfig {
+        url,
+        api_key: Some(SecretString::new(VALID_API_KEY)),
+        ..Default::default()
+    })
+    .unwrap();
+    for (mode, name) in [
+        (QbitCategoryWriteMode::Create, "new"),
+        (QbitCategoryWriteMode::Edit, "tv/4k"),
+    ] {
+        let result = qb
+            .upsert_category_with_options(
+                name,
+                &QbitCategoryOptions {
+                    write_mode: mode,
+                    save_path: "/data/new".into(),
+                    ratio_limit: Some(2.5),
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert!(
+            matches!(result, Err(MonarrError::Policy(message)) if message.contains("seeding limits"))
+        );
+        assert!(st.recorded_forms.lock().unwrap().is_empty());
+    }
+    server.abort();
+}
+
+#[tokio::test]
 async fn v531_contract_covers_bugfixes_split_auth_and_power_api() {
     let st = MockState::new("v5.3.1", "2.16.2");
     *st.add_body.lock().unwrap() = json!({
@@ -1021,6 +1149,8 @@ async fn v531_contract_covers_bugfixes_split_auth_and_power_api() {
     qb.upsert_category_with_options(
         "tv/4k",
         &QbitCategoryOptions {
+            write_mode: QbitCategoryWriteMode::Upsert,
+            expected_current: None,
             save_path: "/data/tv/4k".into(),
             download_path: Some("/data/incomplete/tv".into()),
             download_path_enabled: None,

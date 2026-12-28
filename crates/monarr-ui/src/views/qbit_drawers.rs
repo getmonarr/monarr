@@ -27,10 +27,16 @@ enum PrefKind {
 }
 
 const SHARE_LIMITS_MODE_OPTS: &[(&str, &str)] = &[
-    ("", "Client Default"),
-    ("Default", "Default"),
-    ("MatchAny", "Match Any"),
-    ("MatchAll", "Match All"),
+    ("", "Keep current setting"),
+    ("Default", "Client default"),
+    ("MatchAny", "Any limit is reached"),
+    ("MatchAll", "All limits are reached"),
+];
+
+const NEW_CATEGORY_MODE_OPTS: &[(&str, &str)] = &[
+    ("", "Client default"),
+    SHARE_LIMITS_MODE_OPTS[2],
+    SHARE_LIMITS_MODE_OPTS[3],
 ];
 
 /// What qBittorrent does by itself at a share limit, by preference number.
@@ -54,19 +60,20 @@ fn removal_label(action: &str) -> Option<String> {
 }
 
 /// A removal already set in qBittorrent shows as the unchanged choice, which sends nothing.
-fn category_action_opts(held: &str) -> Vec<(String, String)> {
-    let unchanged = removal_label(held).map_or_else(
-        || "Client Default".to_string(),
-        |l| crate::api::fmt_wrap("Unchanged (", &l, ")"),
-    );
-    [
-        ("", unchanged),
-        ("Default", "Default".into()),
-        ("Stop", share_action_label(0)),
-        ("EnableSuperSeeding", share_action_label(2)),
-    ]
-    .map(|(v, l)| (v.to_string(), l))
-    .to_vec()
+fn category_action_opts(held: &str, edit: bool) -> Vec<(String, String)> {
+    let mut choices = Vec::new();
+    if edit {
+        let unchanged = removal_label(held).map_or_else(
+            || "Keep current setting".to_string(),
+            |l| crate::api::fmt_wrap("Unchanged (", &l, ")"),
+        );
+        choices.push((String::new(), unchanged));
+    }
+    let default = if edit { "Default" } else { "" };
+    choices.push((default.to_string(), "Client default".into()));
+    choices.push(("Stop".into(), share_action_label(0)));
+    choices.push(("EnableSuperSeeding".into(), share_action_label(2)));
+    choices
 }
 
 const PIECE_SIZE_OPTS: &[(&str, &str)] = &[
@@ -196,7 +203,7 @@ fn push_warn_banners(out: &mut Vec<AnyView>, items: &[Value]) {
 }
 
 #[inline(never)]
-fn id_name_opts(
+pub(super) fn id_name_opts(
     items: &[Value],
     default_lbl: &'static str,
     id_key: &'static str,
@@ -2939,18 +2946,41 @@ pub fn render_qbit_fleet_drawer(app: AppState) -> AnyView {
         ops.disarm();
     });
 
+    // Fleet counters refresh every six seconds. Only the heading and Overview
+    // need them. Rebuilding the settings table would drop the active input.
+    let pane_access = Memo::new(move |_| {
+        let id = inst_id.get();
+        if id.is_empty() {
+            return None;
+        }
+        app.qbit_instances.with(|list| {
+            let row = list.iter().find(|x| s_field(x, &["instance_id"]) == id)?;
+            let readonly = b_field(row, &["read_only"])
+                || !app.auth.get().is_admin
+                || app
+                    .status
+                    .with(crate::views::settings_setup::runtime_locked);
+            let stale =
+                !b_field(row, &["reachable"]) || s_field(&row["freshness"], &["state"]) != "fresh";
+            Some((readonly, stale))
+        })
+    });
+    let selected_snapshot = move || {
+        let id = inst_id.get();
+        app.qbit_instances.with(|list| {
+            list.iter()
+                .find(|x| s_field(x, &["instance_id"]) == id)
+                .cloned()
+                .unwrap_or(Value::Null)
+        })
+    };
+
     d::modal_wide(
         app.qbit_drawer_open,
         "qBittorrent console",
         Box::new(move || {
             vec![d::dyn_v(move || {
-                let id = inst_id.get();
-                let snap = app.qbit_instances.with(|list| {
-                    list.iter()
-                        .find(|x| s_field(x, &["instance_id"]) == id)
-                        .cloned()
-                        .unwrap_or(Value::Null)
-                });
+                let snap = selected_snapshot();
                 let name = s_field(&snap, &["display_name", "instance_id"]);
                 let mut bits = vec![d::strong_t(crate::api::fmt_pre(
                     "qBittorrent · ",
@@ -3011,26 +3041,13 @@ pub fn render_qbit_fleet_drawer(app: AppState) -> AnyView {
                     d::dyn_v(move || {
                         let id = inst_id.get();
                         let cur_tab = tab.get();
-                        let snap = app.qbit_instances.with(|list| {
-                            list.iter()
-                                .find(|x| s_field(x, &["instance_id"]) == id)
-                                .cloned()
-                                .unwrap_or(Value::Null)
-                        });
-                        let mut out = Vec::new();
-                        if id.is_empty() || snap.is_null() {
+                        let Some((readonly, stale)) = pane_access.get() else {
                             return d::empty_state(
                                 "No qBittorrent instance available",
                                 "Check the client in Settings → Setup & Modules.",
                             );
-                        }
-                        let readonly = b_field(&snap, &["read_only"])
-                            || !app.auth.get().is_admin
-                            || app
-                                .status
-                                .with(crate::views::settings_setup::runtime_locked);
-                        let stale = !b_field(&snap, &["reachable"])
-                            || s_field(&snap["freshness"], &["state"]) != "fresh";
+                        };
+                        let mut out = Vec::new();
                         let locked = readonly || stale;
                         if locked {
                             out.push(d::div_t(
@@ -3257,6 +3274,7 @@ pub fn render_qbit_fleet_drawer(app: AppState) -> AnyView {
                             }
                             _ => {
                                 // VPN & Diagnostics tab
+                                let snap = selected_snapshot();
                                 let vpn = snap.get("vpn").cloned().unwrap_or(Value::Null);
                                 let ss = snap.get("server_state").cloned().unwrap_or(Value::Null);
                                 let configured = bound_interface(&vpn);
@@ -3525,15 +3543,22 @@ mod tests {
     #[test]
     fn a_removal_set_in_qbittorrent_is_shown_but_never_offered() {
         for (held, first) in [
-            ("", "Client Default"),
-            ("Stop", "Client Default"),
+            ("", "Keep current setting"),
+            ("Stop", "Keep current setting"),
             ("Remove", "Unchanged (Remove Torrent)"),
             ("RemoveWithContent", "Unchanged (Remove + Content)"),
         ] {
-            let opts = category_action_opts(held);
+            let opts = category_action_opts(held, true);
             assert_eq!(opts[0], (String::new(), first.to_string()));
+            assert_eq!(
+                opts[1],
+                ("Default".to_string(), "Client default".to_string())
+            );
             assert!(opts.iter().all(|(value, _)| removal_label(value).is_none()));
         }
+        let opts = category_action_opts("", false);
+        assert_eq!(opts[0], (String::new(), "Client default".to_string()));
+        assert!(opts.iter().all(|(value, _)| value != "Default"));
     }
 
     #[test]

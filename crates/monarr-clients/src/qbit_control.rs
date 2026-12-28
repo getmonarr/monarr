@@ -2302,6 +2302,11 @@ impl QbittorrentBackend {
         if let Some(cached) = self.cached_categories(QBIT_GLOBAL_LIMITS_FRESH_TTL).await {
             return Ok(cached);
         }
+        self.list_categories_fresh().await
+    }
+
+    /// Fetch current category paths directly when validating an edit against the client.
+    pub async fn list_categories_fresh(&self) -> Result<Vec<QbitCategory>> {
         self.ensure_auth().await?;
         let body = self
             .get_json_or_text_with_retry("/api/v2/torrents/categories")
@@ -2556,6 +2561,8 @@ impl QbittorrentBackend {
         category: &str,
         opts: &QbitCategoryOptions,
     ) -> Result<()> {
+        use monarr_core::QbitCategoryWriteMode;
+
         self.check_retained_labels(&[category.to_owned()], false)
             .await?;
         if monarr_core::movie_owner::current()?.is_some_and(|o| {
@@ -2571,6 +2578,13 @@ impl QbittorrentBackend {
         let name = category.trim();
         if name.is_empty() {
             return Err(MonarrError::Parse("category name cannot be empty".into()));
+        }
+        if let Some(expected) = &opts.expected_current {
+            if opts.write_mode != QbitCategoryWriteMode::Edit || expected.name != name {
+                return Err(MonarrError::Parse(
+                    "The original category must match the category being edited.".into(),
+                ));
+            }
         }
         if !opts.save_path.is_empty() {
             validate_no_traversal(&opts.save_path, "category save_path")?;
@@ -2630,6 +2644,11 @@ impl QbittorrentBackend {
                 .await
                 .map(|c| c.supports_category_share_limits)
                 .unwrap_or(false);
+            if !allow_cat_limits && opts.write_mode != QbitCategoryWriteMode::Upsert {
+                return Err(MonarrError::Policy(
+                    "Could not confirm support for category seeding limits. Nothing was saved. Check the client connection and version, then refresh.".into(),
+                ));
+            }
             if allow_cat_limits {
                 if let Some(r) = opts.ratio_limit {
                     owned.push(("ratioLimit", r.to_string()));
@@ -2659,13 +2678,33 @@ impl QbittorrentBackend {
             }
         }
 
+        // Check the whole draft just before posting, including settings hidden by the editor.
+        if let Some(expected) = &opts.expected_current {
+            let latest = self.list_categories_fresh().await?;
+            if latest.iter().find(|row| row.name == name) != Some(expected) {
+                self.invalidate_transfer_caches().await;
+                return Err(MonarrError::Policy(
+                    QbitCategoryOptions::EDIT_CONFLICT.into(),
+                ));
+            }
+        }
         let params: Vec<(&str, &str)> = owned.iter().map(|(k, v)| (*k, v.as_str())).collect();
-        match self
-            .post_form_with_retry("/api/v2/torrents/createCategory", &params)
-            .await
-        {
+        // The category may have appeared or disappeared since the drawer loaded.
+        // Let qBittorrent enforce the requested operation in a single write.
+        let endpoint = match opts.write_mode {
+            QbitCategoryWriteMode::Edit => "/api/v2/torrents/editCategory",
+            QbitCategoryWriteMode::Create | QbitCategoryWriteMode::Upsert => {
+                "/api/v2/torrents/createCategory"
+            }
+        };
+        match self.post_form_with_retry(endpoint, &params).await {
             Ok(_) => {}
-            Err(MonarrError::Transfer { message, .. }) if message.contains("HTTP 409") => {
+            Err(MonarrError::Transfer { backend, message }) if message.contains("HTTP 409") => {
+                if opts.write_mode != QbitCategoryWriteMode::Upsert {
+                    // A refresh after the conflict must not serve our stale category list.
+                    self.invalidate_transfer_caches().await;
+                    return Err(MonarrError::Transfer { backend, message });
+                }
                 self.post_form_with_retry("/api/v2/torrents/editCategory", &params)
                     .await?;
             }

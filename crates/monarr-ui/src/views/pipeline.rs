@@ -17,7 +17,7 @@ use crate::state::{
     TransferFocus, TransferRemoveTarget,
 };
 use crate::views::qbit_drawers::{
-    render_create_torrent_modal, render_qbit_cats_drawer, render_qbit_fleet_drawer,
+    id_name_opts, render_create_torrent_modal, render_qbit_cats_drawer, render_qbit_fleet_drawer,
     render_whitelist_badges,
 };
 use crate::views::schedule::kit as sk;
@@ -2018,6 +2018,22 @@ fn render_add_transfer_modal(
     let share_act_in = d::sig_str("");
     let forced_in = d::sig_bool(false);
     let submitting = d::sig_bool(false);
+    // Keep nested fields mounted during fleet polls. The clients memo tracks
+    // write access separately from the names and IDs shown in this picker.
+    let client_options = Memo::new(move |_| {
+        app.qbit_instances.with(|fleet| {
+            if fleet.len() <= 1 {
+                return Vec::new();
+            }
+            id_name_opts(
+                fleet,
+                "Choose automatically",
+                "instance_id",
+                "display_name",
+                true,
+            )
+        })
+    });
     // A change in client health must never silently reroute a selected file.
     let destination = d::sig_str("");
     Effect::new(move |_| {
@@ -2217,25 +2233,13 @@ fn render_add_transfer_modal(
                     }
 
                     let mut options = Vec::new();
-                    let insts = app.qbit_instances.get();
-                    if client.qbit_writable && insts.len() > 1 {
-                        let mut i_opts = vec![(String::new(), "Choose automatically".to_string())];
-                        for i in &insts {
-                            let id = s_field(i, &["instance_id"]).to_string();
-                            let dn = s_field(i, &["display_name"]);
-                            let lbl = if dn.is_empty() {
-                                id.clone()
-                            } else {
-                                crate::api::sbuf!(dn, " (", id, ")")
-                            };
-                            if !id.is_empty() {
-                                i_opts.push((id, lbl));
-                            }
-                        }
+                    let choose_client =
+                        client.qbit_writable && client_options.with(|opts| !opts.is_empty());
+                    if choose_client {
                         options.push(d::label_field(
                             "",
                             "qBittorrent client",
-                            d::select_sig("", i_opts, inst_in),
+                            d::select_sig("", client_options.get(), inst_in),
                         ));
                     }
 
@@ -2284,7 +2288,7 @@ fn render_add_transfer_modal(
                         [inst_in, cat_in, tags_in, save_path_in]
                             .iter()
                             .any(|s| s.with_untracked(|v| !v.trim().is_empty())),
-                        d::text(if client.qbit_writable && insts.len() > 1 {
+                        d::text(if choose_client {
                             "Client, folder, category and tags"
                         } else {
                             "Folder, category and tags"

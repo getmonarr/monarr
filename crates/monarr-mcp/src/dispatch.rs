@@ -1076,6 +1076,8 @@ impl McpServer {
                                     instance_id,
                                     cat_name,
                                     QbitCategoryOptions {
+                                        write_mode: monarr_core::QbitCategoryWriteMode::Upsert,
+                                        expected_current: None,
                                         save_path: save_path.to_string(),
                                         download_path: download_path.map(ToOwned::to_owned),
                                         download_path_enabled,

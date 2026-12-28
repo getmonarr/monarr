@@ -16,8 +16,8 @@ use monarr_core::secret::redact_json_secrets;
 use monarr_core::{
     is_valid_qbit_api_key, is_valid_share_limit_action, is_valid_share_limits_mode,
     redact_embedded_urls, validate_qbit_instance_url, validate_safe_qbit_preferences_json,
-    MonarrError, QbitBatchTransferAction, QbitCategoryOptions, QbitQueuePriorityAction,
-    QbitSpeedLimitsV2,
+    MonarrError, QbitBatchTransferAction, QbitCategoryOptions, QbitCategoryWriteMode,
+    QbitQueuePriorityAction, QbitSpeedLimitsV2,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -448,6 +448,9 @@ struct UpsertCategoryReq {
     instance_id: Option<String>,
     name: String,
     #[serde(default)]
+    write_mode: QbitCategoryWriteMode,
+    expected_current: Option<monarr_core::QbitCategory>,
+    #[serde(default)]
     save_path: String,
     download_path: Option<String>,
     download_path_enabled: Option<bool>,
@@ -476,6 +479,14 @@ async fn api_bt_category_upsert(
             StatusCode::BAD_REQUEST,
             "missing or invalid category 'name'",
         );
+    }
+    if let Some(expected) = &body.expected_current {
+        if body.write_mode != QbitCategoryWriteMode::Edit || expected.name != name {
+            return json_err(
+                StatusCode::BAD_REQUEST,
+                "The original category must match the category being edited.",
+            );
+        }
     }
     let save_path = body.save_path.trim();
     if !save_path.is_empty() {
@@ -532,7 +543,8 @@ async fn api_bt_category_upsert(
     };
     let instance_id = clean_opt_str(body.instance_id.as_deref())
         .or_else(|| clean_opt_str(q.instance_id.as_deref()));
-    let has_extended_opts = body.download_path_enabled.is_some()
+    let has_extended_opts = body.write_mode != QbitCategoryWriteMode::Upsert
+        || body.download_path_enabled.is_some()
         || body.ratio_limit.is_some()
         || body.seeding_time_limit.is_some()
         || body.inactive_seeding_time_limit.is_some()
@@ -540,6 +552,8 @@ async fn api_bt_category_upsert(
         || share_limit_action.is_some();
     let res = if has_extended_opts {
         let opts = QbitCategoryOptions {
+            write_mode: body.write_mode,
+            expected_current: body.expected_current,
             save_path: save_path.to_string(),
             download_path,
             download_path_enabled: body.download_path_enabled,
@@ -558,6 +572,25 @@ async fn api_bt_category_upsert(
             .await
     };
     match res {
+        Err(MonarrError::Policy(message)) if message == QbitCategoryOptions::EDIT_CONFLICT => {
+            cache.invalidate_transfers().await;
+            json_err(StatusCode::CONFLICT, message)
+        }
+        Err(MonarrError::Transfer { backend, message })
+            if backend == "qbittorrent"
+                && body.write_mode != QbitCategoryWriteMode::Upsert
+                && message.contains("HTTP 409") =>
+        {
+            cache.invalidate_transfers().await;
+            json_err(
+                StatusCode::CONFLICT,
+                if body.write_mode == QbitCategoryWriteMode::Create {
+                    "The category already exists. Refresh the list and choose Edit."
+                } else {
+                    "The category could not be edited. Refresh the list to check whether it still exists."
+                },
+            )
+        }
         Ok(v) => {
             cache.invalidate_transfers().await;
             Json(v).into_response()
@@ -2334,6 +2367,13 @@ mod tests {
             name: &str,
             opts: QbitCategoryOptions,
         ) -> Result<Value> {
+            if let Some(original) = &opts.expected_current {
+                if original.name != "tv" || original.save_path != "/dl/tv" {
+                    return Err(MonarrError::Policy(
+                        QbitCategoryOptions::EDIT_CONFLICT.into(),
+                    ));
+                }
+            }
             *self.last_category_opts.lock().await = Some((
                 instance_id.map(ToOwned::to_owned),
                 name.to_string(),
@@ -2621,6 +2661,60 @@ mod tests {
             None,
         );
         (app, ctrl)
+    }
+
+    #[tokio::test]
+    async fn category_write_mode_reaches_the_selected_client_without_extra_options() {
+        let (app, ctrl) = make_app();
+        let post = |body: Value| {
+            app.clone().oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/transfers/categories")
+                    .header(header::AUTHORIZATION, "Bearer qbit-admin-tok")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+        };
+        for (mode, expected) in [
+            ("create", QbitCategoryWriteMode::Create),
+            ("edit", QbitCategoryWriteMode::Edit),
+        ] {
+            let reply = post(json!({"instance_id":"second", "name":"TV", "write_mode":mode}))
+                .await
+                .unwrap();
+            assert_eq!(reply.status(), StatusCode::OK);
+            let (id, name, options) = ctrl.last_category_opts.lock().await.take().unwrap();
+            assert_eq!(id.as_deref(), Some("second"));
+            assert_eq!(name, "TV");
+            assert_eq!(options.write_mode, expected);
+        }
+        let mut guarded = json!({
+            "instance_id":"second", "name":"tv", "write_mode":"edit", "save_path":"/dl/new",
+            "expected_current":{"name":"tv", "save_path":"/dl/tv"}
+        });
+        assert_eq!(
+            post(guarded.clone()).await.unwrap().status(),
+            StatusCode::OK
+        );
+        let (_, _, options) = ctrl.last_category_opts.lock().await.take().unwrap();
+        assert_eq!(options.expected_current.unwrap().save_path, "/dl/tv");
+        guarded["expected_current"]["save_path"] = json!("/dl/old");
+        assert_eq!(
+            post(guarded.clone()).await.unwrap().status(),
+            StatusCode::CONFLICT
+        );
+        guarded["write_mode"] = json!("create");
+        assert_eq!(
+            post(guarded).await.unwrap().status(),
+            StatusCode::BAD_REQUEST
+        );
+        let invalid = post(json!({"name":"TV", "write_mode":"unknown"}))
+            .await
+            .unwrap();
+        assert!(invalid.status().is_client_error());
+        assert!(ctrl.last_category_opts.lock().await.is_none());
     }
 
     #[tokio::test]
@@ -4136,6 +4230,7 @@ mod tests {
             assert_eq!(cat_ok.status(), StatusCode::OK, "uri={uri}");
             let (_, cname, copts) = ctrl.last_category_opts.lock().await.clone().unwrap();
             assert_eq!(cname, "tv/4k");
+            assert_eq!(copts.write_mode, QbitCategoryWriteMode::Upsert);
             assert_eq!(copts.ratio_limit, Some(2.0));
             assert_eq!(copts.seeding_time_limit, Some(4320));
             assert_eq!(copts.inactive_seeding_time_limit, Some(1440));

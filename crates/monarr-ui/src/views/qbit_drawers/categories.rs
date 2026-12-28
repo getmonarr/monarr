@@ -12,6 +12,7 @@ struct Labels {
     data: RwSignal<Option<Result<Vec<Value>, String>>>,
     query: RwSignal<String>,
     draft: RwSignal<Option<Value>>,
+    conflict: RwSignal<Option<String>>,
     tags: RwSignal<String>,
     armed: RwSignal<Option<String>>,
     busy: RwSignal<bool>,
@@ -33,6 +34,7 @@ impl Labels {
         let ticket = self.epoch.get_untracked().wrapping_add(1);
         self.epoch.set(ticket);
         self.armed.set(None);
+        self.conflict.set(None);
         self.query.set(String::new());
         self.data.set(None);
         if id.is_empty() {
@@ -69,19 +71,32 @@ impl Labels {
             return;
         }
         let ticket = self.epoch.get_untracked();
-        spawn_req_cb(
-            self.app,
+        let adding_tags = method == "POST" && self.tab.with_untracked(|tab| tab == "tags");
+        self.busy.set(true);
+        self.conflict.set(None);
+        spawn_req_res(
             method,
             endpoint,
             body,
-            Some(self.busy),
-            "Could not update qBittorrent",
-            Box::new(move |_| {
+            Box::new(move |result| {
+                let _ = self.busy.try_set(false);
+                let current = self.epoch.try_get_untracked() == Some(ticket);
+                if let Err(e) = result {
+                    if current && e.status == 409 && self.draft.get_untracked().is_some() {
+                        self.conflict.set(Some(e.message));
+                    } else {
+                        self.app
+                            .toast("danger", format!("Could not update qBittorrent. {e}"));
+                    }
+                    return;
+                }
                 self.app.toast("ok", message);
                 self.app.trigger_refresh();
-                if self.epoch.try_get_untracked() == Some(ticket) {
+                if current {
                     self.draft.set(None);
-                    self.tags.set(String::new());
+                    if adding_tags {
+                        self.tags.set(String::new());
+                    }
                     self.reload(&self.client.get_untracked(), &self.tab.get_untracked());
                 }
             }),
@@ -101,20 +116,25 @@ impl Labels {
                 );
             }
             let mut buttons = vec![];
-            for client in clients {
-                let id = s_field(&client, &["instance_id"]).to_owned();
+            for client in &clients {
+                let id = s_field(client, &["instance_id"]).to_owned();
                 if id.is_empty() {
                     continue;
                 }
-                let mut name = s_field(&client, &["display_name"]).to_owned();
+                let mut name = s_field(client, &["display_name"]).to_owned();
                 if name.is_empty() {
                     name = id.clone();
+                } else if clients.iter().any(|other| {
+                    s_field(other, &["instance_id"]) != id
+                        && s_field(other, &["display_name"]).eq_ignore_ascii_case(&name)
+                }) {
+                    name = format!("{name} ({id})");
                 }
                 let selected = id.clone();
                 buttons.push(view! {
                     <button type="button" class="chip sensitive-text"
                         class:active={let cur = selected.clone(); move || self.client.get() == cur}
-                        aria-pressed=move || self.client.get() == selected
+                        aria-pressed=move || (self.client.get() == selected).to_string()
                         disabled=move || self.busy.get()
                         on:click=move |_| {
                            if self.client.get_untracked() == id {
@@ -152,6 +172,7 @@ pub fn render_qbit_cats_drawer(app: AppState) -> AnyView {
                 data: RwSignal::new(None),
                 query: d::sig_str(""),
                 draft: d::sig_opt_val(),
+                conflict: d::sig_opt_str(),
                 tags: d::sig_str(""),
                 armed: d::sig_opt_str(),
                 busy: d::sig_bool(false),
@@ -471,13 +492,53 @@ fn optional_limits(body: &mut Value, values: [&str; 3]) -> Result<(), &'static s
     Ok(())
 }
 
+fn relative_folder(value: &str) -> bool {
+    let path = value.trim();
+    !path.is_empty()
+        && !path.starts_with('/')
+        && !path.starts_with(r"\\")
+        && !matches!(path.as_bytes(), [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic())
+}
+
+fn category_payload(
+    client: &str,
+    name: &str,
+    original: &Value,
+    save: &str,
+    download: &str,
+) -> Result<Value, &'static str> {
+    let edit = !original.is_null();
+    let old_download = s_field(original, &["download_path"]);
+    if relative_folder(save) && save != s_field(original, &["save_path"]) {
+        return Err("Enter a full path for finished downloads or leave it blank.");
+    }
+    if relative_folder(download) && download != old_download {
+        return Err("Enter a full path for downloads in progress or leave it blank.");
+    }
+    let mut body = json!({
+        "instance_id": client,
+        "name": name,
+        "write_mode": if edit { "edit" } else { "create" },
+        "save_path": save,
+    });
+    if edit {
+        body["expected_current"] = original.clone();
+    }
+    if !download.trim().is_empty() {
+        body["download_path"] = json!(download);
+    } else if !old_download.is_empty() {
+        body["download_path_enabled"] = json!(false);
+    }
+    Ok(body)
+}
+
 #[inline(never)]
 fn category_form(ui: Labels, category: &Value) -> AnyView {
     let edit = !category.is_null();
     let name = d::sig_str(label_name(category));
-    let save = d::sig_str(s_field(category, &["save_path"]));
+    let initial_save = s_field(category, &["save_path"]);
+    let save = d::sig_str(initial_save);
     let initial_path = s_field(category, &["download_path"]);
-    let had_path = !initial_path.is_empty();
     let download = d::sig_str(initial_path);
     let mut fields = vec![];
     if edit {
@@ -529,7 +590,11 @@ fn category_form(ui: Labels, category: &Value) -> AnyView {
     ));
     fields.push(d::div_s(
         "field-hint",
-        "Use folders on the selected client. Leave a folder blank to use its default.",
+        if relative_folder(initial_save) || relative_folder(initial_path) {
+            "Relative folders stay relative to this client. Use a full path to change folders."
+        } else {
+            "Use full paths on the selected client. Leave a folder blank for the client default."
+        },
     ));
     let supports_limits = ui.app.qbit_instances.with_untracked(|rows| {
         rows.iter()
@@ -551,7 +616,7 @@ fn category_form(ui: Labels, category: &Value) -> AnyView {
     let held = s_field(category, &["share_limit_action"]);
     let danger = removal_label(held);
     let action = d::sig_str(if danger.is_some() { "" } else { held });
-    let action_opts = category_action_opts(held);
+    let action_opts = category_action_opts(held, edit);
     let mode = d::sig_str(s_field(category, &["share_limits_mode"]));
     if let Some(label) = danger {
         fields.push(d::div_t("banner warn",format!("At the limit, qBittorrent will use “{label}”. Saving keeps that action unless you replace it.")));
@@ -581,7 +646,11 @@ fn category_form(ui: Labels, category: &Value) -> AnyView {
         controls.push(d::field_select(
             "When limits apply",
             mode,
-            SHARE_LIMITS_MODE_OPTS,
+            if edit {
+                SHARE_LIMITS_MODE_OPTS
+            } else {
+                NEW_CATEGORY_MODE_OPTS
+            },
         ));
         controls.push(d::labelled_control(
             "At the limit",
@@ -600,30 +669,34 @@ fn category_form(ui: Labels, category: &Value) -> AnyView {
     }
     let error = d::sig_str("");
     fields.push(d::dyn_v(move || {
-        let e = error.get();
+        let e = ui.conflict.get().unwrap_or_else(|| error.get());
         if e.is_empty() {
             d::empty()
         } else {
             d::div_t("banner warn", e)
         }
     }));
+    let original = category.clone();
     fields.push(d::el2("flex wrap g-8",
         d::btn_dis_fn("btn sm primary",if edit {"Save changes"}else{"Create category"},
-        Box::new(move || ui.locked() || name.with(|s|s.trim().is_empty())), "",
+        Box::new(move || ui.locked() || (edit && ui.conflict.get().is_some()) || name.with(|s|s.trim().is_empty())), "",
         Box::new(move || {
             let nm=name.get_untracked().trim().to_owned();
             if nm.is_empty() {return;}
+            ui.conflict.set(None);
             if !edit && ui.data.with_untracked(|v|matches!(v,Some(Ok(rows)) if rows.iter().any(|row|label_name(row).eq_ignore_ascii_case(&nm)))){
                 error.set("This category already exists. Cancel and choose Edit to change it.".into());
                 return;
             }
-            let mut body=json!({"name":nm,"instance_id":ui.client.get_untracked(),"save_path":save.get_untracked().trim()});
-            let tmp=download.get_untracked().trim().to_owned();
-            if !tmp.is_empty() {
-                body["download_path"]=json!(tmp);
-            }else if had_path {
-                body["download_path_enabled"]=json!(false);
-            }
+            let mut body = match category_payload(
+                &ui.client.get_untracked(), &nm, &original, &save.get_untracked(), &download.get_untracked(),
+            ) {
+                Ok(body) => body,
+                Err(reason) => {
+                    error.set(reason.to_owned());
+                    return;
+                }
+            };
             if supports_limits {
                 let raw=limits.map(|v|v.get_untracked());
                 if let Err(reason)=optional_limits(&mut body,[&raw[0],&raw[1],&raw[2]]){
@@ -636,13 +709,43 @@ fn category_form(ui: Labels, category: &Value) -> AnyView {
             error.set(String::new());
             ui.submit("POST","/api/v1/transfers/categories".into(),Some(body),"Category saved");
         })),
-        d::btn("btn sm","Cancel",move ||ui.draft.set(None))));
+        d::dyn_v(move || {
+            if ui.conflict.get().is_some() {
+                d::btn("btn sm", "Discard draft and refresh", move || {
+                    ui.draft.set(None);
+                    ui.reload(&ui.client.get_untracked(), &ui.tab.get_untracked());
+                })
+            } else {
+                d::btn("btn sm","Cancel",move ||ui.draft.set(None))
+            }
+        })));
     d::el("subbox stack g-10", fields)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn category_intent_keeps_existing_relative_folders_only() {
+        let original = json!({"name":"TV", "save_path":"tv/4k", "download_path":"incomplete/tv", "ratio_limit":1.5});
+        let edit = category_payload("second", "TV", &original, "tv/4k", "incomplete/tv").unwrap();
+        assert_eq!(edit["instance_id"].as_str(), Some("second"));
+        assert_eq!(edit["write_mode"].as_str(), Some("edit"));
+        assert_eq!(edit["expected_current"]["name"].as_str(), Some("TV"));
+        assert_eq!(edit["expected_current"]["ratio_limit"].as_f64(), Some(1.5));
+        assert_eq!(edit["save_path"].as_str(), Some("tv/4k"));
+        assert_eq!(edit["download_path"].as_str(), Some("incomplete/tv"));
+        assert!(category_payload("second", "TV", &original, "movies", "").is_err());
+        assert!(category_payload("second", "TV", &original, "tv/4k", "new").is_err());
+        assert!(category_payload("second", "TV", &Value::Null, "tv/4k", "").is_err());
+        let cleared = category_payload("second", "TV", &original, "", "").unwrap();
+        assert_eq!(cleared["download_path_enabled"].as_bool(), Some(false));
+        let create = category_payload("second", "TV", &Value::Null, "/data/TV", "").unwrap();
+        assert_eq!(create["write_mode"].as_str(), Some("create"));
+        assert!(create.get("expected_current").is_none());
+        assert!(create.get("download_path_enabled").is_none());
+    }
 
     #[test]
     fn reject_bad_limits_instead_of_saving_a_partial_category() {

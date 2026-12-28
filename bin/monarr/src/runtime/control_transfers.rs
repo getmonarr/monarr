@@ -2392,6 +2392,38 @@ impl MonarrRuntime {
         serde_json::to_value(report).map_err(|e| MonarrError::Internal(e.to_string()))
     }
 
+    // Relative paths already on a remote client are relative to *its* preferences.
+    // Editing limits must not rewrite such a path as Monarr’s first local root.
+    #[cfg(feature = "bt-external")]
+    fn existing_category_folder(
+        requested: &str,
+        existing: Option<&str>,
+        client_base: Option<&str>,
+    ) -> Result<std::path::PathBuf> {
+        use std::path::{Component, Path};
+        let path = Path::new(requested);
+        if existing != Some(requested)
+            || requested.trim().is_empty()
+            || !path
+                .components()
+                .all(|part| matches!(part, Component::Normal(_)))
+        {
+            return Err(MonarrError::Policy(
+                "The category folder changed. Refresh the list or choose a full folder path."
+                    .into(),
+            ));
+        }
+        let base = client_base
+            .map(Path::new)
+            .filter(|base| base.is_absolute())
+            .ok_or_else(|| {
+                MonarrError::Policy(
+                    "Could not check this relative folder. Use a full folder path instead.".into(),
+                )
+            })?;
+        Ok(base.join(path))
+    }
+
     #[cfg(feature = "bt-external")]
     pub(super) async fn cp_bt_upsert_category_with_options(
         &self,
@@ -2401,13 +2433,26 @@ impl MonarrRuntime {
     ) -> Result<Value> {
         self.gate(ModuleId::BtExternal)?;
         self.ensure_mutations_allowed("bt_upsert_category").await?;
-        if !opts.save_path.trim().is_empty() {
+        use monarr_core::QbitCategoryWriteMode;
+        let relative = |s: &str| {
+            opts.write_mode != QbitCategoryWriteMode::Upsert
+                && !s.trim().is_empty()
+                && std::path::Path::new(s).is_relative()
+        };
+        let keep_save = relative(&opts.save_path);
+        let keep_download = opts.download_path.as_deref().is_some_and(relative);
+        if (keep_save || keep_download) && opts.write_mode != QbitCategoryWriteMode::Edit {
+            return Err(MonarrError::Policy(
+                "Use a full folder path for a new category.".into(),
+            ));
+        }
+        if !keep_save && !opts.save_path.trim().is_empty() {
             let _ = self
                 .validate_and_map_client_download_path(instance_id, &opts.save_path)
                 .await?;
         }
         if let Some(ref dp) = opts.download_path {
-            if !dp.trim().is_empty() {
+            if !keep_download && !dp.trim().is_empty() {
                 let _ = self
                     .validate_and_map_client_download_path(instance_id, dp)
                     .await?;
@@ -2416,14 +2461,52 @@ impl MonarrRuntime {
         let qb = self.transfers.qbit_backend(instance_id).await?;
         self.ensure_qbit_backend_writable(&qb, "bt_upsert_category")
             .await?;
-        if !opts.save_path.trim().is_empty() {
+        // Serialize the read/check/write sequence with other Monarr category and folder edits.
+        let cfg = self.find_qbit_config(qb.instance_id()).await?;
+        let _serial = self.qbit_preference_writer(&cfg).await;
+        if keep_save || keep_download {
+            // The client compares this snapshot with live settings immediately before writing.
+            let current = match &opts.expected_current {
+                Some(original) => original.clone(),
+                None => qb
+                    .list_categories_fresh()
+                    .await?
+                    .into_iter()
+                    .find(|c| c.name == name)
+                    .ok_or_else(|| {
+                        MonarrError::Policy(monarr_core::QbitCategoryOptions::EDIT_CONFLICT.into())
+                    })?,
+            };
+            let prefs = qb.get_safe_preferences().await?;
+            for (keep, raw, previous, root) in [
+                (
+                    keep_save,
+                    opts.save_path.as_str(),
+                    Some(current.save_path.as_str()),
+                    prefs.save_path.as_deref(),
+                ),
+                (
+                    keep_download,
+                    opts.download_path.as_deref().unwrap_or_default(),
+                    current.download_path.as_deref(),
+                    prefs.temp_path.as_deref(),
+                ),
+            ] {
+                if keep {
+                    let full = Self::existing_category_folder(raw, previous, root)?;
+                    self.validate_and_map_qbit_download_path(&qb, &full.to_string_lossy())
+                        .await?;
+                }
+            }
+        }
+        if !keep_save && !opts.save_path.trim().is_empty() {
             let mapped = self
                 .validate_and_map_qbit_download_path(&qb, &opts.save_path)
                 .await?;
             opts.save_path = mapped.display().to_string();
         }
         if let Some(ref dp) = opts.download_path {
-            if !dp.trim().is_empty() {
+            if !keep_download && !dp.trim().is_empty() {
                 let mapped_dp = self.validate_and_map_qbit_download_path(&qb, dp).await?;
                 opts.download_path = Some(mapped_dp.display().to_string());
             }
@@ -6521,6 +6604,24 @@ impl MonarrRuntime {
 #[cfg(all(test, feature = "bt-external", feature = "media-library"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn category_folder_is_relative_to_the_client_and_must_still_match() {
+        let root = std::env::temp_dir().join("client-default");
+        let base = root.to_str();
+        assert_eq!(
+            MonarrRuntime::existing_category_folder("TV/Drama", Some("TV/Drama"), base).unwrap(),
+            root.join("TV/Drama")
+        );
+        for (path, old) in [
+            ("TV", Some("Movies")),
+            ("TV", None),
+            ("../TV", Some("../TV")),
+        ] {
+            assert!(MonarrRuntime::existing_category_folder(path, old, base).is_err());
+        }
+        assert!(MonarrRuntime::existing_category_folder("TV", Some("TV"), None).is_err());
+    }
 
     struct TempDirGuard(std::path::PathBuf);
     impl TempDirGuard {

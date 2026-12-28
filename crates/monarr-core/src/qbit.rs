@@ -491,10 +491,24 @@ pub struct QbitCategory {
     pub share_limit_action: Option<String>,
 }
 
+/// Only legacy upserts may switch from creating a category to editing it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QbitCategoryWriteMode {
+    #[default]
+    Upsert,
+    Create,
+    Edit,
+}
+
 /// Options for creating or updating a qBittorrent category, including `v5.3.1` (`2.16.2`) per-category share limits.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct QbitCategoryOptions {
+    pub write_mode: QbitCategoryWriteMode,
+    /// The category as shown when editing started. Never sent to qBittorrent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected_current: Option<QbitCategory>,
     pub save_path: String,
     pub download_path: Option<String>,
     pub download_path_enabled: Option<bool>,
@@ -503,6 +517,11 @@ pub struct QbitCategoryOptions {
     pub inactive_seeding_time_limit: Option<i64>,
     pub share_limits_mode: Option<String>,
     pub share_limit_action: Option<String>,
+}
+
+impl QbitCategoryOptions {
+    pub const EDIT_CONFLICT: &'static str =
+        "This category changed or was removed. Refresh the list and review it again.";
 }
 
 /// Atomic 4-key speed limits payload for `transfer/getSpeedLimits` & `transfer/setSpeedLimits` (`WebAPI >= 2.16.0`).

@@ -76,6 +76,9 @@ impl Draft {
             }
             return client_write_block(self.app, &self.client.get());
         }
+        if self.btn.get() && !self.private.get() {
+            return Some("The BTN preset needs a private torrent. Select Private torrent or turn off the preset in advanced options.");
+        }
         if !self.app.auth.get().is_admin
             || self
                 .app
@@ -306,10 +309,10 @@ fn review(f: Draft, checked: &Value) -> AnyView {
     if f.remote {
         let id = f.client.get_untracked();
         let name = f.app.qbit_instances.with_untracked(|rows| {
-            rows.iter()
-                .find(|row| s_field(row, &["instance_id"]) == id)
-                .map(|row| s_field(row, &["display_name"]).to_string())
-                .filter(|name| !name.is_empty())
+            id_name_opts(rows, "", "instance_id", "display_name", true)
+                .into_iter()
+                .find(|(key, _)| key == &id)
+                .map(|(_, label)| label)
                 .unwrap_or(id)
         });
         lines.push(("qBittorrent client", name, "kv-val sensitive-text"));
@@ -338,7 +341,9 @@ fn review(f: Draft, checked: &Value) -> AnyView {
     lines.push(("Trackers", count.to_string(), "kv-val"));
     lines.push((
         "Peer discovery",
-        if f.private.get_untracked() {
+        if f.private.get_untracked() && count == 0 {
+            "Private, no tracker supplied"
+        } else if f.private.get_untracked() {
             "Trackers only"
         } else {
             "Public"
