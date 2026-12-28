@@ -31,8 +31,8 @@ services:
     security_opt:
       - no-new-privileges:true
     ports:
-      # Loopback-only host exposure by default (matches qBittorrent below); use a TLS reverse proxy
-      # or override MONARR_HOST_BIND=0.0.0.0 with MONARR_AUTH_TOKEN set for explicit LAN access.
+      # Keep the default local binding until you have verified sign-in. For LAN access,
+      # use a TLS reverse proxy or set MONARR_HOST_BIND to the intended interface.
       - "${MONARR_HOST_BIND:-127.0.0.1}:${MONARR_PORT:-8787}:${MONARR_CONTAINER_PORT:-8787}"
     environment:
       PUID: ${PUID:-1000}
@@ -42,7 +42,8 @@ services:
       MONARR_DATA_DIR: /config
       MONARR_CONFIG: /config/monarr.toml
       MONARR_BIND: ${MONARR_BIND:-0.0.0.0:8787}
-      # Leave unset to auto-generate a CSPRNG first-boot token at /config/bootstrap.token (0600).
+      # Only used when creating monarr.toml. Leave unset to generate /config/bootstrap.token (0600).
+      # To change an existing token, see "Keeping a replacement sign-in token" in docs/OPERATIONS.md.
       MONARR_AUTH_TOKEN: ${MONARR_AUTH_TOKEN:-}
       # HTTP /mcp stays disabled by default; set to "true" only when an agent requires remote HTTP MCP.
       MONARR_ENABLE_MCP_HTTP: ${MONARR_ENABLE_MCP_HTTP:-false}

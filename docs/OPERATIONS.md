@@ -7,11 +7,13 @@ This guide codifies production bootstrap, credential custody, health and metrics
 ## 1. Day-0 Bootstrap & Credential Custody
 
 ### First-Boot `bootstrap.token` & `SecretVault`
-Monarr fails closed on authentication boundaries:
+
+For the first sign-in choose **Admin token**. Keep the token private. After creating an admin account, check that you can sign in with **Password** or a linked **Plex** account in a separate private browser window before restarting.
 
 1. **Docker / Compose (`Dockerfile`, `docker-compose.yml`):**
    - On first start without `MONARR_AUTH_TOKEN`, `docker-entrypoint.sh` generates a 256-bit CSPRNG hex token at `/config/bootstrap.token` (`0600`) and writes `/config/monarr.toml` (`0600`) plus `/config/vault.key` (`0600`).
    - All pre-`setpriv` entrypoint operations reject symlinks inside `/config` (`[ -L "$path" ]`), enforce `chown -h` and `set -C` (`noclobber`), and use unpredictable `mktemp -d /tmp/monarr-bootstrap.XXXXXX` directories when `/config` is mounted read-only.
+   - With default Compose mounts the file is `./config/bootstrap.token` on the host. Docker only reads `MONARR_AUTH_TOKEN` when creating `monarr.toml`. Changing that environment variable leaves an existing configuration untouched.
 2. **Bare-Metal / `systemd` (`deploy/monarr.service`):**
    - Generate `/etc/monarr/monarr.toml` and anchor `./monarr-data` to an absolute `/var/lib/monarr` `data_dir` so CLI maintenance commands (`db backup`, `drain`) locate `/var/lib/monarr/monarr.db.cli.sock` regardless of the operator's shell `cwd`:
      ```bash
@@ -20,8 +22,14 @@ Monarr fails closed on authentication boundaries:
      sudo install -m 0640 -o root -g monarr /var/lib/monarr/monarr.toml /etc/monarr/monarr.toml
      sudo rm -f /var/lib/monarr/monarr.toml
      ```
-   - When `monarr serve` starts without `[web].auth_token`, zero configured user accounts, and `auth_bypass_local_lan = false`, it auto-generates `<data_dir>/bootstrap.token` (`0600`) and logs its path.
+   - With no accounts, configured sign-in token or access bypass, `monarr serve` creates `<data_dir>/bootstrap.token` (`0600`) and logs its path. New installations can resume setup with the same file if only requesters or admins without a usable sign-in exist. On the first restart with an admin who can sign in, Monarr retires that setup token. A leftover file alone cannot restore access to an existing account database.
    - Remote HTTP `/mcp` (`[web].enable_mcp_http = false`, `[mcp].enable_http = false`) and MCP write mutations (`[mcp].read_only = true`) default to **off / read-only** across both bare-metal and Docker.
+
+### Keeping a replacement sign-in token
+
+Changing the sign-in token in **Vault** takes effect immediately. Save the new value privately and update connected apps. If the button says **Replace until restart**, the startup configuration will take precedence again. To keep the replacement, save the actual token in Vault first. In the active `monarr.toml`, set `auth_token = "${secret:web.auth_token}"` inside the existing `[web]` section before restarting. The reference belongs in the configuration file. Use the actual token to sign in.
+
+If you administer an older installation with users and no working sign-in, set a fresh, private `web.auth_token` in the protected configuration and restart. Keep the database and vault key intact.
 
 ### Vault Master Key & Kubernetes `Secret` Volume Mounts
 - **Default local key (`<data_dir>/.vault.key`):** Created automatically with `O_NOFOLLOW` and strict `0600` ownership.
