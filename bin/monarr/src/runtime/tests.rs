@@ -2170,6 +2170,8 @@ async fn parity_fixes_bazarr_seerr_and_kometa_originals() {
     assert!(saved.to_string_lossy().ends_with(".en.sdh.srt"));
     assert_eq!(uploaded["hearing_impaired"], true);
     let original = std::fs::read(saved).unwrap();
+    let fingerprint = hex::encode(ring::digest::digest(&ring::digest::SHA256, &original).as_ref());
+    assert_eq!(uploaded["sha256"], fingerprint);
     let conflict = rt
         .subtitles_download(json!({
             "action": "manual_upload", "media_file_id": mf_id,
@@ -2197,6 +2199,7 @@ async fn parity_fixes_bazarr_seerr_and_kometa_originals() {
         .await
         .unwrap()
         .unwrap();
+    assert_eq!(track.sha256.as_deref(), Some(fingerprint.as_str()));
     track.provider = Some("opensubtitles".into());
     track.provider_sub_id = Some("sub-44".into());
     monarr_postprocess::providers::upsert_subtitle_track(&rt.db, &track)

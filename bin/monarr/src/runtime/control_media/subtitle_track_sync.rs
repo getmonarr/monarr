@@ -344,6 +344,26 @@ fn capture_sidecar_sha256(root: &Path, sidecar_path: &Path) -> Result<String> {
     Ok(hex::encode(ctx.finish().as_ref()))
 }
 
+// Check the contents Monarr last wrote before capturing the revision for the worker.
+// Older tracks lack a stored digest and still receive the worker's revision checks.
+fn reviewed_sidecar_sha256(
+    root: &Path,
+    path: &Path,
+    track: &monarr_postprocess::SubtitleTrackRow,
+) -> Result<String> {
+    let current = capture_sidecar_sha256(root, path)?;
+    if track
+        .sha256
+        .as_deref()
+        .is_some_and(|stored| stored != current)
+    {
+        return Err(MonarrError::Policy(
+            "conflict: This subtitle differs from the version Monarr saved. The file was kept. Manage the edited file on disk or restore the original to use these controls.".into(),
+        ));
+    }
+    Ok(current)
+}
+
 fn deterministic_track_sync_job_id(
     track_id: &str,
     track_updated_at: &str,
@@ -552,7 +572,8 @@ impl MonarrRuntime {
         let media_sha256 = Database::capture_media_revision(&media_file)
             .await?
             .sha256();
-        let expected_track_sha256 = capture_sidecar_sha256(&item.root_path, &sidecar_path)?;
+        let expected_track_sha256 =
+            reviewed_sidecar_sha256(&item.root_path, &sidecar_path, &track)?;
         let expected_track_updated_at = track.updated_at.to_rfc3339();
         let job_id = deterministic_track_sync_job_id(
             &track.id,
@@ -842,7 +863,7 @@ impl MonarrRuntime {
                         "subtitle sidecar",
                     )?;
                     ensure_regular_non_symlink_file(&sidecar_path, "subtitle sidecar")?;
-                    let sha = capture_sidecar_sha256(&item.root_path, &sidecar_path)?;
+                    let sha = reviewed_sidecar_sha256(&item.root_path, &sidecar_path, &track)?;
                     let rev = local_file_revision(&sidecar_path);
                     (Some(sha), rev)
                 }
@@ -1290,7 +1311,8 @@ mod tests {
         };
         rt.db.insert_media_file(&mf).await.unwrap();
         let mut track = sample_track(&item.id, &mf.id, &sub);
-        track.sha256 = Some("0".repeat(64));
+        // A legacy track lacks a stored hash. Bind each queued job to the current bytes.
+        assert!(track.sha256.is_none());
         monarr_postprocess::providers::upsert_subtitle_track(&rt.db, &track)
             .await
             .unwrap();
@@ -1312,6 +1334,22 @@ mod tests {
             hex::encode(ring::digest::digest(&ring::digest::SHA256, edited_bytes).as_ref());
         assert_eq!(job2["detail_json"]["expected_track_sha256"], expected_sha2);
         assert_ne!(job2["id"], job1["id"]);
+
+        // A known version must never be silently replaced by the file just found on disk.
+        track.provider = Some("manual_upload".into());
+        track.sha256 = Some(expected_sha1);
+        monarr_postprocess::providers::upsert_subtitle_track(&rt.db, &track)
+            .await
+            .unwrap();
+        let request = json!({ "track_id": track.id, "respect_manual_lock": false });
+        for result in [
+            rt.cp_subtitles_sync(request.clone()).await,
+            rt.cp_subtitles_delete_track(&request).await,
+        ] {
+            assert!(matches!(result, Err(MonarrError::Policy(msg))
+                if msg.starts_with("conflict: This subtitle differs") && !msg.contains(&track.path)));
+        }
+        assert_eq!(std::fs::read(&sub).unwrap(), edited_bytes);
 
         rt.shutdown(std::time::Duration::from_secs(2)).await;
     }

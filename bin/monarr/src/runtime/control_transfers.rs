@@ -6211,7 +6211,9 @@ impl MonarrRuntime {
             sync_offset_ms: None,
             sync_error: None,
             size_bytes: content.len() as i64,
-            sha256: None,
+            sha256: Some(hex::encode(
+                ring::digest::digest(&ring::digest::SHA256, content.as_bytes()).as_ref(),
+            )),
             created_at: now,
             updated_at: now,
         };
