@@ -10,6 +10,41 @@ use crate::json_lite::{json, Value};
 use leptos::prelude::*;
 use std::collections::BTreeSet;
 
+// The guide has already applied any channel time offset. Generated time blocks
+// have no stored programme ID, but still represent a specific time interval.
+fn programme_request(channel: &str, programme: &Value, now: i64) -> Option<Value> {
+    let start = i_field(programme, &["start_utc"]);
+    let stop = i_field(programme, &["stop_utc"]);
+    if channel.is_empty() || stop <= now || stop <= start {
+        return None;
+    }
+    let id = i_field(programme, &["id"]);
+    Some(json!({
+        "channel_id": channel,
+        "title": s_field(programme, &["title"]),
+        "start_utc": start,
+        "stop_utc": stop,
+        "programme_id": (id > 0).then_some(id),
+    }))
+}
+
+#[cfg(test)]
+#[test]
+fn guide_recording_uses_shown_times_even_without_a_stored_programme() {
+    for id in [0_i64, 42] {
+        let p = json!({"id": id, "title": "News", "start_utc": 3600, "stop_utc": 7200});
+        let body = programme_request("ch1", &p, 100).unwrap();
+        assert_eq!(
+            body.get("programme_id").and_then(Value::as_i64),
+            (id > 0).then_some(id)
+        );
+        assert_eq!(i_field(&body, &["start_utc"]), 3600);
+        assert_eq!(i_field(&body, &["stop_utc"]), 7200);
+        assert!(body.get("record_now").is_none());
+        assert!(programme_request("ch1", &p, 7200).is_none());
+    }
+}
+
 #[inline(never)]
 pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
     let app = ctx.app;
@@ -30,6 +65,8 @@ pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
     let selected_prog = crate::components::dom::sig_opt_val();
     let prog_ch_id = dom::sig_str("");
     let prog_ch_name = dom::sig_str("");
+    let is_playout = dom::sig_bool(false);
+    let recording = dom::sig_bool(false);
 
     // Channel EPG Editor state (contextual sheet)
     let edit_ch_id = dom::sig_str("");
@@ -41,6 +78,7 @@ pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
     let edit_dummy_mins = dom::sig_str("240");
     let epg_pick_q = dom::sig_str("");
     let epg_pick_results = dom::sig_vals();
+    let epg_pick_note = dom::sig_str("");
     let epg_pick_available = dom::sig_bool(true);
     let epg_pick_gen = crate::components::dom::sig_u64(0);
 
@@ -74,6 +112,7 @@ pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
         );
     }));
 
+    let mut shown_query = String::new();
     k::effect(Box::new(move || {
         let _tick = app.refresh_tick.get();
         let s = start_utc.get();
@@ -90,6 +129,13 @@ pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
         );
         if !gid.is_empty() {
             url.push_str(&crate::api::fmt_pre("&group_id=", &url_encode(&gid)));
+        }
+        if url != shown_query {
+            shown_query.clone_from(&url);
+            loading.set(true);
+            guide_rows.set(Vec::new());
+            selected_prog.set(None);
+            edit_ch_id.set(String::new());
         }
         let my_gen = guide_gen.get_untracked().wrapping_add(1);
         guide_gen.set(my_gen);
@@ -122,16 +168,18 @@ pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
     k::effect(Box::new(move || {
         let cid = edit_ch_id.get();
         let q = epg_pick_q.get();
+        let my_gen = epg_pick_gen.get_untracked().wrapping_add(1);
+        epg_pick_gen.set(my_gen);
+        epg_pick_results.set(Vec::new());
+        epg_pick_note.set(String::new());
         if cid.is_empty() || !epg_pick_available.get_untracked() {
             return;
         }
         let trimmed = q.trim();
-        if trimmed.len() < 2 {
-            epg_pick_results.set(Vec::new());
+        if trimmed.chars().count() < 2 {
             return;
         }
-        let my_gen = epg_pick_gen.get_untracked().wrapping_add(1);
-        epg_pick_gen.set(my_gen);
+        epg_pick_note.set("Looking for listings…".into());
         kit::fetch_json_gen(
             epg_pick_gen,
             my_gen,
@@ -141,50 +189,25 @@ pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
                 "&limit=30",
             ),
             Box::new(move |v| {
-                let _ =
-                    epg_pick_results.try_set(arr_field(&v, &["epg_channels", "items"]).to_vec());
+                let results = arr_field(&v, &["epg_channels", "items"]);
+                let _ = epg_pick_note.try_set(if results.is_empty() {
+                    "No listings found. Try another name or enter the guide ID.".into()
+                } else {
+                    String::new()
+                });
+                let _ = epg_pick_results.try_set(results.to_vec());
             }),
             Box::new(move |st, _| {
                 if st == 404 {
                     let _ = epg_pick_available.try_set(false);
                 }
+                let _ = epg_pick_note.try_set("Could not load listings. Try again.".into());
                 let _ = epg_pick_results.try_set(Vec::new());
             }),
         );
     }));
 
-    // Clear selected programme/channel if toggling Incognito over adult content.
-    k::effect(Box::new(move || {
-        if app.incognito.get() {
-            let adult_ids = kit::adult_group_ids(&groups.get());
-            let sel_cid = edit_ch_id.get_untracked();
-            if !sel_cid.is_empty() {
-                let is_adult = guide_rows.with_untracked(|rows| {
-                    rows.iter().any(|r| {
-                        let ch = r.get("channel").unwrap_or(r);
-                        s_field(ch, &["id", "channel_id"]) == sel_cid
-                            && kit::is_channel_adult(ch, &adult_ids)
-                    })
-                });
-                if is_adult {
-                    edit_ch_id.set(String::new());
-                }
-            }
-            let p_cid = prog_ch_id.get_untracked();
-            if !p_cid.is_empty() {
-                let is_adult = guide_rows.with_untracked(|rows| {
-                    rows.iter().any(|r| {
-                        let ch = r.get("channel").unwrap_or(r);
-                        s_field(ch, &["id", "channel_id"]) == p_cid
-                            && kit::is_channel_adult(ch, &adult_ids)
-                    })
-                });
-                if is_adult {
-                    selected_prog.set(None);
-                }
-            }
-        }
-    }));
+    // Restrict both the guide and its detail sheet to the channels in view.
 
     let filtered_rows = Memo::new(move |_| {
         let incog = app.incognito.get();
@@ -214,6 +237,29 @@ pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
             })
             .collect::<Vec<Value>>()
     });
+
+    k::effect(Box::new(move || {
+        filtered_rows.with(|rows| {
+            let editor = edit_ch_id.get_untracked();
+            let channel = prog_ch_id.get_untracked();
+            let selected = selected_prog.get_untracked();
+            let matches = |row: &Value, id: &str| {
+                s_field(row.get("channel").unwrap_or(row), &["id", "channel_id"]) == id
+                    && (i_field(row, &["playout_revision"]) > 0) == is_playout.get_untracked()
+            };
+            if !editor.is_empty() && !rows.iter().any(|row| matches(row, &editor)) {
+                edit_ch_id.set(String::new());
+            }
+            if let Some(p) = selected {
+                if !rows.iter().any(|row| {
+                    matches(row, &channel)
+                        && arr_field(row, &["programmes", "programs", "items"]).contains(&p)
+                }) {
+                    selected_prog.set(None);
+                }
+            }
+        });
+    }));
 
     let headline = k::dyn_v(Box::new(move || {
         let s = start_utc.get();
@@ -254,6 +300,8 @@ pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
             return;
         }
         show_automatch.set(true);
+        automatch_val.set(Value::Null);
+        approved_ids.set(BTreeSet::new());
         automatch_busy.set(true);
         kit::run_api(
             app,
@@ -405,7 +453,6 @@ pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
             let sub = s_field(&p, &["subtitle"]).to_string();
             let cat = s_field(&p, &["category"]).to_string();
             let desc = s_field(&p, &["description"]).to_string();
-            let pid = i_field(&p, &["id"]);
             let pstart = i_field(&p, &["start_utc"]);
             let pstop = i_field(&p, &["stop_utc"]);
             let now_s = ctx.clock_secs.get();
@@ -456,7 +503,7 @@ pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
                     "flex wrap g-6",
                     k::btn(
                         "btn sm",
-                        "Play live",
+                        "Play channel live",
                         Box::new(move || {
                             if !ch_id_w.is_empty() {
                                 ctx.watch_target.set(Some(json!({
@@ -467,33 +514,34 @@ pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
                             }
                         }),
                     ),
-                    k::btn(
-                        "btn sm primary",
-                        "Record Show",
-                        Box::new(move || {
-                            if ch_id_r.is_empty() {
-                                return;
-                            }
-                            kit::run_api(
-                                app,
-                                "POST",
-                                "/api/v1/livetv/dvr/recordings".into(),
-                                if pid > 0 {
-                                    json!({ "channel_id": ch_id_r, "programme_id": pid })
-                                } else {
-                                    json!({ "channel_id": ch_id_r, "record_now": true })
-                                },
-                                "Recording scheduled",
-                                "Could not schedule recording",
-                                true,
-                                None,
-                                None,
-                            );
-                        }),
-                    ),
+                    if is_playout.get() {
+                        // Projected library slots use synthetic IDs unrelated to the EPG database.
+                        dom::span_s("field-hint", "Library channel · playback only")
+                    } else if pstop <= now_s {
+                        dom::empty()
+                    } else {
+                        dom::btn_busy(
+                            "btn sm primary",
+                            if pstart > now_s {
+                                "Schedule recording"
+                            } else {
+                                "Record remaining time"
+                            },
+                            recording,
+                            move || {
+                                let Some(body) =
+                                    programme_request(&ch_id_r, &p, kit::now_epoch_secs())
+                                else {
+                                    app.toast("warn", "This show has already ended.");
+                                    return;
+                                };
+                                super::dvr::schedule(ctx, body, recording, None);
+                            },
+                        )
+                    },
                     k::btn(
                         "btn sm ghost",
-                        "Channel EPG",
+                        "Channel guide settings",
                         Box::new(move || {
                             let rows = guide_rows.get_untracked();
                             if let Some(row) = rows.iter().find(|r| {
@@ -512,7 +560,7 @@ pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
                                 );
                                 edit_timeshift.set(i_field(ch, &["timeshift_mins"]).to_string());
                                 edit_dummy_mins.set(
-                                    i_field(ch, &["dummy_epg_block_mins"]).max(60).to_string(),
+                                    i_field(ch, &["dummy_epg_block_mins"]).max(15).to_string(),
                                 );
                                 epg_pick_q.set(String::new());
                                 epg_pick_results.set(Vec::new());
@@ -553,12 +601,12 @@ pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
                     "stack g-6",
                     kit::field(
                         "Search guide listings",
-                        kit::text_inp("input-sm", "Type channel name or XMLTV ID…", epg_pick_q),
+                        kit::text_inp("input-sm", "Enter at least two characters…", epg_pick_q),
                     ),
                     k::dyn_v(Box::new(move || {
                         let res = epg_pick_results.get();
                         if res.is_empty() {
-                            return dom::empty();
+                            return dom::span_t("field-hint", epg_pick_note.get());
                         }
                         let opts: Vec<AnyView> = res
                             .into_iter()
@@ -620,23 +668,18 @@ pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
                                 })));
                             }),
                         ),
-                        k::btn(
-                            "btn sm",
-                            "Record 1h",
-                            Box::new(move || {
-                                kit::run_api(
-                                    app,
-                                    "POST",
-                                    "/api/v1/livetv/dvr/recordings".into(),
+                        if is_playout.get() {
+                            dom::span_s("field-hint", "Library channel · playback only")
+                        } else {
+                            dom::btn_busy("btn sm", "Record 1 hour now", recording, move || {
+                                super::dvr::schedule(
+                                    ctx,
                                     json!({ "channel_id": cid_r, "record_now": true, "duration_mins": 60 }),
-                                    "Recording started",
-                                    "Record failed",
-                                    true,
-                                    None,
+                                    recording,
                                     None,
                                 );
-                            }),
-                        ),
+                            })
+                        },
                         k::btn(
                             "btn sm ghost",
                             "Close",
@@ -650,9 +693,9 @@ pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
                         edit_epg_mode,
                         &[
                             ("auto", "Auto-match"),
-                            ("manual", "Pinned manual listing"),
-                            ("dummy", "Synthetic time blocks"),
-                            ("none", "Disabled"),
+                            ("manual", "Use a specific listing"),
+                            ("dummy", "Fixed time blocks"),
+                            ("none", "Hide listings"),
                         ],
                     ),
                     kit::field(
@@ -664,31 +707,49 @@ pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
                 kit::two_col(
                     kit::field(
                         "Time offset (minutes)",
-                        kit::num_inp("", "0", "-720", "720", "15", edit_timeshift),
+                        kit::num_inp("", "0", "-1440", "1440", "1", edit_timeshift),
                     ),
                     kit::field(
-                        "Synthetic block length (min)",
-                        kit::num_inp("", "240", "30", "1440", "30", edit_dummy_mins),
+                        "Fixed block length (min)",
+                        kit::num_inp("", "240", "15", "1440", "1", edit_dummy_mins),
                     ),
                 ),
                 crate::components::dom::el2(
                     "lt-composer-foot",
                     crate::components::dom::span_s(
                         "field-hint",
-                        "Changes apply immediately to the guide.",
+                        "Saving updates this channel’s guide.",
                     ),
                     k::btn(
                         "btn sm primary",
-                        "Save EPG Settings",
+                        "Save guide settings",
                         Box::new(move || {
                             let id = cid_save.clone();
                             let epg_id = edit_epg_ch_id.get_untracked();
-                            let ts = edit_timeshift.get_untracked().parse::<i64>().unwrap_or(0);
-                            let dm = edit_dummy_mins
-                                .get_untracked()
-                                .parse::<i64>()
-                                .unwrap_or(240)
-                                .max(30);
+                            if edit_epg_mode.get_untracked() == "manual" && epg_id.trim().is_empty()
+                            {
+                                app.toast("warn", "Choose a listing or enter a guide channel ID.");
+                                return;
+                            }
+                            let Some(ts) = super::dvr::bounded_number(
+                                &edit_timeshift.get_untracked(),
+                                -1440,
+                                1440,
+                            ) else {
+                                app.toast(
+                                    "warn",
+                                    "Enter a time offset from −1440 to 1440 minutes.",
+                                );
+                                return;
+                            };
+                            let Some(dm) = super::dvr::bounded_number(
+                                &edit_dummy_mins.get_untracked(),
+                                15,
+                                1440,
+                            ) else {
+                                app.toast("warn", "Enter a block length from 15 to 1440 minutes.");
+                                return;
+                            };
                             kit::run_api(
                                 app,
                                 "PUT",
@@ -722,7 +783,7 @@ pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
                     let val = automatch_val.get();
                     let count = approved_ids.with(|s| s.len());
                     kit::section_head(
-                        "EPG Auto-Match Review",
+                        "Review guide matches",
                         if val.is_null() {
                             String::new()
                         } else {
@@ -732,8 +793,8 @@ pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
                             if !val.is_null() {
                                 kit::btn_d(
                                     "btn sm primary",
-                                    crate::api::fmt_wrap("Apply approved (", &count, ")"),
-                                    Box::new(move || count == 0),
+                                    crate::api::fmt_wrap("Apply selected (", &count, ")"),
+                                    Box::new(move || count == 0 || automatch_busy.get()),
                                     Box::new(move || {
                                         let ids: Vec<String> =
                                             approved_ids.get_untracked().into_iter().collect();
@@ -747,6 +808,7 @@ pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
                                         })
                                         .cloned()
                                         .collect();
+                                        automatch_busy.set(true);
                                         kit::run_api(
                                             app,
                                             "POST",
@@ -756,14 +818,31 @@ pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
                                                 "matches": props,
                                                 "dry_run": false,
                                             }),
-                                            "EPG matches applied",
+                                            "",
                                             "Apply failed",
                                             true,
-                                            Some(Box::new(move |_| {
+                                            Some(Box::new(move |result| {
+                                                let applied = i_field(&result, &["applied"]);
+                                                app.toast(
+                                                    if applied as usize == count {
+                                                        "ok"
+                                                    } else {
+                                                        "warn"
+                                                    },
+                                                    crate::api::sbuf!(
+                                                        "Applied ",
+                                                        applied,
+                                                        " of ",
+                                                        count,
+                                                        " selected guide matches."
+                                                    ),
+                                                );
                                                 let _ = automatch_val.try_set(Value::Null);
                                                 let _ = show_automatch.try_set(false);
                                             })),
-                                            None,
+                                            Some(Box::new(move || {
+                                                let _ = automatch_busy.try_set(false);
+                                            })),
                                         );
                                     }),
                                 )
@@ -786,7 +865,7 @@ pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
                     if val.is_null() {
                         return kit::empty_box(
                             "No preview ready",
-                            "Click Auto-Match EPG to compare your channels with synced guide data.",
+                            "Choose Match guide listings to compare channels again.",
                             None,
                         );
                     }
@@ -825,7 +904,7 @@ pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
                             dom::status_badge("ok", crate::api::fmt_pre("Exact: ", &exact)),
                             dom::status_badge("accent", crate::api::fmt_pre("Normalized: ", &norm)),
                             dom::status_badge("warn", crate::api::fmt_pre("Fuzzy: ", &fuzzy)),
-                            dom::status_badge("info", crate::api::fmt_pre("Unmatched: ", &unm)),
+                            dom::status_badge("info", crate::api::fmt_pre("No change: ", &unm)),
                         ),
                         crate::components::dom::el3(
                             "flex wrap g-6",
@@ -1063,7 +1142,7 @@ pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
                                         s_field(ch, &["epg_channel_display_name", "epg_xmltv_id"])
                                             .to_string();
                                     let tshift = i_field(ch, &["timeshift_mins"]);
-                                    let dmins = i_field(ch, &["dummy_epg_block_mins"]).max(60);
+                                    let dmins = i_field(ch, &["dummy_epg_block_mins"]).max(15);
                                     let playout_rev = i_field(row, &["playout_revision"]);
                                     let progs =
                                         arr_field(row, &["programmes", "programs", "items"])
@@ -1112,6 +1191,7 @@ pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
                                             String::new(),
                                             Box::new(move || {
                                                 selected_prog.set(None);
+                                                is_playout.set(playout_rev > 0);
                                                 edit_ch_id.set(cid_ed.clone());
                                                 edit_ch_name.set(cname_ed.clone());
                                                 edit_epg_mode.set(mode_ed.clone());
@@ -1152,8 +1232,10 @@ pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
                                         track_kids.push(kit::abs_line("lt-epg-now-line", np));
                                     }
                                     for p in progs {
-                                        let pstart = i_field(&p, &["start_utc"]).max(s);
-                                        let pstop = i_field(&p, &["stop_utc"]).min(end);
+                                        let start = i_field(&p, &["start_utc"]);
+                                        let stop = i_field(&p, &["stop_utc"]);
+                                        let pstart = start.max(s);
+                                        let pstop = stop.min(end);
                                         if pstop <= pstart {
                                             continue;
                                         }
@@ -1168,14 +1250,14 @@ pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
                                             crate::api::sbuf!(
                                                 title,
                                                 " (",
-                                                kit::fmt_epoch_hm(pstart),
+                                                kit::fmt_epoch_hm(start),
                                                 " – ",
-                                                kit::fmt_epoch_hm(pstop),
+                                                kit::fmt_epoch_hm(stop),
                                                 ")"
                                             )
                                         };
-                                        let is_now = pstart <= now && pstop > now;
-                                        let is_past = pstop <= now;
+                                        let is_now = start <= now && stop > now;
+                                        let is_past = stop <= now;
                                         let p_cls = if is_now {
                                             "lt-epg-prog is-now"
                                         } else if is_past {
@@ -1192,6 +1274,7 @@ pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
                                             tip,
                                             Box::new(move || {
                                                 edit_ch_id.set(String::new());
+                                                is_playout.set(playout_rev > 0);
                                                 prog_ch_id.set(cp.clone());
                                                 prog_ch_name.set(cnp.clone());
                                                 selected_prog.set(Some(p.clone()));

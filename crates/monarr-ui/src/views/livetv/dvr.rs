@@ -1,11 +1,73 @@
 use super::kit::{self, CreateIntent};
 use super::LiveTvCtx;
 use crate::api::{arr_field, b_field, fmt_bytes, i_field, s_field, url_encode};
-use crate::components::dom::{self, IconKind};
+use crate::components::dom;
 use crate::components::modals::ui_kit as k;
 use crate::json_lite::{json, Value};
 use crate::state::{LiveTvSubTab, OpsTab, Route};
 use leptos::prelude::*;
+
+// Both entry points receive the actual DVR row, including failures to start.
+pub(super) fn schedule(
+    ctx: LiveTvCtx,
+    body: Value,
+    busy: RwSignal<bool>,
+    on_success: Option<Box<dyn FnOnce()>>,
+) {
+    if busy.get_untracked() {
+        return;
+    }
+    busy.set(true);
+    let app = ctx.app;
+    kit::run_api(
+        app,
+        "POST",
+        "/api/v1/livetv/dvr/recordings".into(),
+        body,
+        "",
+        "Could not schedule recording",
+        true,
+        Some(Box::new(move |row| {
+            let message = match s_field(&row, &["status"]) {
+                "scheduled" => "Recording scheduled",
+                "recording" => "Recording in progress",
+                "remuxing" => "Finishing recording",
+                "completed" => "Recording saved",
+                _ => {
+                    app.toast(
+                        "warn",
+                        "Check the recording in DVR. It may not have started.",
+                    );
+                    return;
+                }
+            };
+            app.toast("ok", message);
+            if let Some(done) = on_success {
+                done();
+            }
+        })),
+        Some(Box::new(move || {
+            let _ = busy.try_set(false);
+        })),
+    );
+}
+
+pub(super) fn bounded_number(text: &str, min: i64, max: i64) -> Option<i64> {
+    text.trim()
+        .parse()
+        .ok()
+        .filter(|value| (min..=max).contains(value))
+}
+
+#[cfg(test)]
+#[test]
+fn dvr_rejects_invalid_duration_instead_of_defaulting_or_clipping() {
+    for text in ["", "0", "1.5", "721"] {
+        assert_eq!(bounded_number(text, 1, 720), None);
+    }
+    assert_eq!(bounded_number("720", 1, 720), Some(720));
+    assert_eq!(bounded_number("0", 0, 500), Some(0));
+}
 
 #[inline(never)]
 pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
@@ -125,11 +187,17 @@ pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
             ch_gen,
             g3,
             crate::api::fmt_pre(
-                "/api/v1/livetv/channels/page?limit=250&offset=0&enabled_only=true&include_adult=",
+                "/api/v1/livetv/channels/page?limit=500&offset=0&enabled_only=true&include_adult=",
                 inc_adult,
             ),
             Box::new(move |v| {
-                let _ = channels.try_set(arr_field(&v, &["channels", "items"]).to_vec());
+                let rows = arr_field(&v, &["channels", "items"]);
+                if let Some(id) = rec_ch.try_get_untracked() {
+                    if !id.is_empty() && !rows.iter().any(|ch| s_field(ch, &["id"]) == id) {
+                        let _ = rec_ch.try_set(String::new());
+                    }
+                }
+                let _ = channels.try_set(rows.to_vec());
                 let _ = channels_checked.try_set(true);
             }),
             Box::new(move |st, msg| {
@@ -175,7 +243,7 @@ pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
                 "recording" | "remuxing" => live_n += 1,
                 "scheduled" => sched_n += 1,
                 "completed" => done_n += 1,
-                "failed" | "cancelled" => fail_n += 1,
+                "failed" => fail_n += 1,
                 _ => {}
             }
         }
@@ -340,45 +408,36 @@ pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
                         dom::el("lt-preset-chips", presets),
                         crate::components::dom::el2(
                             "lt-mins-field",
-                            kit::num_inp("input-sm", "60", "1", "720", "5", rec_mins),
+                            kit::num_inp("input-sm", "60", "1", "720", "1", rec_mins),
                             crate::components::dom::span_s("field-hint", "min"),
                         ),
                     ),
                     dom::btn_busy("btn primary", "Start Recording", rec_busy, move || {
-                        if rec_busy.get_untracked() {
-                            return;
-                        }
                         let cid = rec_ch.get_untracked();
                         if cid.is_empty() {
                             app.toast("warn", "Choose a channel to record.");
                             return;
                         }
                         let t = rec_title.get_untracked().trim().to_string();
-                        let mins = rec_mins
-                            .get_untracked()
-                            .parse::<i64>()
-                            .unwrap_or(60)
-                            .clamp(1, 720);
-                        rec_busy.set(true);
-                        kit::run_api(
-                            app,
-                            "POST",
-                            "/api/v1/livetv/dvr/recordings".into(),
+                        let Some(mins) = bounded_number(&rec_mins.get_untracked(), 1, 720) else {
+                            app.toast("warn", "Enter a whole number from 1 to 720 minutes.");
+                            return;
+                        };
+                        schedule(
+                            ctx,
                             json!({
                                 "channel_id": cid,
                                 "title": if t.is_empty() { Value::Null } else { json!(t) },
                                 "record_now": true,
                                 "duration_mins": mins,
                             }),
-                            "Recording started",
-                            "Could not start recording",
-                            true,
-                            Some(Box::new(move |_| {
+                            rec_busy,
+                            Some(Box::new(move || {
+                                if rec_ch.try_get_untracked() != Some(cid) {
+                                    return;
+                                }
                                 let _ = rec_title.try_set(String::new());
                                 let _ = show_rec_form.try_set(false);
-                            })),
-                            Some(Box::new(move || {
-                                let _ = rec_busy.try_set(false);
                             })),
                         );
                     }),
@@ -442,31 +501,7 @@ pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
                             let cls = if is_rx { "mono" } else { "" };
                             kit::text_inp(cls, ph, r_query)
                         })),
-                        k::dyn_v(Box::new(move || {
-                            if r_match_mode.get() == "contains" {
-                                let q = r_query.get();
-                                let trimmed = q.trim();
-                                if trimmed.is_empty() {
-                                    crate::components::dom::span_s(
-                                        "field-hint",
-                                        "Case-insensitive literal match.",
-                                    )
-                                } else {
-                                    dom::span_t(
-                                        "field-hint mono trunc",
-                                        crate::api::fmt_pre(
-                                            "Pattern: ",
-                                            &kit::escape_regex_literal(trimmed),
-                                        ),
-                                    )
-                                }
-                            } else {
-                                crate::components::dom::span_s(
-                                    "field-hint",
-                                    "Case-insensitive regular expression.",
-                                )
-                            }
-                        })),
+                        dom::span_s("field-hint", "Matches anywhere in the title, ignoring capitalization."),
                     ),
                 ),
                 crate::components::dom::el3(
@@ -478,13 +513,20 @@ pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
                             "Filter by channel",
                             r_ch,
                             None,
-                            kit::channel_options(channels, "Any channel"),
+                            Box::new(move || {
+                                let mut options = kit::channel_options(channels, "Any channel")();
+                                let selected = r_ch.get();
+                                if !selected.is_empty() && !options.iter().any(|(id, _)| id == &selected) {
+                                    options.push((selected, "Current channel unavailable".into()));
+                                }
+                                options
+                            }),
                         ),
                     ),
                     k::select(
-                        "Save to",
+                        "Library type",
                         r_kind,
-                        &[("tv", "TV Shows"), ("movie", "Movies"), ("other", "Other")],
+                        &[("tv", "TV Shows"), ("movie", "Movies"), ("dvr", "Other (TV library)")],
                     ),
                     kit::field(
                         "Category (optional)",
@@ -494,8 +536,8 @@ pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
                 dom::details_box(
                     "work-disclosure lt-disclosure",
                     "",
-                    dom::text("Padding & retention"),
-                    vec![crate::components::dom::el3(
+                    dom::text("Extra recording time and file limits"),
+                    vec![dom::span_s("field-hint", "Keep 0 to save every recording. A limit deletes older files from this rule as new recordings finish."), crate::components::dom::el3(
                         "lt-form-grid three",
                         kit::field(
                             "Start early (min)",
@@ -531,21 +573,14 @@ pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
                         };
                         let ch = r_ch.get_untracked();
                         let cat = r_cat.get_untracked().trim().to_string();
-                        let pre = r_pre_pad
-                            .get_untracked()
-                            .parse::<i64>()
-                            .unwrap_or(2)
-                            .clamp(0, 60);
-                        let post = r_post_pad
-                            .get_untracked()
-                            .parse::<i64>()
-                            .unwrap_or(5)
-                            .clamp(0, 60);
-                        let keep = r_keep_n
-                            .get_untracked()
-                            .parse::<i64>()
-                            .unwrap_or(0)
-                            .clamp(0, 500);
+                        let (Some(pre), Some(post), Some(keep)) = (
+                            bounded_number(&r_pre_pad.get_untracked(), 0, 60),
+                            bounded_number(&r_post_pad.get_untracked(), 0, 60),
+                            bounded_number(&r_keep_n.get_untracked(), 0, 500),
+                        ) else {
+                            app.toast("warn", "Enter 0–60 whole minutes and a file limit of 0–500.");
+                            return;
+                        };
                         let edit_id = r_edit_id.get_untracked();
                         let base_body = json!({
                             "name": nm,
@@ -603,6 +638,8 @@ pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
                 "Recordings",
                 if list.is_empty() {
                     String::new()
+                } else if list.len() == 500 {
+                    "Latest 500 by start time".into()
                 } else {
                     list.len().to_string()
                 },
@@ -630,7 +667,7 @@ pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
                 .count();
             let c_fail = list
                 .iter()
-                .filter(|r| matches!(s_field(r, &["status"]), "failed" | "cancelled"))
+                .filter(|r| s_field(r, &["status"]) == "failed")
                 .count();
 
             let cur_f = filter.get();
@@ -664,7 +701,7 @@ pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
                     match cur_f.as_str() {
                         "active" => matches!(st, "scheduled" | "recording" | "remuxing"),
                         "completed" => st == "completed",
-                        "issues" => matches!(st, "failed" | "cancelled"),
+                        "issues" => st == "failed",
                         _ => true,
                     }
                 })
@@ -734,10 +771,12 @@ pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
                             "remuxing" => ("accent", "Finishing"),
                             "scheduled" => ("info", "Scheduled"),
                             "failed" => ("danger", "Failed"),
-                            "cancelled" => ("warn", "Stopped"),
+                            "cancelled" => ("info", "Cancelled"),
                             _ => ("info", st.as_str()),
                         };
-                        let countdown = kit::dvr_countdown_label(&st, start, stop, now_s);
+                        let capture_start = start - i_field(&r, &["pre_pad_mins"]) * 60;
+                        let capture_stop = stop + i_field(&r, &["post_pad_mins"]) * 60;
+                        let countdown = kit::dvr_countdown_label(&st, capture_start, capture_stop, now_s);
                         let time_txt = if start > 0 && stop > start {
                             crate::api::sbuf!(
                                 kit::fmt_epoch_day_label(start, now_s),
@@ -778,7 +817,7 @@ pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
                             info_kids.push(dom::div_t("field-hint sensitive-text", subtitle));
                         }
                         if st == "recording" || st == "remuxing" {
-                            let pct = kit::dvr_progress_pct(start, stop, now_s);
+                            let pct = kit::dvr_progress_pct(capture_start, capture_stop, now_s);
                             info_kids.push(kit::progress_meter(
                                 pct,
                                 "accent",
@@ -796,18 +835,22 @@ pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
                         }
 
                         let mut btns = Vec::new();
-                        if matches!(st.as_str(), "scheduled" | "recording") {
+                        let scheduled = st == "scheduled";
+                        if scheduled || st == "recording" {
                             btns.push(k::btn(
                                 "btn xs",
-                                "Stop",
+                                if scheduled { "Cancel recording" } else { "Stop" },
                                 Box::new(move || {
                                     kit::ask_danger(
                                         app,
-                                        "Stop active recording?",
+                                        if scheduled { "Cancel this recording?" } else { "Stop recording now?" },
                                         t_stop.clone(),
-                                        "Stops this recording immediately and keeps any captured file metadata."
-                                            .to_string(),
-                                        "Stop recording",
+                                        if scheduled {
+                                            "Cancels this recording only. Recurring rules stay active."
+                                        } else {
+                                            "Stops recording now. Monarr will try to save what it captured."
+                                        }.to_string(),
+                                        if scheduled { "Cancel recording" } else { "Stop recording" },
                                         crate::api::sbuf!(
                                             "/api/v1/livetv/dvr/recordings/",
                                             url_encode(&id_stop),
@@ -815,22 +858,26 @@ pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
                                         ),
                                         "POST",
                                         json!({}),
-                                        "Recording stopped",
+                                        if scheduled { "Cancellation requested" } else { "Stop requested" },
                                     );
                                 }),
                             ));
                         }
-                        btns.push(k::btn(
-                            "btn xs danger",
-                            "Delete",
-                            Box::new(move || {
-                                dvr_del_target.set(Some(json!({
-                                    "id": id_del,
-                                    "title": t_del,
-                                    "has_temp_ts": has_temp_ts,
-                                })));
-                            }),
-                        ));
+                        if !matches!(st.as_str(), "recording" | "remuxing" | "scheduled") {
+                            let has_file = !s_field(&r, &["output_path"]).is_empty() || st == "completed";
+                            btns.push(k::btn(
+                                "btn xs danger",
+                                "Delete",
+                                Box::new(move || {
+                                    dvr_del_target.set(Some(json!({
+                                        "id": id_del,
+                                        "title": t_del,
+                                        "has_temp_ts": has_temp_ts,
+                                        "has_file": has_file,
+                                    })));
+                                }),
+                            ));
+                        }
 
                         crate::components::dom::el2("lt-list-row", dom::el("lt-list-main", info_kids), dom::el("lt-list-actions", btns))
                     })
@@ -925,7 +972,7 @@ pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
                     };
                     let tgt_lbl = match tgt.as_str() {
                         "movie" => "Movies",
-                        "other" => "Other",
+                        "dvr" | "other" => "Other (TV library)",
                         _ => "TV Shows",
                     };
                     let pat_badge = match kit::unescape_regex_literal(&rx) {
@@ -986,11 +1033,11 @@ pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
                                             }
                                             r_ch.set(ch_id_edit.clone());
                                             r_cat.set(cat_edit.clone());
-                                            r_kind.set(if tgt_edit.is_empty() {
-                                                "tv".into()
-                                            } else {
-                                                tgt_edit.clone()
-                                            });
+                                            r_kind.set(match tgt_edit.as_str() {
+                                                "movie" => "movie",
+                                                "dvr" | "other" => "dvr",
+                                                _ => "tv",
+                                            }.into());
                                             r_pre_pad.set(pre.to_string());
                                             r_post_pad.set(post.to_string());
                                             r_keep_n.set(keep.to_string());
@@ -1012,7 +1059,7 @@ pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
                                                 "POST",
                                                 "/api/v1/livetv/dvr/rules".into(),
                                                 p,
-                                                if next_en { "Rule resumed" } else { "Rule paused" },
+                                                if next_en { "Rule resumed" } else { "Rule paused. Existing schedules stay in place." },
                                                 "Could not update rule",
                                                 true,
                                                 None,
@@ -1026,7 +1073,7 @@ pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
                                             app.confirm_delete(
                                                 "Delete DVR rule?",
                                                 nm_del.clone(),
-                                                "Stops scheduling future recordings for this rule. Saved recordings remain in your library.".to_string(),
+                                                "No new recordings will be scheduled. Already scheduled and saved recordings stay in place.".to_string(),
                                                 "Delete rule",
                                                 crate::api::fmt_pre(
                                                     "/api/v1/livetv/dvr/rules/",
@@ -1052,8 +1099,9 @@ pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
             let id_both = id_rec.clone();
             let title = s_field(&tgt, &["title"]).to_string();
             let has_temp_ts = b_field(&tgt, &["has_temp_ts"]);
+            let has_file = b_field(&tgt, &["has_file"]);
 
-            let mut body = vec![
+            let body = vec![
                 kit::strong_sens(if title.is_empty() {
                     "Untitled recording".to_string()
                 } else {
@@ -1062,22 +1110,14 @@ pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
                 dom::p_t(
                     "field-hint",
                     if has_temp_ts {
-                        "This capture keeps a temporary file for crash recovery. File deletion is locked; you can remove the record only.".to_string()
+                        "Removing this entry leaves the recovery file on disk. DVR will no longer list it for recovery.".to_string()
+                    } else if !has_file {
+                        "Remove this entry from DVR. No file will be deleted.".to_string()
                     } else {
                         "Choose whether to remove only the DVR entry or also delete the recorded file from disk.".to_string()
                     },
                 ),
             ];
-            if has_temp_ts {
-                body.push(crate::components::dom::el2(
-                    "banner warn",
-                    dom::icon(IconKind::Warn, 16),
-                    crate::components::dom::span_s(
-                        "",
-                        "File deletion is locked while recovery retention is active.",
-                    ),
-                ));
-            }
             let mut foot = vec![
                 k::btn(
                     "btn sm ghost",
@@ -1086,7 +1126,7 @@ pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
                 ),
                 dom::btn_busy(
                     "btn sm warning",
-                    "Delete record only",
+                    "Remove DVR entry only",
                     dvr_del_busy,
                     move || {
                         if dvr_del_busy.get_untracked() || id_rec.is_empty() {
@@ -1115,7 +1155,7 @@ pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
                     },
                 ),
             ];
-            if !has_temp_ts {
+            if !has_temp_ts && has_file {
                 foot.push(dom::btn_busy(
                     "btn sm danger",
                     "Delete record & file",
@@ -1134,10 +1174,15 @@ pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
                                 "?delete_file=true"
                             ),
                             json!({}),
-                            "Recording and file deleted",
+                            "",
                             "Delete failed",
                             true,
-                            Some(Box::new(move |_| {
+                            Some(Box::new(move |outcome| {
+                                if b_field(&outcome, &["deleted_file"]) {
+                                    app.toast("ok", "Recording and file deleted");
+                                } else {
+                                    app.toast("warn", "DVR entry removed. No file was deleted.");
+                                }
                                 let _ = dvr_del_target.try_set(None);
                             })),
                             Some(Box::new(move || {

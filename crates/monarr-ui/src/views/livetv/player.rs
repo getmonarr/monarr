@@ -24,6 +24,9 @@ pub(crate) fn render_watch_modal(watch_target: RwSignal<Option<Value>>) -> AnyVi
         src_url.set(String::new());
 
         let Some(t) = target else {
+            if m != "remux" {
+                mode.set("remux".into());
+            }
             play_state.set("idle".into());
             return;
         };
@@ -66,7 +69,8 @@ pub(crate) fn render_watch_modal(watch_target: RwSignal<Option<Value>>) -> AnyVi
                         Ok(v) => {
                             let wt = s_field(&v, &["wt"]);
                             if wt.is_empty() {
-                                let _ = err_msg.try_set("Could not obtain a watch ticket.".into());
+                                let _ =
+                                    err_msg.try_set("Could not start playback. Try again.".into());
                                 let _ = play_state.try_set("error".into());
                             } else {
                                 let _ = err_msg.try_set(String::new());
@@ -78,8 +82,14 @@ pub(crate) fn render_watch_modal(watch_target: RwSignal<Option<Value>>) -> AnyVi
                             }
                         }
                         Err(e) => {
-                            let (_, msg) = kit::classify_watch_error(&e.to_string());
-                            let _ = err_msg.try_set(msg);
+                            let message = if matches!(e.status, 401 | 403) {
+                                "Check your sign-in and permission to watch."
+                            } else if kit::classify_watch_error(&e.to_string()).0 == "device" {
+                                "The source or video converter is unavailable. Try again later."
+                            } else {
+                                "Could not start playback. Try again."
+                            };
+                            let _ = err_msg.try_set(message.into());
                             let _ = play_state.try_set("error".into());
                         }
                     }
@@ -105,19 +115,31 @@ pub(crate) fn render_watch_modal(watch_target: RwSignal<Option<Value>>) -> AnyVi
                     "segmented",
                     kit::seg_tab(
                         Box::new(move || mode.get() == "remux"),
-                        "Remux (Fast)",
-                        Box::new(move || mode.set("remux".into())),
+                        "Original video",
+                        Box::new(move || {
+                            if mode.get_untracked() != "remux" {
+                                mode.set("remux".into());
+                            }
+                        }),
                     ),
                     kit::seg_tab(
                         Box::new(move || mode.get() == "transcode"),
-                        "Transcode (H.264)",
-                        Box::new(move || mode.set("transcode".into())),
+                        "Convert to H.264",
+                        Box::new(move || {
+                            if mode.get_untracked() != "transcode" {
+                                mode.set("transcode".into());
+                            }
+                        }),
                     ),
                 ),
                 k::dyn_v(Box::new(move || {
                     let st = play_state.get();
                     let (tone, lbl) = match st.as_str() {
                         "playing" => ("ok", "Playing"),
+                        "paused" => ("info", "Paused"),
+                        "ready" => ("info", "Ready · press play"),
+                        "waiting" => ("info", "Buffering…"),
+                        "ended" => ("info", "Playback ended"),
                         "error" => ("warn", "Playback issue"),
                         _ => ("info", "Connecting…"),
                     };
@@ -134,24 +156,10 @@ pub(crate) fn render_watch_modal(watch_target: RwSignal<Option<Value>>) -> AnyVi
                         false,
                         vec![
                             dom::span_t("f-1", err_msg.get()),
-                            crate::components::dom::el2(
-                                "flex wrap g-6",
-                                k::btn(
-                                    "btn sm",
-                                    "Retry",
-                                    Box::new(move || retry_tick.update(|n| *n += 1)),
-                                ),
-                                k::btn(
-                                    "btn sm primary",
-                                    "Switch to Transcode",
-                                    Box::new(move || {
-                                        if mode.get_untracked() == "transcode" {
-                                            retry_tick.update(|n| *n += 1);
-                                        } else {
-                                            mode.set("transcode".into());
-                                        }
-                                    }),
-                                ),
+                            k::btn(
+                                "btn sm",
+                                "Retry",
+                                Box::new(move || retry_tick.update(|n| *n += 1)),
                             ),
                         ],
                     )
@@ -159,7 +167,15 @@ pub(crate) fn render_watch_modal(watch_target: RwSignal<Option<Value>>) -> AnyVi
             );
             let player = dom::show_if_boxed(
                 Box::new(move || !src_url.get().is_empty()),
-                Box::new(move || watch_video(src_url, err_msg, play_state)),
+                Box::new(move || {
+                    watch_video(
+                        src_url.get(),
+                        mode.get_untracked() == "transcode",
+                        req_gen,
+                        err_msg,
+                        play_state,
+                    )
+                }),
             );
             kit::dialog_modal(
                 watch_target,
@@ -169,7 +185,15 @@ pub(crate) fn render_watch_modal(watch_target: RwSignal<Option<Value>>) -> AnyVi
                 } else {
                     title
                 },
-                vec![controls, err_banner, player],
+                vec![
+                    controls,
+                    dom::span_s(
+                        "field-hint",
+                        "Switching modes restarts playback. Conversion uses more server power.",
+                    ),
+                    err_banner,
+                    player,
+                ],
                 vec![k::btn(
                     "btn sm ghost",
                     "Close",
@@ -185,30 +209,46 @@ pub(crate) fn render_watch_modal(watch_target: RwSignal<Option<Value>>) -> AnyVi
 
 #[inline(never)]
 fn watch_video(
-    src_url: RwSignal<String>,
+    src_url: String,
+    converted: bool,
+    req_gen: RwSignal<u64>,
     err_msg: RwSignal<String>,
     play_state: RwSignal<String>,
 ) -> AnyView {
+    let generation = req_gen.get_untracked();
+    let update = move |state: &'static str| {
+        if req_gen.try_get_untracked() != Some(generation) {
+            return;
+        }
+        if state == "playing" {
+            let _ = err_msg.try_set(String::new());
+        } else if state == "error" {
+            let message = if converted {
+                "Converted video could not play. Retry or choose Original video."
+            } else {
+                "Could not play the original video. Retry or choose Convert to H.264."
+            };
+            let _ = err_msg.try_set(message.into());
+        } else if play_state.try_get_untracked().is_some_and(|s| {
+            s == "error" || (state == "ready" && s != "connecting" && s != "waiting")
+        }) {
+            return;
+        }
+        let _ = play_state.try_set(state.into());
+    };
     view! {
         <video
             controls=true
             autoplay=true
             playsinline=true
             class="lt-video"
-            prop:src=move || src_url.get()
-            on:playing=move |_| {
-                let _ = err_msg.try_set(String::new());
-                let _ = play_state.try_set("playing".into());
-            }
-            on:error=move |_| {
-                if src_url.try_get_untracked().is_some_and(|s| !s.is_empty()) {
-                    let (_, msg) = kit::classify_watch_error(
-                        "stream load failed or tuner unavailable",
-                    );
-                    let _ = err_msg.try_set(msg);
-                    let _ = play_state.try_set("error".into());
-                }
-            }
+            src=src_url
+            on:loadeddata=move |_| update("ready")
+            on:playing=move |_| update("playing")
+            on:pause=move |_| update("paused")
+            on:waiting=move |_| update("waiting")
+            on:ended=move |_| update("ended")
+            on:error=move |_| update("error")
         />
     }
     .into_any()
