@@ -63,7 +63,6 @@ pub(crate) fn url_has_redaction(raw: &str) -> bool {
 pub(crate) fn qbit_fleet_patch(list: &[Value]) -> Value {
     let mut clients_patch = Map::new();
     if let Some(first) = list.first() {
-        clients_patch.insert("default_backend".into(), json!("qbittorrent"));
         clients_patch.insert("qbittorrent".into(), first.clone());
         clients_patch.insert(
             "qbittorrent_instances".into(),
@@ -286,7 +285,7 @@ mod ops_helper_tests {
     }
 
     #[test]
-    fn qbit_fleet_patch_omits_default_backend_when_empty() {
+    fn qbit_fleet_patch_keeps_the_selected_download_backend() {
         let empty = qbit_fleet_patch(&[]);
         assert!(empty["clients"].get("default_backend").is_none());
         assert!(empty["clients"]["qbittorrent"].is_null());
@@ -299,10 +298,7 @@ mod ops_helper_tests {
         );
 
         let one = qbit_fleet_patch(&[json!({"id": "primary"})]);
-        assert_eq!(
-            one["clients"]["default_backend"].as_str(),
-            Some("qbittorrent")
-        );
+        assert!(one["clients"].get("default_backend").is_none());
         assert_eq!(
             one["clients"]["qbittorrent"]["id"].as_str(),
             Some("primary")

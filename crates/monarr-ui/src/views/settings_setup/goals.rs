@@ -49,9 +49,9 @@ impl Goal {
                 let hint = if !folders {
                     "Choose library and download folders that Monarr can read."
                 } else if !client {
-                    "Check the selected download client and its write permissions."
+                    "Connect the app that will handle downloads. It needs permission to add files."
                 } else if !source {
-                    "Test an enabled search source in Indexers."
+                    "Connect and test a search source."
                 } else if !metadata {
                     "Verify the TMDB key in the vault for titles and artwork."
                 } else {
@@ -63,7 +63,7 @@ impl Goal {
                 i64::from(folders),
                 1,
                 if folders {
-                    "Open Library to browse your files."
+                    "Open Library to view saved titles or import your folders."
                 } else {
                     "Choose a library folder Monarr can read."
                 },

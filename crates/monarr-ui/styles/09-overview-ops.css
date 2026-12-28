@@ -980,3 +980,15 @@
 @media (max-width: 480px) {
   .home-welcome .btn { width: 100%; min-height: 44px; }
 }
+
+.setup-path { display:block; overflow-wrap:anywhere; margin-block:6px; }
+.setup-downloads, #qbit-connection-form { scroll-margin-top:90px; }
+.setup-connection { min-inline-size:0; }
+.setup-connection h3 { margin:0; }
+.setup-connection .field { min-width:0; }
+.setup-options { border-top:1px solid var(--border); }
+.setup-options > summary, .setup-paths > summary, .setup-downloads > summary { cursor:pointer; font-weight:600; padding-block:8px; }
+.setup-options[open] > :not(summary) { margin-top:8px; }
+.setup-options .flex { align-items:flex-end; }
+.setup-downloads > .card { padding:0; border:none; box-shadow:none; }
+.setup-downloads[open] > summary { margin-bottom:12px; }

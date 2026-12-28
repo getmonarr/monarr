@@ -775,6 +775,7 @@ fn summarize_download_clients(
 
 #[derive(Clone, Copy)]
 struct SetupChecks {
+    connect: RwSignal<bool>,
     choice: RwSignal<String>,
     client: RwSignal<String>,
     routing: RwSignal<Value>,
@@ -914,7 +915,11 @@ fn render_readiness_section(
     let meter = readiness_meter_tile(ReadinessMeter {
         title: "Setup progress",
         badge_tone: if done == total { "ok" } else { "info" },
-        badge_lbl: crate::api::sbuf!(done, " of ", total, " steps complete"),
+        badge_lbl: if total == 1 {
+            if done == 1 { "Ready" } else { "One step left" }.into()
+        } else {
+            crate::api::sbuf!(done, " of ", total, " steps complete")
+        },
         pct: pct_of(done, total),
         bar_tone: if done == total { "ok" } else { "accent" },
         now: done,
@@ -1066,19 +1071,18 @@ fn render_readiness_section(
     let mut root_preview: Vec<AnyView> = roots
         .media_roots
         .iter()
-        .take(2)
         .map(|p| {
             d::span_t(
-                "badge mono trunc sensitive-text",
-                crate::api::fmt_pre("media: ", p),
+                "mono sensitive-text setup-path",
+                crate::api::fmt_pre("Library · ", p),
             )
         })
         .collect();
     if goal != Goal::Browse {
-        root_preview.extend(roots.download_roots.iter().take(2).map(|p| {
+        root_preview.extend(roots.download_roots.iter().map(|p| {
             d::span_t(
-                "badge mono trunc sensitive-text",
-                crate::api::fmt_pre("dl: ", p),
+                "mono sensitive-text setup-path",
+                crate::api::fmt_pre("Downloads · ", p),
             )
         }));
     }
@@ -1128,14 +1132,42 @@ fn render_readiness_section(
                     "Set media_roots and download_roots under [storage] in monarr.toml.".into()
                 },
             ),
-            d::el("flex wrap", root_preview),
+            if root_preview.is_empty() {
+                d::empty()
+            } else {
+                d::details_box_open(
+                    "setup-paths",
+                    "",
+                    !roots_ok,
+                    d::text("Show folder paths"),
+                    root_preview,
+                )
+            },
         ],
-        nav_footer(
-            "btn xs",
-            "Open Storage",
-            app,
-            Route::Library(LibraryTab::Storage),
-        ),
+        if goal == Goal::Browse && roots_ok {
+            nav_footer(
+                "btn sm primary",
+                "Open Library",
+                app,
+                Route::Library(LibraryTab::All),
+            )
+        } else if !roots_ok {
+            d::details_box(
+                "mt-a",
+                "",
+                "How to fix folder access".into_any(),
+                vec![d::p_s(
+                    "field-hint",
+                    if goal == Goal::Browse {
+                        "Check media_roots under [storage] in monarr.toml. In Docker, use paths inside the container. Restart after editing, then refresh this check."
+                    } else {
+                        "Check media_roots and download_roots under [storage] in monarr.toml. In Docker, use paths inside the container. Restart after editing, then refresh this check."
+                    },
+                )],
+            )
+        } else {
+            d::empty()
+        },
     );
 
     let (tone, status, hint) = if clients_ok {
@@ -1196,17 +1228,21 @@ fn render_readiness_section(
             "Read-only",
             "You can view the queue. Choose Monitor existing downloads, or ask the server admin to allow changes in Setup.",
         )
-    } else if clients.total_configured() > 0 || fleet_error {
+    } else if selected == "transmission" {
+        ("info","Check Transmission","Check [clients.transmission] in monarr.toml. Restart after editing, then refresh the connection check.")
+    } else if selected == "usenet" {
+        ("info","Check Usenet","Enable usenet under [modules] and configure a provider under [[usenet.servers]] in monarr.toml. Restart after editing.")
+    } else if !qbit_active && (selected == "qbittorrent" || clients.total_configured() == 0) {
+        ("info","Downloads off","Open Modules and services below and enable external download clients to connect qBittorrent.")
+    } else if (selected == "qbittorrent" && clients.qbit_configured == 0 && !fleet_error)
+        || (clients.total_configured() == 0 && !fleet_error)
+    {
+        ("warn","Not set up","Connect qBittorrent here, or choose Transmission or Usenet above for setup instructions.")
+    } else {
         (
             "info",
             "Unverified",
             "Check the selected client in Transfers, then refresh Setup.",
-        )
-    } else {
-        (
-            "warn",
-            "Not set up",
-            "Add a client in Download settings or configure Transmission in monarr.toml.",
         )
     };
     let mut info = Vec::new();
@@ -1245,16 +1281,46 @@ fn render_readiness_section(
         },
         d::status_badge(tone, status.into()),
         info,
-        if goal.private() && !clients_ok && clients.swarm_active {
+        if !clients_ok
+            && !goal.private()
+            && qbit_active
+            && !locked
+            && matches!(selected.as_str(), "any" | "qbittorrent")
+        {
+            let new = clients.qbit_configured == 0 && !fleet_error && cfg_ready;
+            d::el1(
+                "mt-a",
+                d::btn(
+                    if roots_ok { "btn sm primary" } else { "btn sm" },
+                    if new {
+                        "Connect qBittorrent"
+                    } else {
+                        "Check qBittorrent settings"
+                    },
+                    move || {
+                        open_download_settings();
+                        if new {
+                            checks.connect.set(true);
+                        }
+                    },
+                ),
+            )
+        } else if goal.private() && !clients_ok && clients.swarm_active {
             nav_footer(
                 "btn xs",
                 "Open Mycelium",
                 app,
                 Route::Pipeline(PipelineTab::Swarm),
             )
+        } else if !clients_ok {
+            d::empty()
         } else {
             nav_footer(
-                "btn xs",
+                if goal == Goal::Download {
+                    "btn xs"
+                } else {
+                    "btn sm primary"
+                },
                 "Open Transfers",
                 app,
                 Route::Pipeline(PipelineTab::Transfers),
@@ -1328,7 +1394,7 @@ fn render_readiness_section(
         idx_body,
         nav_footer(
             "btn xs",
-            "Manage Indexers",
+            "Open search sources",
             app,
             Route::Settings(SettingsTab::Indexers),
         ),
@@ -1371,26 +1437,48 @@ fn render_readiness_section(
             },
         ),
         vec![
-            d::el("stack g-6", meta_bars),
-            d::div_t(
+            d::p_s(
                 "field-hint",
-                crate::api::sbuf!(
-                    meta_total,
-                    " items · missing ",
-                    miss_ext,
-                    " IDs, ",
-                    miss_poster,
-                    " posters, ",
-                    miss_fanart,
-                    " fanart, ",
-                    miss_overview,
-                    " overviews"
-                ),
+                if meta_ready {
+                    "Monarr can look up movie and series details."
+                } else {
+                    "Monarr uses The Movie Database (TMDB) to find titles and posters."
+                },
             ),
+            if meta_total == 0 {
+                d::empty()
+            } else {
+                d::details_box(
+                    "debug-raw",
+                    "",
+                    d::text("Artwork coverage"),
+                    vec![
+                        d::el("stack g-6", meta_bars),
+                        d::div_t(
+                            "field-hint",
+                            crate::api::sbuf!(
+                                meta_total,
+                                " items · missing ",
+                                miss_ext,
+                                " IDs, ",
+                                miss_poster,
+                                " posters, ",
+                                miss_fanart,
+                                " fanart, ",
+                                miss_overview,
+                                " overviews"
+                            ),
+                        ),
+                        d::span_t(
+                            "badge",
+                            crate::api::fmt_pre("Metadata files · ", &(sidecar_lbl)),
+                        ),
+                    ],
+                )
+            },
         ],
-        crate::components::dom::el2(
+        crate::components::dom::el1(
             "row mt-a",
-            d::span_t("badge", crate::api::fmt_pre("Sidecar: ", &(sidecar_lbl))),
             if meta_ready {
                 nav_btn(
                     "btn xs",
@@ -1535,10 +1623,16 @@ fn render_readiness_section(
     if plex_cfg && !plex_conn {
         optional_issues.push("Plex offline");
     }
-    if irc_mod && !irc_conn {
+    if irc_mod
+        && !irc_conn
+        && irc
+            .pointer("/snapshot/networks")
+            .and_then(Value::as_array)
+            .is_some_and(|nets| !nets.is_empty())
+    {
         optional_issues.push("IRC disconnected");
     }
-    if ai_failed {
+    if ai_failed && b_field(&assistant, &["enabled"]) {
         optional_issues.push("Assistant offline");
     }
     let optional = vec![plex_tile, email_tile, irc_tile, ai_tile];
@@ -1570,14 +1664,25 @@ fn render_readiness_section(
         Goal::Browse => vec![roots_tile],
         _ => vec![clients_tile],
     };
-    let mut content = vec![meter, d::el("auto-grid", tiles)];
-    if locked || (app.module_active("guardian") && !guardian_dry) || !blocked_chans_empty {
+    let mut content = vec![meter];
+    if goal == Goal::Download && done == total && !locked {
+        content.push(d::el1(
+            "flex",
+            d::btn("btn primary", "Find & Add", move || app.open_find_add("")),
+        ));
+    }
+    content.push(d::el("auto-grid", tiles));
+    if locked || (app.module_active("guardian") && !guardian_dry) {
         content.push(safety_box);
     } else {
         content.push(d::details_box(
             "debug-raw",
             "",
-            d::text("Safety settings"),
+            d::text(if blocked_chans_empty {
+                "Safety settings"
+            } else {
+                "Safety settings · outgoing messages restricted"
+            }),
             vec![safety_box],
         ));
     }
@@ -1670,27 +1775,82 @@ fn collect_cfg_qbit_instances(cfg: &Value) -> Vec<Value> {
     let Some(clients) = cfg.get("clients") else {
         return out;
     };
-    if let Some(primary) = clients.get("qbittorrent") {
-        if primary.is_object() && !s_field(primary, &["url"]).is_empty() {
-            out.push(primary.clone());
+    // Match ExternalClientsConfig::all_qbittorrent_configs, including older
+    // files without IDs. The live queue and the vault both use these IDs.
+    let mut seen = std::collections::HashSet::new();
+    let primary = clients.get("qbittorrent").map(|v| (0, v));
+    let others = arr_field(clients, &["qbittorrent_instances"])
+        .iter()
+        .enumerate()
+        .map(|(i, v)| (i + 2, v));
+    for (index, inst) in primary.into_iter().chain(others) {
+        if !inst.is_object() || s_field(inst, &["url"]).is_empty() {
+            continue;
         }
-    }
-    for inst in arr_field(clients, &["qbittorrent_instances"]) {
-        if inst.is_object() && !s_field(inst, &["url"]).is_empty() {
-            out.push(inst.clone());
+        let mut id = s_field(inst, &["id", "instance_id"]).trim().to_string();
+        if id.is_empty() {
+            id = "qbittorrent".into();
         }
+        if seen.contains(&id.to_ascii_lowercase()) {
+            id = format!("qbittorrent-{index}");
+            while seen.contains(&id.to_ascii_lowercase()) {
+                id.push('x');
+            }
+        }
+        seen.insert(id.to_ascii_lowercase());
+        let mut connection = inst.clone();
+        connection["id"] = json!(id);
+        out.push(connection);
     }
     out
 }
 
-fn cfg_instance_id(v: &Value, idx: usize) -> String {
-    let raw = s_field(v, &["id", "instance_id"]).trim();
-    if !raw.is_empty() {
-        raw.to_string()
-    } else if idx == 0 {
-        "primary".to_string()
+fn connection_position(
+    list: &[Value],
+    editing: Option<&str>,
+    id: &str,
+) -> Result<Option<usize>, &'static str> {
+    if id.is_empty()
+        || id.len() > 64
+        || !id.as_bytes()[0].is_ascii_alphanumeric()
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err("Start the connection ID with a letter or number. Use up to 64 letters, numbers, periods, hyphens or underscores.");
+    }
+    let position = list
+        .iter()
+        .position(|v| s_field(v, &["id"]).eq_ignore_ascii_case(id));
+    match (editing, position) {
+        (None, None) => Ok(None),
+        (None, Some(_)) => {
+            Err("That connection ID is in use. Choose another ID or edit the existing connection.")
+        }
+        (Some(orig), Some(pos)) if orig == id && s_field(&list[pos], &["id"]) == id => {
+            Ok(Some(pos))
+        }
+        _ => Err("This connection changed. Refresh connections and open it again."),
+    }
+}
+
+fn update_connection(list: &mut Vec<Value>, pos: Option<usize>, patch: Value) {
+    if let Some(pos) = pos {
+        // Secondary connections are sent as a complete list. Preserve fields
+        // outside this editor, including the VPN binding and audit settings.
+        if let (Some(saved), Value::Object(fields)) = (list[pos].as_object_mut(), patch) {
+            saved.extend(fields);
+        }
     } else {
-        crate::api::fmt_pre("qbit-", &(idx + 1))
+        list.push(patch);
+    }
+}
+
+fn connection_secret_key(id: &str, suffix: &str) -> String {
+    if id.eq_ignore_ascii_case("qbittorrent") {
+        format!("clients.qbittorrent{suffix}")
+    } else {
+        format!("clients.qbittorrent.{id}{suffix}")
     }
 }
 
@@ -1713,11 +1873,11 @@ fn render_qbit_test_result(res: &Value) -> AnyView {
     let mut head_badges = vec![d::badge_icon(
         if ok { "ok" } else { "danger" },
         if ok {
-            crate::api::fmt_wrap("Connection OK (", &(lat), " ms)")
+            crate::api::fmt_wrap("Connected (", &(lat), " ms)")
         } else if reach {
-            "Auth Rejected".to_string()
+            "Sign-in failed".to_string()
         } else {
-            "Unreachable".to_string()
+            "Could not reach qBittorrent".to_string()
         },
         if ok { IconKind::Check } else { IconKind::Alert },
     )];
@@ -1855,13 +2015,13 @@ impl QbitFormSignals {
         let id = self.id.get_untracked().trim().to_string();
         let url = self.url.get_untracked().trim().to_string();
         if id.is_empty() {
-            return Err("Enter an Instance ID (e.g. primary)");
+            return Err("Give this connection an ID, such as home");
         }
         if !(url.starts_with("http://") || url.starts_with("https://")) {
-            return Err("Base URL must start with http:// or https://");
+            return Err("Start the qBittorrent address with http:// or https://");
         }
         if url.contains('@') {
-            return Err("Do not embed credentials in URL; use the Write-Only Vault Password field");
+            return Err("Remove the login details from the address. Use the username and password fields below.");
         }
         let maps: Vec<Value> = self
             .maps
@@ -1884,11 +2044,11 @@ impl QbitFormSignals {
         let binp = self.binary_path.get_untracked().trim().to_string();
         let lts = self.lt_series.get_untracked();
         if prof.contains("..") || binp.contains("..") {
-            return Err("Profile dir and binary path cannot contain '..'");
+            return Err("The profile folder and program path cannot contain '..'");
         }
         let ak = self.api_key.get_untracked().trim().to_string();
         if !ak.is_empty() && !is_valid_qbit_api_key_fmt(&ak) {
-            return Err("API key must match qbt_<28 alphanumeric chars> (32 chars total)");
+            return Err("An API key starts with qbt_ followed by 28 letters or numbers.");
         }
         let mut obj = crate::json_lite::Map::new();
         obj.insert("id".into(), json!(id));
@@ -1933,7 +2093,7 @@ fn save_qbit_vault_secret(
         on_done();
         return;
     }
-    let key = crate::api::fmt_wrap("clients.qbittorrent.", id, suffix);
+    let key = connection_secret_key(id, suffix);
     let mut cb = Some(on_done);
     spawn_req_cb(
         app,
@@ -1957,16 +2117,57 @@ fn open_qbit_prefs(app: AppState, id: String) {
 }
 
 #[inline(never)]
+// Keep the existing draft mounted when following a setup link.
+fn focus_connection() {
+    request_animation_frame(move || {
+        let Some(el) = crate::api::document().get_element_by_id("qbit-connection-form") else {
+            return;
+        };
+        if let Ok(heading) = wasm_bindgen::JsCast::dyn_into::<web_sys::HtmlElement>(el) {
+            let _ = heading.focus();
+            heading.scroll_into_view();
+        }
+    });
+}
+
+fn next_connection_id(existing: &[Value]) -> String {
+    let used = existing
+        .iter()
+        .map(|value| s_field(value, &["id"]).to_ascii_lowercase())
+        .collect::<std::collections::HashSet<_>>();
+    if used.is_empty() {
+        return "qbittorrent".into();
+    }
+    (2..)
+        .map(|n| format!("qbit-{n}"))
+        .find(|id| !used.contains(id))
+        .unwrap()
+}
+
+fn open_download_settings() {
+    if let Some(section) = crate::api::document().get_element_by_id("setup-downloads") {
+        let _ = section.set_attribute("open", "");
+        if let Ok(Some(summary)) = section.query_selector("summary") {
+            if let Ok(summary) = wasm_bindgen::JsCast::dyn_into::<web_sys::HtmlElement>(summary) {
+                let _ = summary.focus();
+            }
+        }
+        section.scroll_into_view();
+    }
+}
+
 fn render_qbit_fleet_card(
     app: AppState,
     live_cfg: RwSignal<Value>,
     cfg_err: RwSignal<Option<String>>,
+    checks: SetupChecks,
 ) -> AnyView {
     let cfg_loaded = d::sig_bool(false);
     let cfg_seq = crate::components::dom::sig_u64(0);
     let form_open = d::sig_bool(false);
     let editing_orig_id = d::sig_opt_str();
     let form = QbitFormSignals::new();
+    let testing = d::sig_bool(false);
     let map_rem_in = d::sig_str("");
     let map_loc_in = d::sig_str("");
 
@@ -2023,7 +2224,11 @@ fn render_qbit_fleet_card(
         let esc = app.escape_tick.get();
         if esc != last_esc.get_untracked() {
             last_esc.set(esc);
-            if form_open.get_untracked() && app.danger_confirm.get_untracked().is_none() {
+            if form_open.get_untracked()
+                && !testing.get_untracked()
+                && !busy.get_untracked()
+                && app.danger_confirm.get_untracked().is_none()
+            {
                 form.clear_secrets();
                 form_open.set(false);
             }
@@ -2037,7 +2242,7 @@ fn render_qbit_fleet_card(
             "/api/v1/config".to_string(),
             Some(crate::views::ops::qbit_fleet_patch(&list)),
             Some(busy),
-            "Save qBit fleet failed",
+            "Could not save connections. If you changed a password or key, check the vault before retrying",
             Box::new(move |_| {
                 app.toast("ok", ok_msg);
                 let _ = form_open.try_set(false);
@@ -2057,25 +2262,57 @@ fn render_qbit_fleet_card(
         }
         let cfg = live_cfg.get_untracked();
         let cfg_list = collect_cfg_qbit_instances(&cfg);
-        let found = cfg_list
-            .iter()
-            .enumerate()
-            .find(|(idx, v)| cfg_instance_id(v, *idx) == id)
-            .map(|(_, v)| v.clone())
-            .or_else(|| {
-                app.qbit_instances.with_untracked(|snaps| {
-                    snaps
-                        .iter()
-                        .find(|s| s_field(s, &["instance_id"]) == id)
-                        .cloned()
-                })
-            });
-        if let Some(v) = found {
+        if busy.get_untracked() || testing.get_untracked() {
+            return;
+        }
+        if form_open.get_untracked() {
+            if editing_orig_id.get_untracked().as_deref() != Some(&id) {
+                app.toast(
+                    "warn",
+                    "Save or cancel the open connection before editing another one.",
+                );
+            }
+            focus_connection();
+            return;
+        }
+        let Some(v) = cfg_list.iter().find(|v| s_field(v, &["id"]) == id) else {
+            app.toast(
+                "warn",
+                "This connection changed. Refresh connections and try again.",
+            );
+            return;
+        };
+        {
             editing_orig_id.set(Some(id.clone()));
-            form.load_from_value(id, &v);
+            form.load_from_value(id, v);
+            test_out.set(Value::Null);
+            map_rem_in.set(String::new());
+            map_loc_in.set(String::new());
             form_open.set(true);
+            focus_connection();
         }
     };
+
+    Effect::new(move |_| {
+        if !checks.connect.get() || !cfg_loaded.get() || busy.get() {
+            return;
+        }
+        checks.connect.set(false);
+        if !form_open.get_untracked() {
+            let existing = collect_cfg_qbit_instances(&live_cfg.get_untracked());
+            let next = next_connection_id(&existing);
+            editing_orig_id.set(None);
+            form.reset_for_new(next);
+            if goals::current(app, checks.choice) == Goal::Monitor {
+                form.ro.set(true);
+            }
+            map_rem_in.set(String::new());
+            map_loc_in.set(String::new());
+            test_out.set(Value::Null);
+            form_open.set(true);
+        }
+        focus_connection();
+    });
 
     let run_full_diag = move |id: String| {
         let seq = diag_seq.get_untracked().wrapping_add(1);
@@ -2123,34 +2360,27 @@ fn render_qbit_fleet_card(
         "card",
         vec![
             d::card_head(
-                "qBittorrent connections",
-                "Connect qBittorrent 4 or 5. Check that Monarr can reach it and link downloads into your library.",
+                "qBittorrent 4 or 5",
+                "Test the connection before saving. Your default downloader stays the same.",
                 vec![
                     d::btn_dyn(
                         || "btn sm primary",
-                        move || !cfg_loaded.get() || busy.get(),
-                        || "Connect qBittorrent".to_string(),
+                        move || !cfg_loaded.get() || busy.get() || testing.get(),
                         move || {
-                            if !cfg_loaded.get_untracked() {
-                                return;
-                            }
-                            editing_orig_id.set(None);
-                            let n = app.qbit_instances.with_untracked(Vec::len);
-                            let next_id = if n == 0 {
-                                "primary".to_string()
+                            if form_open.get() {
+                                "Return to form"
                             } else {
-                                crate::api::fmt_pre("qbit-", &(n + 1))
-                            };
-                            form.reset_for_new(next_id);
-                            test_out.set(Value::Null);
-                            form_open.set(true);
+                                "Connect qBittorrent"
+                            }
+                            .to_string()
                         },
+                        move || checks.connect.set(true),
                     ),
                     d::btn_icon(
                         "btn sm",
                         IconKind::Refresh,
                         14,
-                        "Refresh Fleet",
+                        "Refresh connections",
                         move || {
                             fetch_qbit_instances(app);
                             reload_cfg();
@@ -2178,7 +2408,10 @@ fn render_qbit_fleet_card(
                     );
                 }
                 if !cfg_loaded.get() {
-                    return crate::components::dom::div_s("field-hint", "Loading live config before enabling fleet mutations...");
+                    return crate::components::dom::div_s(
+                        "field-hint",
+                        "Loading saved connections…",
+                    );
                 }
                 d::empty()
             })),
@@ -2187,17 +2420,14 @@ fn render_qbit_fleet_card(
                 let fleet_err = app.qbit_fleet_error.get();
                 if snaps.is_empty() {
                     if let Some(err) = fleet_err {
-                        return warn_banner_pre("qBittorrent fleet refresh failed: ", &err);
+                        return warn_banner_pre("Could not load qBittorrent connections: ", &err);
                     }
-                    return d::empty_state(
-                        "No qBittorrent instances configured",
-                        "Click 'Connect qBittorrent' above to connect qBittorrent 4.x or 5.x with Vault credentials and path mappings.",
-                    );
+                    return d::empty();
                 }
                 let mut cards: Vec<AnyView> = Vec::with_capacity(snaps.len() + 1);
                 if let Some(err) = fleet_err {
                     cards.push(warn_banner_pre(
-                        "qBittorrent fleet poll failed (showing last known state): ",
+                        "Could not refresh connections. Showing the last update: ",
                         &err,
                     ));
                 }
@@ -2246,7 +2476,7 @@ fn render_qbit_fleet_card(
                         let id_lbl_diag = format!("Check connection and folders for {title}");
                         let id_lbl_pref = format!("VPN and settings for {title}");
                         let id_lbl_ed = format!("Edit {title}");
-                        let id_lbl_del = format!("Remove {title}");
+                        let id_lbl_del = format!("Disconnect {title}");
                         let title_del = title.clone();
                         crate::components::dom::el1("subbox stack g-8", crate::components::dom::el2("row", crate::components::dom::el2("stack g-4 mw-0 f-1", d::el(
                                                     "flex wrap g-6 ai-c",
@@ -2283,47 +2513,46 @@ fn render_qbit_fleet_card(
                                                     }),
                                                 ), d::btn_aria_boxed(
                                                     "btn xs danger",
-                                                    "Remove".to_string(),
+                                                    "Disconnect".to_string(),
                                                     id_lbl_del,
                                                     String::new(),
                                                     !cfg_loaded.get_untracked() || busy.get_untracked(),
                                                     Box::new(move || {
+                                                        if busy.get_untracked() || testing.get_untracked() {return;}
                                                         if !cfg_loaded.get_untracked() {
                                                             app.toast("warn", "Configuration is not loaded yet; retry before removing.");
                                                             return;
                                                         }
                                                         let cfg = live_cfg.get_untracked();
                                                         let all = collect_cfg_qbit_instances(&cfg);
-                                                        let is_primary = all.first().is_some_and(|v| cfg_instance_id(v, 0) == id_del);
-                                                        let remaining: Vec<Value> = all
-                                                            .into_iter()
-                                                            .enumerate()
-                                                            .filter(|(idx, v)| {
-                                                                cfg_instance_id(v, *idx) != id_del
-                                                            })
-                                                            .map(|(_, v)| v)
-                                                            .collect();
+                                                        let Ok(Some(pos)) = connection_position(&all, Some(&id_del), &id_del) else {
+                                                            app.toast("warn", "Refresh connections before removing this connection.");
+                                                            return;
+                                                        };
+                                                        let is_primary = pos == 0;
+                                                        let mut remaining = all;
+                                                        remaining.remove(pos);
                                                         let promo = if is_primary && !remaining.is_empty() {
-                                                            " Removing primary promotes the next instance to primary."
+                                                            " The next connection will become the primary qBittorrent connection."
                                                         } else if remaining.is_empty() {
-                                                            " This removes the last qBittorrent instance and stops Guardian/transfer monitoring."
+                                                            " Monarr will stop monitoring qBittorrent until you reconnect it."
                                                         } else {
                                                             ""
                                                         };
                                                         let blast = format!(
-                                                            "{t_cnt} active torrent(s), {m_cnt} path map(s), {} remaining instance(s).{promo}",
+                                                            "This disconnects Monarr. Files and transfers stay in qBittorrent. Connections left in Monarr: {}.{promo}",
                                                             remaining.len()
                                                         );
                                                         app.danger_confirm.set(Some(crate::state::DangerConfirmReq {
-                                                            title: format!("Remove qBittorrent instance {title_del}?"),
-                                                            subtitle: format!("Instance ID: {id_del}"),
+                                                            title: format!("Disconnect {title_del}?"),
+                                                            subtitle: format!("qBittorrent connection · {id_del}"),
                                                             blast_summary: blast,
-                                                            confirm_label: "Remove Instance".to_string(),
-                                                            ack_label: Some("I understand this updates the live qBittorrent fleet config.".to_string()),
+                                                            confirm_label: "Disconnect".to_string(),
+                                                            ack_label: Some("I understand Monarr will stop managing this connection.".to_string()),
                                                             endpoint: "/api/v1/config".to_string(),
                                                             method: "PATCH".to_string(),
                                                             payload: crate::views::ops::qbit_fleet_patch(&remaining),
-                                                            on_done_msg: "qBittorrent instance removed".to_string(),
+                                                            on_done_msg: "qBittorrent disconnected".to_string(),
                                                         }));
                                                     }),
                                                 ))))
@@ -2343,10 +2572,14 @@ fn render_qbit_fleet_card(
                     Box::new(move || fetch_qbit_ip_audit(app)),
                 );
                 if let Some(err) = audit_err {
-                    crate::components::dom::el2("stack g-6", card, warn_banner_pre(
-                                "IP audit refresh failed (showing last known state): ",
-                                &err,
-                            ))
+                    crate::components::dom::el2(
+                        "stack g-6",
+                        card,
+                        warn_banner_pre(
+                            "IP audit refresh failed (showing last known state): ",
+                            &err,
+                        ),
+                    )
                 } else {
                     card
                 }
@@ -2354,106 +2587,49 @@ fn render_qbit_fleet_card(
             d::show_if_boxed(
                 Box::new(move || form_open.get()),
                 Box::new(move || {
-                    d::el(
-                        "subbox stack g-10",
-                        vec![
-                            crate::components::dom::el2("row", d::strong_t(if editing_orig_id.get().is_some() {
-                                        "Edit qBittorrent Instance".to_string()
-                                    } else {
-                                        "Add qBittorrent Instance".to_string()
-                                    }), d::btn("btn xs ghost", "Close Form", move || {
-                                        form.clear_secrets();
-                                        form_open.set(false);
-                                    })),
-                            d::el(
-                                "two-col sensitive-text",
-                                vec![
-                                    d::field_input("Instance ID", "primary", form.id),
-                                    d::field_input("Display Name (optional)", "Home NAS qBit", form.name),
-                                    d::field_select(
-                                        "Deployment Mode",
-                                        form.mode,
-                                        &[
-                                            ("external", "External (BYO qBittorrent)"),
-                                            ("sidecar", "Sidecar (Docker Compose)"),
-                                            ("managed", "Managed (Local Supervisor)"),
-                                        ],
-                                    ),
-                                    d::field_input("Base URL", "http://127.0.0.1:8080", form.url),
-                                    d::field_input("Username", "admin", form.user),
-                                    d::field_input_ty(
-                                        "Password (Write-Only AES-256-GCM Vault)",
-                                        "password",
-                                        "Leave blank to keep existing secret",
-                                        form.pass,
-                                    ),
-                                    d::field_input_ty(
-                                        "WebUI API Key (Write-Only Vault, qBit 5.2+)",
-                                        "password",
-                                        "qbt_<28 chars> (leave blank to keep)",
-                                        form.api_key,
-                                    ),
-                                    d::field_input("Default Category (optional)", "tv-sonarr", form.def_cat),
-                                    d::field_input(
-                                        "Profile Dir (same-host DB/managed, optional)",
-                                        "/data/qbit-profile",
-                                        form.profile_dir,
-                                    ),
-                                    d::field_input(
-                                        "Binary Path (managed mode, optional)",
-                                        "/data/bin/qbittorrent-nox",
-                                        form.binary_path,
-                                    ),
-                                    d::field_select(
-                                        "libtorrent Series (pinned v5.3.1)",
-                                        form.lt_series,
-                                        &[
-                                            ("", "Auto / Default"),
-                                            ("lt21", "libtorrent 2.1.3"),
-                                            ("lt20", "libtorrent 2.0.16"),
-                                            ("lt12", "libtorrent 1.2.20"),
-                                        ],
-                                    ),
-                                ],
-                            ),
-                            crate::components::dom::el3("flex wrap g-10", d::checkbox_row(
-                                        "check-row",
-                                        "AutoRun HMAC Completion Hook (read-only helper)",
-                                        form.hook_en,
-                                    ), d::checkbox_row(
-                                        "check-row",
-                                        "Adaptive Speed Tuner (Discounted-UCB)",
-                                        form.tuner_en,
-                                    ), d::checkbox_row(
-                                        "check-row",
-                                        "Tuner Dry-Run Advisory Mode",
-                                        form.tuner_dry,
-                                    )),
-                            d::div_s("field-hint", "Monarr reads the queue and file list. With write access it can add, pause and remove transfers. In read-only mode, leave the category list blank to block all changes."),
-                            crate::components::dom::el2("two-col", d::checkbox_row(
-                                        "check-row",
-                                        "Read-only except for listed categories",
-                                        form.ro,
-                                    ), d::field_input(
-                                        "Categories Monarr can change (comma-separated)",
-                                        "tv-sonarr, movies-radarr",
-                                        form.cats,
-                                    )),
-                            crate::components::dom::el3("subbox stack g-6", crate::components::dom::span_s("field-label", "Folder paths · qBittorrent’s folder → the same folder on Monarr"), crate::components::dom::el3("flex wrap g-6", d::input_sig(
-                                                "text",
-                                                "input-sm sensitive-text f-1",
-                                                "Remote prefix (e.g. /downloads)",
-                                                map_rem_in,
-                                            ), d::input_sig(
-                                                "text",
-                                                "input-sm sensitive-text f-1",
-                                                "Local prefix (e.g. /mnt/nas/downloads)",
-                                                map_loc_in,
-                                            ), d::btn("btn xs", "+ Add Mapping", move || {
-                                                let r = map_rem_in.get_untracked().trim().to_string();
+                    let editing = editing_orig_id.get_untracked();
+                    let secret_hint = if editing.is_some() {
+                        "Leave blank to keep the saved value"
+                    } else {
+                        ""
+                    };
+                    let connection_id = if let Some(id) = editing.as_ref() {
+                        d::div_t("field-hint sensitive-text", format!("Connection ID · {id}"))
+                    } else {
+                        d::field_input("Connection ID", "home", form.id)
+                    };
+                    let fields = vec![
+                        d::el2("row", view! {<h3 tabindex="-1" id="qbit-connection-form">{if editing.is_some() {"Edit qBittorrent connection"} else {"Connect qBittorrent"}}</h3>}.into_any(), d::btn("btn xs ghost", "Cancel", move || {
+                            form.clear_secrets();
+                            form_open.set(false);
+                        })),
+                        d::div_s("field-hint", "Use the qBittorrent Web UI address that Monarr can reach. 127.0.0.1 only works when both share the same network host."),
+                        d::el("two-col sensitive-text",vec![
+                            d::field_input_ty("Web UI address","url", "http://127.0.0.1:8080", form.url),
+                            d::field_input("Username", "admin", form.user),
+                            d::field_input_ty("Password", "password", secret_hint, form.pass),
+                            d::field_input_ty("API key instead of a password (5.2 or newer)", "password", secret_hint, form.api_key),
+                        ]),
+                        d::el2("two-col sensitive-text", d::field_input("Connection name (optional)", "Home server", form.name), connection_id),
+                        d::checkbox_row("check-row", "Read only",form.ro),
+                        d::dyn_v_boxed(Box::new(move || {
+                            if !form.ro.get() {
+                                d::div_s("field-hint","Monarr can add, pause and remove transfers.")
+                            } else {
+                                d::el2("stack g-6",d::div_s("field-hint","Monarr can see transfers but cannot change them. You can allow new downloads in specific categories."),
+                                    d::field_input("Categories allowed for new downloads (optional)", "tv, movies",form.cats))
+                            }
+                        })),
+                        d::details_box_open("setup-options","", !form.maps.with_untracked(Vec::is_empty),
+                            d::text("Different folder paths on the two systems"),
+                            vec![d::el3("stack g-6", d::div_s("field-hint", "If the same folder has two names, enter both paths so Monarr can find finished downloads."),
+                            d::el3("flex wrap g-6", d::field_input("Path in qBittorrent","/downloads",map_rem_in),
+                                d::field_input("Path in Monarr","/mnt/nas/downloads",map_loc_in),
+                                d::btn("btn xs", "Add folder", move || {
+                                    let r = map_rem_in.get_untracked().trim().to_string();
                                                 let l = map_loc_in.get_untracked().trim().to_string();
                                                 if r.is_empty() || l.is_empty() {
-                                                    app.toast("warn", "Enter both remote and local prefixes");
+                                                    app.toast("warn", "Enter the path for each app.");
                                                     return;
                                                 }
                                                 if r.contains("..") || l.contains("..") {
@@ -2466,9 +2642,9 @@ fn render_qbit_fleet_card(
                                             })), d::dyn_v_boxed(Box::new(move || {
                                         let maps = form.maps.get();
                                         if maps.is_empty() {
-                                            return crate::components::dom::div_s("field-hint", "No path mappings (required only when qBit runs in a container/remote host with different mount paths).");
-                                        }
-                                        let rows: Vec<AnyView> = maps
+                                            return d::empty();
+                                    }
+                                    let rows: Vec<AnyView> = maps
                                             .into_iter()
                                             .enumerate()
                                             .map(|(idx, (r, l))| {
@@ -2492,13 +2668,37 @@ fn render_qbit_fleet_card(
                                             })
                                             .collect();
                                         d::el("stack g-4", rows)
-                                    }))),
-                            crate::components::dom::el2("flex wrap g-6", d::btn_busy_lbl(
+                            }))) ]),
+                        d::details_box("setup-options","", d::text("Advanced settings · hosting, categories and speed"),vec![
+                            d::el("two-col sensitive-text",vec![
+                                d::field_select("How qBittorrent runs", form.mode, &[
+                                    ("external", "Already running"),
+                                    ("sidecar", "Alongside Monarr in Docker Compose"),
+                                    ("managed", "Started by Monarr on this host"),
+                                ]),
+                                d::field_input("Default category (optional)", "tv", form.def_cat),
+                                d::field_input("Local profile folder (optional)", "/data/qbit-profile",form.profile_dir),
+                                d::field_input("Program path for managed mode (optional)", "/data/bin/qbittorrent-nox", form.binary_path),
+                                d::field_select("libtorrent version", form.lt_series, &[
+                                    ("", "Automatic"), ("lt21", "libtorrent 2.1.3"),
+                                    ("lt20", "libtorrent 2.0.16"), ("lt12", "libtorrent 1.2.20"),
+                                ]),
+                            ]),
+                            d::checkbox_row("check-row", "Use the signed completion hook to detect finished downloads", form.hook_en),
+                            d::checkbox_row("check-row", "Adjust transfer speeds automatically", form.tuner_en),
+                            d::show_if_boxed(Box::new(move || form.tuner_en.get()), Box::new(move || d::checkbox_row("check-row", "Only suggest speed changes", form.tuner_dry))),
+                        ]),
+                        d::el2("flex wrap g-6", d::btn_busy_dis(
                                         "btn sm",
-                                        "Test Connection",
+                                        "Test connection",
                                         "Testing...",
-                                        Box::new(move || busy.get()),
+                                        Box::new(move || testing.get()),
+                                        Box::new(move || testing.get() || busy.get() || !cfg_loaded.get()),
                                         Box::new(move || {
+                                            if map_rem_in.with_untracked(|s| !s.trim().is_empty()) || map_loc_in.with_untracked(|s| !s.trim().is_empty()) {
+                                                app.toast("warn","Choose Add folder or clear the two folder paths first.");
+                                                return;
+                                            }
                                             let mut cfg_obj = match form.build_payload() {
                                                 Ok(v) => v,
                                                 Err(msg) => {
@@ -2506,6 +2706,13 @@ fn render_qbit_fleet_card(
                                                     return;
                                                 }
                                             };
+                                            let list = collect_cfg_qbit_instances(&live_cfg.get_untracked());
+                                            let editing = editing_orig_id.get_untracked();
+                                            if let Err(msg) = connection_position(&list, editing.as_deref(), s_field(&cfg_obj, &["id"])) {
+                                                app.toast("warn", msg);
+                                                return;
+                                            }
+                                            test_out.set(Value::Null);
                                             let pw = form.pass.get_untracked();
                                             if !pw.is_empty() {
                                                 cfg_obj["password"] = json!(pw);
@@ -2519,7 +2726,7 @@ fn render_qbit_fleet_card(
                                                 "POST",
                                                 "/api/v1/qbit/instances/test".to_string(),
                                                 Some(cfg_obj),
-                                                Some(busy),
+                                                Some(testing),
                                                 "Connection test failed",
                                                 Box::new(move |v| {
                                                     let _ = test_out.try_set(v);
@@ -2528,13 +2735,17 @@ fn render_qbit_fleet_card(
                                         }),
                                     ), d::btn_busy_dis(
                                         "btn sm primary",
-                                        "Save Instance",
+                                        "Save connection",
                                         "Saving...",
                                         Box::new(move || busy.get()),
-                                        Box::new(move || !cfg_loaded.get() || busy.get()),
+                                        Box::new(move || !cfg_loaded.get() || busy.get() || testing.get()),
                                         Box::new(move || {
                                             if !cfg_loaded.get_untracked() {
                                                 app.toast("warn", "Configuration is not loaded yet; retry before saving.");
+                                                return;
+                                            }
+                                            if map_rem_in.with_untracked(|s| !s.trim().is_empty()) || map_loc_in.with_untracked(|s| !s.trim().is_empty()) {
+                                                app.toast("warn","Choose Add folder or clear the two folder paths first.");
                                                 return;
                                             }
                                             let new_obj = match form.build_payload() {
@@ -2550,16 +2761,11 @@ fn render_qbit_fleet_card(
                                             let orig = editing_orig_id.get_untracked();
                                             let cfg = live_cfg.get_untracked();
                                             let mut list = collect_cfg_qbit_instances(&cfg);
-                                            let match_key = orig.unwrap_or_else(|| id.clone());
-                                            if let Some(pos) = list
-                                                .iter()
-                                                .enumerate()
-                                                .position(|(i, v)| cfg_instance_id(v, i) == match_key)
-                                            {
-                                                list[pos] = new_obj;
-                                            } else {
-                                                list.push(new_obj);
-                                            }
+                                            let pos = match connection_position(&list, orig.as_deref(), &id) {
+                                                Ok(pos) => pos,
+                                                Err(msg) => {app.toast("warn", msg); return;}
+                                            };
+                                            update_connection(&mut list, pos, new_obj);
                                             let id_for_ak = id.clone();
                                             save_qbit_vault_secret(
                                                 app,
@@ -2567,7 +2773,7 @@ fn render_qbit_fleet_card(
                                                 ".password",
                                                 pw,
                                                 busy,
-                                                "Save Vault password failed",
+                                                "Could not save the password",
                                                 Box::new(move || {
                                                     save_qbit_vault_secret(
                                                         app,
@@ -2575,11 +2781,11 @@ fn render_qbit_fleet_card(
                                                         ".api_key",
                                                         ak,
                                                         busy,
-                                                        "Save Vault API key failed",
+                                                        "Could not save the key. A new password may already be in the vault",
                                                         Box::new(move || {
                                                             patch_fleet_list(
                                                                 list,
-                                                                "qBittorrent instance saved & hot-reloaded",
+                                                                "qBittorrent connection saved",
                                                             );
                                                         }),
                                                     );
@@ -2587,9 +2793,12 @@ fn render_qbit_fleet_card(
                                             );
                                         }),
                                     )),
-                            d::dyn_v_boxed(Box::new(move || render_qbit_test_result(&test_out.get()))),
-                        ],
-                    )
+                            view! {<div role="status">{move || render_qbit_test_result(&test_out.get())}</div>}.into_any(),
+                    ];
+                    view! {<fieldset class="subbox stack g-10 setup-connection" disabled=move || busy.get() || testing.get()
+                        on:input=move |_| test_out.set(Value::Null) on:change=move |_| test_out.set(Value::Null)>
+                        {fields}
+                    </fieldset>}.into_any()
                 }),
             ),
             d::dyn_v_boxed(Box::new(move || {
@@ -2601,19 +2810,31 @@ fn render_qbit_fleet_card(
                 }
                 let id_edit = diag_inst.get();
                 let id_prefs = id_edit.clone();
-                let mut kids = vec![crate::components::dom::el2("row", d::strong_t(crate::api::fmt_pre("Diagnostic Results", &(if id_edit.is_empty() {
-                                String::new()
-                            } else {
-                                crate::api::fmt_pre(" · ", &(id_edit))
-                            }))), crate::components::dom::el3("flex wrap g-4", d::btn("btn xs", "Edit Path Mappings", move || {
-                                    open_edit_for(id_edit.clone());
-                                }), d::btn("btn xs", "Open VPN and settings", move || {
-                                    open_qbit_prefs(app, id_prefs.clone());
-                                }), d::btn("btn xs ghost", "Dismiss", move || {
-                                    diag_err.set(None);
-                                    diag_out.set(Value::Null);
-                                    verify_out.set(Value::Null);
-                                })))];
+                let mut kids = vec![crate::components::dom::el2(
+                    "row",
+                    d::strong_t(crate::api::fmt_pre(
+                        "Diagnostic Results",
+                        &(if id_edit.is_empty() {
+                            String::new()
+                        } else {
+                            crate::api::fmt_pre(" · ", &(id_edit))
+                        }),
+                    )),
+                    crate::components::dom::el3(
+                        "flex wrap g-4",
+                        d::btn("btn xs", "Edit Path Mappings", move || {
+                            open_edit_for(id_edit.clone());
+                        }),
+                        d::btn("btn xs", "Open VPN and settings", move || {
+                            open_qbit_prefs(app, id_prefs.clone());
+                        }),
+                        d::btn("btn xs ghost", "Dismiss", move || {
+                            diag_err.set(None);
+                            diag_out.set(Value::Null);
+                            verify_out.set(Value::Null);
+                        }),
+                    ),
+                )];
                 if let Some(err) = d_err {
                     kids.push(warn_banner_pre("Instance diagnose failed: ", &err));
                 }
@@ -2631,6 +2852,7 @@ pub fn setup_workspace() -> AnyView {
     let cfg_err = d::sig_opt_str();
     let optional_open = d::sig_bool(false);
     let checks = SetupChecks {
+        connect: d::sig_bool(false),
         choice: RwSignal::new(crate::api::get_stored("monarr_setup_goal").unwrap_or_default()),
         client: d::sig_str("any"),
         routing: d::sig_null(),
@@ -3043,17 +3265,16 @@ pub fn setup_workspace() -> AnyView {
                 Box::new(move || render_port_summary(port_out.get())),
             ));
 
-    let qbit_fleet_card = render_qbit_fleet_card(app, live_cfg, cfg_err);
+    let qbit_fleet_card = render_qbit_fleet_card(app, live_cfg, cfg_err, checks);
 
     crate::components::dom::el4(
         "page-wrap",
         onboarding_card,
-        d::details_box(
-            "card",
-            "",
-            d::text("Download settings · qBittorrent"),
-            vec![qbit_fleet_card],
-        ),
+        view! { <details class="card setup-downloads" id="setup-downloads">
+            <summary>"qBittorrent connections"</summary>
+            {qbit_fleet_card}
+        </details> }
+        .into_any(),
         d::details_box(
             "card",
             "",
@@ -3144,9 +3365,34 @@ mod tests {
         });
         let list = collect_cfg_qbit_instances(&cfg);
         assert_eq!(list.len(), 2);
-        assert_eq!(cfg_instance_id(&list[0], 0), "primary");
-        assert_eq!(cfg_instance_id(&list[1], 1), "seedbox");
-        assert_eq!(cfg_instance_id(&json!({}), 2), "qbit-3");
+        assert_eq!(list[0]["id"].as_str(), Some("qbittorrent"));
+        assert_eq!(list[1]["id"].as_str(), Some("seedbox"));
+        assert_eq!(
+            connection_secret_key("qbittorrent", ".password"),
+            "clients.qbittorrent.password"
+        );
+        assert_eq!(
+            connection_secret_key("seedbox", ".api_key"),
+            "clients.qbittorrent.seedbox.api_key"
+        );
+        assert!(connection_position(&list, None, "SEEDBOX").is_err());
+        assert!(connection_position(&list, None, "bad id").is_err());
+        assert!(connection_position(&list, Some("gone"), "gone").is_err());
+        assert_eq!(connection_position(&list, None, "nas"), Ok(None));
+    }
+
+    #[test]
+    fn connection_edit_keeps_vpn_settings_and_respects_existing_ids() {
+        let mut list = collect_cfg_qbit_instances(&json!({"clients":{
+            "qbittorrent":{"url":"http://local"},
+            "qbittorrent_instances":[{"id":"qbit-2","url":"http://box","require_vpn_bound":true},{"url":"http://other"}]
+        }}));
+        assert_eq!(list[2]["id"].as_str(), Some("qbittorrent-3"));
+        assert_eq!(next_connection_id(&list), "qbit-3");
+        let pos = connection_position(&list, Some("qbit-2"), "qbit-2").unwrap();
+        update_connection(&mut list, pos, json!({"display_name":"Kitchen"}));
+        assert_eq!(list[1]["require_vpn_bound"].as_bool(), Some(true));
+        assert_eq!(list[1]["display_name"].as_str(), Some("Kitchen"));
     }
 
     #[test]
