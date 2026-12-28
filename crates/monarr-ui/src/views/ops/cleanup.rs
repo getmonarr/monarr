@@ -1535,6 +1535,18 @@ impl Cleanup {
         let px = data["target_resolution"].as_u64().unwrap_or(720);
         let all = arr_field(data, &["files"]);
         let hold = s_field(data, &["hold"]).to_string();
+        if all.is_empty()
+            && arr_field(data, &["interrupted"]).is_empty()
+            && !data["last_check"].is_object()
+            && !data["fleet_blocker"].is_object()
+        {
+            let app = self.app;
+            return el2("stack", empty_state_actions(
+                "No matching duplicates found",
+                "Monarr compares copies of the same movie or episode in your library. Add existing files by importing their folders.",
+                vec![btn("btn","Open Library",move || app.navigate(Route::Library(LibraryTab::All)))]
+            ), if hold.is_empty(){empty()}else{div_t("field-hint",hold)});
+        }
         let mut head = vec![
             h3_t(
                 "",

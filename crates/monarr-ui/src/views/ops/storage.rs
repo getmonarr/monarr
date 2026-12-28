@@ -28,7 +28,13 @@ pub(in crate::views) fn workspace(app: AppState) -> AnyView {
             Box::new(move |result| {
                 if seq.is_current(id) {
                     match result {
-                        Ok(v) if v["policy"]["rules"].is_array() => current.set(v),
+                        Ok(v)
+                            if v["policy"]["rules"].is_array()
+                                && v["files"].is_array()
+                                && v["seeds"].is_array() =>
+                        {
+                            current.set(v)
+                        }
                         Ok(_) => error.set("The storage report is incomplete.".into()),
                         Err(e) => error.set(e.to_string()),
                     }
@@ -36,51 +42,62 @@ pub(in crate::views) fn workspace(app: AppState) -> AnyView {
             }),
         );
     });
-    crate::components::dom::el3("page-wrap library-storage", h2_cls("workspace-title", vec![text("Storage & seeding")]), crate::components::dom::el2("banner info flex wrap", crate::components::dom::span_s("field-hint", "Looking to delete duplicate 1080p or 720p files? Use the faster grouped cleanup view."), btn("btn sm", "Open Duplicates & cleanup", move || {
-                        app.navigate(Route::Library(LibraryTab::Duplicates))
-                    })), dyn_v(move || {
-                if !error.get().is_empty() {
+    el2(
+        "page-wrap library-storage",
+        el2(
+            "workspace-heading",
+            h2_cls("workspace-title", vec![text("Storage & seeding")]),
+            btn("btn sm", "Review duplicates", move || {
+                app.navigate(Route::Library(LibraryTab::Duplicates))
+            }),
+        ),
+        dyn_v(move || {
+            if !error.get().is_empty() {
+                return el_role(
+                    "banner danger",
+                    "alert",
+                    String::new(),
+                    false,
+                    vec![
+                        span_t("sensitive-text", error.get()),
+                        btn("btn", "Retry", move || app.trigger_refresh()),
+                    ],
+                );
+            }
+            current.with(|data| {
+                if data.is_null() {
                     return el_role(
-                        "banner danger",
-                        "alert",
+                        "card",
+                        "status",
                         String::new(),
                         false,
-                        vec![
-                            span_t("sensitive-text", error.get()),
-                            btn("btn", "Retry", move || app.trigger_refresh()),
-                        ],
+                        vec![text("Checking files and seeding rules…")],
                     );
                 }
-                current.with(|data| {
-                    if data.is_null() {
-                        return el_role(
-                            "card",
-                            "status",
-                            String::new(),
-                            false,
-                            vec![text("Checking files and seeding rules…")],
-                        );
+                let preview = sig_null();
+                let report = Signal::derive(move || {
+                    if preview.with(Value::is_null) {
+                        current
+                    } else {
+                        preview
                     }
-                    let preview = sig_null();
-                    let report = Signal::derive(move || {
-                        if preview.with(Value::is_null) {
-                            current
-                        } else {
-                            preview
-                        }
-                    });
-                    vec![
-                        dyn_v(move || {
-                            report
-                                .get()
-                                .with(|v| metrics(v, !preview.with(Value::is_null)))
-                        }),
-                        policy_form(app, data, preview),
-                        inventory(report),
-                    ]
-                    .into_any()
-                })
-            }))
+                });
+                vec![
+                    dyn_v(move || {
+                        report
+                            .get()
+                            .with(|v| metrics(app, v, !preview.with(Value::is_null)))
+                    }),
+                    policy_form(app, data, preview),
+                    show_if(
+                        move || report.get().with(has_inventory) || !preview.with(Value::is_null),
+                        move || inventory(report),
+                    ),
+                ]
+                .into_any()
+            })
+        }),
+    )
 }
 
 pub(super) fn size(row: &Value, key: &str) -> String {
@@ -143,11 +160,47 @@ fn replacement_history(space: &Value) -> String {
     )
 }
 
-fn metrics(data: &Value, preview: bool) -> AnyView {
+fn has_inventory(data: &Value) -> bool {
+    !arr_field(data, &["files"]).is_empty() || !arr_field(data, &["seeds"]).is_empty()
+}
+
+fn metrics(app: AppState, data: &Value, preview: bool) -> AnyView {
     let policy = &data["policy"];
     let px = target_resolution(policy);
     let enabled = b_field(policy, &["enabled"]);
     let permanent = enabled && b_field(policy, &["permanent_delete"]);
+    if !preview && !has_inventory(data) {
+        let mut rows = vec![empty_state_actions(
+            "No videos or transfers to review",
+            "Import your media folders to see file sizes here. Connect a torrent client to track how long files need to stay available.",
+            vec![btn("btn primary","Open Library",move || app.navigate(Route::Library(LibraryTab::All))),
+                btn("btn","Open Setup",move || app.navigate(Route::Settings(crate::state::SettingsTab::Setup)))],
+        )];
+        let history = &data["replacement_space"];
+        if history["files"].as_u64().is_some_and(|n| n > 0) {
+            rows.push(div_t("field-hint", replacement_history(history)));
+        }
+        let warnings = str_list(data, "warnings");
+        let mut checks = vec![div_t("field-hint", replacement_seeding(policy))];
+        for warning in warnings {
+            if enabled
+                || b_field(policy, &["cleanup_replaced"])
+                || warning.contains("unavailable")
+                || warning.contains("locked")
+            {
+                rows.push(div_t("banner warn sensitive-text", warning));
+            } else {
+                checks.push(div_t("field-hint sensitive-text", warning));
+            }
+        }
+        rows.push(details_box(
+            "card stack",
+            "",
+            text("What would prevent cleanup?"),
+            checks,
+        ));
+        return el("stack", rows);
+    }
     let mut totals = vec![crate::components::dom::el2(
         "",
         text_s(crate::api::fmt_wrap("Files outside ", &px, "p")),
@@ -624,7 +677,15 @@ fn confirm(app: AppState, preview: &Value) {
 }
 
 fn inventory(report: Signal<RwSignal<Value>>) -> AnyView {
-    let tab = sig_str("files");
+    let tab = sig_str(
+        if report.get_untracked().with_untracked(|v| {
+            arr_field(v, &["files"]).is_empty() && !arr_field(v, &["seeds"]).is_empty()
+        }) {
+            "seeds"
+        } else {
+            "files"
+        },
+    );
     let query = sig_str("");
     let scope = sig_str("");
     let sort = sig_str("");
@@ -661,7 +722,7 @@ fn inventory(report: Signal<RwSignal<Value>>) -> AnyView {
         crate::components::dom::el3(
             "library-filters",
             segmented_cb(
-                vec![("files", "Library files"), ("seeds", "Seeds & bonuses")],
+                vec![("files", "Library files"), ("seeds", "Seeding & bonuses")],
                 tab,
                 move |key| {
                     tab.set(key.to_string());
@@ -758,21 +819,19 @@ fn inventory(report: Signal<RwSignal<Value>>) -> AnyView {
                         .collect();
                     crate::api::sort_slice_by_key(&mut rows, |r| priority(r, &order, seeds()));
                     if rows.is_empty() {
-                        return div_t(
-                            "card",
-                            if search.is_empty() && filter == "cleanup_ready" {
-                                "No originals qualify for permanent deletion. Select All files to review protections."
-                            } else if search.is_empty() && filter.is_empty() {
-                                if seeds() {
-                                    "No transfer data available."
-                                } else {
-                                    "No video files found."
-                                }
-                            } else {
-                                "No results match these filters."
-                            }
-                            .into(),
-                        );
+                        if !search.is_empty() || (!filter.is_empty() && filter != "cleanup_ready") {
+                            return el2("card flex wrap", text("No results match these filters."), btn("btn sm", "Clear filters",move || {
+                                scope.set(String::new());
+                                query.set(String::new());
+                            }));
+                        }
+                        return div_s("card",if filter == "cleanup_ready" {
+                            "No originals qualify for permanent deletion. Select All files to review protections."
+                        }else if seeds() {
+                            "No transfer data available."
+                        }else {
+                            "No video files found."
+                        });
                     }
                     let count = rows.len();
                     let start = offset.get().min((count - 1) / PAGE_SIZE * PAGE_SIZE);

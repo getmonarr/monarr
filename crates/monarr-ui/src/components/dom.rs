@@ -1270,6 +1270,21 @@ pub fn labelled_control(label: &'static str, control: AnyView) -> AnyView {
         .into_any()
 }
 
+/// An empty workspace should answer both “where am I?” and “what can I do here?”.
+#[inline(never)]
+pub fn empty_state_actions(
+    title: &'static str,
+    detail: &'static str,
+    actions: Vec<AnyView>,
+) -> AnyView {
+    el3(
+        "card workspace-empty",
+        h3_t("", title.into()),
+        p_s("workspace-description", detail),
+        el("flex wrap g-8", actions),
+    )
+}
+
 #[inline(never)]
 pub fn card_head(title: &'static str, sub: &'static str, right: Vec<AnyView>) -> AnyView {
     card_head_sub(title, sub.to_string(), right)

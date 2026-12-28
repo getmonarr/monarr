@@ -398,3 +398,15 @@
   .qd-num-input { max-width:none; min-height:44px; }
   .qd-preview-txt { white-space:normal; }
 }
+
+.workspace-empty {
+  display: grid; justify-items: center; gap: 12px; text-align: center;
+  padding: clamp(24px, 4vw, 48px) var(--pad-card); overflow-wrap: anywhere;
+}
+.workspace-empty > h3 { margin: 0; font-size: var(--text-lg); }
+.workspace-empty > p { margin: 0; max-width: 54ch; }
+.workspace-empty > .flex { justify-content:center; }
+.workspace-empty > .flex:empty { display:none; }
+@media (max-width: 520px) {
+  .workspace-empty .btn { min-height:44px; white-space:normal; }
+}
