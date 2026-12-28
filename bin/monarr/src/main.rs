@@ -90,6 +90,10 @@ enum Commands {
         /// Optional override for web server bind address (e.g. 0.0.0.0:8787)
         #[arg(long)]
         bind: Option<String>,
+        /// Leave interrupted duplicate cleanup on hold until an administrator chooses Check files again
+        #[cfg(all(feature = "guardian", feature = "media-tv"))]
+        #[arg(long, env = "MONARR_DEFER_CLEANUP_RECOVERY")]
+        defer_cleanup_recovery: bool,
     },
     /// Run native Model Context Protocol (MCP) server over stdio for agentic control
     Mcp,
@@ -2067,7 +2071,11 @@ async fn async_main(cli: Cli) -> Result<()> {
                 anyhow::bail!("'mcp' Cargo feature is not compiled in this binary");
             }
         }
-        Commands::Serve { bind } => {
+        Commands::Serve {
+            bind,
+            #[cfg(all(feature = "guardian", feature = "media-tv"))]
+            defer_cleanup_recovery,
+        } => {
             let mut cfg = MonarrConfig::load_or_default(&cli.config)?;
             let bind_override = bind.or_else(|| {
                 std::env::var("MONARR_BIND")
@@ -2086,7 +2094,8 @@ async fn async_main(cli: Cli) -> Result<()> {
             let rt = MonarrRuntime::build_for_serve_with_bind(cfg, bind_override).await?;
             rt.registry.start_enabled().await;
             #[cfg(all(feature = "guardian", feature = "media-tv"))]
-            if rt.registry.is_enabled_sync(monarr_core::ModuleId::Guardian)
+            if !defer_cleanup_recovery
+                && rt.registry.is_enabled_sync(monarr_core::ModuleId::Guardian)
                 && rt.registry.is_enabled_sync(monarr_core::ModuleId::MediaTv)
             {
                 let runner = std::sync::Arc::clone(&rt);

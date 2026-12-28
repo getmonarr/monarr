@@ -91,9 +91,10 @@ const MIGRATION_0076: &str = include_str!("../migrations/0076_livetv_vod_explore
 const MIGRATION_0077: &str = include_str!("../migrations/0077_notification_retry_deadlines.sql");
 const MIGRATION_0078: &str = include_str!("../migrations/0078_catalog_revision.sql");
 const MIGRATION_0079: &str = include_str!("../migrations/0079_pending_reviewed_cleanup.sql");
+const MIGRATION_0080: &str = include_str!("../migrations/0080_unresolved_cleanup_records.sql");
 
 /// Latest schema migration version applied by [`Database::open`].
-pub const LATEST_SCHEMA_VERSION: i64 = 79;
+pub const LATEST_SCHEMA_VERSION: i64 = 80;
 
 /// SQLite `PRAGMA application_id` stamped on `monarr.db` (`"MNRD"` = `0x4d4e5244`).
 pub const MONARR_DB_APPLICATION_ID: i32 = 0x4D4E_5244;
@@ -2056,6 +2057,9 @@ impl Database {
         }
         if max_version >= 79 {
             apply_sql_migration_tx(conn, 79, "migration 0079", MIGRATION_0079)?;
+        }
+        if max_version >= 80 {
+            apply_sql_migration_tx(conn, 80, "migration 0080", MIGRATION_0080)?;
         }
         Ok(())
     }

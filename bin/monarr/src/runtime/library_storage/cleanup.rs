@@ -912,14 +912,6 @@ impl MonarrRuntime {
     }
 
     async fn cleanup_report(&self, policy: &StoragePolicy) -> Result<Value> {
-        let videos = self
-            .video_inventory(Inventory::Full, policy.target_resolution)
-            .await?;
-        let (seeds, hold) = self.cleanup_seeds(policy).await;
-        let fleet_blocker = self.preflight_blocker(hold).await;
-        let mut rows = self
-            .cleanup_rows(policy, &videos, &seeds, hold, None)
-            .await?;
         let mut interrupted = if self.library_cleanup.update(|p| p.active()) {
             Vec::new()
         } else {
@@ -944,6 +936,23 @@ impl MonarrRuntime {
                 row["check"] = reason.clone();
             }
         }
+        // An unidentified survivor could be any of the candidates. Skip the
+        // catalog and client scans and show the single database warning.
+        if interrupted.iter().any(|r| r["unreadable"] == true) {
+            return Ok(json!({
+                "target_resolution":policy.target_resolution,
+                "interrupted":interrupted, "last_check":last_check, "job":self.cleanup_snapshot(),
+                "files":[], "torrents":[], "hold":null, "available_bytes":null, "fleet_blocker":null
+            }));
+        }
+        let videos = self
+            .video_inventory(Inventory::Full, policy.target_resolution)
+            .await?;
+        let (seeds, hold) = self.cleanup_seeds(policy).await;
+        let fleet_blocker = self.preflight_blocker(hold).await;
+        let mut rows = self
+            .cleanup_rows(policy, &videos, &seeds, hold, None)
+            .await?;
         // Neither side of an unconfirmed pair belongs in the ordinary list.
         let pending: HashSet<_> = interrupted
             .iter()

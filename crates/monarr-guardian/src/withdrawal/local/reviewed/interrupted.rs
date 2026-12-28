@@ -137,35 +137,79 @@ impl Evidence {
     }
 }
 
-// Match migration 79. Pin this lookup to the small set of unresolved
-// operations. A full history scan per candidate would make bulk review quadratic.
-macro_rules! unresolved {
-    () => {
-        " FROM kv_settings INDEXED BY idx_pending_reviewed_cleanup
-          WHERE key GLOB 'library.storage.reviewed.v1.*'
-            AND CASE WHEN json_valid(value_json) THEN json_extract(value_json,'$.state')
-                     ELSE 'pending' END = 'pending' "
-    };
+// Match migration 80. Every candidate checks only the unresolved set.
+// Decode each record separately so a damaged entry cannot hide its neighbors.
+// A null entry means we cannot even identify the pair. Never expose its data.
+fn visit_unresolved(c: &Connection, mut stop: impl FnMut(&str, Value) -> bool) -> Result<bool> {
+    let mut statement = c
+        .prepare_cached(
+            "SELECT key, value_json FROM kv_settings INDEXED BY idx_pending_reviewed_cleanup
+             WHERE key GLOB 'library.storage.reviewed.v1.*'
+               AND CASE WHEN json_valid(value_json)
+                        THEN coalesce(json_extract(value_json, '$.state') IN ('deleted', 'retained'), 0)
+                        ELSE 0 END = 0
+             ORDER BY updated_at, key",
+        )
+        .map_err(db_error)?;
+    let mut rows = statement.query([]).map_err(db_error)?;
+    while let Some(row) = rows.next().map_err(db_error)? {
+        let key: String = row.get(0).map_err(db_error)?;
+        let receipt = row
+            .get_ref(1)
+            .map_err(db_error)?
+            .as_str()
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+            .filter(|v| {
+                let Some(old) = v["old"].as_str() else {
+                    return false;
+                };
+                v["state"] == "pending"
+                    && !old.trim().is_empty()
+                    && key.strip_prefix(DELETED) == Some(old)
+                    && v["replacement"]
+                        .as_str()
+                        .is_some_and(|new| !new.trim().is_empty() && new != old)
+            })
+            .unwrap_or(Value::Null);
+        if stop(&key, receipt) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Reuse the protected IDs for one review batch on the same connection.
+/// Committing a deletion always reads the current holds again in begin().
+#[derive(Default)]
+pub(super) struct Holds {
+    unidentified: bool,
+    files: std::collections::HashSet<String>,
+}
+
+impl Holds {
+    pub(super) fn load(c: &Connection) -> Result<Self> {
+        let mut holds = Self::default();
+        holds.unidentified = visit_unresolved(c, |_, receipt| {
+            let (Some(old), Some(kept)) =
+                (receipt["old"].as_str(), receipt["replacement"].as_str())
+            else {
+                return true;
+            };
+            holds.files.insert(old.to_owned());
+            holds.files.insert(kept.to_owned());
+            false
+        })?;
+        Ok(holds)
+    }
+
+    pub(super) fn protects(&self, old: &str, new: &str) -> bool {
+        self.unidentified || self.files.contains(old) || self.files.contains(new)
+    }
 }
 
 pub(in crate::withdrawal::local) fn pending(c: &Connection, old: &str, new: &str) -> Result<bool> {
-    c.prepare_cached(concat!(
-        "SELECT EXISTS(SELECT 1",
-        unresolved!(),
-        "AND (key IN (?1,?2) OR json_extract(value_json,'$.replacement') IN (?3,?4)))"
-    ))
-    .and_then(|mut q| {
-        q.query_row(
-            params![
-                format!("{DELETED}{old}"),
-                format!("{DELETED}{new}"),
-                old,
-                new
-            ],
-            |r| r.get(0),
-        )
-    })
-    .map_err(db_error)
+    Ok(Holds::load(c)?.protects(old, new))
 }
 
 pub(super) async fn begin(db: &Database, mut receipt: Value) -> Result<Value> {
@@ -214,21 +258,12 @@ impl GuardianEngine {
     async fn interrupted_reviews(&self) -> Result<Vec<(String, Value)>> {
         self.db
             .with_conn_background(|c| {
-                let mut q = c
-                    .prepare_cached(concat!(
-                        "SELECT key,value_json",
-                        unresolved!(),
-                        "ORDER BY updated_at,key"
-                    ))
-                    .map_err(db_error)?;
-                let rows = q
-                    .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-                    .map_err(db_error)?;
-                rows.map(|row| {
-                    let (key, raw) = row.map_err(db_error)?;
-                    Ok((key, serde_json::from_str(&raw).map_err(|_| held())?))
-                })
-                .collect()
+                let mut reviews = Vec::new();
+                visit_unresolved(c, |key, value| {
+                    reviews.push((key.to_owned(), value));
+                    false
+                })?;
+                Ok(reviews)
             })
             .await
     }
@@ -238,6 +273,10 @@ impl GuardianEngine {
     pub async fn interrupted_cleanup_files(&self) -> Result<Vec<Value>> {
         let mut files = Vec::new();
         for (_, receipt) in self.interrupted_reviews().await? {
+            if receipt.is_null() {
+                files.push(json!({"unreadable":true, "check":"receipt"}));
+                continue;
+            }
             let mut entry = json!({
                 "id":receipt["old"], "keep_id":receipt["replacement"], "at":receipt["at"],
                 "operation":receipt["operation"], "legacy":receipt["evidence"].is_null()

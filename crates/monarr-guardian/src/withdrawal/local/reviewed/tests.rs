@@ -1840,6 +1840,54 @@ async fn interrupted_delete_protects_the_survivor_from_a_later_cleanup() -> Resu
 }
 
 #[tokio::test]
+async fn interrupted_delete_keeps_damaged_records_visible_and_preserves_other_results() -> Result<()>
+{
+    let f = Fixture::new().await?;
+    let review = f.review(4).await?.unwrap();
+    f.db.with_conn(|c| {
+        c.execute_batch(
+            "CREATE TEMP TRIGGER stop_before_unlink BEFORE UPDATE OF superseded ON media_files
+             BEGIN SELECT RAISE(ABORT,'simulated interruption'); END;",
+        )
+        .unwrap();
+        Ok(())
+    })
+    .await?;
+    assert!(f.delete(4, &review.fingerprint).await.is_err());
+    f.db.with_conn(|c| {
+        c.execute_batch(
+            r#"INSERT INTO kv_settings (key, value_json, updated_at) VALUES
+               ('library.storage.reviewed.v1.bad','{"original":"/private/path"', '0'),
+               ('library.storage.reviewed.v1.empty','{"old":"empty","replacement":"new2"}', '1'),
+               ('library.storage.reviewed.v1.unknown','{"state":"unexpected"}', '2');"#,
+        )
+        .unwrap();
+        Ok(())
+    })
+    .await?;
+    // A broken record before a valid intent must not swallow the whole result.
+    let files = f.g.interrupted_cleanup_files().await?;
+    assert_eq!(files.len(), 4);
+    assert_eq!(files[3]["keep_id"], "new4");
+    assert_eq!(files[0], json!({"unreadable":true, "check":"receipt"}));
+    assert!(!json!(files).to_string().contains("/private/path"));
+    let result = f.g.reconcile_reviewed_cleanup().await?;
+    assert_eq!(result["retained"], 1);
+    assert_eq!(result["uncertain"], 3);
+    assert_eq!(f.g.interrupted_cleanup_files().await?.len(), 3);
+    assert_eq!(f.g.reconcile_reviewed_cleanup().await?["retained"], 0);
+    assert!(f.review(1).await?.unwrap_err().contains("interrupted"));
+    assert!(f.review(4).await?.unwrap_err().contains("interrupted"));
+    assert!(archive_pair(&f.db, "sonarr:ef:4", "new4", false)
+        .await?
+        .is_none());
+    assert!(f.client.deletes.lock().unwrap().is_empty());
+    assert_eq!(fs::read(f.lib.old(4))?, b"original 4");
+    f.server.abort();
+    Ok(())
+}
+
+#[tokio::test]
 async fn interrupted_delete_before_unlink_keeps_file_and_requires_new_review() -> Result<()> {
     let f = Fixture::new().await?;
     let review = f.review(4).await?.unwrap();

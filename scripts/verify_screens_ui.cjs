@@ -128,16 +128,17 @@ runWithBrowserSession(async ({ page, base, errors }) => {
   // A no-files scan still has a useful next step for an interrupted operation.
   const video = '/fixture-drive/Shows/VeryLongSeriesName/Season01/Unfinished-duplicate-S01E03.mkv';
   const recoveryRequests = [];
+  const unreadable = { unreadable: true, check: 'receipt' };
   const pendingVideo = { id: 'old', keep_id: 'kept', check: 'playback', original: video,
     keep_path: '/fixture-drive/Shows/S01E03.mkv', legacy: false };
   const recovery = { repaired: 1, retained: 0, remaining_subtitles: 1,
-    detached_transfers: 1, remaining_download_files: 0, uncertain: 0 };
+    detached_transfers: 1, remaining_download_files: 0, uncertain: 1 };
   await page.route(base + '/api/v1/library/cleanup', route => {
     const request = route.request();
     if (request.method() === 'GET') {
       return route.fulfill({ json: { files: [], target_resolution: 720, torrents: [], job: {},
-        interrupted: recoveryRequests.length ? [] : [pendingVideo],
-        last_check: recoveryRequests.length ? recovery : { uncertain: 1 } } });
+        interrupted: recoveryRequests.length ? [unreadable] : [unreadable, pendingVideo],
+        last_check: recoveryRequests.length ? recovery : { uncertain: 2 } } });
     }
     if (request.method() !== 'POST' || request.postDataJSON().action !== 'reconcile') {
       return route.fallback();
@@ -147,6 +148,8 @@ runWithBrowserSession(async ({ page, base, errors }) => {
   });
   await page.goto(base + '/library/duplicates');
   await page.getByText(/Playback may still be active/).waitFor();
+  const damagedRecord = page.getByText(/Duplicate removal is paused/);
+  assert.ok(await damagedRecord.isVisible());
   const affectedPath = page.getByText(video, { exact: false });
   assert.equal(await affectedPath.isVisible(), false);
   const paths = page.getByText('Show affected paths', { exact: true });
@@ -163,6 +166,7 @@ runWithBrowserSession(async ({ page, base, errors }) => {
   await page.getByText(/Previously stopped transfers/).waitFor();
   await page.getByText(/left in the original folders/).waitFor();
   assert.equal(await checkAgain.count(), 0);
+  assert.ok(await damagedRecord.isVisible());
   assert.deepEqual(recoveryRequests, [{ action: 'reconcile' }]);
   await page.evaluate(() => localStorage.removeItem('monarr_incognito'));
   assert.deepEqual(errors, []);

@@ -645,11 +645,12 @@ impl GuardianEngine {
     async fn pair_rows(&self, pairs: Vec<ReviewedRequest>, target: StorageResolution) -> Rows {
         self.db
             .with_conn_background(move |c| {
+                let holds = interrupted::Holds::load(c)?;
                 pairs
                     .iter()
                     .map(|req| {
                         let (old, new) = (req.old.as_str(), req.keep.as_str());
-                        if interrupted::pending(c, old, new)? {
+                        if holds.protects(old, new) {
                             return Ok(Err(interrupted::UNKNOWN.into()));
                         }
                         let pair = if req.same_resolution {

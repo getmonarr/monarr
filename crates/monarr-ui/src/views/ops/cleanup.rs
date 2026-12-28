@@ -539,6 +539,9 @@ fn free_space_note(report: &Value) -> String {
 // Keep the guidance usable in privacy mode. Provider errors, file names and
 // raw recovery receipts are never part of a tip or toast.
 fn recovery_action(row: &Value) -> &'static str {
+    if b_field(row, &["unreadable"]) {
+        return "Duplicate removal is paused. Ask an administrator to check the damaged cleanup record against a database backup.";
+    }
     if b_field(row, &["legacy"]) {
         return "An older record lacks folder information. Compare the files with your backup manually.";
     }
@@ -1393,6 +1396,13 @@ impl Cleanup {
 
     fn recovery_notice(self, pending: &[Value], last: &Value) -> AnyView {
         let mut content = Vec::new();
+        // Keep a record that blocks all removal above any collapsed file groups.
+        let (unreadable, pending): (Vec<_>, Vec<_>) = pending
+            .iter()
+            .partition(|row| b_field(row, &["unreadable"]));
+        if let Some(row) = unreadable.first() {
+            content.push(strong_t(recovery_action(row).to_owned()));
+        }
         if !pending.is_empty() {
             content.push(strong_t(crate::api::fmt_pre(
                 "File check needed · ",
@@ -1402,7 +1412,7 @@ impl Cleanup {
                 "Cleanup was interrupted. Checking updates the library without deleting files.",
             ));
             let mut groups: BTreeMap<&'static str, Vec<&Value>> = BTreeMap::new();
-            for row in pending {
+            for &row in &pending {
                 groups.entry(recovery_action(row)).or_default().push(row);
             }
             let private = self.app.incognito.get();
@@ -1533,7 +1543,10 @@ impl Cleanup {
             p_t(
                 "field-hint",
                 if all.is_empty() {
-                    if arr_field(data, &["interrupted"]).is_empty() {
+                    let records = arr_field(data, &["interrupted"]);
+                    if records.iter().any(|row| b_field(row, &["unreadable"])) {
+                        "Monarr cannot confirm which copies to keep.".into()
+                    } else if records.is_empty() {
                         "No matching duplicates found.".into()
                     } else {
                         "Cleanup is on hold for the files below.".into()
@@ -2436,6 +2449,10 @@ mod tests {
         assert!(!tip.contains("secret") && !tip.contains("private"));
         assert!(recovery_action(&json!({"check":"replacement"})).contains("kept copy"));
         assert!(recovery_action(&json!({"legacy":true})).contains("manually"));
+        assert!(
+            recovery_action(&json!({"unreadable": true, "check":"receipt"}))
+                .contains("Duplicate removal is paused")
+        );
         assert!(recovery_action(&json!({"check":"/private/video"})).contains("folders"));
     }
 

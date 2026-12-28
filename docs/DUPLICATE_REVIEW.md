@@ -59,6 +59,10 @@ Choose **Check files again** after addressing the warning. It only verifies the 
 
 Monarr checks automatically when the server starts with TV and Guardian enabled and writes allowed. It can correct the library record after confirming the replacement and the absence of the original in the same folder. It leaves any remaining subtitles alone. If the original survived, deleting it still requires a new review. A torrent stopped before the interruption stays stopped. The file check makes no changes to download clients.
 
+To inspect a restored library before Monarr updates any interrupted cleanup records, start this session with `monarr serve --defer-cleanup-recovery` or set `MONARR_DEFER_CLEANUP_RECOVERY=true` for the server process. It still protects the files. An administrator can run **Check files again** when ready. Omit the option on the next start to resume automatic checks.
+
+**Duplicate removal is paused** means a damaged record prevents Monarr from identifying the protected pair. Other recoverable records can still be checked. Preserve the database and both copies of each file. Ask an administrator to [back up the current database](OPERATIONS.md#3-online-database-backups--sealed-snapshots) and compare it with a known good backup. Never erase an unreadable record to unlock cleanup.
+
 If the warning remains, compare both copies with your backup before making any changes. A changed file, a replaced folder or an older record without enough information stays on hold. Keep both copies until you have confirmed the correct one. Never delete a file to clear a warning.
 
 ## Why a copy can be protected
