@@ -437,7 +437,7 @@ impl ReqState {
             issue_busy_id: d::sig_opt_str(),
             import_plex_busy: d::sig_bool(false),
             inv_role: d::sig_str("requester"),
-            inv_max_uses: d::sig_str("5"),
+            inv_max_uses: d::sig_str("1"),
             inv_creating: d::sig_bool(false),
         }
     }
@@ -746,19 +746,16 @@ fn discover_workspace(app: AppState, st: ReqState, sug: suggestions::Suggestions
         vec![
             d::h2_cls(
                 "workspace-title headline",
-                vec![
-                    d::text("Find something new."),
-                    d::span_t("quiet", " Ask for it here.".into()),
-                ],
+                vec![d::text("Discover movies and series")],
             ),
             d::p_t(
                 "workspace-description",
-                "Requests go to your server. Approved titles may download automatically. Open a title to choose seasons or 4K.".into(),
+                "Open a title to choose seasons or 4K. Approved requests may download automatically.".into(),
             ),
         ],
     )];
     if is_admin(app) {
-        heading_items.push(d::btn("btn", "Find & Add", move || {
+        heading_items.push(d::btn("btn", "Add directly to library", move || {
             app.open_find_add(st.discover_q.get_untracked().trim());
         }));
     }
@@ -1206,13 +1203,24 @@ impl RequestPages {
         }
         let count = rows.len();
         let page = self.page.get().min(count.saturating_sub(1) / 20);
+        if count == 0 {
+            return (
+                Vec::new(),
+                d::el_role(
+                    "field-hint",
+                    "status",
+                    String::new(),
+                    false,
+                    vec![d::text("No matches. Change or clear the filter.")],
+                ),
+            );
+        }
+        if count <= 20 {
+            return (rows, d::empty());
+        }
         let start = page * 20;
         let end = count.min(start + 20);
-        let label = if count == 0 {
-            "0 matches".into()
-        } else {
-            crate::api::sbuf!(start + 1, "–", end, " of ", count)
-        };
+        let label = crate::api::sbuf!(start + 1, "–", end, " of ", count);
         let controls = d::el(
             "flex wrap",
             vec![
@@ -1250,67 +1258,123 @@ fn tracking_panel(app: AppState, st: ReqState, query: RwSignal<String>) -> AnyVi
     let pages = RequestPages::new(query);
     let item = d::sig_null();
     let open = d::sig_bool(false);
-    d::el("card stack",vec![
-        d::div_t("card-title", "Shared tracking".into()),
-        d::p_t("field-hint", "One row per title being monitored, acquired or requested. Imports and collections do not use anyone’s quota.".into()),
-
-        d::dyn_v(move || {
-            if !requests_portal_available(app) { return d::empty(); }
-            let response = match portal_response(app, st.tracking, "Checking shared tracking…") {
-                Ok(value) => value,
-                Err(view) => return view,
-            };
-            let (rows, controls) = pages.filter(arr_field(&response,&["items"]).to_vec());
-            let table = rows.into_iter().map(|r| {
-                let year = i_field(&r, &["year"]);
-                let mut title = s_field(&r, &["title"]).to_string();
-                if year > 0 { title.push_str(&crate::api::fmt_wrap(" (", &year, ")")); }
-                let mut source = s_field(&r, &["source"]).to_string();
-                if b_field(&r,&["has_request"]) && source != "Request" { source.push_str(" + request"); }
-                let stage = s_field(&r,&["stage"]).to_string();
-                let next = tracking_next(&r, is_admin(app)).to_string();
-                let kind = norm_kind(&r);
-                d::tr_cells(vec![
-                    d::td_t("sensitive-text",title), d::td_t("", kind.into()),
-                    d::td_t("",source), d::td_t("",stage), d::td_t("",next),
-                    d::td_v("",d::btn("btn xs", "Details", move || { item.set(r.clone()); open.set(true); })),
-                ])
-            }).collect();
-            d::el("stack",vec![controls, d::table_wrap(&["Title","Type","Source","Stage","Next step","Details"],"tracking-table", table)])
-        }),
-        d::modal_narrow(open, "Tracking details", move || {
-            let r = item.get_untracked();
-            let mut lines = Vec::new();
-            for (field,label) in [("title","Title"),("source","Source"),("stage","Stage"),("date","Release reference")] {
-                let text = s_field(&r,&[field]);
-                if !text.is_empty() {
-                    lines.push(d::div_t("sensitive-text", crate::api::sbuf!(label, " · ", text)));
+    d::el(
+        "card stack",
+        vec![
+            d::div_t("card-title", "Shared tracking".into()),
+            d::p_t(
+                "field-hint",
+                "See what’s being added to the library, including titles added without a request."
+                    .into(),
+            ),
+            d::dyn_v(move || {
+                if !requests_portal_available(app) {
+                    return d::empty();
                 }
-            }
-            lines.push(d::p_t("", tracking_next(&r, is_admin(app)).into()));
-            if is_admin(app) && s_field(&r, &["stage"]) == "Action needed" {
-                lines.push(d::btn("btn primary", "Open transfers", move || {
-                    open.set(false);
-                    app.navigate(Route::Pipeline(crate::state::PipelineTab::Transfers));
-                }));
-            }
-            lines.push(d::div_t("field-hint", if b_field(&r,&["has_request"]) {
+                let response = match portal_response(app, st.tracking, "Checking shared tracking…")
+                {
+                    Ok(value) => value,
+                    Err(view) => return view,
+                };
+                let (rows, controls) = pages.filter(arr_field(&response, &["items"]).to_vec());
+                if rows.is_empty() {
+                    return controls;
+                }
+                let table = rows
+                    .into_iter()
+                    .map(|r| {
+                        let year = i_field(&r, &["year"]);
+                        let mut title = s_field(&r, &["title"]).to_string();
+                        if year > 0 {
+                            title.push_str(&crate::api::fmt_wrap(" (", &year, ")"));
+                        }
+                        let mut source = s_field(&r, &["source"]).to_string();
+                        if b_field(&r, &["has_request"]) && source != "Request" {
+                            source.push_str(" + request");
+                        }
+                        let stage = s_field(&r, &["stage"]).to_string();
+                        let next = tracking_next(&r, is_admin(app)).to_string();
+                        let kind = norm_kind(&r);
+                        d::tr_cells(vec![
+                            d::td_t("sensitive-text", title),
+                            d::td_t("", kind.into()),
+                            d::td_t("", source),
+                            d::td_t("", stage),
+                            d::td_t("", next),
+                            d::td_v(
+                                "",
+                                d::btn("btn xs", "Details", move || {
+                                    item.set(r.clone());
+                                    open.set(true);
+                                }),
+                            ),
+                        ])
+                    })
+                    .collect();
+                d::el(
+                    "stack",
+                    vec![
+                        controls,
+                        d::table_wrap(
+                            &["Title", "Type", "Source", "Stage", "Next step", "Details"],
+                            "tracking-table",
+                            table,
+                        ),
+                    ],
+                )
+            }),
+            d::modal_narrow(open, "Tracking details", move || {
+                let r = item.get_untracked();
+                let mut lines = Vec::new();
+                for (field, label) in [
+                    ("title", "Title"),
+                    ("source", "Source"),
+                    ("stage", "Stage"),
+                    ("date", "Release reference"),
+                ] {
+                    let text = s_field(&r, &[field]);
+                    if !text.is_empty() {
+                        lines.push(d::div_t(
+                            "sensitive-text",
+                            crate::api::sbuf!(label, " · ", text),
+                        ));
+                    }
+                }
+                lines.push(d::p_t("", tracking_next(&r, is_admin(app)).into()));
+                if is_admin(app) && s_field(&r, &["stage"]) == "Action needed" {
+                    lines.push(d::btn("btn primary", "Open transfers", move || {
+                        open.set(false);
+                        app.navigate(Route::Pipeline(crate::state::PipelineTab::Transfers));
+                    }));
+                }
+                lines.push(d::div_t("field-hint", if b_field(&r,&["has_request"]) {
                 "Includes a formal request. Removing a request does not stop catalog monitoring.".into()
             } else {
                 "Tracked outside the request flow. There is no request to remove.".into()
             }));
-            d::el("stack",lines)
-        }),
-    ])
+                d::el("stack", lines)
+            }),
+        ],
+    )
 }
 
 fn render_requests_tab(app: AppState, st: ReqState, sug: suggestions::SuggestionsState) -> AnyView {
+    let has_requests = move || {
+        st.req_items
+            .data
+            .with(|v| !arr_field(v, &["requests", "results", "items"]).is_empty())
+    };
+    let has_tracking = move || {
+        st.tracking
+            .data
+            .with(|v| !arr_field(v, &["items"]).is_empty())
+    };
     let sync_btn = d::show_if_boxed(
-        Box::new(move || is_admin(app) && requests_portal_available(app)),
+        Box::new(move || is_admin(app) && requests_portal_available(app) && has_requests()),
         Box::new(move || {
             d::btn_busy_lbl(
                 "btn sm",
-                "Sync Availability",
+                "Refresh availability",
                 "Syncing...",
                 Box::new(move || st.sync_busy.get()),
                 Box::new(move || {
@@ -1329,7 +1393,7 @@ fn render_requests_tab(app: AppState, st: ReqState, sug: suggestions::Suggestion
     let escrow_btn = d::show_if_boxed(
         Box::new(move || is_admin(app) && app.module_active("swarm")),
         Box::new(move || {
-            d::btn("btn sm", "Escrow Mycelium Bounty", move || {
+            d::btn("btn sm", "Open Mycelium bounties", move || {
                 app.navigate(Route::Pipeline(crate::state::PipelineTab::Swarm));
                 let _ = crate::api::window().location().set_hash("bounties");
             })
@@ -1365,8 +1429,9 @@ fn render_requests_tab(app: AppState, st: ReqState, sug: suggestions::Suggestion
                     d::el("flex wrap", vec![escrow_btn, sync_btn]),
                 ],
             ),
-            d::div_t("field-hint", "Approved titles may still be downloading. Look for Available to start watching. Removing a request leaves library monitoring in place.".into()),
-
+            d::show_if(has_requests, || {
+                d::div_s("field-hint","Approved titles may still be downloading. Look for Available to start watching.")
+            }),
             d::dyn_v_boxed(Box::new(move || {
                 if !requests_portal_available(app) {
                     return unavailable(app);
@@ -1380,7 +1445,8 @@ fn render_requests_tab(app: AppState, st: ReqState, sug: suggestions::Suggestion
                     return d::el(
                         "request-note",
                         vec![
-                            d::strong_t("No media requests yet".into()),
+                            d::strong_t("No requests yet".into()),
+                                d::div_s("field-hint","Search for a movie or series. Its request status will appear here."),
                             d::btn("btn primary", "Find a title", move || {
                                 app.navigate(Route::Requests(RequestsTab::Discover))
                             }),
@@ -1388,13 +1454,23 @@ fn render_requests_tab(app: AppState, st: ReqState, sug: suggestions::Suggestion
                     );
                 }
                 let (list, controls) = pages.filter(list);
+                if list.is_empty() {
+                    return controls;
+                }
                 let rows = list
                     .into_iter()
                     .map(|r| {
                         let id = s_field(&r, &["id"]).to_string();
                         let title = s_field(&r, &["title"]).to_string();
-                        let mut kind = s_field(&r, &["kind", "media_type"]).to_string();
-                        if b_field(&r, &["is_4k"]) { kind.push_str(" · 4K"); }
+                        let mut kind = match s_field(&r, &["kind", "media_type"]) {
+                            "tv" => "Series",
+                            "movie" => "Movie",
+                            other => other,
+                        }
+                        .to_string();
+                        if b_field(&r, &["is_4k"]) {
+                            kind.push_str(" · 4K");
+                        }
                         let user = s_field(&r, &["requested_by", "username"]).to_string();
                         let status = s_field(&r, &["status"]).to_string();
                         let reason = s_field(&r, &["declined_reason"]).to_string();
@@ -1472,7 +1548,8 @@ fn render_requests_tab(app: AppState, st: ReqState, sug: suggestions::Suggestion
                                     st.req_busy_id,
                                     id_sv,
                                     Box::new(move || {
-                                        remove_target.set((id_sv.get_value(), title_sv.get_value()));
+                                        remove_target
+                                            .set((id_sv.get_value(), title_sv.get_value()));
                                         remove_open.set(true);
                                     }),
                                 ));
@@ -1490,7 +1567,17 @@ fn render_requests_tab(app: AppState, st: ReqState, sug: suggestions::Suggestion
                         ])
                     })
                     .collect();
-                d::el("stack", vec![controls,d::table_wrap(&["Title", "Kind", "Requester", "Decision", "Media", "Actions"],"formal-table", rows)])
+                d::el(
+                    "stack",
+                    vec![
+                        controls,
+                        d::table_wrap(
+                            &["Title", "Kind", "Requester", "Decision", "Media", "Actions"],
+                            "formal-table",
+                            rows,
+                        ),
+                    ],
+                )
             })),
         ],
     );
@@ -1567,9 +1654,9 @@ fn render_requests_tab(app: AppState, st: ReqState, sug: suggestions::Suggestion
     d::el(
         "stack request-tracker",
         vec![
-            filter,
+            view!{<div hidden=move || !has_requests() && !has_tracking() && query.with(String::is_empty)>{filter}</div>}.into_any(),
             requests,
-            tracking_panel(app, st, query),
+            d::show_if(move||has_tracking() || st.tracking.error.with(Option::is_some), move ||tracking_panel(app,st,query)),
             confirm,
             decline_modal,
         ],
@@ -1581,28 +1668,17 @@ fn render_issues_tab(app: AppState, st: ReqState) -> AnyView {
     let report_card = d::el(
         "card",
         vec![
-            d::div_t(
-                "card-title",
-                "Report Playback or Subtitle Issue".to_string(),
-            ),
-            d::input_aria(
-                "text",
-                "",
-                "Title or episode affected",
-                "Title or episode affected",
-                st.issue_title,
-                None,
-            ),
-            view! {
-                <textarea
-                    rows="3"
-                    aria-label="Describe missing audio, wrong video, or subtitle sync"
-                    placeholder="Describe missing audio, wrong video, or subtitle sync..."
+            d::div_s("card-title","Report a playback or subtitle issue"),
+            d::div_s("field-hint","Tell the server team which movie or episode is affected and where the problem starts."),
+            d::labelled_control("Movie or episode",d::input_aria(
+                "text","sensitive-text","Title, season and episode","Movie or episode",st.issue_title,None,
+            )),
+            d::labelled_control("What went wrong?",view! {
+                <textarea rows="3" class="sensitive-text" placeholder="For example, the sound cuts out at 12:30."
                     prop:value=move || st.issue_msg.get()
                     on:input=move |ev| st.issue_msg.set(event_target_value(&ev))
                 ></textarea>
-            }
-            .into_any(),
+            }.into_any()),
             d::show_if(
                 move || {
                     validate.get()
@@ -1615,13 +1691,13 @@ fn render_issues_tab(app: AppState, st: ReqState) -> AnyView {
                         "alert",
                         String::new(),
                         false,
-                        vec![d::text("Enter an issue title and a description")],
+                        vec![d::text("Enter the title and describe what went wrong.")],
                     )
                 },
             ),
             d::btn_busy_dis(
                 "btn primary",
-                "Submit Issue",
+                "Send report",
                 "Submitting...",
                 Box::new(move || st.issue_submitting.get()),
                 Box::new(move || !requests_portal_available(app) || st.issue_submitting.get()),
@@ -1640,12 +1716,15 @@ fn render_issues_tab(app: AppState, st: ReqState) -> AnyView {
                     run_api(
                         "POST",
                         "/api/v1/issues".to_string(),
-                        json!({ "title": t, "message": m }),
+                        json!({ "title": t.trim(), "message": m.trim() }),
                         Box::new(move |_| {
-                            let _ = st.issue_title.try_set(String::new());
-                            let _ = st.issue_msg.try_set(String::new());
+                            // Preserve edits made while the previous report was in flight.
+                            if st.issue_title.try_get_untracked()==Some(t) && st.issue_msg.try_get_untracked()==Some(m) {
+                                let _ = st.issue_title.try_set(String::new());
+                                let _ = st.issue_msg.try_set(String::new());
+                            }
                             let _ = st.issue_cursors.try_set(Vec::new());
-                            app.toast("ok", "Issue submitted");
+                            app.toast("ok", "Report sent. Follow its status in Reported issues.");
                             app.trigger_refresh();
                         }),
                         Box::new(move |e| app.toast("danger", e)),
@@ -1661,7 +1740,7 @@ fn render_issues_tab(app: AppState, st: ReqState) -> AnyView {
     let list_card = d::el(
         "card",
         vec![
-            d::div_t("card-title", "Open & Resolved Issues".to_string()),
+            d::div_t("card-title", "Reported issues".to_string()),
             d::dyn_v_boxed(Box::new(move || {
                 if !requests_portal_available(app) {
                     return unavailable(app);
@@ -1680,7 +1759,10 @@ fn render_issues_tab(app: AppState, st: ReqState) -> AnyView {
                     }));
                 }
                 if list.is_empty() {
-                    rows.push(d::empty_state("No issues reported", ""));
+                    rows.push(d::div_s(
+                        "field-hint",
+                        "No reports yet. New reports and their status will appear here.",
+                    ));
                 }
                 rows.extend(list.into_iter().map(|is| {
                     let id = s_field(&is, &["id"]).to_string();
@@ -2064,7 +2146,7 @@ impl UserAdminUi {
             "auto_approve_movies": self.aa_mv.get_untracked(),
             "auto_approve_tv": self.aa_tv.get_untracked(),
             "allow_4k_requests": self.allow_4k.get_untracked(),
-            "auto_approve_4k": self.aa_4k.get_untracked(),
+            "auto_approve_4k": self.allow_4k.get_untracked() && self.aa_4k.get_untracked(),
         });
         if let Some(o) = body.as_object_mut() {
             if !is_edit {
@@ -2123,7 +2205,7 @@ fn quota_editor_block(
                 "Mode",
                 mode,
                 &[
-                    ("default", "Use default (inherit global)"),
+                    ("default", "Use the server default"),
                     ("custom", "Custom limit (0 = paused)"),
                 ],
             ),
@@ -2134,7 +2216,7 @@ fn quota_editor_block(
                         "two-col",
                         vec![
                             d::field_input_ty("Limit", "number", "0–10000", limit),
-                            d::field_input_ty("Window (days)", "number", "7", days),
+                            d::field_input_ty("Period in days", "number", "7", days),
                         ],
                     )
                 }),
@@ -2144,14 +2226,31 @@ fn quota_editor_block(
 }
 
 #[inline(never)]
+fn role_guide(role: RwSignal<String>) -> AnyView {
+    d::dyn_v(move || match role.get().as_str() {
+        "admin" => d::div_s(
+            "banner warn",
+            "Admins can change server settings and manage all accounts.",
+        ),
+        "manager" => d::div_s(
+            "banner warn",
+            "Managers can see everyone’s requests and approve, decline or retry them.",
+        ),
+        _ => d::div_s(
+            "field-hint",
+            "Requesters can ask for titles, track their own requests and report issues.",
+        ),
+    })
+}
+
 fn render_user_modal(app: AppState, ui: UserAdminUi) -> AnyView {
     let body = std::sync::Arc::new(move || {
         let is_edit = ui.editing_id.get().is_some();
         let is_self = ui.editing_self.get();
         let role_sel = view! {
             <div class="field">
-                <label>"Role"</label>
-                <select
+                <label for="user-role" class="field-label">"Role"</label>
+                <select id="user-role"
                     aria-label="Role"
                     disabled=move || ui.editing_self.get()
                     prop:value=move || ui.role.get()
@@ -2174,7 +2273,7 @@ fn render_user_modal(app: AppState, ui: UserAdminUi) -> AnyView {
             d::el(
                 "field",
                 vec![
-                    d::label_for("", "Username".into()),
+                    d::div_s("field-label", "Username"),
                     d::div_t("badge sensitive-text", ui.username.get_untracked()),
                 ],
             )
@@ -2194,15 +2293,15 @@ fn render_user_modal(app: AppState, ui: UserAdminUi) -> AnyView {
                         if is_edit {
                             "Reset Password (optional)"
                         } else {
-                            "Password (optional, min 8 chars)"
+                            "Password for local sign-in"
                         },
                         "password",
-                        "Leave blank to keep unchanged",
+                        if is_edit {"Leave blank to keep the current password"}else{"At least 8 characters"},
                         ui.password,
                     ),
                     d::div_t(
                         "field-hint",
-                        "Setting or resetting a password revokes all active sessions for this user.".into(),
+                        if is_edit {"Changing the password signs this user out on all devices."}else{"Without a password, this person can’t sign in locally. Use an invite link if they should choose their own password."}.into(),
                     ),
                 ],
             )
@@ -2225,16 +2324,17 @@ fn render_user_modal(app: AppState, ui: UserAdminUi) -> AnyView {
                 "two-col",
                 vec![
                     uname_view,
-                    d::field_input("Display Name", "Optional display name", ui.display_name),
+                    d::field_input("Display name (optional)", "Alex", ui.display_name),
                 ],
             ),
             d::el(
                 "two-col",
                 vec![
-                    d::field_input_ty("Email", "email", "user@example.com", ui.email),
+                    d::field_input_ty("Email (optional)", "email", "user@example.com", ui.email),
                     role_sel,
                 ],
             ),
+            role_guide(ui.role),
             enabled_chk,
             pw_view,
             d::show_if_boxed(
@@ -2253,8 +2353,10 @@ fn render_user_modal(app: AppState, ui: UserAdminUi) -> AnyView {
             d::show_if_boxed(
                 Box::new(move || ui.role.get() != "admin"),
                 Box::new(move || {
-                    d::el(
-                        "stack",
+                    d::details_box(
+                        "work-disclosure",
+                        "",
+                        d::text("Request limits for this account"),
                         vec![
                             quota_editor_block("Movie Quota", ui.mv_mode, ui.mv_limit, ui.mv_days),
                             quota_editor_block("TV Quota", ui.tv_mode, ui.tv_limit, ui.tv_days),
@@ -2265,14 +2367,21 @@ fn render_user_modal(app: AppState, ui: UserAdminUi) -> AnyView {
             d::el(
                 "subbox stack",
                 vec![
-                    d::div_t("field-label", "Permissions".into()),
+                    d::div_s("field-label", "Automatic approvals"),
+                    d::div_s(
+                        "field-hint",
+                        "Approved titles may download without a separate review.",
+                    ),
                     d::el(
                         "two-col",
                         vec![
                             d::checkbox_row("check-row", "Auto-approve Movies", ui.aa_mv),
                             d::checkbox_row("check-row", "Auto-approve TV", ui.aa_tv),
                             d::checkbox_row("check-row", "Allow 4K Requests", ui.allow_4k),
-                            d::checkbox_row("check-row", "Auto-approve 4K", ui.aa_4k),
+                            d::show_if(
+                                move || ui.allow_4k.get(),
+                                move || d::checkbox_row("check-row", "Auto-approve 4K", ui.aa_4k),
+                            ),
                         ],
                     ),
                 ],
@@ -2312,51 +2421,66 @@ fn render_user_modal(app: AppState, ui: UserAdminUi) -> AnyView {
 
 fn render_users_invites_tab(app: AppState, st: ReqState) -> AnyView {
     let ui = UserAdminUi::new();
+    let defaults_failed = d::sig_bool(false);
     Effect::new(move |_| {
         let _t = app.refresh_tick.get();
         if ui.def_editing.get_untracked() || ui.def_saving.get_untracked() {
             return;
         }
+        defaults_failed.set(false);
         fetch_json(
             "/api/v1/config".into(),
             Box::new(move |v| {
                 if let Some(req) = v.get("arr").and_then(|a| a.get("requests")) {
-                    let dm = req
-                        .get("default_movie_weekly_quota")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(5);
-                    let dt = req
-                        .get("default_tv_weekly_quota")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(5);
+                    let (Some(dm), Some(dt)) = (
+                        req.get("default_movie_weekly_quota")
+                            .and_then(Value::as_u64),
+                        req.get("default_tv_weekly_quota").and_then(Value::as_u64),
+                    ) else {
+                        let _ = defaults_failed.try_set(true);
+                        return;
+                    };
                     let _ = ui.def_movie.try_set(dm.to_string());
                     let _ = ui.def_tv.try_set(dt.to_string());
                     let _ = ui.def_loaded.try_set(true);
+                } else {
+                    let _ = defaults_failed.try_set(true);
                 }
             }),
-            None,
+            Some(Box::new(move |_| {
+                let _ = defaults_failed.try_set(true);
+            })),
             None,
         );
     });
 
     let defaults_strip = d::dyn_v_boxed(Box::new(move || {
         if !ui.def_editing.get() {
+            if defaults_failed.get() {
+                return d::el2(
+                    "user-defaults-strip",
+                    d::div_s("field-hint", "Could not load default request limits."),
+                    d::btn("btn sm", "Retry", move || app.trigger_refresh()),
+                );
+            }
             let summary = if ui.def_loaded.get() {
                 crate::api::sbuf!(
-                    "Default Quotas (inherited): Movies ",
+                    "Default limits per week · Movies ",
                     ui.def_movie.get(),
-                    " / 7d · TV ",
-                    ui.def_tv.get(),
-                    " / 7d"
+                    " · Series ",
+                    ui.def_tv.get()
                 )
             } else {
-                "Default Quotas (inherited): loading…".into()
+                "Loading default limits…".into()
             };
             d::el(
                 "user-defaults-strip",
                 vec![
                     d::span_t("field-hint", summary),
-                    d::btn("btn xs", "Edit Defaults", move || ui.def_editing.set(true)),
+                    d::show_if(
+                        move || ui.def_loaded.get(),
+                        move || d::btn("btn xs", "Edit limits", move || ui.def_editing.set(true)),
+                    ),
                 ],
             )
         } else {
@@ -2435,7 +2559,7 @@ fn render_users_invites_tab(app: AppState, st: ReqState) -> AnyView {
             d::el(
                 "card-head",
                 vec![
-                    d::div_t("card-title", "Users & Quotas".to_string()),
+                    d::div_s("card-title", "Users and request limits"),
                     d::el(
                         "flex wrap",
                         vec![
@@ -2487,7 +2611,7 @@ fn render_users_invites_tab(app: AppState, st: ReqState) -> AnyView {
                     Err(view) => return view,
                 };
                 if list.is_empty() {
-                    return d::empty_state("No portal users yet", "");
+                    return d::div_s("field-hint","No users yet. Add an account here or create a link so someone can set their own password.");
                 }
                 let auth = app.auth.get();
                 let enabled_admin_count = list
@@ -2628,26 +2752,21 @@ fn render_users_invites_tab(app: AppState, st: ReqState) -> AnyView {
                     d::el(
                         "",
                         vec![
-                            d::div_t("card-title", "Invite Links".to_string()),
+                            d::div_s("card-title","Invite someone"),
                             d::div_t(
                                 "field-hint",
-                                "Share the link below — recipients open it to set a username & password.".to_string(),
+                                "Create a private link, then copy and share it. Anyone with the link can create an account until it expires or runs out of uses.".to_string(),
                             ),
                         ],
                     ),
                     d::el(
                         "flex wrap",
                         vec![
-                            d::select_static(
-                                "input-sm",
-                                "Invite role",
-                                st.inv_role,
-                                &[("requester", "Requester"), ("manager", "Manager")],
-                            ),
+                            d::field_select("Invite role",st.inv_role,&[("requester","Requester"),("manager","Manager")]),
                             d::el(
                                 "invite-uses-field",
                                 vec![
-                                    d::label_for("invite-max-uses", "Max uses".into()),
+                                    d::label_for("invite-max-uses", "Max accounts".into()),
                                     num_input_id(
                                         "invite-max-uses",
                                         "input-sm w-74",
@@ -2664,7 +2783,7 @@ fn render_users_invites_tab(app: AppState, st: ReqState) -> AnyView {
                             d::btn_dyn_title(
                                 "btn sm primary",
                                 Box::new(move || {
-                                    !app.is_module_compiled("requests") || st.inv_creating.get() || invite_uses(&st.inv_max_uses.get()).is_none()
+                                    !requests_portal_available(app) || st.inv_creating.get() || invite_uses(&st.inv_max_uses.get()).is_none()
                                 }),
                                 Box::new(move || {
                                     if app.is_module_compiled("requests") {
@@ -2677,7 +2796,7 @@ fn render_users_invites_tab(app: AppState, st: ReqState) -> AnyView {
                                     if st.inv_creating.get() {
                                         "Creating..."
                                     } else {
-                                        "+ Create Invite"
+                                        "Create invite link"
                                     }
                                     .to_string()
                                 }),
@@ -2690,7 +2809,7 @@ fn render_users_invites_tab(app: AppState, st: ReqState) -> AnyView {
                                         "POST",
                                         "/api/v1/auth/invites".to_string(),
                                         json!({ "assigned_role": role, "max_uses": max_uses }),
-                                        "Created invite link",
+                                        "Invite created. Copy the link below to share it.",
                                     );
                                 }),
                             ),
@@ -2698,6 +2817,7 @@ fn render_users_invites_tab(app: AppState, st: ReqState) -> AnyView {
                     ),
                 ],
             ),
+            role_guide(st.inv_role),
             d::dyn_v_boxed(Box::new(move || {
                 if !app.is_module_compiled("requests") {
                     return d::empty_state("Invites not compiled in this build", "");
@@ -2710,10 +2830,7 @@ fn render_users_invites_tab(app: AppState, st: ReqState) -> AnyView {
                     Err(view) => return view,
                 };
                 if list.is_empty() {
-                    return d::empty_state(
-                        "No active invite links",
-                        "Create an invite link to onboard family or friends.",
-                    );
+                    return d::empty();
                 }
                 let origin = crate::api::window().location().origin().unwrap_or_default();
                 let rows = list
@@ -2748,22 +2865,20 @@ fn render_users_invites_tab(app: AppState, st: ReqState) -> AnyView {
                         } else {
                             meta.clone()
                         };
-                        let mut top = vec![d::span_t("mono sensitive-text", code)];
-                        if !meta.is_empty() {
-                            top.push(d::span_t("field-hint", meta));
-                        }
+                        let top = if inactive {
+                            vec![d::strong_s("Inactive invite"), d::span_t("field-hint",meta)]
+                        }else{
+                            vec![d::strong_t(meta),d::details_box("invite-reveal","",d::text("Show link and code"),vec![
+                                d::div_t("field-hint mono sensitive-text brk-word",share_url),
+                                d::div_t("mono sensitive-text brk-word",code),
+                            ])]
+                        };
                         d::el(
                             "subbox row",
                             vec![
                                 d::el(
                                     "mw-0 f-1",
-                                    vec![
-                                        d::el("flex wrap", top),
-                                        d::div_t(
-                                            "field-hint mono trunc sensitive-text",
-                                            share_url,
-                                        ),
-                                    ],
+                                    top,
                                 ),
                                 d::el(
                                     "flex wrap",
@@ -2825,7 +2940,7 @@ fn render_users_invites_tab(app: AppState, st: ReqState) -> AnyView {
     d::el(
         "",
         vec![
-            d::el("two-col", vec![users_card, invites_card]),
+            d::el("two-col", vec![invites_card, users_card]),
             render_user_modal(app, ui),
         ],
     )

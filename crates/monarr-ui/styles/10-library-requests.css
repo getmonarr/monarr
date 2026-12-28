@@ -1401,3 +1401,8 @@ dialog.duplicate-review {
   .feed-workspace .feed-tabs button { min-height:44px; flex:1 0 auto; }
   .feed-workspace .feed-actions .btn { flex:1 1 auto; min-height:44px; }
 }
+
+.invite-reveal { margin-top: 6px; overflow-wrap:anywhere; }
+.invite-reveal summary { cursor:pointer; color:var(--accent-fg); padding-block:6px; }
+.invite-reveal > :not(summary) { user-select:all; margin-top:6px; }
+#invite-max-uses { min-height:36px; }
