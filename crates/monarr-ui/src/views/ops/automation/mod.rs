@@ -1,5 +1,6 @@
 mod irc;
 mod maintenance;
+mod network;
 mod retention;
 mod worker;
 
@@ -46,6 +47,7 @@ pub(super) struct IrcState {
     pub(super) racer_announces: RwSignal<Vec<Value>>,
     pub(super) racer_stats: RwSignal<Value>,
     pub(super) racer_networks: RwSignal<Vec<Value>>,
+    pub(super) networks_loaded: RwSignal<bool>,
     pub(super) racer_filters: RwSignal<Vec<Value>>,
     pub(super) irc_search: RwSignal<String>,
     pub(super) irc_decision_filter: RwSignal<String>,
@@ -827,6 +829,7 @@ pub fn automation_workspace() -> AnyView {
     let racer_announces = d::sig_vals();
     let racer_stats = d::sig_null();
     let racer_networks = d::sig_vals();
+    let networks_loaded = d::sig_bool(false);
     let racer_filters = d::sig_vals();
     let jobs = d::sig_vals();
     let job_counts_val = d::sig_null();
@@ -971,11 +974,13 @@ pub fn automation_workspace() -> AnyView {
                     }
                     let ok = match res {
                         Ok(v) => {
+                            let _ = networks_loaded.try_set(true);
                             let _ = racer_networks
                                 .try_set(arr_field(&v, &["networks", "items"]).to_vec());
                             true
                         }
                         Err(e) => {
+                            let _ = networks_loaded.try_set(false);
                             record_err("networks", e.to_string());
                             false
                         }
@@ -1011,6 +1016,7 @@ pub fn automation_workspace() -> AnyView {
             let _ = racer_st.try_set(Value::Null);
             let _ = racer_announces.try_set(Vec::new());
             let _ = racer_stats.try_set(Value::Null);
+            let _ = networks_loaded.try_set(false);
             let _ = racer_networks.try_set(Vec::new());
             let _ = racer_filters.try_set(Vec::new());
         }
@@ -1173,6 +1179,7 @@ pub fn automation_workspace() -> AnyView {
         racer_announces,
         racer_stats,
         racer_networks,
+        networks_loaded,
         racer_filters,
         irc_search,
         irc_decision_filter,

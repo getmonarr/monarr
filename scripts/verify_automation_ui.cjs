@@ -483,7 +483,7 @@ runWithBrowserSession(async ({ page, base, errors }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.goto(base + '/ops/automation');
   await page.getByRole('heading', { name: /1 IRC network disconnected\./ }).waitFor();
-  await page.getByText('Catalog mode active').waitFor();
+  await page.getByText('Monarr checks releases against monitored titles').waitFor();
   assert.equal(await page.locator('.auto-disclosure').first().getAttribute('open'), null, 'Transcripts must start collapsed');
 
   // Verify Networks card is above the fold on desktop
@@ -520,18 +520,18 @@ runWithBrowserSession(async ({ page, base, errors }) => {
   await page.getByText('Announce replayed — filter matched').waitFor();
   assert.equal(calls.replays.length, 1);
 
-  // Switch Auto-Snatch -> Listen-Only (immediate) then Listen-Only -> Auto-Snatch (2-phase confirm)
-  await page.getByRole('button', { name: 'Listen-Only' }).click();
+  // Switch Auto-download -> Listen only (immediate) then Listen only -> Auto-download (2-phase confirm)
+  await page.getByRole('button', { name: 'Listen only' }).click();
   await page.waitForTimeout(200);
   assert.equal(calls.modePatches.length, 1);
   assert.equal(calls.modePatches[0].listen_only, true);
 
-  await page.getByRole('button', { name: 'Auto-Snatch' }).click();
+  await page.getByRole('button', { name: 'Auto-download' }).click();
   const confirm = page.locator('.confirm-layer');
-  await confirm.getByText('Enable IRC Auto-Snatch?').waitFor();
-  assert.equal(calls.modePatches.length, 1, 'Auto-Snatch must not apply before confirm');
+  await confirm.getByText('Enable IRC Auto-download?').waitFor();
+  assert.equal(calls.modePatches.length, 1, 'Auto-download must not apply before confirm');
   await confirm.getByRole('checkbox').check();
-  await confirm.getByRole('button', { name: 'Enable Auto-Snatch' }).click();
+  await confirm.getByRole('button', { name: 'Enable Auto-download' }).click();
   await confirm.waitFor({ state: 'detached' });
   assert.equal(calls.modePatches.length, 2);
   assert.equal(calls.modePatches[1].listen_only, false);
@@ -546,7 +546,7 @@ runWithBrowserSession(async ({ page, base, errors }) => {
 
   await page.getByRole('button', { name: 'Test line' }).click();
   await page.getByLabel('Test announce line').fill('Show.S01E01.1080p.WEB-DL');
-  await page.getByRole('button', { name: 'Run dry-run test' }).click();
+  await page.getByRole('button', { name: 'Check filters' }).click();
   await page.getByText('Matched: BTN 1080p FL').waitFor();
   assert.equal(calls.filterTests.length, 1);
 

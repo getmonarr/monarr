@@ -138,6 +138,7 @@ pub(super) fn render(s: IrcState) -> AnyView {
         racer_announces,
         racer_stats,
         racer_networks,
+        networks_loaded,
         racer_filters,
         irc_search,
         irc_decision_filter,
@@ -152,6 +153,8 @@ pub(super) fn render(s: IrcState) -> AnyView {
         busy_filter_id,
     } = s;
 
+    let edit = d::sig_opt_val();
+    let tools_open = d::sig_bool(false);
     let module_banner = d::dyn_v_boxed(Box::new(move || {
         let mods_empty = app.modules.get().is_empty();
         if !mods_empty && !app.is_module_compiled("racer") {
@@ -214,7 +217,7 @@ pub(super) fn render(s: IrcState) -> AnyView {
         let mode_switch = d::el_role(
             "segmented",
             "group",
-            "IRC snatch mode".to_string(),
+            "IRC download mode".to_string(),
             false,
             vec![
                 d::btn_dyn_boxed(
@@ -226,7 +229,7 @@ pub(super) fn render(s: IrcState) -> AnyView {
                         }
                     }),
                     Box::new(move || disabled_mode || listen_only),
-                    Box::new(|| "Listen-Only".to_string()),
+                    Box::new(|| "Listen only".to_string()),
                     Box::new(move || {
                         let _ = toggling_mode.try_set(true);
                         spawn_req_res(
@@ -237,7 +240,7 @@ pub(super) fn render(s: IrcState) -> AnyView {
                                 let _ = toggling_mode.try_set(false);
                                 match res {
                                     Ok(_) => {
-                                        app.toast("ok", "Switched IRC announcer to Listen-Only");
+                                        app.toast("ok", "Switched IRC announcer to Listen only");
                                         app.trigger_refresh();
                                     }
                                     Err(e) => app.toast(
@@ -258,34 +261,34 @@ pub(super) fn render(s: IrcState) -> AnyView {
                         }
                     }),
                     Box::new(move || disabled_mode || !listen_only),
-                    Box::new(|| "Auto-Snatch".to_string()),
+                    Box::new(|| "Auto-download".to_string()),
                     Box::new(move || {
                         let scope_desc = if filter_cnt == 0 {
-                            "Catalog mode is active (0 custom filters): matching announces against your monitored library will snatch automatically."
+                            "Without custom filters, matching releases for monitored titles in your library can start downloading automatically."
                                 .to_string()
                         } else {
                             crate::api::fmt_suf(
                                 &filter_cnt,
-                                " custom filter(s) will evaluate incoming announces and execute configured snatch actions.",
+                                " custom filters will process new announcements and may start downloads.",
                             )
                         };
                         open_confirm(
                             app,
                             (
-                                "Enable IRC Auto-Snatch?",
-                                "Switches announcer from Listen-Only to active grabbing",
+                                "Enable IRC Auto-download?",
+                                "This changes how Monarr handles releases on all connected IRC networks.",
                                 &scope_desc,
-                                "Enable Auto-Snatch",
+                                "Enable Auto-download",
                             ),
                             Some(
-                                "I understand matched IRC announces will be snatched automatically.",
+                                "I understand matching announcements can start downloads.",
                             ),
                             (
                                 "PATCH",
                                 "/api/v1/racer/settings".to_string(),
                                 json!({ "listen_only": false }),
                             ),
-                            "IRC Auto-Snatch enabled",
+                            "IRC Auto-download enabled",
                         );
                     }),
                 ),
@@ -293,18 +296,18 @@ pub(super) fn render(s: IrcState) -> AnyView {
         );
 
         let guard_txt = if global_ks {
-            "Tripped"
+            "Blocked"
         } else if net_ks > 0 {
-            "Network tripped"
+            "Network blocked"
         } else if !mod_on || !st_loaded {
             "Standby"
         } else {
-            "Armed"
+            "On"
         };
         let matching_txt = if filter_err {
             "Compile error".to_string()
         } else if filter_cnt == 0 {
-            "Catalog mode".to_string()
+            "Monitored titles".to_string()
         } else {
             crate::api::fmt_suf(&filter_cnt, " filter(s)")
         };
@@ -330,7 +333,7 @@ pub(super) fn render(s: IrcState) -> AnyView {
                 ("Matching", matching_txt, filter_err),
                 ("24h", total_24h.to_string(), false),
                 (
-                    "Speech guard",
+                    "Message safety",
                     guard_txt.to_string(),
                     global_ks || net_ks > 0,
                 ),
@@ -430,7 +433,7 @@ pub(super) fn render(s: IrcState) -> AnyView {
 
         if all_ann.is_empty() {
             return crate::components::dom::el1("auto-ledger-empty", d::empty_state(
-                    "No IRC announces observed yet",
+                    "No release announcements yet",
                     "Incoming releases from joined announce channels will appear here automatically.",
                 ));
         }
@@ -438,7 +441,7 @@ pub(super) fn render(s: IrcState) -> AnyView {
             return crate::components::dom::el1(
                 "auto-ledger-empty",
                 d::empty_state(
-                    "No announces match your filter",
+                    "No announcements match your filter",
                     "Clear the search query or switch back to All.",
                 ),
             );
@@ -649,7 +652,14 @@ pub(super) fn render(s: IrcState) -> AnyView {
     let left_card = crate::components::dom::el3(
         "card auto-ledger",
         announces_head,
-        announces_filter_bar,
+        d::hide_when(
+            Box::new(move || {
+                racer_announces.with(Vec::is_empty)
+                    && racer_st.with(|st| arr_field(st, &["recent_announces"]).is_empty())
+                    && irc_search.get().is_empty()
+            }),
+            announces_filter_bar,
+        ),
         announces_list,
     );
 
@@ -660,7 +670,10 @@ pub(super) fn render(s: IrcState) -> AnyView {
         let enabled = rows.iter().filter(|n| n.enabled).count();
 
         let body = if rows.is_empty() {
-            crate::components::dom::div_s("field-hint", "No IRC networks configured. Add a network via Settings or config to monitor tracker announces.")
+            crate::components::dom::div_s(
+                "field-hint",
+                "Add a network here to receive release announcements.",
+            )
         } else {
             let items: Vec<AnyView> = rows
                 .into_iter()
@@ -670,7 +683,7 @@ pub(super) fn render(s: IrcState) -> AnyView {
                     let conn = net.connected;
                     let is_fault = ks || (en && !conn);
                     let (tone, st_lbl) = if ks {
-                        ("danger", "Kill-switched")
+                        ("danger", "Safety stop")
                     } else if !en {
                         ("info", "Disabled")
                     } else if conn {
@@ -684,6 +697,7 @@ pub(super) fn render(s: IrcState) -> AnyView {
                     } else {
                         net.id
                     };
+                    let editable = racer_networks.with(|ns| ns.iter().find(|n| s_field(n,&["id"])==target_id && super::network::editable(n)).cloned());
                     let tid_btn = target_id.clone();
                     let tid_dis = target_id.clone();
                     let tid_txt = target_id;
@@ -697,7 +711,7 @@ pub(super) fn render(s: IrcState) -> AnyView {
                         } else {
                             "btn xs"
                         },
-                        if ks { "Ack & Reconnect" } else { "Reconnect" },
+                        if ks { "Review and reconnect" } else { "Reconnect" },
                         "Reconnecting…",
                         Box::new(move || {
                             reconnecting_net.get().as_deref() == Some(tid_txt.as_str())
@@ -717,7 +731,7 @@ pub(super) fn render(s: IrcState) -> AnyView {
                                         ),
                                         "Clears per-network kill-switch and reconnects IRC supervisor",
                                         "Only reconnect after verifying outbound guard rules are safe.",
-                                        "Ack & Reconnect",
+                                        "Review and reconnect",
                                     ),
                                     None,
                                     (
@@ -783,6 +797,15 @@ pub(super) fn render(s: IrcState) -> AnyView {
                         d::div_t("field-hint mono sensitive-text", endpoint),
                         d::div_t("field-hint mono sensitive-text", stats_parts.join(" · ")),
                     ];
+                    if let Some(original) = editable {
+                        let id=s_field(&original,&["id"]).to_string();
+                        kids.push(d::el2("flex wrap g-6",
+                            d::btn("btn sm","Edit network",move ||edit.set(Some(original.clone()))),
+                            d::btn("btn sm","Remove network",move ||open_confirm(
+                                app,("Remove IRC network?","Disconnect this server and remove its saved settings.",
+                                "Passwords used only by this network will be deleted. Your filters and downloaded files will stay.",
+                                "Remove network"),None,("DELETE",crate::api::sbuf!("/api/v1/racer/networks/",url_encode(&id)),Value::Null),"IRC network removed"))));
+                    }
                     if !net.last_error.is_empty() {
                         kids.push(d::div_t(
                             "field-hint sensitive-text wrong-text",
@@ -803,7 +826,7 @@ pub(super) fn render(s: IrcState) -> AnyView {
             d::el("stack g-6", items)
         };
 
-        crate::components::dom::el2(
+        d::el3(
             "card",
             crate::components::dom::el2(
                 "row",
@@ -814,6 +837,9 @@ pub(super) fn render(s: IrcState) -> AnyView {
                 ),
             ),
             body,
+            d::btn("btn sm", "Add IRC network", move || {
+                edit.set(Some(Value::Null))
+            }),
         )
     }));
 
@@ -1092,7 +1118,7 @@ pub(super) fn render(s: IrcState) -> AnyView {
                 "auto-inline-form",
                 crate::components::dom::div_s(
                     "field-hint",
-                    "Dry-run an announce line against current filters (never snatches).",
+                    "Paste a sample announcement to see which filters match. This won’t start a download.",
                 ),
                 crate::components::dom::el2(
                     "auto-form-pair",
@@ -1123,7 +1149,7 @@ pub(super) fn render(s: IrcState) -> AnyView {
                 ),
                 d::btn_busy_lbl(
                     "btn sm",
-                    "Run dry-run test",
+                    "Check filters",
                     "Testing…",
                     Box::new(move || t_busy.get()),
                     Box::new(move || {
@@ -1199,7 +1225,7 @@ pub(super) fn render(s: IrcState) -> AnyView {
         }
 
         if flts.is_empty() {
-            card_kids.push(crate::components::dom::div_s("field-hint", "Catalog mode active — announces are matched against your monitored library. Add a custom filter to target or restrict specific releases."));
+            card_kids.push(crate::components::dom::div_s("field-hint", "Monarr checks releases against monitored titles in your library. Add a filter to choose specific releases."));
         } else {
             let rows: Vec<AnyView> = flts
                 .into_iter()
@@ -1487,10 +1513,54 @@ pub(super) fn render(s: IrcState) -> AnyView {
         diag_disclosure,
     );
 
-    crate::components::dom::el3(
+    let active = move || app.modules.with(|v| !v.is_empty()) && app.module_active("racer");
+    let empty = Memo::new(move |_| {
+        if !active()
+            || tools_open.get()
+            || !networks_loaded.get()
+            || !racer_networks.with(Vec::is_empty)
+            || !racer_announces.with(Vec::is_empty)
+            || !racer_filters.with(Vec::is_empty)
+        {
+            return false;
+        }
+        racer_st.with(|st| {
+            st.is_object()
+                && arr_field(st, &["networks"]).is_empty()
+                && arr_field(st, &["recent_announces"]).is_empty()
+                && !b_field(st, &["kill_switched"])
+                && !st
+                    .get("network_kill_switches")
+                    .and_then(Value::as_object)
+                    .is_some_and(|m| !m.is_empty())
+                && s_field(st, &["filter_error"]).trim().is_empty()
+                && i_field(st, &["filter_count"]) == 0
+        })
+    });
+    d::el(
         "stack",
-        module_banner,
-        mode_bar,
-        crate::components::dom::el2("auto-irc-grid", left_card, right_rail),
+        vec![
+            module_banner,
+            d::show_if(active, move || super::network::editor(s, edit)),
+            d::show_if(
+                move || empty.get() && edit.with(Option::is_none),
+                move || {
+                    d::empty_state_actions(
+            "Listen for new releases",
+            "If your tracker announces releases on IRC, add its network here. You can save it paused and choose when to connect.",
+            vec![d::btn("btn primary","Add IRC network",move ||edit.set(Some(Value::Null))),
+                 d::btn("btn","Review filters and download mode",move ||tools_open.set(true))]
+        )
+                },
+            ),
+            d::hide_when(
+                Box::new(move || !active() || empty.get() || edit.with(Option::is_some)),
+                d::el2(
+                    "stack",
+                    mode_bar,
+                    d::el2("auto-irc-grid", left_card, right_rail),
+                ),
+            ),
+        ],
     )
 }
