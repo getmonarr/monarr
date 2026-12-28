@@ -3367,6 +3367,7 @@ fn render_subtitles_drawer_tab(app: AppState, item_id: String, series: bool) -> 
                             "flex wrap",
                             vec![
                                 dom::file_input(
+                                    "Subtitle file",
                                     ".srt,.ass,.ssa,.vtt,.sub",
                                     Box::new(move || !app.is_module_running("media-subtitles")),
                                     Box::new(move |inp, file| {

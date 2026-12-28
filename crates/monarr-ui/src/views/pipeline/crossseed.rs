@@ -94,7 +94,12 @@ pub(super) fn disabled(
         })
 }
 
-pub(super) fn cost(app: AppState, config: RwSignal<Value>, status: RwSignal<Value>) -> AnyView {
+pub(super) fn cost(
+    app: AppState,
+    config: RwSignal<Value>,
+    status: RwSignal<Value>,
+    diag: RwSignal<Value>,
+) -> AnyView {
     d::dyn_v(move || {
         let cfg = config.get();
         if cfg.get("dry_run").is_none() || status.with(|s| s.get("runtime").is_none()) {
@@ -114,7 +119,33 @@ pub(super) fn cost(app: AppState, config: RwSignal<Value>, status: RwSignal<Valu
             .and_then(Value::as_i64)
             .map(fmt_duration)
             .unwrap_or("no limit".into());
-        crate::components::dom::el3("subbox stack g-6", crate::components::dom::strong_s("Both searches can spend provider quota and download torrent metadata."), d::div_t("overview-detail",format!("Up to {cap} targets · {gap}s between targets · {} of pacing for a full batch, plus network and file checks. Target age limit · {age}. Successful checks use a {cooldown} cooldown. Requests per target vary.",fmt_duration((cap-1)*gap))), d::div_t("overview-detail",if b_field(&cfg,&["dry_run"]) {"Preview only. No links or client changes are allowed.".into()}else{"Preview checks your files without linking or adding torrents. It has a separate cooldown. Live starts another search and may add matches. To avoid another search, recheck an individual preview below.".into()}))
+        let preview_only = b_field(&cfg, &["dry_run"]);
+        let mut rows = vec![
+            d::strong_s(if preview_only {
+                "Preview only · No file links or client changes"
+            } else {
+                "Preview checks files. A live search can link them and add verified torrents."
+            }),
+            d::p_s(
+                "field-hint",
+                "Searches use provider quota and may download torrent metadata.",
+            ),
+        ];
+        if !preview_only {
+            rows.push(d::p_s(
+                "field-hint",
+                "A live search starts over. Recheck an individual preview to reuse that result.",
+            ));
+            if !diag.with(|d| b_field(d, &["all_hardlink_safe", "ok", "safe"])) {
+                rows.push(d::div_s(
+                    "banner warn",
+                    "Hardlink safety is unconfirmed. Review storage checks before adding matches.",
+                ));
+            }
+        }
+        rows.push(d::details_box("", "field-label", d::text("Search limits and timing"),
+            vec![d::div_t("overview-detail", format!("Up to {cap} targets with {gap}s between them. A full batch waits {} in total, plus network and file checks. Age limit · {age}. Successful checks wait {cooldown} before searching again. Previews have a separate cooldown. Requests per target vary.", fmt_duration((cap-1)*gap)))]));
+        d::el("subbox stack g-6", rows)
     })
 }
 
@@ -179,10 +210,6 @@ pub(super) fn run_status(
             for e in errors.iter().take(3).filter_map(Value::as_str) {
                 rows.push(d::div_t("field-hint sensitive-text", e.into()));
             }
-        } else {
-            rows.push(crate::components::dom::strong_s(
-                "No search batch recorded since startup",
-            ));
         }
         let reviewed = arr_field(rt, &["reviewed"]);
         if !reviewed.is_empty() {
@@ -209,6 +236,9 @@ pub(super) fn run_status(
                         on_done_msg:"Reviewed match added".into()
                     }));
                 })));
+        }
+        if rows.is_empty() {
+            return d::empty();
         }
         d::el("card stack", rows)
     })

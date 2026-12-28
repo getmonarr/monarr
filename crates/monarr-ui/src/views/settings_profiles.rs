@@ -2907,10 +2907,19 @@ struct ProfilesCtx {
 
 pub fn profiles_workspace() -> AnyView {
     let app = expect_context::<AppState>();
+    let sub_tab = sig_str(app.profile_target.get_untracked().unwrap_or("quality"));
+    Effect::new(move |_| {
+        if let Some(next) = app.profile_target.get() {
+            app.profile_target.set(None);
+            if sub_tab.get_untracked() != next {
+                sub_tab.set(next.into());
+            }
+        }
+    });
     let ctx = ProfilesCtx {
         app,
         kind: sig_str("tv"),
-        sub_tab: sig_str("quality"),
+        sub_tab,
         local_tick: crate::components::dom::sig_u64(0),
         qp: RwSignal::new(Vec::new()),
         cfs: RwSignal::new(Vec::new()),

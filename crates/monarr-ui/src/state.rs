@@ -800,6 +800,7 @@ pub struct AppState {
     pub livetv_focus_channel: RwSignal<Option<String>>,
     pub vault_search: RwSignal<String>,
     pub setup_target: RwSignal<Option<SetupTarget>>,
+    pub profile_target: RwSignal<Option<&'static str>>,
     pub duplicates_search: RwSignal<String>,
     pub refresh_tick: RwSignal<u64>,
 }
@@ -895,6 +896,7 @@ impl AppState {
             livetv_focus_channel: RwSignal::new(None),
             vault_search: RwSignal::new(String::new()),
             setup_target: RwSignal::new(None),
+            profile_target: RwSignal::new(None),
             duplicates_search: RwSignal::new(String::new()),
             refresh_tick: RwSignal::new(0),
         }
@@ -920,7 +922,15 @@ impl AppState {
         self.open_setup(SetupTarget::Modules(feature));
     }
 
+    pub fn open_profiles(&self, section: &'static str) {
+        self.profile_target.set(Some(section));
+        self.navigate(Route::Settings(SettingsTab::Profiles));
+    }
+
     pub fn navigate(&self, target: Route) {
+        if target != Route::Settings(SettingsTab::Profiles) {
+            self.profile_target.set(None);
+        }
         if target != Route::Settings(SettingsTab::Setup) {
             self.setup_target.set(None);
         }
@@ -954,6 +964,7 @@ impl AppState {
 
     pub fn end_session_notifications(&self) {
         self.setup_target.set(None);
+        self.profile_target.set(None);
         self.request_filter.set(String::new());
         self.peer_requests.set(Default::default());
         self.transfer_view.set(None);

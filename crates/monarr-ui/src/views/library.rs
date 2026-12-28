@@ -90,6 +90,7 @@ fn file_upload_row(
         crate::components::dom::el2(
             "row g-8",
             file_input(
+                hint,
                 accept,
                 Box::new(|| false),
                 Box::new(move |input, file| {
@@ -3029,6 +3030,7 @@ fn active_youtube_workspace(app: AppState) -> AnyView {
                             empty()
                         },
                         crate::components::dom::el1("file-drop-row subbox", crate::components::dom::el2("row g-8", file_input(
+                                        "Google client credentials JSON",
                                         ".json,application/json",
                                         Box::new(|| false),
                                         Box::new(move |input, file| {

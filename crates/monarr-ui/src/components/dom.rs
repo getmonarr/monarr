@@ -1060,6 +1060,7 @@ pub fn num_field(
 
 #[inline(never)]
 pub fn file_input(
+    label: &'static str,
     accept: &'static str,
     disabled: Box<dyn Fn() -> bool + Send + Sync>,
     on_file: Box<dyn Fn(web_sys::HtmlInputElement, web_sys::File)>,
@@ -1067,6 +1068,7 @@ pub fn file_input(
     view! {
         <input
             type="file"
+            aria-label=label
             accept=accept
             disabled=disabled
             on:change=move |ev| {

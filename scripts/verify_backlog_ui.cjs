@@ -404,7 +404,7 @@ async function runBacklogVerification() {
       assert.equal(await page.locator('dialog[open]').count(), 0, 'dialog must close cleanly');
 
       setStage('open_cutoff_tab');
-      await page.locator('.segmented').getByRole('button', { name: 'Cutoff Unmet' }).click();
+      await page.locator('.segmented').getByRole('button', { name: 'Upgrades' }).click();
       const cutoffPreviewBtn = page.locator('button[data-backlog="cutoff"]', {
         hasText: 'Preview search',
       });

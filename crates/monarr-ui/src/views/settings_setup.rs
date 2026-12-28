@@ -46,10 +46,6 @@ pub(crate) mod set_kit {
         dom::span_t_title(cls, title, text)
     }
 
-    pub fn label_for(for_id: &'static str, text: String) -> AnyView {
-        dom::label_for(for_id, text)
-    }
-
     pub fn num_field(
         label: &'static str,
         min: &'static str,

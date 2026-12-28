@@ -1666,21 +1666,17 @@ fn swarm_host(app: AppState) -> AnyView {
                 return d::p_s("card field-hint","Only an administrator can review private transfers, repair files or change sharing rules.");
             }
             let loading = app.modules.with(|m| m.is_empty());
-            if loading || !app.module_active("swarm") {
-                return k::div(
-                    "card stack",
-                    vec![
-                        d::h2_cls("section-title", vec![d::text("Monarr Mycelium")]),
-                        d::p_s(
-                            "field-hint",
-                            if loading {
-                                "Loading Monarr Mycelium…"
-                            } else {
-                                "The private swarm module is disabled or not compiled."
-                            },
-                        ),
-                    ],
-                );
+            if loading {
+                return d::p_s("field-hint", "Checking private transfers…");
+            }
+            if !app.module_active("swarm") {
+                if !app.is_module_compiled("swarm") {
+                    return sk::empty_state("Mycelium is unavailable",
+                        "This installation does not include Mycelium, the optional private transfer client.");
+                }
+                return d::empty_state_actions("Mycelium is off",
+                    "Mycelium shares files with people you invite. Turn it on in Setup to manage private transfers.",
+                    vec![d::btn("btn primary", "Open Mycelium setup", move || app.open_modules("swarm"))]);
             }
             let host = leptos::html::div()
                 .id("monarr-swarm-root")
@@ -1711,15 +1707,33 @@ fn swarm_host(app: AppState) -> AnyView {
 #[component]
 pub fn PipelineView(tab: Signal<PipelineTab>) -> impl IntoView {
     let app = expect_context::<AppState>();
+    let cross_seed = Memo::new(move |_| {
+        (!app.modules.with(Vec::is_empty)).then(|| {
+            (
+                app.is_module_compiled("cross-seed"),
+                app.module_active("cross-seed"),
+            )
+        })
+    });
     crate::components::dom::el2(
         "",
         activity_nav(app),
-        k::dyn_v(Box::new(move || match tab.get() {
+        k::dyn_v(Box::new(move || {
+            match tab.get() {
             PipelineTab::Transfers => transfers_workspace(app),
             PipelineTab::Wanted => wanted_workspace(app),
-            PipelineTab::CrossSeed => crossseed_workspace(app),
+            PipelineTab::CrossSeed => match cross_seed.get() {
+                Some((_, true)) => crossseed_workspace(app),
+                Some((true, false)) => d::el1("page-wrap", d::empty_state_actions(
+                    "Cross-Seed is off",
+                    "Cross-Seed checks whether you can share files you already have on another tracker. Review the requirements in Setup.",
+                    vec![d::btn("btn primary", "Open Cross-Seed setup", move || app.open_modules("cross-seed"))])),
+                Some((false, false)) => d::el1("page-wrap", sk::empty_state("Cross-Seed is unavailable", "This installation does not include Cross-Seed.")),
+                None => d::p_s("page-wrap field-hint", "Checking Cross-Seed…"),
+            },
             PipelineTab::History => history_workspace(app),
             PipelineTab::Swarm => swarm_host(app),
+        }
         })),
     )
 }
@@ -2057,6 +2071,7 @@ fn render_add_transfer_modal(
                     vec![
                         k::div("row", drop_head),
                         d::file_input(
+                            "Transfer file",
                             accept,
                             Box::new(|| false),
                             Box::new(move |_input, file| {
@@ -2130,16 +2145,22 @@ fn render_add_transfer_modal(
                 if !supported {
                     body.push(crate::components::dom::p_s("banner warn", "This destination is unavailable for the selected file. Choose a writable client or clear the file."));
                 } else if nzb {
-                    body.push(d::field_input(
-                        "Usenet instance ID",
-                        "Leave blank for the configured default",
-                        nzb_instance,
-                    ));
-                    body.push(d::field_input("Category", "e.g. tv", cat_in));
-                    body.push(d::field_input(
-                        "Tags (comma-separated)",
-                        "Optional",
-                        tags_in,
+                    body.push(d::details_box(
+                        "subbox",
+                        "",
+                        d::text("Usenet client, category and tags"),
+                        vec![d::el(
+                            "stack g-8 mt-10",
+                            vec![
+                                d::field_input(
+                                    "Usenet client ID",
+                                    "Leave blank for the default client",
+                                    nzb_instance,
+                                ),
+                                d::field_input("Category", "Optional, e.g. tv", cat_in),
+                                d::field_input("Tags (comma-separated)", "Optional", tags_in),
+                            ],
+                        )],
                     ));
                     body.push(k::check("Start paused", paused_in));
                 } else if mycelium {
@@ -2180,17 +2201,18 @@ fn render_add_transfer_modal(
                         }
                         body.push(d::label_field(
                             "",
-                            "Target qBittorrent Instance",
+                            "qBittorrent client",
                             d::select_sig("", i_opts, inst_in),
                         ));
                     }
 
                     let live_cats = qbit_categories.get();
                     if client.qbit_writable && !live_cats.is_empty() {
-                        let c_opts = cat_opts_from_values("No Category / Custom Below", &live_cats);
+                        let c_opts =
+                            cat_opts_from_values("No category or enter one below", &live_cats);
                         body.push(d::label_field(
                             "",
-                            "Category (Live qBit)",
+                            "Existing category",
                             d::select_ex(
                                 "",
                                 "",
@@ -2203,7 +2225,15 @@ fn render_add_transfer_modal(
                     }
                     body.push(crate::components::dom::el2(
                         "two-col",
-                        d::field_input("Category (or Custom)", "e.g. tv-sonarr", cat_in),
+                        d::field_input(
+                            if live_cats.is_empty() {
+                                "Category"
+                            } else {
+                                "Category name"
+                            },
+                            "Optional, e.g. tv",
+                            cat_in,
+                        ),
                         d::field_input(
                             "Tags (comma-separated)",
                             "e.g. cross-seed, permaseed",
@@ -6002,6 +6032,20 @@ fn wanted_workspace(app: AppState) -> AnyView {
     }));
 
     let run_sub_scan = move |dry_run: bool| {
+        if scan_busy.get_untracked() || !app.is_module_running("media-subtitles") {
+            return;
+        }
+        if !dry_run {
+            let previewed = scan_report.with_untracked(|r| {
+                r.as_ref().is_some_and(|(preview, report)| {
+                    *preview && i_field(report, &["scanned_files"]) > 0
+                })
+            });
+            if !previewed {
+                return;
+            }
+        }
+        scan_report.set(None);
         spawn_req_cb(
             app,
             "POST",
@@ -6010,16 +6054,17 @@ fn wanted_workspace(app: AppState) -> AnyView {
             Some(scan_busy),
             "Subtitle scan failed",
             Box::new(move |v| {
-                let sc = i_field(&v, &["scanned_files"]);
-                let ms = i_field(&v, &["missing_count"]);
-                let qd = i_field(&v, &["queued_count"]);
                 let _ = scan_report.try_set(Some((dry_run, v)));
-                let msg = if dry_run {
-                    crate::api::sbuf!("Dry-run: ", sc, " scanned · ", ms, " missing")
-                } else {
-                    crate::api::sbuf!("Queued ", qd, " subtitle fetch job(s) (", ms, " missing)")
-                };
-                app.toast("ok", msg);
+                if sub.try_get_untracked().as_deref() != Some("subtitles") {
+                    app.toast(
+                        "ok",
+                        if dry_run {
+                            "Subtitle preview ready"
+                        } else {
+                            "Subtitle scan finished"
+                        },
+                    );
+                }
                 app.trigger_refresh();
             }),
         );
@@ -6027,7 +6072,7 @@ fn wanted_workspace(app: AppState) -> AnyView {
 
     let seg_btns: Vec<AnyView> = [
         ("missing", "Missing"),
-        ("cutoff", "Cutoff Unmet"),
+        ("cutoff", "Upgrades"),
         ("unreleased", "Unreleased"),
         ("subtitles", "Subtitles"),
         ("queue", "Queue"),
@@ -6042,78 +6087,50 @@ fn wanted_workspace(app: AppState) -> AnyView {
     })
     .collect();
 
-    let toolbar = crate::components::dom::el2(
-        "toolbar",
-        k::div("segmented", seg_btns),
-        k::show_if(
-            Box::new(move || app.is_module_compiled("media-subtitles")),
-            Box::new(move || {
-                crate::components::dom::el2(
-                    "toolbar-group",
-                    hk::btn_busy_dis(
-                        "btn sm primary",
-                        "Download missing subtitles · Whole library",
-                        "Scanning...",
-                        Box::new(move || scan_busy.get()),
-                        Box::new(move || {
-                            scan_busy.get() || !app.is_module_running("media-subtitles")
-                        }),
-                        Box::new(move || run_sub_scan(false)),
-                    ),
-                    k::btn_dis(
-                        "btn sm",
-                        "Preview subtitle scan",
-                        Box::new(move || {
-                            scan_busy.get() || !app.is_module_running("media-subtitles")
-                        }),
-                        "",
-                        Box::new(move || run_sub_scan(true)),
-                    ),
-                )
-            }),
-        ),
+    let toolbar = k::div("toolbar", vec![k::div("segmented", seg_btns)]);
+    let report_banner = k::show_if(
+        Box::new(move || sub.get() == "subtitles" && app.is_module_running("media-subtitles")),
+        Box::new(move || {
+            let preview = hk::btn_busy_dis(
+                "btn sm",
+                "Preview subtitle scan",
+                "Scanning…",
+                Box::new(move || scan_busy.get()),
+                Box::new(move || scan_busy.get()),
+                Box::new(move || run_sub_scan(true)),
+            );
+            d::el("subbox stack g-8", vec![
+                d::el2("row", d::p_s("field-hint", "Check the whole library for missing subtitles before queuing any downloads."), preview),
+                k::dyn_v(Box::new(move || {
+                    let Some((dry, v)) = scan_report.get() else { return d::empty(); };
+                    let sc = i_field(&v, &["scanned_files"]);
+                    let ms = i_field(&v, &["missing_count"]);
+                    let qd = i_field(&v, &["queued_count"]);
+                    let label = if dry {
+                        if sc == 0 { "No eligible video files to scan yet.".into() }
+                        else { format!("Preview · {sc} files checked · {ms} missing. A new scan checks the whole library again and may include upgrades.") }
+                    } else {
+                        format!("{sc} files checked · {ms} missing · {qd} jobs queued.")
+                    };
+                    let mut actions = vec![d::span_t("", label)];
+                    if dry && sc > 0 {
+                        actions.push(d::btn("btn sm primary", "Scan and queue subtitle downloads", move || run_sub_scan(false)));
+                    }
+                    actions.push(d::btn("btn xs", "Dismiss", move || scan_report.set(None)));
+                    hk::div_role("banner info", "", "status", "", actions)
+                })),
+            ])
+        }),
     );
-
-    let report_banner = k::dyn_v(Box::new(move || {
-        scan_report
-            .get()
-            .map(|(dry, v)| {
-                let sc = i_field(&v, &["scanned_files"]);
-                let ms = i_field(&v, &["missing_count"]);
-                let qd = i_field(&v, &["queued_count"]);
-                let dur = i_field(&v, &["duration_ms"]);
-                let mode_tag = if dry { " (dry-run)" } else { "" };
-                hk::div_role(
-                    "banner info",
-                    "",
-                    "status",
-                    "",
-                    vec![
-                        k::span(
-                            "",
-                            crate::api::sbuf!(
-                                "Scanned ",
-                                sc,
-                                " files · ",
-                                ms,
-                                " missing · ",
-                                qd,
-                                " queued (",
-                                dur,
-                                " ms)",
-                                mode_tag
-                            ),
-                        ),
-                        k::btn("btn xs", "Dismiss", Box::new(move || scan_report.set(None))),
-                    ],
-                )
-            })
-            .unwrap_or_else(sk::empty)
-    }));
 
     let main_body = k::dyn_v(Box::new(move || {
         let cur_sub = sub.get();
         if cur_sub == "subtitles" {
+            if !app.is_module_running("media-subtitles") {
+                return d::empty_state_actions("Subtitles are off",
+                    "Enable Subtitles in Setup to find missing tracks, search providers and review previous downloads.",
+                    vec![d::btn("btn primary", "Open subtitle setup", move || app.open_modules("media-subtitles"))]);
+            }
             return render_subtitles_wanted_panel(app);
         }
         let all_list = rows.get();
@@ -6160,7 +6177,7 @@ fn wanted_workspace(app: AppState) -> AnyView {
             }
             .into_any()
         });
-        if is_missing {
+        if is_missing && (all_len > 0 || kind_f != "all") {
             let bar = chip_filter_bar(
                 vec![
                     ("all", "All", all_len),
@@ -6176,7 +6193,9 @@ fn wanted_workspace(app: AppState) -> AnyView {
             } else {
                 kids.push(bar);
             }
-        } else if let Some(btn) = preview_btn {
+        } else if let Some(btn) =
+            preview_btn.filter(|_| !wanted_loading.get() && wanted_err.with(String::is_empty))
+        {
             kids.push(crate::components::dom::el1("flex wrap ai-c g-8", btn));
         }
 
@@ -6193,7 +6212,31 @@ fn wanted_workspace(app: AppState) -> AnyView {
         } else if wanted_loading.get() && list.is_empty() {
             crate::components::dom::div_s("field-hint", "Loading queue…")
         } else if list.is_empty() {
-            sk::empty_state("Queue is clear", "")
+            match cur_sub.as_str() {
+                "cutoff" => sk::empty_state(
+                    "No upgrades listed",
+                    "Files below your preferred quality appear here.",
+                ),
+                "unreleased" => sk::empty_state(
+                    "No upcoming releases",
+                    "Titles waiting for a release date appear here.",
+                ),
+                "queue" => sk::empty_state(
+                    "Nothing queued",
+                    "Active downloads and imports will appear here.",
+                ),
+                _ if kind_f != "all" => d::empty_state_actions(
+                    "No missing titles of this type",
+                    "Try another media type.",
+                    vec![d::btn("btn sm", "Show all types", move || {
+                        missing_kind.set("all".into())
+                    })],
+                ),
+                _ => sk::empty_state(
+                    "No missing titles",
+                    "Monitored titles waiting for files will appear here.",
+                ),
+            }
         } else {
             let trows: Vec<AnyView> = list
                 .into_iter()
@@ -6530,6 +6573,7 @@ fn render_subtitles_wanted_panel(app: AppState) -> AnyView {
     let sub_loading = hk::sig_bool(false);
     let sub_err = hk::sig_str("");
     let providers = hk::sig_vals();
+    let provider_status = hk::sig_str("loading");
     let sub_filter = hk::sig_str("");
     let search_target = RwSignal::new(Option::<(String, String, Value)>::None);
     let local_tick = crate::components::dom::sig_u64(0);
@@ -6597,6 +6641,9 @@ fn render_subtitles_wanted_panel(app: AppState) -> AnyView {
                 }
                 if let Ok(v) = res {
                     let _ = providers.try_set(arr_field(&v, &["providers", "items"]).to_vec());
+                    let _ = provider_status.try_set("ready".into());
+                } else {
+                    let _ = provider_status.try_set("error".into());
                 }
             }),
         );
@@ -6605,6 +6652,17 @@ fn render_subtitles_wanted_panel(app: AppState) -> AnyView {
     let provider_strip = k::dyn_v(Box::new(move || {
         if !app.is_module_running("media-subtitles") {
             return sk::empty();
+        }
+        match provider_status.get().as_str() {
+            "error" => {
+                return d::el2(
+                    "banner warn",
+                    d::text("Could not check subtitle providers."),
+                    d::btn("btn sm", "Retry", move || local_tick.update(|n| *n += 1)),
+                )
+            }
+            "loading" => return d::p_s("field-hint", "Checking subtitle providers…"),
+            _ => {}
         }
         let plist = providers.get();
         let active: Vec<String> = plist
@@ -6624,24 +6682,20 @@ fn render_subtitles_wanted_panel(app: AppState) -> AnyView {
             .collect();
         let cfg_btn = k::btn(
             "btn xs",
-            "Configure Providers",
-            Box::new(move || app.navigate(Route::Settings(SettingsTab::Profiles))),
+            "Configure providers",
+            Box::new(move || app.open_profiles("subtitles")),
         );
-        if active.is_empty() && !plist.is_empty() {
+        if active.is_empty() {
             crate::components::dom::el2(
                 "banner warn",
                 crate::components::dom::span_s(
                     "",
-                    "No active subtitle providers — automatic sweeps paused",
+                    "Add or enable a provider to download subtitles.",
                 ),
                 cfg_btn,
             )
         } else {
-            let lbl = if active.is_empty() {
-                "Checking providers...".to_string()
-            } else {
-                crate::api::sbuf!("Providers (", active.len(), "): ", active.join(", "))
-            };
+            let lbl = crate::api::sbuf!("Providers (", active.len(), ") · ", active.join(", "));
             crate::components::dom::el2(
                 "subbox row",
                 crate::components::dom::el2(
@@ -6649,7 +6703,7 @@ fn render_subtitles_wanted_panel(app: AppState) -> AnyView {
                     sk::status_badge(if active.is_empty() { "info" } else { "ok" }, lbl),
                     crate::components::dom::span_s(
                         "field-hint",
-                        "Auto-sweep: Every 6h + on import",
+                        "Automatic checks use the saved language profiles.",
                     ),
                 ),
                 cfg_btn,
@@ -6662,7 +6716,7 @@ fn render_subtitles_wanted_panel(app: AppState) -> AnyView {
         let mut btns: Vec<AnyView> = [
             ("wanted", "Wanted"),
             ("history", "History"),
-            ("blacklist", "Blacklist"),
+            ("blacklist", "Blocked subtitles"),
         ]
         .into_iter()
         .map(|(m, lbl)| {
@@ -6673,11 +6727,11 @@ fn render_subtitles_wanted_panel(app: AppState) -> AnyView {
             )
         })
         .collect();
-        if cur == "wanted" {
+        if cur == "wanted" && (!rows.with(Vec::is_empty) || !sub_filter.with(String::is_empty)) {
             btns.push(d::input_aria(
                 "search",
                 "input-sm w-220",
-                "Filter title, SxxEyy, file, lang...",
+                "Title, episode, file or language",
                 "Filter wanted subtitles",
                 sub_filter,
                 None,
@@ -6691,15 +6745,6 @@ fn render_subtitles_wanted_panel(app: AppState) -> AnyView {
         vec![
             provider_strip,
             chips,
-            k::show_if(
-                Box::new(move || !app.is_module_running("media-subtitles")),
-                Box::new(|| {
-                    sk::empty_state(
-                        "Subtitles module disabled",
-                        "Enable media-subtitles in Settings -> Setup to inspect wanted subtitles, history, and blacklist.",
-                    )
-                }),
-            ),
             k::dyn_v(Box::new(move || {
                 let Some((stitle, sitem_id, sr)) = search_target.get() else {
                     return sk::empty();
@@ -6742,7 +6787,7 @@ fn render_subtitles_wanted_panel(app: AppState) -> AnyView {
                 if list.is_empty() {
                     let empty = match m.as_str() {
                         "history" => "No subtitle history recorded yet",
-                        "blacklist" => "Subtitle blacklist is empty",
+                        "blacklist" => "No blocked subtitles",
                         _ => "No missing or unsynced subtitles",
                     };
                     return sk::empty_state(empty, "");
@@ -7115,7 +7160,7 @@ fn crossseed_workspace(app: AppState) -> AnyView {
         crate::components::dom::el2(
             "toolbar-group",
             d::btn_dyn(
-                || "btn sm",
+                || "btn sm primary",
                 move || crossseed::disabled(status, cs_config, search_busy, false),
                 move || {
                     if search_busy.get() {
@@ -7135,7 +7180,7 @@ fn crossseed_workspace(app: AppState) -> AnyView {
                         "/api/v1/crossseed/search".to_string(),
                         Some(json!({ "dry_run": true })),
                         Some(search_busy),
-                        "Cross-seed dry-run failed",
+                        "Could not preview matches",
                         Box::new(move |v| {
                             let searched = i_field(&v, &["targets_searched"]).max(0);
                             let matched = i_field(&v, &["matched_count"]).max(0);
@@ -7143,7 +7188,7 @@ fn crossseed_workspace(app: AppState) -> AnyView {
                             app.toast(
                                 "ok",
                                 crate::api::sbuf!(
-                                    "Dry-run search complete: ",
+                                    "Preview complete · ",
                                     searched,
                                     " searched, ",
                                     matched,
@@ -7155,21 +7200,24 @@ fn crossseed_workspace(app: AppState) -> AnyView {
                     );
                 },
             ),
-            d::btn_dyn(
-                || "btn sm primary",
-                move || crossseed::disabled(status, cs_config, search_busy, true),
-                || "Search and add verified matches".into(),
+            d::show_if(
+                move || cs_config.with(|c| c["dry_run"].as_bool() == Some(false)),
                 move || {
-                    app.danger_confirm.set(Some(crate::state::DangerConfirmReq {
+                    d::btn_dyn(
+                        || "btn sm",
+                        move || crossseed::disabled(status, cs_config, search_busy, true),
+                        || "Search and add verified matches".into(),
+                        move || {
+                            app.danger_confirm.set(Some(crate::state::DangerConfirmReq {
                                 title: "Search and add verified matches".to_string(),
                                 subtitle: "Starts a new search and spends provider quota."
                                     .to_string(),
                                 blast_summary:
                                     "This may link files and add verified torrents to the client. It does not apply the preview. To reuse a result, recheck just that match instead."
                                         .to_string(),
-                                confirm_label: "Run Live Cross-Seed".to_string(),
+                                confirm_label: "Search and add matches".to_string(),
                                 ack_label: Some(
-                                    "I have verified hardlink safety and want to run live cross-seed injection."
+                                    "I checked the link settings and want to add verified matches to the client."
                                         .to_string(),
                                 ),
                                 endpoint: "/api/v1/crossseed/search".to_string(),
@@ -7177,6 +7225,8 @@ fn crossseed_workspace(app: AppState) -> AnyView {
                                 payload: json!({ "dry_run": false }),
                                 on_done_msg: "Search ended. Review the batch for additions, holds and errors.".to_string(),
                             }));
+                        },
+                    )
                 },
             ),
         ),
@@ -7205,8 +7255,8 @@ fn crossseed_workspace(app: AppState) -> AnyView {
         Box::new(|| {
             let steps: Vec<AnyView> = [
                 (
-                    "1. Piece & Size Match",
-                    "Matches candidate .torrent files across other trackers against existing files by exact piece SHA-1 and byte size.",
+                    "1. Compare files",
+                    "Monarr compares torrent metadata with files already on disk. Use Preview to review matches before adding them.",
                 ),
                 (
                     "2. Link existing files",
@@ -7214,7 +7264,7 @@ fn crossseed_workspace(app: AppState) -> AnyView {
                 ),
                 (
                     "3. Add to the client",
-                    "Verifies pieces before injecting into your target BT client (paused when configured) with full dry-run support.",
+                    "When live additions are enabled, Monarr can add verified matches to your torrent client. Check the link and pause settings below.",
                 ),
             ]
             .into_iter()
@@ -7587,14 +7637,16 @@ fn crossseed_workspace(app: AppState) -> AnyView {
                 k::div("chip-bar", policy_chips),
             )
         };
-        crate::components::dom::el2("stack", rules, crate::components::dom::el3("card", sk::card_head("Check one .torrent against my files","Choosing a file immediately sends its metadata to Monarr. Maximum 2 MiB.",vec![]), crate::components::dom::el2("file-drop-row", sk::el_s(
+        crate::components::dom::el2("stack",
+            d::details_box("subbox", "field-label", d::text("How files are verified, linked and added"), vec![rules]),
+            crate::components::dom::el3("card", sk::card_head("Check one .torrent against your files","Choosing a file immediately sends its metadata to Monarr. Maximum 2 MiB.",vec![]), crate::components::dom::el2("file-drop-row", sk::el_s(
                             "stack",
                             "gap:4px;flex:1;min-width:220px;",
                             vec![
-                                hk::label_for("", "Choose a .torrent to preview".to_string()),
+                                d::span_s("field-label", "Choose a .torrent to preview"),
                                 crate::components::dom::div_s("field-hint", "This can save a test result. No indexer search, file links or additions to the torrent client."),
                             ],
-                        ), crate::components::dom::el2("flex wrap", d::file_input(
+                        ), crate::components::dom::el2("flex wrap", d::file_input("Choose a .torrent to preview",
                                     ".torrent,application/x-bittorrent",
                                     Box::new(move || upload_busy.get()),
                                     Box::new(move |input, file| {
@@ -7655,9 +7707,8 @@ fn crossseed_workspace(app: AppState) -> AnyView {
     let recent_card = crate::components::dom::el2(
         "card",
         pk::card_head_sub(
-            "Recent Engine Decisions",
-            "Per-candidate evaluation outcomes across IRC, RSS, search, and manual tests"
-                .to_string(),
+            "Recent match checks",
+            "Why releases were matched or skipped".to_string(),
             k::dyn_v(Box::new(move || {
                 let cnt = status
                     .get()
@@ -7676,7 +7727,7 @@ fn crossseed_workspace(app: AppState) -> AnyView {
             if outcomes.is_empty() {
                 return sk::empty_state(
                         "No recent engine decisions yet",
-                        "Run a Dry-Run Search or test a .torrent file above to inspect candidate match and skip reasons.",
+                        "Preview matches or check a .torrent file to see why a release matched or was skipped.",
                     );
             }
             let rows: Vec<AnyView> = outcomes
@@ -7717,7 +7768,7 @@ fn crossseed_workspace(app: AppState) -> AnyView {
         "card",
         pk::card_head_sub(
             "Cross-Seed Matches",
-            "Verified and injected cross-seed records".to_string(),
+            "Verified matches and additions to your client".to_string(),
             k::dyn_v(Box::new(move || {
                 k::span(
                     "badge mono",
@@ -7744,7 +7795,7 @@ fn crossseed_workspace(app: AppState) -> AnyView {
             if list.is_empty() {
                 return sk::empty_state(
                     "No cross-seed matches logged yet",
-                    "Verified matches and injected cross-seed torrents are recorded here.",
+                    "Verified matches and additions to your client will appear here.",
                 );
             }
             let rows: Vec<AnyView> = list
@@ -7827,19 +7878,33 @@ fn crossseed_workspace(app: AppState) -> AnyView {
         vec![
             pipeline_heading(
                 "Cross-seed",
-                "Find matching releases and review links before sharing existing files.",
+                "Share files you already have on another tracker without downloading them again.",
                 d::empty(),
             ),
-            crossseed::cost(app, cs_config, status),
+            crossseed::cost(app, cs_config, status, diag),
             toolbar,
             crossseed::run_status(app, cs_config, status, search_busy),
             explainer,
-            kpi_section,
             report_card,
-            crossseed::sources(status, cs_config),
+            d::hide_when(
+                Box::new(move || {
+                    matches.with(Vec::is_empty) && cs_matches_err.with(String::is_empty)
+                }),
+                matches_card,
+            ),
+            d::hide_when(
+                Box::new(move || {
+                    status.with(|s| arr_field(&s["runtime"], &["recent_outcomes"]).is_empty())
+                }),
+                recent_card,
+            ),
             policy_card,
-            recent_card,
-            matches_card,
+            d::details_box(
+                "card stack",
+                "card-title",
+                d::text("Search activity, sources and storage checks"),
+                vec![kpi_section, crossseed::sources(status, cs_config)],
+            ),
         ],
     )
 }
@@ -7906,75 +7971,88 @@ fn history_workspace(app: AppState) -> AnyView {
         "toolbar",
         d::segmented_cb(
             vec![
-                ("history", "Grab & Import History"),
+                ("history", "Download & import history"),
                 ("blocklist", "Blocklist"),
             ],
             mode,
             move |val| {
                 mode.set(val.to_string());
+                search_q.set(String::new());
                 indexer_filter.set("all".to_string());
             },
         ),
-        crate::components::dom::el4(
-            "toolbar-group",
-            d::input_aria(
-                "search",
-                "input-sm pipeline-history-search",
-                "Filter release, indexer, event, reason...",
-                "Filter history or blocklist entries",
-                search_q,
-                None,
-            ),
-            d::select_ex(
-                "",
-                "input-sm",
-                "Filter by indexer",
-                Box::new(move || indexer_filter.get()),
-                Box::new(move |v| indexer_filter.set(v)),
-                Box::new(move || all_set_opts("All Indexers", indexer_options.get())),
-            ),
-            k::show_if(
-                Box::new(move || !search_q.get().is_empty() || indexer_filter.get() != "all"),
-                Box::new(move || {
-                    k::btn(
-                        "btn xs",
-                        "Clear",
-                        Box::new(move || {
-                            search_q.set(String::new());
-                            indexer_filter.set("all".to_string());
-                        }),
+        d::hide_when(
+            Box::new(move || {
+                offset.get() == 0
+                    && search_q.with(String::is_empty)
+                    && indexer_filter.get() == "all"
+                    && page.with(|p| p.get("total").and_then(Value::as_u64) == Some(0))
+            }),
+            crate::components::dom::el4(
+                "toolbar-group",
+                d::input_aria(
+                    "search",
+                    "input-sm pipeline-history-search",
+                    "Filter release, indexer, event, reason...",
+                    "Filter history or blocklist entries",
+                    search_q,
+                    None,
+                ),
+                d::hide_when(
+                    Box::new(move || {
+                        indexer_options.with(Vec::is_empty) && indexer_filter.get() == "all"
+                    }),
+                    d::select_ex(
+                        "",
+                        "input-sm",
+                        "Filter by indexer",
+                        Box::new(move || indexer_filter.get()),
+                        Box::new(move |v| indexer_filter.set(v)),
+                        Box::new(move || all_set_opts("All Indexers", indexer_options.get())),
+                    ),
+                ),
+                k::show_if(
+                    Box::new(move || !search_q.get().is_empty() || indexer_filter.get() != "all"),
+                    Box::new(move || {
+                        k::btn(
+                            "btn xs",
+                            "Clear",
+                            Box::new(move || {
+                                search_q.set(String::new());
+                                indexer_filter.set("all".to_string());
+                            }),
+                        )
+                    }),
+                ),
+                k::dyn_v(Box::new(move || {
+                    let value = page.get();
+                    let Some(count) = value.get("total").and_then(Value::as_u64) else {
+                        return sk::empty();
+                    };
+                    let start = i_field(&value, &["offset"]).max(0) as usize;
+                    let end = start + arr_field(&value, &["records"]).len();
+                    if start == 0 && end >= count as usize || end == start {
+                        return d::empty();
+                    }
+                    let label = crate::api::sbuf!(start + 1, "–", end, " of ", count);
+                    crate::components::dom::el3(
+                        "flex wrap",
+                        d::btn_boxed(
+                            "btn xs",
+                            "Previous".into(),
+                            start == 0,
+                            Box::new(move || offset.set(start.saturating_sub(50))),
+                        ),
+                        k::span("badge mono", label),
+                        d::btn_boxed(
+                            "btn xs",
+                            "Next".into(),
+                            end >= count as usize,
+                            Box::new(move || offset.set(end)),
+                        ),
                     )
-                }),
+                })),
             ),
-            k::dyn_v(Box::new(move || {
-                let value = page.get();
-                let Some(count) = value.get("total").and_then(Value::as_u64) else {
-                    return sk::empty();
-                };
-                let start = i_field(&value, &["offset"]).max(0) as usize;
-                let end = start + arr_field(&value, &["records"]).len();
-                let label = if count == 0 {
-                    "0 records".into()
-                } else {
-                    crate::api::sbuf!(start + 1, "–", end, " of ", count)
-                };
-                crate::components::dom::el3(
-                    "flex wrap",
-                    d::btn_boxed(
-                        "btn xs",
-                        "Previous".into(),
-                        start == 0,
-                        Box::new(move || offset.set(start.saturating_sub(50))),
-                    ),
-                    k::span("badge mono", label),
-                    d::btn_boxed(
-                        "btn xs",
-                        "Next".into(),
-                        end >= count as usize,
-                        Box::new(move || offset.set(end)),
-                    ),
-                )
-            })),
         ),
     );
 
@@ -7991,10 +8069,30 @@ fn history_workspace(app: AppState) -> AnyView {
         }
         let filtered = arr_field(&loaded, &["records"]).to_vec();
         if filtered.is_empty() {
-            return sk::empty_state(
-                "No matching records",
-                "Try clearing the release or indexer filter.",
-            );
+            if offset.get() > 0 {
+                return d::empty_state_actions(
+                    "No more records on this page",
+                    "The list may have changed.",
+                    vec![d::btn("btn sm", "First page", move || offset.set(0))],
+                );
+            }
+            if !search_q.get().is_empty() || indexer_filter.get() != "all" {
+                return sk::empty_state(
+                    "No matching records",
+                    "Change the search or clear your filters.",
+                );
+            }
+            return if is_blocklist {
+                sk::empty_state(
+                    "No blocked releases",
+                    "A release you block will appear here so you can allow it again.",
+                )
+            } else {
+                sk::empty_state(
+                    "No download history yet",
+                    "When Monarr selects or imports a release, its result will appear here.",
+                )
+            };
         }
         let headers: &'static [&'static str] =
             &["Release", "Indexer", "Event / Reason", "Time", "Actions"];
