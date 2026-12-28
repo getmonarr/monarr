@@ -1039,22 +1039,19 @@ pub fn num_field(
     ph: &'static str,
     sig: RwSignal<String>,
 ) -> AnyView {
-    el(
-        "field",
-        vec![
-            label_for("", label.to_string()),
-            input_ex(InputCfg {
-                id: "",
-                cls: "",
-                min,
-                step,
-                ty: Box::new(|| "number"),
-                placeholder: Box::new(move || ph.to_string()),
-                value: Box::new(move || sig.get()),
-                on_input: Box::new(move |v| sig.set(v)),
-                on_enter: None,
-            }),
-        ],
+    labelled_control(
+        label,
+        input_ex(InputCfg {
+            id: "",
+            cls: "",
+            min,
+            step,
+            ty: Box::new(|| "number"),
+            placeholder: Box::new(move || ph.to_string()),
+            value: Box::new(move || sig.get()),
+            on_input: Box::new(move |v| sig.set(v)),
+            on_enter: None,
+        }),
     )
 }
 

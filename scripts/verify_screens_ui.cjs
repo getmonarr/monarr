@@ -204,8 +204,8 @@ runWithBrowserSession(async ({ page, base, errors }) => {
   await page.goto(base + '/ops/guardian');
 
   // Purpose copy, live posture strip, and unified tracker rule card.
-  await page.getByText('Protects private-tracker seeding obligations, bonus-point permaseeds, and shared library hardlinks').waitFor();
-  await page.locator('.guard-posture').getByText('HnR protection active').waitFor();
+  await page.getByText('Checks how long you need to keep sharing a download').waitFor();
+  await page.locator('.guard-posture').getByText('Hit-and-run protection active').waitFor();
   await page.locator('.guard-posture').getByText('Manual approval only').waitFor();
   await page.locator('.guard-posture').getByText('Preview by default').waitFor();
   const card = page.locator('.guard-rule-card', { hasText: 'tracker.example' });
@@ -283,6 +283,7 @@ runWithBrowserSession(async ({ page, base, errors }) => {
   await page.getByText('Tag Automation Rules', { exact: true }).waitFor();
   await page.getByRole('button', { name: 'Preview Tag Automation' }).waitFor();
   await page.getByRole('button', { name: 'Add Tracker Rule' }).click();
+  await page.getByText('Fill in the rule from a tracker preset', { exact: true }).click();
   await page.getByRole('group', { name: 'Tracker presets' }).getByRole('button', { name: 'BTN (landof.tv)' }).waitFor();
   await page.getByRole('button', { name: 'Close Form' }).click();
 

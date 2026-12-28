@@ -1015,17 +1015,9 @@ pub(super) fn tracker_rule_editor(
                 )
             })
             .collect();
-        crate::components::dom::el2(
-            "stack g-6",
-            crate::components::dom::span_s("field-label", "Quick tracker presets"),
-            d::el_role(
-                "guard-presets",
-                "group",
-                "Tracker presets".into(),
-                false,
-                btns,
-            ),
-        )
+        d::details_box("subbox", "field-label", d::text("Fill in the rule from a tracker preset"),
+            vec![d::p_s("field-hint", "Choosing a preset replaces the entries in this form. Review the tracker’s current requirements before saving."),
+                d::el_role("guard-presets","group","Tracker presets".into(),false,btns)])
     } else {
         d::empty()
     };
@@ -1149,7 +1141,12 @@ pub(super) fn tracker_rule_editor(
         .collect();
 
     let domain_field = if is_create {
-        d::field_input_ty("Tracker Domain *", "text", "broadcasthe.net", f_domain)
+        d::field_input_ty(
+            "Tracker domain (required)",
+            "text",
+            "broadcasthe.net",
+            f_domain,
+        )
     } else {
         locked_rule_field(
             "Tracker Domain",
@@ -1163,7 +1160,7 @@ pub(super) fn tracker_rule_editor(
         if is_btn_domain(&dom) {
             "On BTN, 999 disables 1:1 early exit (time required). Values ≤ 1 use BTN's 1:1 minimum."
         } else {
-            "0 means time only (no ratio early exit). Above 0, meeting time OR ratio satisfies HnR."
+            "0 means time only (no ratio early exit). Above 0, meeting time OR ratio meets the requirement."
         }
         .to_string()
     };
@@ -1182,16 +1179,17 @@ pub(super) fn tracker_rule_editor(
         d::btn("btn xs", "Ratio 2.0", move || f_ratio.set("2".into())),
     );
 
+    let identity = d::el2(
+        "two-col",
+        domain_field,
+        d::field_input_ty(
+            "Display name (optional)",
+            "text",
+            "Defaults to domain",
+            f_display,
+        ),
+    );
     let id_kids = vec![
-        crate::components::dom::div_s(
-            "guard-editor-title",
-            "Tracker identity & optional upper caps",
-        ),
-        crate::components::dom::el2(
-            "two-col",
-            domain_field,
-            d::field_input_ty("Display Name", "text", "Defaults to domain", f_display),
-        ),
         crate::components::dom::el2(
             "two-col",
             d::field_input_ty("Tracker Tag (optional)", "text", "e.g. btn", f_tag),
@@ -1271,12 +1269,13 @@ pub(super) fn tracker_rule_editor(
         false,
         vec![
             presets_bar,
+            identity,
             impact_panel,
             crate::components::dom::el4(
                 "guard-editor-section stack",
                 crate::components::dom::div_s(
                     "guard-editor-title",
-                    "Minimum seeding goal (HnR floor)",
+                    "Minimum sharing time or ratio",
                 ),
                 d::el_role(
                     "guard-presets",
@@ -1326,7 +1325,7 @@ pub(super) fn tracker_rule_editor(
                 crate::components::dom::el3(
                     "guard-checks",
                     check_card(
-                        "Enforce HnR protection",
+                        "Enforce hit-and-run protection",
                         "Hold transfers until minimum seed time or ratio is met",
                         f_enforce_hnr,
                     ),
@@ -1353,7 +1352,13 @@ pub(super) fn tracker_rule_editor(
                     ],
                 ),
             ),
-            d::el("guard-editor-section stack", id_kids),
+            d::details_box_open(
+                "guard-editor-section stack",
+                "field-label",
+                !is_create,
+                d::text("Tracker tag, priority and optional limits"),
+                id_kids,
+            ),
             crate::components::dom::el2(
                 "guard-editor-foot",
                 crate::components::dom::el1(

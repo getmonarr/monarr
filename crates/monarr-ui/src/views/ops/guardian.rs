@@ -348,7 +348,12 @@ fn active_guardian(app: AppState) -> AnyView {
         let btns: Vec<AnyView> = [
             ("rules", "Seeding rules", rules_cnt, "badge mono"),
             ("audit", "Transfer audit", eligible_cnt, "badge mono"),
-            ("orphans", "Orphans & recycle bin", orphan_cnt, "badge mono"),
+            (
+                "orphans",
+                "Unlinked files & recycle bin",
+                orphan_cnt,
+                "badge mono",
+            ),
             (
                 "btn",
                 "BTN account",
@@ -486,11 +491,11 @@ fn active_guardian(app: AppState) -> AnyView {
                     "ok"
                 },
                 if !has_audit {
-                    "Checking HnR status".into()
+                    "Checking seeding protection".into()
                 } else if hnr_off {
-                    "HnR protection off".into()
+                    "Hit-and-run protection off".into()
                 } else {
-                    "HnR protection active".into()
+                    "Hit-and-run protection active".into()
                 },
                 if hnr_off {
                     IconKind::Alert
@@ -570,7 +575,7 @@ fn active_guardian(app: AppState) -> AnyView {
                 val_or_dash(protected),
                 false,
                 Box::new(move || {
-                    cls_filter.set("all".into());
+                    cls_filter.set("protected".into());
                     search.set(String::new());
                     sub.set("audit".into());
                 }),
@@ -586,7 +591,7 @@ fn active_guardian(app: AppState) -> AnyView {
                 }),
             ),
             stat_btn(
-                "Orphans",
+                "Unlinked files",
                 if !has_audit && ov_items.is_empty() {
                     "—".into()
                 } else {
@@ -597,6 +602,9 @@ fn active_guardian(app: AppState) -> AnyView {
             ),
         );
 
+        if total == 0 && protected == 0 && ready == 0 && orphan_cnt == 0 {
+            return d::el1("guard-posture", mode_pills);
+        }
         crate::components::dom::el2("guard-posture", mode_pills, stats_row)
     });
 
@@ -665,7 +673,7 @@ fn active_guardian(app: AppState) -> AnyView {
             crate::components::dom::el2("workspace-heading", crate::components::dom::el2("stack g-4", crate::components::dom::el2("flex wrap", d::h2_cls("workspace-title", vec![d::text("Seeding protection")]), d::dyn_v(move || {
                                         let status = app.module_status("guardian");
                                         d::status_badge(status.badge_tone(), status.label().into())
-                                    })), crate::components::dom::p_s("workspace-description", "Protects private-tracker seeding obligations, bonus-point permaseeds, and shared library hardlinks before any transfer can be removed.")), crate::components::dom::el2("ops-action-bar", last_audited, refresh_btn)),
+                                    })), crate::components::dom::p_s("workspace-description", "Checks how long you need to keep sharing a download and whether other library files rely on it before removal.")), crate::components::dom::el2("ops-action-bar", last_audited, refresh_btn)),
             posture_strip,
             crate::components::dom::el1("ops-header-bar", d::el_role(
                     "segmented",
@@ -739,7 +747,7 @@ fn audit_prune_tab(app: AppState, st: AuditTabState) -> AnyView {
                 (
                     "guard-summary",
                     "No transfers to audit",
-                    "No transfers were visible to Guardian. No protection assessment was made.",
+                    "No transfers were visible. Seeding checks will appear here when your client reports downloads.",
                 )
             };
             d::section(
@@ -1371,6 +1379,7 @@ fn audit_ledger(st: AuditTabState) -> AnyView {
     let filters = [
         ("all", "All"),
         ("eligible", "Eligible & unregistered"),
+        ("protected", "Protected"),
         ("hnr", "HnR"),
         ("bonus", "Bonus"),
         ("tag", "Tag"),
@@ -1489,6 +1498,10 @@ fn matches_audit_filter(entry: &Value, filter: &str, query: &str) -> bool {
     let cls = normalize_cls_key(raw);
     let included = match filter {
         "eligible" => matches!(cls, "eligible_for_prune" | "unregistered"),
+        "protected" => matches!(
+            cls,
+            "protected_hnr" | "protected_bonus" | "protected_tag" | "protected_hardlink"
+        ),
         "hnr" => cls == "protected_hnr",
         "bonus" => cls == "protected_bonus",
         "tag" => cls == "protected_tag",
@@ -1728,7 +1741,7 @@ fn rules_tab(
                                         split_rule_groups(raw).0.len().to_string()
                                     })
                                 }),
-                            )), crate::components::dom::div_s("card-sub", "Minimum seed time and ratio requirements, Permaseed retention, and removal policy per tracker")), crate::components::dom::el1("ops-action-bar", super::btn_expanded_kids(
+                            )), crate::components::dom::div_s("card-sub", "Set the minimum sharing time or upload ratio for a tracker and choose when removal is allowed.")), crate::components::dom::el1("ops-action-bar", super::btn_expanded_kids(
                     Box::new(|| "btn sm primary"),
                     Box::new(move || add_tracker_open.get()),
                     Box::new(move || {
@@ -1807,17 +1820,12 @@ fn rules_tab(
     let tracker_list = d::dyn_v(move || {
         let keys = tracker_keys.get();
         if keys.is_empty() {
-            return crate::components::dom::el4(
-                "empty-state",
-                d::icon(IconKind::Shield, 22),
-                crate::components::dom::div_s("fw-600 fg-1", "No custom tracker rules configured"),
-                crate::components::dom::div_s(
-                    "field-hint",
-                    "Built-in private tracker defaults apply until you add a custom rule.",
-                ),
-                d::btn("btn sm primary", "Add Tracker Rule", move || {
-                    add_tracker_open.set(true);
-                }),
+            if add_tracker_open.get() {
+                return d::empty();
+            }
+            return d::p_s(
+                "field-hint",
+                "Built-in rules apply until you add a tracker rule.",
             );
         }
 
@@ -2574,7 +2582,7 @@ fn rules_tab(
                                         split_rule_groups(raw).2.len().to_string()
                                     })
                                 }),
-                            )), crate::components::dom::div_s("card-sub", "Automatically tag or categorize transfers — for example, marking unlinked files noHL.")), crate::components::dom::el2("ops-action-bar", d::btn_busy_lbl(
+                            )), crate::components::dom::div_s("card-sub", "Apply tags or categories to transfers that match your rules. Preview the changes before applying them.")), crate::components::dom::el2("ops-action-bar", d::btn_busy_lbl(
                         "btn sm",
                         "Preview Tag Automation",
                         "Evaluating…",
@@ -3151,19 +3159,19 @@ fn orphans_tab(
             "",
             crate::components::dom::el2(
                 "flex wrap",
-                crate::components::dom::div_s("card-title", "Orphans & .RecycleBin Staging"),
+                crate::components::dom::div_s("card-title", "Unlinked files and recycle bin"),
                 reclaim_badge,
             ),
             crate::components::dom::div_s(
                 "card-sub",
-                "Review unlinked files to ignore, move to .RecycleBin, or permanently delete staged copies via 2-phase confirmation.",
+                "Scan download folders for files missing from your library and transfers. Review the results before moving anything to the recycle bin.",
             ),
         ),
         crate::components::dom::el2(
             "ops-action-bar",
             d::btn_busy_lbl(
                 "btn sm primary",
-                "Scan Orphans",
+                "Scan for unlinked files",
                 "Scanning...",
                 Box::new(move || orphan_scanning.get()),
                 Box::new(move || {
@@ -3198,7 +3206,7 @@ fn orphans_tab(
                     );
                 }),
             ),
-            d::btn_busy_lbl(
+            d::hide_when(Box::new(move || orphans_val.with(|v| !arr_field(v, &["items", "orphans"]).iter().any(|item| s_field(item, &["state"]).eq_ignore_ascii_case("staged")))), d::btn_busy_lbl(
                 "btn sm",
                 "Check Expired Files",
                 "Checking...",
@@ -3216,7 +3224,7 @@ fn orphans_tab(
                         }),
                     );
                 }),
-            ),
+            )),
         ),
     );
 
@@ -3362,7 +3370,7 @@ fn orphans_tab(
             move || {
                 let n = selected_orphans
                     .with(|s| s.iter().filter(|id| det_ids_stage.contains(*id)).count());
-                crate::api::fmt_wrap("Stage Selected (", &n, ")")
+                crate::api::fmt_wrap("Move to recycle bin (", &n, ")")
             },
             move || {
                 let ids: Vec<String> = selected_orphans
@@ -3378,7 +3386,7 @@ fn orphans_tab(
                     title: crate::api::fmt_wrap("Move ", &n, " orphan file(s) to .RecycleBin?"),
                     subtitle: crate::api::fmt_suf(&n, " selected file(s)"),
                     blast_summary: "Guardian will verify each selected file before moving it. You can restore staged files from .RecycleBin.".into(),
-                    confirm_label: "Stage selected".into(),
+                    confirm_label: "Move to recycle bin".into(),
                     ack_label: None,
                     endpoint: "/api/v1/guardian/orphans/stage".into(),
                     method: "POST".into(),
@@ -3397,14 +3405,14 @@ fn orphans_tab(
                         crate::api::fmt_wrap(
                             "Audit noted ",
                             &(audit_orphan_paths.len()),
-                            " unlinked file(s) in download roots. Click Scan Orphans above to inspect inodes and enable staging.",
+                            " unlinked file(s) in download roots. Scan for unlinked files to check which ones you can move.",
                         ),
                     ),
                 )
             } else {
                 d::empty_state(
                     "No detected orphan files",
-                    "Click Scan Orphans to scan download roots with fail-closed inode protection.",
+                    "A scan will check your download folders. It leaves the files in place.",
                 )
             }
         } else {
@@ -3539,7 +3547,7 @@ fn orphans_tab(
                     "stack g-2 mw-0 f-1",
                     d::strong_cls(
                         "fs-sm",
-                        crate::api::fmt_wrap("Detected Orphan Files (", &(det_len), ")"),
+                        crate::api::fmt_wrap("Unlinked files (", &(det_len), ")"),
                     ),
                     crate::components::dom::span_s(
                         "field-hint",
@@ -3743,7 +3751,22 @@ fn orphans_tab(
             staged_body,
         );
 
-        let mut stack_kids = vec![detected_box, ignored_drawer, staged_box];
+        let mut stack_kids = Vec::new();
+        if det_len > 0 || !audit_orphan_paths.is_empty() {
+            stack_kids.push(detected_box);
+        }
+        if ign_len > 0 {
+            stack_kids.push(ignored_drawer);
+        }
+        if stg_len > 0 {
+            stack_kids.push(staged_box);
+        }
+        if stack_kids.is_empty() && !raw.is_null() && orphan_scan_report.get().is_none() {
+            stack_kids.push(d::p_s(
+                "field-hint",
+                "No files awaiting review. The recycle bin is empty.",
+            ));
+        }
 
         // Optional History of Restored/Purged Records
         if !past.is_empty() {
@@ -3836,10 +3859,10 @@ fn btn_sync_intel_tab(
         "card-head",
         crate::components::dom::el2(
             "",
-            crate::components::dom::div_s("card-title", "BTN Account & H&R Live Sync"),
+            crate::components::dom::div_s("card-title", "BroadcastTheNet account"),
             crate::components::dom::div_s(
                 "card-sub",
-                "Quota-guarded JSON-RPC sync (150/hr budget, zero HTML crawling)",
+                "Check your seeding obligations and messages on BroadcastTheNet (BTN). Sync uses the tracker’s request allowance.",
             ),
         ),
         crate::components::dom::el2(
@@ -4376,10 +4399,43 @@ fn btn_sync_intel_tab(
                 crate::components::dom::el3("stack", summary_badges, hits_view, d::raw_json(out, "Inspect raw cross-seed scan JSON"))
             })));
 
-    crate::components::dom::el2(
+    let needs_key = Memo::new(move |_| {
+        btn_account.with(|v| {
+            v.get("configured").and_then(Value::as_bool) == Some(false)
+                && v["account"].is_null()
+                && !b_field(v, &["horizon_btn_configured"])
+                && !b_field(v, &["crossseed_btn_configured"])
+        }) && btn_sync_out.with(Value::is_null)
+    });
+    d::el(
         "stack",
-        crate::components::dom::el3("card", sync_card_head, account_summary, intel_panel),
-        xseed_card,
+        vec![
+            d::show_if(
+                move || needs_key.get(),
+                move || {
+                    d::empty_state_actions(
+            "Connect BroadcastTheNet",
+            "This optional page is for BroadcastTheNet (BTN) members. Save the BTN API key in the vault to check tracker alerts and seeding requirements.",
+            vec![d::btn("btn primary", "Set BTN API key", move || crate::views::settings::open_vault(app, "btn.api_key"))],
+        )
+                },
+            ),
+            d::hide_when(
+                Box::new(move || needs_key.get()),
+                d::el(
+                    "stack",
+                    vec![
+                        crate::components::dom::el3(
+                            "card",
+                            sync_card_head,
+                            account_summary,
+                            intel_panel,
+                        ),
+                        xseed_card,
+                    ],
+                ),
+            ),
+        ],
     )
 }
 
