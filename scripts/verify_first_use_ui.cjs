@@ -104,6 +104,11 @@ runWithBrowserSession(async ({ page, base, errors }) => {
     await page.locator('main').first().waitFor();
     await page.waitForTimeout(500);
     assert.equal(new URL(page.url()).pathname, route);
+    // The empty state adds two actions after the client list arrives. On a
+    // busy machine the first render can still show the loading placeholder.
+    if (route === '/pipeline/transfers') {
+      await page.locator('main').getByText('Your queue is empty', { exact: true }).waitFor();
+    }
     await capture(route);
     if (route !== '/settings/profiles') continue;
     for (const title of profiles) {
