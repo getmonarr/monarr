@@ -444,7 +444,7 @@ fn render_provider_gallery(kind: &str, on_pick: Box<dyn Fn(&'static str)>) -> An
             sk::btn_kids(
                 "provider-card",
                 String::new(),
-                p.name.into(),
+                crate::api::fmt_pre("Set up ", p.name),
                 Box::new(move || cb(pid)),
                 vec![
                     sk::el2(
@@ -452,12 +452,16 @@ fn render_provider_gallery(kind: &str, on_pick: Box<dyn Fn(&'static str)>) -> An
                         sk::strong_s(p.name),
                         sk::span_s("badge info", p.badge),
                     ),
-                    sk::span_s("field-hint", p.desc),
+                    sk::el2(
+                        "import-provider-action",
+                        sk::span_s("field-hint", p.desc),
+                        sk::span_s("field-label", "Set up →"),
+                    ),
                 ],
             )
         })
         .collect();
-    sk::el("provider-grid", cards)
+    sk::el("provider-grid import-providers", cards)
 }
 
 #[inline(never)]

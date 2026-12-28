@@ -2844,18 +2844,40 @@ fn focus_mono_input(
     let on_focus = std::rc::Rc::new(on_focus);
     let f1 = on_focus.clone();
     view! {
-        <input
+        <textarea
             id=id
-            type="text"
-            class="mono"
+            class="mono naming-format"
+            rows="3"
+            wrap="soft"
+            spellcheck="false"
+            autocapitalize="off"
             placeholder=ph
             prop:value=move || sig.get()
             on:focus=move |_| f1()
+            on:keydown=move |ev| {
+                if ev.key() == "Enter" && !ev.is_composing() {
+                    ev.prevent_default();
+                }
+            }
             on:input=move |ev| {
                 on_focus();
-                sig.set(event_target_value(&ev));
+                let field = event_target::<web_sys::HtmlTextAreaElement>(&ev);
+                let mut value = field.value();
+                // Wrap visually, but keep the single-line filename contract on paste.
+                if value.contains(['\r', '\n']) {
+                    let caret = field.selection_start().ok().flatten().map(|pos| {
+                        value.encode_utf16().take(pos as usize)
+                            .filter(|&unit| unit != 10 && unit != 13).count() as u32
+                    });
+                    value.retain(|c| !matches!(c, '\r' | '\n'));
+                    field.set_value(&value);
+                    if let Some(pos) = caret {
+                        let _ = field.set_selection_range(pos, pos);
+                    }
+                }
+                sig.set(value);
             }
-        />
+        ></textarea>
     }
     .into_any()
 }

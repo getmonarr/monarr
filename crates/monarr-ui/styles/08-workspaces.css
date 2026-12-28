@@ -450,12 +450,22 @@
 
 .naming-editor { min-inline-size: 0; margin-inline: 0; }
 .naming-editor .field label { white-space: normal; }
+.naming-editor .naming-format {
+  field-sizing: content;
+  min-height: max(44px, var(--ctrl-h));
+  padding-block: .625rem;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
 .naming-options > summary { cursor: pointer; }
 .naming-options[open] > * + * { margin-top: 10px; }
 .naming-examples:empty { display: none; }
 .naming-editor .endpoint-url { overflow-wrap: anywhere; white-space: normal; }
 
 .import-list-fields { border: 0; min-width: 0; margin: 0; padding: 0; }
+.provider-grid.import-providers { max-height: none; overflow: visible; padding-right: 0; }
+.import-provider-action { display: flex; gap: .75rem; align-items: flex-end; justify-content: space-between; }
+.import-provider-action .field-label { color: var(--accent-fg); white-space: nowrap; }
 
 .channel-fields { border: 0; padding: 0; margin: 0; min-width: 0; }
 
