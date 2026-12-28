@@ -68,10 +68,10 @@ Open [Monarr on this computer](http://127.0.0.1:8787). If you set an administrat
 
 | I want to… | Where to start |
 |---|---|
-| Watch or read something I own | Open a title in **Library**. If your shows or movies are missing, choose **Browse my existing library** in Setup and check that Monarr can read the folders. In **Library**, choose **Import folders**, review the matches and choose **Import to library**. Leave automatic downloads off to avoid monitoring the new titles. |
+| Watch or read something I own | Open a title in **Library**. If your shows or movies are missing, choose **Browse my existing library** in Setup and check that Monarr can read the folders. Choose **Import folders** to review folder paths and title counts across your library. **Import to library** scans those folders again. Leave automatic downloads off to browse new titles without monitoring them. |
 | Find something new | In **Find & Add**, choose **Add to library** to save a title or **Add and monitor** to allow automatic downloads. For a specific release, open the saved title, choose **Interactive Search** and select **Download now** beside that release. |
 | Connect qBittorrent | [Check one series](./docs/TV_WITH_QBITTORRENT.md) or [try a separate movie profile](./docs/TV_WITH_QBITTORRENT.md#check-an-independent-movie-profile). [Check the category and providers](./docs/TV_WITH_QBITTORRENT.md#check-the-category-and-provider) before downloading. |
-| Free space or check interrupted cleanup | Open **Library → Duplicates**. [Compare both copies and check the effect on sharing](./docs/DUPLICATE_REVIEW.md). |
+| Free space or check interrupted cleanup | In **Library → All Media**, choose **Review duplicates** on a title to move copies to recovery. **Library → Duplicates** handles [permanent deletion](./docs/DUPLICATE_REVIEW.md#delete-replaced-files-across-the-library) and [checks after an interruption](./docs/DUPLICATE_REVIEW.md#if-cleanup-was-interrupted). |
 
 > **Mycelium (Swarm)** is an optional private transfer service. The full and NAS builds include its [local engine](./crates/monarr-bt). Monarr reads `swarm` under `[modules]` in `monarr.toml` at startup. Changes require a restart. Keep `swarm = false` in production while the [release checks](./docs/design/monarr-swarm-handoff.md) remain open.
 
@@ -221,7 +221,7 @@ Monarr separates compile-time Cargo features (`compiled`) from runtime activatio
 |---|---|
 | [`docs/OPERATIONS.md`](./docs/OPERATIONS.md) | Day-0 `bootstrap.token` & K8s Vault mounts, `/livez` vs `/readyz`, least-privilege Prometheus scraping, online `.cli.sock` DB backups, zero-disruption drain upgrades, rollback, and `main` rulesets |
 | [`deploy/monarr.service`](./deploy/monarr.service) | Hardened bare-metal `systemd` service unit for `monarr` (paired with [`deploy/monarr-qbit@.service`](./deploy/monarr-qbit@.service)) |
-| [Review duplicates and free disk space](./docs/DUPLICATE_REVIEW.md) | Compare episode and movie copies, restore files, or permanently delete reviewed copies from recovery |
+| [Review duplicates and free disk space](./docs/DUPLICATE_REVIEW.md) | Compare copies, move files to recovery, restore them or review permanent deletion |
 | [`docs/QBITTORRENT_INTEGRATION.md`](./docs/QBITTORRENT_INTEGRATION.md) | Unmodified qBittorrent v5.3.1 Modes A/B/C, pinned release manifest, `MigrationVersion=12`, Bearer/Cookie sync split, BTN/PTP compliance, single-`SIGTERM` shutdown, and `torrents.db` backups |
 | [`docs/MCP_AND_API_AGENT_GUIDE.md`](./docs/MCP_AND_API_AGENT_GUIDE.md) | MCP toolsets, qBittorrent fleet tools, resources, prompts, REST security guards, and agent constitution |
 | [`docs/arr-ecosystem-architecture.md`](./docs/arr-ecosystem-architecture.md) | 6-archetype decomposition, SQLite schema graph, quota lanes, and inode safety |

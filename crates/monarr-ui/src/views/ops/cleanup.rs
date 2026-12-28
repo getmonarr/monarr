@@ -221,8 +221,8 @@ fn reason_guidance(reason: &str) -> (&'static str, Option<(&'static str, ReasonN
         || low.contains("cross-seed")
     {
         (
-            "Check the torrent status, missing files, or client path mapping in Downloads.",
-            Some(("Open Downloads", ReasonNav::Downloads)),
+            "Check the torrent status, missing files, or client path mapping in Activity → Transfers.",
+            Some(("Open Transfers", ReasonNav::Downloads)),
         )
     } else if low.contains("seeder")
         || low.contains("seed")
@@ -656,7 +656,7 @@ fn blocker_banner(
         String::new(),
         false,
         vec![
-            strong_t("Check this torrent in Downloads before trying again.".into()),
+            strong_t("Check this torrent in Activity → Transfers before trying again.".into()),
             div_t("sensitive-text", msg),
             if meta.is_empty() {
                 empty()
@@ -665,7 +665,7 @@ fn blocker_banner(
             },
             crate::components::dom::el2(
                 "flex wrap",
-                nav_btn(app, "Open Downloads", ReasonNav::Downloads),
+                nav_btn(app, "Open Transfers", ReasonNav::Downloads),
                 btn("btn sm", recheck_label, on_recheck),
             ),
         ],
@@ -1088,7 +1088,7 @@ impl Cleanup {
                 "field-hint sensitive-text",
                 s_field(b, &["message"]).to_string(),
             ));
-            items.push(nav_btn(self.app, "Open Downloads", ReasonNav::Downloads));
+            items.push(nav_btn(self.app, "Open Transfers", ReasonNav::Downloads));
         }
         el("stack", items)
     }
@@ -1543,8 +1543,8 @@ impl Cleanup {
             let app = self.app;
             return el2("stack", empty_state_actions(
                 "No matching duplicates found",
-                "Monarr compares copies of the same movie or episode in your library. Add existing files by importing their folders.",
-                vec![btn("btn","Open Library",move || app.navigate(Route::Library(LibraryTab::All)))]
+                "Monarr compares copies of the same movie or episode. Import folders in All Media to add files. Choose In recovery there to find copies you moved earlier.",
+                vec![btn("btn","Open All Media",move || app.navigate(Route::Library(LibraryTab::All)))]
             ), if hold.is_empty(){empty()}else{div_t("field-hint",hold)});
         }
         let mut head = vec![
@@ -1565,7 +1565,7 @@ impl Cleanup {
                     }
                 } else {
                     crate::api::fmt_wrap(
-                        "Select copies to delete. Monarr keeps the ",
+                        "Select copies for permanent deletion. Monarr keeps the ",
                         &px,
                         "p version. For matching resolutions, it prefers the smaller file.",
                     )
@@ -2235,7 +2235,7 @@ impl Cleanup {
                 false,
                 vec![
                     crate::components::dom::strong_s(
-                        "Nothing was deleted. Check this torrent in Downloads.",
+                        "Nothing was deleted. Check this torrent in Activity → Transfers.",
                     ),
                     div_t("sensitive-text", msg),
                     if meta.is_empty() {
@@ -2247,7 +2247,7 @@ impl Cleanup {
             ));
             return crate::components::dom::el2(
                 "flex wrap",
-                btn("btn primary", "Open Downloads", move || {
+                btn("btn primary", "Open Transfers", move || {
                     self.close();
                     self.app.navigate(Route::Pipeline(PipelineTab::Transfers));
                 }),

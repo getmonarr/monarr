@@ -9,11 +9,11 @@ fn guide(page: &Route) -> (&'static str, &'static str) {
     match page {
         Route::Overview => ("Where to start","Open Manage → Setup & modules to connect a folder or download client. On phones, Manage is under More. Use Find & Add for a title or Controls → More tools for other tasks."),
         Route::Library(section)=>match section {
-            LibraryTab::All=>("Add your first titles","Use Find & Add for one title. With TV or movies enabled, Import folders previews matches for existing files. Open Library tools for file details and saved filters."),
+            LibraryTab::All=>("Add your first titles","Use Find & Add for one title. With TV or movies enabled, Import folders shows folder paths and title counts before you import. Open Library tools for file details and saved filters."),
             LibraryTab::Tv=>("Manage a series","Open a series to see seasons and episodes. Monitoring tells Monarr which episodes to look for. A missing episode has no matching library file yet."),
             LibraryTab::Movies=>("Manage a movie","Open a movie to see its files, available releases and transfers. A movie can be in your library before you have a playable file."),
-            LibraryTab::Duplicates=>("Decide which copy to keep","Choose Review duplicates to compare copies. You can restore a file moved to recovery. To reclaim space, delete it from recovery. That step is permanent."),
-            LibraryTab::Storage=>("Understand disk use","Choose a folder or title to see what takes up space. Files linked from more than one place may share the same space. A protected file is still needed for seeding."),
+            LibraryTab::Duplicates=>("Decide which copy to keep","Compare the files, then choose Review deletion. Confirming permanently deletes the selected copies. For a reversible move, choose Review duplicates on a title in All Media."),
+            LibraryTab::Storage=>("Understand disk use","Choose a folder or title to see what takes up space. Files linked from more than one place may share the same space. Check why a file is protected before removing it."),
             LibraryTab::Youtube=>("Follow videos and feeds","Pick the source type first. For a channel or playlist, paste its public link and review the videos before choosing what to follow. Use feeds for podcasts and RSS."),
             LibraryTab::Collections=>("Group titles and label posters","A collection groups related titles. An overlay adds information to a poster. Review your choices before enabling updates to Plex."),
             LibraryTab::Schedule=>("Find a release","Choose a date to see expected releases. Filters narrow the calendar. If a title is missing, clear the filters and check whether it has a release date."),
@@ -98,7 +98,7 @@ fn page_guide(app: AppState, page: &Route) -> (&'static str, &'static str) {
             }
         }
         Route::Pipeline(PipelineTab::Transfers) if !app.has_transfer_client() =>
-            ("Connect a download client", "Choose Open setup to check which clients are available and enable one for downloads."),
+            ("Connect a download client", "Open setup to see which download clients this installation supports."),
         Route::Pipeline(PipelineTab::Wanted) if !app.is_module_compiled("media-subtitles") =>
             ("Find missing files", "Missing lists monitored items without files. Upgrades lists files below your chosen quality. Unreleased shows titles still to come."),
         Route::Pipeline(PipelineTab::CrossSeed) if !app.module_active("cross-seed") => {
@@ -112,7 +112,7 @@ fn page_guide(app: AppState, page: &Route) -> (&'static str, &'static str) {
             ("Private mode is on", "Turn off Private mode to review Mycelium transfers and manage invites."),
         Route::Pipeline(PipelineTab::Swarm) if !app.module_active("swarm") => {
             if app.is_module_compiled("swarm") {
-                ("Mycelium is off", "Choose Open Mycelium setup to enable private transfers before inviting anyone.")
+                ("Mycelium is off", "Choose Open Mycelium setup for the server configuration and restart steps.")
             } else {
                 ("Mycelium unavailable", "This installation does not include Mycelium.")
             }

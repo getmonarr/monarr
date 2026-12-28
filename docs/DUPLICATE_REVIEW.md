@@ -1,8 +1,8 @@
 # Review duplicates and free disk space
 
-To clear 1080p files that already have a verified 720p version across the whole library, go to [Delete replaced files](#delete-replaced-files-across-the-library). To compare copies one title at a time, start here.
+**Choose how to handle the extra copy.** To keep the option to restore it, start with a single title in All Media. To free space by permanently deleting replaced files, go to [Library → Duplicates](#delete-replaced-files-across-the-library). That screen skips recovery.
 
-Open **Library → All media**, choose **Duplicates** under **All copies**, then choose **Review duplicates** on a poster or table row. Clear other filters first to see every title. A series with 10 episodes and 20 files might have 10 extra copies. Some may need to stay.
+Open **Library → All Media**, choose **Duplicates** under **All copies**, then choose **Review duplicates** on a poster or table row. Clear other filters first to see every title. A series with 10 episodes and 20 files might have 10 extra copies. Some may need to stay.
 
 1. Compare **Keep** and **To recovery** for each episode or movie. Check both paths. Matching checksums indicate identical recorded content. Different resolutions are versions of the same catalog entry and may look or sound different.
 2. Select individual pairs or **Select all eligible** on this page. Nothing starts selected. Choose **Review selection** and check the resolution warning. With a 720p target, Monarr can keep 720p and move 1080p. Choose **Back** to deselect any pair you want to keep intact.
@@ -13,7 +13,7 @@ Open **Library → All media**, choose **Duplicates** under **All copies**, then
 
 ## Permanently delete reviewed copies
 
-1. Open **Library → All media → In recovery** and choose **View recovery** or **Review duplicates** on the title. Check that the version marked **Keep** plays as expected, including the audio and subtitles you want.
+1. Open **Library → All Media → In recovery** and choose **View recovery** or **Review duplicates** on the title. Check that the version marked **Keep** plays as expected, including the audio and subtitles you want.
 2. Select the recovery copies you want to erase. You can select all eligible copies on the current page. Nothing is selected by default, and protected files stay out of the selection. For long series, finish or clear your selection before moving to the next page.
 3. Choose **Review deletion**. Compare **Keep** and **Delete**, including resolution, size and original path. Only the copies in recovery will be removed. Use **Back** to revise your selection or **Close** to cancel.
 4. Acknowledge that deleted files cannot be restored, then choose **Permanently delete** with the file count. This is irreversible. It does not turn on automatic deletion.
@@ -26,7 +26,7 @@ An older recovery entry without a record of the kept copy can be restored and re
 
 ## Delete replaced files across the library
 
-Open **Library → Duplicates** (`/library/duplicates`), or jump straight from **Library** (`All Media`, `Series`, `Movies`), the title detail drawer (**Duplicates (N)**), `⌘K`, or **Library → Storage & seeding**. This view loads independently of the full storage & seeding table and groups duplicates by show by default. Files deleted here cannot be restored.
+Open **Library → Duplicates** (`/library/duplicates`) or choose **Open duplicate cleanup** where it appears in the library or Storage & seeding. A title’s **Duplicates (N)** shortcut opens cleanup with a search for that title. This view loads independently of the full storage & seeding table and groups duplicates by show by default. Files deleted here cannot be restored.
 
 1. Use the resolution-pair chips (for example **1080p → 720p**, **720p + 720p**, or **1080p + 1080p**) to focus on one kind of duplicate. Search by title, episode or path, sort by largest first, most files, title or age, and toggle between **By show** and **Flat list**. **Can be deleted** shows what is ready now. **Kept for now** shows everything else, with a count for each reason.
 2. Select whole shows, individual files, or use **Select all** for everything that matches your filters. Nothing starts selected.

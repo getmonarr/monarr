@@ -179,7 +179,7 @@ fn matched(app: AppState, hint: &'static str) -> AnyView {
     crate::components::dom::el2(
         "flex wrap",
         span_t("field-hint", hint.into()),
-        btn("btn sm", "Open Duplicates & cleanup", move || {
+        btn("btn sm", "Open duplicate cleanup", move || {
             app.navigate(Route::Library(LibraryTab::Duplicates))
         }),
     )

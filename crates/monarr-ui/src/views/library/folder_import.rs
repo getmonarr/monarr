@@ -46,7 +46,6 @@ impl FolderImport {
             move || {
                 if !self.open.get_untracked() || settings != self.sync_settings.get_untracked() {
                     self.sync_settings.set(settings);
-                    self.monitor_new.set(false);
                     self.open.set(true);
                     self.scan(true);
                 }
@@ -68,6 +67,16 @@ impl FolderImport {
         if self.busy.get_untracked() {
             return;
         }
+        // Each preview starts a new decision. An earlier failed import must
+        // never turn monitoring on while a later preview hides the checkbox.
+        if preview {
+            self.monitor_new.set(false);
+        }
+        let monitor = !preview
+            && self.monitor_new.get_untracked()
+            && self.report.with_untracked(|report| {
+                b_field(report, &["dry_run"]) && i_field(report, &["fs_added"]) > 0
+            });
         self.busy.set(true);
         self.error.set(String::new());
         self.report.set(Value::Null);
@@ -77,7 +86,7 @@ impl FolderImport {
             "/api/v1/library/discover".into(),
             Some(json!({
                 "sync_arr": self.sync_settings.get_untracked(),
-                "monitor_new": self.monitor_new.get_untracked(),
+                "monitor_new": monitor,
                 "dry_run": preview,
             })),
             Box::new(move |response| {
@@ -129,7 +138,14 @@ impl FolderImport {
                         .collect();
                     let mut rows = vec![strong_t(summary(preview,new,existing))];
                     if !roots.is_empty() {
-                        let paths = roots.iter().map(|root| div_t("setup-path sensitive-text", s_field(root,&["path"]).into())).collect();
+                        let paths = roots.iter().map(|root| {
+                            let path = s_field(root, &["path"]);
+                            let line = match root["item_count"].as_u64() {
+                                Some(n) => format!("{path} · {n} found"),
+                                None => path.to_owned(),
+                            };
+                            div_t("setup-path sensitive-text", line)
+                        }).collect();
                         rows.push(details_box("setup-paths","", text_s(format!("Folders found ({})",roots.len())), paths));
                     } else if new == 0 && existing == 0 {
                         rows.push(div_s("field-hint","Check that Monarr can read your media folders."));
@@ -152,7 +168,9 @@ impl FolderImport {
                         let can_apply = new > 0 || existing > 0 || !roots.is_empty() || (settings && i_field(report,&["ported_profiles"]) > 0);
                         let mut actions = vec![];
                         if can_apply {
-                            actions.push(btn("btn primary", if settings {"Import folders and settings"} else if new>0 {"Import to library"} else {"Refresh existing files"},move || self.scan(false)));
+                            rows.push(div_s("field-hint", "Monarr scans again when you confirm. New files can change these counts."));
+                            let label = if settings { "Import folders and settings" } else if new > 0 { "Import to library" } else { "Rescan and update library" };
+                            actions.push(btn("btn primary", label, move || self.scan(false)));
                         }
                         actions.push(btn("btn", if can_apply {"Cancel"} else {"Close"}, close));
                         rows.push(el("flex wrap g-8",actions));
@@ -168,7 +186,7 @@ impl FolderImport {
                         {move || if self.report.with(|v| !v.is_null() && !b_field(v,&["dry_run"])) { "Import results" } else { "Import folders" }}
                     </h3>
                     <p class="workspace-description">
-                        {if self.sync_settings.get_untracked() {
+                        {move || if self.sync_settings.get() {
                             "All media folders and enabled Lidarr or Readarr settings. Use Migration for Sonarr or Radarr."
                         } else {"All configured media folders, across the whole library. Your files stay where they are."}}
                     </p>
@@ -194,6 +212,6 @@ fn summary(preview: bool, new: i64, existing: i64) -> String {
     if existing == 0 {
         action
     } else {
-        format!("{action} · {existing} already in your library")
+        format!("{action} · {existing} existing or skipped")
     }
 }

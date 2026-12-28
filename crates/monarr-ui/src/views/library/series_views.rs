@@ -617,7 +617,7 @@ pub(super) fn triage_strip(
         if dups > 0 {
             chips.push(btn_s(
                 "btn xs ghost triage-cleanup",
-                "Review duplicates".into(),
+                "Open duplicate cleanup".into(),
                 move || app.navigate(Route::Library(LibraryTab::Duplicates)),
             ));
         }

@@ -47,7 +47,7 @@ pub(in crate::views) fn workspace(app: AppState) -> AnyView {
         el2(
             "workspace-heading",
             h2_cls("workspace-title", vec![text("Storage & seeding")]),
-            btn("btn sm", "Review duplicates", move || {
+            btn("btn sm", "Open duplicate cleanup", move || {
                 app.navigate(Route::Library(LibraryTab::Duplicates))
             }),
         ),
