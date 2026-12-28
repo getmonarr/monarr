@@ -270,13 +270,13 @@ pub(super) fn render(
             <div class="flex wrap">{automatic}</div>
             {b_field(&data,&["provider_error"]).then_some("TMDB is unavailable. Try reloading the choices.")}
             {(invalid>0).then_some("Some choices have invalid addresses and cannot be pinned.")}
-            {(!data.is_null() && count==0 && invalid==0).then_some("No alternative images found.")}
+            {(!data.is_null() && count==0 && invalid==0 && !b_field(&data,&["provider_error"])).then_some("No other images were found for this title.")}
             <div class="artwork-grid" class:wide-preview=kind=="fanart">{cards}</div>
         }.into_any()
     }));
     view!{
         <div class="stack">
-            <div class="flex wrap">
+            <div class="flex wrap artwork-controls">
                 <button type="button" class="btn sm" disabled=move|| picker.busy.get() aria-pressed=move||kind.get()=="poster"
                     on:click=move |_|kind.set("poster".into())>"Posters"</button>
                 <button type="button" class="btn sm" disabled=move|| picker.busy.get() aria-pressed=move||kind.get()=="fanart"

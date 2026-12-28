@@ -181,6 +181,13 @@ pub(super) fn panel(
         ));
         local.is_empty().then(|| discover(kind, id, cache))
     });
+    if lookup.is_none()
+        && links.is_empty()
+        && local.is_empty()
+        && item.with_value(|v| facts(v, &Value::Null).is_empty())
+    {
+        return sk::empty();
+    }
     let description = dom::dyn_v(move || {
         let detail = lookup.as_ref().and_then(|lookup| lookup.get());
         let pending = lookup.is_some() && detail.is_none();
@@ -214,13 +221,8 @@ pub(super) fn panel(
             } else {
                 rows.push(dom::p_t("item-synopsis sensitive-text", text));
             }
-        } else {
-            let hint = if pending {
-                "Loading synopsis…"
-            } else {
-                "No synopsis available."
-            };
-            rows.push(dom::p_t("field-hint", hint.into()));
+        } else if pending {
+            rows.push(dom::p_t("field-hint", "Loading synopsis…".into()));
         }
         dom::el("item-description", rows)
     });

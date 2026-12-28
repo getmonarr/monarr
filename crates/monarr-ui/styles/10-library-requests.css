@@ -771,9 +771,7 @@ dialog.duplicate-review {
   .title-drawer .item-head {gap:8px;padding-block:12px}
   .item-head .item-thumb {width:3.4rem}
   .item-title {font-size:var(--text-xl)}
-  .item-head .item-actions {gap:6px}
-  .item-head .item-search,.item-head .item-delete {padding:0;width:44px}
-  .item-search > span,.item-delete > span,.item-availability progress {display:none}
+  .item-availability progress {display:none}
   .title-drawer > .subnav-bar {padding:0}
   .title-drawer .subnav-tabs {gap:0;padding:0 6px;flex-wrap:wrap}
   .title-drawer .subnav-tab {padding:8px 4px;flex:1 0 auto;justify-content:center}
@@ -821,8 +819,9 @@ dialog.duplicate-review {
 @media (max-width:580px) {
   .title-drawer .subnav-tab {flex-basis:33%;font-size:var(--text-xs)}
 }
-@media (max-width:480px) {
+@media (max-width:720px) {
   .title-drawer .item-head {display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:4px 6px}
+
   .item-head .item-thumb {grid-row:1/3;width:3rem}
   .item-identity {display:contents}
   .item-title,.item-meta {grid-column:1/3}
@@ -830,10 +829,18 @@ dialog.duplicate-review {
   .item-title {font-size:var(--text-lg);align-self:end}
   .item-head .item-meta {align-self:start}
   .item-meta {margin:0}
-  .item-head .item-actions {grid-area:1/3/3/4;align-self:center;gap:4px}
+  .item-head .item-actions {display:contents}
+  .item-head .item-close {grid-area:1/3/3/4;align-self:start}
+  .item-head .item-search,.item-head .item-delete {grid-row:4;margin-top:4px;padding:0 10px;min-height:44px}
+  .item-head .item-search {grid-column:1/3;justify-self:start}
+  .item-head .item-delete {grid-column:3;justify-self:end}
+  .item-head .item-availability {grid-row:3}
+
   .item-identity .item-availability {grid-column:1/-1;margin-top:4px}
   .item-availability progress {display:block;flex:1 1 2rem;max-width:8rem}
   .item-meta,.item-meta .card-sub,.item-watch {font-size:var(--text-xs)}
+}
+@media (max-width:480px) {
   .episode-filters input[type=search]:not(:first-child) {order:-1;flex-basis:100%}
   .episode-filters select {flex:1 1 7rem}
 }
@@ -1406,3 +1413,9 @@ dialog.duplicate-review {
 .invite-reveal summary { cursor:pointer; color:var(--accent-fg); padding-block:6px; }
 .invite-reveal > :not(summary) { user-select:all; margin-top:6px; }
 #invite-max-uses { min-height:36px; }
+
+.artwork-controls .btn[aria-pressed=true] {
+  background: var(--accent-bg);
+  border-color: var(--accent-fg);
+  color: var(--accent-fg);
+}

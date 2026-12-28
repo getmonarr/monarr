@@ -1194,9 +1194,13 @@ fn title_next_step(
     } else if failed {
         ("Previous transfer failed", "Review failure", "transfers")
     } else if !b_field(item, &["monitored"]) {
-        ("", "Review monitoring", "edit")
+        (
+            "Automatic downloads are off for this title.",
+            "Change monitoring",
+            "edit",
+        )
     } else {
-        ("Use Interactive Search to review releases.", "", "")
+        ("Use Interactive Search to choose a download.", "", "")
     }
 }
 
@@ -1529,6 +1533,7 @@ fn detail_drawer(app: AppState) -> AnyView {
                     .map(Vec::as_slice)
                     .unwrap_or_else(|| arr_field(&data, &["media_files"]))
                     .to_vec();
+                let has_files = !raw_files.is_empty();
                 let max_nlink = summary.overall.hardlink_count;
                 let shared_count = raw_files
                     .iter()
@@ -1733,7 +1738,7 @@ fn detail_drawer(app: AppState) -> AnyView {
                         }
                         active_tab.set(tab.to_string());
                     }
-                    if tab == "files" && rename_out.get_untracked().is_null() {
+                    if tab == "files" && has_files && rename_out.get_untracked().is_null() {
                         fetch_rename();
                     }
                 };
@@ -1943,10 +1948,16 @@ fn detail_drawer(app: AppState) -> AnyView {
                     Box::new(move || {
                         let bs = bindings_sv.get_value();
                         let gs = grabs_sv.get_value();
+                        if bs.is_empty() && gs.is_empty() {
+                            return sk::empty_state(
+                                "No transfers for this title",
+                                "Downloads and previous selections will appear here. Use Interactive Search to choose a release.",
+                            );
+                        }
                         let b_body = if bs.is_empty() {
                             k::div_text(
                                 "field-hint",
-                                "No active or historical transfer bindings.".to_string(),
+                                "No transfers are linked to this title.".to_string(),
                             )
                         } else {
                             let rows: Vec<Vec<AnyView>> = bs
@@ -2020,7 +2031,7 @@ fn detail_drawer(app: AppState) -> AnyView {
                             )
                         };
                         let g_body = if gs.is_empty() {
-                            k::div_text("field-hint", "No grabs logged.".to_string())
+                            k::div_text("field-hint", "No previous selections.".to_string())
                         } else {
                             let rows: Vec<Vec<AnyView>> = gs
                                 .iter()
@@ -2048,14 +2059,14 @@ fn detail_drawer(app: AppState) -> AnyView {
                                 k::div(
                                     "card",
                                     vec![
-                                        k::div_text("card-title", "Bound Transfers".to_string()),
+                                        k::div_text("card-title", "Linked transfers".to_string()),
                                         b_body,
                                     ],
                                 ),
                                 k::div(
                                     "card",
                                     vec![
-                                        k::div_text("card-title", "Grab History".to_string()),
+                                        k::div_text("card-title", "Download history".to_string()),
                                         g_body,
                                     ],
                                 ),
@@ -2068,6 +2079,12 @@ fn detail_drawer(app: AppState) -> AnyView {
                     Box::new(move || active_tab.get() == "files"),
                     Box::new(move || {
                         let fs = files_sv.get_value();
+                        if fs.is_empty() && !del_protected {
+                            return sk::empty_state(
+                                "No files linked to this title",
+                                "Files appear here after import. Use Interactive Search to find a download, or Import folders in the library to scan an existing collection.",
+                            );
+                        }
                         let (path, verdict, technical) = safety.get_value();
                         let reason = verdict.reasons.join(" · ");
                         let safety_info = view!{
@@ -2085,9 +2102,19 @@ fn detail_drawer(app: AppState) -> AnyView {
                                 </details>
                             </div>
                         }.into_any();
-                        let f_body = if fs.is_empty() {
-                            k::div_text("field-hint", "No files linked on disk yet.".to_string())
-                        } else {
+                        if fs.is_empty() {
+                            return k::div(
+                                "card",
+                                vec![
+                                    k::div_text(
+                                        "card-title",
+                                        "No files linked to this title".into(),
+                                    ),
+                                    safety_info,
+                                ],
+                            );
+                        }
+                        let f_body = {
                             let rows: Vec<Vec<AnyView>> = fs
                                 .iter()
                                 .map(|rf| {
@@ -2151,7 +2178,7 @@ fn detail_drawer(app: AppState) -> AnyView {
                                     "card",
                                     vec![
                                         k::card_head(
-                                            "Organizer Rename Preview".to_string(),
+                                            "Preview file names".to_string(),
                                             k::btn_dis(
                                                 "btn xs",
                                                 "Refresh Preview",
@@ -2433,6 +2460,16 @@ fn detail_drawer(app: AppState) -> AnyView {
                         active_tab.get() == "subtitles" && app.is_module_compiled("media-subtitles")
                     }),
                     Box::new(move || {
+                        if !app.is_module_running("media-subtitles") {
+                            return dom::empty_state_actions(
+                                "Subtitles are off",
+                                "Turn on Subtitles in Setup to choose languages and find subtitles for this title.",
+                                vec![dom::btn("btn primary", "Open subtitle setup", move || {
+                                    app.detail_target.set(None);
+                                    app.open_modules("media-subtitles");
+                                })],
+                            );
+                        }
                         render_subtitles_drawer_tab(
                             app,
                             id_for_art.get_value(),
@@ -2917,22 +2954,28 @@ fn render_subtitles_drawer_tab(app: AppState, item_id: String, series: bool) -> 
             })
         }),
     );
+    let has_videos = Memo::new(move |_| data.with(|d| !arr_field(d, &["files"]).is_empty()));
     let prof_card = k::div(
         "card",
         vec![
-            k::card_head(
-                "Subtitles for one video".to_string(),
-                k::btn_dis(
-                    "btn sm primary",
-                    "Search providers",
-                    Box::new(move || {
-                        searching.get()
-                            || up_file_id.get().is_empty()
-                            || !app.is_module_running("media-subtitles")
-                    }),
-                    "Look for the selected video in your configured subtitle languages",
-                    Box::new(run_search),
-                ),
+            k::show_if(
+                Box::new(move || has_videos.get()),
+                Box::new(move || {
+                    k::card_head(
+                        "Subtitles for one video".to_string(),
+                        k::btn_dis(
+                            "btn sm primary",
+                            "Search providers",
+                            Box::new(move || {
+                                searching.get()
+                                    || up_file_id.get().is_empty()
+                                    || !app.is_module_running("media-subtitles")
+                            }),
+                            "Find subtitles for the selected video in the saved languages",
+                            Box::new(run_search),
+                        ),
+                    )
+                }),
             ),
             k::show_if(
                 Box::new(move || data.with(|v| arr_field(v, &["files"]).len() > 12)),
@@ -2945,7 +2988,7 @@ fn render_subtitles_drawer_tab(app: AppState, item_id: String, series: bool) -> 
                     )
                 }),
             ),
-            file_selector,
+            view! { <div hidden=move || !has_videos.get()>{file_selector}</div> }.into_any(),
             k::show_if(
                 Box::new(move || load_failed.get()),
                 Box::new(move || {
@@ -2958,7 +3001,7 @@ fn render_subtitles_drawer_tab(app: AppState, item_id: String, series: bool) -> 
             ),
             k::div_text(
                 "field-hint",
-                "Search uses the saved language profile for this title.".into(),
+                "Choose which languages to search for on this title.".into(),
             ),
             k::div(
                 "flex wrap",
@@ -2977,11 +3020,11 @@ fn render_subtitles_drawer_tab(app: AppState, item_id: String, series: bool) -> 
                                 s_field(&p, &["name"]).to_string(),
                             ));
                         }
-                        k::select_dyn(sel_prof, opts)
+                        dom::labelled_control("Language profile", k::select_dyn(sel_prof, opts))
                     })),
                     k::btn_dis(
                         "btn sm",
-                        "Assign Profile",
+                        "Save profile",
                         Box::new(move || {
                             assign_busy.get() || !app.is_module_running("media-subtitles")
                         }),
@@ -3025,18 +3068,6 @@ fn render_subtitles_drawer_tab(app: AppState, item_id: String, series: bool) -> 
     k::div(
         "stack",
         vec![
-            k::show_if(
-                Box::new(move || !app.is_module_running("media-subtitles")),
-                Box::new(|| {
-                    k::div(
-                        "banner warn",
-                        vec![k::span(
-                            "",
-                            "Subtitles module is disabled. Enable media-subtitles in Manage → Setup & Modules.".to_string(),
-                        )],
-                    )
-                }),
-            ),
             if series {
                 captions::whole_show(app, id_sv, data, languages, local_tick)
             } else {
@@ -3076,7 +3107,7 @@ fn render_subtitles_drawer_tab(app: AppState, item_id: String, series: bool) -> 
                         "card",
                         vec![k::div_text(
                             "field-hint",
-                            "No media files recorded for subtitle management.".to_string(),
+                            "Import a video to search for or upload subtitles. You can save a language profile now.".to_string(),
                         )],
                     );
                 }

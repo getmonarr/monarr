@@ -1163,13 +1163,15 @@ async function runVerification() {
       const singleDialog = page.getByRole('dialog', { name: 'Remove from library' });
       await singleDialog.getByText(singleTitle, { exact: true }).waitFor();
       const singleAck = singleDialog.getByRole('checkbox', { name: /files will stay on disk/ });
-      await singleAck.check();
+      await singleDialog.getByText('No linked files on disk.', { exact: true }).waitFor();
+      assert.equal(await singleAck.count(), 0);
+      assert.equal(await singleDialog.getByRole('radio').count(), 0);
       const [singleResp] = await Promise.all([
         page.waitForResponse(base + '/api/v1/library/bulk-delete'),
         singleDialog.locator('.remove-submit').click(),
       ]);
       assert.equal((await singleResp.json()).deleted_count, 1);
-      await page.getByText('Removed from library. Files kept.', { exact: true }).waitFor();
+      await page.getByText('Removed from library.', { exact: true }).waitFor();
       await singleDialog.waitFor({ state: 'hidden' });
       await drawer.waitFor({ state: 'hidden' });
       await page.locator('.poster-card,.title-frame', { hasText: singleTitle }).waitFor({ state: 'detached' });
@@ -1185,7 +1187,7 @@ async function runVerification() {
       const select = page.getByRole('button', { name: 'Review removal' });
       const dialog = page.getByRole('dialog', { name: 'Remove from library' });
       const again = dialog.getByRole('button', { name: 'Check again' });
-      const ack = dialog.getByRole('checkbox', { name: /files will stay on disk/ });
+      const ack = dialog.getByRole('checkbox', { name: /selected titles will be removed/ });
       const confirm = dialog.locator('.remove-submit');
       const apply = base + '/api/v1/library/bulk-delete';
       const preview = apply + '/preview';
@@ -1226,7 +1228,7 @@ async function runVerification() {
         assert.equal(review.items.length, 2);
         assert.equal(review.disposition, 'known_safe');
         await ack.waitFor();
-        assert.ok(await dialog.getByRole('radio', { name: 'Keep files' }).isChecked());
+        assert.equal(await dialog.getByRole('radio').count(), 0);
         assert.equal(await ack.isChecked(), false);
         assert.ok(await confirm.isDisabled());
         await ack.check();
@@ -1241,7 +1243,7 @@ async function runVerification() {
         assert.deepEqual(submitted.ids, review.items.map(item => item.catalog_item_id));
         assert.equal(submitted.delete_files, false);
         assert.equal(submitted.add_import_exclusion, false);
-        const removed = page.getByText('Removed from library. Files kept.', { exact: true });
+        const removed = page.getByText('Removed from library.', { exact: true });
         if (partial) {
           // The old review is spent. Trying again needs a new one.
           await blocked('Removed 1 of 2.');

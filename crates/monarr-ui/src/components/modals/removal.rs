@@ -71,6 +71,20 @@ fn impact(preview: &Value) -> (usize, AnyView) {
     (total, details)
 }
 
+// A single, verified, unlinked title has nothing to keep or erase on
+// disk. Its explicit removal button is still required. Keep a separate
+// acknowledgement for bulk changes, protected titles and linked activity.
+fn needs_acknowledgement(preview: &Value, disk: bool) -> bool {
+    let [item] = arr_field(preview, &["items"]) else {
+        return true;
+    };
+    disk || s_field(preview, &["disposition"]) != "known_safe"
+        || !arr_field(item, &["files"]).is_empty()
+        || !arr_field(item, &["linked_transfers"]).is_empty()
+        || i_field(item, &["sidecar_count"]) != 0
+        || i_field(item, &["protected_file_count"]) != 0
+}
+
 #[derive(Clone, Copy)]
 struct Review {
     preview: RwSignal<Value>,
@@ -119,7 +133,6 @@ impl Review {
 
     fn submit(self, app: AppState, ids: &[String]) {
         if self.busy.get_untracked()
-            || !self.confirm.get_untracked()
             || app
                 .delete_target
                 .get_untracked()
@@ -136,7 +149,9 @@ impl Review {
             self.loading.get_untracked(),
             ids,
         );
-        if dp.execute_disabled(disk) {
+        if dp.execute_disabled(disk)
+            || (needs_acknowledgement(&preview, disk) && !self.confirm.get_untracked())
+        {
             return;
         }
         let expected = arr_field(&preview, &["items"])
@@ -184,7 +199,7 @@ impl Review {
                         } else if disk {
                             app.toast("ok","Removed from library and deleted files");
                         } else {
-                            app.toast("ok","Removed from library. Files kept.");
+                            app.toast("ok", if expected == 0 { "Removed from library." } else { "Removed from library. Files kept." });
                         }
                         return;
                     }
@@ -250,11 +265,20 @@ impl Review {
             };
             actions.push(self.choice(true, !dp.disk_delete_allowed, desc));
         }
-        let instructions = if ids.len() == 1 {
-            "Monarr will stop monitoring this title. Linked transfers will continue."
-        } else {
-            "Monarr will stop monitoring these titles. Linked transfers will continue."
+        let linked = arr_field(&preview, &["items"])
+            .iter()
+            .any(|i| !arr_field(i, &["linked_transfers"]).is_empty());
+        let instructions = match (ids.len() == 1, linked) {
+            (true, false) => "Monarr will remove this title and stop monitoring it.",
+            (true, true) => {
+                "Monarr will stop monitoring this title. Linked transfers will continue."
+            }
+            (false, false) => "Monarr will remove these titles and stop monitoring them.",
+            (false, true) => {
+                "Monarr will stop monitoring these titles. Linked transfers will continue."
+            }
         };
+        let needs_ack = needs_acknowledgement(&preview, false);
         let titles = if ids.len() > 1 {
             let rows = arr_field(&preview, &["items"]);
             let mut names = rows
@@ -275,19 +299,19 @@ impl Review {
                 {titles}
                 <p>{instructions}</p>
                 {details}
-                <fieldset><legend>"What happens to the files?"</legend>{actions}</fieldset>
+                {(total > 0).then(|| view! { <fieldset><legend>"What happens to the files?"</legend>{actions}</fieldset> })}
                 <label class="remove-check">
                     <input type="checkbox" prop:checked=move||self.exclude.get()
                         disabled=move||self.busy.get()
                         on:change=move|ev|{self.confirm.set(false);self.exclude.set(event_target_checked(&ev));}/>
                     <span><strong>"Prevent automatic re-import"</strong><span class="remove-note">"Skip these titles when syncing import lists."</span></span>
                 </label>
-                <label class="remove-check remove-ack">
+                {needs_ack.then(|| view! {<label class="remove-check remove-ack">
                     <input type="checkbox" prop:checked=move||self.confirm.get()
                         disabled=move||self.busy.get()
                         on:change=move|ev|self.confirm.set(event_target_checked(&ev))/>
-                    <span>{move||if self.disk.get(){"I understand that the selected files will be permanently deleted."}else{"I understand the files will stay on disk after removal."}}</span>
-                </label>
+                    <span>{move||if self.disk.get(){"I understand that the selected files will be permanently deleted."}else if total > 0 {"I understand the files will stay on disk after removal."}else{"I understand the selected titles will be removed from my library."}}</span>
+                </label>})}
             </div>
         }.into_any()
     }
@@ -327,7 +351,11 @@ pub(super) fn dialog(app: AppState) -> AnyView {
         let check = ids.clone();
         let submit=view!{
             <button type="button" class="btn remove-submit" class:danger=move||r.disk.get()
-                disabled=move||r.busy.get()||!r.confirm.get()||parse_delete_preview(&r.preview.get(),&r.error.get(),r.loading.get(),&check).execute_disabled(r.disk.get())
+                disabled=move||r.busy.get() || r.preview.with(|preview| {
+                    let disk = r.disk.get();
+                    parse_delete_preview(preview,&r.error.get(),r.loading.get(),&check).execute_disabled(disk)
+                        || (needs_acknowledgement(preview,disk) && !r.confirm.get())
+                })
                 on:click=move|_|r.submit(app,&submit_ids)>
                 {move||if r.busy.get(){"Removing…"}else if r.disk.get(){"Remove and delete files"}else{"Remove from library"}}
             </button>
