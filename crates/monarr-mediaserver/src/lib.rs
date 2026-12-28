@@ -626,6 +626,14 @@ impl MediaServerEngine {
         self.playback_readers.load(Ordering::Acquire) != 0 || self.hls.retention_stream_hold()
     }
 
+    /// A maintenance prompt only needs counts. HLS owners and titles are private.
+    pub fn retention_counts(&self) -> (usize, Option<usize>) {
+        (
+            self.playback_readers.load(Ordering::Acquire),
+            self.hls.retention_session_count(),
+        )
+    }
+
     /// Re-evaluate live feed access policy for active `ChannelFeed` HLS sessions and shut down
     /// only revoked sessions without holding session or config locks across grant evaluation.
     pub async fn revalidate_active_feed_sessions(&self) {

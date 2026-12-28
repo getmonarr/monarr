@@ -225,8 +225,24 @@ function parsePlaylistLines(baseUrl, text, rev) {
   return {initUri, variantUri, segments, ended};
 }
 
+// Serialize checkpoints per file. A slow pause reply must not replace a later
+// seek, or make a quick reopen restore the previous position.
+const pendingSaves = new Map();
+const pendingStops = new Map();
+function remember(map, id, work) {
+  map.set(id, work);
+  const clear = () => { if (map.get(id) === work) map.delete(id); };
+  work.then(clear, clear);
+  return work;
+}
+function clockTime(seconds) {
+  const n = Math.floor(seconds);
+  const mm = String(Math.floor(n / 60) % 60).padStart(2, '0');
+  return (n >= 3600 ? Math.floor(n / 3600) + ':' : '') + mm + ':' + String(n % 60).padStart(2, '0');
+}
+
 let current;
-export async function openPlayer({play, file}) {
+export async function openPlayer({play, file, start}) {
   const state = window.__monarrPlayback;
   if (!state) throw new Error('Playback is unavailable. Reload the dashboard.');
   if (current) current();
@@ -263,12 +279,17 @@ export async function openPlayer({play, file}) {
   dialog.showModal();
 
   let dispose = () => {};
+  let lastSave;
+  let wroteProgress = false;
   // Dialog close events are queued. Release the old file synchronously
   // before another dialog takes over, even on a rapid second click.
   function closePlayer() {
     if (current !== closePlayer) return;
     current = null;
     dispose();
+    if (lastSave) lastSave.then(() => {
+      if (wroteProgress) window.dispatchEvent(new Event('monarr-progress-saved'));
+    });
     if (dialog.open) dialog.close();
     dialog.remove();
     if (prevFocus && typeof prevFocus.focus === 'function' && prevFocus.isConnected) {
@@ -299,7 +320,7 @@ export async function openPlayer({play, file}) {
     dispose = () => {
       release();
       const owned = state.finish(turn);
-      if (owned) stop(owned);
+      if (owned) remember(pendingStops, id, stop(owned));
     };
     slot.replaceChildren();
     status.textContent = 'Loading media…';
@@ -327,6 +348,8 @@ export async function openPlayer({play, file}) {
       return res;
     };
     try {
+      await Promise.all([pendingStops.get(id), pendingSaves.get(id)]);
+      if (!active()) return;
       const media = await info();
       if (!active()) return;
       if (!media.web_player_enabled) throw new Error('Web playback is disabled in Media Server settings.');
@@ -531,9 +554,21 @@ export async function openPlayer({play, file}) {
       const hint = 'K play or pause · J/L skip 10s · 0–9 seek · M mute';
       slot.append(element('div', 'field-hint', hint + (!audioOnly && tracks.length ? ' · C subtitles' : '')));
 
-      const initialPos = resumeSecs !== null ? resumeSecs : (media.progress?.position_secs ?? 0);
-      const initialDone = resumeSecs !== null ? false : !!media.progress?.completed;
-      state.restore(turn, initialPos, initialDone);
+      const candidate = resumeSecs ?? media.progress?.position_secs;
+      const completed = resumeSecs === null && !!media.progress?.completed;
+      const initialPos = !completed && Number.isFinite(candidate) && candidate > 0 &&
+        !(media.progress?.duration_secs > 0 && candidate >= media.progress.duration_secs) ? candidate : 0;
+      state.restore(turn, initialPos, completed);
+      const checkpoint = element('span', 'field-hint', initialPos ? 'Starting at ' + clockTime(initialPos) : '');
+      const restart = element('button', 'btn sm', 'Start over');
+      restart.type = 'button';
+      restart.hidden = !initialPos;
+      restart.onclick = () => {
+        if (!active() || revoked) return;
+        restart.disabled = true;
+        select(id, 0, audioSelect ? Number(audioSelect.value) : audioIndex).catch(error);
+      };
+      controls.append(checkpoint, restart);
 
       let mseCleanup = () => {};
       let revoked = false;
@@ -592,7 +627,7 @@ export async function openPlayer({play, file}) {
           : (media.progress?.duration_secs ?? NaN);
         const at = state.checkpoint(turn, now, state.playback_time(currentTime), totalDuration, ended, force);
         if (at < 0) return;
-        api('/media/progress/' + encodeURIComponent(id), {
+        const submit = () => api('/media/progress/' + encodeURIComponent(id), {
           method: 'POST', keepalive: true,
           headers: {'Content-Type': 'application/json'},
           body: JSON.stringify({
@@ -601,10 +636,17 @@ export async function openPlayer({play, file}) {
             completed: ended,
             revision: rev || undefined,
           }),
-        }).catch(e => {
-          if (checkFatalApiError(e)) return;
-          if (state.save_failed(turn, now)) status.textContent = 'Could not save watch progress.';
         });
+        const pending = pendingSaves.get(id);
+        lastSave = remember(pendingSaves, id, (pending ? pending.then(submit) : submit()).then(() => {
+          wroteProgress = true;
+          if (!active() || revoked) return;
+          checkpoint.textContent = ended ? 'Finished' : 'Saved at ' + clockTime(at);
+          restart.hidden = !ended && at <= 0;
+        }).catch(e => {
+          if (!active() || checkFatalApiError(e)) return;
+          if (state.save_failed(turn, now)) status.textContent = 'Could not save playback progress.';
+        }));
       };
 
       const renewGrant = async (force = false) => {
@@ -636,9 +678,9 @@ export async function openPlayer({play, file}) {
       let activeHlsIsMse = false;
       let seekingServer = false;
       const stopActiveHls = async () => {
-        const sid = activeHlsSessionId;
+        const sid = state.detach_hls(turn);
         activeHlsSessionId = null;
-        if (sid) await stop(sid);
+        if (sid) await remember(pendingStops, id, stop(sid));
       };
       const isTimeBuffered = t => {
         const buf = video.buffered;
@@ -742,6 +784,7 @@ export async function openPlayer({play, file}) {
         dialog.onkeydown = null;
         if (directBtn) directBtn.onclick = null;
         if (audioSelect) audioSelect.onchange = null;
+        restart.onclick = null;
         video.textTracks.onchange = captions.onchange = null;
         video.onratechange = speed.onchange = null;
         for (const track of tracks) track.onerror = track.onload = null;
@@ -932,9 +975,11 @@ export async function openPlayer({play, file}) {
                 retryingPlayback = video.currentTime === 0;
                 modeBadge.textContent = 'Progressive MP4';
                 status.textContent = 'Switching to progressive stream fallback…';
+                const from = Math.max(startOffsetSecs, state.playback_time(video.currentTime));
                 await stopActiveHls();
-                if (!active() || revoked) return;
-                video.src = appendQueryParams(progressiveRevUrl, {start: startOffsetSecs || undefined});
+                if (!active() || revoked || !state.switch_source(turn, from, true)) return;
+                syncCaptionsOffset();
+                video.src = appendQueryParams(progressiveRevUrl, {start: from || undefined});
               }
             }
           };
@@ -972,10 +1017,10 @@ export async function openPlayer({play, file}) {
           retryingPlayback = false;
           directBtn.remove();
           directBtn = null;
+          const from = state.playback_time(video.currentTime) || initialPos;
           mseCleanup();
           await stopActiveHls();
-          if (!active() || revoked) return;
-          state.direct_source(turn);
+          if (!active() || revoked || !state.switch_source(turn, from, false)) return;
           syncCaptionsOffset();
           replacingCaptions = tracks.length > 0;
           modeBadge.textContent = 'Direct Play';
@@ -1055,6 +1100,9 @@ export async function openPlayer({play, file}) {
               if (!stream.reused) stop(stream.session_id);
               throw new Error('Invalid playback session offset.');
             }
+            if (stream.reused && Math.abs(offset - startPos) > 1) {
+              throw new Error('This file is already streaming at another position. Close the other player or try direct play.');
+            }
             const action = state.hls_ready(turn, video.currentTime, stream.session_id, stream.reused);
             if (action < 0) stop(stream.session_id);
             if (action !== 1) return;
@@ -1100,6 +1148,8 @@ export async function openPlayer({play, file}) {
       }
 
       if (autoProgressive) {
+        if (!state.switch_source(turn, initialPos, true)) return;
+        syncCaptionsOffset();
         status.textContent = 'Starting progressive transcode…';
         video.src = appendQueryParams(progressiveRevUrl, {
           start: initialPos > 0 ? initialPos : undefined,
@@ -1113,7 +1163,7 @@ export async function openPlayer({play, file}) {
   }
 
   try {
-    if (file) return await select(file);
+    if (file) return await select(file, start === 'beginning' ? 0 : null);
     const details = await api('/api/v1/library/' + encodeURIComponent(play) + '/provenance');
     if (!dialog.open) return;
     title.textContent = details.item?.title || 'Media player';

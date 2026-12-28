@@ -536,6 +536,55 @@ fn free_space_note(report: &Value) -> String {
     format!("{observed} Removed file sizes can exceed the space recovered because links or snapshots can still hold the data.")
 }
 
+fn playback_delay(job: &Value, private: bool) -> String {
+    let (readers, streams, plex) = (
+        number(job, "monarr_readers"),
+        number(job, "monarr_streams"),
+        number(job, "plex_sessions"),
+    );
+    let mut reasons = Vec::new();
+    if readers > 0 {
+        reasons.push(format!("Monarr · {readers} active file reads"));
+    }
+    if streams > 0 {
+        reasons.push(format!("Monarr · {streams} streaming sessions"));
+    }
+    if plex > 0 {
+        let mut label = format!("Plex · {plex} active");
+        if !private {
+            let users = arr_field(job, &["plex_viewers"])
+                .iter()
+                .take(3)
+                .filter_map(|s| {
+                    let name = s_field(s, &["user"]).trim();
+                    if name.is_empty() {
+                        return None;
+                    }
+                    Some(if b_field(s, &["paused"]) {
+                        format!("{name} (paused)")
+                    } else {
+                        name.to_string()
+                    })
+                })
+                .collect::<Vec<_>>();
+            if !users.is_empty() {
+                label.push_str(&format!(" · {}", users.join(", ")));
+            }
+        }
+        reasons.push(label);
+    }
+    if b_field(job, &["plex_unavailable"]) {
+        reasons.push("Plex hasn’t confirmed that playback is idle. Check its connection".into());
+    }
+    if reasons.is_empty() {
+        return "Checking for active streams. Cleanup resumes automatically when playback is clear.".into();
+    }
+    format!(
+        "{}. Cleanup resumes when all players are idle.",
+        reasons.join(". ")
+    )
+}
+
 fn job_line(job: &Value) -> String {
     let (deleted, count) = (number(job, "deleted"), number(job, "files"));
     let done = crate::api::sbuf!(deleted, " of ", videos(count), " deleted");
@@ -543,6 +592,9 @@ fn job_line(job: &Value) -> String {
         return crate::api::fmt_pre("Interrupted · ", &done);
     }
     match s_field(job, &["state"]) {
+        "waiting" if b_field(job, &["plex_unavailable"]) => {
+            crate::api::fmt_pre("Waiting for Plex · ", &done)
+        }
         "waiting" => crate::api::fmt_pre("Paused for playback · ", &done),
         "stopping" => crate::api::fmt_pre("Stopping · ", &done),
         "blocked" => crate::api::fmt_pre("Blocked by torrent client · ", &done),
@@ -961,6 +1013,18 @@ impl Cleanup {
         }
         if running {
             let stage = s_field(j, &["stage"]);
+            if stage == "waiting_playback" {
+                items.push(p_t(
+                    "field-hint",
+                    playback_delay(j, self.app.incognito.get()),
+                ));
+                if b_field(j, &["plex_unavailable"]) || number(j, "plex_sessions") > 0 {
+                    items.push(btn("btn sm", "Open Plex", move || {
+                        self.app.navigate(Route::Ops(crate::state::OpsTab::Plex))
+                    }));
+                }
+                return el("stack", items);
+            }
             let mut active_names: Vec<&str> = arr_field(j, &["current_files"])
                 .iter()
                 .filter_map(Value::as_str)
@@ -974,7 +1038,6 @@ impl Cleanup {
             }
             let list = active_names.join(", ");
             let line = match stage {
-                "waiting_playback" => "Cleanup resumes when playback ends.".into(),
                 "stopping" if list.is_empty() => "Finishing the current checks…".into(),
                 "stopping" => crate::api::fmt_pre("Finishing work on ", &list),
                 "releasing" if !list.is_empty() => {
@@ -2307,6 +2370,21 @@ fn torrent(row: &Value) -> AnyView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn maintenance_identifies_playback_without_titles_or_masked_users() {
+        let job = json!({"monarr_streams":2,"plex_sessions":1,"plex_viewers":[{"user":"Alex","paused":true,"title":"Private Film"}]});
+        let message = playback_delay(&job, false);
+        assert!(
+            message.contains("Alex")
+                && message.contains("paused")
+                && message.contains("2 streaming")
+        );
+        assert!(!message.contains("Private Film"));
+        assert!(!playback_delay(&job, true).contains("Alex"));
+        assert!(playback_delay(&json!({"plex_unavailable":true}), true)
+            .contains("Check its connection"));
+    }
 
     #[test]
     fn actionable_review_requires_all_video_and_subtitle_paths() {

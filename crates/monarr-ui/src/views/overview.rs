@@ -796,9 +796,18 @@ fn library_card(app: AppState) -> AnyView {
 fn continue_watching(app: AppState) -> AnyView {
     let resume = sig_null();
     let resume_read = RwSignal::new(0u64);
+    let saved = RwSignal::new(());
+    let handle = window_event_listener(
+        leptos::ev::Custom::<web_sys::Event>::new("monarr-progress-saved"),
+        move |_| {
+            let _ = saved.try_set(());
+        },
+    );
+    on_cleanup(move || handle.remove());
 
     effect(Box::new(move || {
         let _ = app.refresh_tick.get();
+        saved.track();
         resume_read.update(|n| *n = n.wrapping_add(1));
         let epoch = resume_read.get_untracked();
         if !app.module_active("media-server") {
@@ -815,6 +824,9 @@ fn continue_watching(app: AppState) -> AnyView {
         );
     }));
     dyn_v(move || {
+        if app.incognito.get() {
+            return empty();
+        }
         let data = resume.get();
         let mut entries = Vec::new();
         for row in arr_field(&data, &["Items"]) {
@@ -827,11 +839,14 @@ fn continue_watching(app: AppState) -> AnyView {
             let position = crate::api::fmt_duration(secs);
             entries.push(
                 view! {
-                    <button type="button" class="resume-title" data-play="" data-file=file>
-                        {icon(IconKind::Play, 18)}
-                        <span><strong class="sensitive-text">{name}</strong>
-                        <span class="field-hint">{format!("Resume at {position}")}</span></span>
-                    </button>
+                    <div class="resume-item">
+                        <button type="button" class="resume-title" data-play="" data-file=file.clone()>
+                            {icon(IconKind::Play, 18)}
+                            <span><strong class="sensitive-text">{name.clone()}</strong>
+                            <span class="field-hint">{format!("Resume at {position}")}</span></span>
+                        </button>
+                        <button type="button" class="btn sm ghost" data-play="" data-file=file data-start="beginning" aria-label=format!("Start over · {name}")>"Start over"</button>
+                    </div>
                 }
                 .into_any(),
             );
@@ -896,23 +911,27 @@ fn now_playing(app: AppState) -> AnyView {
             _ => Vec::new(),
         };
         if !active.is_empty() {
-            let mut list = Vec::with_capacity(active.len());
-            for session in active {
-                let title = s_field(&session, &["title", "grandparent_title"]);
-                let user = s_field(&session, &["user", "username"]);
-                let state = s_field(&session, &["state", "player_state"]);
-                list.push(el(
-                    "subbox",
-                    vec![
-                        div_t("fw-600 sensitive-text", title.into()),
-                        el(
-                            "field-hint",
-                            vec![
-                                span_t("sensitive-text", user.into()),
-                                span_t("", format!(" · {state}")),
-                            ],
-                        ),
-                    ],
+            let private = app.incognito.get();
+            let mut list = Vec::new();
+            for session in active.iter().take(3) {
+                let user = s_field(session, &["user", "username"]);
+                let state = match s_field(session, &["state", "player_state"]) {
+                    "paused" => "Paused",
+                    "playing" => "Playing",
+                    "buffering" => "Buffering",
+                    _ => "Active",
+                };
+                let label = if user.is_empty() || private {
+                    state.into()
+                } else {
+                    format!("{user} · {state}")
+                };
+                list.push(div_t("subbox", label));
+            }
+            if active.len() > 3 {
+                list.push(div_t(
+                    "field-hint",
+                    format!("{} more in Plex", active.len() - 3),
                 ));
             }
             card_kids.push(el("stack overview-sessions", list));

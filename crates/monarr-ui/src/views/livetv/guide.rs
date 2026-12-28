@@ -456,7 +456,7 @@ pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
                     "flex wrap g-6",
                     k::btn(
                         "btn sm",
-                        "Watch Live",
+                        "Play live",
                         Box::new(move || {
                             if !ch_id_w.is_empty() {
                                 ctx.watch_target.set(Some(json!({
@@ -611,7 +611,7 @@ pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
                         "flex wrap g-6",
                         k::btn(
                             "btn sm",
-                            "Watch Live",
+                            "Play live",
                             Box::new(move || {
                                 ctx.watch_target.set(Some(json!({
                                     "scope": "channel",
@@ -1111,11 +1111,11 @@ pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
                                             "lt-epg-watch-btn",
                                             "▶".into(),
                                             if app.incognito.get() {
-                                                "Watch channel".to_string()
+                                                "Play live channel".to_string()
                                             } else {
-                                                crate::api::fmt_pre("Watch ", &cname_wa)
+                                                crate::api::fmt_pre("Play live · ", &cname_wa)
                                             },
-                                            "Watch live".into(),
+                                            "Play live".into(),
                                             false,
                                             Box::new(move || {
                                                 ctx.watch_target.set(Some(json!({

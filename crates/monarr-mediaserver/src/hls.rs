@@ -1901,11 +1901,15 @@ impl HlsSessionManager {
 
     /// A retention preview must not reap sessions or wait behind a spawn.
     pub(crate) fn retention_stream_hold(&self) -> bool {
+        self.retention_session_count().is_none_or(|n| n != 0)
+    }
+
+    pub(crate) fn retention_session_count(&self) -> Option<usize> {
         self.inner
             .state
             .try_lock()
-            .map(|state| state.pending_spawns > 0 || !state.sessions.is_empty())
-            .unwrap_or(true)
+            .ok()
+            .map(|state| state.pending_spawns.saturating_add(state.sessions.len()))
     }
 
     /// Return current active (non-expired) session count after reaping expired sessions.

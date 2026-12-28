@@ -927,7 +927,7 @@ fn render_session_row(
                 "flex wrap g-4",
                 k::btn(
                     "btn xs",
-                    "Watch",
+                    "Play live",
                     Box::new(move || {
                         ctx.watch_target.set(Some(json!({
                             "scope": "channel",

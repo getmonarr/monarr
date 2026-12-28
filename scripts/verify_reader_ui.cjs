@@ -373,6 +373,11 @@ async function runReaderVerification() {
     await waitForDecodedPage(page, readerDialog, base, 2, expectedPages);
     const comicReopenResp = await comicReopenProgressPromise;
     assert.equal(comicReopenResp.status(), 200, 'comic reopen progress save failed');
+    await readerDialog.getByText('Saved on page 2').waitFor();
+    const restartSave = makeWaitReaderResponse(page, base, 'media_reader_progress', 'POST');
+    await readerDialog.getByRole('button', { name: 'Start over at page 1' }).click();
+    await waitForDecodedPage(page, readerDialog, base, 1, expectedPages);
+    assert.equal((await restartSave).status(), 200, 'explicit restart must save page 1');
     await closeReaderWithEscape(page, readerDialog);
 
     // 2. Two-language Manga CBZ: open via Read button, decode lang 1 page 1, Next -> page 2, switch to lang 2, Escape cleanup, reopen both.

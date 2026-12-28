@@ -323,6 +323,29 @@ impl Playback {
         true
     }
 
+    /// A progressive transcode starts at the requested offset on the server.
+    /// A direct file starts at zero and needs a local seek instead.
+    pub fn switch_source(&mut self, turn: u32, position: f64, progressive: bool) -> bool {
+        if !self.current(turn) || !position.is_finite() || position < 0.0 {
+            return false;
+        }
+        self.loaded = false;
+        self.hls_offset = if progressive { position } else { 0.0 };
+        self.resume = if progressive { 0.0 } else { position };
+        true
+    }
+
+    /// Changing delivery must never stop another player's reused session.
+    pub fn detach_hls(&mut self, turn: u32) -> Option<String> {
+        if !self.current(turn) {
+            return None;
+        }
+        match std::mem::take(&mut self.hls) {
+            Hls::Owned(id) => Some(id),
+            _ => None,
+        }
+    }
+
     pub fn playback_time(&self, local: f64) -> f64 {
         if local.is_finite() && local >= 0.0 {
             local + self.hls_offset
@@ -433,16 +456,14 @@ impl Playback {
         if !self.current(turn) {
             return None;
         }
+        let owned = self.detach_hls(turn);
         self.active = false;
         self.revoked = false;
         self.hls_offset = 0.0;
         self.revision.clear();
         self.last_grant_ms = None;
         self.delivery = "";
-        match std::mem::take(&mut self.hls) {
-            Hls::Owned(id) => Some(id),
-            _ => None,
-        }
+        owned
     }
 }
 
@@ -713,6 +734,28 @@ mod tests {
             assert_eq!(player.finish(next).as_deref(), stop);
             assert_eq!(player.finish(next), None);
         }
+    }
+
+    #[test]
+    fn progressive_resume_seeks_once_and_preserves_absolute_progress_on_fallback() {
+        let mut player = Playback::default();
+        let t = player.begin();
+        player.restore(t, 45.0, false);
+        assert!(player.switch_source(t, 45.0, true));
+        assert_eq!(player.loaded(t, 75.0), 0.0);
+        assert_eq!(player.playback_time(5.0), 50.0);
+        assert_eq!(player.playback_time(75.0), 120.0);
+        assert!(player.switch_source(t, 50.0, false));
+        assert_eq!(player.loaded(t, 120.0), 50.0);
+        assert_eq!(player.playback_time(51.0), 51.0);
+        assert!(player.start_hls(t));
+        assert_eq!(player.hls_ready(t, 51.0, "shared".into(), true), 1);
+        assert_eq!(player.detach_hls(t), None);
+        assert!(player.start_hls(t));
+        assert_eq!(player.hls_ready(t, 51.0, "owned".into(), false), 1);
+        assert_eq!(player.detach_hls(t).as_deref(), Some("owned"));
+        assert_eq!(player.finish(t), None);
+        assert!(!player.switch_source(t, 1.0, true));
     }
 
     #[test]

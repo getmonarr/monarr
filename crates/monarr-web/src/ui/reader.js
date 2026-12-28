@@ -56,6 +56,9 @@ function btn(text, label, className = 'btn sm') {
 
 const ALLOWED_IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
 
+// Changing pages or closing the reader cancels image loads, never a
+// checkpoint for an image the reader already saw.
+const pageSaves = new Map();
 let current;
 
 export async function openReader({read, file} = {}) {
@@ -72,9 +75,11 @@ export async function openReader({read, file} = {}) {
   const picker = el('select', 'input-sm sensitive-text mw-0');
   picker.setAttribute('aria-label', 'Select book');
   picker.hidden = true;
+  const firstBtn = btn('Start over', 'Start over at page 1');
+  firstBtn.hidden = true;
   const closeBtn = btn('Close', 'Close reader');
   closeBtn.classList.add('shrink-0');
-  headActions.append(picker, closeBtn);
+  headActions.append(picker, firstBtn, closeBtn);
   head.append(title, headActions);
 
   const body = el('div', 'modal-body stack ai-c');
@@ -173,6 +178,8 @@ export async function openReader({read, file} = {}) {
   function syncControls() {
     const ready = pageCount > 0 && !inFlight;
     prevBtn.disabled = !ready || currentPage <= 1;
+    firstBtn.hidden = currentPage <= 1;
+    firstBtn.disabled = !ready;
     nextBtn.disabled = !ready || currentPage >= pageCount;
     counter.textContent = pageCount > 0 ? `Page ${currentPage} of ${pageCount}` : 'Page 0 of 0';
     progressBar.max = Math.max(1, pageCount);
@@ -226,23 +233,27 @@ export async function openReader({read, file} = {}) {
       syncControls();
       stage.scrollTop = 0;
 
-      try {
-        await apiJson(
-          `/media/reader/items/${encodedId}/progress`,
-          {
-            method: 'POST',
-            headers: {'Content-Type': 'application/json'},
-            body: JSON.stringify({revision: currentRevision, page_index: pageIndex}),
-            signal,
-          },
-          'Could not save reading progress.',
-        );
-      } catch (saveErr) {
-        if (isActive(expectedSession) && saveErr?.name !== 'AbortError') {
+      const body = JSON.stringify({revision: currentRevision, page_index: pageIndex});
+      const save = () => apiJson('/media/reader/items/' + encodedId + '/progress', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        keepalive: true,
+        body,
+      }, 'Could not save reading progress.');
+      const previous = pageSaves.get(encodedId);
+      const work = (previous ? previous.then(save) : save()).then(() => {
+        if (isActive(expectedSession) && currentPage === pageIndex && !inFlight) {
+          status.textContent = 'Saved on page ' + pageIndex;
+        }
+      }).catch(saveErr => {
+        if (isActive(expectedSession) && currentPage === pageIndex && !inFlight) {
           status.className = 'field-hint ta-c';
           status.textContent = saveErr?.message || 'Could not save reading progress.';
         }
-      }
+      });
+      pageSaves.set(encodedId, work);
+      await work;
+      if (pageSaves.get(encodedId) === work) pageSaves.delete(encodedId);
     } catch (err) {
       if (nextUrl) URL.revokeObjectURL(nextUrl);
       inFlight = false;
@@ -274,6 +285,8 @@ export async function openReader({read, file} = {}) {
 
     try {
       const encodedId = encodeURIComponent(mediaFileId).replaceAll('%3A', ':');
+      await pageSaves.get(encodedId);
+      if (!isActive(mySession)) return;
       const manifest = await apiJson(
         `/media/reader/items/${encodedId}/manifest`,
         {signal},
@@ -310,6 +323,7 @@ export async function openReader({read, file} = {}) {
     loadPage(target, session, bookAc.signal);
   }
 
+  firstBtn.onclick = () => stepPage(1 - currentPage);
   prevBtn.onclick = () => stepPage(-1);
   nextBtn.onclick = () => stepPage(1);
 

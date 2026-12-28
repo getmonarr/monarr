@@ -1447,6 +1447,13 @@ async function verifyTvPlayback({
   }
   const resumedCueSnap = await waitForShowingCueSnapshot(page, EXPECTED_VTT_CUE, 'auto');
   validateActiveCueAtMediaTime(resumedCueSnap, EXPECTED_VTT_CUE, { expectActive: 'auto' });
+  const restartInfo = safeWaitLibraryResponse('media_info', 'GET');
+  await playerDialog.getByRole('button', { name: 'Start over', exact: true }).click();
+  assert.equal((await restartInfo).status(), 200);
+  await page.waitForFunction(() => {
+    const v = document.querySelector('dialog[aria-label="Media player"] video');
+    return v && v.readyState >= 2 && v.currentTime < 4;
+  });
   await closeBtn.click();
   await playerDialog.waitFor({ state: 'hidden' });
   } catch (err) {

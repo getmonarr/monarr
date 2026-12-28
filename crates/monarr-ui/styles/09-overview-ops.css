@@ -659,8 +659,9 @@
 .torn::before { inset:-4px -4px auto auto; width:24%; aspect-ratio:1; border:solid var(--wrong-cut); border-width:3px 3px 0 0; }
 :root[data-incognito="true"] .frame img { visibility:hidden; }
 .resume-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,16rem),1fr)); gap:12px; }
+.resume-item { display:flex; flex-wrap:wrap; min-width:0; align-items:center; gap:4px; }
 .resume-title {
-  display:flex; gap:14px; align-items:center; min-width:0; text-align:left;
+  flex:1 1 10rem; display:flex; gap:14px; align-items:center; min-width:0; text-align:left;
   padding:16px; border-radius:var(--radius-md); background:var(--bg-surface);
   border:1px solid var(--border); color:var(--ink-1); overflow-wrap:anywhere;
 }

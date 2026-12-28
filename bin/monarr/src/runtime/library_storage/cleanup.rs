@@ -874,6 +874,40 @@ impl MonarrRuntime {
         Ok(report)
     }
 
+    fn cleanup_snapshot(&self) -> Value {
+        let mut job = self.library_cleanup.snapshot();
+        if job["stage"] != "waiting_playback" {
+            return job;
+        }
+        // Read the nonblocking observers only. Unknown is distinct from idle.
+        #[cfg(feature = "mediaserver")]
+        {
+            let (direct, stream) = self.mediaserver.retention_counts();
+            job["monarr_readers"] = json!(direct);
+            job["monarr_streams"] = json!(stream);
+        }
+        #[cfg(feature = "plex")]
+        if self.gate(ModuleId::Plex).is_ok() {
+            match self.plex.retention_viewers() {
+                Some((count, viewers)) => {
+                    job["plex_sessions"] = json!(count);
+                    job["plex_viewers"] = json!(viewers
+                        .into_iter()
+                        .map(|(user, paused)| json!({"user":user,"paused":paused}))
+                        .collect::<Vec<_>>());
+                }
+                None => job["plex_unavailable"] = json!(true),
+            }
+        } else if self
+            .config
+            .try_read()
+            .map_or(true, |c| c.effective_plex_config().enabled)
+        {
+            job["plex_unavailable"] = json!(true);
+        }
+        job
+    }
+
     async fn cleanup_report(&self, policy: &StoragePolicy) -> Result<Value> {
         let videos = self
             .video_inventory(Inventory::Full, policy.target_resolution)
@@ -912,7 +946,7 @@ impl MonarrRuntime {
                 "last_check":self.library_cleanup.last_check.lock().unwrap_or_else(PoisonError::into_inner).clone(),
                 "fleet_blocker":fleet_blocker,
                 "files":rows.iter().map(Row::describe).collect::<Vec<_>>(),
-                "torrents":torrents,"job":self.library_cleanup.snapshot()}),
+                "torrents":torrents,"job":self.cleanup_snapshot()}),
         )
     }
 
@@ -1047,14 +1081,14 @@ impl MonarrRuntime {
         match request {
             None => self.cleanup_report(&policy).await,
             Some(Request::Reconcile) => self.reconcile_interrupted_cleanup().await,
-            Some(Request::Status) => Ok(json!({"job":self.library_cleanup.snapshot()})),
+            Some(Request::Status) => Ok(json!({"job":self.cleanup_snapshot()})),
             Some(Request::Stop) => {
                 self.library_cleanup.request_stop(None);
-                Ok(json!({"job":self.library_cleanup.snapshot()}))
+                Ok(json!({"job":self.cleanup_snapshot()}))
             }
             Some(Request::Dismiss) => {
                 self.library_cleanup.dismiss()?;
-                Ok(json!({"job":self.library_cleanup.snapshot()}))
+                Ok(json!({"job":self.cleanup_snapshot()}))
             }
             Some(Request::Review { file_ids }) => {
                 let (plan, mut summary, releases) =

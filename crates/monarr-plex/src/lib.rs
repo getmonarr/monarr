@@ -408,24 +408,41 @@ impl PlexEngine {
     /// Retention needs positive idle evidence for each configured Plex reader.
     /// Routine maintenance retains its independent best-effort policy below.
     pub fn retention_stream_hold(&self) -> bool {
-        let Ok(cfg) = self.cfg.try_read() else {
-            return true;
-        };
+        self.with_current_readers(|sessions| !sessions.is_empty())
+            .unwrap_or(true)
+    }
+
+    /// Show only who is holding maintenance and whether they paused. Never
+    /// copy titles, addresses or stream identifiers into a cleanup response.
+    pub fn retention_viewers(&self) -> Option<(usize, Vec<(String, bool)>)> {
+        self.with_current_readers(|sessions| {
+            let viewers = sessions
+                .iter()
+                .take(3)
+                .map(|s| {
+                    (
+                        s.user.chars().take(64).collect(),
+                        s.state.eq_ignore_ascii_case("paused"),
+                    )
+                })
+                .collect();
+            (sessions.len(), viewers)
+        })
+    }
+
+    fn with_current_readers<T>(&self, read: impl FnOnce(&[PlexSessionSummary]) -> T) -> Option<T> {
+        let cfg = self.cfg.try_read().ok()?;
         if !cfg.enabled {
-            return false;
+            return Some(read(&[]));
         }
         let since = self.session_observer_since.load(AtomicOrdering::Acquire);
-        let Ok(live) = self.live.try_read() else {
-            return true;
-        };
+        let live = self.live.try_read().ok()?;
         let PlexHealth::Connected { machine_id, .. } = &live.health else {
-            return true;
+            return None;
         };
-        let Some(at) = live.last_sessions_at else {
-            return true;
-        };
+        let at = live.last_sessions_at?;
         let age = Utc::now().signed_duration_since(at);
-        since == 0
+        if since == 0
             || at.timestamp_micros() < since
             || age < chrono::Duration::zero()
             || age > chrono::Duration::seconds(sessions::PLEX_SESSIONS_STALE_SECS)
@@ -433,7 +450,10 @@ impl PlexEngine {
                 .machine_id
                 .as_ref()
                 .is_some_and(|expected| expected != machine_id)
-            || !live.active_sessions.is_empty()
+        {
+            return None;
+        }
+        Some(read(&live.active_sessions))
     }
 
     /// Trigger a Live TV DVR guide reload on the configured Plex server.
@@ -2231,6 +2251,10 @@ mod tests {
         }
         assert!(engine.should_defer_maintenance().is_some());
         assert!(engine.retention_stream_hold(), "active reader");
+        assert_eq!(
+            engine.retention_viewers(),
+            Some((1, vec![("alice".into(), false)]))
+        );
         engine.live.write().unwrap().active_sessions.clear();
         assert!(!engine.retention_stream_hold(), "fresh idle evidence");
 
@@ -2245,6 +2269,7 @@ mod tests {
         assert!(engine.should_defer_maintenance().is_none());
         engine.live.write().unwrap().active_sessions.clear();
         assert!(engine.retention_stream_hold(), "stale idle evidence");
+        assert!(engine.retention_viewers().is_none());
         engine.live.write().unwrap().last_sessions_at = Some(Utc::now());
         assert!(!engine.retention_stream_hold());
         drop(observer);
