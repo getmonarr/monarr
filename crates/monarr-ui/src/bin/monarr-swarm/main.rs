@@ -138,10 +138,10 @@ impl Panel {
 
     pub(crate) fn label(self) -> &'static str {
         match self {
-            Self::Standing => "Standing & Economy",
-            Self::Tree => "Cluster Tree",
-            Self::Bounties => "Bounties & Requests",
-            Self::Ingest => "Ingest Policy",
+            Self::Standing => "Status & repairs",
+            Self::Tree => "Members & invites",
+            Self::Bounties => "Requests & rewards",
+            Self::Ingest => "Sharing rules",
         }
     }
 }
@@ -421,6 +421,13 @@ pub(crate) fn badge(
 }
 
 #[cfg(target_arch = "wasm32")]
+pub(crate) fn disclosure(doc: &Document, label: &str) -> Result<Element, JsValue> {
+    let details = el(doc, "details", "swarm-details")?;
+    add(&details, &el_text(doc, "summary", "", label)?)?;
+    Ok(details)
+}
+
+#[cfg(target_arch = "wasm32")]
 pub(crate) fn labeled_input(
     doc: &Document,
     label: &str,
@@ -531,7 +538,8 @@ pub(crate) fn fmt_ttl(secs: i64) -> String {
 
 #[cfg(target_arch = "wasm32")]
 pub(crate) fn fmt_mbp(mbp: f64) -> String {
-    format!("{:.1} BP", mbp / 1000.0)
+    let points = format!("{:.3}", mbp / 1000.0);
+    format!("{} BP", points.trim_end_matches('0').trim_end_matches('.'))
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -809,7 +817,7 @@ fn render_confirm(st: &Rc<RefCell<SwarmState>>, intent: u64) {
                                 show_confirm_msg(
                                     &st_r,
                                     "banner info",
-                                    "Check File repairs in Standing & Economy for the result.",
+                                    "Check File repairs in Status & repairs for the result.",
                                 );
                             } else if c.endpoint == "/api/v1/swarm/invites" {
                                 let invite = get_val(&result, "invite");

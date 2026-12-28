@@ -42,7 +42,7 @@ pub(super) fn summary(
         }
         "/api/v1/swarm/bounties/fill" => ("Submit release",format!("Submit {hash} for request {}. Payment depends on acceptance.",get_str(preview,"request_id"))),
         "/api/v1/swarm/retract" => ("Withdraw release",format!("Withdraw your release {hash} from the shared catalog.")),
-        "/api/v1/swarm/flags" => ("Report release",format!("Report {hash} for “{}”. Reporting requires a bond of {}.", get_str(payload,"reason_code"),points(preview,"bond_mbp"))),
+        "/api/v1/swarm/flags" => ("Report release",format!("Report {hash} for “{}”. Reporting requires a bond of {}.", super::requests::report_reason(&get_str(payload,"reason_code")),points(preview,"bond_mbp"))),
         "/api/v1/swarm/ingest/policy" => {
             let policy=get_val(preview,"policy");
             let toggle=|key| match get_val(&policy,key).as_bool(){Some(true)=>"on",Some(false)=>"off",None=>"unavailable"};

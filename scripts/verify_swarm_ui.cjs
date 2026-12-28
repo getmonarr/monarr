@@ -297,7 +297,7 @@ function startServer(assets, state) {
         activation_proof_claimed: true,
         self_retract_count_90d: 0,
         cryo_active: false,
-        pending_voucher_nullifier: 'nullifier_demo_0123456789',
+        has_pending_voucher: !!state.voucherPending,
         obligations: [
           {
             info_hash_v1: 'a'.repeat(40),
@@ -324,7 +324,7 @@ function startServer(assets, state) {
         max_depth: 4,
         summary: { node_count: 5, frozen_count: 1, e_v: 1, b_v: 12, risk_ratio: 0.083 },
         edges: [
-          { member_id: 'node-alpha', parent_id: '', cluster_supernode_id: 'node-alpha', tree_depth: 0, standing: 'ok', adopted_at: '2026-12-01T00:00:00Z', bv_exclusion_until: '' },
+          { member_id: 'node-alpha', is_local: true, parent_id: '', cluster_supernode_id: 'node-alpha', tree_depth: 0, standing: 'ok', adopted_at: '2026-12-01T00:00:00Z', bv_exclusion_until: '' },
           { member_id: 'node-beta', parent_id: 'node-alpha', cluster_supernode_id: 'node-alpha', tree_depth: 1, standing: 'ok', adopted_at: '2026-12-02T00:00:00Z', bv_exclusion_until: '' },
           { member_id: 'node-gamma', parent_id: 'node-beta', cluster_supernode_id: 'node-alpha', tree_depth: 2, standing: 'caution', adopted_at: '2026-12-05T00:00:00Z', bv_exclusion_until: '' },
           { member_id: 'node-delta', parent_id: 'node-gamma', cluster_supernode_id: 'node-alpha', tree_depth: 3, standing: 'frozen', adopted_at: '2026-12-08T00:00:00Z', bv_exclusion_until: '2027-01-08T00:00:00Z' },
@@ -360,8 +360,16 @@ function startServer(assets, state) {
             bounty_multiplier: 2.5,
             effective_seeders_subnets: 1,
             fulfills_request_id: 'req-001',
+            local_release: true,
             quarantined_state: 'active',
             is_freeleech: true,
+          },
+          {
+            info_hash_v1: 'd'.repeat(40),
+            title: 'Another member’s release',
+            local_release: false,
+            fulfills_request_id: 'req-001',
+            quarantined_state: 'active',
           },
         ],
       });
@@ -578,26 +586,33 @@ async function main() {
     // Standing screenshot + honest P2P status + Voucher input clears + Reconcile dry-run preview
     const standingTxt = await page.locator('.swarm-shell').innerText();
     assert.ok(
-      standingTxt.includes('Local Staging Only (P2P Offline)'),
+      standingTxt.includes('Peers offline · New transfers wait here'),
       'standing panel must honestly display offline P2P transport status',
     );
     await setPrefs(page, 'dark', 'comfortable', false);
     await page.screenshot({ path: path.join(SHOT_DIR, 'swarm_desktop_dark_standing.png'), fullPage: true });
+    assert.equal(await page.getByRole('button', { name: 'Review voucher check' }).count(), 0);
+    await page.getByText('Redeem a voucher', { exact: true }).click();
     await page.locator('input[type="password"]').fill('svch1.test-voucher-value');
-    await page.getByRole('button', { name: 'Preview Voucher' }).click();
+    await page.getByRole('button', { name: 'Review voucher' }).click();
     await page.waitForSelector('.swarm-confirm');
     assert.ok(!(await page.locator('.swarm-confirm').textContent()).includes('svch1.test-voucher-value'), 'echoed voucher must not reach the confirmation');
     assert.equal(await page.locator('input[type="password"]').inputValue(), '', 'voucher input must clear after preview');
     await page.getByRole('button', { name: 'Cancel' }).click();
-    await page.getByRole('button', { name: 'Reconcile Pending Voucher' }).click();
+    state.voucherPending = true;
+    await page.locator('.swarm-shell').getByRole('button', { name: 'Refresh', exact: true }).click();
+    await page.getByText('Voucher awaiting confirmation').waitFor();
+    assert.equal(await page.locator('.swarm-shell input[type=password]').count(), 0);
+    await page.getByRole('button', { name: 'Review voucher check' }).click();
     await page.waitForSelector('.swarm-confirm');
     const recTxt = await page.locator('.swarm-confirm').innerText();
     assert.ok(recTxt.includes('Check pending voucher') && !recTxt.includes('confirm_token'), 'reconcile button must trigger 2-phase voucher reconcile preview');
     await page.getByRole('button', { name: 'Cancel' }).click();
 
-    // Cluster Tree panel (light theme screenshot) + 2-phase confirm
-    await page.getByRole('tab', { name: 'Cluster Tree' }).click();
+    // Members & invites panel (light theme screenshot) + 2-phase confirm
+    await page.getByRole('tab', { name: 'Members & invites' }).click();
     await page.waitForSelector('.swarm-depth-4');
+    assert.equal(await page.getByRole('button', { name: 'Review new sponsor' }).count(), 1);
     await setPrefs(page, 'light', 'comfortable', false);
     await page.screenshot({ path: path.join(SHOT_DIR, 'swarm_desktop_light_tree.png'), fullPage: true });
     const freeze = page.getByRole('button', { name: 'Review invite freeze' }).first();
@@ -615,17 +630,22 @@ async function main() {
     assert.equal(appliedFreeze.body.member_id, 'node-alpha');
     assert.deepEqual(appliedFreeze.body.order, order);
 
-    // Bounties & Requests panel
+    // Requests & rewards panel
     await setPrefs(page, 'dark', 'comfortable', false);
-    await page.getByRole('tab', { name: 'Bounties & Requests' }).click();
+    await page.getByRole('tab', { name: 'Requests & rewards' }).click();
     await page.waitForSelector('.swarm-fenced');
     const fencedTxt = await page.locator('.swarm-fenced').first().innerText();
     assert.ok(fencedTxt.includes('<<<UNTRUSTED_DATA>>>'), 'peer notes must remain fenced');
     await page.screenshot({ path: path.join(SHOT_DIR, 'swarm_desktop_dark_bounties.png'), fullPage: true });
 
-    // Ingest Policy panel + dry-run batch preview
-    await page.getByRole('tab', { name: 'Ingest Policy' }).click();
-    await page.waitForSelector('text=4-Wall BTN/PTP Isolation Lock Active');
+    assert.equal(await page.getByRole('button', { name: 'Review submission' }).count(), 1);
+    assert.equal(await page.getByRole('button', { name: 'Review withdrawal' }).count(), 0);
+    await page.getByText('Request a title with points', { exact: true }).click();
+    assert.equal(await page.getByRole('combobox', { name: 'Media type' }).locator('option').count(), 5);
+    // Sharing rules panel + dry-run batch preview
+    await page.getByRole('tab', { name: 'Sharing rules' }).click();
+    await page.getByText('How private sources stay separate', { exact: true }).click();
+    await page.getByText('Exclusive Source Gate', { exact: true }).waitFor();
     await page.getByRole('button', { name: 'Check imported files' }).click();
     await page.getByText('2 checked · 1 would publish · 0 would cross-seed · 1 excluded').waitFor();
     await page.getByText('File decisions and reasons').click();
@@ -647,7 +667,8 @@ async function main() {
     await setPrefs(page, 'dark', 'comfortable', false);
 
     // Viewport x Theme x Density matrix (1440x900, 390x844, 375x812 x dark/light x comfortable/compact)
-    await page.getByRole('tab', { name: 'Standing & Economy' }).click();
+    state.voucherPending = false;
+    await page.getByRole('tab', { name: 'Status & repairs' }).click();
     await page.waitForSelector('.swarm-clock');
     for (const vp of [
       { width: 1440, height: 900 },

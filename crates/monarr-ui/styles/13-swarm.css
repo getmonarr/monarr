@@ -1,5 +1,11 @@
 .swarm-shell { gap: 1rem; }
 .swarm-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .75rem; }
+.swarm-details > summary { line-height: 1.4; padding: .65rem 0; cursor: pointer; color: var(--accent); }
+.swarm-details[open] > :not(summary) { margin-block: .5rem; }
+.swarm-shell .swarm-field :is(input,select,textarea) { min-width: 0; width: 100%; }
+@media (max-width: 640px) {
+  .swarm-shell :is(summary,select) { min-height: 44px; }
+}
 .swarm-tabs { display: flex; flex-wrap: wrap; gap: .5rem; }
 .swarm-tab { min-height: 36px; }
 .swarm-clocks { display: grid; grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr)); gap: .75rem; align-items: stretch; }

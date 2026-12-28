@@ -32,25 +32,7 @@ fn render(st: &Rc<RefCell<SwarmState>>, data: &JsValue) -> Result<(), JsValue> {
     let body = st.borrow().body.clone();
     body.set_text_content(Some(""));
 
-    let head = el(&doc, "div", "flex wrap ai-c")?;
-    add(
-        &head,
-        &badge(&doc, "is-ok", "🔒", "4-Wall BTN/PTP Isolation Lock Active")?,
-    )?;
     let paused = get_str(data, "circuit_breaker_paused_reason");
-    if paused.is_empty() {
-        add(
-            &head,
-            &badge(&doc, "is-ok", "✓", "Circuit Breaker Healthy")?,
-        )?;
-    } else {
-        add(
-            &head,
-            &badge(&doc, "is-danger", "✕", "Circuit Breaker Paused")?,
-        )?;
-    }
-    add(&body, &head)?;
-
     if !paused.is_empty() {
         let banner = el(&doc, "div", "banner danger")?;
         banner.set_attribute("role", "alert")?;
@@ -60,7 +42,7 @@ fn render(st: &Rc<RefCell<SwarmState>>, data: &JsValue) -> Result<(), JsValue> {
                 &doc,
                 "span",
                 "sensitive-text",
-                &format!("Auto-ingest paused: {paused}"),
+                &format!("Automatic sharing paused · {paused}"),
             )?,
         )?;
         add(&body, &banner)?;
@@ -68,23 +50,38 @@ fn render(st: &Rc<RefCell<SwarmState>>, data: &JsValue) -> Result<(), JsValue> {
 
     let recent = get_num(data, "recent_auto_publishes_1h") as i64;
     let max_hr = get_num(data, "max_auto_publishes_per_hour") as i64;
-    let hard_max = get_num(data, "hard_max_auto_publishes_per_hour") as i64;
     let auto_pub = get_bool(data, "auto_publish_enabled");
     let auto_cs = get_bool(data, "auto_cross_seed_enabled");
 
     let clocks = el(&doc, "div", "swarm-clocks")?;
     for (title, val, hint) in [
         (
-            "Auto-Publish",
-            if auto_pub { "Enabled" } else { "Off (default)" },
-            "Signed BEP-52 hybrid releases",
+            "Publish imported files",
+            if !auto_pub {
+                "Off"
+            } else if paused.is_empty() {
+                "On"
+            } else {
+                "Paused"
+            },
+            "Create a new release for eligible files",
         ),
         (
-            "Auto Cross-Seed",
-            if auto_cs { "Enabled" } else { "Off (default)" },
-            "O(1) pieces_root dedup",
+            "Share matching files",
+            if !auto_cs {
+                "Off"
+            } else if paused.is_empty() {
+                "On"
+            } else {
+                "Paused"
+            },
+            "Help share an existing release when its files match",
         ),
-        ("Hourly Publish Rate", "see cap", "Rolling 1h counter"),
+        (
+            "New releases this hour",
+            "see cap",
+            "Published during the last 60 minutes",
+        ),
     ] {
         let c = el(&doc, "div", "swarm-clock")?;
         add(&c, &el_text(&doc, "span", "field-hint", title)?)?;
@@ -95,7 +92,7 @@ fn render(st: &Rc<RefCell<SwarmState>>, data: &JsValue) -> Result<(), JsValue> {
                     &doc,
                     "strong",
                     "swarm-kpi",
-                    &format!("{recent} / {max_hr} (hard {hard_max})"),
+                    &format!("{recent} of {max_hr}"),
                 )?,
             )?;
         } else {
@@ -109,11 +106,9 @@ fn render(st: &Rc<RefCell<SwarmState>>, data: &JsValue) -> Result<(), JsValue> {
     // Immutable walls list
     let walls = get_arr(data, "walls");
     if walls.length() > 0 {
-        let wc = el(&doc, "div", "card stack")?;
-        add(
-            &wc,
-            &el_text(&doc, "h3", "card-title", "Immutable Isolation Walls")?,
-        )?;
+        let wc = crate::disclosure(&doc, "How private sources stay separate")?;
+        add(&wc, &el_text(&doc,"p","field-hint",
+            "Sharing rules cannot override these restrictions. Check imported files below to see why a particular file is excluded.")?)?;
         let row = el(&doc, "div", "flex wrap")?;
         for w in walls.iter() {
             let txt = w.as_string().unwrap_or_else(|| get_str(&w, "label"));
@@ -132,7 +127,7 @@ fn render(st: &Rc<RefCell<SwarmState>>, data: &JsValue) -> Result<(), JsValue> {
         &el_text(&doc, "h3", "card-title", "Automatic sharing rules")?,
     )?;
     let form = el(&doc, "div", "swarm-form-grid")?;
-    let (cw, ci) = labeled_input(&doc, "Max auto-publishes/hr (1–10)", "10", "number")?;
+    let (cw, ci) = labeled_input(&doc, "New releases per hour (1–10)", "10", "number")?;
     ci.set_value(&max_hr.max(0).to_string());
     let (hw, hi) = labeled_input(
         &doc,
@@ -149,13 +144,19 @@ fn render(st: &Rc<RefCell<SwarmState>>, data: &JsValue) -> Result<(), JsValue> {
     api.set_type("checkbox");
     api.set_checked(auto_pub);
     add(&apw, &api)?;
-    add(&apw, &el_text(&doc, "span", "", "Auto-publish enabled")?)?;
+    add(
+        &apw,
+        &el_text(&doc, "span", "", "Publish eligible imports automatically")?,
+    )?;
     let acw = el(&doc, "label", "swarm-check")?;
     let aci: web_sys::HtmlInputElement = doc.create_element("input")?.unchecked_into();
     aci.set_type("checkbox");
     aci.set_checked(auto_cs);
     add(&acw, &aci)?;
-    add(&acw, &el_text(&doc, "span", "", "Auto cross-seed enabled")?)?;
+    add(
+        &acw,
+        &el_text(&doc, "span", "", "Share files that match existing releases")?,
+    )?;
     add(&form, &cw)?;
     add(&form, &hw)?;
     add(&form, &apw)?;
@@ -163,7 +164,7 @@ fn render(st: &Rc<RefCell<SwarmState>>, data: &JsValue) -> Result<(), JsValue> {
     let st_save = Rc::clone(st);
     add(
         &form,
-        &btn_click(&doc, "btn sm primary", "Preview Policy Update", move || {
+        &btn_click(&doc, "btn sm primary", "Review sharing rules", move || {
             let Some(cap) = ci
                 .value()
                 .trim()

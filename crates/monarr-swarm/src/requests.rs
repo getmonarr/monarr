@@ -773,6 +773,24 @@ pub struct SwarmRequestService {
     swarm_db: SwarmDb,
 }
 
+pub(crate) fn validate_request_fields(title: &str, kind: &str) -> Result<()> {
+    if title.trim().is_empty() || title.len() > 512 {
+        return Err(MonarrError::Policy(
+            "request title must be 1..=512 characters".into(),
+        ));
+    }
+    if !matches!(
+        kind.to_ascii_lowercase().as_str(),
+        "movie" | "tv" | "music" | "book" | "other"
+    ) {
+        return Err(MonarrError::Policy(format!(
+            "unsupported media_kind '{}'",
+            kind
+        )));
+    }
+    Ok(())
+}
+
 impl SwarmRequestService {
     pub fn new(swarm_db: SwarmDb) -> Self {
         Self { swarm_db }
@@ -837,20 +855,7 @@ impl SwarmRequestService {
         validate_id(&input.request_id, "request_id")?;
         validate_id(&input.requester_id, "requester_id")?;
         validate_id(&input.requester_subtree, "requester_subtree")?;
-        if input.title.trim().is_empty() || input.title.len() > 512 {
-            return Err(MonarrError::Policy(
-                "request title must be 1..=512 characters".into(),
-            ));
-        }
-        if !matches!(
-            input.media_kind.to_ascii_lowercase().as_str(),
-            "movie" | "tv" | "music" | "book" | "other"
-        ) {
-            return Err(MonarrError::Policy(format!(
-                "unsupported media_kind '{}'",
-                input.media_kind
-            )));
-        }
+        validate_request_fields(&input.title, &input.media_kind)?;
         let fenced_notes = input
             .peer_notes
             .as_deref()

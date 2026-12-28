@@ -79,38 +79,55 @@ fn render(
         .or_else(|| get_val(data, "peer_transport_available").as_bool())
         .unwrap_or(false);
     if p2p_online {
-        add(&head, &badge(&doc, "is-ok", "●", "Live P2P Active")?)?;
+        add(
+            &head,
+            &badge(&doc, "is-ok", "●", "Peer connections available")?,
+        )?;
     } else {
         add(
             &head,
-            &badge(&doc, "is-warn", "▲", "Local Staging Only (P2P Offline)")?,
+            &badge(
+                &doc,
+                "is-warn",
+                "▲",
+                "Peers offline · New transfers wait here",
+            )?,
         )?;
     }
     if get_bool(data, "cryo_active") {
-        add(&head, &badge(&doc, "is-info", "❄", "Cryo-Freeze Active")?)?;
+        add(
+            &head,
+            &badge(
+                &doc,
+                "is-info",
+                "❄",
+                "Downloads and automatic sharing paused",
+            )?,
+        )?;
     }
     if get_bool(data, "activation_proof_claimed") {
-        add(&head, &badge(&doc, "is-ok", "●", "Activation Verified")?)?;
+        add(&head, &badge(&doc, "is-ok", "●", "Activation verified")?)?;
     }
     add(&body, &head)?;
 
     let clocks = el(&doc, "div", "swarm-clocks")?;
+    let primary = el(&doc, "div", "swarm-clocks")?;
     add(
-        &clocks,
+        &primary,
         &clock_card(
             &doc,
-            "Lease TTL",
+            "Membership time left",
             &metric(data, "lease_ttl_secs", |n| fmt_ttl(n as i64)),
-            "Active capability window",
+            "How long this device can participate",
         )?,
     )?;
     add(
         &clocks,
         &clock_card(
             &doc,
-            "PSK TTL",
+            "Connection key time left",
             &metric(data, "psk_ttl_secs", |n| fmt_ttl(n as i64)),
-            "Epoch key rotation margin",
+            "Time until peers need a new key",
         )?,
     )?;
     let sync_val = metric(data, "catalog_sync_age_secs", |n| {
@@ -123,15 +140,20 @@ fn render(
     });
     add(
         &clocks,
-        &clock_card(&doc, "Catalog Sync Age", &sync_val, "Merkle head freshness")?,
+        &clock_card(
+            &doc,
+            "Last catalog update",
+            &sync_val,
+            "Time since the shared list was refreshed",
+        )?,
     )?;
     add(
         &clocks,
         &clock_card(
             &doc,
-            "PoS Wake Margin",
+            "Last sharing check",
             &metric(data, "pos_wake_margin_ms", |n| format!("{n} ms")),
-            "Proof-of-Seeding headroom",
+            "Time left before the response deadline",
         )?,
     )?;
     let bucket = ignition
@@ -142,17 +164,17 @@ fn render(
         .and_then(|v| get_val(v, "strikes_paused").as_bool())
         .map(|paused| {
             if paused {
-                "Strikes paused until ignition"
+                "Penalties are currently paused"
             } else {
-                "Accountability active"
+                "Penalties are active"
             }
         })
-        .unwrap_or("Coarse ignition bucket");
+        .unwrap_or("Estimated range");
     add(
         &clocks,
         &clock_card(
             &doc,
-            "Ignition Bucket",
+            "Activated members",
             if bucket.is_empty() {
                 "Unavailable"
             } else {
@@ -162,33 +184,43 @@ fn render(
         )?,
     )?;
     add(
-        &clocks,
+        &primary,
         &clock_card(
             &doc,
-            "Balance / Debt",
+            "Available points",
             &fmt_mbp(get_num(data, "balance_mbp")),
             &format!(
-                "Debt: {} · Retracts/90d: {}",
+                "Owed {} · {} withdrawals in 90 days",
                 fmt_mbp(get_num(data, "unpaid_clawback_debt_mbp")),
                 get_num(data, "self_retract_count_90d") as i64
             ),
         )?,
     )?;
-    add(&body, &clocks)?;
+    add(&body, &primary)?;
+    let diagnostics = crate::disclosure(&doc, "Connection details and activity checks")?;
+    add(&diagnostics, &clocks)?;
+    add(&body, &diagnostics)?;
 
     // Obligations table
     let obs = get_arr(data, "obligations");
     let ob_card = el(&doc, "div", "card stack")?;
     add(
         &ob_card,
-        &el_text(&doc, "h3", "card-title", "Seeding Obligations")?,
+        &el_text(&doc, "h3", "card-title", "Files you agreed to share")?,
     )?;
     if obs.length() == 0 {
         add(
             &ob_card,
-            &el_text(&doc, "p", "field-hint", "No active seeding obligations.")?,
+            &el_text(
+                &doc,
+                "p",
+                "field-hint",
+                "No files need to stay available right now.",
+            )?,
         )?;
     } else {
+        add(&ob_card, &el_text(&doc, "p", "field-hint",
+            "Keep unfinished files available until the required sharing time is verified. Deadlines are shown in UTC.")?)?;
         let wrap = el(&doc, "div", "swarm-table-wrap")?;
         let table = el(&doc, "table", "swarm-table")?;
         let thead = el(&doc, "thead", "")?;
@@ -196,9 +228,9 @@ fn render(
         for h in [
             "Release",
             "Status",
-            "Verified",
+            "Time shared / required",
             "Deadline",
-            "PoS Wake / Burst",
+            "Last check",
         ] {
             add(&hr, &el_text(&doc, "th", "", h)?)?;
         }
@@ -211,28 +243,38 @@ fn render(
             let t_cell = el_text(&doc, "td", "sensitive-text", &title)?;
             add(&tr, &t_cell)?;
             let status = get_str(&item, "status");
-            let (bt, bs) = if status == "cleared" || status == "waived_tombstone" {
-                ("is-ok", "✓")
-            } else {
-                ("is-warn", "▲")
+            let (bt, bs, label) = match status.as_str() {
+                "cleared" => ("is-ok", "✓", "Complete"),
+                "waived_tombstone" => ("is-ok", "✓", "No longer required"),
+                "seeding" | "active" => ("is-info", "●", "Keep available"),
+                _ => ("is-warn", "▲", status.as_str()),
             };
             let s_td = el(&doc, "td", "")?;
-            add(&s_td, &badge(&doc, bt, bs, &status)?)?;
+            add(&s_td, &badge(&doc, bt, bs, label)?)?;
             add(&tr, &s_td)?;
-            let ver = get_num(&item, "verified_seed_secs") as i64;
-            let req = get_num(&item, "required_seed_secs") as i64;
+            let duration = |n: f64| {
+                if n <= 0.0 {
+                    "0 min".into()
+                } else {
+                    fmt_ttl(n as i64)
+                }
+            };
+            let ver = metric(&item, "verified_seed_secs", duration);
+            let req = metric(&item, "required_seed_secs", duration);
+            add(
+                &tr,
+                &el_text(&doc, "td", "mono", &format!("{ver} / {req}"))?,
+            )?;
             add(
                 &tr,
                 &el_text(
                     &doc,
                     "td",
                     "mono",
-                    &format!("{} / {}", fmt_ttl(ver), fmt_ttl(req)),
+                    &get_str(&item, "window_deadline_at")
+                        .trim_end_matches('Z')
+                        .replace('T', " "),
                 )?,
-            )?;
-            add(
-                &tr,
-                &el_text(&doc, "td", "mono", &get_str(&item, "window_deadline_at"))?,
             )?;
             add(
                 &tr,
@@ -241,7 +283,7 @@ fn render(
                     "td",
                     "mono",
                     &format!(
-                        "{} / {}",
+                        "Response {} · Transfer {}",
                         metric(&item, "last_pos_wake_ms", |n| format!("{n} ms")),
                         metric(&item, "last_pos_burst_ms", |n| format!("{n} ms"))
                     ),
@@ -261,7 +303,7 @@ fn render(
     let cryo_card = el(&doc, "div", "card stack")?;
     add(
         &cryo_card,
-        &el_text(&doc, "h3", "card-title", "Cryo-Freeze")?,
+        &el_text(&doc, "h3", "card-title", "Pause new activity")?,
     )?;
     add(
         &cryo_card,
@@ -274,9 +316,9 @@ fn render(
     )?;
     let enable = !get_bool(data, "cryo_active");
     let label = if enable {
-        "Preview Cryo-Freeze"
+        "Review pause"
     } else {
-        "Preview lifting hold"
+        "Review lifting the pause"
     };
     let st_cryo = Rc::clone(st);
     add(
@@ -290,70 +332,47 @@ fn render(
     add(&actions, &cryo_card)?;
 
     let v_card = el(&doc, "div", "card stack")?;
-    add(
-        &v_card,
-        &el_text(&doc, "h3", "card-title", "Redeem Voucher")?,
-    )?;
-    add(
-        &v_card,
-        &el_text(
-            &doc,
-            "p",
-            "field-hint",
-            "Input is masked and cleared immediately after dry-run preview submission.",
-        )?,
-    )?;
-    let (vw, vi) = labeled_input(&doc, "Voucher token", "svch1.…", "password")?;
-    add(&v_card, &vw)?;
-    let st_v = Rc::clone(st);
-    add(
-        &v_card,
-        &btn_click(&doc, "btn sm", "Preview Voucher", move || {
-            let tok = vi.value();
-            vi.set_value("");
-            let trimmed = tok.trim();
-            if trimmed.is_empty() {
-                set_status(&st_v, "Enter a voucher token first");
-                return;
-            }
-            let p = js_sys::Object::new();
-            obj_set(&p, "voucher", JsValue::from_str(trimmed));
-            request_two_phase(Rc::clone(&st_v), "/api/v1/swarm/vouchers/redeem", p);
-        })?,
-    )?;
-    let pending_nullifier = {
-        let s = get_str(data, "pending_voucher_nullifier");
-        if s.is_empty() {
-            status
-                .map(|v| get_str(v, "pending_voucher_nullifier"))
-                .unwrap_or_default()
-        } else {
-            s
-        }
-    };
-    if !pending_nullifier.is_empty() {
+    let pending = get_bool(data, "has_pending_voucher")
+        || status.is_some_and(|s| get_bool(s, "has_pending_voucher"));
+    if pending {
         add(
             &v_card,
-            &badge(&doc, "is-warn", "▲", "Pending voucher reconciliation")?,
+            &el_text(&doc, "h3", "card-title", "Voucher awaiting confirmation")?,
         )?;
-        let masked_hint = if pending_nullifier.len() > 12 {
-            format!("Pending ref: {}…", &pending_nullifier[..12])
-        } else {
-            format!("Pending ref: {pending_nullifier}")
-        };
+        add(&v_card, &el_text(&doc, "p", "field-hint",
+            "Check the previous redemption with the billing service before entering another voucher.")?)?;
+        let st_rec = Rc::clone(st);
         add(
             &v_card,
-            &el_text(&doc, "p", "field-hint sensitive-text", &masked_hint)?,
+            &btn_click(&doc, "btn sm", "Review voucher check", move || {
+                let p = js_sys::Object::new();
+                request_two_phase(Rc::clone(&st_rec), "/api/v1/swarm/vouchers/reconcile", p);
+            })?,
         )?;
+    } else {
+        let voucher = crate::disclosure(&doc, "Redeem a voucher")?;
+        add(&voucher, &el_text(&doc, "p", "field-hint",
+            "Paste your code to review it. The field clears when you request a preview. Confirm separately to redeem.")?)?;
+        let (vw, vi) = labeled_input(&doc, "Voucher token", "svch1.…", "password")?;
+        add(&voucher, &vw)?;
+        let st_v = Rc::clone(st);
+        add(
+            &voucher,
+            &btn_click(&doc, "btn sm", "Review voucher", move || {
+                let tok = vi.value();
+                vi.set_value("");
+                let trimmed = tok.trim();
+                if trimmed.is_empty() {
+                    set_status(&st_v, "Enter a voucher token first");
+                    return;
+                }
+                let p = js_sys::Object::new();
+                obj_set(&p, "voucher", JsValue::from_str(trimmed));
+                request_two_phase(Rc::clone(&st_v), "/api/v1/swarm/vouchers/redeem", p);
+            })?,
+        )?;
+        add(&v_card, &voucher)?;
     }
-    let st_rec = Rc::clone(st);
-    add(
-        &v_card,
-        &btn_click(&doc, "btn sm", "Reconcile Pending Voucher", move || {
-            let p = js_sys::Object::new();
-            request_two_phase(Rc::clone(&st_rec), "/api/v1/swarm/vouchers/reconcile", p);
-        })?,
-    )?;
     add(&actions, &v_card)?;
     add(&body, &actions)?;
 

@@ -33,64 +33,39 @@ fn render(st: &Rc<RefCell<SwarmState>>, data: &JsValue) -> Result<(), JsValue> {
     body.set_text_content(Some(""));
 
     let summary = get_val(data, "summary");
-    let clocks = el(&doc, "div", "swarm-clocks")?;
-    for (k, v, hint) in [
-        (
-            "Topology Depth",
-            metric(data, "max_depth", |v| format!("0–{v}")),
-            "Zero-content trust tree",
-        ),
-        (
-            "Nodes / Frozen",
-            format!(
-                "{} / {}",
-                metric(&summary, "node_count", |v| v.to_string()),
-                metric(&summary, "frozen_count", |v| v.to_string())
-            ),
-            "Total active & frozen",
-        ),
-        (
-            "E_v / B_v",
-            format!(
-                "{} / {}",
-                metric(&summary, "e_v", |v| v.to_string()),
-                metric(&summary, "b_v", |v| v.to_string())
-            ),
-            "Effective strikes / base weight",
-        ),
-        (
-            "Risk Ratio",
+    let summary_line = format!(
+        "Members shown {} · Invitations frozen for {}",
+        metric(&summary, "node_count", |v| v.to_string()),
+        metric(&summary, "frozen_count", |v| v.to_string())
+    );
+    add(&body, &el_text(&doc, "p", "field-hint", &summary_line)?)?;
+    if get_val(&summary, "risk_ratio").as_f64().is_some() {
+        let details = crate::disclosure(&doc, "Branch risk details")?;
+        let evidence = format!(
+            "Risk score {} · Effective strikes {} · Base weight {}",
             metric(&summary, "risk_ratio", |v| format!("{v:.3}")),
-            "Subtree risk score",
-        ),
-    ] {
-        let c = el(&doc, "div", "swarm-clock")?;
-        add(&c, &el_text(&doc, "span", "field-hint", k)?)?;
-        add(&c, &el_text(&doc, "strong", "swarm-kpi", &v)?)?;
-        add(&c, &el_text(&doc, "span", "field-hint", hint)?)?;
-        add(&clocks, &c)?;
+            metric(&summary, "e_v", |v| v.to_string()),
+            metric(&summary, "b_v", |v| v.to_string())
+        );
+        add(&details, &el_text(&doc, "p", "field-hint", &evidence)?)?;
+        add(&body, &details)?;
     }
-    add(&body, &clocks)?;
-
     let edges = get_arr(data, "edges");
     let list_card = el(&doc, "div", "card stack")?;
     add(
         &list_card,
-        &el_text(
-            &doc,
-            "h3",
-            "card-title",
-            "Recursive Cluster Tree (Zero-Content)",
-        )?,
+        &el_text(&doc, "h3", "card-title", "Who invited whom")?,
     )?;
     if edges.length() == 0 {
         add(
             &list_card,
-            &el_text(&doc, "p", "field-hint", "No cluster edges recorded yet.")?,
+            &el_text(&doc, "p", "field-hint", "No invitation links yet.")?,
         )?;
     } else {
-        add(&list_card, &el_text(&doc, "p", "field-hint",
-            "Paste a signed order or adoption certificate, then choose its member. Freezing stops new invites only. Adoption requires a new lease for this node.")?)?;
+        let paperwork =
+            crate::disclosure(&doc, "Use a signed invitation order or sponsor certificate")?;
+        add(&paperwork, &el_text(&doc, "p", "field-hint",
+            "Paste the signed document, then select the matching member. A freeze blocks new invitations only. Changing this device’s sponsor requires a new membership lease.")?)?;
         let (wrap, signed) = labeled_textarea(
             &doc,
             "Signed order or certificate (JSON)",
@@ -98,7 +73,8 @@ fn render(st: &Rc<RefCell<SwarmState>>, data: &JsValue) -> Result<(), JsValue> {
         )?;
         signed.set_class_name("input-sm sensitive-text mono");
         signed.set_attribute("spellcheck", "false")?;
-        add(&list_card, &wrap)?;
+        add(&paperwork, &wrap)?;
+        add(&list_card, &paperwork)?;
         for edge in edges.iter() {
             let depth = (get_num(&edge, "tree_depth") as i64).clamp(0, 4);
             let row = el(&doc, "div", &format!("swarm-tree-row swarm-depth-{depth}"))?;
@@ -135,19 +111,19 @@ fn render(st: &Rc<RefCell<SwarmState>>, data: &JsValue) -> Result<(), JsValue> {
             }
             add(
                 &top,
-                &el_text(&doc, "span", "field-hint", &format!("depth {depth}"))?,
+                &el_text(&doc, "span", "field-hint", &format!("Level {depth}"))?,
             )?;
             add(&left, &top)?;
             let meta = if parent.is_empty() {
-                "root node".to_string()
+                "First member".to_string()
             } else {
-                format!("parent: {parent}")
+                format!("Invited by {parent}")
             };
             let bv_excl = get_str(&edge, "bv_exclusion_until");
             let meta_full = if bv_excl.is_empty() {
                 meta
             } else {
-                format!("{meta} · B_v excl until {bv_excl}")
+                format!("{meta} · Excluded from the branch weight until {bv_excl}")
             };
             add(
                 &left,
@@ -162,8 +138,12 @@ fn render(st: &Rc<RefCell<SwarmState>>, data: &JsValue) -> Result<(), JsValue> {
                     "order",
                     "/api/v1/swarm/subtree-freeze",
                 ),
-                ("Adopt", "certificate", "/api/v1/swarm/adopt"),
+                ("Review new sponsor", "certificate", "/api/v1/swarm/adopt"),
             ] {
+                if field == "certificate" && !get_bool(&edge, "is_local") {
+                    continue;
+                }
+                let paperwork = paperwork.clone();
                 let target = member.clone();
                 let state = Rc::clone(st);
                 let input = signed.clone();
@@ -182,6 +162,8 @@ fn render(st: &Rc<RefCell<SwarmState>>, data: &JsValue) -> Result<(), JsValue> {
                                 }
                             })
                         else {
+                            let _ = paperwork.set_attribute("open", "");
+                            let _ = input.focus();
                             set_status(&state, "Paste signed JSON matching this member");
                             return;
                         };
@@ -203,7 +185,7 @@ fn render(st: &Rc<RefCell<SwarmState>>, data: &JsValue) -> Result<(), JsValue> {
     let inv_card = el(&doc, "div", "card stack")?;
     add(
         &inv_card,
-        &el_text(&doc, "h3", "card-title", "Issue Invite")?,
+        &el_text(&doc, "h3", "card-title", "Invite a member")?,
     )?;
     let grid = el(&doc, "div", "swarm-form-grid")?;
     add(&grid, &el_text(&doc, "p", "field-hint",
@@ -211,7 +193,7 @@ fn render(st: &Rc<RefCell<SwarmState>>, data: &JsValue) -> Result<(), JsValue> {
     let st_inv = Rc::clone(st);
     add(
         &grid,
-        &btn_click(&doc, "btn sm primary", "Preview Invite", move || {
+        &btn_click(&doc, "btn sm primary", "Review invitation", move || {
             let p = js_sys::Object::new();
             obj_set(&p, "max_uses", JsValue::from_f64(1.0));
             request_two_phase(Rc::clone(&st_inv), "/api/v1/swarm/invites", p);

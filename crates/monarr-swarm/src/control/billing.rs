@@ -493,7 +493,6 @@ impl SwarmModule {
             return Ok(json!({
                 "dry_run": true,
                 "has_pending_voucher": true,
-                "pending_voucher_nullifier": pending,
             }));
         }
         let auth = require_mbx_token(key)?;
