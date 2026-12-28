@@ -15,9 +15,9 @@
 #      (both `<data>/.vault.key` and any mounted `MONARR_VAULT_KEY_FILE`), and validates temporary
 #      disposable copies via read-only `monarr db check` and `monarr db check --telemetry` while
 #      proving the backup digests remain byte-identical.
-#   6. Verifies `compiled_modules == 26`, `git_sha == <version>`, served UI asset SHA-256 parity,
+#   6. Verifies the expected module IDs and health for each release, `git_sha == <version>`, served UI asset SHA-256 parity,
 #      live `monarr.db.cli.sock`, and `! -e monarr.db-shm` before enabling `unless-stopped`.
-#   7. `trap rollback EXIT` atomically restores `monarr.db` + `telemetry.db` + `.vault.key` together
+#   7. `trap rollback EXIT` restores `monarr.db` + `telemetry.db` + `.vault.key` together
 #      alongside the previous container if candidate startup or post-cutover verification fails.
 set -euo pipefail
 umask 077
@@ -32,6 +32,10 @@ MONARR_URL="${MONARR_URL:-http://127.0.0.1:8787}"
 PLEX_CONTAINER="${PLEX_CONTAINER:-plex}"
 SKIP_PLEX=0
 EXPECTED_MODULES="${MONARR_EXPECTED_MODULES:-26}"
+MODULE_PLAN=""
+MODULE_GATE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/module_gate.py"
+RESTORE_SET="$(cat "$(dirname "$MODULE_GATE")/restore_set.py")"
+MODULE_CHECKS="$(sed '/^# Local validation only/,$d' "$MODULE_GATE")"
 
 usage() {
   cat <<'EOF'
@@ -49,7 +53,8 @@ Options:
   --monarr-url <url>         Local Monarr base URL on the Docker host (default: http://127.0.0.1:8787)
   --plex-container <name>    Plex container name for dynamic FD drain check (default: plex)
   --skip-plex                Skip Plex FD check (only on hosts without Plex)
-  --expected-modules <int>   Expected compiled_modules & running_modules count (default: 26)
+  --module-plan <file>       Reviewed previous and candidate versions and module profiles
+  --expected-modules <int>   Legacy compiled and running count (default 26, lean builds only below 26)
   -h, --help                 Show this help text
 
 Environment:
@@ -95,6 +100,10 @@ while [ "$#" -gt 0 ]; do
       SKIP_PLEX=1
       shift
       ;;
+    --module-plan)
+      MODULE_PLAN="$2"
+      shift 2
+      ;;
     --expected-modules)
       EXPECTED_MODULES="$2"
       shift 2
@@ -112,18 +121,11 @@ while [ "$#" -gt 0 ]; do
 done
 
 ASSETS_JSON="{}"
+MANIFEST=""
 if [ -n "$BUNDLE_DIR" ]; then
   MANIFEST="${BUNDLE_DIR}/manifest.json"
   if [ ! -f "$MANIFEST" ]; then
     echo "ERROR: missing ${MANIFEST}" >&2
-    exit 1
-  fi
-  # The current health check applies one expected count to both releases.
-  # Reject a known mismatch locally, before any remote drain or stop.
-  CANDIDATE_MODULES="$(python3 -c 'import json,sys; n=json.load(open(sys.argv[1])).get("expected_compiled_modules"); print("" if n is None else n)' "$MANIFEST")"
-  if [ -n "$CANDIDATE_MODULES" ] && [ "$CANDIDATE_MODULES" != "$EXPECTED_MODULES" ]; then
-    echo "ERROR: bundle has $CANDIDATE_MODULES compiled modules. Activation expects $EXPECTED_MODULES compiled and running on both releases." >&2
-    echo "No changes made. Check the release plan for separate upgrade and rollback requirements." >&2
     exit 1
   fi
   if [ -z "$VERSION" ]; then
@@ -137,6 +139,9 @@ if [ -n "$BUNDLE_DIR" ]; then
   fi
   ASSETS_JSON="$(python3 -c 'import json,sys; print(json.dumps(json.load(open(sys.argv[1])).get("served_assets_sha256") or {}, separators=(",",":")))' "$MANIFEST")"
 fi
+
+# Reject incompatible upgrades on the operator machine before any SSH or drain.
+PLAN_JSON="$(python3 -IB "$MODULE_GATE" --plan "$MODULE_PLAN" --count "$EXPECTED_MODULES" --manifest "$MANIFEST" --version "$VERSION" --digest "$DIGEST")"
 
 if ! printf '%s\n' "$VERSION" | grep -Eq '^[A-Za-z0-9._-]{6,64}$'; then
   echo "ERROR: invalid --version '${VERSION}'" >&2
@@ -170,7 +175,7 @@ deploy_root="$4"
 monarr_url="$5"
 plex_container="$6"
 skip_plex="$7"
-expected_modules="$8"
+module_plan="$8"
 assets_json="$9"
 IFS= read -r api_key || api_key=""
 
@@ -217,19 +222,25 @@ for item in info.get("Config", {}).get("Env") or []:
         env_map[k] = v
 container_data_dir = env_map.get("MONARR_DATA_DIR", "/var/lib/monarr")
 container_vault_key = env_map.get("MONARR_VAULT_KEY_FILE", "")
-host_data_dir = ""
-host_vault_key = ""
-for m in info.get("Mounts") or []:
-    dst = m.get("Destination") or ""
-    src = m.get("Source") or ""
-    if dst == container_data_dir:
-        host_data_dir = src
-    if container_vault_key and dst == container_vault_key:
-        host_vault_key = src
-if not host_data_dir and os.path.isdir("data"):
-    host_data_dir = os.path.abspath("data")
-if not host_data_dir:
-    raise SystemExit(f"Could not resolve host bind mount for data dir ({container_data_dir})")
+def mounted_path(path, *, exact):
+    if not os.path.isabs(path) or os.path.normpath(path) != path or any(c in path for c in "\n\r\t"):
+        raise SystemExit("Expected an absolute, normalized container path")
+    choices = []
+    for m in info.get("Mounts") or []:
+        dst = m.get("Destination") or ""
+        if dst and (path == dst or (not exact and path.startswith(dst.rstrip("/") + "/"))):
+            choices.append((len(dst), m))
+    if not choices:
+        raise SystemExit("Could not resolve a required data or vault mount")
+    _, match = max(choices, key=lambda pair: pair[0])
+    src = match.get("Source") or ""
+    if not os.path.isabs(src) or any(c in src for c in "\n\r\t"):
+        raise SystemExit("Invalid host data or vault mount")
+    relative = os.path.relpath(path, match["Destination"])
+    return os.path.normpath(os.path.join(src, relative))
+
+host_data_dir = mounted_path(container_data_dir, exact=True)
+host_vault_key = mounted_path(container_vault_key, exact=False) if container_vault_key else ""
 print(container_data_dir)
 print(host_data_dir)
 print(host_vault_key)
@@ -242,9 +253,18 @@ test -d "$HOST_DATA_DIR"
 test ! -L "$HOST_DATA_DIR"
 test -f "${HOST_DATA_DIR}/monarr.db"
 
-oldversion="$(MONARR_ACTIVATE_API_KEY="$api_key" "$PY_BIN" -IB - "$monarr_url" <<'\''PY'\''
+if [ -n "$HOST_MOUNTED_VAULT_KEY" ]; then
+  test -f "$HOST_MOUNTED_VAULT_KEY"
+  test ! -L "$HOST_MOUNTED_VAULT_KEY"
+fi
+
+oldversion="$(MONARR_ACTIVATE_API_KEY="$api_key" "$PY_BIN" -IB - "$monarr_url" "$module_plan" <<'\''PY'\''
 import json, os, sys, urllib.request as u
-op = u.build_opener(u.ProxyHandler({}))
+'"$MODULE_CHECKS"'
+class NoRedirect(u.HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        raise RuntimeError("unexpected HTTP redirect")
+op = u.build_opener(u.ProxyHandler({}), NoRedirect)
 headers = {"Accept": "application/json"}
 tok = os.environ.get("MONARR_ACTIVATE_API_KEY", "").strip()
 if tok:
@@ -252,6 +272,9 @@ if tok:
 req = u.Request(sys.argv[1].rstrip("/") + "/api/v1/status", headers=headers)
 with op.open(req, timeout=10) as r:
     body = json.load(r)
+req = u.Request(sys.argv[1].rstrip("/") + "/api/v1/modules", headers=headers)
+with op.open(req, timeout=10) as r:
+    check_modules(body, json.load(r), json.loads(sys.argv[2])["previous"])
 sha = str(body.get("git_sha") or "").strip()
 if not sha:
     raise SystemExit("Live /api/v1/status returned empty git_sha")
@@ -354,7 +377,7 @@ health() {
   target_ver="$1"
   mode="$2"
   check_assets="${3:-0}"
-  MONARR_ACTIVATE_API_KEY="$api_key" "$PY_BIN" -IB - "$monarr_url" "$target_ver" "$mode" "$expected_modules" "$assets_json" "$check_assets" <<'\''PY'\''
+  MONARR_ACTIVATE_API_KEY="$api_key" "$PY_BIN" -IB - "$monarr_url" "$target_ver" "$mode" "$module_plan" "$assets_json" "$check_assets" <<'\''PY'\''
 import hashlib
 import json
 import os
@@ -366,9 +389,11 @@ import zlib
 base_url = sys.argv[1].rstrip("/")
 target_ver = sys.argv[2]
 mode = sys.argv[3]
-expected_modules = int(sys.argv[4])
+'"$MODULE_CHECKS"'
+module_plan = json.loads(sys.argv[4])
 assets_map = json.loads(sys.argv[5]) if sys.argv[5] else {}
 check_assets = sys.argv[6] == "1"
+expected = module_plan["candidate" if check_assets else "previous"]
 api_key = os.environ.get("MONARR_ACTIVATE_API_KEY", "").strip()
 
 
@@ -400,11 +425,8 @@ while True:
         assert get_json("/api/v1/health")["status"] == "ok"
         s = get_json("/api/v1/status")
         actual_sha = s.get("git_sha")
-        actual_compiled = s.get("compiled_modules")
-        actual_running = s.get("running_modules")
         assert actual_sha == target_ver, f"git_sha={actual_sha} != {target_ver}"
-        assert actual_compiled == expected_modules, f"compiled_modules={actual_compiled}"
-        assert actual_running == expected_modules, f"running_modules={actual_running}"
+        check_modules(s, get_json("/api/v1/modules"), expected)
         assert not s["runtime_mutations_locked"], "runtime_mutations_locked"
         unconfirmed = s.get("unconfirmed_torrent_submissions", 0)
         assert isinstance(unconfirmed, int) and unconfirmed <= 2
@@ -432,7 +454,7 @@ while True:
             job = get_json("/api/v1/library/cleanup", timeout=45.0).get("job")
             assert not job or job.get("state") not in ("running", "waiting", "stopping"), "library cleanup active"
         break
-    except (OSError, ValueError, AssertionError, KeyError) as exc:
+    except (OSError, ValueError, AssertionError, KeyError, StartingModule) as exc:
         if time.monotonic() >= deadline:
             raise SystemExit(f"Monarr {mode} check timed out ({type(exc).__name__}: {exc})")
         time.sleep(1.0)
@@ -525,23 +547,14 @@ release_lock() {
 }
 
 restore_coupled_backups() {
-  # Atomically restore monarr.db + telemetry.db + .vault.key together so database
-  # ciphertext and vault master key can never diverge across a failed cutover.
-  if [ ! -d "$run/backup" ] || [ ! -f "$run/backup/manifest.tsv" ]; then
-    return 0
-  fi
-  echo "Restoring coupled SQLite + .vault.key backups from $run/backup..." >&2
-  for db_name in monarr.db telemetry.db; do
-    rm -f "${HOST_DATA_DIR}/${db_name}-wal" "${HOST_DATA_DIR}/${db_name}-shm" "${HOST_DATA_DIR}/${db_name}-journal"
-  done
-  while IFS="$(printf '\''\t'\'')" read -r expected_sha backup_name dest_path; do
-    [ -n "$expected_sha" ] || continue
-    exact "$expected_sha" "$run/backup/$backup_name"
-    cp -p "$run/backup/$backup_name" "$dest_path.rollback.$$"
-    exact "$expected_sha" "$dest_path.rollback.$$"
-    mv -f "$dest_path.rollback.$$" "$dest_path"
-    exact "$expected_sha" "$dest_path"
-  done < "$run/backup/manifest.tsv"
+  # The manifest digest comes from before candidate startup. A partial
+  # backup or any restore failure must leave the service stopped and locked.
+  echo "Verifying and restoring coupled SQLite and vault backups..." >&2
+  "$PY_BIN" -IB - "$run/backup" "$backup_manifest_sha" "$HOST_DATA_DIR" "$HOST_MOUNTED_VAULT_KEY" <<'\''PYRESTORE'\''
+'"$RESTORE_SET"'
+import sys
+restore(Path(sys.argv[1]), sys.argv[2], Path(sys.argv[3]), sys.argv[4])
+PYRESTORE
 }
 
 rollback() {
@@ -570,7 +583,10 @@ rollback() {
   if [ "$(docker inspect "$old" --format '\''{{.State.Running}}'\'')" = "false" ]; then
     if [ "$CANDIDATE_STARTED" -eq 1 ]; then
       writers ""
-      restore_coupled_backups
+      restore_coupled_backups || {
+        echo "ERROR: rollback incomplete. Keep Monarr stopped and retain $run and the deployment lock." >&2
+        exit 1
+      }
     fi
     exclusive
     if [ "$(docker inspect "$old" --format '\''{{.Name}}'\'')" = "/${previous}" ]; then
@@ -724,8 +740,9 @@ mkdir -m 0700 "$run/backup"
 backup_item() {
   b_name="$1"
   b_src="$2"
-  if [ -f "$b_src" ]; then
-    test ! -L "$b_src"
+  test ! -L "$b_src"
+  if [ -e "$b_src" ]; then
+    test -f "$b_src"
     src_sha="$(sha256sum "$b_src" | cut -c1-64)"
     cp -p "$b_src" "$run/backup/$b_name"
     exact "$src_sha" "$run/backup/$b_name"
@@ -737,8 +754,10 @@ backup_item "monarr.db" "${HOST_DATA_DIR}/monarr.db"
 backup_item "telemetry.db" "${HOST_DATA_DIR}/telemetry.db"
 backup_item "data.vault.key" "${HOST_DATA_DIR}/.vault.key"
 if [ -n "$HOST_MOUNTED_VAULT_KEY" ] && [ "$HOST_MOUNTED_VAULT_KEY" != "${HOST_DATA_DIR}/.vault.key" ]; then
+  test -f "$HOST_MOUNTED_VAULT_KEY"
   backup_item "mounted.vault.key" "$HOST_MOUNTED_VAULT_KEY"
 fi
+backup_manifest_sha="$(sha256sum "$run/backup/manifest.tsv" | cut -c1-64)"
 
 mkdir -m 0700 "$run/db-verify"
 cp -p "$run/backup/monarr.db" "$run/db-verify/monarr.db"
@@ -768,6 +787,7 @@ if printf '\''%s\n'\'' "$db_check_help" | grep -qi "check"; then
 fi
 rm -rf "$run/db-verify"
 
+exact "$backup_manifest_sha" "$run/backup/manifest.tsv"
 while IFS="$(printf '\''\t'\'')" read -r expected_sha backup_name dest_path; do
   [ -n "$expected_sha" ] || continue
   exact "$expected_sha" "$run/backup/$backup_name"
@@ -805,8 +825,8 @@ API_KEY_LINE="${MONARR_API_KEY:-}"
 if [ -n "$SSH_HOST" ]; then
   printf '%s\n' "$API_KEY_LINE" | \
     ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=10 "$SSH_HOST" \
-      "sh -ec $(printf '%q' "$REMOTE_ACTIVATE_SCRIPT") -- $(printf '%q ' "$VERSION" "$DIGEST" "$IMAGE_ID" "$DEPLOY_ROOT" "$MONARR_URL" "$PLEX_CONTAINER" "$SKIP_PLEX" "$EXPECTED_MODULES" "$ASSETS_JSON")"
+      "sh -ec $(printf '%q' "$REMOTE_ACTIVATE_SCRIPT") -- $(printf '%q ' "$VERSION" "$DIGEST" "$IMAGE_ID" "$DEPLOY_ROOT" "$MONARR_URL" "$PLEX_CONTAINER" "$SKIP_PLEX" "$PLAN_JSON" "$ASSETS_JSON")"
 else
   printf '%s\n' "$API_KEY_LINE" | \
-    sh -ec "$REMOTE_ACTIVATE_SCRIPT" -- "$VERSION" "$DIGEST" "$IMAGE_ID" "$DEPLOY_ROOT" "$MONARR_URL" "$PLEX_CONTAINER" "$SKIP_PLEX" "$EXPECTED_MODULES" "$ASSETS_JSON"
+    sh -ec "$REMOTE_ACTIVATE_SCRIPT" -- "$VERSION" "$DIGEST" "$IMAGE_ID" "$DEPLOY_ROOT" "$MONARR_URL" "$PLEX_CONTAINER" "$SKIP_PLEX" "$PLAN_JSON" "$ASSETS_JSON"
 fi

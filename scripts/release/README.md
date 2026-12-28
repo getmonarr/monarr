@@ -1,6 +1,39 @@
 # Codified Monarr Production Release Pipeline (`scripts/release/`)
 
-**Hold activation of the merged Swarm build.** A full build now has 27 compiled modules. Swarm stays disabled by default. The existing MediaCenter checks expect 26 compiled and running on both releases. Bundle activation rejects a known mismatch locally before starting a drain. Changing one expected count cannot describe this upgrade and rollback. See the [release plan](../../docs/MONARR_RELIABILITY_PLAN.md#release-and-rollout) before using these scripts.
+**Production activation remains on hold.** A full build includes 27 modules. Swarm stays off unless enabled in the file at startup. The automatic PR verifier stays on the 26-service profile. A manual upgrade needs separate reviewed version IDs for the running and proposed builds. See the [remaining release gates](../../docs/MONARR_RELIABILITY_PLAN.md#release-and-rollout).
+
+## Choose the release pair
+
+The operator supplies a local JSON file with the two 12-character Git IDs reported by Monarr and the bundle. Replace both example values. The file contains no credentials.
+
+```json
+{
+  "previous": {"profile": "mediacenter-26", "git_sha": "aaaaaaaaaaaa"},
+  "candidate": {"profile": "mediacenter-27-swarm-off", "git_sha": "bbbbbbbbbbbb"}
+}
+```
+
+| Profile | Compiled | Enabled and healthy | Disabled |
+|---|---|---|---|
+| `mediacenter-26` | 26 | All 26 named services | None |
+| `mediacenter-27-swarm-off` | 27 | The same 26 services | Only `swarm` |
+
+[Module checks](module_gate.py) reject duplicate or missing IDs, unreviewed versions, unexpected services and incorrect health, state or enablement. Omitting the plan keeps the historical 26-service expectation for both releases. A count of 27 cannot opt in to the upgrade. Counts below 26 apply only to explicitly selected lean builds outside MediaCenter.
+
+After building, verify the plan and manifest locally before preparing a host. This reads files only.
+
+```bash
+python3 -IB scripts/release/module_gate.py --plan "$PLAN" --manifest "$BUNDLE/manifest.json"
+```
+
+For a rehearsal on a machine that can run both binaries, use absolute binary paths. The candidate must match the manifest. This creates its own profile, credential, and small library on loopback. It exercises the idle check without Plex container inspection, verifies served assets, tests writer exclusion, rotates the disposable key, restores the original files and checks login with the prior version. It never touches a live profile or calls Docker or SSH.
+
+```bash
+python3 -IB scripts/release/rehearse.py --previous "$OLD_BINARY" --candidate "$NEW_BINARY" \
+  --module-plan "$PLAN" --manifest "$BUNDLE/manifest.json"
+```
+
+This rehearsal covers the named transition. Staging still needs to verify the exact image, mounts, Plex drain and stopped-container recovery.
 
 ---
 
@@ -75,18 +108,20 @@ Flattens the image via `docker create` + `docker export | docker import` (`len .
 MONARR_API_KEY="$TOKEN" ./scripts/release/verify-idle.sh \
   --host nas-host \
   --monarr-url http://127.0.0.1:8787 \
+  --module-plan "$PLAN" --stage previous \
   --plex-container plex
 ```
 
 - Discovers the live Plex container PID dynamically via `docker inspect` + `docker top` and scans `/proc/<pid>/fd` to confirm zero open video/media files.
-- Queries Monarr (`MONARR_API_KEY` passed via stdin, never on CLI argv) to assert `compiled_modules == 26`, `phase == "idle"`, `writer_fence == null`, and zero active Plex/HLS/LiveTV/YouTube/postprocess/cleanup jobs.
+- Queries Monarr (`MONARR_API_KEY` passed via stdin, never on CLI argv) to check the previous profile, `phase == "idle"`, `writer_fence == null`, and zero active Plex/HLS/LiveTV/YouTube/postprocess/cleanup jobs.
 
 ---
 
-## Stage 4: Atomic Cutover & Coupled Rollback (`activate.sh`)
+## Stage 4 · Cutover and rollback (`activate.sh`)
 
 ```bash
 MONARR_API_KEY="$TOKEN" ./scripts/release/activate.sh \
+  --module-plan "$PLAN" \
   --bundle-dir /tmp/monarr-release \
   --host nas-host \
   --deploy-root /var/lib/monarr \
@@ -98,4 +133,7 @@ MONARR_API_KEY="$TOKEN" ./scripts/release/activate.sh \
 2. **Online Media Read Drain & Graceful Stop:** Waits for open `/data/*` file reads to reach `<= 160 MiB` of EOF while re-checking `verify-idle`, acquires `.deploy.lock`, and stops the old container with `docker stop -t 1200`.
 3. **Exclusive SQLite Quiescence:** Scans `/proc/*/fd` by `(st_dev, st_ino)` to prove **0** open descriptors on `monarr.db` and `telemetry.db`, **0** `-wal`/`-shm`/`-journal` files, **0** active `monarr.db.cli.sock` listeners, and **0** RW mount overlaps across running containers.
 4. **Coupled DB + `.vault.key` Backup & Read-Only Check:** Copies `monarr.db`, `telemetry.db`, and `.vault.key` via `cp -p` + SHA-256 verification, runs read-only `monarr db check` and `monarr db check --telemetry` against temporary disposable copies, and re-verifies backup SHA-256 invariance.
-5. **Post-Start Verification & Coupled Rollback (`trap rollback EXIT`):** Verifies `git_sha`, `compiled_modules == 26`, served `/assets/*` SHA-256 parity, live `monarr.db.cli.sock`, and `! -e monarr.db-shm`. If any post-start check fails after the candidate container started, `rollback()` stops the candidate, atomically restores `monarr.db` + `telemetry.db` + `.vault.key` together from the verified backups, restarts the previous container, and confirms health before releasing `.deploy.lock`.
+5. **Check the candidate.** Verify the version, candidate module profile, served asset digests, live CLI socket and absence of `monarr.db-shm`. Use `--stage candidate` for a later idle check.
+6. **Rollback after a failed start.** Stop the candidate and exclude all writers. [Restore](restore_set.py) checks the original manifest digest and every backup, then stages all changed files before touching live paths. Failed-run journals and newly created files are retained in a private `.failed-candidate-*` directory. Each file rename is atomic. A power loss can interrupt the sequence. Monarr must stay stopped until the complete set verifies. The script confirms the previous profile after restart before releasing `.deploy.lock`.
+
+**If restoration stops**, keep both containers stopped. Preserve the lock, original manifest, backups and failed-run remnants. Check space on each destination filesystem and compare all files against the pre-start digests, including any separately mounted key. Complete the verified set with no writers, then check the original version, login and library before resuming service. Starting the earlier version on a partially restored set risks a schema or vault mismatch.

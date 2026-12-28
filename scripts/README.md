@@ -34,7 +34,7 @@ Safe, verifiable MediaCenter production deployment pipeline replacing ad-hoc con
 | Script | Purpose |
 | --- | --- |
 | `ci/check_docs_parity.py` | CI gate verifying `SECURITY.md` CSP parity with `crates/monarr-web/src/middleware.rs` (`CONTENT_SECURITY_POLICY_VALUE`), `rust-toolchain.toml` / `Cargo.toml` / `Dockerfile` MSRV parity, `gosu`-free `Dockerfile` (`setpriv`), valid Unraid XML template, and `+x` shell script permissions. |
-| `monarr_pr_verifier.py` | Pull-based macOS PR verifier for `monarr-assistant` incidents (`--auto-deploy` disabled by default; scrubs `HTTP_PROXY` and delegates deployments strictly to `scripts/release/` after container config/mount and `compiled_modules == 26` parity checks). |
+| `monarr_pr_verifier.py` | Pull-based macOS PR verifier for `monarr-assistant` incidents (`--auto-deploy` disabled by default; scrubs `HTTP_PROXY` and delegates deployments strictly to `scripts/release/` after container mount checks and verification of all 26 expected running services). |
 | `test_monarr_pr_verifier.py` | Unit test suite for `monarr_pr_verifier.py`, executed in `.github/workflows/ci.yml` (`workspace-tests`). |
 | `com.monarr.pr-verifier.plist.example` | Example macOS `launchd` plist for `monarr_pr_verifier.py` (`MONARR_AUTO_DEPLOY=0` safe default). |
 | `monarr_nightly_chaos.sh`, `com.monarr.nightly-chaos.plist.example` | Scheduled nightly qBittorrent 4.x/5.x and workspace resilience soak runner writing `0600` JSONL logs. |

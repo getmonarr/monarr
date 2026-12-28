@@ -201,7 +201,7 @@ printf '%s %s\n' "$SHORT_SHA" "$BUILD_UTC" > "${OUT_DIR}/build-info"
 
 # Emit deterministic SHA256SUMS and manifest.json (including decompressed SHA-256 digests
 # for live HTTP /assets/* verification after container cutover).
-python3 - "$OUT_DIR" "$STAGE_BIN" "$FULL_COMMIT" "$SHORT_SHA" "$BUILD_UTC" "$TARGET" "$FEATURES" "$RUSTUP_TOOLCHAIN" "$CARGO_TARGET_DIR/$TARGET/release/build" <<'PY'
+python3 -B - "$OUT_DIR" "$STAGE_BIN" "$FULL_COMMIT" "$SHORT_SHA" "$BUILD_UTC" "$TARGET" "$FEATURES" "$RUSTUP_TOOLCHAIN" "$CARGO_TARGET_DIR/$TARGET/release/build" <<'PY'
 import gzip
 import hashlib
 import json
@@ -210,6 +210,7 @@ import os
 from pathlib import Path
 import sys
 import zlib
+from scripts.release.module_gate import FULL, ASSET_ROUTES
 
 out_dir, stage_bin, full_commit, short_sha, build_utc, target, features, toolchain = sys.argv[1:9]
 
@@ -303,6 +304,8 @@ served_digests = {route: assets[name][1] for route, name in asset_route_map.item
 with open(os.path.join(out_dir, "SHA256SUMS"), "w", encoding="utf-8") as fh:
     fh.write("\n".join(checksum_lines) + "\n")
 
+if set(asset_route_map) != ASSET_ROUTES:
+    raise SystemExit("The served routes changed. Update the release checks with the bundle.")
 manifest = {
     "schema_version": 1,
     "commit": full_commit,
@@ -310,7 +313,8 @@ manifest = {
     "build_utc": build_utc,
     "target": target,
     "features": features,
-    "expected_compiled_modules": 27 if features == "full" else None,
+    "expected_compiled_modules": len(FULL) if features == "full" else None,
+    "expected_compiled_module_ids": sorted(FULL) if features == "full" else None,
     "rust_toolchain": toolchain,
     "binary_name": bin_name,
     "binary_sha256": bin_sha,

@@ -12,6 +12,10 @@ MONARR_URL="${MONARR_URL:-http://127.0.0.1:8787}"
 PLEX_CONTAINER="${PLEX_CONTAINER:-plex}"
 SKIP_PLEX=0
 EXPECTED_MODULES="${MONARR_EXPECTED_MODULES:-26}"
+MODULE_PLAN=""
+MODULE_STAGE="previous"
+MODULE_GATE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/module_gate.py"
+MODULE_CHECKS="$(sed '/^# Local validation only/,$d' "$MODULE_GATE")"
 TIMEOUT_SECS="${MONARR_IDLE_TIMEOUT_SECS:-15}"
 
 usage() {
@@ -23,7 +27,9 @@ Options:
   --monarr-url <url>         Monarr base URL (default: http://127.0.0.1:8787)
   --plex-container <name>    Plex Docker container name (default: plex)
   --skip-plex                Skip Plex container FD check (only for hosts without Plex)
-  --expected-modules <int>   Required compiled_modules count on /api/v1/status (default: 26)
+  --module-plan <file>       Reviewed previous and candidate versions and module profiles
+  --stage previous|candidate Choose the version under verification (default previous)
+  --expected-modules <int>   Legacy compiled and running count (default 26, lean builds only below 26)
   --timeout <secs>           HTTP check timeout in seconds (default: 15)
   -h, --help                 Show this help text
 
@@ -51,6 +57,14 @@ while [ "$#" -gt 0 ]; do
       SKIP_PLEX=1
       shift
       ;;
+    --stage)
+      MODULE_STAGE="$2"
+      shift 2
+      ;;
+    --module-plan)
+      MODULE_PLAN="$2"
+      shift 2
+      ;;
     --expected-modules)
       EXPECTED_MODULES="$2"
       shift 2
@@ -71,6 +85,8 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
+EXPECTED_JSON="$(python3 -IB "$MODULE_GATE" --plan "$MODULE_PLAN" --count "$EXPECTED_MODULES" --stage "$MODULE_STAGE")"
+
 REMOTE_SCRIPT='
 set -eu
 if command -v getcfg >/dev/null 2>&1; then
@@ -83,7 +99,7 @@ fi
 plex_container="$1"
 skip_plex="$2"
 monarr_url="$3"
-expected_modules="$4"
+expected_json="$4"
 timeout_secs="$5"
 IFS= read -r api_key || api_key=""
 
@@ -132,14 +148,15 @@ print(f"PLEX_IDLE_OK container_root_pid={root_pid} processes_checked={seen}")
 '\'' "$plex_root_pid"
 fi
 
-MONARR_IDLE_API_KEY="$api_key" "$PY_BIN" -IB - "$monarr_url" "$expected_modules" "$timeout_secs" <<'\''PY'\''
+MONARR_IDLE_API_KEY="$api_key" "$PY_BIN" -IB - "$monarr_url" "$expected_json" "$timeout_secs" <<'\''PY'\''
 import json
 import os
 import sys
 import urllib.request as u
 
 base_url = sys.argv[1].rstrip("/")
-expected_modules = int(sys.argv[2])
+'"$MODULE_CHECKS"'
+expected = json.loads(sys.argv[2])
 timeout_secs = float(sys.argv[3])
 api_key = os.environ.get("MONARR_IDLE_API_KEY", "").strip()
 
@@ -169,8 +186,7 @@ assert health.get("status") == "ok", f"/api/v1/health not ok: {health}"
 status = get_json("/api/v1/status")
 compiled = status.get("compiled_modules")
 running = status.get("running_modules")
-assert compiled == expected_modules, f"compiled_modules={compiled} != expected {expected_modules}"
-assert running == expected_modules, f"running_modules={running} != expected {expected_modules}"
+check_modules(status, get_json("/api/v1/modules"), expected)
 assert not status.get("runtime_mutations_locked"), "runtime_mutations_locked is true"
 unconfirmed = status.get("unconfirmed_torrent_submissions", 0)
 assert isinstance(unconfirmed, int) and unconfirmed <= 2, f"unconfirmed_torrent_submissions={unconfirmed}"
@@ -214,8 +230,8 @@ API_KEY_LINE="${MONARR_API_KEY:-}"
 if [ -n "$SSH_HOST" ]; then
   printf '%s\n' "$API_KEY_LINE" | \
     ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=10 "$SSH_HOST" \
-      "sh -ec $(printf '%q' "$REMOTE_SCRIPT") -- $(printf '%q ' "$PLEX_CONTAINER" "$SKIP_PLEX" "$MONARR_URL" "$EXPECTED_MODULES" "$TIMEOUT_SECS")"
+      "sh -ec $(printf '%q' "$REMOTE_SCRIPT") -- $(printf '%q ' "$PLEX_CONTAINER" "$SKIP_PLEX" "$MONARR_URL" "$EXPECTED_JSON" "$TIMEOUT_SECS")"
 else
   printf '%s\n' "$API_KEY_LINE" | \
-    sh -ec "$REMOTE_SCRIPT" -- "$PLEX_CONTAINER" "$SKIP_PLEX" "$MONARR_URL" "$EXPECTED_MODULES" "$TIMEOUT_SECS"
+    sh -ec "$REMOTE_SCRIPT" -- "$PLEX_CONTAINER" "$SKIP_PLEX" "$MONARR_URL" "$EXPECTED_JSON" "$TIMEOUT_SECS"
 fi

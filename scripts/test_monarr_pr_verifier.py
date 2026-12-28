@@ -306,6 +306,15 @@ class TestSubprocessEnvProxyStripping(unittest.TestCase):
             self.assertEqual(env_default["HTTP_PROXY"], "http://127.0.0.1:9999")
 
 
+def healthy_production_api(_url, path, **_kwargs):
+    if path == "/api/v1/modules":
+        return 200, {"modules": [
+            {"id": name, "compiled": True, "enabled": True, "state": "running", "healthy": True}
+            for name in verifier.module_gate.BASELINE
+        ]}
+    return 200, {"git_sha": "0a1220705a72", "compiled_modules": 26, "running_modules": 26}
+
+
 class TestSafeDeployDefaultsAndReleaseDelegation(unittest.TestCase):
     def test_auto_deploy_defaults_false_in_cli_and_launchagent_plist(self):
         with mock.patch.dict(os.environ, {}, clear=False):
@@ -364,7 +373,7 @@ class TestSafeDeployDefaultsAndReleaseDelegation(unittest.TestCase):
         with mock.patch.object(
             verifier,
             "api_request",
-            return_value=(200, {"git_sha": "0a1220705a72", "compiled_modules": 26, "running_modules": 26}),
+            side_effect=healthy_production_api,
         ), mock.patch.object(verifier, "run_cmd", return_value=(0, bad_inspect_256m, "")):
             with self.assertRaisesRegex(RuntimeError, "unsafe memory limit"):
                 verifier.verify_live_container_parity("http://127.0.0.1:8787", "tok", "nas-host")
@@ -382,7 +391,7 @@ class TestSafeDeployDefaultsAndReleaseDelegation(unittest.TestCase):
         with mock.patch.object(
             verifier,
             "api_request",
-            return_value=(200, {"git_sha": "0a1220705a72", "compiled_modules": 26, "running_modules": 26}),
+            side_effect=healthy_production_api,
         ), mock.patch.object(verifier, "run_cmd", return_value=(0, missing_mount_inspect, "")):
             with self.assertRaisesRegex(RuntimeError, "missing /config mount"):
                 verifier.verify_live_container_parity("http://127.0.0.1:8787", "tok", "nas-host")
@@ -436,7 +445,7 @@ class TestSafeDeployDefaultsAndReleaseDelegation(unittest.TestCase):
             with mock.patch.object(
                 verifier,
                 "api_request",
-                return_value=(200, {"git_sha": "0a1220705a72", "compiled_modules": 26, "running_modules": 26}),
+                side_effect=healthy_production_api,
             ), mock.patch.object(verifier, "run_cmd", side_effect=fake_run), mock.patch.object(
                 verifier, "verify_live_health", return_value=(True, "")
             ):

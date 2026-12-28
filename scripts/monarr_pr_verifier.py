@@ -32,6 +32,11 @@ import time
 import urllib.error
 import urllib.request
 
+if __package__:
+    from .release import module_gate
+else:
+    from release import module_gate
+
 
 _DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 _FAILED_DEPLOY_SHAS = set()
@@ -40,7 +45,7 @@ NAS_DOCKER = "docker"
 NAS_MONARR_DEPLOY_ROOT = "/var/lib/monarr"
 NAS_MONARR_DATA_DIR = "/var/lib/monarr/data"
 DEFAULT_RUNTIME_BASE = "monarr:runtime-20261223"
-EXPECTED_PROD_COMPILED_MODULES = 26
+EXPECTED_PROD_COMPILED_MODULES = len(module_gate.BASELINE)
 MIN_CONTAINER_MEMORY_BYTES = 1024 * 1024 * 1024  # 1 GiB minimum when a memory limit is configured
 NAS_ASSISTANT_BUILD_DIR = "/var/lib/monarr-assistant/build"
 NAS_ASSISTANT_HOME_DIR = "/var/lib/monarr-assistant/home"
@@ -49,6 +54,8 @@ RELEASE_REQUIRED_SCRIPTS = (
     "stage-image.sh",
     "verify-idle.sh",
     "activate.sh",
+    "module_gate.py",
+    "restore_set.py",
 )
 
 
@@ -808,6 +815,16 @@ exit 1
     log_json("info", "deploy_assistant_done", nas_host=nas_host)
 
 
+def verify_module_health(monarr_url, api_key, status, expected_modules):
+    # Automatic deployment stays on the established profile. A transition
+    # requires a separate operator-reviewed plan in the release scripts.
+    expected = module_gate.release_plan(legacy_count=expected_modules)["previous"]
+    code, payload = api_request(monarr_url, "/api/v1/modules", method="GET", api_key=api_key, timeout=10)
+    if code != 200:
+        raise RuntimeError(f"Live module details unavailable (HTTP {code})")
+    module_gate.check_modules(status, payload, expected)
+
+
 def verify_live_container_parity(
     monarr_url,
     api_key,
@@ -826,12 +843,7 @@ def verify_live_container_parity(
         raise RuntimeError("Live /api/v1/status returned empty/unknown git_sha; refusing auto-deploy")
 
     compiled = st_body.get("compiled_modules")
-    running = st_body.get("running_modules")
-    if compiled != expected_modules or running != expected_modules:
-        raise RuntimeError(
-            f"Live module parity check failed: compiled_modules={compiled}, "
-            f"running_modules={running} (expected {expected_modules})"
-        )
+    verify_module_health(monarr_url, api_key, st_body, expected_modules)
     if st_body.get("runtime_mutations_locked"):
         raise RuntimeError("Live runtime_mutations_locked is true; refusing auto-deploy")
 
@@ -911,7 +923,7 @@ def verify_live_health(
     expected_modules=EXPECTED_PROD_COMPILED_MODULES,
     host_data_dir=NAS_MONARR_DATA_DIR,
 ):
-    """Verify live status, SHA match, `compiled_modules == 26`, and absence of monarr.db-shm."""
+    """Verify the release version, module identities and state, and absence of monarr.db-shm."""
     warmed_up = False
     last_err = ""
     for _ in range(max(1, warmup_probes)):
@@ -923,8 +935,7 @@ def verify_live_health(
             live_sha = str((st_body or {}).get("git_sha") or "")
             compiled = (st_body or {}).get("compiled_modules")
             if st_code == 200 and _sha_matches(live_sha, target_sha):
-                if expected_modules and compiled is not None and compiled != expected_modules:
-                    return False, f"compiled_modules={compiled} != expected {expected_modules}"
+                verify_module_health(monarr_url, api_key, st_body, expected_modules)
                 warmed_up = True
                 break
             last_err = f"status={st_code} live_sha={live_sha} compiled_modules={compiled}"
@@ -943,10 +954,8 @@ def verify_live_health(
                 monarr_url, "/api/v1/status", method="GET", api_key=api_key, timeout=5
             )
             live_sha = str((st_body or {}).get("git_sha") or "")
-            compiled = (st_body or {}).get("compiled_modules")
             if st_code == 200 and _sha_matches(live_sha, target_sha):
-                if expected_modules and compiled is not None and compiled != expected_modules:
-                    return False, f"compiled_modules={compiled} != expected {expected_modules}"
+                verify_module_health(monarr_url, api_key, st_body, expected_modules)
                 ok_probes += 1
             elif st_code == 200 and live_sha:
                 return False, f"SHA mismatch during confirmation: live_sha={live_sha}"
@@ -1002,7 +1011,7 @@ def deploy_monarr_to_nas(
     Never removes or re-creates the live container directly; `scripts/release/activate.sh` clones
     the running container's full `Config`/`HostConfig`/`Mounts` via Docker Engine socket,
     enforces `compiled_modules == 26`, backs up `monarr.db` + `telemetry.db` + `.vault.key`
-    with read-only `monarr db check`, and rolls back atomically on any failure.
+    with read-only `monarr db check`, and verifies all staged rollback files before replacing the live set.
     """
     release_dir = os.path.join(wt_dir, "scripts", "release")
     missing_scripts = [
@@ -1054,13 +1063,9 @@ def deploy_monarr_to_nas(
         manifest_path = os.path.join(bundle_dir, "manifest.json")
         if not os.path.isfile(manifest_path):
             raise RuntimeError(f"Release manifest missing after build: {manifest_path}")
-        with open(manifest_path, "r", encoding="utf-8") as fh:
-            manifest = json.load(fh)
-        if manifest.get("expected_compiled_modules") != EXPECTED_PROD_COMPILED_MODULES:
-            raise RuntimeError(
-                f"Release bundle expected_compiled_modules={manifest.get('expected_compiled_modules')} "
-                f"!= {EXPECTED_PROD_COMPILED_MODULES}"
-            )
+        manifest = module_gate.read_json(manifest_path)
+        module_gate.check_bundle(manifest, module_gate.release_plan()["candidate"],
+                                 target_sha[:12], manifest.get("binary_sha256"))
 
         log_json("info", "deploy_release_stage_start", target_sha=target_sha[:12], runtime_base=runtime_base)
         rc_s, out_s, err_s = run_cmd(
@@ -1125,7 +1130,7 @@ def deploy_monarr_to_nas(
             timeout=1800,
         )
         if rc_a != 0:
-            raise RuntimeError(f"scripts/release/activate.sh failed (coupled rollback executed): {(err_a or out_a)[-1500:]}")
+            raise RuntimeError(f"scripts/release/activate.sh stopped. Check the activation and rollback log: {(err_a or out_a)[-1500:]}")
 
         healthy, last_err = verify_live_health(
             monarr_url,

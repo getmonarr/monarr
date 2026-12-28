@@ -32,7 +32,9 @@ jobs:
         run: |
           python3 scripts/ci/check_docs_parity.py --self-test
           python3 scripts/ci/check_docs_parity.py
-          bash -n scripts/build_ui_wasm.sh scripts/release/*.sh scripts/verify_native_archive_pair.sh scripts/monarr_nightly_chaos.sh
+          for script in scripts/build_ui_wasm.sh scripts/release/*.sh scripts/verify_native_archive_pair.sh scripts/monarr_nightly_chaos.sh; do
+            bash -n "$script"
+          done
 
       - name: Setup Rust toolchain (1.99.1)
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
@@ -142,6 +144,7 @@ jobs:
       - name: Run Python assistant, docs parity & verifier unit tests
         run: |
           python3 -m unittest docker/assistant/test_assistant_server.py scripts/test_monarr_pr_verifier.py
+          python3 -m unittest scripts/release/test_module_gate.py scripts/release/test_restore_set.py
           python3 scripts/ci/check_docs_parity.py --self-test
 
   supply-chain-deny:
