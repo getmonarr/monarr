@@ -7,51 +7,51 @@ use crate::state::{
 
 fn guide(page: &Route) -> (&'static str, &'static str) {
     match page {
-        Route::Overview => ("Where to start","Choose Set up Monarr to connect a media folder or download client. Use Find & Add to look up a title. Customize changes which sections appear here."),
+        Route::Overview => ("Where to start","Choose Set up Monarr to connect a folder or download client. Use Find & Add for a title. Admins can open Controls → More tools or search by tool name in Find outside Private mode."),
         Route::Library(section)=>match section {
-            LibraryTab::All=>("Add your first titles","Use Find & Add for one title. To bring in a folder of files, choose Import folder and review the matches. Monitoring lets Monarr look for future releases."),
+            LibraryTab::All=>("Add your first titles","Use Find & Add for one title or Import folders to preview matches for existing files. Open Library tools for Library file tools or, with music enabled, Albums and tags."),
             LibraryTab::Tv=>("Manage a series","Open a series to see seasons and episodes. Monitoring tells Monarr which episodes to look for. A missing episode has no matching library file yet."),
             LibraryTab::Movies=>("Manage a movie","Open a movie to see its files, available releases and transfers. A movie can be in your library before you have a playable file."),
-            LibraryTab::Duplicates=>("Decide which copy to keep","Open a group to compare the files. Check quality, size and seeding protection before selecting any copy for removal."),
+            LibraryTab::Duplicates=>("Decide which copy to keep","Choose Review duplicates to compare copies. You can restore a file moved to recovery. To reclaim space, delete it from recovery. That step is permanent."),
             LibraryTab::Storage=>("Understand disk use","Choose a folder or title to see what takes up space. Files linked from more than one place may share the same space. A protected file is still needed for seeding."),
             LibraryTab::Youtube=>("Follow videos and feeds","Pick the source type first. For a channel or playlist, paste its public link and review the videos before choosing what to follow. Use feeds for podcasts and RSS."),
             LibraryTab::Collections=>("Group titles and label posters","A collection groups related titles. An overlay adds information to a poster. Review your choices before enabling updates to Plex."),
             LibraryTab::Schedule=>("Find a release","Choose a date to see expected releases. Filters narrow the calendar. If a title is missing, clear the filters and check whether it has a release date."),
         },
         Route::Requests(section)=>match section {
-            RequestsTab::Discover=>("Request something to watch","Search for a title and open its details. Check what is already available before requesting it. Follow your requests in Activity."),
-            RequestsTab::Requests=>("Track a request","Open a request to check who asked for it and what happens next. Approval starts the request process. A title is ready to watch once it is available in the library."),
-            RequestsTab::Issues=>("Follow up on a problem","Choose the affected title and describe what went wrong. Open an existing issue to read replies or update its status."),
-            RequestsTab::Users=>("Share access","Create an invite to let someone request titles. Check the role and limits before sharing the link. Give administrator access only to people who should control the server."),
+            RequestsTab::Discover=>("Request something to watch","Open a title to check availability or request it. Follow its progress in Activity → Requests. Admins can save it for later in Watchlist and requests. Requesting it there is optional."),
+            RequestsTab::Requests=>("Track a request","Approval may start a download. Admins can open Watchlist and requests from Discover, then choose Requests to edit pending requests or retry failed ones."),
+            RequestsTab::Issues=>("Follow up on a problem","Enter the movie or episode and describe what happens and when. Choose Send report, then track its status under Reported issues."),
+            RequestsTab::Users=>("Share access","Choose Requester or Manager and set Max accounts. Create the invite, then open Show link and code. Share it privately because anyone with the link can claim an account."),
         },
         Route::Pipeline(section)=>match section {
-            PipelineTab::Transfers=>("Follow a download","Open a transfer for its progress, files and any warnings. Pausing stops transfer traffic. Check the confirmation carefully before removing a transfer or its files."),
+            PipelineTab::Transfers=>("Follow a download","Open a transfer to check progress, files and warnings. Check which files you’ll keep before removing it. For Usenet, open Usenet limits and schedules to preview feed rules and sorting."),
             PipelineTab::Wanted=>("Find missing files or subtitles","Missing lists monitored items without files. Upgrades lists existing files below your chosen quality. Use Subtitles to check language and provider settings."),
             PipelineTab::CrossSeed=>("Reuse an existing download","Cross-seeding finds another tracker where you can share files you already have. Preview matches and check the file paths before adding a match to your client."),
             PipelineTab::History=>("Trace an action","Use History to see what Monarr tried and why. The blocklist keeps unwanted releases out of future searches. Remove an entry only if you want to allow it again."),
-            PipelineTab::Swarm=>("Manage Mycelium","Mycelium connects participating Monarr servers. Review the connection and sharing settings before adding a peer or sharing anything."),
+            PipelineTab::Swarm=>("Manage Mycelium","Mycelium connects participating Monarr servers. Check the preview before confirming a request or invite. Copy the single-use invite after confirmation and share it privately."),
         },
-        Route::Globe=>("Read the map","The globe shows where connected peers are located. Start a transfer to see activity. Use Private mode to hide identifying details before sharing your screen."),
+        Route::Globe=>("Read the map","Pins show approximate peer locations. Hide details and Private mode both hide names and networks. Map pins stay visible, including your own location."),
         Route::Ops(section)=>match section {
             OpsTab::Guardian=>("Protect files you still need","Set the sharing time or ratio your tracker requires. Review protected transfers and the cleanup preview before allowing removal."),
             OpsTab::Automation=>("Review automatic work","Choose the task you want to manage. Check what a rule will affect before enabling it. Use IRC to listen for new releases announced by trackers."),
             OpsTab::Plex=>("Connect Plex","Link your Plex account and choose a server. Check that Plex and Monarr can both see your media folders before syncing the library."),
             OpsTab::LiveTv(section)=>match section{
-                LiveTvSubTab::Dashboard=>("Check live TV","Connect a tuner or playlist first. Check the service status here, then open the guide to see what is on."),
-                LiveTvSubTab::Studio=>("Set up channels","Choose a source and preview its channels. Select the ones you want, then match them to guide listings."),
-                LiveTvSubTab::Guide=>("Watch or record","Choose a program to see its time and available actions. If the schedule is empty, check your channel and guide sources in Studio."),
-                LiveTvSubTab::Dvr=>("Manage recordings","Choose a program in the guide to schedule a recording. Return here to review scheduled and completed recordings."),
-                LiveTvSubTab::Vod=>("Find on-demand programs","This section uses the on-demand catalog from your TV provider. Check the provider connection if no programs appear."),
-                LiveTvSubTab::Endpoints=>("Connect a TV player","Choose the playlist and guide addresses for your player. Use an address the player can reach. Keep links that grant access private."),
+                LiveTvSubTab::Dashboard=>("Check live TV","Connect a provider in Sources & Clients. Check active streams here or open Guide to see what’s on."),
+                LiveTvSubTab::Studio=>("Set up channels","Open a channel and use Save Channel for names, numbers and groups. Changes to backup streams need a separate Save Order. Manage providers in Sources & Clients."),
+                LiveTvSubTab::Guide=>("Watch or record","Play channel live shows what’s on now. Select a future show to schedule a recording or a live show to record the rest. For missing listings, sync guide data in Sources & Clients."),
+                LiveTvSubTab::Dvr=>("Manage recordings","Quick Record starts now. New Rule schedules matching shows. Keep latest deletes older files from that rule as recordings finish. Use 0 to keep them all."),
+                LiveTvSubTab::Vod=>("Find on-demand programs","For an empty catalog, turn on Sync Movies & Series in Sources & Clients. Open a title to watch it, save it to the server library or download it in your browser."),
+                LiveTvSubTab::Endpoints=>("Connect a TV player","Open Client links → Issue Token. Choose how your player connects and save the private links or Xtream login when they appear. Later, link templates need your full token."),
             },
         },
         Route::Settings(section)=>match section {
             SettingsTab::Setup=>("Choose what you want to do","Set a folder for existing files or connect a client for new downloads. Modules are features you can turn on or off. Check which other features need a module before disabling it."),
-            SettingsTab::Indexers=>("Add a search source","A search source tells Monarr where to look for releases. Choose a preset or enter the service address, supply the requested key and test the connection."),
+            SettingsTab::Indexers=>("Add a search source","Choose a preset or enter the service address and key. To contact every enabled service and test its connection, choose Check search sources → Check enabled sources."),
             SettingsTab::Profiles=>("Set preferences by media type","Choose a media type before editing its quality or naming rules. A quality profile tells Monarr which releases to accept and when to stop upgrading."),
             SettingsTab::Vault=>("Store a password or API key","Search for the service even if you haven’t added it yet. Choose Add or Replace, then test the connection if available. Keep your own copy because saved values cannot be shown again."),
             SettingsTab::Notifications=>("Choose where alerts go","Add a channel or open Set up email. A new channel starts paused so you can send a test first. Enable it when you’re ready to receive automatic updates."),
-            SettingsTab::Transition=>("Move from another app","Scan for existing apps, preview the import and check what Monarr found. Switching live services is a separate step. Starting fresh? Use Setup & modules instead."),
+            SettingsTab::Transition=>("Move from another app","Scan for apps, then choose Preview import. Switching live services is separate. Open Book and comic backups to preview and save records for review without moving files."),
             SettingsTab::System=>("Check the server","Status shows current issues. Server settings controls storage and safety. Use MCP access to connect a compatible assistant, or Diagnostics to inspect events and slow requests."),
         }
     }
@@ -370,6 +370,11 @@ pub(super) fn dialog(app: AppState) -> AnyView {
             return sk::empty();
         };
         let (heading, guide) = guide(&page);
+        let find_label = if app.incognito.get() {
+            "Go to a page"
+        } else {
+            "Find a page, task or title"
+        };
         let close = move || app.help_ctx.set(None);
         modal_shell(
             "backdrop",
@@ -388,7 +393,7 @@ pub(super) fn dialog(app: AppState) -> AnyView {
                 ),
                 sk::el2(
                     "flex wrap",
-                    sk::btn("btn sm", "Find a page or title", move || {
+                    sk::btn("btn sm", find_label, move || {
                         close();
                         app.cmd_open.set(true);
                     }),

@@ -70,12 +70,13 @@ pub fn LiveTvWorkspace(sub: Signal<LiveTvSubTab>) -> impl IntoView {
 
     k::effect(Box::new(move || {
         let _tick = app.refresh_tick.get();
+        // Invalidate any outstanding success even when the module just went offline.
+        let my_gen = probe_gen.get_untracked().wrapping_add(1);
+        probe_gen.set(my_gen);
         if !app.module_active("live-tv") {
             module_unavail.set(true);
             return;
         }
-        let my_gen = probe_gen.get_untracked().wrapping_add(1);
-        probe_gen.set(my_gen);
         kit::fetch_json_gen(
             probe_gen,
             my_gen,
@@ -203,11 +204,14 @@ pub fn LiveTvWorkspace(sub: Signal<LiveTvSubTab>) -> impl IntoView {
         }),
     );
 
+    // Telemetry writes availability on every refresh. Keep the current panel's
+    // form state and one-time credentials alive until the tab or availability changes.
+    let active_panel = Memo::new(move |_| (!module_unavail.get()).then(|| sub.get()));
     let panel = k::dyn_v(Box::new(move || {
-        if module_unavail.get() {
+        let Some(active) = active_panel.get() else {
             return dom::empty();
-        }
-        let body = match sub.get() {
+        };
+        let body = match active {
             LiveTvSubTab::Dashboard => dashboard::view(ctx),
             LiveTvSubTab::Guide => guide::view(ctx),
             LiveTvSubTab::Dvr => dvr::view(ctx),

@@ -16,10 +16,10 @@ struct EndpointsState {
     profiles: RwSignal<Vec<Value>>,
     stream_profiles: RwSignal<Vec<Value>>,
     clients: RwSignal<Vec<Value>>,
+    clients_ready: RwSignal<bool>,
     selected_client_id: RwSignal<String>,
     endpoints_preview: RwSignal<Value>,
     revealed_secret: RwSignal<Option<Value>>,
-    copied_key: RwSignal<String>,
     show_wizard: RwSignal<bool>,
     wizard_manual: RwSignal<bool>,
     show_add_src: RwSignal<bool>,
@@ -58,6 +58,7 @@ struct EndpointsState {
     cl_m3u: RwSignal<bool>,
     cl_xc: RwSignal<bool>,
     cl_adult: RwSignal<bool>,
+    cl_vod: RwSignal<bool>,
 }
 
 impl EndpointsState {
@@ -69,10 +70,10 @@ impl EndpointsState {
             profiles: dom::sig_vals(),
             stream_profiles: dom::sig_vals(),
             clients: dom::sig_vals(),
+            clients_ready: dom::sig_bool(false),
             selected_client_id: dom::sig_str(""),
             endpoints_preview: dom::sig_null(),
             revealed_secret: RwSignal::new(None),
-            copied_key: dom::sig_str(""),
             show_wizard: dom::sig_bool(false),
             wizard_manual: dom::sig_bool(false),
             show_add_src: dom::sig_bool(false),
@@ -111,7 +112,94 @@ impl EndpointsState {
             cl_m3u: dom::sig_bool(true),
             cl_xc: dom::sig_bool(true),
             cl_adult: dom::sig_bool(false),
+            cl_vod: dom::sig_bool(false),
         }
+    }
+
+    fn clear_source_form(self) {
+        for field in [self.src_name, self.src_url, self.src_user, self.src_pass] {
+            let _ = field.try_set(String::new());
+        }
+        let _ = self.src_private_ip.try_set(false);
+        let _ = self.src_conns.try_set("2".into());
+        let _ = self.show_add_src.try_set(false);
+    }
+
+    fn clear_client_form(self) {
+        let _ = self.show_add_client.try_set(false);
+        let _ = self.cl_intent.retry.try_set(None);
+        for field in [
+            self.cl_name,
+            self.cl_profile,
+            self.cl_xc_user,
+            self.cl_cidrs,
+        ] {
+            let _ = field.try_set(String::new());
+        }
+        let _ = self.cl_max_streams.try_set("2".into());
+        for grant in [self.cl_hdhr, self.cl_m3u, self.cl_xc] {
+            let _ = grant.try_set(true);
+        }
+        let _ = self.cl_adult.try_set(false);
+        let _ = self.cl_vod.try_set(false);
+    }
+
+    fn reveal_client(self, result: Value) {
+        let id = s_field(&result["client"], &["id"]);
+        if !id.is_empty() {
+            let _ = self.selected_client_id.try_set(id.to_string());
+        }
+        let _ = self.revealed_secret.try_set(Some(result));
+    }
+}
+
+fn stream_limit(value: &str) -> Option<i64> {
+    value.trim().parse().ok().filter(|n| (1..=32).contains(n))
+}
+
+fn inactive_reason(client: &Value) -> Option<&'static str> {
+    if !s_field(client, &["revoked_at"]).is_empty() {
+        return Some("Revoked");
+    }
+    if !b_field(client, &["enabled"]) {
+        return Some("Disabled");
+    }
+    let expires = s_field(client, &["expires_at"]).trim();
+    if !expires.is_empty() {
+        let until = js_sys::Date::parse(expires);
+        if !until.is_finite() || until <= js_sys::Date::now() {
+            return Some("Expired");
+        }
+    }
+    None
+}
+
+// The server always issues a stream token. A player with only Xtream
+// access can't use it. Rotating a player can also return an old, disabled
+// Xtream login. Show only the credentials that work for the chosen player.
+fn player_secrets(sec: &Value) -> (&str, &str, &str) {
+    let allows = |key| sec.get("client").is_none_or(|c| b_field(c, &[key]));
+    let token = if allows("allow_hdhr") || allows("allow_m3u") {
+        s_field(sec, &["token", "raw_token", "token_once", "client_token"])
+    } else {
+        ""
+    };
+    if !allows("allow_xc") {
+        return (token, "", "");
+    }
+    (
+        token,
+        s_field(sec, &["xc_username"]),
+        s_field(sec, &["xc_password", "raw_xc_password", "xc_password_once"]),
+    )
+}
+
+fn player_url(origin: &str, kind: &str, token: &str) -> String {
+    match kind {
+        "hdhr" => crate::api::sbuf!(origin, "/hdhr/", token),
+        "m3u" => crate::api::sbuf!(origin, "/livetv/m3u/", token),
+        "xmltv" => crate::api::sbuf!(origin, "/livetv/epg/", token, ".xml"),
+        _ => crate::api::fmt_suf(origin, "/xc"),
     }
 }
 
@@ -189,25 +277,33 @@ pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
             }),
             None,
         );
-        kit::fetch_json(
+        kit::fetch_json_gen(
+            g_src,
+            sg,
             "/api/v1/livetv/clients".into(),
             Box::new(move |v| {
                 let list = arr_field(&v, &["clients", "items"]).to_vec();
                 let Some(selected) = ep.selected_client_id.try_get_untracked() else {
                     return;
                 };
-                let exists =
-                    !selected.is_empty() && list.iter().any(|c| s_field(c, &["id"]) == selected);
-                if !exists {
-                    let next = list
-                        .first()
-                        .map(|first| s_field(first, &["id"]).to_string())
-                        .unwrap_or_default();
-                    ep.selected_client_id.set(next);
+                if !selected.is_empty()
+                    && !list
+                        .iter()
+                        .any(|c| s_field(c, &["id"]) == selected && inactive_reason(c).is_none())
+                {
+                    ep.selected_client_id.set(String::new());
                 }
-                let _ = ep.clients.try_set(list);
+                ep.clients.set(list);
+                ep.clients_ready.set(true);
             }),
-            None,
+            Box::new(move |_, _| {
+                ep.clients_ready.set(false);
+                ep.clients.set(Vec::new());
+                ep.selected_client_id.set(String::new());
+                ep.err_msg.set(
+                    "Could not refresh client credentials. Retry before changing access.".into(),
+                );
+            }),
         );
     }));
 
@@ -313,49 +409,67 @@ pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
         Box::new(move || ep.revealed_secret.get().is_some()),
         Box::new(move || {
             let sec = ep.revealed_secret.get().unwrap_or(Value::Null);
-            let raw_tok = s_field(&sec, &["token", "raw_token", "client_token"]).to_string();
-            let xc_u = s_field(&sec, &["xc_username"]).to_string();
-            let xc_p = s_field(&sec, &["xc_password", "raw_xc_password"]).to_string();
-            let mut body = vec![crate::components::dom::div_s(
+            let (token, user, password) = player_secrets(&sec);
+            let mut body = vec![dom::div_s(
                 "banner warn",
-                "This secret will never be shown again after closing this dialog.",
+                if token.is_empty() {
+                    "Enter the server URL, username and password in a trusted Xtream Codes player."
+                } else {
+                    "Use these links only on a trusted player that can reach this server. The tuner, playlist and guide links include your private token."
+                },
             )];
-            if !raw_tok.is_empty() {
-                let tok_c = raw_tok.clone();
-                body.push(crate::components::dom::el2(
-                    "lt-form-block stack g-6",
-                    crate::components::dom::el2(
-                        "lt-detail-head",
-                        crate::components::dom::span_s(
-                            "field-label",
-                            "Stream Token (HDHR / M3U / Guide)",
-                        ),
-                        k::btn(
-                            "btn xs primary",
-                            "Copy token",
-                            Box::new(move || copy_to_clipboard(app, &tok_c, "Token copied")),
-                        ),
-                    ),
-                    dom::div_t("endpoint-url mono sensitive-text", raw_tok),
-                ));
+
+            // Construct complete URLs only on explicit copy.
+            let mut links = Vec::new();
+            for (kind, grant, label) in [
+                ("hdhr", "allow_hdhr", "Copy tuner link"),
+                ("m3u", "allow_m3u", "Copy M3U playlist"),
+                ("xmltv", "allow_m3u", "Copy XMLTV guide"),
+                ("xc", "allow_xc", "Copy Xtream server URL"),
+            ] {
+                if (kind == "xc" && password.is_empty())
+                    || (kind != "xc" && token.is_empty())
+                    || sec.get("client").is_some_and(|c| !b_field(c, &[grant]))
+                {
+                    continue;
+                }
+                links.push(dom::btn("btn sm", label, move || {
+                    ep.revealed_secret.with_untracked(|secret| {
+                        if let Some(secret) = secret {
+                            let (token, _, _) = player_secrets(secret);
+                            copy_to_clipboard(
+                                app,
+                                player_url(&kit::current_origin(), kind, token),
+                                if kind == "xc" {
+                                    "Server URL copied. Use the Xtream username and password."
+                                } else {
+                                    "Private player link copied"
+                                },
+                            );
+                        }
+                    });
+                }));
             }
-            if !xc_p.is_empty() {
-                let p_c = xc_p.clone();
-                body.push(crate::components::dom::el2(
+            body.push(dom::el("flex wrap g-6", links));
+            for (name, value, label) in [
+                ("Stream token", token, "Copy token"),
+                ("Xtream username", user, "Copy username"),
+                ("Xtream password", password, "Copy password"),
+            ] {
+                if value.is_empty() {
+                    continue;
+                }
+                let copy = value.to_string();
+                body.push(dom::el2(
                     "lt-form-block stack g-6",
-                    crate::components::dom::el2(
+                    dom::el2(
                         "lt-detail-head",
-                        dom::span_t(
-                            "field-label",
-                            crate::api::fmt_wrap("Xtream Password (", &xc_u, ")"),
-                        ),
-                        k::btn(
-                            "btn xs primary",
-                            "Copy password",
-                            Box::new(move || copy_to_clipboard(app, &p_c, "Password copied")),
-                        ),
+                        dom::span_s("field-label", name),
+                        dom::btn("btn xs", label, move || {
+                            copy_to_clipboard(app, &copy, crate::api::fmt_suf(name, " copied"))
+                        }),
                     ),
-                    dom::div_t("endpoint-url mono sensitive-text", xc_p),
+                    dom::div_t("endpoint-url mono sensitive-text", value.to_string()),
                 ));
             }
             kit::reveal_modal(ep.revealed_secret, body)
@@ -373,19 +487,18 @@ pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
                 "card-title",
                 false,
                 dom::text("Client links for Plex, Jellyfin and TV apps"),
-                vec![endpoints_card(app, ep)],
+                vec![clients_card(app, ep), endpoints_card(app, ep)],
             ),
             dom::details_box_open(
                 "card stack g-12",
                 "card-title",
                 false,
-                dom::text("Manage providers, guide sources, channel profiles and client access"),
-                vec![crate::components::dom::el4(
+                dom::text("Manage providers, guide sources and channel profiles"),
+                vec![crate::components::dom::el3(
                     "lt-sources-grid",
                     providers_card(app, ep),
                     epg_sources_card(app, ep),
                     profiles_card(app, ep),
-                    clients_card(app, ep),
                 )],
             ),
             secret_modal,
@@ -397,23 +510,18 @@ fn endpoints_card(app: AppState, ep: EndpointsState) -> AnyView {
     kit::card(vec![
         kit::section_head(
             "Client link templates",
-            "Replace <CLIENT_TOKEN> or the shortened token (ending in …) with your full client token before connecting. Create a token under Client access.".into(),
+            "For saved tokens, replace <CLIENT_TOKEN> or the shortened token ending in … with the full token. Xtream uses a separate username and password.".into(),
             vec![kit::select_aria(
-                "input-sm",
+                "input-sm sensitive-text",
                 "Select client credential",
                 ep.selected_client_id,
                 None,
                 Box::new(move || {
-                    let mut opts = vec![(String::new(), "Show token placeholder".to_string())];
-                    for c in ep.clients.get() {
+                    let mut opts = vec![(String::new(), "All link templates".to_string())];
+                    for c in ep.clients.get().iter().filter(|c| inactive_reason(c).is_none()) {
                         opts.push((
-                            s_field(&c, &["id"]).to_string(),
-                            crate::api::sbuf!(
-                                s_field(&c, &["name"]),
-                                " (",
-                                s_field(&c, &["token_prefix"]),
-                                "…)"
-                            ),
+                            s_field(c, &["id"]).to_string(),
+                            crate::api::sbuf!(s_field(c, &["name"]), " (", s_field(c, &["token_prefix"]), "…)"),
                         ));
                     }
                     opts
@@ -422,106 +530,55 @@ fn endpoints_card(app: AppState, ep: EndpointsState) -> AnyView {
         ),
         k::dyn_v(Box::new(move || {
             let prev = ep.endpoints_preview.get();
+            let selected = ep.selected_client_id.get();
+            let clients = ep.clients.get();
+            let client = clients.iter().find(|c| s_field(c, &["id"]) == selected && inactive_reason(c).is_none());
             let origin = kit::current_origin();
-            let pick = |keys: &[&str], fallback: String| {
-                let s = s_field(&prev, keys);
-                if s.is_empty() {
-                    fallback
-                } else {
-                    s.to_string()
-                }
-            };
-            let hdhr = pick(
-                &["hdhr_url", "hdhr_base_url", "hdhr"],
-                crate::api::fmt_suf(&origin, "/hdhr/<CLIENT_TOKEN>"),
-            );
-            let m3u = pick(
-                &["m3u_url", "playlist_url", "m3u"],
-                crate::api::fmt_suf(&origin, "/livetv/m3u/<CLIENT_TOKEN>"),
-            );
-            let xmltv = pick(
-                &["epg_url", "xmltv_url", "epg"],
-                crate::api::fmt_suf(&origin, "/livetv/epg/<CLIENT_TOKEN>.xml"),
-            );
-            let xc = pick(
-                &["xc_url", "xtream_url", "xc_server_url", "xc"],
-                crate::api::fmt_suf(&origin, "/xc"),
-            );
-            let dev_id = s_field(&prev, &["hdhr_device_id", "device_id"]).to_string();
-
+            // The server chooses the first client if none was specified. Show
+            // only the selected prefix, even if a previous preview arrives late.
+            let prefix = client.map(|c| s_field(c, &["token_prefix"])).unwrap_or_default();
+            let token = if prefix.is_empty() { "<CLIENT_TOKEN>".to_string() } else { crate::api::fmt_suf(prefix, "…") };
+            let allows = |grant| client.is_none_or(|c| b_field(c, &[grant]));
             let cards: Vec<AnyView> = [
-                (
-                    "hdhr",
-                    "Plex / Jellyfin Tuner",
-                    "Add as HDHomeRun network tuner",
-                    hdhr,
-                ),
-                ("m3u", "M3U Playlist", "Standard channel playlist feed", m3u),
-                (
-                    "xmltv",
-                    "XMLTV Guide",
-                    "Program guide (.xml / .xml.gz)",
-                    xmltv,
-                ),
-                (
-                    "xc",
-                    "Xtream Codes Server",
-                    "TiviMate, Sparkle TV, Kodi",
-                    xc,
-                ),
+                ("hdhr", "allow_hdhr", "Plex / Jellyfin tuner", "Add as an HDHomeRun network tuner.", "hdhr_url"),
+                ("m3u", "allow_m3u", "M3U playlist", "Paste into your player’s playlist field.", "m3u_url"),
+                ("xmltv", "allow_m3u", "XMLTV guide", "Use with the M3U playlist for program listings.", "xmltv_url"),
+                ("xc", "allow_xc", "Xtream Codes server", "Enter the server URL, Xtream username and password.", "xc_url"),
             ]
             .into_iter()
-            .map(|(k_id, title, sub, url)| {
+            .filter(|(_, grant, ..)| allows(*grant))
+            .map(|(kind, _, title, sub, field)| {
+                let preview_url = s_field(&prev, &[field]);
+                let url = if !prefix.is_empty() && !preview_url.is_empty()
+                    && s_field(&prev["client"], &["id"]) == selected
+                    && s_field(&prev["client"], &["token_prefix"]) == prefix
+                {
+                    preview_url.to_string()
+                } else {
+                    player_url(&origin, kind, &token)
+                };
                 let url_copy = url.clone();
-                let k_chk = k_id;
-                let k_set = k_id;
-                crate::components::dom::el2(
+                dom::el2(
                     "lt-endpoint-card",
-                    crate::components::dom::el2(
+                    dom::el2(
                         "lt-detail-head",
-                        crate::components::dom::el2(
-                            "mw-0",
-                            dom::strong_t(title.into()),
-                            dom::div_t("field-hint", sub.into()),
-                        ),
-                        dom::btn_dyn(
-                            move || {
-                                if ep.copied_key.get() == k_chk {
-                                    "btn xs primary"
-                                } else {
-                                    "btn xs"
-                                }
-                            },
-                            move || false,
-                            move || {
-                                if ep.copied_key.get() == k_chk {
-                                    "Copied"
-                                } else {
-                                    if k_chk == "xc" { "Copy server URL" } else { "Copy template" }
-                                }
-                                .to_string()
-                            },
-                            move || {
-                                copy_to_clipboard(
-                                    app,
-                                    &url_copy,
-                                    crate::api::fmt_wrap("Copied ", title, if k_chk == "xc" { " URL" } else { " template. Insert your full token." }),
-                                );
-                                ep.copied_key.set(k_set.into());
-                            },
-                        ),
+                        dom::el2("mw-0", dom::strong_s(title), dom::div_s("field-hint", sub)),
+                        dom::btn("btn xs", if kind == "xc" { "Copy server URL" } else { "Copy template" }, move || {
+                            copy_to_clipboard(app, &url_copy, if kind == "xc" { "Server URL copied" } else { "Template copied. Insert your full token." });
+                        }),
                     ),
-                    crate::components::dom::el1("endpoint-url mono", kit::sens(url)),
+                    dom::el1("endpoint-url mono", kit::sens(url)),
                 )
             })
             .collect();
 
             let mut kids = Vec::new();
-            if !dev_id.is_empty() {
-                kids.push(dom::span_t(
-                    "badge mono",
-                    crate::api::fmt_pre("Device ID: ", &dev_id),
-                ));
+            let dev_id = s_field(&prev, &["hdhr_device_id", "device_id"]);
+            if allows("allow_hdhr") && !dev_id.is_empty() {
+                kids.push(dom::span_t("badge mono", crate::api::fmt_pre("Device ID: ", dev_id)));
+            }
+            if cards.is_empty() {
+                return dom::div_s("field-hint", "This client has no player links enabled.");
             }
             kids.push(dom::el("lt-endpoints-grid", cards));
             dom::el("stack g-10", kids)
@@ -540,11 +597,13 @@ fn providers_card(app: AppState, ep: EndpointsState) -> AnyView {
                 } else {
                     cnt.to_string()
                 },
-                vec![k::btn(
-                    "btn xs",
-                    "+ Add",
-                    Box::new(move || ep.show_add_src.update(|v| *v = !*v)),
-                )],
+                if ep.show_add_src.get() {
+                    vec![]
+                } else {
+                    vec![dom::btn("btn xs", "+ Add provider", move || {
+                        ep.show_add_src.set(true)
+                    })]
+                },
             )
         })),
         k::show_if(
@@ -568,7 +627,7 @@ fn providers_card(app: AppState, ep: EndpointsState) -> AnyView {
                         "Provider URL (sealed in vault)",
                         kit::input_ac(kit::Inp {
                             ty: "url",
-                            cls: "",
+                            cls: "sensitive-text",
                             ph: "https://provider.example/get.php?…",
                             ac: "off",
                             min: "",
@@ -640,7 +699,7 @@ fn providers_card(app: AppState, ep: EndpointsState) -> AnyView {
                             k::btn(
                                 "btn sm ghost",
                                 "Cancel",
-                                Box::new(move || ep.show_add_src.set(false)),
+                                Box::new(move || ep.clear_source_form()),
                             ),
                             k::btn(
                                 "btn sm primary",
@@ -652,6 +711,7 @@ fn providers_card(app: AppState, ep: EndpointsState) -> AnyView {
                                         app.toast("warn", "Enter both a name and URL.");
                                         return;
                                     }
+                                    let xtream = ep.src_kind.get_untracked() == "xtream";
                                     let user = ep.src_user.get_untracked();
                                     let pass = ep.src_pass.get_untracked();
                                     let conns = ep
@@ -668,8 +728,8 @@ fn providers_card(app: AppState, ep: EndpointsState) -> AnyView {
                                             "name": name,
                                             "kind": ep.src_kind.get_untracked(),
                                             "url": url,
-                                            "username": if user.is_empty() { Value::Null } else { json!(user) },
-                                            "password": if pass.is_empty() { Value::Null } else { json!(pass) },
+                                            "username": if !xtream || user.is_empty() { Value::Null } else { json!(user) },
+                                            "password": if !xtream || pass.is_empty() { Value::Null } else { json!(pass) },
                                             "max_connections": conns,
                                             "allow_private_ip": ep.src_private_ip.get_untracked(),
                                             "enabled": true,
@@ -677,14 +737,7 @@ fn providers_card(app: AppState, ep: EndpointsState) -> AnyView {
                                         "Source saved to vault",
                                         "Could not save source",
                                         true,
-                                        Some(Box::new(move |_| {
-                                            let _ = ep.src_name.try_set(String::new());
-                                            let _ = ep.src_url.try_set(String::new());
-                                            let _ = ep.src_user.try_set(String::new());
-                                            let _ = ep.src_pass.try_set(String::new());
-                                            let _ = ep.src_private_ip.try_set(false);
-                                            let _ = ep.show_add_src.try_set(false);
-                                        })),
+                                        Some(Box::new(move |_| ep.clear_source_form())),
                                         None,
                                     );
                                 }),
@@ -1234,8 +1287,90 @@ fn profiles_card(app: AppState, ep: EndpointsState) -> AnyView {
     ])
 }
 
+fn issue_client(app: AppState, ep: EndpointsState) {
+    if ep.cl_intent.busy.get_untracked() {
+        return;
+    }
+    if !ep.clients_ready.get_untracked() {
+        app.toast("warn", "Refresh client credentials before issuing a token.");
+        return;
+    }
+    if app.incognito.get_untracked() {
+        app.toast(
+            "warn",
+            "Turn off Private mode before issuing a token so you can save it.",
+        );
+        return;
+    }
+    let name = ep.cl_name.get_untracked().trim().to_string();
+    if name.is_empty() {
+        app.toast("warn", "Enter a name for this player.");
+        return;
+    }
+    let Some(max_streams) = stream_limit(&ep.cl_max_streams.get_untracked()) else {
+        app.toast(
+            "warn",
+            "Enter a whole number from 1 to 32 for simultaneous streams.",
+        );
+        return;
+    };
+    let hdhr = ep.cl_hdhr.get_untracked();
+    let m3u = ep.cl_m3u.get_untracked();
+    let xc = ep.cl_xc.get_untracked();
+    if !(hdhr || m3u || xc) {
+        app.toast("warn", "Choose at least one way for the player to connect.");
+        return;
+    }
+    let networks = ep.cl_cidrs.get_untracked();
+    let cidrs: Vec<String> = networks
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if (!networks.trim().is_empty() && cidrs.is_empty())
+        || cidrs.iter().any(|net| !kit::valid_client_network(net))
+    {
+        app.toast(
+            "warn",
+            "Check the allowed IP addresses or networks. Separate entries with commas.",
+        );
+        return;
+    }
+    let prof = ep.cl_profile.get_untracked();
+    let xcu = ep.cl_xc_user.get_untracked();
+    ep.cl_intent.busy.set(true);
+    kit::run_api(
+        app,
+        "POST",
+        "/api/v1/livetv/clients".into(),
+        json!({
+            "name": name,
+            "profile_id": if prof.is_empty() { Value::Null } else { json!(prof) },
+            "xc_username": if !xc || xcu.trim().is_empty() { Value::Null } else { json!(xcu.trim()) },
+            "max_concurrent_streams": max_streams,
+            "allowed_cidrs": cidrs,
+            "allow_hdhr": hdhr,
+            "allow_m3u": m3u,
+            "allow_xc": xc,
+            "allow_vod": xc && ep.cl_vod.get_untracked(),
+            "allow_adult_groups": ep.cl_adult.get_untracked(),
+            "enabled": true,
+        }),
+        "Client token issued",
+        "Could not issue token",
+        true,
+        Some(Box::new(move |v| {
+            ep.clear_client_form();
+            ep.reveal_client(v);
+        })),
+        Some(Box::new(move || {
+            let _ = ep.cl_intent.busy.try_set(false);
+        })),
+    );
+}
+
 fn clients_card(app: AppState, ep: EndpointsState) -> AnyView {
-    let rotate_target = crate::components::dom::sig_opt_val();
+    let rotate_target = dom::sig_opt_val();
     let rotate_busy = dom::sig_bool(false);
 
     let card = kit::card(vec![
@@ -1243,142 +1378,86 @@ fn clients_card(app: AppState, ep: EndpointsState) -> AnyView {
             let cnt = ep.clients.with(|l| l.len());
             kit::section_head(
                 "Client Credentials",
-                if cnt == 0 {
-                    String::new()
-                } else {
-                    cnt.to_string()
-                },
-                vec![k::btn(
+                if cnt == 0 { String::new() } else { cnt.to_string() },
+                if ep.show_add_client.get() || !ep.clients_ready.get() { vec![] } else { vec![dom::btn(
                     "btn xs",
                     "+ Issue Token",
-                    Box::new(move || ep.show_add_client.update(|v| *v = !*v)),
-                )],
+                    move || ep.show_add_client.set(true),
+                )] },
             )
         })),
+        dom::div_s("field-hint", "Issue a separate token for each player. Save its private links and password when they appear. You’ll only see them once."),
         k::show_if(
             Box::new(move || ep.show_add_client.get()),
             Box::new(move || {
-                crate::components::dom::el3(
-                    "lt-form-block stack g-10",
+                dom::el("lt-form-block stack g-10", vec![
                     kit::two_col(
                         kit::field(
-                            "Client Label",
+                            "Player name",
                             kit::text_inp("", "e.g. Living Room Apple TV", ep.cl_name),
                         ),
                         kit::field(
-                            "Channel Profile",
-                            kit::select_aria(
-                                "",
-                                "Client channel profile",
-                                ep.cl_profile,
-                                None,
-                                kit::named_options(ep.profiles, "All channels", usize::MAX),
+                            "Simultaneous streams (1–32)",
+                            kit::num_inp("", "", "1", "32", "1", ep.cl_max_streams),
+                        ),
+                    ),
+                    dom::strong_s("How will this player connect?"),
+                    dom::el3(
+                        "flex wrap g-10",
+                        k::check("HDHomeRun tuner for Plex or Jellyfin", ep.cl_hdhr),
+                        k::check("M3U playlist and XMLTV guide", ep.cl_m3u),
+                        k::check("Xtream Codes login", ep.cl_xc),
+                    ),
+                    k::show_if(
+                        Box::new(move || ep.cl_xc.get()),
+                        Box::new(move || k::check("Allow on-demand movies and series in Xtream", ep.cl_vod)),
+                    ),
+                    dom::details_box("stack g-6", "field-label", dom::text("Optional channel profile, IP limits and username"), vec![
+                        kit::two_col(
+                            kit::field(
+                                "Channel profile",
+                                kit::select_aria(
+                                    "",
+                                    "Client channel profile",
+                                    ep.cl_profile,
+                                    None,
+                                    kit::named_options(ep.profiles, "All channels", usize::MAX),
+                                ),
                             ),
+                            kit::field("Allowed IP addresses or networks", kit::text_inp("mono", "192.168.1.0/24, 10.0.0.2", ep.cl_cidrs)),
                         ),
-                    ),
-                    crate::components::dom::el3(
-                        "lt-form-grid three",
-                        kit::field("XC Username", kit::text_inp("", "optional", ep.cl_xc_user)),
-                        kit::field(
-                            "Max Streams",
-                            kit::num_inp("", "2", "1", "32", "1", ep.cl_max_streams),
+                        dom::div_s("field-hint", "Separate IP addresses or networks with commas. Leave blank to allow any IP address."),
+                        k::show_if(
+                            Box::new(move || ep.cl_xc.get()),
+                            Box::new(move || kit::field("Xtream username", kit::text_inp("sensitive-text", "Generated if left blank", ep.cl_xc_user))),
                         ),
-                        kit::field(
-                            "Allowed IPs / CIDR",
-                            kit::text_inp("mono", "192.168.1.0/24", ep.cl_cidrs),
-                        ),
-                    ),
-                    crate::components::dom::el2(
+                    ]),
+                    dom::el2(
                         "lt-composer-foot",
-                        crate::components::dom::el4(
-                            "flex wrap g-10",
-                            k::check("HDHR", ep.cl_hdhr),
-                            k::check("M3U", ep.cl_m3u),
-                            k::check("XC", ep.cl_xc),
-                            k::check("Adult", ep.cl_adult),
-                        ),
-                        crate::components::dom::el2(
+                        k::check("Allow adult channel groups", ep.cl_adult),
+                        dom::el2(
                             "flex g-6",
-                            k::btn(
+                            kit::btn_d(
                                 "btn sm ghost",
-                                "Cancel",
-                                Box::new(move || ep.show_add_client.set(false)),
+                                "Cancel".into(),
+                                Box::new(move || ep.cl_intent.busy.get()),
+                                Box::new(move || ep.clear_client_form()),
                             ),
-                            dom::btn_busy(
-                                "btn sm primary",
-                                "Issue Token",
-                                ep.cl_intent.busy,
-                                move || {
-                                    if ep.cl_intent.busy.get_untracked() {
-                                        return;
-                                    }
-                                    let n = ep.cl_name.get_untracked().trim().to_string();
-                                    if n.is_empty() {
-                                        app.toast("warn", "Enter a client label.");
-                                        return;
-                                    }
-                                    let cidrs: Vec<String> = ep
-                                        .cl_cidrs
-                                        .get_untracked()
-                                        .split(',')
-                                        .map(|s| s.trim().to_string())
-                                        .filter(|s| !s.is_empty())
-                                        .collect();
-                                    if cidrs.iter().any(|net| !kit::valid_client_network(net)) {
-                                        app.toast(
-                                            "warn",
-                                            "Enter valid IP addresses or CIDR networks.",
-                                        );
-                                        return;
-                                    }
-                                    let prof = ep.cl_profile.get_untracked();
-                                    let xcu = ep.cl_xc_user.get_untracked();
-                                    let max_s = ep
-                                        .cl_max_streams
-                                        .get_untracked()
-                                        .parse::<i64>()
-                                        .unwrap_or(2)
-                                        .max(1);
-                                    ep.cl_intent.busy.set(true);
-                                    kit::run_api(
-                                        app,
-                                        "POST",
-                                        "/api/v1/livetv/clients".into(),
-                                        json!({
-                                            "name": n,
-                                            "profile_id": if prof.is_empty() { Value::Null } else { json!(prof) },
-                                            "xc_username": if xcu.trim().is_empty() { Value::Null } else { json!(xcu.trim()) },
-                                            "max_concurrent_streams": max_s,
-                                            "allowed_cidrs": cidrs,
-                                            "allow_hdhr": ep.cl_hdhr.get_untracked(),
-                                            "allow_m3u": ep.cl_m3u.get_untracked(),
-                                            "allow_xc": ep.cl_xc.get_untracked(),
-                                            "allow_adult_groups": ep.cl_adult.get_untracked(),
-                                            "enabled": true,
-                                        }),
-                                        "Client token issued",
-                                        "Could not issue token",
-                                        true,
-                                        Some(Box::new(move |v| {
-                                            let _ = ep.cl_intent.retry.try_set(None);
-                                            let _ = ep.cl_name.try_set(String::new());
-                                            let _ = ep.cl_xc_user.try_set(String::new());
-                                            let _ = ep.cl_cidrs.try_set(String::new());
-                                            let _ = ep.show_add_client.try_set(false);
-                                            let _ = ep.revealed_secret.try_set(Some(v));
-                                        })),
-                                        Some(Box::new(move || {
-                                            let _ = ep.cl_intent.busy.try_set(false);
-                                        })),
-                                    );
-                                },
-                            ),
+                            dom::btn_busy("btn sm primary", "Issue Token", ep.cl_intent.busy,
+                                move || issue_client(app, ep)),
                         ),
                     ),
-                )
+                ])
             }),
         ),
         k::dyn_v(Box::new(move || {
+            if !ep.clients_ready.get() {
+                return dom::div_s("field-hint", if ep.err_msg.get().is_empty() {
+                    "Loading client credentials…"
+                } else {
+                    "Client credentials unavailable. Choose Retry above."
+                });
+            }
             let list = ep.clients.get();
             if list.is_empty() {
                 return crate::components::dom::div_s("field-hint", "No client tokens issued yet.");
@@ -1397,23 +1476,30 @@ fn clients_card(app: AppState, ep: EndpointsState) -> AnyView {
                     let xcu = s_field(&c, &["xc_username"]).to_string();
                     let last_ip = s_field(&c, &["last_ip"]).to_string();
                     let max_s = i_field(&c, &["max_concurrent_streams"]);
-                    let revoked = !s_field(&c, &["revoked_at"]).is_empty();
+                    let inactive = inactive_reason(&c);
+                    let revoked = inactive == Some("Revoked");
                     let mut badges = vec![
                         kit::strong_sens(name),
                         dom::span_kids(
                             "badge mono",
                             vec![kit::sens(crate::api::fmt_suf(&prefix, "…"))],
                         ),
-                        dom::span_t("badge mono", crate::api::fmt_pre("max ", &max_s)),
+                        dom::span_t("badge", crate::api::fmt_pre("Stream limit ", &max_s)),
                     ];
-                    if !xcu.is_empty() {
+                    if let Some(reason) = inactive {
+                        badges.push(dom::badge_s(if revoked { "danger" } else { "warn" }, reason));
+                    }
+                    if b_field(&c, &["allow_adult_groups"]) {
+                        badges.push(dom::badge_s("warn", "Adult groups allowed"));
+                    }
+                    if b_field(&c, &["allow_xc"]) && b_field(&c, &["allow_vod"]) {
+                        badges.push(dom::badge_s("info", "On-demand access"));
+                    }
+                    if !xcu.is_empty() && b_field(&c, &["allow_xc"]) {
                         badges.push(dom::span_kids(
                             "badge",
-                            vec![kit::sens(crate::api::fmt_pre("xc:", &xcu))],
+                            vec![kit::sens(crate::api::fmt_pre("Xtream user ", &xcu))],
                         ));
-                    }
-                    if revoked {
-                        badges.push(crate::components::dom::badge_s("danger", "Revoked"));
                     }
                     let mut main = vec![dom::el("flex wrap g-6", badges)];
                     if !last_ip.is_empty() {
@@ -1423,45 +1509,33 @@ fn clients_card(app: AppState, ep: EndpointsState) -> AnyView {
                             kit::sens(last_ip),
                         ));
                     }
-                    crate::components::dom::el2(
-                        "lt-list-row",
-                        dom::el("lt-list-main", main),
-                        crate::components::dom::el2(
-                            "lt-list-actions",
-                            k::btn(
-                                "btn xs warning",
-                                "Rotate",
-                                Box::new(move || {
-                                    rotate_target
-                                        .set(Some(json!({ "id": id_rot, "name": name_rot })));
-                                }),
-                            ),
-                            k::btn(
-                                "btn xs danger",
-                                "Revoke",
-                                Box::new(move || {
-                                    kit::ask_danger(
-                                        app,
-                                        "Revoke client credential?",
-                                        name_del.clone(),
-                                        crate::api::fmt_wrap(
-                                            "Immediately invalidates token ",
-                                            &prefix_del,
-                                            "… and disconnects players using it.",
-                                        ),
-                                        "Revoke client",
-                                        crate::api::fmt_pre(
-                                            "/api/v1/livetv/clients/",
-                                            &url_encode(&id_del),
-                                        ),
-                                        "DELETE",
-                                        json!({}),
-                                        "Client revoked",
-                                    );
-                                }),
-                            ),
-                        ),
-                    )
+                    let mut actions = vec![];
+                    // Rotation also enables a disabled client and clears revocation.
+                    // Don't offer it as a shortcut around choosing new grants.
+                    if inactive.is_none() {
+                        actions.push(dom::btn("btn xs warning", "Replace token", move || {
+                            rotate_target.set(Some(json!({ "id": id_rot, "name": name_rot })));
+                        }));
+                    }
+                    actions.push(dom::btn("btn xs danger", if revoked { "Delete record" } else { "Revoke" }, move || {
+                        let url = crate::api::fmt_pre("/api/v1/livetv/clients/", &url_encode(&id_del));
+                        if revoked {
+                            kit::ask_danger(
+                                app, "Delete revoked client record?", name_del.clone(),
+                                "Permanently removes this client and its saved access settings.".into(),
+                                "Delete record", url, "DELETE", json!({}), "Client record deleted",
+                            );
+                        } else {
+                            kit::ask_danger(
+                                app, "Revoke player access?", name_del.clone(),
+                                crate::api::fmt_wrap("Players can no longer connect with token ", &prefix_del,
+                                    "… or its Xtream login. The client record stays here."),
+                                "Revoke access", crate::api::fmt_suf(&url, "/revoke"),
+                                "POST", json!({}), "Client access revoked",
+                            );
+                        }
+                    }));
+                    dom::el2("lt-list-row", dom::el("lt-list-main", main), dom::el("lt-list-actions", actions))
                 })
                 .collect();
             dom::el("lt-list", rows)
@@ -1479,12 +1553,21 @@ fn clients_card(app: AppState, ep: EndpointsState) -> AnyView {
             kit::dialog_modal(
                 rotate_target,
                 "modal-card narrow",
-                "Rotate client credentials?".to_string(),
-                vec![crate::components::dom::el2("stack g-8", kit::strong_sens(nm), crate::components::dom::p_s("field-hint", "Immediately invalidates the current token and Xtream password. Players must be updated with the new credentials shown once after rotation."))],
+                "Replace this player’s token?".to_string(),
+                vec![dom::el2("stack g-8", kit::strong_sens(nm), dom::p_s("field-hint", "The current token and any Xtream password will stop working. Access settings stay the same. Save the new credentials when they appear and update your player."))],
                 vec![
                     k::btn("btn sm ghost", "Cancel", Box::new(move || rotate_target.set(None))),
-                    dom::btn_busy("btn sm danger", "Rotate credentials", rotate_busy, move || {
+                    dom::btn_busy("btn sm danger", "Replace token", rotate_busy, move || {
                         if rotate_busy.get_untracked() || id.is_empty() {
+                            return;
+                        }
+                        if app.incognito.get_untracked() {
+                            app.toast("warn", "Turn off Private mode before replacing a token so you can save it.");
+                            return;
+                        }
+                        if !ep.clients.with_untracked(|clients| clients.iter().any(|c| s_field(c, &["id"]) == id && inactive_reason(c).is_none())) {
+                            app.toast("warn", "This player is no longer active. Issue a new token instead.");
+                            rotate_target.set(None);
                             return;
                         }
                         rotate_busy.set(true);
@@ -1493,12 +1576,12 @@ fn clients_card(app: AppState, ep: EndpointsState) -> AnyView {
                             "POST",
                             crate::api::fmt_wrap("/api/v1/livetv/clients/", &url_encode(&id), "/rotate"),
                             json!({}),
-                            "Credentials rotated",
-                            "Rotate failed",
+                            "Client token replaced",
+                            "Could not replace token",
                             true,
                             Some(Box::new(move |v| {
                                 let _ = rotate_target.try_set(None);
-                                let _ = ep.revealed_secret.try_set(Some(v));
+                                ep.reveal_client(v);
                             })),
                             Some(Box::new(move || {
                                 let _ = rotate_busy.try_set(false);
@@ -1540,6 +1623,24 @@ fn can_import_groups(groups: &[Value], allowed: &BTreeSet<String>, allow_ungroup
     }
 }
 
+fn channel_cap(plex: bool) -> i64 {
+    // Match the server's onboarding limits for Plex and regular players.
+    if plex {
+        480
+    } else {
+        5_000
+    }
+}
+
+fn channel_import(mut payload: Value, plex: bool) -> Value {
+    // Server defaults also create or update a player named "Plex DVR".
+    // Player permissions belong in Client links, even for a Plex lineup.
+    payload["create_client_token"] = json!(false);
+    payload["create_plex_profile"] = json!(plex);
+    payload["max_channels_cap"] = json!(channel_cap(plex));
+    payload
+}
+
 fn onboarding_wizard(app: AppState, ep: EndpointsState) -> AnyView {
     let ob_kind = dom::sig_str("xtream");
     let ob_name = dom::sig_str("Main IPTV");
@@ -1553,11 +1654,14 @@ fn onboarding_wizard(app: AppState, ep: EndpointsState) -> AnyView {
     let ob_selected = crate::components::dom::sig_set_str();
     let ob_hide_adult = dom::sig_bool(true);
     let ob_sync_vod = dom::sig_bool(true);
+    let ob_plex = dom::sig_bool(false);
     let ob_done = dom::sig_null();
     let ob_generation = dom::sig_u64(0);
     let ob_all_ungrouped = dom::sig_bool(false);
     k::effect(Box::new(move || {
-        ob_url.track();
+        if !ob_url.with(|u| u.trim().is_empty()) {
+            ob_done.set(Value::Null);
+        }
         ob_kind.track();
         ob_user.track();
         ob_pass.track();
@@ -1566,19 +1670,8 @@ fn onboarding_wizard(app: AppState, ep: EndpointsState) -> AnyView {
         ob_selected.set(BTreeSet::new());
         ob_filter.set(String::new());
         ob_all_ungrouped.set(false);
+        ob_plex.set(false);
         ob_probe.set(Value::Null);
-    }));
-
-    // Scrub any leftover one-time credentials immediately when reveal modal closes.
-    k::effect(Box::new(move || {
-        if ep.revealed_secret.get().is_none() {
-            let _ = ob_done.try_update(|v| {
-                if let Some(cl) = v.get_mut("client").and_then(Value::as_object_mut) {
-                    cl.remove("token_once");
-                    cl.remove("xc_password_once");
-                }
-            });
-        }
     }));
 
     k::show_if(
@@ -1701,7 +1794,7 @@ fn onboarding_wizard(app: AppState, ep: EndpointsState) -> AnyView {
                     "Server or Playlist URL",
                     kit::input_ac(kit::Inp {
                         ty: "url",
-                        cls: "",
+                        cls: "sensitive-text",
                         ph: "https://provider.example/",
                         ac: "off",
                         min: "",
@@ -1715,7 +1808,7 @@ fn onboarding_wizard(app: AppState, ep: EndpointsState) -> AnyView {
                     Box::new(move || ob_kind.get() == "xtream"),
                     Box::new(move || {
                         kit::two_col(
-                            kit::field("Username", kit::text_inp("", "XC username", ob_user)),
+                            kit::field("Username", kit::text_inp("sensitive-text", "XC username", ob_user)),
                             kit::field(
                                 "Password",
                                 kit::input_ac(kit::Inp {
@@ -1737,7 +1830,10 @@ fn onboarding_wizard(app: AppState, ep: EndpointsState) -> AnyView {
                     "flex wrap g-14 lt-check-row",
                     k::check("Allow connections to private network addresses", ob_priv),
                     k::check("Hide adult groups", ob_hide_adult),
-                    k::check("Sync Movies & Series", ob_sync_vod),
+                    k::show_if(
+                        Box::new(move || ob_kind.get() == "xtream"),
+                        Box::new(move || k::check("Sync Movies & Series", ob_sync_vod)),
+                    ),
                     k::show_if(
                         Box::new(move || ob_priv.get()),
                         Box::new(|| {
@@ -1746,6 +1842,16 @@ fn onboarding_wizard(app: AppState, ep: EndpointsState) -> AnyView {
                     ),
                 ),
                 probe_btn,
+                // Keep these controls mounted while their changes update the results.
+                k::show_if(
+                    Box::new(move || !ob_probe.with(Value::is_null)),
+                    Box::new(move || dom::el2("stack g-8",
+                        k::check("Set this as the default Plex tuner lineup and replace any existing default lineup", ob_plex),
+                        if ob_probe.with(|p| arr_field(p, &["live_categories"]).iter().any(|c| !s_field(c, &["name"]).trim().is_empty())) {
+                            kit::field("Filter categories", kit::text_inp("input-sm", "Up to 100 shown", ob_filter))
+                        } else { dom::empty() },
+                    )),
+                ),
                 k::dyn_v(Box::new(move || {
                     let p = ob_probe.get();
                     if p.is_null() {
@@ -1773,10 +1879,11 @@ fn onboarding_wizard(app: AppState, ep: EndpointsState) -> AnyView {
                         .map(|c| i_field(c, &["count"]))
                         .sum();
                     let est_ch = if !has_groups && ob_all_ungrouped.get() { tot_live } else { est_ch };
-                    let pct = ((est_ch as f64 / 480.0) * 100.0).clamp(0.0, 100.0);
+                    let cap = channel_cap(ob_plex.get());
+                    let pct = ((est_ch as f64 / cap as f64) * 100.0).clamp(0.0, 100.0);
                     let tone = if est_ch == 0 {
                         "info"
-                    } else if est_ch <= 480 {
+                    } else if est_ch <= cap {
                         "ok"
                     } else {
                         "warn"
@@ -1815,11 +1922,11 @@ fn onboarding_wizard(app: AppState, ep: EndpointsState) -> AnyView {
                     }
 
                     if !has_groups {
-                        cat_checks.push(k::check("Import all channels from this provider. It did not supply category names.", ob_all_ungrouped));
+                        cat_checks.push(k::check("Import all channels up to the limit. This provider supplied no category names.", ob_all_ungrouped));
                     } else if cat_checks.is_empty() {
                         cat_checks.push(dom::div_t("field-hint", "No visible categories match. Check your filter and the option to hide adult groups.".into()));
                     }
-                    crate::components::dom::el4(
+                    crate::components::dom::el3(
                         "lt-form-block stack g-10",
                         crate::components::dom::el2(
                             "lt-detail-head",
@@ -1844,26 +1951,24 @@ fn onboarding_wizard(app: AppState, ep: EndpointsState) -> AnyView {
                                 },
                                 dom::status_badge(
                                     tone,
-                                    crate::api::fmt_wrap("Lineup: ", &est_ch, " / 480"),
+                                    crate::api::sbuf!(est_ch, " selected · ", cap, " limit"),
                                 ),
                             ),
                             crate::components::dom::el3(
                                 "flex wrap g-6",
-                                k::btn(
-                                    "btn xs",
-                                    "Select visible categories",
-                                    Box::new(move || {
+                                if safe_names.is_empty() { dom::empty() } else {
+                                    dom::btn("btn xs", "Select visible categories", move || {
                                         ob_selected.update(|s| s.extend(safe_names.iter().cloned()));
-                                    }),
-                                ),
-                                k::btn(
-                                    "btn xs ghost",
-                                    "Clear all",
-                                    Box::new(move || ob_selected.set(BTreeSet::new())),
-                                ),
+                                    })
+                                },
+                                if selected.is_empty() { dom::empty() } else {
+                                    dom::btn("btn xs ghost", "Clear all", move || ob_selected.set(BTreeSet::new()))
+                                },
                                 kit::btn_d(
                                     "btn sm primary",
-                                    if has_groups && sel.is_empty() { "Select a category to import" } else { "Import channels" }.into(),
+                                    if has_groups && sel.is_empty() { "Select a category to import" }
+                                    else if !has_groups && !ob_all_ungrouped.get() { "Confirm all channels below" }
+                                    else { "Import channels" }.into(),
                                     Box::new(move || ob_busy.get() || if has_groups { sel.is_empty() } else { !ob_all_ungrouped.get() }),
                                     Box::new(move || {
                                         let checked = ob_probe.get_untracked();
@@ -1876,73 +1981,41 @@ fn onboarding_wizard(app: AppState, ep: EndpointsState) -> AnyView {
                                         let u = ob_url.get_untracked().trim().to_string();
                                         let nm = ob_name.get_untracked().trim().to_string();
                                         let sel_vec: Vec<_> = allowed.into_iter().map(Value::String).collect();
-                                        let svod = ob_sync_vod.get_untracked();
+                                        let xtream = k == "xtream";
+                                        let svod = xtream && ob_sync_vod.get_untracked();
                                         let inc_adult = !ob_hide_adult.get_untracked();
                                         kit::run_api(
                                             app,
                                             "POST",
                                             "/api/v1/livetv/sources/onboard".into(),
-                                            json!({
+                                            channel_import(json!({
                                                 "name": if nm.is_empty() { "IPTV Provider".into() } else { nm },
                                                 "kind": k,
                                                 "url": u,
-                                                "server_url": u,
-                                                "username": ob_user.get_untracked().trim().to_string(),
-                                                "password": ob_pass.get_untracked().trim().to_string(),
+                                                "server_url": if xtream { json!(u) } else { Value::Null },
+                                                "username": if xtream { json!(ob_user.get_untracked().trim().to_string()) } else { Value::Null },
+                                                "password": if xtream { json!(ob_pass.get_untracked().trim().to_string()) } else { Value::Null },
                                                 "allow_private_ip": ob_priv.get_untracked(),
                                                 "selected_live_categories": sel_vec,
-                                                "create_plex_profile": true,
-                                                "max_channels_cap": 480,
                                                 "include_adult": inc_adult,
                                                 "auto_create_epg": true,
                                                 "sync_epg_now": true,
                                                 "sync_vod": svod,
                                                 "sync_series": svod,
-                                            }),
-                                            "Provider imported and ready",
-                                            "Onboarding failed",
+                                            }), ob_plex.get_untracked()),
+                                            "Provider imported",
+                                            "Could not import provider",
                                             true,
-                                            Some(Box::new(move |mut v| {
-                                                let mut token_issued = false;
-                                                if let Some(cl) = v
-                                                    .get_mut("client")
-                                                    .and_then(Value::as_object_mut)
-                                                {
-                                                    let tok = cl
-                                                        .remove("token_once")
-                                                        .and_then(|x| {
-                                                            x.as_str().map(ToString::to_string)
-                                                        })
-                                                        .unwrap_or_default();
-                                                    let xcp = cl
-                                                        .remove("xc_password_once")
-                                                        .and_then(|x| {
-                                                            x.as_str().map(ToString::to_string)
-                                                        })
-                                                        .unwrap_or_default();
-                                                    let xcu = cl
-                                                        .get("xc_username")
-                                                        .and_then(Value::as_str)
-                                                        .unwrap_or("")
-                                                        .to_string();
-                                                    if !tok.is_empty() {
-                                                        token_issued = true;
-                                                        let _ = ep.revealed_secret.try_set(Some(
-                                                            json!({
-                                                                "token": tok,
-                                                                "xc_username": xcu,
-                                                                "xc_password": xcp,
-                                                            }),
-                                                        ));
-                                                    }
-                                                    cl.insert(
-                                                        "token_issued".into(),
-                                                        json!(token_issued),
-                                                    );
-                                                }
+                                            Some(Box::new(move |v| {
                                                 let _ = ob_pass.try_set(String::new());
+                                                let _ = ob_user.try_set(String::new());
                                                 let _ = ob_url.try_set(String::new());
-                                                let _ = ob_done.try_set(v);
+                                                let _ = ob_priv.try_set(false);
+                                                let _ = ob_hide_adult.try_set(true);
+                                                let _ = ob_done.try_set(json!({
+                                                    "channels_curated": i_field(&v, &["channels_curated"]),
+                                                    "channels_skipped_by_cap": i_field(&v, &["channels_skipped_by_cap"]),
+                                                }));
                                             })),
                                             Some(Box::new(move || {
                                                 let _ = ob_busy.try_set(false);
@@ -1952,16 +2025,14 @@ fn onboarding_wizard(app: AppState, ep: EndpointsState) -> AnyView {
                                 ),
                             ),
                         ),
-                        kit::progress_meter(
-                            pct,
-                            if est_ch > 480 { "warn" } else { "accent" },
-                            "Plex 480-channel lineup capacity",
+                        dom::el2("stack g-6",
+                            kit::progress_meter(pct, if est_ch > cap { "warn" } else { "accent" }, "Channel import limit"),
+                            if est_ch > cap {
+                                dom::div_t("banner warn", crate::api::sbuf!("Only the first ", cap, " channels will be imported. Choose fewer categories to keep the full selection."))
+                            } else {
+                                dom::div_s("field-hint", "Players with access to all channels can see new channels. Connect a new player separately in Client links.")
+                            },
                         ),
-                        kit::field("Filter categories", kit::text_inp(
-                            "input-sm",
-                            "Up to 100 shown",
-                            ob_filter,
-                        )),
                         dom::el("lt-cat-grid", cat_checks),
                     )
                 })),
@@ -1971,13 +2042,12 @@ fn onboarding_wizard(app: AppState, ep: EndpointsState) -> AnyView {
                         return dom::empty();
                     }
                     let cur = i_field(&done, &["channels_curated"]);
-                    let token_issued = done
-                        .get("client")
-                        .is_some_and(|c| b_field(c, &["token_issued"]));
+                    let skipped = i_field(&done, &["channels_skipped_by_cap"]);
                     let mut kids = vec![dom::strong_t(crate::api::fmt_wrap("Imported ", &cur, " channels"))];
-                    if token_issued {
-                        kids.push(dom::div_t("field-hint", "Use the client token you saved with the link templates below.".into()));
+                    if skipped > 0 {
+                        kids.push(dom::div_t("banner warn", crate::api::fmt_wrap("Skipped ", &skipped, " channels over the import limit.")));
                     }
+                    kids.push(dom::div_s("field-hint", "To connect a new player, open Client links below and choose Issue Token."));
                     kids.push(dom::btn("btn sm primary", "Open Guide", move || {
                         app.navigate(crate::state::Route::Ops(crate::state::OpsTab::LiveTv(crate::state::LiveTvSubTab::Guide)))
                     }));
@@ -1989,8 +2059,79 @@ fn onboarding_wizard(app: AppState, ep: EndpointsState) -> AnyView {
 }
 
 #[cfg(test)]
+mod client_access {
+    use super::*;
+
+    #[test]
+    fn cancel_and_success_clear_access_for_the_next_player() {
+        Owner::new().with(|| {
+            let ep = EndpointsState::new();
+            ep.show_add_client.set(true);
+            for field in [ep.cl_name, ep.cl_profile, ep.cl_xc_user, ep.cl_cidrs] {
+                field.set("previous".into());
+            }
+            ep.cl_adult.set(true);
+            ep.cl_vod.set(true);
+            ep.cl_max_streams.set("12".into());
+            for grant in [ep.cl_hdhr, ep.cl_m3u, ep.cl_xc] {
+                grant.set(false);
+            }
+            ep.clear_client_form();
+            assert!(!ep.show_add_client.get_untracked() && !ep.cl_adult.get_untracked());
+            assert!(!ep.cl_vod.get_untracked());
+            assert_eq!(ep.cl_max_streams.get_untracked(), "2");
+            for field in [ep.cl_name, ep.cl_profile, ep.cl_xc_user, ep.cl_cidrs] {
+                assert!(field.get_untracked().is_empty());
+            }
+            for grant in [ep.cl_hdhr, ep.cl_m3u, ep.cl_xc] {
+                assert!(grant.get_untracked());
+            }
+        });
+    }
+
+    #[test]
+    fn show_secrets_only_for_granted_methods() {
+        let mut reply = json!({
+            "client": {"allow_xc":true, "allow_m3u":false, "allow_hdhr":false},
+            "token_once":"token", "xc_username":"user", "xc_password_once":"pass"
+        });
+        assert_eq!(player_secrets(&reply), ("", "user", "pass"));
+        reply["client"] = json!({"allow_xc":false, "allow_m3u":true});
+        assert_eq!(player_secrets(&reply), ("token", "", ""));
+    }
+
+    #[test]
+    fn limits_and_inactive_credentials_are_explicit() {
+        for invalid in ["", " ", "-1", "0", "1.5", "33", "many"] {
+            assert_eq!(stream_limit(invalid), None);
+        }
+        assert_eq!(stream_limit("1"), Some(1));
+        assert_eq!(stream_limit("32"), Some(32));
+        assert_eq!(inactive_reason(&json!({"enabled":true})), None);
+        assert_eq!(inactive_reason(&json!({"enabled":false})), Some("Disabled"));
+        assert_eq!(
+            inactive_reason(&json!({"enabled":false, "revoked_at":"2026-04-01T00:00:00Z"})),
+            Some("Revoked")
+        );
+    }
+}
+
+#[cfg(test)]
 mod category_review {
     use super::*;
+
+    #[test]
+    fn importing_channels_never_changes_player_grants_and_plex_is_optional() {
+        for plex in [false, true] {
+            let payload = channel_import(json!({"kind":"m3u"}), plex);
+            assert_eq!(payload["create_client_token"].as_bool(), Some(false));
+            assert_eq!(payload["create_plex_profile"].as_bool(), Some(plex));
+            assert_eq!(
+                payload["max_channels_cap"].as_i64(),
+                Some(if plex { 480 } else { 5_000 })
+            );
+        }
+    }
 
     #[test]
     fn empty_or_hidden_selections_cannot_import_every_group() {
