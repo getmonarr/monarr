@@ -5992,6 +5992,22 @@ async fn qbit_531_managed_hook_tuner_db_and_read_only_guards() {
         assert_eq!(created["ok"], true);
         assert_eq!(created["private"], true);
         assert_eq!(created["btn_preflight"]["ok"], true);
+        let path = std::path::Path::new(created["output_path"].as_str().unwrap());
+        let first = std::fs::read(path).unwrap();
+        for preview in [true, false] {
+            let result = rt
+                .torrent_create(json!({
+                    "mode": "local",
+                    "source_path": media_file.to_string_lossy(),
+                    "fail_if_exists": true,
+                    "dry_run": preview,
+                }))
+                .await;
+            assert!(
+                matches!(result, Err(MonarrError::Policy(msg)) if msg.contains("already exists"))
+            );
+        }
+        assert_eq!(std::fs::read(path).unwrap(), first);
         assert!(
             !serde_json::to_string(&created)
                 .unwrap()

@@ -470,7 +470,11 @@ impl MonarrRuntime {
     }
 
     #[cfg(all(feature = "bt-external", feature = "maker"))]
-    pub(super) fn write_private_file_0600(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
+    fn write_private_file_0600(
+        path: &std::path::Path,
+        bytes: &[u8],
+        create_new: bool,
+    ) -> Result<()> {
         use std::io::Write;
         if let Ok(meta) = std::fs::symlink_metadata(path) {
             if meta.file_type().is_symlink() {
@@ -485,29 +489,33 @@ impl MonarrRuntime {
                 std::fs::create_dir_all(parent)?;
             }
         }
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true);
+        if create_new {
+            options.create_new(true);
+        } else {
+            options.create(true).truncate(true);
+        }
         #[cfg(unix)]
         {
-            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-            let mut f = std::fs::OpenOptions::new()
-                .create(true)
-                .truncate(true)
-                .write(true)
-                .mode(0o600)
-                .open(path)?;
-            f.write_all(bytes)?;
-            f.sync_all()?;
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
         }
-        #[cfg(not(unix))]
+        let mut f = match options.open(path) {
+            Err(err) if create_new && err.kind() == std::io::ErrorKind::AlreadyExists => {
+                return Err(MonarrError::Policy(
+                    "A torrent already exists here. Choose a different output file.".into(),
+                ));
+            }
+            result => result?,
+        };
+        #[cfg(unix)]
         {
-            let mut f = std::fs::OpenOptions::new()
-                .create(true)
-                .truncate(true)
-                .write(true)
-                .open(path)?;
-            f.write_all(bytes)?;
-            f.sync_all()?;
+            use std::os::unix::fs::PermissionsExt;
+            f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
         }
+        f.write_all(bytes)?;
+        f.sync_all()?;
         Ok(())
     }
 
@@ -4772,7 +4780,7 @@ impl MonarrRuntime {
                             in_canon.clone()
                         };
                         let edited = monarr_maker::edit_torrent_announce(&raw_bytes, &edit_opts)?;
-                        Self::write_private_file_0600(&out_path, &edited.bytes)?;
+                        Self::write_private_file_0600(&out_path, &edited.bytes, false)?;
                         return Ok(json!({
                             "ok": true,
                             "mode": "local",
@@ -4937,6 +4945,18 @@ impl MonarrRuntime {
                         default_out_dir.join(format!("{base}.torrent"))
                     };
 
+                    // New UI requests never replace an existing torrent. Keep the API's
+                    // established replacement behavior for older callers. The open below
+                    // also enforces this if another writer wins the race after preview.
+                    let create_new = req
+                        .get("fail_if_exists")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    if create_new && out_path.try_exists()? {
+                        return Err(MonarrError::Policy(
+                            "A torrent already exists here. Choose a different output file.".into(),
+                        ));
+                    }
                     if dry_run {
                         return Ok(json!({
                             "ok": true,
@@ -5013,7 +5033,7 @@ impl MonarrRuntime {
                             allow_bep52,
                             true,
                         )?;
-                        Self::write_private_file_0600(&out_c, &built.bytes)?;
+                        Self::write_private_file_0600(&out_c, &built.bytes, create_new)?;
                         Ok(built)
                     })
                     .await
