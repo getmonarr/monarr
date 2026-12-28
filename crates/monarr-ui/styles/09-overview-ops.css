@@ -992,3 +992,7 @@
 .setup-options .flex { align-items:flex-end; }
 .setup-downloads > .card { padding:0; border:none; box-shadow:none; }
 .setup-downloads[open] > summary { margin-bottom:12px; }
+
+#collection-form-title { margin:0; scroll-margin-top:100px; }
+.collection-fields { align-items:end; }
+.collection-form { border:0; margin:0; padding:0; min-inline-size:0; }

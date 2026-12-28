@@ -656,7 +656,37 @@ pub fn library_view(tab: Signal<LibraryTab>) -> AnyView {
             LibraryTab::Duplicates => super::ops::cleanup::workspace(app),
             LibraryTab::Storage => super::ops::storage::workspace(app),
             LibraryTab::Youtube => youtube_workspace(app),
-            LibraryTab::Collections => collections_workspace(app),
+            LibraryTab::Collections => {
+                let active = Memo::new(move |_| app.module_active("collections"));
+                dyn_v(move || {
+                    if active.get() {
+                        return collections_workspace(app);
+                    }
+                    if app.modules.with(Vec::is_empty) {
+                        return div_s("card", "Checking collections…");
+                    }
+                    let detail = if app.is_module_compiled("collections") {
+                        "Turn on Collections to organize Plex shelves and preview poster badges."
+                    } else {
+                        "This installation does not include Collections. You can still organize your library with groups."
+                    };
+                    el1(
+                        "page-wrap",
+                        empty_state_actions(
+                            "Collections are unavailable",
+                            detail,
+                            vec![
+                                btn("btn primary", "Open module settings", move || {
+                                    app.open_modules("collections")
+                                }),
+                                btn("btn", "Open Library", move || {
+                                    app.navigate(Route::Library(LibraryTab::All))
+                                }),
+                            ],
+                        ),
+                    )
+                })
+            }
             LibraryTab::Schedule => crate::views::schedule::schedule_view(),
         }),
     )

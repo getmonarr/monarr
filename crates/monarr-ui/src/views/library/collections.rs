@@ -133,7 +133,7 @@ impl RuleForm {
             match res {
                 Ok(_) => {
                     self.edit(&Value::Null);
-                    app.toast("ok", "Saved disabled. Preview the rule before enabling it.");
+                    app.toast("ok", "Draft saved. Preview titles before enabling it.");
                     app.trigger_refresh();
                 }
                 Err(e) => app.toast("danger", e.to_string()),
@@ -141,24 +141,109 @@ impl RuleForm {
         });
     }
     fn render(self, app: AppState, data: RwSignal<Value>) -> AnyView {
-        crate::components::dom::el3("card stack", dyn_v(move || strong_t(if self.id.get().is_empty(){"Create a collection"}else{"Edit collection · saving disables the rule until reviewed"}.into())), crate::components::dom::div_s("overview-detail", "Choose a Plex library, name the shelf and decide which titles belong. New shelves only add matching titles."), el("collection-fields",vec![
-                select_ex("","","Library",Box::new(move||self.target.get()),Box::new(move|v|self.target.set(v)),Box::new(move||{
-                    let mut opts=vec![("".into(),"Choose a library".into())];
-                    for s in arr_field(&data.get(),&["sections"]){
-                        let kind=if s_field(s,&["kind"])=="show"{"tv"}else{"movie"};
-                        opts.push((crate::api::sbuf!(kind, ":", s_field(s,&["key"])), crate::api::sbuf!(s_field(s,&["title"]), " · ", kind)));
+        let library = labelled_control(
+            "Plex library",
+            select_ex(
+                "",
+                "",
+                "Plex library",
+                Box::new(move || self.target.get()),
+                Box::new(move |v| self.target.set(v)),
+                Box::new(move || {
+                    let mut opts = vec![("".into(), "Choose a library".into())];
+                    for section in arr_field(&data.get(), &["sections"]) {
+                        let kind = if s_field(section, &["kind"]) == "show" {
+                            "tv"
+                        } else {
+                            "movie"
+                        };
+                        opts.push((
+                            format!("{kind}:{}", s_field(section, &["key"])),
+                            format!("{} · {kind}", s_field(section, &["title"])),
+                        ));
                     }
-                    opts.extend([("movie:".to_owned(),"All movie libraries".to_owned()),("tv:".to_owned(),"All series libraries".to_owned())]);
+                    opts.extend([
+                        ("movie:".to_owned(), "All movie libraries".to_owned()),
+                        ("tv:".to_owned(), "All series libraries".to_owned()),
+                    ]);
                     opts
-                })),
-                input_aria("text","","Collection name","Collection name",self.name,None),
-                select_static("","Condition",self.condition,CONDITIONS),
-                dyn_v(move||if self.condition.get()=="all_items" {crate::components::dom::div_s("banner warn", "Matches every title of this kind in the selected library.")}
-                    else{input_aria("text","",if self.condition.get().starts_with("year"){"2026"}else{"Condition value"},"Condition value",self.value,None)}),
-                select_static("","Schedule",self.schedule,&[("never","Manual updates only"),("all","Use the automatic collection schedule")]),
-                btn_busy_lbl("btn primary","Save disabled draft","Saving…",Box::new(move||self.saving.get()),Box::new(move||self.save(app))),
-                show_if(move||!self.id.get().is_empty(),move||btn("btn sm","Cancel edit",move||self.edit(&Value::Null))),
-            ]))
+                }),
+            ),
+        );
+        let condition = labelled_control(
+            "Include titles when",
+            select_ex(
+                "",
+                "",
+                "Include titles when",
+                Box::new(move || self.condition.get()),
+                Box::new(move |field| {
+                    let same_year = field.starts_with("year")
+                        && self.condition.with_untracked(|old| old.starts_with("year"));
+                    if !same_year {
+                        self.value.set(String::new());
+                    }
+                    self.condition.set(field);
+                }),
+                Box::new(|| {
+                    CONDITIONS
+                        .iter()
+                        .map(|&(id, label)| (id.into(), label.into()))
+                        .collect()
+                }),
+            ),
+        );
+        let value = dyn_v(move || match self.condition.get().as_str() {
+            "all_items" => div_s("banner warn", "Every title in this library will match."),
+            "genre" => field_input("Genre", "Comedy", self.value),
+            "title_contains" => field_input("Words in the title", "Planet", self.value),
+            "studio" => field_input("Studio name", "Studio name", self.value),
+            _ => field_input("Release year", "2026", self.value),
+        });
+        let fields = el(
+            "collection-fields",
+            vec![
+                library,
+                field_input("Collection name", "Movies from 2026", self.name),
+                condition,
+                value,
+                field_select(
+                    "Updates once enabled",
+                    self.schedule,
+                    &[
+                        ("never", "Manual updates only"),
+                        ("all", "Use the automatic schedule"),
+                    ],
+                ),
+            ],
+        );
+        let actions = el2(
+            "flex wrap g-8",
+            btn_busy_lbl(
+                "btn primary",
+                "Save draft",
+                "Saving…",
+                Box::new(move || self.saving.get()),
+                Box::new(move || self.save(app)),
+            ),
+            show_if(
+                move || !self.id.get().is_empty(),
+                move || btn("btn sm", "Cancel edit", move || self.edit(&Value::Null)),
+            ),
+        );
+        el("card stack",vec![
+            view!{<h3 tabindex="-1" id="collection-form-title">{move ||if self.id.with(String::is_empty) {"Create a collection"}else{"Edit collection"}}</h3>}.into_any(),
+            dyn_v(move ||if self.id.with(String::is_empty) {
+                div_s("overview-detail","Save a draft to preview matching titles. It won’t change Plex until you enable and run it.")
+            } else {
+                div_s("banner warn","Saving this edit pauses the rule. Review the new matches before enabling it again.")
+            }),
+            show_if(move ||data.with(|v| !v.is_null() && arr_field(v,&["sections"]).is_empty()),move || {
+                el2("flex wrap ai-c g-8",div_s("field-hint","No individual Plex libraries found. You can still draft a shelf for all movies or all series."),
+                    btn("btn sm","Check Plex",move||app.navigate(Route::Ops(crate::state::OpsTab::Plex))))
+            }),
+            fieldset_dis("stack collection-form",Box::new(move||self.saving.get()),vec![fields,actions])
+        ])
     }
 }
 
@@ -238,7 +323,22 @@ fn rule_list(app: AppState, data: RwSignal<Value>, form: RuleForm, posters: bool
                     && matches!(s_field(rule, &["schedule_cron"]), "" | "never" | "all")
                     && rule.get("source_yaml_hash").is_none_or(Value::is_null)
                 {
-                    actions.push(btn("btn sm", "Edit conditions", move || form.edit(&edit)));
+                    actions.push(btn("btn sm", "Edit conditions", move || {
+                        if form.saving.get_untracked() {
+                            return;
+                        }
+                        form.edit(&edit);
+                        request_animation_frame(|| {
+                            if let Some(node) =
+                                crate::api::document().get_element_by_id("collection-form-title")
+                            {
+                                if let Some(el) = node.dyn_ref::<web_sys::HtmlElement>() {
+                                    let _ = el.focus();
+                                }
+                                node.scroll_into_view();
+                            }
+                        });
+                    }));
                 }
                 let r = rule.clone();
                 actions.push(btn_dyn(
@@ -325,15 +425,11 @@ fn rule_list(app: AppState, data: RwSignal<Value>, form: RuleForm, posters: bool
             ));
         }
         if rows.is_empty() {
-            return div_t(
-                "field-hint",
-                if posters {
-                    "No automatic poster rules."
-                } else {
-                    "No saved collections. Save a draft to preview matching titles."
-                }
-                .into(),
-            );
+            return if posters {
+                div_s("field-hint", "No automatic poster rules.")
+            } else {
+                empty()
+            };
         }
         if !posters {
             rows.push(dyn_v(move||{
@@ -451,6 +547,8 @@ fn poster_editor(app: AppState) -> AnyView {
     let busy = sig_bool(false);
     let error = sig_str("");
     let load_error = sig_bool(false);
+    let finding = sig_bool(false);
+    let last_query = sig_str("");
     let res = sig_bool(true);
     let hdr = sig_bool(false);
     let audio = sig_bool(false);
@@ -473,6 +571,8 @@ fn poster_editor(app: AppState) -> AnyView {
     });
     let fetch = move || {
         let term = query.get_untracked();
+        finding.set(true);
+        last_query.set(term.trim().into());
         let n = generation.get_untracked().wrapping_add(1);
         generation.set(n);
         selection.set(String::new());
@@ -487,6 +587,7 @@ fn poster_editor(app: AppState) -> AnyView {
             if generation.try_get_untracked() != Some(n) {
                 return;
             }
+            finding.set(false);
             match data {
                 Ok(v) => choices.set(
                     v.as_array()
@@ -600,19 +701,35 @@ fn poster_editor(app: AppState) -> AnyView {
         });
     };
     el("card stack",vec![
-        crate::components::dom::strong_s("Choose a title and the badges to show"),
-        crate::components::dom::div_s("overview-detail", "Preview a linked Plex poster. Applying changes the artwork people see and leaves the media file alone."),
-        crate::components::dom::el3("collection-fields", input_aria("search","","Search by title","Search titles for a poster",query,Some(Box::new(fetch))), btn("btn sm","Find titles",fetch), select_ex("","","Choose a title",Box::new(move ||selection.get()),Box::new(move|v|selection.set(v)),Box::new(move||{
+        strong_s("Preview a poster"),
+        crate::components::dom::div_s("overview-detail", "Choose a title linked to Plex. Changing a poster updates the artwork people see. Your video files stay the same."),
+        el2("collection-fields", labelled_control("Search your library",input_aria("search","","Title","Search your library",query,Some(Box::new(fetch)))),
+            btn_busy_lbl("btn sm","Find titles","Searching…",Box::new(move||finding.get()),Box::new(fetch))),
+        dyn_v(move|| {
+            if finding.get(){return div_s("field-hint","Looking for titles…")}
+            if load_error.get(){return div_s("banner warn","Could not load titles. Choose Find titles to try again.")}
+            if !choices.with(|items| items.iter().any(|it| !item_is_youtube(it) && !item_is_podcast(it))) {
+                return if last_query.with(String::is_empty) {
+                    el2("flex wrap ai-c g-8",div_s("field-hint","Add a title to the library first, then link it to Plex to preview its poster."),
+                        btn("btn","Open Library",move||app.navigate(Route::Library(LibraryTab::All))))
+                } else {
+                    el2("flex wrap ai-c g-8",div_s("field-hint","No matching titles."),btn("btn","Clear search",move || {query.set(String::new());fetch();}))
+                };
+            }
+            labelled_control("Choose a title",select_ex("","","Choose a title",Box::new(move || selection.get()),Box::new(move|v|selection.set(v)),Box::new(move||{
                 let mut opts=vec![("".to_owned(),"Choose a title".to_owned())];
                 opts.extend(choices.get().iter().filter(|it|!item_is_youtube(it)&&!item_is_podcast(it)).map(|it|(s_field(it,&["id"]).to_owned(),format_item_label(it))));
                 opts
-            }))),
-        show_if(move||load_error.get(),||text("Library unavailable. Use Find titles to retry.")),
-        el("flex wrap",vec![
-            checkbox_row("check-row","Resolution",res),checkbox_row("check-row","HDR",hdr),checkbox_row("check-row","Audio",audio),
-            checkbox_row("check-row","Audio languages",languages),checkbox_row("check-row","Ratings",ratings),checkbox_row("check-row","Status",status),checkbox_row("check-row","Top 250",top)
-        ]),
-        crate::components::dom::el2("flex wrap", btn_dyn(||"btn primary",move||busy.get()||selection.get().is_empty(),||"Preview poster".into(),generate), checkbox_row("check-row","Build a bulk selection",bulk)),
+            })))
+        }),
+        show_if(move||!selection.with(String::is_empty),move || el("stack g-8",vec![
+            strong_s("Badges to include"),
+            el("flex wrap",vec![
+                checkbox_row("check-row","Resolution",res),checkbox_row("check-row","HDR",hdr),checkbox_row("check-row","Audio",audio),
+                checkbox_row("check-row","Audio languages",languages),checkbox_row("check-row","Ratings",ratings),checkbox_row("check-row","Status",status),checkbox_row("check-row","Top 250",top)
+            ]),
+            el2("flex wrap", btn_dyn(||"btn primary",move||busy.get()||selection.get().is_empty(),||"Preview poster".into(),generate), checkbox_row("check-row","Review several posters together",bulk)),
+        ])),
         dyn_v(move||if busy.get(){crate::components::dom::div_s("field-hint", "Checking artwork…")}else if !error.get().is_empty(){div_t("banner warn sensitive-text",error.get())}else{empty()}),
         dyn_v(move||{
             let v=preview.get();if v.is_null(){return empty()}
@@ -633,7 +750,7 @@ fn poster_editor(app: AppState) -> AnyView {
                 actions.push(crate::components::dom::div_s("banner warn", "This changes only the listed artwork in Plex. If an upload fails, earlier uploads may remain. Restores require a verified backup and unchanged remote artwork."));
                 actions.push(crate::components::dom::el2("flex wrap", btn("btn","Cancel",move||confirm.set(false)), btn_s("btn danger",crate::api::sbuf!("Confirm ", count, " ", if count==1{"poster update"}else{"poster updates"}),apply)));
             }else{
-                actions.push(btn_dyn(||"btn primary",move||busy.get(),move||if bulk.get(){"Review bulk update"}else{"Review this poster update"}.into(),move||confirm.set(true)));
+                actions.push(btn_dyn(||"btn primary",move||busy.get(),move||if bulk.get(){"Review selected posters"}else{"Review this poster update"}.into(),move||confirm.set(true)));
             }
             el("subbox stack",actions)
         }),
