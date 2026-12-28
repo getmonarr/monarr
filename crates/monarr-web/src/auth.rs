@@ -1104,7 +1104,23 @@ pub(crate) fn seerr_session_allowed_route(
     }
     if *method == Method::GET
         && (sub.starts_with("/api/v1/discover/")
-            || sub == "/api/v1/search"
+            || matches!(
+                sub,
+                "/api/v1/search"
+                    | "/api/v1/search/company"
+                    | "/api/v1/search/keyword"
+                    | "/api/v1/watchproviders/regions"
+                    | "/api/v1/watchproviders/movies"
+                    | "/api/v1/watchproviders/tv"
+                    | "/api/v1/certifications/movie"
+                    | "/api/v1/certifications/tv"
+            )
+            || ["/api/v1/studio/", "/api/v1/network/", "/api/v1/keyword/"]
+                .iter()
+                .any(|prefix| {
+                    sub.strip_prefix(prefix)
+                        .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
+                })
             || sub.starts_with("/api/v1/genres/")
             || sub == "/api/v1/regions"
             || sub == "/api/v1/languages"

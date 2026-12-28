@@ -2346,13 +2346,14 @@ pub(super) async fn seerr_discover_keyword(
         Ok(id) => id,
         Err(resp) => return resp,
     };
-    let page = q.page.unwrap_or(1).clamp(1, 50);
+    let page = q.page.unwrap_or(1).clamp(1, 500);
     run_discover_list(
         &st,
         json!({
             "mode": "discover",
             "kind": "movie",
             "keyword": keyword_id.to_string(),
+            "language": q.language,
             "page": page,
         }),
         Some("movie"),
@@ -2370,13 +2371,14 @@ pub(super) async fn seerr_discover_studio(
         Ok(id) => id,
         Err(resp) => return resp,
     };
-    let page = q.page.unwrap_or(1).clamp(1, 50);
+    let page = q.page.unwrap_or(1).clamp(1, 500);
     run_discover_list(
         &st,
         json!({
             "mode": "discover",
             "kind": "movie",
             "studio": studio_id.to_string(),
+            "language": q.language,
             "page": page,
         }),
         Some("movie"),
@@ -2394,13 +2396,14 @@ pub(super) async fn seerr_discover_network(
         Ok(id) => id,
         Err(resp) => return resp,
     };
-    let page = q.page.unwrap_or(1).clamp(1, 50);
+    let page = q.page.unwrap_or(1).clamp(1, 500);
     run_discover_list(
         &st,
         json!({
             "mode": "discover",
             "kind": "tv",
             "network": network_id.to_string(),
+            "language": q.language,
             "page": page,
         }),
         Some("tv"),
@@ -3458,7 +3461,7 @@ pub(super) async fn seerr_blocklist_collection_add(
     let (parts, title, invalid_status) = if let Some(parts) = supplied {
         (parts, None, StatusCode::BAD_REQUEST)
     } else {
-        collection = match load_collection(&st, collection_id).await {
+        collection = match load_collection(&st, collection_id, None).await {
             Ok(value) => value,
             Err(resp) => return resp,
         };
@@ -3515,11 +3518,15 @@ fn collection_movies(parts: &Value) -> Option<Vec<(u64, Option<String>)>> {
         .collect()
 }
 
-async fn load_collection(st: &WebAppState, id: u64) -> std::result::Result<Value, Response> {
+async fn load_collection(
+    st: &WebAppState,
+    id: u64,
+    language: Option<String>,
+) -> std::result::Result<Value, Response> {
     let raw = st
         .control
         .submit_request(json!({
-            "__discover": {"mode":"collection", "tmdb_id":id}
+            "__discover": {"mode":"collection", "tmdb_id":id, "language":language}
         }))
         .await
         .map_err(|e| seerr_err_response(&e))?;
@@ -3684,6 +3691,7 @@ pub(super) async fn seerr_tv_season_detail(
     State(st): State<WebAppState>,
     eff_cfg_ext: Option<Extension<EffectiveWebConfig>>,
     AxumPath((raw_tv_id, raw_season)): AxumPath<(String, String)>,
+    Query(q): Query<DiscoverPageQuery>,
 ) -> Response {
     let eff_cfg = effective_web_config(&st, eff_cfg_ext.as_ref());
     if !eff_cfg.enable_seerr_compat {
@@ -3697,76 +3705,50 @@ pub(super) async fn seerr_tv_season_detail(
         Ok(n) => n,
         Err(resp) => return resp,
     };
-    match st
+    let raw = match st
         .control
         .submit_request(json!({
             "__discover": {
-                "mode": "season",
-                "kind": "tv",
-                "tmdb_id": tv_id,
-                "season_number": season_number,
+                "mode":"season", "kind":"tv", "tmdb_id":tv_id,
+                "season_number":season_number, "language":q.language,
             }
         }))
         .await
     {
-        Ok(v) if v.get("episodes").is_some() || v.get("seasonNumber").is_some() => {
-            Json(v).into_response()
-        }
-        Ok(_) | Err(_) => match st
-            .control
-            .submit_request(json!({
-                "__discover": {
-                    "mode": "detail",
-                    "kind": "tv",
-                    "tmdb_id": tv_id,
-                }
-            }))
-            .await
-        {
-            Ok(detail) => {
-                let season_meta = detail
-                    .get("seasons")
-                    .and_then(Value::as_array)
-                    .and_then(|arr| {
-                        arr.iter().find(|s| {
-                            s.get("season_number")
-                                .or_else(|| s.get("seasonNumber"))
-                                .and_then(Value::as_u64)
-                                == Some(season_number)
-                        })
-                    })
-                    .cloned();
-                let name = season_meta
-                    .as_ref()
-                    .and_then(|s| s.get("name"))
-                    .and_then(Value::as_str)
-                    .map(ToOwned::to_owned)
-                    .unwrap_or_else(|| format!("Season {season_number}"));
-                let episode_count = season_meta
-                    .as_ref()
-                    .and_then(|s| s.get("episode_count").or_else(|| s.get("episodeCount")))
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
-                Json(json!({
-                    "id": season_meta.as_ref().and_then(|s| s.get("id")).cloned().unwrap_or_else(|| json!(season_number)),
-                    "seasonNumber": season_number,
-                    "name": name,
-                    "overview": season_meta.as_ref().and_then(|s| s.get("overview")).cloned().unwrap_or(json!("")),
-                    "posterPath": season_meta.as_ref().and_then(|s| s.get("poster_path")).cloned().unwrap_or(Value::Null),
-                    "episodeCount": episode_count,
-                    "episodes": [],
-                }))
-                .into_response()
-            }
-            Err(e) => seerr_err_response(&e),
-        },
-    }
+        Ok(v) => v,
+        Err(e) => return seerr_err_response(&e),
+    };
+    let Some(episodes) = raw["episodes"].as_array() else {
+        return json_err(
+            StatusCode::BAD_GATEWAY,
+            "The provider did not return an episode list.",
+        );
+    };
+    let episodes: Vec<_> = episodes
+        .iter()
+        .map(|episode| {
+            json!({
+                "id":episode["id"], "name":episode["name"], "overview":episode["overview"],
+                "airDate":episode["air_date"], "episodeNumber":episode["episode_number"],
+                "productionCode":episode["production_code"], "seasonNumber":season_number,
+                "showId":tv_id, "stillPath":episode["still_path"],
+                "voteAverage":episode["vote_average"], "voteCount":episode["vote_count"],
+            })
+        })
+        .collect();
+    Json(json!({
+        "id":raw["id"], "seasonNumber":season_number, "name":raw["name"],
+        "overview":raw["overview"], "airDate":raw["air_date"], "posterPath":raw["poster_path"],
+        "episodeCount":episodes.len(), "episodes":episodes,
+    }))
+    .into_response()
 }
 
 pub(super) async fn seerr_collection_detail(
     State(st): State<WebAppState>,
     eff_cfg_ext: Option<Extension<EffectiveWebConfig>>,
     AxumPath(raw_collection_id): AxumPath<String>,
+    Query(q): Query<DiscoverPageQuery>,
 ) -> Response {
     let eff_cfg = effective_web_config(&st, eff_cfg_ext.as_ref());
     if !eff_cfg.enable_seerr_compat {
@@ -3776,7 +3758,7 @@ pub(super) async fn seerr_collection_detail(
         Ok(id) => id,
         Err(resp) => return resp,
     };
-    let raw = match load_collection(&st, collection_id).await {
+    let raw = match load_collection(&st, collection_id, q.language).await {
         Ok(v) => v,
         Err(resp) => return resp,
     };
@@ -3798,6 +3780,7 @@ pub(super) async fn seerr_person_detail(
     State(st): State<WebAppState>,
     eff_cfg_ext: Option<Extension<EffectiveWebConfig>>,
     AxumPath(raw_person_id): AxumPath<String>,
+    Query(q): Query<DiscoverPageQuery>,
 ) -> Response {
     let eff_cfg = effective_web_config(&st, eff_cfg_ext.as_ref());
     if !eff_cfg.enable_seerr_compat {
@@ -3813,6 +3796,7 @@ pub(super) async fn seerr_person_detail(
             "__discover": {
                 "mode": "person",
                 "tmdb_id": person_id,
+                "language": q.language,
             }
         }))
         .await
@@ -3821,6 +3805,9 @@ pub(super) async fn seerr_person_detail(
             "id": raw.get("id").and_then(Value::as_u64).unwrap_or(person_id),
             "name": raw.get("name").cloned().unwrap_or_else(|| json!("")),
             "biography": raw.get("biography").cloned().unwrap_or(json!("")),
+            "alsoKnownAs": raw["also_known_as"], "gender": raw["gender"],
+            "popularity": raw["popularity"], "adult":raw["adult"],
+            "imdbId":raw["imdb_id"], "homepage":raw["homepage"],
             "birthday": raw.get("birthday").cloned().unwrap_or(Value::Null),
             "deathday": raw.get("deathday").cloned().unwrap_or(Value::Null),
             "placeOfBirth": raw.get("place_of_birth").or_else(|| raw.get("placeOfBirth")).cloned().unwrap_or(Value::Null),
@@ -3836,6 +3823,7 @@ pub(super) async fn seerr_person_combined_credits(
     State(st): State<WebAppState>,
     eff_cfg_ext: Option<Extension<EffectiveWebConfig>>,
     AxumPath(raw_person_id): AxumPath<String>,
+    Query(q): Query<DiscoverPageQuery>,
 ) -> Response {
     let eff_cfg = effective_web_config(&st, eff_cfg_ext.as_ref());
     if !eff_cfg.enable_seerr_compat {
@@ -3851,21 +3839,23 @@ pub(super) async fn seerr_person_combined_credits(
             "__discover": {
                 "mode": "person_credits",
                 "tmdb_id": person_id,
+                "language": q.language,
             }
         }))
         .await
     {
         Ok(raw) => {
-            let cast = raw
-                .get("cast")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
-            let crew = raw
-                .get("crew")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
+            let credits = |field: &str| {
+                raw[field]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .cloned()
+                    .map(|item| super::normalize_tmdb_item_to_seerr(item, None))
+                    .collect::<Vec<_>>()
+            };
+            let cast = credits("cast");
+            let crew = credits("crew");
             Json(json!({
                 "id": raw.get("id").and_then(Value::as_u64).unwrap_or(person_id),
                 "cast": cast,

@@ -6,6 +6,7 @@ import hashlib
 import json
 import re
 import subprocess
+import sys
 from collections import Counter
 from pathlib import Path
 
@@ -259,7 +260,10 @@ def candidate():
 
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
-    cli.add_argument("--json", action="store_true", help="emit all materialized rows")
+    output = cli.add_mutually_exclusive_group()
+    output.add_argument("--json", action="store_true", help="emit all materialized rows")
+    output.add_argument("--unmatched-csv", action="store_true",
+                        help="emit the case-sensitive gaps against the pinned specifications")
     cli.add_argument("--overlay", type=Path, help="local versioned observations outside the repo")
     cli.add_argument("--candidate", action="store_true",
                      help="include local source fingerprint and profile graph (Python 3.11+)")
@@ -286,6 +290,11 @@ def main():
         result["candidate"] = candidate()
     if opts.overlay:
         result["observations"] = list(overlay(opts.overlay, known))
+    if opts.unmatched_csv:
+        writer = csv.writer(sys.stdout, lineterminator="\n")
+        writer.writerow(["Application", "Method", "Pinned path"])
+        writer.writerows(row["key"].split(".", 2) for row in api if not row["case_sensitive"])
+        return
     if opts.json:
         result["capabilities"] = list(known.values())
     print(json.dumps(result, indent=2))

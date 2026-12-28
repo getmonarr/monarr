@@ -241,7 +241,11 @@ pub(super) async fn seerr_regions() -> Response {
 }
 
 pub(super) async fn seerr_languages() -> Response {
-    Json(json!([
+    Json(known_languages()).into_response()
+}
+
+pub(super) fn known_languages() -> Value {
+    json!([
         { "iso_639_1": "en", "english_name": "English", "name": "English" },
         { "iso_639_1": "es", "english_name": "Spanish", "name": "Español" },
         { "iso_639_1": "fr", "english_name": "French", "name": "Français" },
@@ -258,8 +262,7 @@ pub(super) async fn seerr_languages() -> Response {
         { "iso_639_1": "pl", "english_name": "Polish", "name": "Polski" },
         { "iso_639_1": "hi", "english_name": "Hindi", "name": "हिन्दी" },
         { "iso_639_1": "zh", "english_name": "Mandarin", "name": "普通话" },
-    ]))
-    .into_response()
+    ])
 }
 
 pub(super) fn project_seerr_user(raw: &Value) -> Value {

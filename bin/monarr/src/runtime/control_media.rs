@@ -3,6 +3,8 @@ use super::*;
 #[allow(unused_imports)]
 use chrono::Utc;
 
+#[cfg(feature = "requests")]
+mod discovery;
 #[cfg(all(feature = "media-subtitles", feature = "media-library"))]
 mod subtitle_provenance;
 #[cfg(feature = "media-subtitles")]
@@ -3243,10 +3245,12 @@ impl MonarrRuntime {
             .get("kind")
             .and_then(Value::as_str)
             .unwrap_or("movie");
-        let kind = MediaKind::parse(kind_s).unwrap_or(MediaKind::Movie);
-        let mt = if kind == MediaKind::Tv { "tv" } else { "movie" };
-        let studio_search = matches!(mode.as_str(), "company_search" | "studio_search");
-        if studio_search {
+        let kind = MediaKind::parse(kind_s)
+            .ok_or_else(|| MonarrError::Parse("Unknown discovery media type".into()))?;
+        if matches!(
+            mode.as_str(),
+            "company_search" | "studio_search" | "company" | "network"
+        ) {
             self.gate(kind.catalog_module()?)?;
         }
         let page = params
@@ -3254,16 +3258,11 @@ impl MonarrRuntime {
             .and_then(Value::as_u64)
             .unwrap_or(1)
             .clamp(1, 500);
+        let (endpoint, q_pairs, response) = discovery::plan(params, &mode, kind, page)?;
         let Some((api_key, base)) =
             resolve_tmdb_api_key_and_base(&self.config, &self.db, &self.vault).await
         else {
-            if mode == "detail" && matches!(kind, MediaKind::Movie | MediaKind::Tv) {
-                let tid = params
-                    .get("tmdb_id")
-                    .or_else(|| params.get("id"))
-                    .and_then(Value::as_u64)
-                    .filter(|&id| id > 0)
-                    .ok_or_else(|| MonarrError::Parse("missing positive 'tmdb_id'".into()))?;
+            if let discovery::ResponseKind::Title(tid) = response {
                 if let Some(mut detail) = self.local_catalog_discover_detail(kind, tid).await? {
                     self.enrich_discover_detail(&mut detail, kind).await;
                     return Ok(detail);
@@ -3273,9 +3272,6 @@ impl MonarrRuntime {
                 "TMDB API key is not configured for discovery".into(),
             ));
         };
-
-        let (endpoint, q_pairs, kind_scope) =
-            build_discover_tmdb_endpoint(params, &mode, kind, mt, page)?;
 
         let raw = fetch_tmdb_json_with_config(
             &self.http_pool,
@@ -3287,17 +3283,18 @@ impl MonarrRuntime {
         )
         .await?;
 
-        // Return company records unchanged. Native studio search applies the
-        // shared queue once, after combining studio movies and title matches.
-        if matches!(mode.as_str(), "genres" | "collection") || studio_search {
-            return Ok(raw);
-        }
-
-        if mode == "detail" {
-            let mut detail = raw;
-            self.enrich_discover_detail(&mut detail, kind).await;
-            return Ok(detail);
-        }
+        response.verify(&raw)?;
+        let kind_scope = match response {
+            discovery::ResponseKind::Title(_) => {
+                let mut detail = raw;
+                self.enrich_discover_detail(&mut detail, kind).await;
+                return Ok(detail);
+            }
+            discovery::ResponseKind::Titles(scope) => scope,
+            // Non-title metadata and native studio results bypass catalog scans.
+            // Studio search adds availability once after merging title matches.
+            _ => return Ok(raw),
+        };
 
         let catalog = self
             .db

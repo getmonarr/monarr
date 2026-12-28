@@ -4,6 +4,7 @@
 //! external Seerr clients (such as `living-room-gateway`) over Monarr's unified
 //! TMDB discovery, catalog/Plex availability, and `RequestsEngine` state.
 
+mod discovery;
 mod v1_extended;
 mod v1_routes;
 
@@ -144,8 +145,31 @@ pub fn router() -> Router<WebAppState> {
             post(v1_extended::seerr_auth_reset_password_confirm),
         )
         .route("/api/v1/search", get(seerr_search))
+        .route("/api/v1/search/company", get(discovery::search_company))
+        .route("/api/v1/search/keyword", get(discovery::search_keyword))
+        .route("/api/v1/studio/{studioId}", get(discovery::studio))
+        .route("/api/v1/network/{networkId}", get(discovery::network))
+        .route("/api/v1/keyword/{keywordId}", get(discovery::keyword))
+        .route("/api/v1/watchproviders/regions", get(discovery::regions))
+        .route(
+            "/api/v1/watchproviders/movies",
+            get(discovery::movie_providers),
+        )
+        .route("/api/v1/watchproviders/tv", get(discovery::tv_providers))
+        .route(
+            "/api/v1/certifications/movie",
+            get(discovery::movie_certifications),
+        )
+        .route(
+            "/api/v1/certifications/tv",
+            get(discovery::tv_certifications),
+        )
         .route("/api/v1/discover/trending", get(seerr_discover_trending))
-        .route("/api/v1/discover/movies", get(seerr_discover_movies))
+        .route("/api/v1/discover/movies", get(discovery::movies))
+        .route(
+            "/api/v1/discover/movies/language/{language}",
+            get(discovery::movie_language),
+        )
         .route(
             "/api/v1/discover/movies/upcoming",
             get(seerr_discover_movies_upcoming),
@@ -162,7 +186,11 @@ pub fn router() -> Router<WebAppState> {
             "/api/v1/discover/studio/{studioId}",
             get(v1_extended::seerr_discover_studio),
         )
-        .route("/api/v1/discover/tv", get(seerr_discover_tv))
+        .route("/api/v1/discover/tv", get(discovery::tv))
+        .route(
+            "/api/v1/discover/tv/language/{language}",
+            get(discovery::tv_language),
+        )
         .route(
             "/api/v1/discover/tv/upcoming",
             get(seerr_discover_tv_upcoming),
@@ -637,6 +665,9 @@ async fn run_discover_list(
     fallback_page: u64,
 ) -> Response {
     let search = payload["mode"] == "search_multi";
+    let language = payload["original_language"]
+        .as_str()
+        .map(discovery::language_label);
     match st
         .control
         .submit_request(json!({ "__discover": payload }))
@@ -644,6 +675,9 @@ async fn run_discover_list(
     {
         Ok(v) => {
             let mut page_json = normalize_discover_page(v, default_media_type, fallback_page);
+            if let Some(label) = language {
+                page_json["language"] = label;
+            }
             if !search {
                 use crate::auth::tracking::{filter_feed, Source};
                 if let Err(resp) = filter_feed(
@@ -668,7 +702,7 @@ async fn seerr_search(
     State(st): State<WebAppState>,
     Query(q): Query<DiscoverPageQuery>,
 ) -> Response {
-    let page = q.page.unwrap_or(1).clamp(1, 50);
+    let page = q.page.unwrap_or(1).clamp(1, 500);
     let query_str = q
         .query
         .as_deref()
@@ -689,6 +723,7 @@ async fn seerr_search(
         json!({
             "mode": "search_multi",
             "query": query_str,
+            "language": q.language,
             "page": page,
         }),
         None,
@@ -701,32 +736,15 @@ async fn seerr_discover_trending(
     State(st): State<WebAppState>,
     Query(q): Query<DiscoverPageQuery>,
 ) -> Response {
-    let page = q.page.unwrap_or(1).clamp(1, 50);
+    let page = q.page.unwrap_or(1).clamp(1, 500);
     run_discover_list(
         &st,
         json!({
             "mode": "trending_all",
+            "language": q.language,
             "page": page,
         }),
         None,
-        page,
-    )
-    .await
-}
-
-async fn seerr_discover_movies(
-    State(st): State<WebAppState>,
-    Query(q): Query<DiscoverPageQuery>,
-) -> Response {
-    let page = q.page.unwrap_or(1).clamp(1, 50);
-    run_discover_list(
-        &st,
-        json!({
-            "mode": "discover",
-            "kind": "movie",
-            "page": page,
-        }),
-        Some("movie"),
         page,
     )
     .await
@@ -736,12 +754,13 @@ async fn seerr_discover_movies_upcoming(
     State(st): State<WebAppState>,
     Query(q): Query<DiscoverPageQuery>,
 ) -> Response {
-    let page = q.page.unwrap_or(1).clamp(1, 50);
+    let page = q.page.unwrap_or(1).clamp(1, 500);
     run_discover_list(
         &st,
         json!({
             "mode": "upcoming_movies",
             "kind": "movie",
+            "language": q.language,
             "page": page,
         }),
         Some("movie"),
@@ -767,34 +786,17 @@ async fn seerr_discover_movie_genre(
         Ok(id) => id,
         Err(r) => return r,
     };
-    let page = q.page.unwrap_or(1).clamp(1, 50);
+    let page = q.page.unwrap_or(1).clamp(1, 500);
     run_discover_list(
         &st,
         json!({
             "mode": "discover",
             "kind": "movie",
             "genre": genre_id.to_string(),
+            "language": q.language,
             "page": page,
         }),
         Some("movie"),
-        page,
-    )
-    .await
-}
-
-async fn seerr_discover_tv(
-    State(st): State<WebAppState>,
-    Query(q): Query<DiscoverPageQuery>,
-) -> Response {
-    let page = q.page.unwrap_or(1).clamp(1, 50);
-    run_discover_list(
-        &st,
-        json!({
-            "mode": "discover",
-            "kind": "tv",
-            "page": page,
-        }),
-        Some("tv"),
         page,
     )
     .await
@@ -804,12 +806,13 @@ async fn seerr_discover_tv_upcoming(
     State(st): State<WebAppState>,
     Query(q): Query<DiscoverPageQuery>,
 ) -> Response {
-    let page = q.page.unwrap_or(1).clamp(1, 50);
+    let page = q.page.unwrap_or(1).clamp(1, 500);
     run_discover_list(
         &st,
         json!({
             "mode": "upcoming_tv",
             "kind": "tv",
+            "language": q.language,
             "page": page,
         }),
         Some("tv"),
@@ -827,13 +830,14 @@ async fn seerr_discover_tv_genre(
         Ok(id) => id,
         Err(r) => return r,
     };
-    let page = q.page.unwrap_or(1).clamp(1, 50);
+    let page = q.page.unwrap_or(1).clamp(1, 500);
     run_discover_list(
         &st,
         json!({
             "mode": "discover",
             "kind": "tv",
             "genre": genre_id.to_string(),
+            "language": q.language,
             "page": page,
         }),
         Some("tv"),
@@ -876,7 +880,7 @@ async fn seerr_genres(
     }
 }
 
-async fn run_detail(st: &WebAppState, kind: &str, raw_id: &str) -> Response {
+async fn run_detail(st: &WebAppState, kind: &str, raw_id: &str, q: DiscoverPageQuery) -> Response {
     let tmdb_id = match parse_positive_u64(raw_id, "tmdb_id") {
         Ok(id) => id,
         Err(r) => return r,
@@ -888,6 +892,7 @@ async fn run_detail(st: &WebAppState, kind: &str, raw_id: &str) -> Response {
                 "mode": "detail",
                 "kind": kind,
                 "tmdb_id": tmdb_id,
+                "language": q.language,
             }
         }))
         .await
@@ -902,8 +907,9 @@ async fn run_related(
     kind: &str,
     raw_id: &str,
     mode: &str,
-    page: u64,
+    q: DiscoverPageQuery,
 ) -> Response {
+    let page = q.page.unwrap_or(1).clamp(1, 500);
     let tmdb_id = match parse_positive_u64(raw_id, "tmdb_id") {
         Ok(id) => id,
         Err(r) => return r,
@@ -914,6 +920,7 @@ async fn run_related(
             "mode": mode,
             "kind": kind,
             "tmdb_id": tmdb_id,
+            "language": q.language,
             "page": page,
         }),
         Some(kind),
@@ -925,8 +932,9 @@ async fn run_related(
 async fn seerr_movie_detail(
     State(st): State<WebAppState>,
     AxumPath(id): AxumPath<String>,
+    Query(q): Query<DiscoverPageQuery>,
 ) -> Response {
-    run_detail(&st, "movie", &id).await
+    run_detail(&st, "movie", &id, q).await
 }
 
 async fn seerr_movie_recommendations(
@@ -934,14 +942,7 @@ async fn seerr_movie_recommendations(
     AxumPath(id): AxumPath<String>,
     Query(q): Query<DiscoverPageQuery>,
 ) -> Response {
-    run_related(
-        &st,
-        "movie",
-        &id,
-        "recommendations",
-        q.page.unwrap_or(1).clamp(1, 50),
-    )
-    .await
+    run_related(&st, "movie", &id, "recommendations", q).await
 }
 
 async fn seerr_movie_similar(
@@ -949,21 +950,15 @@ async fn seerr_movie_similar(
     AxumPath(id): AxumPath<String>,
     Query(q): Query<DiscoverPageQuery>,
 ) -> Response {
-    run_related(
-        &st,
-        "movie",
-        &id,
-        "similar",
-        q.page.unwrap_or(1).clamp(1, 50),
-    )
-    .await
+    run_related(&st, "movie", &id, "similar", q).await
 }
 
 async fn seerr_tv_detail(
     State(st): State<WebAppState>,
     AxumPath(id): AxumPath<String>,
+    Query(q): Query<DiscoverPageQuery>,
 ) -> Response {
-    run_detail(&st, "tv", &id).await
+    run_detail(&st, "tv", &id, q).await
 }
 
 async fn seerr_tv_recommendations(
@@ -971,14 +966,7 @@ async fn seerr_tv_recommendations(
     AxumPath(id): AxumPath<String>,
     Query(q): Query<DiscoverPageQuery>,
 ) -> Response {
-    run_related(
-        &st,
-        "tv",
-        &id,
-        "recommendations",
-        q.page.unwrap_or(1).clamp(1, 50),
-    )
-    .await
+    run_related(&st, "tv", &id, "recommendations", q).await
 }
 
 async fn seerr_tv_similar(
@@ -986,7 +974,7 @@ async fn seerr_tv_similar(
     AxumPath(id): AxumPath<String>,
     Query(q): Query<DiscoverPageQuery>,
 ) -> Response {
-    run_related(&st, "tv", &id, "similar", q.page.unwrap_or(1).clamp(1, 50)).await
+    run_related(&st, "tv", &id, "similar", q).await
 }
 
 fn reject_unexpected_query_params(
@@ -2156,6 +2144,10 @@ fn normalize_tmdb_item_to_seerr(mut val: Value, default_media_type: Option<&str>
     copy_camel(obj, "original_name", "originalName");
     copy_camel(obj, "original_language", "originalLanguage");
     copy_camel(obj, "imdb_id", "imdbId");
+    copy_camel(obj, "credit_id", "creditId");
+    copy_camel(obj, "genre_ids", "genreIds");
+    copy_camel(obj, "episode_count", "episodeCount");
+    copy_camel(obj, "origin_country", "originCountry");
 
     if !obj.contains_key("mediaType") {
         if let Some(mt) = obj
@@ -2859,6 +2851,24 @@ mod tests {
                         ])
                     }
                 })),
+                "keyword_search" => Ok(json!({
+                    "page":d["page"], "total_pages":7, "total_results":129,
+                    "results":[{"id":550, "name":"Ocean", "private_token":"omit"}]
+                })),
+                "keyword" | "company" | "network" => Ok(json!({
+                    "id":d["tmdb_id"], "name":"Ocean", "origin_country":"NZ",
+                    "logo_path":"/logo.png", "private_token":"omit"
+                })),
+                "watch_regions" => Ok(json!({"results":[
+                    {"iso_3166_1":"NZ","english_name":"New Zealand","native_name":"New Zealand","private_token":"omit"}
+                ]})),
+                "watch_providers" => Ok(json!({"results":[{
+                    "provider_id":17,"provider_name":"Ocean TV","logo_path":"/o.png",
+                    "display_priority":19, "display_priorities":{"NZ":3}, "private_token":"omit"
+                }]})),
+                "certifications" => Ok(json!({"certifications":{"NZ":[{
+                    "certification":"PG", "meaning":"Guidance", "order":1, "private_token":"omit"
+                }]}})),
                 "genres" => Ok(json!({
                     "genres": [{ "id": 28, "name": "Action" }]
                 })),
@@ -2866,10 +2876,10 @@ mod tests {
                     let snum = d.get("season_number").and_then(Value::as_u64).unwrap_or(1);
                     Ok(json!({
                         "id": 900 + snum,
-                        "seasonNumber": snum,
+                        "season_number": snum,
                         "name": format!("Season {snum}"),
                         "episodes": [
-                            { "id": 1001, "episodeNumber": 1, "name": "Good News About Hell" }
+                            { "id": 1001, "episode_number": 1, "name": "Good News About Hell", "show_id":d["tmdb_id"], "season_number":snum }
                         ]
                     }))
                 }
@@ -4130,6 +4140,115 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn seerr_discovery_metadata_is_private_typed_and_read_only() {
+        use axum::http::Method;
+        let ctrl = Arc::new(SeerrCompatTestControl::new());
+        let app = compat_app_with_lan_bypass(ctrl.clone(), true);
+        for (route, pointer, expected) in [
+            ("search/company?query=pixar", "/results/0/id", json!(3)),
+            (
+                "search/keyword?query=ocean&page=3",
+                "/totalResults",
+                json!(129),
+            ),
+            ("keyword/4", "/id", json!(4)),
+            ("studio/7", "/logoPath", json!("/logo.png")),
+            ("network/213", "/originCountry", json!("NZ")),
+            ("watchproviders/regions", "/0/iso_3166_1", json!("NZ")),
+            (
+                "watchproviders/movies?watchRegion=nz",
+                "/0/displayPriority",
+                json!(3),
+            ),
+            (
+                "watchproviders/tv?watchRegion=NZ",
+                "/0/name",
+                json!("Ocean TV"),
+            ),
+            (
+                "certifications/movie",
+                "/certifications/NZ/0/certification",
+                json!("PG"),
+            ),
+            ("certifications/tv", "/certifications/NZ/0/order", json!(1)),
+            (
+                "discover/movies/language/ja?language=en-US",
+                "/language/englishName",
+                json!("Japanese"),
+            ),
+            (
+                "discover/tv/language/ko?page=2",
+                "/language/iso_639_1",
+                json!("ko"),
+            ),
+        ] {
+            let path = format!("/seerr/api/v1/{route}");
+            let clean = path.split('?').next().unwrap();
+            assert!(
+                crate::auth::seerr_session_allowed_route(&Method::GET, clean, false, false),
+                "{path}"
+            );
+            assert!(!crate::auth::seerr_session_allowed_route(
+                &Method::POST,
+                clean,
+                false,
+                false
+            ));
+            let (status, _) = call_seerr(&app, "GET", &path, None, None).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{path}");
+            let (status, body) = call_seerr(&app, "GET", &path, Some("seerr-key-123"), None).await;
+            assert_eq!(status, StatusCode::OK, "{path}: {body}");
+            assert_eq!(body.pointer(pointer), Some(&expected), "{path}: {body}");
+            assert!(!body.to_string().contains("private_token"));
+            if !route.starts_with("discover") {
+                assert!(!body.to_string().contains("mediaInfo"));
+            }
+        }
+        assert!(!crate::auth::seerr_session_allowed_route(
+            &Method::GET,
+            "/seerr/api/v1/studio/7/edit",
+            false,
+            false
+        ));
+        let requests = ctrl.submitted.lock().unwrap();
+        assert!(requests
+            .iter()
+            .any(|r| r["__discover"]["original_language"] == "ja"
+                && r["__discover"]["language"] == "en-US"));
+    }
+
+    #[tokio::test]
+    async fn seerr_discovery_filters_survive_the_router_without_untrusted_fields() {
+        let ctrl = Arc::new(SeerrCompatTestControl::new());
+        let app = compat_app_with_lan_bypass(ctrl.clone(), true);
+        let key = Some("seerr-key-123");
+        for path in [
+            "discover/movies?mode=detail",
+            "discover/tv?network=5&network=6",
+            "discover/tv/language/english",
+            "keyword/0",
+            "search/keyword?query=%20",
+            "watchproviders/movies",
+            "watchproviders/tv?watchRegion=foo",
+        ] {
+            let (status, _) =
+                call_seerr(&app, "GET", &format!("/seerr/api/v1/{path}"), key, None).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{path}");
+        }
+        assert!(ctrl.submitted.lock().unwrap().is_empty());
+        let (status, body) = call_seerr(&app, "GET",
+            "/seerr/api/v1/discover/tv?network=42&genre=18&keywords=9%7C12&language=it-IT&page=3&voteCountGte=8", key, None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            ctrl.submitted.lock().unwrap().last().unwrap()["__discover"],
+            json!({
+                "kind":"tv","mode":"discover","network":"42","genre":"18","keywords":"9|12",
+                "language":"it-IT","page":3,"voteCountGte":"8"
+            })
+        );
+    }
+
+    #[tokio::test]
     async fn seerr_compat_auth_discover_detail_and_requests_work() {
         let ctrl = Arc::new(SeerrCompatTestControl::new());
         let app = compat_app_with_lan_bypass(ctrl.clone(), true);
@@ -4477,6 +4596,8 @@ mod tests {
             "/seerr/api/v1/movie/360/similar",
             "/seerr/api/v1/movie/360/recommendations",
             "/seerr/api/v1/discover/movies/upcoming",
+            "/seerr/api/v1/discover/movies/language/es",
+            "/seerr/api/v1/discover/tv/language/ja",
             "/seerr/api/v1/discover/keyword/42",
             "/seerr/api/v1/discover/studio/7",
             "/seerr/api/v1/discover/tv/network/213",
@@ -9239,6 +9360,9 @@ mod tests {
         .await;
         assert_eq!(s, StatusCode::OK, "{season}");
         assert_eq!(season["seasonNumber"], json!(1));
+        assert_eq!(season["episodeCount"], 1);
+        assert_eq!(season["episodes"][0]["episodeNumber"], 1);
+        assert_eq!(season["episodes"][0]["showId"], 95396);
 
         let (s, coll) = send_seerr_raw(
             &admin_app,
@@ -9266,6 +9390,7 @@ mod tests {
         .await;
         assert_eq!(s, StatusCode::OK, "{credits}");
         assert_eq!(credits["crew"].as_array().unwrap().len(), 1);
+        assert_eq!(credits["crew"][0]["mediaType"], "movie");
 
         // 5. Safe admin DELETE /api/v1/media/{mediaId}/file (1 route):
         //    delegates strictly to `detach_catalog_item_files`, never swallows errors,
