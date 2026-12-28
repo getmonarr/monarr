@@ -905,6 +905,18 @@ impl Database {
         Ok(())
     }
 
+    pub async fn catalog_revision(&self) -> Result<String> {
+        self.with_conn(|conn| {
+            conn.query_row(
+                "SELECT origin || '-' || revision FROM catalog_revision WHERE singleton=1",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))
+        })
+        .await
+    }
+
     pub async fn list_catalog_items(&self, kind: Option<MediaKind>) -> Result<Vec<CatalogItem>> {
         if kind.is_some_and(MediaKind::is_restricted) {
             return Ok(Vec::new());

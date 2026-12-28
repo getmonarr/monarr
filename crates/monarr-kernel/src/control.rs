@@ -308,6 +308,10 @@ pub trait ControlPlane: Send + Sync {
         Err(MonarrError::ModuleNotCompiled(ModuleId::BtExternal))
     }
 
+    /// None retains the legacy, unversioned catalog contract for other backends.
+    async fn catalog_revision(&self) -> Result<Option<String>> {
+        Ok(None)
+    }
     async fn library_quality(&self) -> Result<Value> {
         Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
     }

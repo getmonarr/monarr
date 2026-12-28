@@ -310,6 +310,9 @@ pub(crate) struct WebReadCache {
     onboarding_status_json: SingleFlightCache<Bytes>,
     transfers_unified: SingleFlightCache<CachedTransfers>,
     library_badges: SingleFlightCache<Marks>,
+    // Serialize stamp reads with invalidation. An older, slower observer
+    // must never install a previous revision after a new one.
+    catalog_stamp: tokio::sync::Mutex<Option<String>>,
     library_all: SingleFlightCache<Vec<CatalogItem>>,
     library_full_json: SingleFlightCache<Bytes>,
     sonarr_series_all: SingleFlightCache<Bytes>,
@@ -336,6 +339,7 @@ impl WebReadCache {
             onboarding_status_json: SingleFlightCache::new(Duration::from_secs(5)),
             transfers_unified: SingleFlightCache::new(Duration::from_secs(4)),
             library_badges: SingleFlightCache::new(Duration::from_secs(4)),
+            catalog_stamp: tokio::sync::Mutex::new(None),
             library_all: SingleFlightCache::new(Duration::from_secs(5)),
             library_full_json: SingleFlightCache::new(Duration::from_secs(5)),
             sonarr_series_all: SingleFlightCache::new(Duration::from_secs(8)),
@@ -506,7 +510,22 @@ impl WebReadCache {
             .map_err(|e| MonarrError::Internal(e.to_string()))
     }
 
+    pub(crate) async fn sync_catalog(&self, st: &WebAppState) -> Result<Option<String>> {
+        let mut previous = self.catalog_stamp.lock().await;
+        let next = st.control.catalog_revision().await?;
+        if previous.as_ref().is_some_and(|p| Some(p) != next.as_ref()) {
+            self.invalidate_catalog_entries().await;
+        }
+        *previous = next.clone();
+        Ok(next)
+    }
+
     pub(crate) async fn get_library_all(&self, st: &WebAppState) -> Result<Arc<Vec<CatalogItem>>> {
+        self.sync_catalog(st).await?;
+        self.load_library_all(st).await
+    }
+
+    async fn load_library_all(&self, st: &WebAppState) -> Result<Arc<Vec<CatalogItem>>> {
         self.library_all
             .get_or_fetch(|| async {
                 let _permit = self.acquire_heavy().await?;
@@ -518,6 +537,7 @@ impl WebReadCache {
     }
 
     pub(crate) async fn get_library_full_json(&self, st: &WebAppState) -> Result<Arc<Bytes>> {
+        self.sync_catalog(st).await?;
         #[derive(Serialize)]
         struct LibraryPayload<'a> {
             items: &'a [Value],
@@ -527,7 +547,7 @@ impl WebReadCache {
         }
         self.library_full_json
             .get_or_fetch(|| async {
-                let items = self.get_library_all(st).await?;
+                let items = self.load_library_all(st).await?;
                 let art_enrich = st
                     .control
                     .library_artwork_enrichment()
@@ -567,6 +587,7 @@ impl WebReadCache {
     }
 
     pub(crate) async fn get_sonarr_series_all_json(&self, st: &WebAppState) -> Result<Arc<Bytes>> {
+        self.sync_catalog(st).await?;
         self.sonarr_series_all
             .get_or_fetch(|| async {
                 let _permit = self.acquire_heavy().await?;
@@ -581,6 +602,7 @@ impl WebReadCache {
     }
 
     pub(crate) async fn get_radarr_movies_all_json(&self, st: &WebAppState) -> Result<Arc<Bytes>> {
+        self.sync_catalog(st).await?;
         self.radarr_movies_all
             .get_or_fetch(|| async {
                 let _permit = self.acquire_heavy().await?;
@@ -595,6 +617,7 @@ impl WebReadCache {
     }
 
     pub(crate) async fn get_plex_drift_json(&self, st: &WebAppState) -> Result<Arc<Bytes>> {
+        self.sync_catalog(st).await?;
         self.plex_drift_json
             .get_or_fetch(|| async {
                 let mut val = st.control.plex_drift().await?;
@@ -761,6 +784,7 @@ impl WebReadCache {
         include_unmonitored: bool,
         horizon_overlay: Option<&str>,
     ) -> Result<Arc<Bytes>> {
+        self.sync_catalog(st).await?;
         let fetch_raw = || async {
             let ev_res = {
                 let _permit = self.acquire_heavy().await?;
@@ -826,6 +850,7 @@ impl WebReadCache {
         hash: Option<&str>,
         backend: Option<&str>,
     ) -> Result<Arc<CachedGlobeSnapshot>> {
+        self.sync_catalog(st).await?;
         let parse = |val: Value| -> Result<CachedGlobeSnapshot> {
             let raw = serde_json::to_vec(&val).map_err(|e| MonarrError::Internal(e.to_string()))?;
             let snapshot: GlobeSnapshot =
@@ -933,6 +958,12 @@ impl WebReadCache {
     }
 
     pub(crate) async fn invalidate_library_and_wanted(&self) {
+        let mut stamp = self.catalog_stamp.lock().await;
+        self.invalidate_catalog_entries().await;
+        *stamp = None;
+    }
+
+    async fn invalidate_catalog_entries(&self) {
         self.library_all.invalidate().await;
         self.library_full_json.invalidate().await;
         self.plex_drift_json.invalidate().await;

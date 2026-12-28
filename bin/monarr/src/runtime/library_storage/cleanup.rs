@@ -1076,10 +1076,12 @@ impl MonarrRuntime {
                         .into(),
                 )
             })?;
-        let policy = StoragePolicy::load(&self.db).await?;
         let store = &self.transfers.review_store;
         match request {
-            None => self.cleanup_report(&policy).await,
+            None => {
+                self.cleanup_report(&StoragePolicy::load(&self.db).await?)
+                    .await
+            }
             Some(Request::Reconcile) => self.reconcile_interrupted_cleanup().await,
             Some(Request::Status) => Ok(json!({"job":self.cleanup_snapshot()})),
             Some(Request::Stop) => {
@@ -1091,6 +1093,7 @@ impl MonarrRuntime {
                 Ok(json!({"job":self.cleanup_snapshot()}))
             }
             Some(Request::Review { file_ids }) => {
+                let policy = StoragePolicy::load(&self.db).await?;
                 let (plan, mut summary, releases) =
                     self.cleanup_plan(&policy, &file_ids, true).await?;
                 if plan.steps().next().is_some() && summary["fleet_blocker"].is_null() {
@@ -1118,6 +1121,7 @@ impl MonarrRuntime {
                 review_digest,
                 confirm_permanent: true,
             }) => {
+                let policy = StoragePolicy::load(&self.db).await?;
                 let reviewed =
                     store.peek_for_apply(SCOPE, principal, &review_digest, Utc::now())?;
                 self.gate(ModuleId::Guardian)?;

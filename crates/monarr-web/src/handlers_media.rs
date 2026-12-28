@@ -307,15 +307,21 @@ pub(crate) async fn api_library_cleanup_action(
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
     let principal = crate::handlers_transfers::derive_web_principal(&st.cfg, &headers);
-    let review = request["action"] == "review";
+    let mutating = matches!(request["action"].as_str(), Some("delete" | "reconcile"));
     let result = st.control.library_cleanup(&principal, Some(request)).await;
-    if !review {
-        // The job removes files between requests. A status check follows each
-        // stretch of work, so lists elsewhere catch up as it goes.
+    // A job may run with no browser open. Catalog readers check the same
+    // durable stamp, so neither a final poll nor repeated flushes are needed.
+    let stamp = cache.sync_catalog(&st).await;
+    if mutating && !matches!(stamp, Ok(Some(_))) {
         cache.invalidate_library_and_wanted().await;
     }
     match result {
-        Ok(value) => Json(value).into_response(),
+        Ok(mut value) => {
+            if let (Ok(Some(revision)), Some(obj)) = (stamp, value.as_object_mut()) {
+                obj.insert("catalog_revision".into(), json!(revision));
+            }
+            Json(value).into_response()
+        }
         Err(e) => crate::handlers_transfers::review_conflict_or_err(&e),
     }
 }
@@ -1641,6 +1647,7 @@ pub(crate) async fn api_library_interactive_search(
 }
 
 async fn serve_wanted_cached<FCached, FutCached, FDirect, FutDirect>(
+    st: &WebAppState,
     cache: &WebReadCache,
     full_key: &str,
     cacheable: bool,
@@ -1654,6 +1661,9 @@ where
     FDirect: FnOnce() -> FutDirect,
     FutDirect: std::future::Future<Output = Result<Value>>,
 {
+    if let Err(e) = cache.sync_catalog(st).await {
+        return monarr_err_response(&e);
+    }
     let q_str = params
         .q
         .as_deref()
@@ -1742,6 +1752,7 @@ pub(crate) async fn api_wanted_missing(
     };
     let full_key = format!("missing:{}", media_kind_cache_key(kind));
     serve_wanted_cached(
+        &st,
         &cache,
         &full_key,
         true,
@@ -1772,6 +1783,7 @@ pub(crate) async fn api_wanted_unreleased(
         q.stage.as_deref().unwrap_or("").trim()
     );
     serve_wanted_cached(
+        &st,
         &cache,
         &full_key,
         cacheable,
@@ -1797,6 +1809,7 @@ pub(crate) async fn api_wanted_cutoff(
     };
     let full_key = format!("cutoff:{}", media_kind_cache_key(kind));
     serve_wanted_cached(
+        &st,
         &cache,
         &full_key,
         true,
@@ -3311,7 +3324,13 @@ mod tests {
     use monarr_core::{config::WebConfig, EventBus, ModuleDescriptor, ModuleId, MonarrError};
     use monarr_kernel::ControlPlane;
 
+    use std::sync::atomic::{AtomicUsize, Ordering as TestOrdering};
+
+    #[derive(Default)]
     struct MusicGateMockControl {
+        stamp: Option<Arc<AtomicUsize>>,
+        reads: Arc<AtomicUsize>,
+        items: Vec<CatalogItem>,
         tv_enabled: bool,
         music_enabled: bool,
         books_enabled: bool,
@@ -3355,9 +3374,57 @@ mod tests {
             Ok(json!({}))
         }
 
-        async fn list_library(&self, _kind: Option<MediaKind>) -> Result<Vec<CatalogItem>> {
-            Ok(Vec::new())
+        async fn catalog_revision(&self) -> Result<Option<String>> {
+            Ok(self
+                .stamp
+                .as_ref()
+                .map(|s| s.load(TestOrdering::SeqCst).to_string()))
         }
+        async fn library_cleanup(&self, _: &str, _: Option<Value>) -> Result<Value> {
+            Ok(json!({"state": "running"}))
+        }
+        async fn list_library(&self, _kind: Option<MediaKind>) -> Result<Vec<CatalogItem>> {
+            self.reads.fetch_add(1, TestOrdering::SeqCst);
+            Ok(self.items.clone())
+        }
+    }
+
+    #[tokio::test]
+    async fn unchanged_cleanup_polls_reuse_library_and_first_reader_observes_background_changes() {
+        let control = MusicGateMockControl {
+            stamp: Some(Arc::default()),
+            ..Default::default()
+        };
+        let stamp = control.stamp.clone().unwrap();
+        let reads = control.reads.clone();
+        let mut st = test_state(true, true);
+        st.control = Arc::new(control);
+        let cache = Arc::new(WebReadCache::new());
+        let warm = cache.get_library_full_json(&st).await.unwrap();
+        for _ in 0..30 {
+            let response = api_library_cleanup_action(
+                State(st.clone()),
+                Extension(cache.clone()),
+                HeaderMap::new(),
+                Json(json!({"action":"status"})),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+        assert!(Arc::ptr_eq(
+            &warm,
+            &cache.get_library_full_json(&st).await.unwrap()
+        ));
+        assert_eq!(reads.load(TestOrdering::SeqCst), 1);
+        // No browser remains open for the last poll.
+        stamp.fetch_add(1, TestOrdering::SeqCst);
+        let fresh = cache.get_library_full_json(&st).await.unwrap();
+        assert!(!Arc::ptr_eq(&warm, &fresh));
+        assert!(Arc::ptr_eq(
+            &fresh,
+            &cache.get_library_full_json(&st).await.unwrap()
+        ));
+        assert_eq!(reads.load(TestOrdering::SeqCst), 2);
     }
 
     fn test_state_with_modules(
@@ -3377,6 +3444,7 @@ mod tests {
                 music_enabled,
                 books_enabled,
                 illustrated_enabled,
+                ..Default::default()
             }),
             mcp: None,
             events: EventBus::default(),

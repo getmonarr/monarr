@@ -1302,6 +1302,26 @@ impl ControlPlane for MonarrRuntime {
     }
 
     #[cfg(feature = "media-library")]
+    async fn catalog_revision(&self) -> Result<Option<String>> {
+        let stamp = self.db.catalog_revision().await?;
+        let enabled = [
+            ModuleId::MediaTv,
+            ModuleId::MediaMovies,
+            ModuleId::MediaMusic,
+            ModuleId::MediaBooks,
+            ModuleId::MediaIllustrated,
+            ModuleId::MediaFeeds,
+            ModuleId::MediaSubtitles,
+            ModuleId::LiveTv,
+        ]
+        .into_iter()
+        .fold(0u8, |mask, module| {
+            (mask << 1) | u8::from(self.registry.is_enabled_sync(module))
+        });
+        Ok(Some(format!("{stamp}-{enabled:x}")))
+    }
+
+    #[cfg(feature = "media-library")]
     async fn library_quality(&self) -> Result<Value> {
         self.video_quality_summary().await
     }

@@ -89,9 +89,10 @@ const MIGRATION_0074: &str = include_str!("../migrations/0074_tv_series_location
 const MIGRATION_0075: &str = include_str!("../migrations/0075_user_invites_code_hash.sql");
 const MIGRATION_0076: &str = include_str!("../migrations/0076_livetv_vod_explorer_indexes.sql");
 const MIGRATION_0077: &str = include_str!("../migrations/0077_notification_retry_deadlines.sql");
+const MIGRATION_0078: &str = include_str!("../migrations/0078_catalog_revision.sql");
 
 /// Latest schema migration version applied by [`Database::open`].
-pub const LATEST_SCHEMA_VERSION: i64 = 77;
+pub const LATEST_SCHEMA_VERSION: i64 = 78;
 
 /// SQLite `PRAGMA application_id` stamped on `monarr.db` (`"MNRD"` = `0x4d4e5244`).
 pub const MONARR_DB_APPLICATION_ID: i32 = 0x4D4E_5244;
@@ -2049,6 +2050,9 @@ impl Database {
         if max_version >= 77 {
             apply_sql_migration_tx(conn, 77, "migration 0077", MIGRATION_0077)?;
         }
+        if max_version >= 78 {
+            apply_sql_migration_tx(conn, 78, "migration 0078", MIGRATION_0078)?;
+        }
         Ok(())
     }
 }
@@ -3173,6 +3177,41 @@ mod tests {
             Database::current_applied_schema_version(&snapshot).unwrap(),
             75
         );
+    }
+
+    #[test]
+    fn catalog_stamp_survives_upgrade_and_tracks_only_committed_catalog_changes() {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        Database::run_migrations_up_to(&mut conn, 77).unwrap();
+        conn.execute_batch("INSERT INTO catalog_items(id,kind,title,root_path,created_at,updated_at) VALUES ('one','tv','Title','/tv','a','a');").unwrap();
+        Database::run_migrations_up_to(&mut conn, 78).unwrap();
+        let stamp = || {
+            conn.query_row(
+                "SELECT revision FROM catalog_revision WHERE singleton=1",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap()
+        };
+        conn.execute_batch(
+            "UPDATE catalog_items SET title=title,updated_at='b';
+            INSERT INTO kv_settings(key,value_json,updated_at) VALUES('unrelated','{}','a');
+            BEGIN; DELETE FROM catalog_items; ROLLBACK;",
+        )
+        .unwrap();
+        assert_eq!(stamp(), 0);
+        conn.execute_batch("UPDATE catalog_items SET monitored=0;
+            INSERT INTO media_files(id,catalog_item_id,path,size_bytes,imported_at) VALUES('file','one','/tv/a',12,'a');
+            INSERT INTO kv_settings(key,value_json,updated_at) VALUES('library.storage.reviewed.v1.file','{}','a');").unwrap();
+        assert_eq!(stamp(), 3);
+        conn.execute_batch(
+            "UPDATE kv_settings SET value_json='1' WHERE key LIKE 'library.%';
+            DELETE FROM media_files WHERE id='file';",
+        )
+        .unwrap();
+        assert_eq!(stamp(), 5);
+        conn.execute_batch(MIGRATION_0078).unwrap();
+        assert_eq!(stamp(), 5);
     }
 
     #[test]
