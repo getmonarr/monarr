@@ -1477,3 +1477,14 @@ body:has(.qbit-tabs) { overflow:hidden; }
 
 .conditional-content:not([hidden]) { display: contents; }
 .conditional-content[hidden] { display: none; }
+
+.cmd-palette .modal-head { flex-wrap:nowrap; }
+.cmd-palette .cmd-input { min-width:0; width:100%; }
+.cmd-palette .cmd-item { min-height:54px; overflow-wrap:anywhere; line-height:1.35; }
+.cmd-palette .cmd-item .badge { flex-shrink:0; }
+.cmd-palette .cmd-item .field-hint { margin-top:.2rem; }
+@media (max-width: 560px) {
+  .cmd-palette .cmd-item { padding:.65rem .7rem; }
+  .cmd-palette .cmd-item .badge { max-width:none; }
+  .cmd-palette .modal-head .btn { min-height:44px; }
+}

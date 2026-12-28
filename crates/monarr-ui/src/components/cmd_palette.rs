@@ -8,11 +8,10 @@ use crate::state::{
     RequestsTab, Route, SettingsTab, TransferFocus,
 };
 use leptos::prelude::*;
-use wasm_bindgen::closure::Closure;
-use wasm_bindgen::JsCast;
+
 use wasm_bindgen_futures::spawn_local;
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 struct CmdEntry {
     group: &'static str,
     title: String,
@@ -36,6 +35,11 @@ fn cmd_match_rank(title: &str, subtitle: &str, group: &str, q: &str) -> Option<u
         Some(3)
     } else if group.to_ascii_lowercase().contains(q) {
         Some(4)
+    } else if q.split_whitespace().count() > 1
+        && q.split_whitespace()
+            .all(|word| tl.contains(word) || subtitle.to_ascii_lowercase().contains(word))
+    {
+        Some(5)
     } else {
         None
     }
@@ -44,13 +48,27 @@ fn cmd_match_rank(title: &str, subtitle: &str, group: &str, q: &str) -> Option<u
 fn rank_cmd_entries(all: Vec<CmdEntry>, q: &str, limit: usize) -> Vec<CmdEntry> {
     let mut ranked: Vec<(u8, CmdEntry)> = all
         .into_iter()
-        .filter_map(|e| cmd_match_rank(&e.title, &e.subtitle, e.group, q).map(|r| (r, e)))
+        .filter_map(|e| {
+            cmd_match_rank(&e.title, &e.subtitle, e.group, q)
+                .or_else(|| {
+                    // A transfer can match its hash without printing that hash in the result.
+                    match &e.action {
+                        CmdAction::TransferInspect(hash)
+                            if hash.to_ascii_lowercase().contains(q) =>
+                        {
+                            Some(3)
+                        }
+                        _ => None,
+                    }
+                })
+                .map(|r| (r, e))
+        })
         .collect();
     crate::api::sort_slice_by_key(&mut ranked, |(r, _)| *r);
     ranked.into_iter().map(|(_, e)| e).take(limit).collect()
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 enum CmdAction {
     Nav(Route),
     Detail(String),
@@ -60,7 +78,13 @@ enum CmdAction {
     AddTorrent,
     PauseAllTransfers,
     ResumeAllTransfers,
-    ToggleAltSpeed,
+    SpeedControls,
+    Help,
+    AddKind(&'static str),
+    Module(&'static str),
+    Folders,
+    Clients,
+    Subtitles,
     OpenQbitFleet,
     OpenQbitCats,
     SwarmPanel(&'static str),
@@ -199,6 +223,125 @@ fn spawn_control_all_transfers(
     );
 }
 
+fn add_kind(q: &str) -> Option<(&'static str, &'static str, &'static str)> {
+    Some(match q {
+        "add movie" | "add a movie" | "add film" | "new movie" => {
+            ("movie", "Add a movie", "media-movies")
+        }
+        "add series" | "add a series" | "add show" | "add a show" | "add tv" | "add tv series"
+        | "add tv show" => ("tv", "Add a TV series", "media-tv"),
+        "add music" | "add album" | "add artist" => ("music", "Add music", "media-music"),
+        "add book" | "add a book" => ("book", "Add a book", "media-books"),
+        "add audiobook" | "add an audiobook" => ("audiobook", "Add an audiobook", "media-books"),
+        "add comic" | "add a comic" => ("comic", "Add a comic", "media-illustrated"),
+        "add manga" => ("manga", "Add manga", "media-illustrated"),
+        "add youtube" | "add channel" => ("youtube", "Add a YouTube channel", ""),
+        "add podcast" | "add a podcast" => ("podcast", "Add a podcast", ""),
+        _ => return None,
+    })
+}
+
+fn private_menu(app: AppState) -> AnyView {
+    let close = move || app.cmd_open.set(false);
+    let items = quick_tasks()
+        .into_iter()
+        .filter_map(|item| {
+            if let CmdAction::Nav(route) = item.action {
+                Some(dom::btn_s("btn", item.title, move || {
+                    close();
+                    app.navigate(route.clone());
+                }))
+            } else {
+                None
+            }
+        })
+        .collect();
+    let head = dom::el2(
+        "modal-head",
+        dom::strong_s("Go to a page"),
+        dom::btn("btn sm", "Close", close),
+    );
+    let body = dom::el(
+        "modal-body stack",
+        vec![
+            dom::div_s(
+                "field-hint",
+                "Private mode hides search results and keeps library titles off screen.",
+            ),
+            dom::el("stack g-6", items),
+            dom::btn("btn", "Turn off Private mode and search", move || {
+                app.set_incognito(false)
+            }),
+        ],
+    );
+    view! {<div class="backdrop" on:click=move |_|close()>
+        <div class="modal-card narrow" role="dialog" aria-modal="true" aria-label="Go to a page"
+             on:click=move |ev|ev.stop_propagation()>{head}{body}</div>
+    </div>}
+    .into_any()
+}
+
+fn quick_tasks() -> Vec<CmdEntry> {
+    [
+        (
+            "Find & Add",
+            "Look up a title or enter it yourself",
+            CmdAction::FindAdd(String::new()),
+        ),
+        (
+            "Library",
+            "Browse all media and import folders",
+            CmdAction::Nav(Route::Library(LibraryTab::All)),
+        ),
+        (
+            "Transfers",
+            "Follow downloads and seeding",
+            CmdAction::Nav(Route::Pipeline(PipelineTab::Transfers)),
+        ),
+        (
+            "Discover",
+            "Browse and request titles",
+            CmdAction::Nav(Route::Requests(RequestsTab::Discover)),
+        ),
+        (
+            "Setup & modules",
+            "Choose folders, clients and features",
+            CmdAction::Nav(Route::Settings(SettingsTab::Setup)),
+        ),
+        (
+            "Help for this page",
+            "Tips and keyboard shortcuts",
+            CmdAction::Help,
+        ),
+    ]
+    .into_iter()
+    .map(|(title, subtitle, action)| CmdEntry {
+        group: "Page",
+        title: title.into(),
+        subtitle: subtitle.into(),
+        action,
+    })
+    .collect()
+}
+
+/// The server filters before paging. Replacing the query also invalidates
+/// pending requests, including those from an earlier opening of Find.
+fn search_page(
+    url: String,
+    keys: &'static [&'static str],
+    target: RwSignal<Vec<Value>>,
+    sequence: RwSignal<u64>,
+    id: u64,
+) {
+    spawn_local(async move {
+        if let Ok(reply) = api_get(&url).await {
+            if sequence.try_get_untracked() == Some(id) {
+                let _ = target.try_set(arr_field(&reply, keys).to_vec());
+            }
+        }
+    });
+}
+
 #[inline(never)]
 pub fn cmd_palette() -> AnyView {
     let app = expect_context::<AppState>();
@@ -207,71 +350,109 @@ pub fn cmd_palette() -> AnyView {
     let catalog_cache = RwSignal::new(Vec::<Value>::new());
     let transfer_cache = RwSignal::new(Vec::<Value>::new());
     let livetv_channels = RwSignal::new(Vec::<Value>::new());
-    let livetv_search_seq = RwSignal::new(0u64);
-
-    Effect::new(move |_| {
-        if app.cmd_open.get() {
-            query.set(String::new());
-            selected.set(0);
-            livetv_channels.set(Vec::new());
-            if app.auth.get_untracked().is_admin {
-                spawn_local(async move {
-                    if let Ok(v) = api_get("/api/v1/library").await {
-                        catalog_cache.set(arr_field(&v, &["items"]).to_vec());
-                    }
-                    if let Ok(v) = api_get("/api/v1/transfers").await {
-                        transfer_cache.set(arr_field(&v, &["transfers"]).to_vec());
-                    }
-                });
-            }
-        }
-    });
-
-    // Debounced live channel search when typing in Command Palette
+    let seq = dom::sig_u64(0);
+    let timer = StoredValue::<Option<TimeoutHandle>>::new(None);
     Effect::new(move |_| {
         let open = app.cmd_open.get();
-        let q = query.get().trim().to_string();
-        let incog = app.incognito.get();
-        let livetv_active = app.module_active("live-tv");
-        if !open || !app.auth.get_untracked().is_admin || !livetv_active || q.len() < 2 {
-            livetv_channels.set(Vec::new());
+        if let Some(prev) = timer.get_value() {
+            prev.clear();
+            timer.set_value(None);
+        }
+        let id = seq.get_untracked().wrapping_add(1);
+        seq.set(id);
+        selected.set(0);
+        for result in [catalog_cache, transfer_cache, livetv_channels] {
+            result.set(Vec::new());
+        }
+        if !open || app.incognito.get() {
+            query.set(String::new());
             return;
         }
-        let seq = livetv_search_seq.get_untracked().wrapping_add(1);
-        livetv_search_seq.set(seq);
-        let cb = Closure::once(move || {
-            if !livetv_active
-                || livetv_search_seq.try_get_untracked() != Some(seq)
-                || !app.cmd_open.get_untracked()
-            {
-                return;
-            }
-            let include_adult = if incog { "false" } else { "true" };
-            let url = crate::api::sbuf!(
-                "/api/v1/livetv/channels/page?q=",
-                url_encode(&q),
-                "&limit=8&include_adult=",
-                include_adult
-            );
-            spawn_local(async move {
-                if let Ok(v) = api_get(&url).await {
-                    if livetv_search_seq.try_get_untracked() == Some(seq) {
-                        let _ =
-                            livetv_channels.try_set(arr_field(&v, &["items", "channels"]).to_vec());
-                    }
+        let raw = query.get();
+        let q = raw.trim();
+        if q.is_empty()
+            || !app.auth.get().is_admin
+            || app.incognito.get()
+            || add_kind(&q.to_ascii_lowercase()).is_some()
+        {
+            return;
+        }
+        let channels = app.module_active("live-tv") && q.chars().count() >= 2;
+        let transfers = app.has_transfer_client();
+        let encoded = url_encode(q);
+        let handle = set_timeout_with_handle(
+            move || {
+                if seq.try_get_untracked() != Some(id)
+                    || !app.cmd_open.try_get_untracked().unwrap_or(false)
+                {
+                    return;
                 }
-            });
-        });
-        let _ = window().set_timeout_with_callback_and_timeout_and_arguments_0(
-            cb.as_ref().unchecked_ref(),
-            180,
+                search_page(
+                    crate::api::fmt_pre("/api/v1/library?limit=8&q=", &encoded),
+                    &["items"],
+                    catalog_cache,
+                    seq,
+                    id,
+                );
+                if transfers {
+                    search_page(
+                        crate::api::fmt_pre("/api/v1/transfers?limit=8&q=", &encoded),
+                        &["transfers", "items"],
+                        transfer_cache,
+                        seq,
+                        id,
+                    );
+                }
+                if channels {
+                    search_page(
+                        crate::api::fmt_pre(
+                            "/api/v1/livetv/channels/page?limit=8&include_adult=false&q=",
+                            &encoded,
+                        ),
+                        &["items", "channels"],
+                        livetv_channels,
+                        seq,
+                        id,
+                    );
+                }
+            },
+            std::time::Duration::from_millis(200),
         );
-        cb.forget();
+        timer.set_value(handle.ok());
     });
-
-    let entries = move || -> Vec<CmdEntry> {
-        let q = query.get().trim().to_ascii_lowercase();
+    on_cleanup(move || {
+        if let Some(t) = timer.get_value() {
+            t.clear();
+        }
+    });
+    let results = Memo::new(move |_| -> Vec<CmdEntry> {
+        let q = query.with(|s| s.trim().to_ascii_lowercase());
         let is_admin = app.auth.get().is_admin;
+        if q.is_empty() && is_admin {
+            return quick_tasks();
+        }
+        if is_admin {
+            if let Some((source, title, module)) = add_kind(&q) {
+                let enabled = module.is_empty() || app.module_active(module);
+                return vec![CmdEntry {
+                    group: "Task",
+                    title: title.into(),
+                    subtitle: if !enabled {
+                        "Enable this media type in Setup"
+                    } else if matches!(source, "tv" | "movie" | "youtube" | "podcast") {
+                        "Open Find & Add with this source selected"
+                    } else {
+                        "Enter details in Find & Add"
+                    }
+                    .into(),
+                    action: if enabled {
+                        CmdAction::AddKind(source)
+                    } else {
+                        CmdAction::Module(module)
+                    },
+                }];
+            }
+        }
         let livetv_compiled = app.is_module_compiled("live-tv");
         let mut all = Vec::new();
 
@@ -428,7 +609,7 @@ pub fn cmd_palette() -> AnyView {
                     Route::Settings(SettingsTab::Vault),
                 ),
                 (
-                    "Manage · Setup & Modules",
+                    "Settings · Setup & modules",
                     "g s · Check folders, connect download clients and manage modules",
                     Route::Settings(SettingsTab::Setup),
                 ),
@@ -439,12 +620,12 @@ pub fn cmd_palette() -> AnyView {
                 ),
                 (
                     "Manage · Migration",
-                    "g t · 4-Step Zero-Config *arr Migration & Rollback",
+                    "Move from other apps or restore a snapshot",
                     Route::Settings(SettingsTab::Transition),
                 ),
                 (
                     "Manage · System & MCP",
-                    "Compat Config, /mcp & Telemetry",
+                    "Server settings, diagnostics and assistant connections",
                     Route::Settings(SettingsTab::System),
                 ),
             ]
@@ -473,20 +654,28 @@ pub fn cmd_palette() -> AnyView {
                 continue;
             }
             all.push(CmdEntry {
-                group: "Workspace",
+                group: "Page",
                 title: title.to_string(),
-                subtitle: sub.to_string(),
+                subtitle: sub
+                    .split_once(" · ")
+                    .filter(|(prefix, _)| prefix.starts_with("g "))
+                    .map_or(sub, |(_, rest)| rest)
+                    .to_owned(),
                 action: CmdAction::Nav(r),
             });
         }
 
         if is_admin && app.module_active("swarm") {
             for (title, sub, panel) in [
-                ("Mycelium: Open Mycelium", "Private swarm console", ""),
-                ("Mycelium: Standing", "Clocks, cryo & vouchers", "standing"),
-                ("Mycelium: Tree", "Cluster tree & risk", "tree"),
-                ("Mycelium: Bounties", "Requests & escrow", "bounties"),
-                ("Mycelium: Ingest Policy", "4-wall lock & preview", "ingest"),
+                ("Mycelium", "Private sharing between Monarr servers", ""),
+                ("Mycelium · Standing", "Clocks, cryo & vouchers", "standing"),
+                ("Mycelium · Tree", "Cluster tree & risk", "tree"),
+                ("Mycelium · Bounties", "Requests & escrow", "bounties"),
+                (
+                    "Mycelium · Import policy",
+                    "Review sharing requirements and import checks",
+                    "ingest",
+                ),
             ] {
                 all.push(CmdEntry {
                     group: "Mycelium",
@@ -498,66 +687,119 @@ pub fn cmd_palette() -> AnyView {
         }
 
         if is_admin {
-            all.push(CmdEntry {
-                group: "Media",
-                title: "Find & Add Show, Movie, YouTube or Podcast".to_string(),
-                subtitle: "Search all sources and assign to a Library bucket".to_string(),
-                action: CmdAction::FindAdd(String::new()),
-            });
-            all.push(CmdEntry {
-                group: "BT Action",
-                title: "Add Torrent / Magnet".to_string(),
-                subtitle: "Upload .torrent file or add magnet URI".to_string(),
-                action: CmdAction::AddTorrent,
-            });
-            all.push(CmdEntry {
-                group: "BT Action",
-                title: "Pause All Transfers".to_string(),
-                subtitle: "Pause every active torrent across backends".to_string(),
-                action: CmdAction::PauseAllTransfers,
-            });
-            all.push(CmdEntry {
-                group: "BT Action",
-                title: "Resume All Transfers".to_string(),
-                subtitle: "Resume all paused torrents across backends".to_string(),
-                action: CmdAction::ResumeAllTransfers,
-            });
-            all.push(CmdEntry {
-                group: "BT Action",
-                title: "Toggle speed limits".to_string(),
-                subtitle: "Switch qBittorrent alternative speed limits".to_string(),
-                action: CmdAction::ToggleAltSpeed,
-            });
-            all.push(CmdEntry {
-                group: "BT Action",
-                title: "qBittorrent Fleet & Preferences".to_string(),
-                subtitle: "VPN kill-switch, safe preferences, diagnostics & logs".to_string(),
-                action: CmdAction::OpenQbitFleet,
-            });
-            all.push(CmdEntry {
-                group: "BT Action",
-                title: "Categories & Tags Manager".to_string(),
-                subtitle: "Create, edit, and remove qBittorrent categories & tags".to_string(),
-                action: CmdAction::OpenQbitCats,
-            });
+            for (title, sub, action) in [
+                (
+                    "Find & Add",
+                    "Add media to your library",
+                    CmdAction::FindAdd(String::new()),
+                ),
+                (
+                    "Add a media folder",
+                    "Set up library folders and paths",
+                    CmdAction::Folders,
+                ),
+                (
+                    "Connect a download client",
+                    "Set up qBittorrent or Transmission",
+                    CmdAction::Clients,
+                ),
+                (
+                    "Subtitle settings",
+                    "Choose languages and providers",
+                    CmdAction::Subtitles,
+                ),
+                (
+                    "Help for this page",
+                    "Read instructions and keyboard shortcuts",
+                    CmdAction::Help,
+                ),
+            ] {
+                all.push(CmdEntry {
+                    group: "Task",
+                    title: title.into(),
+                    subtitle: sub.into(),
+                    action,
+                });
+            }
+            if app.module_active("bt-external") {
+                let has_qbit = app.qbit_instances.with(|v| !v.is_empty());
+                for (title, sub, action) in [
+                    (
+                        "Add torrent or magnet link",
+                        "Upload a torrent file or paste a link",
+                        CmdAction::AddTorrent,
+                    ),
+                    (
+                        "Pause all transfers",
+                        "Review active torrents before pausing",
+                        CmdAction::PauseAllTransfers,
+                    ),
+                    (
+                        "Resume all transfers",
+                        "Review paused torrents before resuming",
+                        CmdAction::ResumeAllTransfers,
+                    ),
+                    (
+                        "Transfer speed limits",
+                        "Choose a client and adjust limits",
+                        CmdAction::SpeedControls,
+                    ),
+                    (
+                        "qBittorrent settings",
+                        "Connections, VPN, preferences and logs",
+                        CmdAction::OpenQbitFleet,
+                    ),
+                    (
+                        "qBittorrent categories and tags",
+                        "Organize transfers",
+                        CmdAction::OpenQbitCats,
+                    ),
+                ] {
+                    if !has_qbit
+                        && matches!(action, CmdAction::OpenQbitFleet | CmdAction::OpenQbitCats)
+                    {
+                        continue;
+                    }
+                    all.push(CmdEntry {
+                        group: "Task",
+                        title: title.into(),
+                        subtitle: sub.into(),
+                        action,
+                    });
+                }
+            }
         }
-
         all.push(CmdEntry {
             group: "Action",
-            title: "Toggle Dark / Light Theme".to_string(),
+            title: if app.theme.get() == "dark" {
+                "Switch to light theme"
+            } else {
+                "Switch to dark theme"
+            }
+            .to_string(),
             subtitle: "Switch color palette".to_string(),
             action: CmdAction::ToggleTheme,
         });
         all.push(CmdEntry {
             group: "Action",
-            title: "Toggle Comfortable / Compact Density".to_string(),
+            title: if app.density.get() == "comfortable" {
+                "Use compact spacing"
+            } else {
+                "Use comfortable spacing"
+            }
+            .to_string(),
             subtitle: "Adjust row height & spacing".to_string(),
             action: CmdAction::ToggleDensity,
         });
         all.push(CmdEntry {
             group: "Action",
-            title: "Toggle Incognito Privacy Mask (Shift+I)".to_string(),
-            subtitle: "Blur sensitive titles, trackers & usernames".to_string(),
+            title: if app.incognito.get() {
+                "Turn off Private mode"
+            } else {
+                "Turn on Private mode"
+            }
+            .to_string(),
+            subtitle: "Shift+I · Hide sensitive details and turn off copying".to_string(),
             action: CmdAction::ToggleIncognito,
         });
         for (val, lbl) in [
@@ -574,7 +816,7 @@ pub fn cmd_palette() -> AnyView {
             });
         }
 
-        if !q.is_empty() {
+        if !q.is_empty() && !app.incognito.get() {
             for item in catalog_cache.get().iter() {
                 let t = s_field(item, &["title"]);
                 if t.to_ascii_lowercase().contains(&q) {
@@ -584,7 +826,11 @@ pub fn cmd_palette() -> AnyView {
                     all.push(CmdEntry {
                         group: "Library",
                         title: t.to_string(),
-                        subtitle: crate::api::sbuf!(kind, " · ", year),
+                        subtitle: if year > 0 {
+                            crate::api::sbuf!(kind, " · ", year)
+                        } else {
+                            kind.to_string()
+                        },
                         action: CmdAction::Detail(id),
                     });
                 }
@@ -593,13 +839,18 @@ pub fn cmd_palette() -> AnyView {
                 let name = s_field(tr, &["name"]);
                 let hash = s_field(tr, &["info_hash", "hash"]);
                 let tracker = s_field(tr, &["tracker_domain", "tracker_host", "category"]);
-                if name.to_ascii_lowercase().contains(&q)
-                    || hash.to_ascii_lowercase().contains(&q)
-                    || tracker.to_ascii_lowercase().contains(&q)
+                if !hash.is_empty()
+                    && (name.to_ascii_lowercase().contains(&q)
+                        || hash.to_ascii_lowercase().contains(&q)
+                        || tracker.to_ascii_lowercase().contains(&q))
                 {
                     all.push(CmdEntry {
                         group: "Transfer",
-                        title: name.to_string(),
+                        title: if name.is_empty() {
+                            "Unnamed transfer".into()
+                        } else {
+                            name.to_string()
+                        },
                         subtitle: tracker.to_string(),
                         action: CmdAction::TransferInspect(hash.to_string()),
                     });
@@ -637,18 +888,19 @@ pub fn cmd_palette() -> AnyView {
             }
         }
 
-        let mut out = rank_cmd_entries(all, &q, 23);
+        let mut out = rank_cmd_entries(all, &q, 14);
         let raw_q = query.get().trim().to_string();
-        if is_admin && !raw_q.is_empty() {
+        if is_admin && !raw_q.is_empty() && !app.incognito.get() {
             out.push(CmdEntry {
                 group: "Find & Add",
                 title: crate::api::fmt_wrap("Find & Add \"", &raw_q, "\""),
-                subtitle: "Search across TV, Movies, YouTube & Podcasts".to_string(),
+                subtitle: "Search for this title outside your library".to_string(),
                 action: CmdAction::FindAdd(raw_q),
             });
         }
         out
-    };
+    });
+    let entries = move || results.get();
 
     let run_action = move |act: CmdAction| {
         app.cmd_open.set(false);
@@ -682,39 +934,18 @@ pub fn cmd_palette() -> AnyView {
             CmdAction::ResumeAllTransfers => {
                 spawn_control_all_transfers(app, "resume", "Resumed", "Resume all failed");
             }
-            CmdAction::ToggleAltSpeed => {
-                spawn_req_cb(
-                    app,
-                    "GET",
-                    "/api/v1/transfers/limits".to_string(),
-                    None,
-                    None,
-                    "Failed to read speed limits",
-                    Box::new(move |cur| {
-                        let next = !b_field(&cur, &["alt_speed_enabled"]);
-                        spawn_req_cb(
-                            app,
-                            "PUT",
-                            "/api/v1/transfers/limits".to_string(),
-                            Some(json!({ "alt_speed_enabled": next })),
-                            None,
-                            "Toggle alt speed failed",
-                            Box::new(move |_| {
-                                app.qbit_alt_speed.set(next);
-                                app.toast(
-                                    "ok",
-                                    if next {
-                                        "Speed limits enabled"
-                                    } else {
-                                        "Speed limits disabled"
-                                    },
-                                );
-                                app.trigger_refresh();
-                            }),
-                        );
-                    }),
-                );
+            CmdAction::SpeedControls => app.speed_popover_open.set(true),
+            CmdAction::Help => app.help_ctx.set(Some(app.route.get_untracked())),
+            CmdAction::Module(key) => app.open_modules(key),
+            CmdAction::AddKind(source) => {
+                app.find_add_open.set(Some(crate::state::FindAddTarget {
+                    query: String::new(),
+                    source,
+                }))
             }
+            CmdAction::Folders => app.open_setup(crate::state::SetupTarget::Folders),
+            CmdAction::Clients => app.open_setup(crate::state::SetupTarget::Connections),
+            CmdAction::Subtitles => app.open_profiles("subtitles"),
             CmdAction::OpenQbitFleet => {
                 app.qbit_drawer_open.set(true);
                 app.navigate(Route::Pipeline(PipelineTab::Transfers));
@@ -738,13 +969,14 @@ pub fn cmd_palette() -> AnyView {
         {dom::show_if(
             move || app.cmd_open.get(),
             move || {
+                if app.incognito.get(){return private_menu(app);}
                 view! {
                     <div class="backdrop" on:click=move |_| app.cmd_open.set(false)>
                         <div
-                            class="modal-card narrow"
+                            class="modal-card narrow cmd-palette"
                             role="dialog"
                             aria-modal="true"
-                            aria-label="Command Palette"
+                            aria-label="Find"
                             on:click=move |ev| ev.stop_propagation()
                         >
                             <div class="modal-head p-10-14 ai-c">
@@ -755,15 +987,16 @@ pub fn cmd_palette() -> AnyView {
                                     role="combobox"
                                     aria-expanded="true"
                                     aria-controls="command-list"
-                                    aria-label="Search commands"
+                                    aria-label="Search commands" aria-autocomplete="list" autocomplete="off"
                                     aria-activedescendant=move || (!entries().is_empty()).then(|| crate::api::fmt_pre("command-", &selected.get()))
-                                    placeholder="Jump to workspace, library item, transfer, or action..."
+                                    placeholder="Find a page, task or title"
                                     prop:value=move || query.get()
                                     on:input=move |ev| {
                                         query.set(event_target_value(&ev));
                                         selected.set(0);
                                     }
                                     on:keydown=move |ev| {
+                                        if ev.is_composing(){return;}
                                         let list = entries();
                                         match ev.key().as_str() {
                                             "Escape" => {
@@ -792,22 +1025,23 @@ pub fn cmd_palette() -> AnyView {
                                         }
                                     }
                                 />
-                                <kbd>"ESC"</kbd>
+                                <button class="btn sm ghost" type="button" aria-label="Close search" on:click=move |_|app.cmd_open.set(false)>"Close"</button>
                             </div>
-                            <div id="command-list" role="listbox" aria-label="Commands" class="modal-body cmd-palette-body">
+                            <div id="command-list" role="listbox" aria-label="Search results" class="modal-body cmd-palette-body">
                                 {move || {
                                     let list = entries();
                                     let sel = selected.get() as usize;
                                     if list.is_empty() {
-                                        return view! { <div class="empty-state">"No matching workspaces, media, or actions."</div> }.into_any();
+                                        return view! { <div class="empty-state">"No matches. Try another word."</div> }.into_any();
                                     }
                                     list.into_iter()
                                         .enumerate()
                                         .map(|(idx, item)| {
                                             let cls = if idx == sel { "cmd-item selected" } else { "cmd-item" };
                                             let is_sensitive = matches!(item.group, "Library" | "Transfer" | "Live TV" | "Find & Add");
-                                            let title_cls = if is_sensitive { "trunc sensitive-text fw-600 fs-135" } else { "trunc fw-600 fs-135" };
-                                            let sub_cls = if is_sensitive { "trunc field-hint sensitive-text" } else { "trunc field-hint" };
+                                            let title_cls = if is_sensitive { "sensitive-text fw-600 fs-135" } else { "fw-600 fs-135" };
+                                            let sub_cls = if is_sensitive { "field-hint sensitive-text" } else { "field-hint" };
+                                                    let badge=if matches!(item.group,"Library"|"Transfer"|"Live TV"){dom::span_s("badge",item.group)}else{dom::empty()};
                                             let act = item.action.clone();
                                             view! {
                                                 <button id=crate::api::fmt_pre("command-", &idx) role="option" aria-selected=(idx == sel).to_string() tabindex="-1" class=cls type="button" on:click=move |_| run_action(act.clone())>
@@ -815,7 +1049,7 @@ pub fn cmd_palette() -> AnyView {
                                                         <div class=title_cls>{item.title}</div>
                                                         <div class=sub_cls>{item.subtitle}</div>
                                                     </div>
-                                                    <span class="badge">{item.group}</span>
+                                                    {badge}
                                                 </button>
                                             }
                                         })
@@ -836,16 +1070,18 @@ pub fn cmd_palette() -> AnyView {
                     <div class="backdrop" on:click=move |_| app.shortcuts_open.set(false)>
                         <div class="modal-card narrow" role="dialog" aria-modal="true" on:click=move |ev| ev.stop_propagation()>
                             <div class="modal-head">
-                                <h3>"Keyboard Shortcuts"</h3>
+                                <h3>"Keyboard shortcuts"</h3>
                                 <button class="btn sm ghost" type="button" aria-label="Close keyboard shortcuts" on:click=move |_| app.shortcuts_open.set(false)>
                                     {dom::icon(IconKind::Close, 15)}
                                 </button>
                             </div>
                             <div class="modal-body">
-                                <div class="table-wrap">
+                                    <p class="field-hint">"Press G, then the second letter within one second. These shortcuts work outside text fields."</p>
+                                    <div class="table-wrap">
                                     <table>
                                         <tbody>
-                                            <tr><td><kbd>"⌘K / Ctrl+K"</kbd></td><td>"Open Command Palette"</td></tr>
+                                            <tr><td><kbd>"⌘K / Ctrl+K"</kbd></td><td>"Open Find"</td></tr>
+                                            <tr><td><kbd>"Esc"</kbd></td><td>"Close the current dialog"</td></tr>
                                             <tr><td><kbd>"g o"</kbd></td><td>"Home"</td></tr>
                                             <tr><td><kbd>"g l"</kbd></td><td>"Library (All media)"</td></tr>
                                             <tr><td><kbd>"g c"</kbd></td><td>"Calendar"</td></tr>
@@ -862,7 +1098,7 @@ pub fn cmd_palette() -> AnyView {
                                             <tr><td><kbd>"g s"</kbd></td><td>"Manage (Setup & modules)"</td></tr>
                                             <tr><td><kbd>"g t"</kbd></td><td>"Manage (Migration)"</td></tr>
                                             <tr><td><kbd>"Shift+I"</kbd></td><td>"Toggle Private mode"</td></tr>
-                                            <tr><td><kbd>"?"</kbd></td><td>"Toggle Shortcuts Help"</td></tr>
+                                            <tr><td><kbd>"?"</kbd></td><td>"Show or hide this list"</td></tr>
                                         </tbody>
                                     </table>
                                 </div>
@@ -888,6 +1124,22 @@ mod tests {
             subtitle: subtitle.to_string(),
             action: CmdAction::ToggleTheme,
         }
+    }
+
+    #[test]
+    fn find_starts_short_and_distinguishes_tasks_from_titles() {
+        assert_eq!(quick_tasks().len(), 6);
+        assert_eq!(add_kind("add movie").unwrap().0, "movie");
+        assert_eq!(add_kind("add a show").unwrap().0, "tv");
+        assert_eq!(add_kind("add album").unwrap().0, "music");
+        assert!(add_kind("a movie about birds").is_none());
+        assert!(cmd_match_rank(
+            "Subtitle settings",
+            "Choose languages",
+            "Task",
+            "settings subtitle"
+        )
+        .is_some());
     }
 
     #[test]
