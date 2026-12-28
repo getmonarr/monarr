@@ -536,6 +536,26 @@ fn free_space_note(report: &Value) -> String {
     format!("{observed} Removed file sizes can exceed the space recovered because links or snapshots can still hold the data.")
 }
 
+// Keep the guidance usable in privacy mode. Provider errors, file names and
+// raw recovery receipts are never part of a tip or toast.
+fn recovery_action(row: &Value) -> &'static str {
+    if b_field(row, &["legacy"]) {
+        return "An older record lacks folder information. Compare the files with your backup manually.";
+    }
+    match s_field(row, &["check"]) {
+        "playback" => "Playback may still be active. Wait for viewing to finish and check the Plex connection if you use it.",
+        "permission" => "Monarr could not confirm write access. Check Guardian and the library’s read-only settings.",
+        "catalog" => "The library record could not be verified. Compare both copies with the latest library scan.",
+        "replacement" => "Monarr could not verify the replacement. Check that the kept copy is readable and matches your backup.",
+        "original" => "Monarr could not verify the original. Check for a different file with the same name.",
+        "paths" => "Check that the original drive is connected and the files and subtitles have not moved or changed.",
+        "download" => "Check the download folder and transfer history before trying again.",
+        "receipt" => "The cleanup record is incomplete. Compare the files with your backup manually.",
+        "commit" => "Monarr could not save a verified result. Refresh the library and check again.",
+        _ => "Connect the original folders and check again when playback has stopped.",
+    }
+}
+
 fn playback_delay(job: &Value, private: bool) -> String {
     let (readers, streams, plex) = (
         number(job, "monarr_readers"),
@@ -878,7 +898,7 @@ impl Cleanup {
                     if number(&v, "uncertain") > 0 {
                         self.app.toast(
                             "warn",
-                            "Some files still need review. Check the listed folders.",
+                            "Some files still need review. See File check needed for the next step.",
                         );
                     } else {
                         self.app.toast(
@@ -1378,13 +1398,28 @@ impl Cleanup {
                 "File check needed · ",
                 &videos(pending.len()),
             )));
-            content.push(text("Cleanup was interrupted. Check that the original folders are connected. Monarr can update the library without deleting any files."));
-            if pending.iter().any(|r| b_field(r, &["legacy"])) {
-                content.push(text("An older cleanup record lacks folder information. Compare those files with your backup manually."));
+            content.push(text(
+                "Cleanup was interrupted. Checking updates the library without deleting files.",
+            ));
+            let mut groups: BTreeMap<&'static str, Vec<&Value>> = BTreeMap::new();
+            for row in pending {
+                groups.entry(recovery_action(row)).or_default().push(row);
             }
-            if !self.app.incognito.get() {
+            let private = self.app.incognito.get();
+            let multiple = groups.len() > 1;
+            let mut details = Vec::new();
+            for (advice, rows) in groups {
+                if multiple {
+                    details.push(strong_t(format!("{} · {advice}", videos(rows.len()))));
+                } else {
+                    content.push(text(advice));
+                }
+                if private {
+                    continue;
+                }
                 let mut entries = Vec::new();
-                for row in pending {
+                for row in rows {
+                    let mut paths = Vec::new();
                     for (key, label) in [
                         ("original", "Original · "),
                         ("keep_path", "Replacement · "),
@@ -1392,18 +1427,30 @@ impl Cleanup {
                     ] {
                         let path = s_field(row, &[key]);
                         if !path.is_empty() {
-                            entries.push(div_t("field-hint", crate::api::fmt_pre(label, path)));
+                            paths.push(div_t("field-hint", crate::api::fmt_pre(label, path)));
                         }
                     }
+                    if !paths.is_empty() {
+                        entries.push(el("stack", paths));
+                    }
                 }
-                if !entries.is_empty() {
-                    content.push(details_box(
-                        "cleanup-details sensitive-text",
-                        "",
-                        text("Show affected paths"),
-                        entries,
-                    ));
-                }
+                details.extend(entries);
+            }
+            if !details.is_empty() {
+                content.push(details_box(
+                    if private {
+                        "cleanup-details"
+                    } else {
+                        "cleanup-details sensitive-text"
+                    },
+                    "",
+                    text(match (multiple, private) {
+                        (true, true) => "Show why checks stopped",
+                        (true, false) => "Show checks and affected paths",
+                        _ => "Show affected paths",
+                    }),
+                    details,
+                ));
             }
             if !self.app.auth.with(|a| a.is_admin) {
                 content.push(text("Ask an administrator to check the files."));
@@ -1415,7 +1462,10 @@ impl Cleanup {
                 content.push(text(
                     "Library changes are locked. Check the files once changes are allowed.",
                 ));
-            } else if pending.iter().any(|r| !b_field(r, &["legacy"])) {
+            } else if pending
+                .iter()
+                .any(|r| !b_field(r, &["legacy"]) && s_field(r, &["check"]) != "receipt")
+            {
                 content.push(btn_dyn(
                     || "btn sm",
                     move || !self.job_request.get().1.is_empty() || self.job.with(active),
@@ -1444,6 +1494,13 @@ impl Cleanup {
                     " original videos still present"
                 ),
             ));
+        }
+        let detached = number(last, "detached_transfers");
+        if detached > 0 {
+            let present = number(last, "remaining_download_files");
+            content.push(div_t("field-hint", format!(
+                "Previously stopped transfers · {detached}. Files still in the download folder · {present}. Checking does not restart sharing."
+            )));
         }
         if remaining > 0 {
             content.push(div_t(
@@ -2370,6 +2427,17 @@ fn torrent(row: &Value) -> AnyView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interrupted_cleanup_gives_one_safe_next_step_without_showing_error_text() {
+        let row = json!({"check":"playback","original":"/private/video","error":"secret"});
+        let tip = recovery_action(&row);
+        assert!(tip.contains("Playback"));
+        assert!(!tip.contains("secret") && !tip.contains("private"));
+        assert!(recovery_action(&json!({"check":"replacement"})).contains("kept copy"));
+        assert!(recovery_action(&json!({"legacy":true})).contains("manually"));
+        assert!(recovery_action(&json!({"check":"/private/video"})).contains("folders"));
+    }
 
     #[test]
     fn maintenance_identifies_playback_without_titles_or_masked_users() {

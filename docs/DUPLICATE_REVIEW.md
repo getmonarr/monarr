@@ -51,7 +51,11 @@ Before each deletion Monarr reads both files and the subtitles in full and compa
 
 ## If cleanup was interrupted
 
-Open **Library → Duplicates**. A video under **File check needed** has an unknown outcome. It does not count as kept or deleted. Expand **Show affected paths** to see the original, the intended replacement and, if applicable, the download name. Check that the correct storage is mounted. Choose **Check files again** when the folders are available and playback has stopped.
+Open **Library → Duplicates**. A video under **File check needed** has an unknown outcome. It does not count as kept or deleted. The hold protects both the original and the copy you chose to keep. Other episodes can still be reviewed.
+
+Follow the next step in the warning. Wait for playback to finish, reconnect the original drive or check the library record as directed. Expand **Show affected paths** to compare the original, the intended replacement and the download name if one exists. When several issues need different actions, **Show checks and affected paths** groups files by the check that stopped. Privacy mode hides the names and paths.
+
+Choose **Check files again** after addressing the warning. It only verifies the files and updates the library record. The result lists repaired records, surviving originals, previously stopped transfers and any remaining subtitles or download files separately.
 
 Monarr checks automatically when the server starts with TV and Guardian enabled and writes allowed. It can correct the library record after confirming the replacement and the absence of the original in the same folder. It leaves any remaining subtitles alone. If the original survived, deleting it still requires a new review. A torrent stopped before the interruption stays stopped. The file check makes no changes to download clients.
 

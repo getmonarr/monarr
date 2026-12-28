@@ -6,7 +6,7 @@ const { runWithBrowserSession } = require('./verify_catalog_ui.cjs');
 runWithBrowserSession(async ({ page, base, errors }) => {
   const socket = base.replace(/^http:/, 'ws:') + '/ws/events?ticket=fixture';
   await page.routeWebSocket(socket, () => {});
-  // Only the seeding rule may be saved, and only here.
+  // Fixture handlers must intercept every write. No media or service is changed.
   const saved = [];
   let rule = {
     id: 'rule-1', tracker_domain: 'tracker.example', display_name: 'Example', tracker_tag: null,
@@ -124,6 +124,49 @@ runWithBrowserSession(async ({ page, base, errors }) => {
   await here.waitFor({ state: 'visible' });
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
   console.log('PASS Library phone filters behind one button');
+
+  // A no-files scan still has a useful next step for an interrupted operation.
+  const video = '/fixture-drive/Shows/VeryLongSeriesName/Season01/Unfinished-duplicate-S01E03.mkv';
+  const recoveryRequests = [];
+  const pendingVideo = { id: 'old', keep_id: 'kept', check: 'playback', original: video,
+    keep_path: '/fixture-drive/Shows/S01E03.mkv', legacy: false };
+  const recovery = { repaired: 1, retained: 0, remaining_subtitles: 1,
+    detached_transfers: 1, remaining_download_files: 0, uncertain: 0 };
+  await page.route(base + '/api/v1/library/cleanup', route => {
+    const request = route.request();
+    if (request.method() === 'GET') {
+      return route.fulfill({ json: { files: [], target_resolution: 720, torrents: [], job: {},
+        interrupted: recoveryRequests.length ? [] : [pendingVideo],
+        last_check: recoveryRequests.length ? recovery : { uncertain: 1 } } });
+    }
+    if (request.method() !== 'POST' || request.postDataJSON().action !== 'reconcile') {
+      return route.fallback();
+    }
+    recoveryRequests.push(request.postDataJSON());
+    return route.fulfill({ json: { ...recovery, job: {} } });
+  });
+  await page.goto(base + '/library/duplicates');
+  await page.getByText(/Playback may still be active/).waitFor();
+  const affectedPath = page.getByText(video, { exact: false });
+  assert.equal(await affectedPath.isVisible(), false);
+  const paths = page.getByText('Show affected paths', { exact: true });
+  await paths.click();
+  await affectedPath.waitFor();
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  await page.evaluate(() => localStorage.setItem('monarr_incognito', 'true'));
+  await page.reload();
+  await page.getByText(/Playback may still be active/).waitFor();
+  assert.equal(await affectedPath.count(), 0);
+  assert.equal(await paths.count(), 0);
+  const checkAgain = page.getByRole('button', { name: 'Check files again', exact: true });
+  await checkAgain.click();
+  await page.getByText(/Previously stopped transfers/).waitFor();
+  await page.getByText(/left in the original folders/).waitFor();
+  assert.equal(await checkAgain.count(), 0);
+  assert.deepEqual(recoveryRequests, [{ action: 'reconcile' }]);
+  await page.evaluate(() => localStorage.removeItem('monarr_incognito'));
+  assert.deepEqual(errors, []);
+  console.log('PASS Interrupted cleanup, mobile paths, privacy mode and one non-deleting check');
 
   // Seeding protection explains its purpose, shows live posture, edits inline, and confirms weaker rules.
   const entry = (n, hours, ratio) => ({
