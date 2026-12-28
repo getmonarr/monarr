@@ -252,6 +252,9 @@ def load_config():
                     disk = json.load(fh)
                 if isinstance(disk, dict):
                     cfg.update({k: v for k, v in disk.items() if v is not None})
+                    if "auto_merge_enabled" in disk:
+                        # Only a JSON boolean can opt in, never e.g. "false".
+                        cfg["auto_merge_enabled"] = disk["auto_merge_enabled"] is True
             except Exception:
                 pass
         if cfg.get("backend") not in BACKEND_DEFAULTS:
@@ -2308,8 +2311,11 @@ def _live_pr_target(req, number, head_sha, cwd):
     return 200, url if guarded else str(number)
 
 
+_VERIFIABLE_STATUSES = ("pr_open", "remediated", "verifying", "verified_pass", "verified_fail")
+
+
 def _superseded_pr(item):
-    if item.get("status") in ("pr_open", "remediated", "verifying", "verified_pass", "verified_fail"):
+    if item.get("status") in _VERIFIABLE_STATUSES:
         return _incident_pr_number(item)
     return None
 
@@ -2476,6 +2482,9 @@ def handle_resolve_incident(req):
 def handle_incident_verification(inc_id, req):
     ver_status = str(req.get("status") or "").strip().lower()
     head_sha = str(req.get("head_sha") or "").strip()
+    req_auto = req.get("auto_merge", True)
+    if not isinstance(req_auto, bool):
+        return 400, {"ok": False, "error": "auto_merge must be a boolean"}
     if ver_status not in ("running", "pass", "fail"):
         return 400, {"ok": False, "error": "status must be running, pass, or fail"}
     if not head_sha:
@@ -2490,6 +2499,10 @@ def handle_incident_verification(inc_id, req):
                 break
         if target is None:
             return 404, {"ok": False, "error": f"incident '{inc_id}' not found"}
+        # A retry reuses the incident ID and clears the old head. A late
+        # verifier must not restore it or reopen a completed investigation.
+        if target.get("status") not in _VERIFIABLE_STATUSES:
+            return 409, {"ok": False, "error": "Incident no longer accepts these checks."}
         cur_sha = (target.get("head_sha") or (target.get("repair") or {}).get("head_sha") or "").strip()
         if cur_sha and cur_sha != head_sha:
             return 409, {
@@ -2534,15 +2547,7 @@ def handle_incident_verification(inc_id, req):
     )
 
     resp = {"ok": True, "incident": out_inc}
-    cfg = load_config()
-    auto_merge_enabled = bool(cfg.get("auto_merge_enabled", DEFAULT_AUTO_MERGE_ENABLED))
-    req_auto = req.get("auto_merge")
-    should_auto_merge = (
-        ver_status == "pass"
-        and auto_merge_enabled
-        and (req_auto is True or req_auto is None)
-    )
-    if should_auto_merge:
+    if ver_status == "pass" and req_auto and load_config().get("auto_merge_enabled") is True:
         m_code, m_body = handle_incident_merge(
             inc_id,
             {"head_sha": head_sha, "auto_merge": True},
@@ -2589,6 +2594,8 @@ def _merge_candidate(inc_id, req, expected_sha, confirm_phrase):
             "ok": False,
             "error": f"High blast-radius PR requires confirm_phrase='merge #{pr_num}'",
         }
+    if req.get("auto_merge") is True and load_config().get("auto_merge_enabled") is not True:
+        return 403, {"ok": False, "error": "Automatic merging is disabled."}
 
     return 200, (inc, pr_num, blast)
 
@@ -2596,8 +2603,9 @@ def _merge_candidate(inc_id, req, expected_sha, confirm_phrase):
 def handle_incident_merge(inc_id, req):
     expected_sha = str(req.get("head_sha") or "").strip()
     confirm_phrase = str(req.get("confirm_phrase") or "").strip()
-    auto_merge_enabled = bool(load_config().get("auto_merge_enabled", DEFAULT_AUTO_MERGE_ENABLED))
-    auto_merge = bool(req.get("auto_merge")) and auto_merge_enabled
+    auto_merge = req.get("auto_merge", False)
+    if not isinstance(auto_merge, bool):
+        return 400, {"ok": False, "error": "auto_merge must be a boolean"}
     if not expected_sha:
         return 400, {"ok": False, "error": "head_sha is required"}
 
@@ -2610,12 +2618,14 @@ def handle_incident_merge(inc_id, req):
     if code != 200:
         return code, target
 
-    # GitHub's lookup can outlast a retry or a new verification. Recheck
-    # without holding the incident lock during any network calls.
-    if "expected" in req:
+    # GitHub's lookup can outlast a retry, new verification or change in
+    # permission. Recheck without holding the lock during network calls.
+    if "expected" in req or auto_merge:
         code, candidate = _merge_candidate(inc_id, req, expected_sha, confirm_phrase)
         if code != 200:
             return code, candidate
+        if candidate[1] != pr_num:
+            return 409, {"ok": False, "error": "Pull request changed during review."}
         inc, pr_num, blast = candidate
 
     rc_m, m_out, m_err = run_cmd(
@@ -2659,7 +2669,7 @@ def handle_incident_merge(inc_id, req):
         except Exception:
             pass
 
-    if "expected" in req and not (merged_at or merge_commit_sha):
+    if not (merged_at or merge_commit_sha):
         # A merge request can be accepted by GitHub but still be queued.
         return 502, {
             "ok": False, "pr_number": pr_num,
@@ -2883,7 +2893,9 @@ def reconcile_prs_once():
         items = _load_incidents_locked()
         for item in items:
             patch = updates.get(item.get("id"))
-            if patch:
+            # GitHub lookups run outside this lock. Leave a changed report
+            # and its alerts alone until the next reconciliation.
+            if patch and item == cand_by_id.get(item.get("id")):
                 old_status = item.get("status")
                 item.update(patch)
                 item["updated_at"] = now_iso
@@ -3242,8 +3254,10 @@ def handle_update_config(req):
         cfg["auto_triage_enabled"] = bool(req["auto_triage_enabled"])
     if "auto_repair_enabled" in req and req["auto_repair_enabled"] is not None:
         cfg["auto_repair_enabled"] = bool(req["auto_repair_enabled"])
-    if "auto_merge_enabled" in req and req["auto_merge_enabled"] is not None:
-        cfg["auto_merge_enabled"] = bool(req["auto_merge_enabled"])
+    if "auto_merge_enabled" in req:
+        if not isinstance(req["auto_merge_enabled"], bool):
+            return 400, {"ok": False, "error": "auto_merge_enabled must be a boolean"}
+        cfg["auto_merge_enabled"] = req["auto_merge_enabled"]
     if "tv_alerts_enabled" in req and req["tv_alerts_enabled"] is not None:
         cfg["tv_alerts_enabled"] = bool(req["tv_alerts_enabled"])
     if "alert_route_mode" in req and req["alert_route_mode"] is not None:

@@ -540,6 +540,27 @@ class AssistantAutoRemediateTests(unittest.TestCase):
         self.assertEqual(assistant_server.classify_blast_radius(["crates/monarr-indexers/src/btn_rpc.rs"]), "medium")
         self.assertEqual(assistant_server.classify_blast_radius(["crates/monarr-clients/src/qbit_sync.rs"]), "high")
 
+    def test_stale_verification_cannot_restore_old_head_or_reopen_report(self):
+        inc_id = self._create_incident("checks:late")
+        with patch.object(assistant_server, "handle_incident_merge") as merge:
+            for status in ("queued", "researching", "remediating", "pr_closed", "pr_merged", "deployed"):
+                with self.subTest(status=status):
+                    before = assistant_server._update_incident(inc_id, status=status)
+                    code, _ = assistant_server.handle_incident_verification(
+                        inc_id, {"status": "pass", "head_sha": "old-head", "auto_merge": True}
+                    )
+                    self.assertEqual(code, 409)
+                    self.assertEqual(assistant_server._get_incident_copy(inc_id), before)
+            merge.assert_not_called()
+
+        # A legacy repair can still learn its first head from the verifier.
+        assistant_server._update_incident(inc_id, status="remediated", pr_number=43)
+        code, result = assistant_server.handle_incident_verification(
+            inc_id, {"status": "running", "head_sha": "new-head"}
+        )
+        self.assertEqual(code, 200)
+        self.assertEqual(result["incident"]["head_sha"], "new-head")
+
     def test_verification_sha_check_and_fail_closed_merge(self):
         _, p1 = assistant_server.handle_auto_remediate(
             {
@@ -668,6 +689,31 @@ class AssistantAutoRemediateTests(unittest.TestCase):
         self.assertEqual(len(ret_body["incident"]["superseded_prs"]), 1)
         self.assertIsNone(ret_body["incident"]["pr_number"])
 
+    def test_auto_merge_waits_for_github_confirmation(self):
+        inc_id = self._create_incident(
+            "merge:pending", status="pr_open", pr_number=88, head_sha="sha-88", tv_alert_id="alert-88"
+        )
+        cfg = assistant_server.load_config()
+        cfg["auto_merge_enabled"] = True
+        assistant_server.save_config(cfg)
+        replies = [
+            (0, '{"state":"OPEN","headRefOid":"sha-88"}', ""),
+            (0, "Queued for merge", ""),
+            (0, '{"mergedAt":null,"mergeCommit":null}', ""),
+        ]
+        with patch.object(assistant_server, "run_cmd", side_effect=replies), \
+             patch.object(assistant_server, "_clear_incident_tv_alerts") as clear, \
+             patch.object(assistant_server, "sync_repo_locked") as sync:
+            code, result = assistant_server.handle_incident_verification(
+                inc_id, {"status": "pass", "head_sha": "sha-88", "auto_merge": True}
+            )
+        self.assertEqual(code, 200)
+        self.assertEqual(result["auto_merge"]["status_code"], 502)
+        self.assertNotIn("merged", result["auto_merge"])
+        self.assertEqual(assistant_server._get_incident_copy(inc_id)["status"], "verified_pass")
+        clear.assert_not_called()
+        sync.assert_not_called()
+
     def test_zero_hil_auto_merge_on_verified_pass_syncs_repo(self):
         _, p1 = assistant_server.handle_auto_remediate(
             {
@@ -731,6 +777,54 @@ class AssistantAutoRemediateTests(unittest.TestCase):
         self.assertTrue(body["auto_merge"]["repo_synced"])
         self.assertEqual(body["auto_merge"]["repo_head"], "merge-auto-8")
         self.assertEqual(len(sync_calls), 1)
+
+    def test_disabled_auto_merge_still_allows_reviewed_manual_merge(self):
+        reviewed = {
+            "status": "verified_pass", "head_sha": "sha-90", "pr_number": 90,
+            "pr_url": "https://github.com/getmonarr/monarr/pull/90",
+        }
+        inc_id = self._create_incident(
+            "merge:permission", **reviewed, verification={"status": "pass", "head_sha": "sha-90"}
+        )
+        auto = {"head_sha": "sha-90", "auto_merge": True}
+        live = {"state": "OPEN", "headRefOid": "sha-90", "number": 90, "url": reviewed["pr_url"]}
+
+        def disable_during_lookup(*args, **kwargs):
+            assistant_server.save_config({"auto_merge_enabled": False})
+            return 0, json.dumps(live), ""
+
+        with patch.object(assistant_server, "REPO_DIR", self.cfg_dir), \
+             patch.object(assistant_server, "run_cmd") as cmd, \
+             patch.object(assistant_server, "config_payload", return_value={}):
+            assistant_server.save_config({"auto_merge_enabled": False})
+            self.assertEqual(assistant_server.handle_incident_merge(inc_id, auto)[0], 403)
+            for value in ("false", "true", 1, None):
+                with self.subTest(value=value):
+                    setting = {"auto_merge_enabled": value}
+                    self.assertEqual(assistant_server.handle_update_config(setting)[0], 400)
+                    assistant_server.save_config(setting)
+                    self.assertIs(assistant_server.load_config()["auto_merge_enabled"], False)
+                    request = dict(auto, auto_merge=value)
+                    self.assertEqual(assistant_server.handle_incident_merge(inc_id, request)[0], 400)
+                    request["status"] = "pass"
+                    self.assertEqual(assistant_server.handle_incident_verification(inc_id, request)[0], 400)
+            cmd.assert_not_called()
+
+            assistant_server.save_config({"auto_merge_enabled": True})
+            cmd.side_effect = disable_during_lookup
+            self.assertEqual(assistant_server.handle_incident_merge(inc_id, auto)[0], 403)
+            self.assertEqual(cmd.call_count, 1)
+
+            cmd.side_effect = [
+                (0, json.dumps(live), ""), (0, "Merged", ""),
+                (0, '{"mergeCommit":{"oid":"merged-90"},"mergedAt":"2026-12-06T12:00:00Z"}', ""),
+            ]
+            code, result = assistant_server.handle_incident_merge(
+                inc_id, {"head_sha": "sha-90", "expected": reviewed}
+            )
+            self.assertEqual(code, 200)
+            self.assertTrue(result["merged"])
+            self.assertFalse(result["auto_merge"])
 
     def test_auto_merge_config_gate_blocks_forced_req_auto(self):
         _, p1 = assistant_server.handle_auto_remediate(
@@ -1075,6 +1169,26 @@ class AssistantAutoRemediateTests(unittest.TestCase):
             )
             self.assertTrue(any(e["event"] == "tv_alert_clear_failed" for e in logged_events))
             self.assertTrue(any(e["event"] == "tv_alert_clear_error" for e in logged_events))
+
+    def test_reconcile_skips_retried_incident_and_its_alerts(self):
+        inc_id = self._create_incident(
+            "reconcile:retry", status="verified_fail", pr_number=42, head_sha="old-head"
+        )
+
+        def fake_view(cmd, **kwargs):
+            self.assertEqual(cmd[:4], ["gh", "pr", "view", "42"])
+            assistant_server._update_incident(
+                inc_id, status="queued", pr_number=None, head_sha=None, tv_alert_id="new-alert"
+            )
+            return 0, '{"state":"CLOSED","headRefOid":"old-head"}', ""
+
+        with patch.object(assistant_server, "run_cmd", side_effect=fake_view), \
+             patch.object(assistant_server, "_clear_incident_tv_alerts") as clear:
+            self.assertEqual(assistant_server.reconcile_prs_once(), 0)
+        current = assistant_server._get_incident_copy(inc_id)
+        self.assertEqual(current["status"], "queued")
+        self.assertIsNone(current["head_sha"])
+        clear.assert_not_called()
 
     def test_reconcile_prs_syncs_when_running_sha_missing_and_clears_tv_alert(self):
         origin_dir = os.path.join(self.cfg_dir, "origin.git")
