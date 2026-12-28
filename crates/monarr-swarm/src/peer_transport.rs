@@ -5,6 +5,8 @@
 //! verification over TCP). Zero HTTP trackers, zero DHT/PEX/LSD, zero external client fallback,
 //! and `PUBLIC_DISCOVERY_COMPILED` is asserted `false` at compile time.
 
+pub(crate) mod assembly;
+
 use crate::backend::{
     open_seed_nofollow, strict_swarm_bt_config, validate_swarm_metainfo, SwarmConfig, SwarmPaths,
 };
@@ -1026,25 +1028,18 @@ impl SwarmPeerTransport {
 
     async fn load_metainfo(&self, info_hash_v1: &str) -> Result<(String, TorrentMetainfo)> {
         let ih = validate_info_hash_v1(info_hash_v1)?;
-        let path = self.paths.torrents_dir().join(format!("{ih}.torrent"));
+        let torrents = self.paths.torrents_dir();
         let bt_cfg = self.bt_cfg.clone();
-        let ih_err = ih.clone();
-        let meta = tokio::task::spawn_blocking(move || -> Result<TorrentMetainfo> {
-            let bytes = fs::read(&path)
-                .map_err(|e| transport_err(format!("missing staged torrent {ih_err}: {e}")))?;
-            validate_swarm_metainfo(&bytes, &bt_cfg)
+        let hash = ih.clone();
+        let meta = tokio::task::spawn_blocking(move || {
+            crate::backend::files::metadata(&torrents, &hash, &bt_cfg)
         })
         .await
         .map_err(|_| transport_err("torrent load task aborted"))??;
-        if meta.info_hash_v1_hex != ih {
-            return Err(MonarrError::Policy(
-                "torrent file info_hash mismatch".into(),
-            ));
-        }
         Ok((ih, meta))
     }
 
-    async fn transfer_gate(&self, info_hash_v1: &str) -> Result<String> {
+    async fn transfer_state(&self, info_hash_v1: &str) -> Result<(String, String)> {
         let ih = info_hash_v1.to_string();
         self.swarm_db
             .call_conn(move |conn| {
@@ -1058,17 +1053,26 @@ impl SwarmPeerTransport {
                 if cryo {
                     return Err(MonarrError::Policy("Cryo-Freeze active".into()));
                 }
-                let state: Option<String> = conn
+                let state: Option<(String, String)> = conn
                     .query_row(
-                        "SELECT state FROM swarm_staged_torrents WHERE info_hash_v1=?1",
+                        "SELECT state,generation FROM swarm_staged_torrents WHERE info_hash_v1=?1",
                         [ih],
-                        |r| r.get(0),
+                        |r| Ok((r.get(0)?, r.get(1)?)),
                     )
                     .optional()
                     .map_err(db_err)?;
                 state.ok_or_else(|| MonarrError::NotFound("swarm transfer not found".into()))
             })
             .await
+    }
+
+    async fn transfer_gate(&self, hash: &str) -> Result<String> {
+        self.transfer_state(hash).await.map(|(state, _)| state)
+    }
+
+    pub(crate) async fn is_current_download(&self, hash: &str, generation: &str) -> Result<bool> {
+        let (state, current) = self.transfer_state(hash).await?;
+        Ok(current == generation && state == "downloading")
     }
 
     async fn serve_metainfo(&self, info_hash_v1: &str, raw_info_sha256: &str) -> Result<Vec<u8>> {
@@ -1618,15 +1622,29 @@ impl SwarmPeerTransport {
         cancel: CancellationToken,
     ) -> Result<DownloadReport> {
         let ih = validate_info_hash_v1(info_hash_v1)?;
+        let (_, generation) = self.transfer_state(&ih).await?;
+        self.download_for_generation(peer_addr, &ih, torrent_bytes, cancel, &generation)
+            .await
+    }
+
+    pub(crate) async fn download_for_generation(
+        &self,
+        peer_addr: SocketAddr,
+        info_hash_v1: &str,
+        torrent_bytes: &[u8],
+        cancel: CancellationToken,
+        generation: &str,
+    ) -> Result<DownloadReport> {
+        let ih = validate_info_hash_v1(info_hash_v1)?;
         let meta = validate_swarm_metainfo(torrent_bytes, &self.bt_cfg)?;
         if meta.info_hash_v1_hex != ih {
             return Err(MonarrError::Policy(
                 "provided torrent bytes do not match info_hash_v1".into(),
             ));
         }
-        let state = self.transfer_gate(&ih).await?;
-        if state == "paused" {
-            return Err(MonarrError::Policy("transfer is paused".into()));
+        let (state, current) = self.transfer_state(&ih).await?;
+        if state == "paused" || current != generation {
+            return Err(MonarrError::Policy("Transfer paused or replaced.".into()));
         }
         let total_pieces = u32::try_from(meta.pieces_v1.len())
             .map_err(|_| MonarrError::Policy("torrent piece count exceeds u32".into()))?;
@@ -1685,21 +1703,18 @@ impl SwarmPeerTransport {
         let _guard = self.track_peer();
         let peer_info = stream.peer_info().clone();
 
-        let _ = self
-            .swarm_db
-            .call_conn({
-                let ih_u = ih.clone();
-                let total_p = i64::from(total_pieces);
-                move |conn| {
-                    conn.execute(
-                        "UPDATE swarm_staged_torrents SET total_pieces=?2, state='downloading', last_error=NULL WHERE info_hash_v1=?1 AND state <> 'paused'",
-                        params![ih_u, total_p],
-                    )
-                    .map_err(db_err)?;
-                    Ok(())
-                }
-            })
-            .await;
+        let key = ih.clone();
+        let expected = generation.to_owned();
+        let changed = self.swarm_db.call_conn(move |conn| {
+            conn.execute(
+                "UPDATE swarm_staged_torrents SET total_pieces=?2, state='downloading', last_error=NULL
+                 WHERE info_hash_v1=?1 AND state <> 'paused' AND generation=?3",
+                params![key, total_pieces, expected],
+            ).map_err(db_err)
+        }).await?;
+        if changed != 1 {
+            return Err(transport_err("Transfer changed before peer connection"));
+        }
 
         if let Err(e) = write_transport_frame_bounded(
             &mut stream,
@@ -1790,9 +1805,16 @@ impl SwarmPeerTransport {
             if has_bit(&local_bits, idx) {
                 continue;
             }
-            if cancel.is_cancelled() || self.transfer_gate(&ih).await? == "paused" {
-                self.update_transfer_progress(&ih, verified_count, total_pieces, downloaded_bytes)
-                    .await?;
+            if cancel.is_cancelled() || !self.is_current_download(&ih, generation).await? {
+                self.update_transfer_progress(
+                    &ih,
+                    verified_count,
+                    total_pieces,
+                    downloaded_bytes,
+                    generation,
+                    &local_bits,
+                )
+                .await?;
                 return Ok(DownloadReport {
                     info_hash_v1: ih,
                     verified_pieces: verified_count,
@@ -1818,7 +1840,14 @@ impl SwarmPeerTransport {
             .await
             {
                 let _ = self
-                    .update_transfer_progress(&ih, verified_count, total_pieces, downloaded_bytes)
+                    .update_transfer_progress(
+                        &ih,
+                        verified_count,
+                        total_pieces,
+                        downloaded_bytes,
+                        generation,
+                        &local_bits,
+                    )
                     .await;
                 if is_cancelled_err(&e) {
                     return Ok(DownloadReport {
@@ -1848,6 +1877,8 @@ impl SwarmPeerTransport {
                             verified_count,
                             total_pieces,
                             downloaded_bytes,
+                            generation,
+                            &local_bits,
                         )
                         .await;
                     if is_cancelled_err(&e) {
@@ -1872,23 +1903,26 @@ impl SwarmPeerTransport {
                 } if resp_ih == ih && piece_index == idx => data,
                 TransportFrame::Error { code, message } => {
                     let msg = format!("peer refused piece {idx} ({code}): {message}");
-                    self.record_transfer_error(&ih, &msg).await;
+                    self.record_transfer_error(&ih, &msg, generation).await;
                     return Err(transport_err(msg));
                 }
                 _ => {
                     let msg = format!("unexpected frame while awaiting piece {idx}");
-                    self.record_transfer_error(&ih, &msg).await;
+                    self.record_transfer_error(&ih, &msg, generation).await;
                     return Err(transport_err(msg));
                 }
             };
             // Verify SHA-1 (and v2 piece layer / BEP-52 Merkle hash) BEFORE touching disk.
             if let Err(err) = verify_piece_bytes(&meta, idx, &data) {
                 let msg = format!("piece {idx} verification rejected: {err}");
-                self.record_transfer_error(&ih, &msg).await;
+                self.record_transfer_error(&ih, &msg, generation).await;
                 return Err(MonarrError::Policy(msg));
             }
             let piece_len = data.len() as u64;
             let piece_sha1 = sha1_bytes(&data);
+            if cancel.is_cancelled() || !self.is_current_download(&ih, generation).await? {
+                return Err(transport_err("Transfer paused or replaced"));
+            }
             let seeds_w = self.paths.seeds_dir();
             let ih_w = ih.clone();
             tokio::task::spawn_blocking(move || write_part_piece_0600(&seeds_w, &ih_w, idx, &data))
@@ -1907,8 +1941,15 @@ impl SwarmPeerTransport {
 
             since_progress_flush += 1;
             if !flushed_first || since_progress_flush >= 8 || verified_count == total_pieces {
-                self.update_transfer_progress(&ih, verified_count, total_pieces, downloaded_bytes)
-                    .await?;
+                self.update_transfer_progress(
+                    &ih,
+                    verified_count,
+                    total_pieces,
+                    downloaded_bytes,
+                    generation,
+                    &local_bits,
+                )
+                .await?;
                 flushed_first = true;
                 since_progress_flush = 0;
             }
@@ -1958,11 +1999,12 @@ impl SwarmPeerTransport {
             let ih_v = ih.clone();
             let total_sz_v = i64::try_from(meta.total_size).unwrap_or(i64::MAX);
             let total_p_v = i64::from(total_pieces);
+            let expected = generation.to_string();
             let started = self.swarm_db
                 .call_conn(move |conn| {
                     conn.execute(
-                        "UPDATE swarm_staged_torrents SET state='verifying', verified_pieces=?2, total_pieces=?2, downloaded_bytes=?3, last_error=NULL WHERE info_hash_v1=?1 AND state='downloading'",
-                        params![ih_v, total_p_v, total_sz_v],
+                        "UPDATE swarm_staged_torrents SET state='verifying', verified_pieces=?2, total_pieces=?2, downloaded_bytes=?3, last_error=NULL WHERE info_hash_v1=?1 AND state='downloading' AND generation=?4",
+                        params![ih_v, total_p_v, total_sz_v, expected],
                     )
                     .map_err(db_err)
                 })
@@ -1978,27 +2020,15 @@ impl SwarmPeerTransport {
                     state: "paused".into(),
                 });
             }
-            let seeds_a = self.paths.seeds_dir();
-            let ih_a = ih.clone();
-            let meta_a = meta.clone();
-            tokio::task::spawn_blocking(move || {
-                assemble_and_verify_seed_files(&seeds_a, &ih_a, &meta_a)
-            })
-            .await
-            .map_err(|_| transport_err("seed assembly task aborted"))??;
-            let ih_done = ih.clone();
-            let total_sz = i64::try_from(meta.total_size).unwrap_or(i64::MAX);
-            let total_p = i64::from(total_pieces);
-            let published = self.swarm_db
-                .call_conn(move |conn| {
-                    conn.execute(
-                        "UPDATE swarm_staged_torrents SET state='seeding', verified_pieces=?2, total_pieces=?2, downloaded_bytes=?3, last_error=NULL WHERE info_hash_v1=?1 AND state='verifying'",
-                        params![ih_done, total_p, total_sz],
-                    )
-                    .map_err(db_err)
-                })
-                .await?;
-            if published == 1 {
+            let work = assembly::Assembly::new(
+                self.paths.seeds_dir(),
+                &ih,
+                meta,
+                generation,
+                cancel,
+                false,
+            );
+            if work.run(&self.swarm_db).await? {
                 "seeding".to_string()
             } else {
                 "paused".to_string()
@@ -2270,14 +2300,29 @@ impl SwarmPeerTransport {
 
     /// Re-hash local seed files via `open_seed_nofollow` and persist updated counts and state.
     pub async fn recheck_torrent(&self, info_hash_v1: &str) -> Result<(u32, u32, u64)> {
-        let (ih, meta) = self.load_metainfo(info_hash_v1).await?;
+        let hash = validate_info_hash_v1(info_hash_v1)?;
+        let (_, previous) = self.transfer_state(&hash).await?;
+        self.recheck_generation(&hash, previous).await
+    }
+
+    pub(crate) async fn recheck_generation(
+        &self,
+        hash: &str,
+        previous: String,
+    ) -> Result<(u32, u32, u64)> {
+        let (ih, meta) = self.load_metainfo(hash).await?;
         let key = ih.clone();
+        let generation = Uuid::new_v4().simple().to_string();
+        let next = generation.clone();
         let started = self.swarm_db.call_conn(move |conn| {
-            conn.execute("UPDATE swarm_staged_torrents SET state='verifying', last_error=NULL WHERE info_hash_v1=?1",
-                [key]).map_err(db_err)
+            conn.execute("UPDATE swarm_staged_torrents SET state='verifying', last_error=NULL,generation=?3
+                WHERE info_hash_v1=?1 AND generation=?2 AND (SELECT cryo=0 FROM swarm_controls WHERE singleton=1)",
+                params![key,previous,next]).map_err(db_err)
         }).await?;
         if started == 0 {
-            return Err(MonarrError::NotFound("swarm transfer not found".into()));
+            return Err(MonarrError::Policy(
+                "Transfer changed or sharing is frozen. Refresh before checking.".into(),
+            ));
         }
         let seeds = self.paths.seeds_dir();
         let ih_scan = ih.clone();
@@ -2302,7 +2347,7 @@ impl SwarmPeerTransport {
         }
         let ih_db = ih.clone();
         let problem = final_check.as_ref().err().map(|_| {
-            "All pieces found, but the finished files could not be verified. Check the seed folder and disk space before retrying."
+            "All pieces found, but the finished files could not be verified. Open Mycelium → File repairs to check whether they can be rebuilt."
         });
         let new_state = if problem.is_some() {
             "error"
@@ -2316,14 +2361,14 @@ impl SwarmPeerTransport {
             .swarm_db
             .call_conn(move |conn| {
                 conn.execute(
-                    "UPDATE swarm_staged_torrents SET verified_pieces=?2, total_pieces=?3, downloaded_bytes=?4, state=?5, last_error=?6 WHERE info_hash_v1=?1 AND state='verifying'",
+                    "UPDATE swarm_staged_torrents SET verified_pieces=?2, total_pieces=?3, downloaded_bytes=?4, state=?5, last_error=?6,verified_map=?7 WHERE info_hash_v1=?1 AND state='verifying' AND generation=?8",
                     params![
                         ih_db,
                         i64::from(verified),
                         i64::from(total_pieces),
                         i64::try_from(downloaded_bytes).unwrap_or(i64::MAX),
                         state_str,
-                        problem,
+                        problem,bits,generation,
                     ],
                 )
                 .map_err(db_err)
@@ -2344,17 +2389,21 @@ impl SwarmPeerTransport {
         verified_pieces: u32,
         total_pieces: u32,
         downloaded_bytes: u64,
+        generation: &str,
+        bits: &[u8],
     ) -> Result<()> {
         let ih = info_hash_v1.to_string();
+        let expected = generation.to_owned();
+        let verified_map = bits.to_vec();
         self.swarm_db
             .call_conn(move |conn| {
                 conn.execute(
-                    "UPDATE swarm_staged_torrents SET verified_pieces=?2, total_pieces=?3, downloaded_bytes=?4, last_error=NULL WHERE info_hash_v1=?1",
+                    "UPDATE swarm_staged_torrents SET verified_pieces=?2, total_pieces=?3, downloaded_bytes=?4, last_error=NULL, verified_map=?5 WHERE info_hash_v1=?1 AND generation=?6 AND state='downloading'",
                     params![
                         ih,
                         i64::from(verified_pieces),
                         i64::from(total_pieces),
-                        i64::try_from(downloaded_bytes).unwrap_or(i64::MAX),
+                        i64::try_from(downloaded_bytes).unwrap_or(i64::MAX),verified_map,expected,
                     ],
                 )
                 .map_err(db_err)?;
@@ -2363,15 +2412,16 @@ impl SwarmPeerTransport {
             .await
     }
 
-    async fn record_transfer_error(&self, info_hash_v1: &str, message: &str) {
+    async fn record_transfer_error(&self, info_hash_v1: &str, message: &str, generation: &str) {
+        let expected = generation.to_string();
         let ih = info_hash_v1.to_string();
         let msg = message.chars().take(512).collect::<String>();
         let _ = self
             .swarm_db
             .call_conn(move |conn| {
                 conn.execute(
-                    "UPDATE swarm_staged_torrents SET last_error=?2 WHERE info_hash_v1=?1",
-                    params![ih, msg],
+                    "UPDATE swarm_staged_torrents SET last_error=?2 WHERE info_hash_v1=?1 AND generation=?3 AND state='downloading'",
+                    params![ih, msg,expected],
                 )
                 .map_err(db_err)?;
                 Ok(())
@@ -2488,7 +2538,7 @@ fn expected_piece_len(meta: &TorrentMetainfo, piece_index: u32) -> u64 {
     meta.total_size.saturating_sub(start).min(meta.piece_length)
 }
 
-fn has_bit(bits: &[u8], idx: u32) -> bool {
+pub(crate) fn has_bit(bits: &[u8], idx: u32) -> bool {
     let byte = (idx / 8) as usize;
     let mask = 1u8 << (7 - (idx % 8));
     bits.get(byte).is_some_and(|b| b & mask != 0)
@@ -2527,9 +2577,10 @@ fn compute_local_bitfield(
             .join(".parts")
             .join(format!("{idx}.part"));
         let ok_part = open_seed_nofollow(seeds_dir, &part_rel)
-            .and_then(|mut f| {
+            .and_then(|f| {
                 let mut buf = Vec::new();
-                f.read_to_end(&mut buf)?;
+                f.take(expected_piece_len(meta, idx).saturating_add(1))
+                    .read_to_end(&mut buf)?;
                 Ok(buf)
             })
             .ok()
@@ -2555,9 +2606,10 @@ fn read_piece_nofollow(
     let part_rel = Path::new(info_hash_v1)
         .join(".parts")
         .join(format!("{piece_index}.part"));
-    let mut f = open_seed_nofollow(seeds_dir, &part_rel)?;
+    let f = open_seed_nofollow(seeds_dir, &part_rel)?;
     let mut buf = Vec::new();
-    f.read_to_end(&mut buf)?;
+    f.take(expected_piece_len(meta, piece_index).saturating_add(1))
+        .read_to_end(&mut buf)?;
     verify_piece_bytes(meta, piece_index, &buf)?;
     Ok(buf)
 }
@@ -2696,123 +2748,6 @@ fn torrent_raw_info_sha256(bytes: &[u8]) -> Result<String> {
         .map_err(|_| MonarrError::Policy("invalid torrent bencode".into()))?;
     let raw_info = raw_info_opt.ok_or_else(|| MonarrError::Policy("missing info dict".into()))?;
     Ok(hex::encode(Sha256::digest(raw_info)))
-}
-
-fn assemble_and_verify_seed_files(
-    seeds_dir: &Path,
-    info_hash_v1: &str,
-    meta: &TorrentMetainfo,
-) -> Result<()> {
-    let total_pieces = u32::try_from(meta.pieces_v1.len())
-        .map_err(|_| MonarrError::Policy("piece count overflow".into()))?;
-    let parts_rel = Path::new(info_hash_v1).join(".parts");
-    let mut current_part_idx: u32 = 0;
-    let mut part_buf: Vec<u8> = Vec::new();
-    let mut part_offset: usize = 0;
-    let mut total_written: u64 = 0;
-
-    for f in &meta.files {
-        let mut remaining = f.length;
-        if f.is_padding {
-            while remaining > 0 {
-                if part_offset >= part_buf.len() {
-                    if current_part_idx >= total_pieces {
-                        return Err(MonarrError::Policy(
-                            "insufficient pieces while assembling padding".into(),
-                        ));
-                    }
-                    let rel = parts_rel.join(format!("{current_part_idx}.part"));
-                    let mut pf = open_seed_nofollow(seeds_dir, &rel)?;
-                    part_buf.clear();
-                    pf.read_to_end(&mut part_buf)?;
-                    verify_piece_bytes(meta, current_part_idx, &part_buf)?;
-                    part_offset = 0;
-                    current_part_idx += 1;
-                }
-                let avail = (part_buf.len() - part_offset) as u64;
-                let take = remaining.min(avail) as usize;
-                part_offset += take;
-                remaining -= take as u64;
-                total_written = total_written.saturating_add(take as u64);
-            }
-            continue;
-        }
-
-        let target_rel = Path::new(info_hash_v1).join(&f.relative_path);
-        let parent_rel = target_rel
-            .parent()
-            .ok_or_else(|| MonarrError::Policy("seed file missing parent".into()))?;
-        let file_name = target_rel
-            .file_name()
-            .and_then(|s| s.to_str())
-            .ok_or_else(|| MonarrError::Policy("seed file missing UTF-8 name".into()))?;
-        let parent_dir = ensure_safe_subdir_0700(seeds_dir, parent_rel)?;
-        let dest = parent_dir.join(file_name);
-        if let Ok(existing_meta) = fs::symlink_metadata(&dest) {
-            if existing_meta.file_type().is_symlink() {
-                return Err(MonarrError::Policy(
-                    "refusing to overwrite symlink in seeds dir".into(),
-                ));
-            }
-        }
-        let tmp = parent_dir.join(format!(".{file_name}.{}.tmp", Uuid::new_v4()));
-        let mut writer = BufWriter::new(open_temp_0600_nofollow(&tmp)?);
-        let write_res: Result<()> = (|| {
-            while remaining > 0 {
-                if part_offset >= part_buf.len() {
-                    if current_part_idx >= total_pieces {
-                        return Err(MonarrError::Policy(
-                            "insufficient pieces while assembling seed file".into(),
-                        ));
-                    }
-                    let rel = parts_rel.join(format!("{current_part_idx}.part"));
-                    let mut pf = open_seed_nofollow(seeds_dir, &rel)?;
-                    part_buf.clear();
-                    pf.read_to_end(&mut part_buf)?;
-                    verify_piece_bytes(meta, current_part_idx, &part_buf)?;
-                    part_offset = 0;
-                    current_part_idx += 1;
-                }
-                let avail = (part_buf.len() - part_offset) as u64;
-                let take = remaining.min(avail) as usize;
-                writer.write_all(&part_buf[part_offset..part_offset + take])?;
-                part_offset += take;
-                remaining -= take as u64;
-                total_written = total_written.saturating_add(take as u64);
-            }
-            writer.flush()?;
-            let inner = writer.into_inner().map_err(|e| {
-                MonarrError::Io(std::io::Error::other(format!("flush seed file: {e}")))
-            })?;
-            inner.sync_data()?;
-            drop(inner);
-            Ok(())
-        })();
-        if let Err(err) = write_res {
-            let _ = fs::remove_file(&tmp);
-            return Err(err);
-        }
-        set_permissions_mode(&tmp, 0o600)?;
-        fs::rename(&tmp, &dest).inspect_err(|_| {
-            let _ = fs::remove_file(&tmp);
-        })?;
-        #[cfg(unix)]
-        if let Ok(d) = File::open(&parent_dir) {
-            let _ = d.sync_all();
-        }
-    }
-    part_buf.clear();
-
-    if current_part_idx != total_pieces || total_written != meta.total_size {
-        return Err(MonarrError::Policy(
-            "assembled payload length does not match torrent total_size".into(),
-        ));
-    }
-
-    verify_assembled_seed_files(seeds_dir, info_hash_v1, meta)?;
-    let parts_abs = seeds_dir.join(parts_rel);
-    let _ = fs::remove_dir_all(&parts_abs);
-    Ok(())
 }
 
 // Complete piece coverage can come entirely from .parts. Only the final

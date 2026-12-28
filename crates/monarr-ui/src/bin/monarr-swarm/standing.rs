@@ -26,6 +26,7 @@ pub(crate) fn load(st: Rc<RefCell<SwarmState>>, epoch: u64) {
             }
             Err(e) => set_error(&st, &format!("Could not load standing: {e}")),
         }
+        crate::repairs::load(st, epoch);
     });
 }
 
@@ -268,7 +269,7 @@ fn render(
             &doc,
             "p",
             "field-hint",
-            "Hold new actions and automatic ingest on this node until you turn the hold off. Existing seeding obligations continue.",
+            "Pause downloads, checks and automatic sharing. Existing seeding obligations continue. Resume paused transfers individually after lifting the hold.",
         )?,
     )?;
     let enable = !get_bool(data, "cryo_active");

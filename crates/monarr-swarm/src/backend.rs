@@ -37,6 +37,9 @@ use monarr_metainfo::metainfo::{TorrentMetainfo, TorrentVersion};
 use rusqlite::params;
 use std::fs::{self, File};
 use std::io::Write;
+
+pub(crate) mod files;
+mod repairs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
@@ -447,12 +450,12 @@ pub struct MonarrSwarmBackend {
     swarm_db: SwarmDb,
     catalog_db: SwarmCatalogDb,
     live_transport: RwLock<Option<Arc<SwarmPeerTransport>>>,
+    pub(crate) stop: tokio_util::sync::CancellationToken,
     in_flight: Arc<
         tokio::sync::Mutex<
-            std::collections::BTreeMap<String, (u64, tokio_util::sync::CancellationToken)>,
+            std::collections::BTreeMap<String, (String, tokio_util::sync::CancellationToken)>,
         >,
     >,
-    next_gen: Arc<std::sync::atomic::AtomicU64>,
 }
 
 const MAX_DOWNLOAD_ROUNDS: usize = 3;
@@ -473,8 +476,8 @@ impl MonarrSwarmBackend {
             swarm_db,
             catalog_db,
             live_transport: RwLock::new(None),
+            stop: tokio_util::sync::CancellationToken::new(),
             in_flight: Arc::new(tokio::sync::Mutex::new(std::collections::BTreeMap::new())),
-            next_gen: Arc::new(std::sync::atomic::AtomicU64::new(1)),
         })
     }
 
@@ -521,17 +524,19 @@ impl MonarrSwarmBackend {
     }
 
     // Only sanitized display names derived from validated local .torrent metainfo (never HTTP inputs).
-    async fn staged(&self, hash: Option<String>) -> Result<Vec<TransferInfo>> {
-        let seeds = self.paths.seeds_dir();
+    async fn staged(&self, hash: Option<String>, inventory: bool) -> Result<Vec<TransferInfo>> {
+        let seeds = std::path::absolute(self.paths.seeds_dir())?;
         let torrents_dir = self.paths.torrents_dir();
         let live = self.has_live_transport();
-        self.swarm_db
+        let cfg = self.bt_cfg.clone();
+        let rows = self
+            .swarm_db
             .call_conn(move |conn| {
                 let mut stmt = conn
                     .prepare(
                         "SELECT info_hash_v1, info_hash_v2, total_bytes, added_at,
                                 state, downloaded_bytes, uploaded_bytes,
-                                verified_pieces, total_pieces, last_error
+                                verified_pieces, total_pieces, last_error, verified_map
                          FROM swarm_staged_torrents WHERE ?1 IS NULL OR info_hash_v1=?1
                          ORDER BY added_at, info_hash_v1",
                     )
@@ -550,23 +555,24 @@ impl MonarrSwarmBackend {
                         let last_error: Option<String> = row.get(9)?;
                         let added_at = chrono::DateTime::from_timestamp(ts, 0)
                             .ok_or(rusqlite::Error::IntegralValueOutOfRange(3, ts))?;
-                        let (state, client_state, error_message) = if live {
-                            let st = match raw_state.as_str() {
-                                "seeding" => TransferState::Seeding,
-                                "verifying" => TransferState::Checking,
-                                "downloading" => TransferState::Downloading,
-                                "error" => TransferState::Error,
-                                _ => TransferState::Paused,
+                        let (state, client_state, error_message) =
+                            if live || raw_state == "verifying" || raw_state == "error" {
+                                let st = match raw_state.as_str() {
+                                    "seeding" => TransferState::Seeding,
+                                    "verifying" => TransferState::Checking,
+                                    "downloading" => TransferState::Downloading,
+                                    "error" => TransferState::Error,
+                                    _ => TransferState::Paused,
+                                };
+                                (st, Some(raw_state), last_error)
+                            } else {
+                                // Fail-closed: never report active or seeding without a live transport.
+                                (
+                                    TransferState::Paused,
+                                    Some("staged_transport_unavailable".into()),
+                                    Some(NO_TRANSPORT.into()),
+                                )
                             };
-                            (st, Some(raw_state), last_error)
-                        } else {
-                            // Fail-closed: never report active or seeding without a live transport.
-                            (
-                                TransferState::Paused,
-                                Some("staged_transport_unavailable".into()),
-                                Some(NO_TRANSPORT.into()),
-                            )
-                        };
                         let progress = if total_pieces > 0 {
                             (verified_pieces.max(0) as f64 / total_pieces as f64).clamp(0.0, 1.0)
                         } else if state == TransferState::Seeding {
@@ -579,104 +585,103 @@ impl MonarrSwarmBackend {
                         } else {
                             0.0
                         };
-                        let meta_opt = read_staged_torrent_meta(&torrents_dir, &hash);
-                        let (display_name, piece_size, meta_files) = match meta_opt {
-                            Some(m) if !m.name.is_empty() => (m.name, m.piece_size, m.files),
-                            Some(m) => (
-                                format!("Staged private torrent {hash}"),
-                                m.piece_size,
-                                m.files,
-                            ),
-                            None => (format!("Staged private torrent {hash}"), None, Vec::new()),
-                        };
-                        let files = meta_files
-                            .into_iter()
-                            .enumerate()
-                            .map(|(index, (path, size_bytes))| {
-                                let file_progress = if state == TransferState::Seeding {
-                                    1.0
-                                } else {
-                                    progress
-                                };
-                                let verified_bytes = if state == TransferState::Seeding {
-                                    size_bytes
-                                } else {
-                                    ((size_bytes as f64) * file_progress).round() as u64
-                                };
-                                monarr_core::TransferFile {
-                                    index,
-                                    path,
-                                    size_bytes,
-                                    verified_bytes,
-                                    progress: file_progress,
-                                    priority: monarr_core::TransferFilePriority::Normal,
-                                }
-                            })
-                            .collect();
-                        Ok(TransferInfo {
-                            id: hash.clone(),
-                            name: display_name,
-                            info_hash: hash,
-                            info_hash_v2: Some(hash_v2),
-                            total_bytes,
-                            downloaded_bytes,
-                            uploaded_bytes,
-                            progress,
-                            ratio,
-                            // A connection history is not a live seed count.
-                            num_seeds: None,
-                            added_at,
-                            save_path: seeds.clone(),
-                            backend: TransferBackendKind::MonarrSwarm,
-                            instance_id: "monarr_swarm".into(),
-                            state,
-                            client_state,
-                            error_message,
-                            piece_size,
-                            pieces_have: (total_pieces > 0)
-                                .then_some(verified_pieces.max(0) as u64),
-                            pieces_num: (total_pieces > 0).then_some(total_pieces.max(0) as u64),
-                            files,
-                            is_private: true,
-                            ..TransferInfo::default()
-                        })
+                        let bits = row.get::<_, Option<Vec<u8>>>(10)?;
+                        let display_name = format!("Staged private torrent {hash}");
+                        Ok((
+                            TransferInfo {
+                                id: hash.clone(),
+                                name: display_name,
+                                info_hash: hash,
+                                info_hash_v2: Some(hash_v2),
+                                total_bytes,
+                                downloaded_bytes,
+                                uploaded_bytes,
+                                progress,
+                                ratio,
+                                // A connection history is not a live seed count.
+                                num_seeds: None,
+                                added_at,
+
+                                backend: TransferBackendKind::MonarrSwarm,
+                                instance_id: "monarr_swarm".into(),
+                                state,
+                                client_state,
+                                error_message,
+                                pieces_have: (total_pieces > 0)
+                                    .then_some(verified_pieces.max(0) as u64),
+                                pieces_num: (total_pieces > 0)
+                                    .then_some(total_pieces.max(0) as u64),
+                                is_private: true,
+                                ..TransferInfo::default()
+                            },
+                            bits,
+                        ))
                     })
                     .map_err(stage_db_error)?;
                 rows.collect::<rusqlite::Result<Vec<_>>>()
                     .map_err(stage_db_error)
             })
-            .await
+            .await?;
+        // Do not hold the SQLite actor during file reads or metainfo parsing.
+        tokio::task::spawn_blocking(move || {
+            rows.into_iter()
+                .map(|(mut row, bits)| {
+                    files::describe(
+                        &mut row,
+                        bits.as_deref(),
+                        &seeds,
+                        &torrents_dir,
+                        &cfg,
+                        inventory,
+                    )?;
+                    Ok(row)
+                })
+                .collect()
+        })
+        .await
+        .map_err(|_| MonarrError::Internal("Mycelium file inspection interrupted".into()))?
     }
 
-    fn spawn_download(&self, transport: Arc<SwarmPeerTransport>, info_hash: String) {
+    fn spawn_download(
+        &self,
+        transport: Arc<SwarmPeerTransport>,
+        info_hash: String,
+        my_gen: String,
+    ) {
         let paths = self.paths.clone();
         let db = self.swarm_db.clone();
         let in_flight = Arc::clone(&self.in_flight);
-        let my_gen = self
-            .next_gen
-            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        let cancel = tokio_util::sync::CancellationToken::new();
+        let cancel = self.stop.child_token();
         tokio::spawn(async move {
             {
                 let mut guard = in_flight.lock().await;
-                if let Some((_, existing)) = guard.get(&info_hash) {
-                    if !existing.is_cancelled() {
-                        return;
-                    }
+                // A delayed spawn must not cancel a newer download.
+                if !transport
+                    .is_current_download(&info_hash, &my_gen)
+                    .await
+                    .unwrap_or(false)
+                {
+                    return;
                 }
-                guard.insert(info_hash.clone(), (my_gen, cancel.clone()));
+                if let Some((_, existing)) =
+                    guard.insert(info_hash.clone(), (my_gen.clone(), cancel.clone()))
+                {
+                    existing.cancel();
+                }
             }
-            let res = Self::drive_download_inner(paths, &transport, &info_hash, cancel).await;
+            let res =
+                Self::drive_download_inner(paths, &transport, &info_hash, cancel, &my_gen).await;
             if let Err(err) = res {
                 let ih = info_hash.clone();
                 let msg = err.to_string();
+                let expected = my_gen.clone();
                 let _ = db
                     .call_conn(move |conn| {
                         conn.execute(
                             "UPDATE swarm_staged_torrents
                              SET state = 'error', last_error = ?2
-                             WHERE info_hash_v1 = ?1 AND state IN ('downloading', 'verifying')",
-                            params![ih, msg],
+                             WHERE info_hash_v1 = ?1 AND generation=?3 AND state IN ('downloading', 'verifying')",
+                            params![ih, msg, expected],
                         )
                         .map_err(stage_db_error)?;
                         Ok(())
@@ -695,15 +700,13 @@ impl MonarrSwarmBackend {
         transport: &SwarmPeerTransport,
         info_hash: &str,
         cancel: tokio_util::sync::CancellationToken,
+        generation: &str,
     ) -> Result<()> {
-        let torrent_path = paths.torrents_dir().join(format!("{info_hash}.torrent"));
+        let key = info_hash.to_owned();
         let torrent_bytes =
-            tokio::fs::read(&torrent_path)
+            tokio::task::spawn_blocking(move || files::read_torrent(&paths.torrents_dir(), &key))
                 .await
-                .map_err(|e| MonarrError::Transfer {
-                    backend: "monarr_swarm".into(),
-                    message: format!("failed reading staged torrent: {e}"),
-                })?;
+                .map_err(|_| MonarrError::Internal("Mycelium torrent load interrupted".into()))??;
         let mut last_err = None;
         for round in 0..MAX_DOWNLOAD_ROUNDS {
             if cancel.is_cancelled() {
@@ -728,11 +731,12 @@ impl MonarrSwarmBackend {
                     return Ok(());
                 }
                 match transport
-                    .download_torrent_from_peer_cancellable(
+                    .download_for_generation(
                         *addr,
                         info_hash,
                         &torrent_bytes,
                         cancel.clone(),
+                        generation,
                     )
                     .await
                 {
@@ -749,6 +753,15 @@ impl MonarrSwarmBackend {
                         });
                     }
                     Err(e) => {
+                        // Assembly can fail after the last piece. Another peer cannot
+                        // fix local storage and must not restart a superseded worker.
+                        if !transport
+                            .is_current_download(info_hash, generation)
+                            .await
+                            .unwrap_or(false)
+                        {
+                            return Err(e);
+                        }
                         if is_standing_refusal_error(&e) {
                             standing_refusals += 1;
                         }
@@ -776,46 +789,6 @@ impl MonarrSwarmBackend {
     }
 }
 
-struct StagedTorrentMeta {
-    name: String,
-    piece_size: Option<u64>,
-    files: Vec<(std::path::PathBuf, u64)>,
-}
-
-/// Reads sanitized metainfo (`name`, `piece_size`, non-padding `files`) from a staged local
-/// `.torrent` file (bounded to 16 MiB, no symlinks, at most 1000 files).
-fn read_staged_torrent_meta(torrents_dir: &Path, info_hash: &str) -> Option<StagedTorrentMeta> {
-    if info_hash.len() != 40 || !info_hash.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
-    let path = torrents_dir.join(format!("{info_hash}.torrent"));
-    let meta = fs::symlink_metadata(&path).ok()?;
-    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > 16 * 1024 * 1024 {
-        return None;
-    }
-    let raw = fs::read(&path).ok()?;
-    let parsed = TorrentMetainfo::from_bytes(&raw).ok()?;
-    let clean_name: String = parsed
-        .name
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(200)
-        .collect();
-    let piece_size = (parsed.piece_length > 0).then_some(parsed.piece_length);
-    let files = parsed
-        .files
-        .into_iter()
-        .filter(|f| !f.is_padding)
-        .take(1000)
-        .map(|f| (f.relative_path, f.length))
-        .collect();
-    Some(StagedTorrentMeta {
-        name: clean_name.trim().to_string(),
-        piece_size,
-        files,
-    })
-}
-
 /// Returns `true` when an error represents a non-transient standing/auth refusal from a peer.
 fn is_standing_refusal_error(err: &MonarrError) -> bool {
     let s = err.to_string();
@@ -840,12 +813,16 @@ impl TransferBackend for MonarrSwarmBackend {
     }
 
     async fn list_transfers(&self) -> Result<Vec<TransferInfo>> {
-        self.staged(None).await
+        self.staged(None, false).await
+    }
+
+    async fn removal_inventory(&self, with_files: bool) -> Result<Vec<TransferInfo>> {
+        self.staged(None, with_files).await
     }
 
     async fn get_transfer(&self, info_hash: &str) -> Result<Option<TransferInfo>> {
         Ok(self
-            .staged(Some(info_hash.trim().to_ascii_lowercase()))
+            .staged(Some(info_hash.trim().to_ascii_lowercase()), false)
             .await?
             .pop())
     }
@@ -884,6 +861,8 @@ impl TransferBackend for MonarrSwarmBackend {
         let initial_state = if req.paused { "paused" } else { "downloading" };
         let dir = self.paths.torrents_dir();
         let key = hash.clone();
+        let generation = uuid::Uuid::new_v4().simple().to_string();
+        let initial_generation = generation.clone();
         self.swarm_db
             .call_conn(move |conn| {
                 let tx = conn.transaction().map_err(stage_db_error)?;
@@ -891,9 +870,9 @@ impl TransferBackend for MonarrSwarmBackend {
                     .execute(
                         "INSERT INTO swarm_staged_torrents(
                             info_hash_v1, info_hash_v2, total_bytes, added_at,
-                            state, total_pieces
+                            state, total_pieces, generation
                          )
-                         SELECT ?1,?2,?3,?4,?5,?6 FROM swarm_controls WHERE singleton=1 AND cryo=0
+                         SELECT ?1,?2,?3,?4,?5,?6,?7 FROM swarm_controls WHERE singleton=1 AND cryo=0
                          ON CONFLICT DO NOTHING",
                         params![
                             key,
@@ -901,7 +880,7 @@ impl TransferBackend for MonarrSwarmBackend {
                             meta.total_size,
                             Utc::now().timestamp(),
                             initial_state,
-                            total_pieces,
+                            total_pieces, initial_generation,
                         ],
                     )
                     .map_err(stage_db_error)?;
@@ -916,7 +895,7 @@ impl TransferBackend for MonarrSwarmBackend {
             .await?;
         if !req.paused {
             if let Some(t) = transport {
-                self.spawn_download(t, hash.clone());
+                self.spawn_download(t, hash.clone(), generation);
             }
         }
         self.get_transfer(&hash)
@@ -953,7 +932,7 @@ impl TransferBackend for MonarrSwarmBackend {
                 self.swarm_db
                     .call_conn(move |conn| {
                         conn.execute(
-                            "UPDATE swarm_staged_torrents SET state='paused' WHERE info_hash_v1=?1",
+                            "UPDATE swarm_staged_torrents SET state='paused',generation=lower(hex(randomblob(16))) WHERE info_hash_v1=?1",
                             [key],
                         )
                         .map(|n| n == 1)
@@ -966,14 +945,14 @@ impl TransferBackend for MonarrSwarmBackend {
                     return Err(transport_unavailable());
                 };
                 let lookup = key.clone();
-                let counts: Option<(i64, i64)> = self
+                let counts: Option<(i64, i64, String)> = self
                     .swarm_db
                     .call_conn(move |conn| {
                         let row = conn
                             .query_row(
-                                "SELECT verified_pieces, total_pieces FROM swarm_staged_torrents WHERE info_hash_v1=?1",
+                                "SELECT verified_pieces, total_pieces, generation FROM swarm_staged_torrents WHERE info_hash_v1=?1",
                                 [lookup],
-                                |r| Ok((r.get(0)?, r.get(1)?)),
+                                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                             );
                         match row {
                             Ok(v) => Ok(Some(v)),
@@ -982,7 +961,7 @@ impl TransferBackend for MonarrSwarmBackend {
                         }
                     })
                     .await?;
-                let Some((verified, total)) = counts else {
+                let Some((verified, total, previous)) = counts else {
                     return Err(MonarrError::NotFound(
                         "staged swarm torrent not found".into(),
                     ));
@@ -990,7 +969,7 @@ impl TransferBackend for MonarrSwarmBackend {
                 if total > 0 && verified >= total {
                     // A crash or full disk can interrupt assembly after the last
                     // piece is persisted. Reuse the same checks as explicit Recheck.
-                    let (have, needed, _) = transport.recheck_torrent(&key).await?;
+                    let (have, needed, _) = transport.recheck_generation(&key, previous).await?;
                     if have != needed || needed == 0 {
                         return Err(MonarrError::Policy(
                             "Files changed since the last check. Resume again to fetch missing pieces.".into(),
@@ -998,17 +977,22 @@ impl TransferBackend for MonarrSwarmBackend {
                     }
                 } else {
                     let dl_key = key.clone();
-                    self.swarm_db
-                        .call_conn(move |conn| {
-                            conn.execute(
-                                "UPDATE swarm_staged_torrents SET state='downloading', last_error=NULL WHERE info_hash_v1=?1",
-                                [dl_key],
-                            )
-                            .map_err(stage_db_error)?;
-                            Ok(())
-                        })
-                        .await?;
-                    self.spawn_download(transport, key.clone());
+                    let generation = uuid::Uuid::new_v4().simple().to_string();
+                    let next = generation.clone();
+                    let changed = self.swarm_db.call_conn(move |conn| {
+                        conn.execute(
+                            "UPDATE swarm_staged_torrents SET state='downloading', generation=?3, last_error=NULL
+                             WHERE info_hash_v1=?1 AND generation=?2 AND (SELECT cryo=0 FROM swarm_controls WHERE singleton=1)",
+                            params![dl_key,previous,next],
+                        ).map_err(stage_db_error)
+                    }).await?;
+                    if changed != 1 {
+                        return Err(MonarrError::Policy(
+                            "Transfer changed or sharing is frozen. Refresh before resuming."
+                                .into(),
+                        ));
+                    }
+                    self.spawn_download(transport, key.clone(), generation);
                 }
                 true
             }

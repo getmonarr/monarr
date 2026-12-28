@@ -8665,7 +8665,12 @@ impl MonarrRuntime {
         secret: Option<&SecretString>,
     ) -> Result<Value> {
         self.gate(ModuleId::Swarm)?;
-        if payload.get("dry_run").and_then(Value::as_bool) == Some(false) {
+        let _guard = if payload.get("dry_run").and_then(Value::as_bool) == Some(false) {
+            Some(self.try_acquire_transition_read_gate("mycelium")?)
+        } else {
+            None
+        };
+        if _guard.is_some() {
             self.ensure_mutations_allowed("mycelium").await?;
         }
         if action == "ingest_preview" {

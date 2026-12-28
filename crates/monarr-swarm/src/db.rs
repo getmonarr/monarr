@@ -24,7 +24,7 @@ use tokio::sync::{mpsc, oneshot};
 use tracing::{info, warn};
 
 /// Current `PRAGMA user_version` for `swarm.db`.
-pub const SWARM_DB_SCHEMA_VERSION: i64 = 4;
+pub const SWARM_DB_SCHEMA_VERSION: i64 = 5;
 /// Current `PRAGMA user_version` for `swarm_catalog.db`.
 pub const SWARM_CATALOG_SCHEMA_VERSION: i64 = 1;
 
@@ -956,6 +956,41 @@ pub(crate) fn migrate_swarm_db(
         )
         .map_err(|e| MonarrError::Database(format!("swarm.db v4 migration failed: {e}")))?;
         conn.execute("INSERT INTO swarm_schema_migrations VALUES(4, ?1)", [&now])
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+    }
+    if from_version < 5 && target_version >= 5 {
+        conn.execute_batch(
+            "ALTER TABLE swarm_staged_torrents ADD COLUMN generation TEXT NOT NULL DEFAULT '';
+             ALTER TABLE swarm_staged_torrents ADD COLUMN verified_map BLOB;
+             UPDATE swarm_staged_torrents SET generation=lower(hex(randomblob(16)));
+             CREATE TRIGGER swarm_initial_generation AFTER INSERT ON swarm_staged_torrents
+             WHEN NEW.generation='' BEGIN
+                UPDATE swarm_staged_torrents SET generation=lower(hex(randomblob(16)))
+                WHERE info_hash_v1=NEW.info_hash_v1;
+             END;
+             CREATE TABLE swarm_file_repairs (
+                id TEXT PRIMARY KEY, basis TEXT UNIQUE NOT NULL, info_hash_v1 TEXT NOT NULL,
+                state TEXT NOT NULL CHECK(state IN ('running','finished','failed','interrupted','superseded')),
+                updated_at INTEGER NOT NULL
+             );
+             CREATE INDEX swarm_repairs_latest ON swarm_file_repairs(info_hash_v1,updated_at DESC);
+             CREATE TRIGGER swarm_pause_frozen AFTER UPDATE OF cryo ON swarm_controls
+             WHEN NEW.cryo=1 AND OLD.cryo=0 BEGIN
+                UPDATE swarm_staged_torrents SET state='paused',generation=lower(hex(randomblob(16))),
+                    last_error='Sharing frozen. Choose Resume after unfreezing.'
+                WHERE state IN ('downloading','verifying');
+             END;
+             CREATE TRIGGER swarm_supersede_repair AFTER UPDATE OF generation ON swarm_staged_torrents
+             WHEN NEW.generation<>OLD.generation BEGIN
+                UPDATE swarm_file_repairs SET state='superseded',updated_at=unixepoch()
+                WHERE id=OLD.generation AND state='running';
+             END;
+             CREATE TRIGGER swarm_cancel_repair AFTER DELETE ON swarm_staged_torrents BEGIN
+                UPDATE swarm_file_repairs SET state='superseded',updated_at=unixepoch()
+                WHERE id=OLD.generation AND state='running';
+             END;"
+        ).map_err(|e| MonarrError::Database(format!("swarm.db v5 migration failed: {e}")))?;
+        conn.execute("INSERT INTO swarm_schema_migrations VALUES(5, ?1)", [&now])
             .map_err(|e| MonarrError::Database(e.to_string()))?;
     }
     Ok(())

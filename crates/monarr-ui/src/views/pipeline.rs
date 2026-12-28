@@ -1598,12 +1598,21 @@ pub(super) fn activity_nav(app: AppState) -> AnyView {
     )
 }
 
+fn unmount_swarm_host() {
+    if let Ok(unmount) = js_sys::Reflect::get(&window(), &JsValue::from_str("monarrUnmountSwarm"))
+        .and_then(|v| v.dyn_into::<js_sys::Function>())
+    {
+        let _ = unmount.call0(&JsValue::UNDEFINED);
+    }
+}
+
 fn swarm_host(app: AppState) -> AnyView {
     let err = RwSignal::new(Option::<String>::None);
     let attempt = RwSignal::new(0u32);
     Effect::new(move |_| {
         let _ = attempt.get();
-        if !app.module_active("swarm") {
+        if app.incognito.get() || !app.auth.get().is_admin || !app.module_active("swarm") {
+            unmount_swarm_host();
             return;
         }
         err.set(None);
@@ -1632,17 +1641,16 @@ fn swarm_host(app: AppState) -> AnyView {
             }
         });
     });
-    on_cleanup(|| {
-        if let Ok(unmount) =
-            js_sys::Reflect::get(&window(), &JsValue::from_str("monarrUnmountSwarm"))
-                .and_then(|v| v.dyn_into::<js_sys::Function>())
-        {
-            let _ = unmount.call0(&JsValue::UNDEFINED);
-        }
-    });
+    on_cleanup(unmount_swarm_host);
     k::div(
         "page-wrap swarm-page",
         vec![k::dyn_v(Box::new(move || {
+            if app.incognito.get() {
+                return d::p_s("card field-hint","Mycelium names and file paths are hidden. Turn off Incognito to review or change private transfers.");
+            }
+            if !app.auth.get().is_admin {
+                return d::p_s("card field-hint","Only an administrator can review private transfers, repair files or change sharing rules.");
+            }
             let loading = app.modules.with(|m| m.is_empty());
             if loading || !app.module_active("swarm") {
                 return k::div(

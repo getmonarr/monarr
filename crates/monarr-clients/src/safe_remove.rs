@@ -1398,6 +1398,34 @@ struct PlannedTarget {
     seed_routes: Vec<String>,
 }
 
+// Client errors can contain full URLs, credentials and remote paths. Keep
+// enough context to recover without echoing the client's response.
+fn inventory_error(backend: &dyn TransferBackend, err: MonarrError) -> MonarrError {
+    let kind = match backend.kind() {
+        TransferBackendKind::Qbittorrent => "qBittorrent",
+        TransferBackendKind::Transmission => "Transmission",
+        TransferBackendKind::MonarrSwarm => "Mycelium",
+        TransferBackendKind::Usenet => "Usenet",
+    };
+    let instance = backend.instance_id().trim();
+    let label = if !instance.eq_ignore_ascii_case(kind)
+        && instance != "monarr_swarm"
+        && instance.len() <= 64
+        && instance
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b" ._-".contains(&c))
+    {
+        format!("{kind} ({instance})")
+    } else {
+        kind.to_owned()
+    };
+    let msg=format!("{label} inventory unavailable. Check its connection and files, then refresh Transfers before trying again.");
+    match err {
+        MonarrError::Network(_) | MonarrError::Io(_) => MonarrError::Network(msg),
+        _ => MonarrError::Policy(msg),
+    }
+}
+
 impl TransferRouter {
     async fn scoped_inventory(&self, with_files: bool) -> Result<Vec<ScopedTransfer>> {
         Self::scoped_inventory_for(&self.active_backends().await, with_files).await
@@ -1416,7 +1444,10 @@ impl TransferRouter {
                     "ambiguous transfer instance '{instance}'"
                 )));
             }
-            let rows = backend.removal_inventory(with_files).await?;
+            let rows = backend
+                .removal_inventory(with_files)
+                .await
+                .map_err(|e| inventory_error(backend.as_ref(), e))?;
             for mut info in rows {
                 // The backend which supplied this row owns its routing and path mapping.
                 info.instance_id = instance.to_string();
@@ -1446,7 +1477,8 @@ impl TransferRouter {
             }
             let rows = backend
                 .removal_inventory_for_hashes(hashes, with_files)
-                .await?;
+                .await
+                .map_err(|e| inventory_error(backend.as_ref(), e))?;
             for mut info in rows {
                 info.instance_id = instance.to_string();
                 inventory.push(ScopedTransfer {
@@ -4050,6 +4082,42 @@ mod tests {
         }
         async fn health_check(&self) -> Result<()> {
             Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn mixed_clients_hold_the_whole_review_and_name_the_missing_inventory() {
+        let router = TransferRouter::new(Default::default());
+        for (kind, id, unavailable) in [
+            (TransferBackendKind::Qbittorrent, "primary", false),
+            (TransferBackendKind::MonarrSwarm, "monarr_swarm", false),
+            (TransferBackendKind::Transmission, "archive", true),
+        ] {
+            router
+                .register_backend(Arc::new(RemovalClient {
+                    row: TransferInfo {
+                        backend: kind,
+                        instance_id: id.into(),
+                        files: vec![TransferFile::default()],
+                        ..Default::default()
+                    },
+                    replaced: AtomicBool::new(false),
+                    seeders: AtomicUsize::new(8),
+                    acknowledged: AtomicBool::new(unavailable),
+                    after_remove: AfterRemove::Unavailable,
+                    link_on_detach: None,
+                }))
+                .await;
+        }
+        for err in [
+            router.list_transfers_fresh(true).await.unwrap_err(),
+            router
+                .list_transfers_fresh_for_hashes(&["a".repeat(40)], true)
+                .await
+                .unwrap_err(),
+        ] {
+            assert!(err.to_string().contains("Transmission (archive)"), "{err}");
+            assert!(err.to_string().contains("refresh Transfers"));
         }
     }
 

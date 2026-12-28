@@ -1225,7 +1225,62 @@ async fn resume_and_recheck_require_finished_files_even_with_every_piece() {
         .control_transfer(hash, TransferAction::Resume, DeletePolicy::TorrentOnly)
         .await
         .unwrap_err();
-    fs::write(&dest, &bytes).unwrap();
+    // Preview only. The conflicting file, the saved parts and the transfer
+    // generation must all remain intact until a separate apply.
+    let repairs = || node.module.dispatch("file_repairs", json!({}), None, None);
+    let command = |generation: serde_json::Value, dry: bool| {
+        node.module.dispatch(
+            "rebuild_files",
+            json!({"info_hash":hash,"generation":generation,"dry_run":dry}),
+            None,
+            None,
+        )
+    };
+    let first = repairs().await.unwrap()["repairs"][0].clone();
+    assert_eq!(first["can_rebuild"], true);
+    let preview = command(first["generation"].clone(), true).await.unwrap();
+    assert_eq!(preview["file_count"], 1);
+    assert_eq!(preview["destination"], json!(seed_dir));
+    assert_eq!(preview["required_bytes"], PAYLOAD_BYTES);
+    assert_eq!(repairs().await.unwrap()["repairs"][0], first);
+    let conflict = command(first["generation"].clone(), false).await.unwrap();
+    let outcome = || async {
+        tokio::time::timeout(StdDuration::from_secs(5), async {
+            loop {
+                let row = repairs().await.unwrap()["repairs"][0].clone();
+                if row["repair_status"] != "running" {
+                    break row;
+                }
+                tokio::time::sleep(StdDuration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap()
+    };
+    let failed = outcome().await;
+    assert_eq!(failed["operation_id"], conflict["operation_id"]);
+    assert_eq!(failed["repair_status"], "failed");
+    assert!(failed["message"].as_str().unwrap().contains("different"));
+    assert_eq!(fs::read(&dest).unwrap(), [&bytes[..], &[0]].concat());
+    assert!(parts.join("0.part").exists());
+    fs::remove_file(&dest).unwrap();
+    fs::write(parts.join("unrelated"), b"keep").unwrap();
+    let request = failed["generation"].clone();
+    let started = command(request.clone(), false).await.unwrap();
+    let final_row = outcome().await;
+    assert_eq!(final_row["operation_id"], started["operation_id"]);
+    assert_eq!(final_row["repair_status"], "finished");
+    assert_eq!(final_row["can_rebuild"], false);
+    assert_eq!(
+        backend.get_transfer(hash).await.unwrap().unwrap().state,
+        TransferState::Paused
+    );
+    assert_eq!(fs::read(&dest).unwrap(), bytes);
+    assert_eq!(fs::read(parts.join("unrelated")).unwrap(), b"keep");
+    let retry = command(request, false).await.unwrap();
+    assert_eq!(retry["operation_id"], started["operation_id"]);
+    assert_eq!(retry["existing"], true);
+    assert_eq!(retry["repair_status"], "finished");
     backend
         .control_transfer(hash, TransferAction::Resume, DeletePolicy::TorrentOnly)
         .await

@@ -388,6 +388,8 @@ macro_rules! swarm_post_handler {
 }
 
 swarm_get_handler!(get_status, "status");
+swarm_get_handler!(get_file_repairs, "file_repairs");
+swarm_post_handler!(post_rebuild_files, "rebuild_files");
 swarm_get_handler!(get_standing, "standing");
 swarm_get_handler!(get_tree, "tree");
 swarm_get_handler!(get_requests, "requests");
@@ -422,6 +424,10 @@ swarm_post_handler!(post_epoch_install, "epoch_install");
 pub(crate) fn router(state: WebAppState) -> Router<WebAppState> {
     Router::new()
         .route("/api/v1/swarm/status", get(get_status))
+        .route(
+            "/api/v1/swarm/file-repairs",
+            get(get_file_repairs).post(post_rebuild_files),
+        )
         .route("/api/v1/swarm/standing", get(get_standing))
         .route("/api/v1/swarm/tree", get(get_tree))
         .route(

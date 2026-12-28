@@ -500,7 +500,7 @@ async fn premigration_backup_snapshot_created_on_upgrade() {
     }
 
     // Step 4: upgrade v3 -> v4 (creates 0600 pre-v4.bak) and verify CAPMail tables + preservation.
-    let v4 = SwarmDb::open(&db_path).unwrap();
+    let v4 = SwarmDb::open_with_migration(&db_path, 4, crate::db::migrate_swarm_db).unwrap();
     let v4_pragmas = v4.pragma_snapshot().await.unwrap();
     assert_eq!(v4_pragmas.user_version, 4);
     assert_eq!(v4.integrity_check().await.unwrap(), "ok");
@@ -525,7 +525,24 @@ async fn premigration_backup_snapshot_created_on_upgrade() {
         .query_row("PRAGMA user_version;", [], |r| r.get(0))
         .unwrap();
     assert_eq!(bak_v4_ver, 3);
-    let _ = v4;
+    drop(v4);
+    let db = SwarmDb::open(&db_path).unwrap();
+    assert_eq!(db.pragma_snapshot().await.unwrap().user_version, 5);
+    db.call_conn(|c| {
+        let (token, bits): (String, Option<Vec<u8>>) = c
+            .query_row(
+                "SELECT generation,verified_map FROM swarm_staged_torrents",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(token.len(), 32);
+        assert!(bits.is_none());
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert!(tmp.path().join("swarm.db.pre-v5.bak").exists());
 
     let bak_conn = rusqlite::Connection::open(&bak_path).unwrap();
     let bak_ver: i64 = bak_conn
@@ -1141,4 +1158,60 @@ async fn fix006_fix007_fix008_error_state_expired_lease_and_inspect_details() {
     assert_eq!(standing["lease_ttl_secs"], 0);
     assert_eq!(standing["lease_standing"], "EXPIRED");
     assert_eq!(standing["standing_label"], "No active lease");
+}
+
+#[tokio::test]
+async fn repair_receipts_survive_restart_and_cannot_override_pause_or_remove() {
+    let tmp = TempDir::new().unwrap();
+    let cfg = SwarmConfig {
+        enabled: true,
+        data_dir: tmp.path().join("data"),
+        ..Default::default()
+    };
+    let hash = "1".repeat(40);
+    let open = || SwarmModule::new(cfg.clone(), EventBus::new(16));
+    {
+        let module = open();
+        let backend = module.ensure_opened().await.unwrap();
+        let key = hash.clone();
+        backend.swarm_db().call_conn(move |conn|{
+            conn.execute("INSERT INTO swarm_staged_torrents
+                (info_hash_v1,info_hash_v2,total_bytes,added_at,state,generation,total_pieces,verified_pieces)
+                VALUES(?1,?2,10,unixepoch(),'verifying','first',1,1)",rusqlite::params![key,"2".repeat(64)]).unwrap();
+            conn.execute("INSERT INTO swarm_file_repairs VALUES('first','initial',?1,'running',unixepoch())",[key]).unwrap();
+            Ok(())
+        }).await.unwrap();
+    }
+    let module = open();
+    let backend = module.ensure_opened().await.unwrap();
+    let rows = backend.file_repairs().await.unwrap();
+    assert_eq!(rows["repairs"][0]["repair_status"], "interrupted");
+    assert_eq!(rows["repairs"][0]["state"], "paused");
+    assert_ne!(rows["repairs"][0]["generation"], "first");
+    let retry = backend
+        .rebuild_files(&hash, "initial", false)
+        .await
+        .unwrap();
+    assert_eq!(retry["operation_id"], "first");
+    assert_eq!(retry["repair_status"], "interrupted");
+    for (action, id) in [
+        (TransferAction::Pause, "second"),
+        (TransferAction::Remove, "third"),
+    ] {
+        backend.swarm_db().call_conn(move |conn|{
+            conn.execute("INSERT INTO swarm_file_repairs SELECT ?1,generation,info_hash_v1,'running',unixepoch() FROM swarm_staged_torrents",[id]).unwrap();
+            conn.execute("UPDATE swarm_staged_torrents SET generation=?1, state='verifying'",[id]).unwrap();
+            Ok(())
+        }).await.unwrap();
+        backend
+            .control_transfer(&hash, action, DeletePolicy::TorrentOnly)
+            .await
+            .unwrap();
+        backend.swarm_db().call_conn(move |conn|{
+            let status:String=conn.query_row("SELECT state FROM swarm_file_repairs WHERE id=?1",[id],|r|r.get(0)).unwrap();
+            assert_eq!(status,"superseded");
+            assert_eq!(conn.execute("UPDATE swarm_staged_torrents SET state='seeding' WHERE generation=?1 AND state='verifying'",[id]).unwrap(),0);
+            Ok(())
+        }).await.unwrap();
+    }
 }

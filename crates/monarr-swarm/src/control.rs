@@ -165,6 +165,8 @@ impl SwarmModule {
         };
         let requests = SwarmRequestService::new(db.clone());
         match action {
+            "file_repairs"=>return backend.file_repairs().await,
+            "rebuild_files"=>return backend.rebuild_files(required(&body,"info_hash")?,required(&body,"generation")?,dry).await,
             "cryo_freeze"=>{
                 let enabled=body["enabled"].as_bool().ok_or_else(||policy("enabled must be boolean"))?;
                 db.controls(None,Some(enabled),dry).await?;

@@ -41,7 +41,7 @@ pub use peer_transport::{
 
 use async_trait::async_trait;
 use base64::Engine as _;
-use monarr_core::{EventBus, Module, ModuleId, Result, SecretString, TransferBackend};
+use monarr_core::{EventBus, Module, ModuleId, MonarrError, Result, SecretString, TransferBackend};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -102,6 +102,18 @@ impl SwarmModule {
             &self.paths.catalog_db_path(),
             self.cfg.catalog_cache_max_bytes,
         )?;
+        // The exclusive database was just opened. No previous worker can
+        // still own a download or a verification. Require explicit resumption.
+        swarm_db.call_conn(|conn| {
+            let tx = conn.transaction().map_err(|e| MonarrError::Database(e.to_string()))?;
+            tx.execute_batch(
+                "UPDATE swarm_file_repairs SET state='interrupted',updated_at=unixepoch() WHERE state='running';
+                 UPDATE swarm_staged_torrents SET state='paused', generation=lower(hex(randomblob(16))),
+                     last_error='Interrupted. Check the saved files before resuming.'
+                 WHERE state IN ('downloading','verifying');"
+            ).map_err(|e| MonarrError::Database(e.to_string()))?;
+            tx.commit().map_err(|e| MonarrError::Database(e.to_string()))
+        }).await?;
         let backend = Arc::new(MonarrSwarmBackend::new(
             self.paths.clone(),
             &self.cfg,
@@ -115,7 +127,7 @@ impl SwarmModule {
             "Monarr Mycelium module opened with isolated swarm-data/"
         );
         *guard = Some(SwarmOpenState {
-            stop: CancellationToken::new(),
+            stop: backend.stop.clone(),
             swarm_db,
             catalog_db,
             backend: Arc::clone(&backend),

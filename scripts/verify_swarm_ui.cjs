@@ -275,6 +275,14 @@ function startServer(assets, state) {
         observed_at: '2026-12-26T08:00:00Z',
       });
     }
+    if (req.method === 'GET' && p === '/api/v1/swarm/file-repairs') {
+      const applied = state.appliedActions.some(a => a.path === p);
+      return jsonResp(res, 200, { repairs: [{
+        info_hash: 'a'.repeat(40), generation: applied ? 'second' : 'first',
+        name: 'Local repair fixture', can_rebuild: !applied,
+        repair_status: applied ? 'finished' : null, operation_id: applied ? 'second' : null,
+      }] });
+    }
     if (req.method === 'GET' && p === '/api/v1/swarm/standing') {
       return jsonResp(res, 200, {
         standing_state: state.urgentCount > 0 ? 1 : 0,
@@ -410,12 +418,21 @@ function startServer(assets, state) {
           action: p.replace('/api/v1/swarm/', ''),
           confirm_token: tok,
           expires_in_secs: 120,
-          preview: { path: p, fields: body },
+          preview: p === '/api/v1/swarm/file-repairs' ? {
+            file_count: 2, name: 'Local repair fixture', destination: '/fixture/private/seed',
+            required_bytes: 1048576, free_bytes: 8388608, can_rebuild: true,
+          } : { path: p, fields: body },
         });
       }
       assert.ok(body.confirm_token && state.confirmTokens.has(body.confirm_token), 'valid confirm_token required');
       state.confirmTokens.delete(body.confirm_token);
       state.appliedActions.push({ path: p, body });
+      if (p === '/api/v1/swarm/file-repairs') {
+        assert.equal(body.generation, 'first');
+        // Commit succeeded but the response was lost.
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        return res.end('{');
+      }
       if (p === '/api/v1/swarm/ingest/policy') {
         state.autoPublishEnabled = Boolean(body.auto_publish_enabled);
         state.autoCrossSeedEnabled = Boolean(body.auto_cross_seed_enabled);
@@ -545,6 +562,17 @@ async function main() {
     );
     await checkForbiddenText(page);
     await checkNoCsp(page);
+
+    await page.getByRole('button', { name: 'Review rebuild' }).click();
+    await page.waitForSelector('.swarm-confirm');
+    const repair = await page.locator('.swarm-confirm').innerText();
+    assert.ok(repair.includes('1 MiB') && repair.includes('/fixture/private/seed') && repair.includes('stays paused'));
+    await page.getByRole('button', { name: 'Rebuild files', exact: true }).click();
+    await page.waitForSelector('text=Files rebuilt and checked');
+    await page.reload({ waitUntil: 'networkidle' });
+    await page.waitForSelector('text=Files rebuilt and checked');
+    assert.equal(await page.getByRole('button', { name: 'Review rebuild' }).count(), 0);
+    assert.equal(state.appliedActions.filter(a => a.path === '/api/v1/swarm/file-repairs').length, 1);
 
     // Standing screenshot + honest P2P status + Voucher input clears + Reconcile dry-run preview
     const standingTxt = await page.locator('.swarm-shell').innerText();
