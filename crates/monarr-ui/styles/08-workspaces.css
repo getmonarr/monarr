@@ -466,3 +466,18 @@
 .mail-editor > summary { cursor: pointer; }
 .mail-editor > summary > span { font-size: var(--text-md); }
 .mail-editor .debug-raw > * + * { margin-top: .6rem; }
+
+.migration-workspace .stepper-rail { grid-template-columns: repeat(4, minmax(0,1fr)); }
+.migration-workspace .step-pill { min-height: 44px; justify-content: center; font-weight: 600; line-height: 1.35; }
+.migration-workspace .step-pill:disabled { opacity: .6; cursor: default; }
+.migration-workspace .step-pill.active { color: var(--accent); }
+.migration-fields { border:0; margin:0; padding:0; min-width:0; }
+.migration-workspace .subbox, .migration-workspace .check-row, .migration-workspace .sensitive-text { min-width:0; overflow-wrap:anywhere; }
+.migration-workspace .card > summary { cursor:pointer; }
+.migration-workspace .card > summary + * { margin-top:.75rem; }
+@media (max-width:700px) {
+  .migration-workspace .stepper-rail { grid-template-columns: repeat(2, minmax(0,1fr)); }
+  .migration-workspace .row { flex-wrap:wrap; }
+  .migration-workspace .btn, .migration-workspace select { min-height:44px; }
+  .migration-workspace .domain-grid { grid-template-columns:minmax(0,1fr); }
+}

@@ -1027,6 +1027,83 @@ fn check_cutover_progression(
     Ok(())
 }
 
+// Browser review is optional for existing CLI/API callers. If supplied, bind
+// the request to the scan and the effective plan before writing anything.
+#[derive(Debug, Default)]
+struct MigrationReview {
+    session: Option<String>,
+    plan: Option<String>,
+}
+
+impl MigrationReview {
+    fn parse(payload: &Value) -> Result<Self> {
+        let field = |key: &str| -> Result<Option<String>> {
+            payload
+                .get(key)
+                .map(|v| {
+                    v.as_str()
+                        .map(str::to_owned)
+                        .ok_or_else(|| MonarrError::Parse(format!("{key} must be a string")))
+                })
+                .transpose()
+        };
+        let review = Self {
+            session: field("reviewed_session_id")?,
+            plan: field("reviewed_plan_digest")?,
+        };
+        if review.plan.is_some() && review.session.is_none() {
+            return Err(MonarrError::Parse(
+                "A reviewed plan must identify the migration session".into(),
+            ));
+        }
+        Ok(review)
+    }
+
+    fn check_session(&self, current: Option<&TransitionSessionRow>) -> Result<()> {
+        if self
+            .session
+            .as_deref()
+            .is_some_and(|id| id != current.map_or("", |s| s.id.as_str()))
+        {
+            return Err(MonarrError::Policy(
+                "The migration changed. Refresh and review the current scan before continuing."
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn check_plan(&self, current: &str) -> Result<()> {
+        if self.session.is_some() && self.plan.as_deref() != Some(current) {
+            return Err(MonarrError::Policy(
+                "The plan changed or has not been reviewed. Preview it again before applying."
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+// Check the exact records used for staging, even if a backup was replaced at
+// the same path. Existing callers can still stage without a browser preview.
+fn offline_preview_digest(
+    app: &str,
+    path: &Path,
+    instance: &str,
+    preview: &Value,
+    reviewed: Option<&Value>,
+) -> Result<String> {
+    let bytes = serde_json::to_vec(&(app, path, instance, preview))
+        .map_err(|e| MonarrError::Internal(e.to_string()))?;
+    let digest = hex::encode(ring::digest::digest(&ring::digest::SHA256, &bytes));
+    if reviewed.is_some_and(|prior| prior.as_str() != Some(digest.as_str())) {
+        return Err(MonarrError::Policy(
+            "The backup or the selected source changed. Preview it again before saving.".into(),
+        ));
+    }
+    Ok(digest)
+}
+
 fn parse_cutover_request(req_val: Value) -> Result<CutoverRequest> {
     if req_val.is_null() || req_val == json!({}) {
         return Ok(CutoverRequest::default());
@@ -1051,7 +1128,11 @@ fn parse_cutover_request(req_val: Value) -> Result<CutoverRequest> {
             | "migrate_non_whitelist_transfers"
             | "fence_evidence" => {}
             "generation" if value.is_u64() => {}
-            "actor" | "intended_owner" | "observer_url"
+            "actor"
+            | "intended_owner"
+            | "observer_url"
+            | "reviewed_plan_digest"
+            | "reviewed_session_id"
                 if value.as_str().is_some_and(|s| !s.trim().is_empty()) => {}
             _ => {
                 return Err(MonarrError::Parse(
@@ -2958,6 +3039,7 @@ impl MonarrRuntime {
         // Discovery persists a new session and can replace vault entries.
         let _guard = self.try_acquire_transition_write_gate("transition_discover")?;
         self.ensure_mutations_allowed("transition_discover").await?;
+        let review = MigrationReview::parse(&req_val)?;
         let req: DiscoverRequest = if req_val.is_null() || req_val == json!({}) {
             DiscoverRequest::default()
         } else {
@@ -2967,6 +3049,7 @@ impl MonarrRuntime {
         };
 
         let existing = self.db.get_latest_transition_session().await?;
+        review.check_session(existing.as_ref())?;
         if existing
             .as_ref()
             .is_some_and(|s| s.phase == TransitionPhase::CutOver.as_str())
@@ -3043,6 +3126,10 @@ impl MonarrRuntime {
         let _mutation_guard = self.try_acquire_transition_read_gate("transition_submit_secrets")?;
         self.ensure_mutations_allowed("transition_submit_secrets")
             .await?;
+        let review = MigrationReview::parse(&req_val)?;
+        if review.session.is_some() {
+            review.check_session(self.db.get_latest_transition_session().await?.as_ref())?;
+        }
         let items = req_val
             .get("secrets")
             .and_then(Value::as_array)
@@ -3342,6 +3429,13 @@ impl MonarrRuntime {
             serde_json::to_value(&topology).map_err(|e| MonarrError::Internal(e.to_string()))?;
         let opts = self.transition_plan_options().await;
         let plan = build_transition_plan_with_options(&discovery, &topology, &opts);
+        let review = MigrationReview::parse(&req_val)?;
+        review.check_session(Some(&sess))?;
+        if review.session.is_some() && sess.phase == TransitionPhase::CutOver.as_str() {
+            return Err(MonarrError::Policy(
+                "Restore a snapshot before repeating the import for a live migration.".into(),
+            ));
+        }
         let mut effective_shadow_patch = plan.shadow_config_patch.clone();
         {
             let cfg = self.config.read().await;
@@ -3400,10 +3494,28 @@ impl MonarrRuntime {
             patch.remove("usenet");
         }
 
+        let review_digest = if dry_run || review.session.is_some() {
+            // Include the effective settings after protecting locally managed
+            // folders and clients. A concurrent edit may change what is applied.
+            let bytes = serde_json::to_vec(&(
+                &sess.id,
+                &sess.updated_at,
+                &sess.discovery_json,
+                &sess.topology_json,
+                &plan,
+                &effective_shadow_patch,
+                &validated_export_path,
+            ))
+            .map_err(|e| MonarrError::Internal(e.to_string()))?;
+            hex::encode(ring::digest::digest(&ring::digest::SHA256, &bytes))
+        } else {
+            String::new()
+        };
         if dry_run {
             return Ok(json!({
                 "dry_run": true,
                 "session_id": sess.id,
+                "plan_digest": review_digest,
                 "recommended_modules": plan.recommended_modules,
                 "native_indexers_planned": plan.native_indexers.len(),
                 "shadow_config_patch": effective_shadow_patch,
@@ -3411,6 +3523,7 @@ impl MonarrRuntime {
             }));
         }
 
+        review.check_plan(&review_digest)?;
         // 1. Take pre-shadow snapshot + online SQLite backup
         let snap_id = self
             .capture_transition_snapshot(&sess.id, "pre-shadow")
@@ -3610,6 +3723,7 @@ impl MonarrRuntime {
     }
 
     pub(crate) async fn transition_cutover_impl(&self, req_val: Value) -> Result<Value> {
+        let review = MigrationReview::parse(&req_val)?;
         let control_meta = parse_cutover_control_meta(&req_val)?;
         let req = parse_cutover_request(req_val)?;
         if !req.dry_run && req.domains.is_empty() {
@@ -3639,6 +3753,7 @@ impl MonarrRuntime {
         let discovery: DiscoveryReport = serde_json::from_value(sess.discovery_json.clone())
             .map_err(|e| MonarrError::Parse(format!("corrupt discovery_json: {e}")))?;
 
+        review.check_session(Some(&sess))?;
         let cut_opts = self.transition_cutover_options().await;
         let mut cut_plan = build_cutover_patch_with_options(&discovery, &req, &cut_opts);
         let bind_port = self
@@ -3663,6 +3778,9 @@ impl MonarrRuntime {
         let current = build_transition_plan_with_options(&discovery, &topology, &opts);
         let graph = collect_protected_resources(&discovery, &topology);
         let plan_digest = compute_plan_digest(&cut_plan, Some(&current), &graph);
+        if !req.dry_run {
+            review.check_plan(&plan_digest)?;
+        }
 
         let existing_journal = self.load_writer_fence_journal().await?;
         let next_generation = existing_journal
@@ -5423,30 +5541,39 @@ impl MonarrRuntime {
                 .await?;
         }
 
+        let reviewed = obj.get("reviewed_preview_digest").cloned();
         let data_dir = self.config.read().await.general.data_dir.clone();
         let inst_clone = source_instance.clone();
-        let (preview, shadow_outcome) = tokio::task::spawn_blocking(move || -> Result<_> {
-            let preview = monarr_transition::harvesters::book_app_snapshot_preview(
-                app_kind,
-                &snapshot_path,
-                &inst_clone,
-            )?;
-            let outcome = if stage_shadow {
-                let mut shadow_conn =
-                    Self::open_disposable_shadow_db(&data_dir, "shadow_books", &inst_clone)?;
-                Some(
-                    monarr_transition::harvesters::stage_edition_preview_to_shadow_catalog(
-                        &mut shadow_conn,
-                        &preview,
-                    )?,
-                )
-            } else {
-                None
-            };
-            Ok((preview, outcome))
-        })
-        .await
-        .map_err(|e| MonarrError::Internal(format!("books snapshot task failed: {e}")))??;
+        let (preview, preview_digest, shadow_outcome) =
+            tokio::task::spawn_blocking(move || -> Result<_> {
+                let preview = monarr_transition::harvesters::book_app_snapshot_preview(
+                    app_kind,
+                    &snapshot_path,
+                    &inst_clone,
+                )?;
+                let digest = offline_preview_digest(
+                    app_kind.as_str(),
+                    &snapshot_path,
+                    &inst_clone,
+                    &preview,
+                    reviewed.as_ref(),
+                )?;
+                let outcome = if stage_shadow {
+                    let mut shadow_conn =
+                        Self::open_disposable_shadow_db(&data_dir, "shadow_books", &inst_clone)?;
+                    Some(
+                        monarr_transition::harvesters::stage_edition_preview_to_shadow_catalog(
+                            &mut shadow_conn,
+                            &preview,
+                        )?,
+                    )
+                } else {
+                    None
+                };
+                Ok((preview, digest, outcome))
+            })
+            .await
+            .map_err(|e| MonarrError::Internal(format!("books snapshot task failed: {e}")))??;
 
         let summary = json!({
             "app": app_kind.as_str(),
@@ -5467,6 +5594,7 @@ impl MonarrRuntime {
             "staged": stage_shadow,
             "files_moved": 0,
             "preview": preview,
+            "preview_digest": preview_digest,
             "shadow_outcome": summary["shadow_outcome"],
         }))
     }
@@ -5517,10 +5645,11 @@ impl MonarrRuntime {
                 .await?;
         }
 
+        let reviewed = obj.get("reviewed_preview_digest").cloned();
         let data_dir = self.config.read().await.general.data_dir.clone();
         let app_clone = app_raw.clone();
         let inst_clone = source_instance.clone();
-        let (extracted, preview, shadow_outcome) =
+        let (extracted, preview, preview_digest, shadow_outcome) =
             tokio::task::spawn_blocking(move || -> Result<_> {
                 let extracted = match app_clone.as_str() {
                     "kapowarr" => monarr_transition::harvesters::extract_kapowarr_sqlite(
@@ -5551,6 +5680,13 @@ impl MonarrRuntime {
                     }
                     _ => unreachable!("validated comics app"),
                 };
+                let digest = offline_preview_digest(
+                    &app_clone,
+                    &snapshot_path,
+                    &inst_clone,
+                    &preview,
+                    reviewed.as_ref(),
+                )?;
                 let outcome = if stage_shadow {
                     let mut shadow_conn =
                         Self::open_disposable_shadow_db(&data_dir, "shadow_comics", &inst_clone)?;
@@ -5563,7 +5699,7 @@ impl MonarrRuntime {
                 } else {
                     None
                 };
-                Ok((extracted, preview, outcome))
+                Ok((extracted, preview, digest, outcome))
             })
             .await
             .map_err(|e| MonarrError::Internal(format!("comics snapshot task failed: {e}")))??;
@@ -5588,6 +5724,7 @@ impl MonarrRuntime {
             "files_moved": 0,
             "extracted": extracted,
             "preview": preview,
+            "preview_digest": preview_digest,
             "shadow_outcome": summary["shadow_outcome"],
         }))
     }
@@ -5596,6 +5733,29 @@ impl MonarrRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn offline_preview_is_bound_to_the_selected_backup_and_its_records() {
+        let path = Path::new("books.db");
+        let preview = json!({"entries":[{"title":"First"}]});
+        let digest =
+            json!(offline_preview_digest("readarr", path, "main", &preview, None).unwrap());
+        let check = |app: &str, path: &Path, label: &str, data: &Value| {
+            offline_preview_digest(app, path, label, data, Some(&digest))
+        };
+        assert!(check("readarr", path, "main", &preview).is_ok());
+        assert!(check(
+            "readarr",
+            path,
+            "main",
+            &json!({"entries":[{"title":"Second"}]})
+        )
+        .is_err());
+        assert!(check("listenarr", path, "main", &preview).is_err());
+        assert!(check("readarr", Path::new("new.db"), "main", &preview).is_err());
+        assert!(check("readarr", path, "spare", &preview).is_err());
+    }
+
     use monarr_core::{ModuleState, TransferBackendKind};
     use monarr_kernel::ControlPlane;
     use monarr_transition::{ObservedWriterStatus, WriterRuntimeState};
@@ -5864,6 +6024,13 @@ mod tests {
         assert_eq!(locked["vault_secrets_count"], st0["vault_secrets_count"]);
         rt.config.write().await.general.lock_runtime_mutations = false;
 
+        // A scan opened before another administrator started a migration
+        // must not replace that migration or its saved credentials.
+        assert!(matches!(
+            rt.transition_discover(json!({"reviewed_session_id":"different"}))
+                .await,
+            Err(MonarrError::Policy(_))
+        ));
         // 2. Discover seals secrets in vault & never leaks API key in response
         let disc = rt.transition_discover(request).await.unwrap();
         assert_eq!(disc["phase"], "discovered");
@@ -5939,9 +6106,28 @@ mod tests {
             .join("transition")
             .join("exports")
             .join("monarr.generated.toml");
+        let preview=rt.transition_shadow_sync(json!({"dry_run":true,"reviewed_session_id":disc["session_id"],"write_config_path":gen_toml})).await.unwrap();
+        for (session, digest) in [
+            (json!("different"), preview["plan_digest"].clone()),
+            (disc["session_id"].clone(), json!("stale")),
+        ] {
+            assert!(matches!(
+                rt.transition_shadow_sync(json!({"dry_run":false,"reviewed_session_id":session,
+                "reviewed_plan_digest":digest,"write_config_path":gen_toml}))
+                    .await,
+                Err(MonarrError::Policy(_))
+            ));
+        }
+        assert!(!gen_toml.exists());
+        assert_eq!(
+            rt.transition_status().await.unwrap()["snapshots"],
+            json!([])
+        );
         let sh = rt
             .transition_shadow_sync(json!({
                 "dry_run": false,
+                "reviewed_session_id":disc["session_id"],
+                "reviewed_plan_digest":preview["plan_digest"],
                 "write_config_path": gen_toml
             }))
             .await

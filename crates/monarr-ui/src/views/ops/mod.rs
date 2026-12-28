@@ -217,10 +217,36 @@ pub(crate) fn transition_cutover_preview_ok(
     domains: &[String],
     previewed_domains: &[String],
 ) -> bool {
-    !out.is_null()
-        && b_field(out, &["dry_run"])
-        && !domains.is_empty()
-        && domains == previewed_domains
+    if !b_field(out, &["dry_run"]) || domains.is_empty() || domains != previewed_domains {
+        return false;
+    }
+    // A successful preview request can report an unsafe handoff or skip
+    // unsupported selections. Neither result authorizes the live operation.
+    let Some(verdict) = out.pointer("/writer_fence/verdict") else {
+        return false;
+    };
+    let returned = crate::api::arr_field(out, &["domains"]);
+    b_field(verdict, &["allowed"])
+        && out
+            .pointer("/writer_fence/plan_digest")
+            .and_then(Value::as_str)
+            .is_some_and(|v| !v.is_empty())
+        && out
+            .pointer("/writer_fence/next_generation")
+            .and_then(Value::as_u64)
+            .is_some()
+        && !b_field(verdict, &["must_hold_both_stopped"])
+        && verdict
+            .get("blockers")
+            .and_then(Value::as_array)
+            .is_some_and(Vec::is_empty)
+        && returned.len() == domains.len()
+        && domains.iter().all(|name| {
+            returned.iter().any(|d| {
+                d.as_str()
+                    .is_some_and(|v| super::transition::normalize_domain(v) == *name)
+            })
+        })
 }
 
 pub(crate) fn transition_rollback_preview_ok(
@@ -229,7 +255,10 @@ pub(crate) fn transition_rollback_preview_ok(
     previewed_snap: &str,
 ) -> bool {
     let cur = snap.trim();
-    !out.is_null() && b_field(out, &["dry_run"]) && !cur.is_empty() && cur == previewed_snap.trim()
+    b_field(out, &["dry_run"])
+        && !cur.is_empty()
+        && cur == previewed_snap.trim()
+        && s_field(out, &["snapshot_id"]) == cur
 }
 
 pub(crate) fn progress_bar_aria(
@@ -381,19 +410,32 @@ mod ops_helper_tests {
             &d_ab,
             &d_a
         ));
-        assert!(transition_cutover_preview_ok(
-            &json!({"dry_run": true}),
+        assert!(!transition_cutover_preview_ok(
+            &json!({"dry_run":true}),
             &d_a,
             &d_a
         ));
+        let mut result = json!({"dry_run":true,"domains":["tv"],"writer_fence":{"next_generation":1,"plan_digest":"abc","verdict":{"allowed":true,"blockers":[]}}});
+        assert!(transition_cutover_preview_ok(&result, &d_a, &d_a));
+        assert!(!transition_cutover_preview_ok(&result, &d_ab, &d_ab));
+        result["writer_fence"]["verdict"]["allowed"] = json!(false);
+        assert!(!transition_cutover_preview_ok(&result, &d_a, &d_a));
+        result["writer_fence"]["verdict"]["allowed"] = json!(true);
+        result["writer_fence"]["verdict"]["blockers"] = json!(["Missing access"]);
+        assert!(!transition_cutover_preview_ok(&result, &d_a, &d_a));
         assert!(!transition_rollback_preview_ok(&Value::Null, "s1", "s1"));
         assert!(!transition_rollback_preview_ok(
             &json!({"dry_run": true}),
             "s2",
             "s1"
         ));
+        assert!(!transition_rollback_preview_ok(
+            &json!({"dry_run":true,"snapshot_id":"s2"}),
+            "s1",
+            "s1"
+        ));
         assert!(transition_rollback_preview_ok(
-            &json!({"dry_run": true}),
+            &json!({"dry_run":true,"snapshot_id":"s1"}),
             "s1",
             "s1"
         ));

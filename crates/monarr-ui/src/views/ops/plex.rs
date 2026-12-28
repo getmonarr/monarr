@@ -216,7 +216,7 @@ fn format_plex_mutation_err(action: &str, err: &ApiError) -> String {
         || lower.contains("shadow")
         || lower.contains("mutations_locked")
     {
-        crate::api::fmt_suf(&(action), " blocked: runtime mutations are locked in Shadow Read-Only mode. Unlock mutations in Settings → Transition Studio or use Dry-Run preview.")
+        crate::api::fmt_suf(&(action), " is unavailable while server changes are locked. You can still preview. Check System & MCP → Server settings for unlocking instructions.")
     } else {
         crate::api::sbuf!(action, " failed: ", err)
     }

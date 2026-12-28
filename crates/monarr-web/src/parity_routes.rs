@@ -8563,7 +8563,8 @@ async fn api_native_transition_import_books(
         return resp;
     }
     let mutating = body
-        .get("stage")
+        .get("stage_shadow")
+        .or_else(|| body.get("stage"))
         .or_else(|| body.get("apply"))
         .and_then(Value::as_bool)
         .unwrap_or(false);
@@ -8603,7 +8604,8 @@ async fn api_native_transition_import_comics(
         return resp;
     }
     let mutating = body
-        .get("stage")
+        .get("stage_shadow")
+        .or_else(|| body.get("stage"))
         .or_else(|| body.get("apply"))
         .and_then(Value::as_bool)
         .unwrap_or(false);

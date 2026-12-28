@@ -1,6 +1,6 @@
 use crate::api::{
-    arr_field, b_field, copy_to_clipboard, download_text_file, get_stored, i_field, s_field,
-    set_stored, short_iso_time, spawn_req_res, url_encode,
+    arr_field, b_field, copy_to_clipboard, download_text_file, i_field, s_field, short_iso_time,
+    spawn_req_res,
 };
 use crate::components::dom::*;
 use crate::json_lite::{json, Value};
@@ -8,8 +8,6 @@ use crate::shell::hydrate_shell;
 use crate::state::{AppState, Route, SettingsTab};
 use leptos::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
-
-const STORE_SESSION_KEY: &str = "monarr_transition_session_id";
 
 #[derive(Clone, Copy)]
 struct TxCtx {
@@ -24,7 +22,7 @@ struct TxCtx {
     step_picked: RwSignal<bool>,
     busy: RwSignal<bool>,
     selected_domains: RwSignal<BTreeSet<String>>,
-    stored_session: RwSignal<String>,
+
     action_err: RwSignal<Option<String>>,
     probe_localhost: RwSignal<bool>,
     use_default_paths: RwSignal<bool>,
@@ -41,7 +39,7 @@ fn short_id(raw: &str) -> String {
     raw.chars().take(8).collect()
 }
 
-fn normalize_domain(raw: &str) -> String {
+pub(super) fn normalize_domain(raw: &str) -> String {
     let t = raw.trim().to_ascii_lowercase();
     if t == "crossseed" || t == "cross-seed" {
         "cross_seed".to_string()
@@ -52,48 +50,144 @@ fn normalize_domain(raw: &str) -> String {
 
 fn phase_meta(phase: &str) -> (&'static str, &'static str) {
     match phase {
-        "discovered" => ("info", "Discovered"),
-        "shadow_synced" => ("accent", "Shadow Synced"),
-        "parity_verified" => ("warn", "Parity Checked"),
-        "cutover_ready" => ("ok", "Cutover Ready"),
-        "cut_over" => ("ok", "Cut Over Live"),
-        "rolled_back" => ("warn", "Rolled Back"),
-        _ => ("info", "Idle"),
+        "discovered" => ("info", "Scan complete"),
+        "shadow_synced" => ("info", "Imported"),
+        "parity_verified" => ("warn", "Review needed"),
+        "cutover_ready" => ("ok", "Checks passed"),
+        "cut_over" => ("ok", "Live"),
+        "rolled_back" => ("info", "Restored"),
+        "idle" => ("info", "Optional"),
+        _ => ("info", "Checking…"),
     }
 }
 
-fn infer_domains_from_status(st: &Value) -> BTreeSet<String> {
-    let saved = arr_field(st, &["cutover_domains"]);
-    if !saved.is_empty() {
-        return saved
-            .iter()
-            .filter_map(|v| v.as_str())
-            .map(normalize_domain)
-            .filter(|s| !s.is_empty())
-            .collect();
+fn has_import(st: &Value) -> bool {
+    matches!(
+        s_field(st, &["phase"]),
+        "shadow_synced" | "parity_verified" | "cutover_ready" | "cut_over"
+    ) && arr_field(st, &["snapshots"])
+        .iter()
+        .any(|s| s_field(s, &["label"]) == "pre-shadow")
+}
+
+fn next_step(st: &Value) -> u8 {
+    match s_field(st, &["phase"]) {
+        "cut_over" | "rolled_back" => 4,
+        "cutover_ready" if has_import(st) => 4,
+        "shadow_synced" | "parity_verified" if has_import(st) => 3,
+        _ if st
+            .pointer("/discovery/apps")
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty()) =>
+        {
+            2
+        }
+        _ => 1,
     }
-    let mut set = BTreeSet::new();
-    for app in arr_field(st, &["capabilities"]) {
-        if s_field(app, &["disposition"]) != "candidate" {
-            continue;
-        }
-        let domain = normalize_domain(s_field(app, &["domain"]));
-        if matches!(domain.as_str(), "tv" | "movies") {
-            set.insert("compat_shims".to_string());
-        }
-        if !domain.is_empty() {
+}
+
+fn changes_locked(ctx: TxCtx, app: AppState) -> bool {
+    app.status.with(|s| {
+        b_field(
+            s,
+            &[
+                "runtime_mutations_locked",
+                "mutations_locked",
+                "shadow_read_only",
+                "read_only",
+            ],
+        )
+    }) || ctx.live_cfg.with(|cfg| {
+        cfg.is_null()
+            || cfg
+                .pointer("/general/lock_runtime_mutations")
+                .and_then(Value::as_bool)
+                == Some(true)
+    })
+}
+
+fn step_link(ctx: TxCtx, idx: u8, label: &'static str) -> AnyView {
+    btn_dis_fn(
+        "btn",
+        label,
+        Box::new(move || ctx.busy.get()),
+        "",
+        Box::new(move || {
+            ctx.step_picked.set(true);
+            ctx.active_step.set(idx);
+        }),
+    )
+}
+
+fn same_scan(old: &Value, current: &Value) -> bool {
+    s_field(old, &["session_id"]) == s_field(current, &["session_id"])
+}
+fn current_revision(old: &Value, current: &Value) -> bool {
+    same_scan(old, current)
+        && s_field(old, &["updated_at"]) == s_field(current, &["updated_at"])
+        && s_field(old, &["phase"]) == s_field(current, &["phase"])
+}
+
+fn clear_reviews(ctx: TxCtx) {
+    ctx.shadow_out.set(Value::Null);
+    ctx.cutover_out.set(Value::Null);
+    ctx.rollback_out.set(Value::Null);
+}
+fn active_domains(st: &Value) -> BTreeSet<String> {
+    str_list(st, "cutover_domains")
+        .into_iter()
+        .map(|v| normalize_domain(&v))
+        .filter(|v| !v.is_empty())
+        .collect()
+}
+
+fn available_domains(st: &Value) -> BTreeSet<String> {
+    // A build's supported list alone includes services the user does not run
+    // and adapters that must remain external.
+    let mut set = active_domains(st);
+    let supported: BTreeSet<_> = str_list(st, "cutover_domains_available")
+        .into_iter()
+        .map(|d| normalize_domain(&d))
+        .collect();
+    for item in arr_field(st, &["capabilities"]) {
+        let domain = normalize_domain(s_field(item, &["domain"]));
+        if s_field(item, &["disposition"]) == "candidate" && supported.contains(&domain) {
             set.insert(domain);
         }
+    }
+    if (set.contains("tv") || set.contains("movies")) && supported.contains("compat_shims") {
+        set.insert("compat_shims".into());
     }
     set
 }
 
-fn available_domains(st: &Value) -> Vec<String> {
-    arr_field(st, &["cutover_domains_available"])
-        .iter()
-        .filter_map(Value::as_str)
-        .map(normalize_domain)
-        .collect()
+fn infer_domains_from_status(st: &Value) -> BTreeSet<String> {
+    let active = active_domains(st);
+    if active.is_empty() {
+        available_domains(st)
+    } else {
+        active
+    }
+}
+
+fn domain_label(key: &str) -> &str {
+    match key {
+        "tv" => "TV series",
+        "movies" => "Movies",
+        "music" => "Music",
+        "books" => "Books",
+        "subtitles" => "Subtitles",
+        "indexers" => "Search sources",
+        "racer" => "IRC announcements",
+        "cross_seed" | "crossseed" => "Cross-seeding",
+        "requests" => "Requests",
+        "retention" => "Cleanup rules",
+        "transfers" => "Transfers",
+        "live_tv" => "Live TV",
+        "compat_shims" => "Sonarr and Radarr API compatibility",
+        "plex" => "Plex",
+        other => other,
+    }
 }
 
 fn parse_path_list(raw: &str) -> Vec<String> {
@@ -115,33 +209,41 @@ fn apply_status_snapshot(ctx: TxCtx, v: Value) {
     if ctx.status_val.is_disposed() {
         return;
     }
-    let sid = s_field(&v, &["session_id"]).to_string();
-    if !sid.is_empty() {
-        set_stored(STORE_SESSION_KEY, &sid, true);
-        ctx.stored_session.set(sid);
-    }
-    if let Some(art) = v.pointer("/plan/artifacts").filter(|x| x.is_object()) {
-        ctx.artifacts_val.set(art.clone());
-    }
-    if ctx.selected_domains.get_untracked().is_empty() {
-        let inferred = infer_domains_from_status(&v);
-        if !inferred.is_empty() {
-            ctx.selected_domains.set(inferred);
+    let new_scan = ctx
+        .status_val
+        .with_untracked(|prior| prior.is_null() || !same_scan(prior, &v));
+    let changed = ctx
+        .status_val
+        .with_untracked(|prior| !current_revision(prior, &v));
+    if changed {
+        // Never carry review or confirmation state to a different inventory.
+        for out in [ctx.shadow_out, ctx.cutover_out, ctx.rollback_out] {
+            if new_scan || out.with_untracked(|v| b_field(v, &["dry_run"])) {
+                out.set(Value::Null);
+            }
         }
     }
+    if new_scan || changed {
+        ctx.selected_domains.set(infer_domains_from_status(&v));
+        ctx.artifacts_val
+            .set(v.pointer("/plan/artifacts").cloned().unwrap_or(Value::Null));
+    }
+    if new_scan && !ctx.status_val.with_untracked(Value::is_null) {
+        ctx.step_picked.set(false);
+    }
     if !ctx.step_picked.get_untracked() {
-        let step = match s_field(&v, &["phase"]) {
-            "discovered" => 2,
-            "shadow_synced" => 3,
-            "parity_verified" | "cutover_ready" | "cut_over" | "rolled_back" => 4,
-            _ => 1,
-        };
-        ctx.active_step.set(step);
+        ctx.active_step.set(next_step(&v));
     }
     ctx.status_val.set(v);
 }
 
 fn refresh_tx_state(ctx: TxCtx, app: Option<AppState>) {
+    if let Some(a) = app {
+        hydrate_shell(a);
+        // The workspace effect below reloads status and settings on this tick.
+        a.trigger_refresh();
+        return;
+    }
     let Some(previous) = ctx.revision.try_get_untracked() else {
         return;
     };
@@ -158,8 +260,10 @@ fn refresh_tx_state(ctx: TxCtx, app: Option<AppState>) {
             match res {
                 Ok(v) => apply_status_snapshot(ctx, v),
                 Err(e) => {
+                    ctx.status_val.set(Value::Null);
+                    clear_reviews(ctx);
                     let _ = ctx.action_err.try_set(Some(crate::api::fmt_pre(
-                        "Failed to load transition status: ",
+                        "Couldn’t check migration progress. ",
                         &e,
                     )));
                 }
@@ -179,18 +283,16 @@ fn refresh_tx_state(ctx: TxCtx, app: Option<AppState>) {
                     let _ = ctx.live_cfg.try_set(cfg);
                 }
                 Err(e) => {
+                    ctx.live_cfg.set(Value::Null);
+                    clear_reviews(ctx);
                     let _ = ctx.action_err.try_set(Some(crate::api::fmt_pre(
-                        "Failed to load live config: ",
+                        "Couldn’t load server settings. ",
                         &e,
                     )));
                 }
             }
         }),
     );
-    if let Some(a) = app {
-        hydrate_shell(a);
-        a.trigger_refresh();
-    }
 }
 
 fn count_discover_overrides(ctx: TxCtx) -> usize {
@@ -208,126 +310,56 @@ fn is_session_active(st: &Value) -> bool {
     has_phase || st.get("discovery").is_some_and(Value::is_object)
 }
 
-fn tablist_div(cls: &'static str, aria: &'static str, child: AnyView) -> AnyView {
-    el_role(cls, "tablist", aria.to_string(), false, vec![child])
-}
-
-fn guarantee_card(title: &'static str, detail: &'static str) -> AnyView {
-    crate::components::dom::el2(
-        "subbox stack g-4",
-        div_t("field-label fg-1", title.to_string()),
-        div_t("field-hint", detail.to_string()),
-    )
-}
-
-fn orientation_body(app: AppState) -> AnyView {
-    crate::components::dom::el1("explainer-banner", crate::components::dom::el4("explainer-banner-body g-10", crate::components::dom::el2("row g-8", crate::components::dom::strong_cls_s("fs-md", "What is Transition Studio?"), crate::components::dom::span_s("badge info", "Optional Guided Wizard")), crate::components::dom::div_s("fs-sm fg-2 lh-145", "Transition Studio is a safe, guided migration wizard for moving from an existing *arr stack (Sonarr, Radarr, Prowlarr, Bazarr, autobrr, cross-seed, qBittorrent, Overseerr, Plex) into Monarr."), crate::components::dom::el3("tx-grid-220", guarantee_card(
-                            "1. Read-Only Discovery",
-                            "Scans running containers/configs without editing or stopping your legacy apps.",
-                        ), guarantee_card(
-                            "2. Parallel Shadow Sync",
-                            "Verifies zero-copy hardlink compatibility and mirrors catalogs safely before touching live traffic.",
-                        ), guarantee_card(
-                            "3. Reversible Cutover",
-                            "Checks parity scores first and gives a 1-click rollback plan if anything looks off.",
-                        )), crate::components::dom::el2("row g-8 pt-2", span_kids(
-                            "field-hint",
-                            vec![
-                                crate::components::dom::strong_s("Already native? "),
-                                text("Starting fresh or already managing everything directly in Monarr? You can skip Transition Studio — nothing here is required."),
-                            ],
-                        ), btn("btn xs", "Open Setup", move || {
-                            app.navigate(Route::Settings(SettingsTab::Setup));
-                        }))))
-}
-
-fn orientation_banner(ctx: TxCtx, app: AppState) -> AnyView {
-    dyn_v(move || {
-        let st = ctx.status_val.get();
-        if !is_session_active(&st) {
-            orientation_body(app)
-        } else {
-            details_box(
-                "subbox stack",
-                "ptr fw-600 fs-sm fg-2",
-                span_kids(
-                    "flex wrap",
-                    vec![
-                        text("About Transition Studio & Safety Guarantees"),
-                        crate::components::dom::span_s("badge info", "3 Safety Guarantees"),
-                    ],
-                ),
-                vec![crate::components::dom::el1("mt-4", orientation_body(app))],
-            )
-        }
-    })
-}
-
-fn step_tab_btn(
-    ctx: TxCtx,
-    idx: u8,
-    num: &'static str,
-    title: &'static str,
-    subtitle: &'static str,
-    active: bool,
-    done: bool,
-) -> AnyView {
-    let cls = if active {
-        "step-pill active"
-    } else if done {
-        "step-pill done"
-    } else {
-        "step-pill"
-    };
-    let state_lbl = if done {
-        "Done ✓"
-    } else if active {
-        "Current"
-    } else {
-        "Pending"
-    };
-    let state_cls = if done {
-        "step-num fg-ok"
-    } else if active {
-        "step-num fg-accent"
-    } else {
-        "step-num"
-    };
-    let heading = crate::api::sbuf!(num, " · ", title);
-    view! {
-        <button
-            class=cls
-            type="button"
-            role="tab"
-            aria-selected=if active { "true" } else { "false" }
-            aria-current=if active { Some("step") } else { None }
-            on:click=move |_| {
-                ctx.step_picked.set(true);
-                ctx.active_step.set(idx);
-            }
-        >
-            <span class=state_cls>{state_lbl}</span>
-            <span class="fw-600 fs-13 fg-1 mw-0">{heading}</span>
-            <span class="field-hint mw-0 lh-13">{subtitle}</span>
-        </button>
+fn migration_tabs(ctx: TxCtx) -> AnyView {
+    let st = ctx.status_val.get();
+    if !is_session_active(&st) {
+        return empty();
     }
-    .into_any()
+    let current = ctx.active_step.get();
+    let has_scan = st.get("discovery").is_some_and(Value::is_object);
+    let has_restore = !arr_field(&st, &["snapshots"]).is_empty();
+    let steps: Vec<_> = [
+        (1u8, "1. Find apps", true),
+        (2, "2. Import", has_scan),
+        (3, "3. Check setup", has_scan),
+        (4, "4. Switch or restore", has_restore),
+    ]
+    .into_iter()
+    .map(|(idx, label, ready)| {
+        let selected = current == idx;
+        view! {
+            <button type="button" role="tab"
+                class=if selected { "step-pill active" } else { "step-pill" }
+                aria-selected=if selected { "true" } else { "false" }
+                aria-current=if selected {Some("step")} else {None}
+                disabled=move || !ready || ctx.busy.get()
+                on:click=move |_| { ctx.step_picked.set(true); ctx.active_step.set(idx); }>
+                {label}
+            </button>
+        }
+        .into_any()
+    })
+    .collect();
+    el_role(
+        "stepper-rail",
+        "tablist",
+        "Migration steps".into(),
+        false,
+        steps,
+    )
 }
 
 fn fallback_structured(value: Value, empty_hint: &'static str) -> AnyView {
     details_box(
         "debug-raw",
         "",
-        text("Inspect structured payload & raw JSON"),
-        vec![crate::components::dom::el1(
-            "mt-8",
-            structured(value, empty_hint, true),
-        )],
+        text("Technical details and JSON"),
+        vec![el1("mt-8", structured(value, empty_hint, true))],
     )
 }
 
 fn checklist_row(tone: &'static str, status_lbl: String, title: String, detail: String) -> AnyView {
-    crate::components::dom::el2(
+    el2(
         "subbox row",
         el(
             "stack mw-0 g-3 f-220",
@@ -352,9 +384,9 @@ fn bullet_banner(tone_cls: &'static str, heading: &'static str, items: Vec<Strin
         .into_iter()
         .map(|msg| div_t("sensitive-text", crate::api::fmt_pre("• ", &(msg))))
         .collect();
-    crate::components::dom::el1(
+    el1(
         tone_cls,
-        crate::components::dom::el2(
+        el2(
             "stack w-full g-4",
             strong_t(heading.to_string()),
             el("stack", rows),
@@ -367,7 +399,7 @@ fn pill_strip(title: &'static str, items: Vec<String>, cls: &'static str) -> Any
         return empty();
     }
     let chips: Vec<AnyView> = items.into_iter().map(|it| span_t(cls, it)).collect();
-    crate::components::dom::el2(
+    el2(
         "subbox stack",
         div_t("field-label", title.to_string()),
         el("chip-bar", chips),
@@ -415,11 +447,11 @@ fn cmd_runbook_checklist(
             } else {
                 crate::api::sbuf!(name, " (", kind, ")")
             };
-            crate::components::dom::el2(
+            el2(
                 "subbox stack",
-                crate::components::dom::el2(
+                el2(
                     "row nowrap ai-c g-8",
-                    crate::components::dom::el2(
+                    el2(
                         "flex wrap",
                         strong_cls("trunc sensitive-text", header_lbl),
                         if dom.is_empty() {
@@ -437,9 +469,9 @@ fn cmd_runbook_checklist(
         })
         .collect();
 
-    crate::components::dom::el2(
+    el2(
         "stack",
-        crate::components::dom::el2(
+        el2(
             "row",
             span_t(
                 "field-label",
@@ -454,6 +486,7 @@ fn cmd_runbook_checklist(
 }
 
 fn secret_slot_row(
+    app: AppState,
     label: String,
     vk: String,
     field: String,
@@ -481,7 +514,7 @@ fn secret_slot_row(
             <div class="flex">
                 <input
                     id=id_in
-                    type=move || if revealed_keys.get().contains(&v1) { "text" } else { "password" }
+                    type=move || if !app.incognito.get() && revealed_keys.get().contains(&v1) { "text" } else { "password" }
                     autocomplete="off"
                     class="f-1 mw-0"
                     placeholder=placeholder
@@ -495,12 +528,13 @@ fn secret_slot_row(
                 <button
                     type="button"
                     class="btn sm"
-                    aria-pressed=move || if revealed_keys.get().contains(&v5) { "true" } else { "false" }
+                    disabled=move || app.incognito.get()
+                    aria-pressed=move || if !app.incognito.get() && revealed_keys.get().contains(&v5) { "true" } else { "false" }
                     on:click=move |_| {
                         let k = v4.clone();
                         revealed_keys.update(|s| { if !s.remove(&k) { s.insert(k); } });
                     }
-                >{move || if revealed_keys.get().contains(&v6) { "Hide" } else { "Reveal" }}</button>
+                >{move || if !app.incognito.get() && revealed_keys.get().contains(&v6) { "Hide" } else { "Reveal" }}</button>
             </div>
             <div class="field-hint sensitive-text">{reason}</div>
         </div>
@@ -508,34 +542,26 @@ fn secret_slot_row(
     .into_any()
 }
 
-fn domain_checkbox(dk: String, selected_domains: RwSignal<BTreeSet<String>>) -> AnyView {
-    let dl = match dk.as_str() {
-        "tv" => "TV series",
-        "cross_seed" => "Cross-seed",
-        "live_tv" => "Live TV",
-        "compat_shims" => "Compatibility APIs",
-        "racer" => "IRC Racer",
-        other => other,
-    }
-    .to_owned();
+fn domain_checkbox(
+    dk: String,
+    active: bool,
+    selected_domains: RwSignal<BTreeSet<String>>,
+) -> AnyView {
+    let label = domain_label(&dk).to_owned();
     let key = dk.clone();
     view! {
         <label class="subbox check-row">
-            <input
-                type="checkbox"
-                prop:checked=move || selected_domains.get().contains(&key)
+            <input type="checkbox" disabled=active
+                prop:checked=move || selected_domains.with(|set|set.contains(&key))
                 on:change=move |ev| {
-                    let on = event_target_checked(&ev);
-                    selected_domains.update(|s| {
-                        if on {
-                            s.insert(dk.to_string());
-                        } else {
-                            s.remove(&dk);
-                        }
+                    if active{return;}
+                    let on=event_target_checked(&ev);
+                    selected_domains.update(|set| {
+                        if on {set.insert(dk.to_string());} else {set.remove(&dk);}
                     });
                 }
             />
-            <span>{dl}</span>
+            <span>{label}{if active {" (already live)"}else{""}}</span>
         </label>
     }
     .into_any()
@@ -545,26 +571,26 @@ pub fn transition_workspace() -> AnyView {
     let app = expect_context::<AppState>();
     let ctx = TxCtx {
         revision: RwSignal::new(0),
-        status_val: crate::components::dom::sig_null(),
-        live_cfg: crate::components::dom::sig_null(),
-        artifacts_val: crate::components::dom::sig_null(),
-        shadow_out: crate::components::dom::sig_null(),
-        cutover_out: crate::components::dom::sig_null(),
-        rollback_out: crate::components::dom::sig_null(),
+        status_val: sig_null(),
+        live_cfg: sig_null(),
+        artifacts_val: sig_null(),
+        shadow_out: sig_null(),
+        cutover_out: sig_null(),
+        rollback_out: sig_null(),
         active_step: RwSignal::new(1u8),
-        step_picked: crate::components::dom::sig_bool(false),
-        busy: crate::components::dom::sig_bool(false),
-        selected_domains: crate::components::dom::sig_set_str(),
-        stored_session: RwSignal::new(get_stored(STORE_SESSION_KEY).unwrap_or_default()),
+        step_picked: sig_bool(false),
+        busy: sig_bool(false),
+        selected_domains: sig_set_str(),
+
         action_err: RwSignal::new(None),
-        probe_localhost: crate::components::dom::sig_bool(true),
-        use_default_paths: crate::components::dom::sig_bool(true),
-        custom_docker: crate::components::dom::sig_bool(false),
+        probe_localhost: sig_bool(true),
+        use_default_paths: sig_bool(true),
+        custom_docker: sig_bool(false),
         docker_target: RwSignal::new("/var/run/docker.sock".to_string()),
-        search_roots: crate::components::dom::sig_str(""),
-        compose_files: crate::components::dom::sig_str(""),
+        search_roots: sig_str(""),
+        compose_files: sig_str(""),
         remote_kind: RwSignal::new("sonarr".to_string()),
-        remote_url: crate::components::dom::sig_str(""),
+        remote_url: sig_str(""),
         remote_apps: RwSignal::new(Vec::<(String, String)>::new()),
     };
 
@@ -573,143 +599,131 @@ pub fn transition_workspace() -> AnyView {
         refresh_tx_state(ctx, None);
     });
 
-    let header_card = crate::components::dom::el4("card", crate::components::dom::el2("card-head", crate::components::dom::el2("", crate::components::dom::el2("flex wrap", crate::components::dom::div_s("card-title", "Transition Studio"), dyn_v(move || {
-                                        let st = ctx.status_val.get();
-                                        let (tone, lbl) = phase_meta(s_field(&st, &["phase"]));
-                                        let sid = s_field(&st, &["session_id"]).to_string();
-                                        let shown = if !sid.is_empty() {
-                                            sid
-                                        } else {
-                                            ctx.stored_session.get()
-                                        };
-                                        let vc = i_field(&st, &["vault_secrets_count"]);
-                                        let meta = if shown.is_empty() {
-                                            crate::api::fmt_suf(&(vc), " Vault")
-                                        } else {
-                                            crate::api::sbuf!("Session ", short_id(&shown), " · ", vc, " Vault")
-                                        };
-                                        let updated = short_iso_time(s_field(&st, &["updated_at"]));
-                                        vec![
-                                            status_badge(tone, lbl.to_string()),
-                                            span_t("badge mono sensitive-text", meta),
-                                            if updated.is_empty() {
-                                                empty()
-                                            } else {
-                                                span_t(
-                                                    "field-hint mono",
-                                                    crate::api::fmt_pre("Updated ", &(updated)),
-                                                )
-                                            },
-                                        ]
-                                        .into_any()
-                                    })), crate::components::dom::div_s("card-sub", "Guided, read-only-first migration from *arr, downloaders & Plex into Monarr with parity checks and 1-click rollback.")), btn_busy("btn sm", "Refresh", ctx.busy, move || {
-                        ctx.action_err.set(None);
-                        refresh_tx_state(ctx, None);
-                    })), el_cls_dyn(
-                move || {
-                    if b_field(
-                        &app.status.get(),
-                        &[
-                            "runtime_mutations_locked",
-                            "mutations_locked",
-                            "shadow_read_only",
-                            "read_only",
-                        ],
-                    ) {
-                        "banner warn"
-                    } else {
-                        "hidden"
-                    }
-                },
-                vec![span_kids(
-                    "",
-                    vec![
-                        crate::components::dom::strong_s("Runtime Mutations Locked"),
-                        text(" — you can review status. Discovery, parity checks and live changes require write access."),
-                    ],
-                )],
-            ), dyn_v(move || match ctx.action_err.get() {
-                Some(err) => crate::components::dom::el2("banner danger", span_kids(
-                            "sensitive-text",
-                            vec![
-                                crate::components::dom::strong_s("Action Failed: "),
-                                span_t("", err),
-                            ],
-                        ), btn("btn xs", "Dismiss", move || ctx.action_err.set(None))),
-                None => empty(),
-            }), tablist_div(
-                "stepper-rail",
-                "Transition Steps",
-                dyn_v(move || {
-                    let st = ctx.status_val.get();
-                    let phase = s_field(&st, &["phase"]);
-                    let cur = ctx.active_step.get();
-                    let tabs: Vec<AnyView> = [
-                        (
-                            1u8,
-                            "Step 1",
-                            "Discover Stack",
-                            "Scan running *arr apps (read-only)",
-                            st.get("discovery").is_some_and(Value::is_object),
-                        ),
-                        (
-                            2u8,
-                            "Step 2",
-                            "Shadow Sync",
-                            "Verify hardlinks & mirror data",
-                            matches!(
-                                phase,
-                                "shadow_synced" | "parity_verified" | "cutover_ready" | "cut_over"
-                            ),
-                        ),
-                        (
-                            3u8,
-                            "Step 3",
-                            "Secrets & Parity",
-                            "Seal Vault keys & check parity",
-                            matches!(phase, "cutover_ready" | "cut_over")
-                                || st.get("parity").is_some_and(|p| p.get("overall_score").is_some()),
-                        ),
-                        (
-                            4u8,
-                            "Step 4",
-                            "Cut Over",
-                            "Switch live or roll back safely",
-                            phase == "cut_over",
-                        ),
-                    ]
-                    .into_iter()
-                    .map(|(idx, num, title, subtitle, done)| {
-                        step_tab_btn(ctx, idx, num, title, subtitle, cur == idx, done)
-                    })
-                    .collect();
-                    tabs.into_any()
+    let header_card = el(
+        "stack g-8",
+        vec![
+            el2(
+                "row wrap",
+                el2(
+                    "flex wrap",
+                    h2_cls("workspace-title", vec![text("Migration")]),
+                    dyn_v(move || {
+                        let st = ctx.status_val.get();
+                        let (tone, label) = phase_meta(s_field(&st, &["phase"]));
+                        if st.is_null() {
+                            empty()
+                        } else {
+                            status_badge(tone, label.into())
+                        }
+                    }),
+                ),
+                btn_busy("btn sm", "Refresh", ctx.busy, move || {
+                    ctx.action_err.set(None);
+                    refresh_tx_state(ctx, None);
                 }),
-            ));
-
+            ),
+            dyn_v(move || {
+                if ctx.live_cfg.with(|c| !c.is_null()) && changes_locked(ctx, app) {
+                    div_s("banner warn","Server changes are locked. You can review this migration. To make changes, unlock Monarr on the server with monarr unlock-mutations.")
+                } else {
+                    empty()
+                }
+            }),
+            dyn_v(move || match ctx.action_err.get() {
+                Some(err) => el_role(
+                    "banner danger",
+                    "alert",
+                    String::new(),
+                    false,
+                    vec![
+                        span_t("sensitive-text", err),
+                        btn("btn xs", "Refresh status", move || {
+                            ctx.action_err.set(None);
+                            refresh_tx_state(ctx, None)
+                        }),
+                    ],
+                ),
+                None => empty(),
+            }),
+            dyn_v(move || migration_tabs(ctx)),
+        ],
+    );
     let step_body = dyn_v(move || match ctx.active_step.get() {
         1 => step_discover(ctx, app),
         2 => step_topology_shadow(ctx, app),
         3 => step_secrets_parity(ctx, app),
         _ => step_cutover_rollback(ctx, app),
     });
-
-    crate::components::dom::el3(
-        "page-wrap",
-        header_card,
-        orientation_banner(ctx, app),
-        step_body,
+    el(
+        "page-wrap stack migration-workspace",
+        vec![
+            header_card,
+            show_if(
+                move || ctx.status_val.with(Value::is_null) && ctx.action_err.with(Option::is_none),
+                || div_s("field-hint", "Checking migration progress…"),
+            ),
+            hide_when(
+                Box::new(move || ctx.status_val.with(Value::is_null)),
+                step_body,
+            ),
+        ],
     )
 }
 
+fn scan_issue(ctx: TxCtx) -> Option<&'static str> {
+    if !ctx.remote_url.with(|s| s.trim().is_empty()) {
+        return Some("Choose Add app or clear the unfinished address before you scan.");
+    }
+    if ctx.custom_docker.get()
+        && ctx.docker_target.with(|s| {
+            let t = s.trim();
+            !(t.starts_with('/')
+                || ["unix://", "http://", "tcp://"].iter().any(|prefix| {
+                    t.strip_prefix(prefix)
+                        .is_some_and(|value| !value.is_empty())
+                }))
+        })
+    {
+        return Some(
+            "Enter a socket path or a Docker host starting with unix://, http:// or tcp://.",
+        );
+    }
+    if !ctx.probe_localhost.get()
+        && !ctx.use_default_paths.get()
+        && !ctx.custom_docker.get()
+        && ctx.remote_apps.with(Vec::is_empty)
+        && parse_path_list(&ctx.search_roots.get()).is_empty()
+        && parse_path_list(&ctx.compose_files.get()).is_empty()
+    {
+        return Some("Choose at least one place to look for apps.");
+    }
+    None
+}
+
 fn step_discover(ctx: TxCtx, app: AppState) -> AnyView {
+    let review = sig_null();
+    let remote_error = sig_str("");
+    let reviewed =
+        move || review.with(|r| !r.is_null() && ctx.status_val.with(|s| current_revision(r, s)));
     let run_discover = move || {
-        if ctx.busy.get_untracked() {
+        if ctx.busy.get_untracked()
+            || !untrack(reviewed)
+            || untrack(|| changes_locked(ctx, app) || scan_issue(ctx).is_some())
+            || ctx
+                .status_val
+                .with_untracked(|s| s_field(s, &["phase"]) == "cut_over")
+        {
             return;
         }
+        review.set(Value::Null);
         ctx.action_err.set(None);
         ctx.busy.set(true);
+        clear_reviews(ctx);
+        let reviewed_session_id = ctx
+            .status_val
+            .with_untracked(|s| s_field(s, &["session_id"]).to_string());
         let mut req = json!({
+            "reviewed_session_id":reviewed_session_id,
             "probe_localhost": ctx.probe_localhost.get_untracked(),
             "use_default_paths": ctx.use_default_paths.get_untracked(),
             "search_roots": parse_path_list(&ctx.search_roots.get_untracked()),
@@ -720,15 +734,12 @@ fn step_discover(ctx: TxCtx, app: AppState) -> AnyView {
             let dt = ctx.docker_target.get_untracked();
             let t = dt.trim();
             if !t.is_empty() {
-                let k = if t.starts_with("http://")
-                    || t.starts_with("tcp://")
-                    || t.starts_with("unix://")
-                {
-                    "docker_host"
+                let target = if t.starts_with('/') {
+                    crate::api::fmt_pre("unix://", t)
                 } else {
-                    "docker_socket"
+                    t.to_string()
                 };
-                req[k] = json!(t);
+                req["docker_host"] = json!(target);
             }
         }
         spawn_req_res(
@@ -736,179 +747,196 @@ fn step_discover(ctx: TxCtx, app: AppState) -> AnyView {
             "/api/v1/transition/discover".to_string(),
             Some(req),
             Box::new(move |res| {
-                let _ = ctx.busy.try_set(false);
+                if ctx.busy.try_set(false).is_some() {
+                    return;
+                }
                 match res {
                     Ok(v) => {
-                        let apps_cnt = v
-                            .get("discovery")
-                            .map(|d| arr_field(d, &["apps"]).len())
-                            .unwrap_or(0);
                         app.toast(
                             "ok",
-                            crate::api::sbuf!(
-                                "Discovered ",
-                                apps_cnt,
-                                " app(s); sealed ",
-                                v.get("discovery")
-                                    .map(|d| i_field(d, &["secrets_sealed_count"]))
-                                    .unwrap_or(0),
-                                " secret(s)"
-                            ),
+                            "Scan saved. Review the apps and credentials Monarr found.",
                         );
-                        let _ = ctx.step_picked.try_set(true);
-                        let rev = ctx.revision.try_get_untracked();
-                        spawn_req_res(
-                            "GET",
-                            "/api/v1/transition/status".to_string(),
-                            None,
-                            Box::new(move |full_res| {
-                                if ctx.revision.try_get_untracked() != rev {
-                                    return;
-                                }
-                                apply_status_snapshot(ctx, full_res.unwrap_or(v));
-                            }),
-                        );
+                        apply_status_snapshot(ctx, v);
+                        ctx.step_picked.set(true);
+                        ctx.active_step.set(1);
+                        refresh_tx_state(ctx, None);
                     }
                     Err(e) => {
-                        let msg = crate::api::fmt_wrap("Discovery failed: ", &(e), ". Check Docker socket/host permissions or custom remote URLs and retry.");
-                        let _ = ctx.action_err.try_set(Some(msg));
-                        app.toast("danger", crate::api::fmt_pre("Discovery failed: ", &(e)));
+                        ctx.action_err
+                            .set(Some(crate::api::fmt_pre("Scan failed. ", &e)));
+                        app.toast(
+                            "danger",
+                            "Scan failed. Review the scan locations and server access.",
+                        );
                     }
                 }
             }),
         );
     };
-
-    let scan_card = crate::components::dom::el2("card", crate::components::dom::el2("subbox tx-banner-card", crate::components::dom::el3("stack f-280 mw-0 g-5", crate::components::dom::el2("flex wrap g-8", crate::components::dom::div_s("card-title", "Auto-Discover My Stack (Read-Only)"), crate::components::dom::badge_s("ok", "Read-Only · Zero Config")), crate::components::dom::div_s("fs-sm fg-2 lh-145", "Probes localhost *arr/downloader ports and scans default Docker & appdata paths without mutating anything"), dyn_v(move || {
-                                let overrides = count_discover_overrides(ctx);
-                                if overrides == 0 {
-                                    crate::components::dom::span_s("field-hint", "Using zero-config defaults (localhost ports + standard Docker/appdata roots).")
-                                } else {
-                                    span_t(
-                                        "field-hint",
-                                        crate::api::fmt_suf(&(overrides), " custom override(s) active in Advanced Scan Targets below."),
-                                    )
-                                }
-                            })), crate::components::dom::el1("flex wrap shrink-0", btn_dyn(
-                            || "btn primary",
-                            move || ctx.busy.get(),
-                            move || {
-                                if ctx.busy.get() {
-                                    "Scanning...".to_string()
-                                } else {
-                                    "Discover Stack".to_string()
-                                }
-                            },
-                            run_discover,
-                        ))), details_box(
-                "subbox stack",
-                "ptr fw-600 fs-sm fg-2",
-                span_kids(
-                    "flex wrap",
-                    vec![
-                        text("Advanced Scan Targets & Remote Hosts"),
-                        dyn_v(move || {
-                            let overrides = count_discover_overrides(ctx);
-                            if overrides == 0 {
-                                crate::components::dom::span_s("badge", "0 overrides")
-                            } else {
-                                span_t("badge accent", crate::api::fmt_suf(&(overrides), " override(s)"))
-                            }
+    let remote = el(
+        "stack g-6",
+        vec![
+            div_s("field-label", "Apps on other servers"),
+            div_s(
+                "field-hint",
+                "Use the address Monarr can reach. Leave credentials out of the address.",
+            ),
+            el3(
+                "flex wrap",
+                labelled_control(
+                    "App",
+                    select_ex(
+                        "tx-remote-kind",
+                        "",
+                        "App",
+                        Box::new(move || ctx.remote_kind.get()),
+                        Box::new(move |v| {
+                            ctx.remote_kind.set(v);
+                            remote_error.set(String::new());
                         }),
-                    ],
+                        Box::new(move || {
+                            str_list(&ctx.status_val.get(), "app_kinds")
+                                .into_iter()
+                                .map(|k| (k.clone(), k))
+                                .collect()
+                        }),
+                    ),
                 ),
-                vec![crate::components::dom::el4("stack mt-8", crate::components::dom::el3("flex wrap", checkbox_row("check-row", "Probe localhost ports", ctx.probe_localhost), checkbox_row(
-                                    "check-row",
-                                    "Scan default appdata & Docker socket",
-                                    ctx.use_default_paths,
-                                ), checkbox_row("check-row", "Custom Docker socket / host", ctx.custom_docker)), crate::components::dom::el2("two-col sensitive-text", field_input(
-                                    "Custom Scan Roots",
-                                    "/mnt/user/appdata, /opt/arr",
-                                    ctx.search_roots,
-                                ), field_input(
-                                    "Compose Files (optional)",
-                                    "/srv/media/docker-compose.yml",
-                                    ctx.compose_files,
-                                )), el_cls_dyn(
-                            move || if ctx.custom_docker.get() { "sensitive-text" } else { "hidden" },
-                            vec![field_input(
-                                "Docker Socket / Host URL",
-                                "/var/run/docker.sock or tcp://127.0.0.1:2375",
-                                ctx.docker_target,
-                            )],
-                        ), crate::components::dom::el4("subbox stack", crate::components::dom::div_s("field-label", "Remote *arr / Companion Hosts"), crate::components::dom::el3("flex wrap", dyn_v(move || {
-                                            let options: Vec<(String, String)> = str_list(&ctx.status_val.get(), "app_kinds")
-                                                .into_iter()
-                                                .map(|kind| (kind.clone(), kind))
-                                                .collect();
-                                            select_ex(
-                                                "tx-remote-kind",
-                                                "",
-                                                "Remote app kind",
-                                                Box::new(move || ctx.remote_kind.get()),
-                                                Box::new(move |v| ctx.remote_kind.set(v)),
-                                                Box::new(move || options.clone()),
-                                            )
-                                        }), crate::components::dom::el1("f-190 sensitive-text", input_sig(
-                                                "url",
-                                                "w-full",
-                                                "Remote app URL (http://192.168.1.50:8989)",
-                                                ctx.remote_url,
-                                            )), btn("btn sm", "+ Add Remote", move || {
-                                            let u = ctx.remote_url.get_untracked().trim().to_string();
-                                            if u.is_empty() {
-                                                return;
-                                            }
-                                            if let Err(msg) = crate::views::ops::parse_req_http_url(&u, "Remote app URL") {
-                                                ctx.action_err.set(Some(msg.clone()));
-                                                app.toast("warn", msg);
-                                                return;
-                                            }
-                                            ctx.action_err.set(None);
-                                            ctx.remote_apps.update(|l| {
-                                                l.push((ctx.remote_kind.get_untracked(), u));
-                                            });
-                                            ctx.remote_url.set(String::new());
-                                        })), dyn_v(move || {
-                                    if ctx.remote_url.get().trim().is_empty() {
-                                        empty()
-                                    } else {
-                                        crate::components::dom::span_s("field-hint", "Click + Add Remote to include this URL in the scan.")
-                                    }
-                                }), crate::components::dom::el1("chip-bar", dyn_v(move || {
-                                        let chips: Vec<AnyView> = ctx
-                                            .remote_apps
-                                            .get()
-                                            .into_iter()
-                                            .enumerate()
-                                            .map(|(idx, (k, u))| {
-                                                btn_s(
-                                                    "chip sensitive-text",
-                                                    crate::api::sbuf!(k, " · ", u, " ×"),
-                                                    move || {
-                                                        ctx.remote_apps.update(|l| {
-                                                            if idx < l.len() {
-                                                                l.remove(idx);
-                                                            }
-                                                        });
-                                                    },
-                                                )
-                                            })
-                                            .collect();
-                                        chips.into_any()
-                                    }))))],
-            ));
-
+                el1(
+                    "f-190 sensitive-text",
+                    field_input_ty("App URL", "url", "http://server:8989", ctx.remote_url),
+                ),
+                btn_dis_fn(
+                    "btn sm",
+                    "Add app",
+                    Box::new(move || ctx.remote_url.with(|s| s.trim().is_empty())),
+                    "",
+                    Box::new(move || {
+                        let address = ctx.remote_url.get_untracked();
+                        let url = address.trim().trim_end_matches('/');
+                        if crate::views::ops::parse_req_http_url(url, "App URL").is_err()
+                            || url.contains(['@', '?', '#', '\\'])
+                            || url.contains(char::is_whitespace)
+                            || url
+                                .split_once("://")
+                                .is_none_or(|(_, rest)| rest.is_empty() || rest.starts_with('/'))
+                        {
+                            remote_error.set("Enter a full http:// or https:// address without passwords or query parameters.".into());
+                            return;
+                        }
+                        let entry = (ctx.remote_kind.get_untracked(), url.to_string());
+                        ctx.remote_apps.update(|apps| {
+                            if !apps.contains(&entry) {
+                                apps.push(entry);
+                            }
+                        });
+                        ctx.remote_url.set(String::new());
+                        remote_error.set(String::new());
+                    }),
+                ),
+            ),
+            dyn_v(move || {
+                if remote_error.get().is_empty() || ctx.remote_url.with(|v| v.is_empty()) {
+                    empty()
+                } else {
+                    div_t("banner warn", remote_error.get())
+                }
+            }),
+            dyn_v(move || {
+                let rows = ctx
+                    .remote_apps
+                    .get()
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, (k, u))| {
+                        el2(
+                            "row wrap",
+                            span_t("sensitive-text", crate::api::sbuf!(k, " · ", u)),
+                            btn_aria(
+                                "btn xs",
+                                "Remove".into(),
+                                crate::api::sbuf!("Remove ", k, " at ", u),
+                                String::new(),
+                                false,
+                                move || {
+                                    ctx.remote_apps.update(|apps| {
+                                        if i < apps.len() {
+                                            apps.remove(i);
+                                        }
+                                    });
+                                },
+                            ),
+                        )
+                    })
+                    .collect();
+                el("stack g-6", rows)
+            }),
+        ],
+    );
+    let options=details_box("subbox stack","ptr fw-600 fs-sm",text("Change scan locations or add another server"),vec![
+        el("stack mt-8",vec![
+            checkbox_row("check-row","Check common app ports on this server",ctx.probe_localhost),
+            checkbox_row("check-row","Look in standard app folders and Docker sockets",ctx.use_default_paths),
+            div_s("field-hint","A Docker host set on the server is also checked unless you specify another one."),
+            checkbox_row("check-row","Use a different Docker socket or host",ctx.custom_docker),
+            hide_when(Box::new(move || !ctx.custom_docker.get()),field_input("Docker socket or host","/var/run/docker.sock", ctx.docker_target)),
+            div_s("field-hint","Use paths on the Monarr server. Separate multiple paths with commas."),
+            el2("two-col sensitive-text",field_input("Extra folders or export files","/mnt/user/appdata, /opt/arr",ctx.search_roots),
+                field_input("Compose files","/srv/media/docker-compose.yml",ctx.compose_files)),
+            remote
+        ])
+    ]);
+    let options = fieldset_dis(
+        "migration-fields stack",
+        Box::new(move || ctx.busy.get() || reviewed() || changes_locked(ctx, app)),
+        vec![options],
+    );
+    let scan_card = el("card stack",vec![
+        dyn_v(move || if is_session_active(&ctx.status_val.get()){
+            div_s("card-title","Start another scan")
+        } else {
+            el2("stack g-6", div_s("card-title","Find your existing apps"),
+                div_s("fg-2","Moving from Sonarr, Radarr, Plex or another media app? Find your apps, preview the import, then choose when to switch."))
+        }),
+        dyn_v(move || if count_discover_overrides(ctx)==0 {
+            div_s("field-hint","Monarr will check common ports, app folders and Docker on this server.")
+        } else {
+            div_s("field-hint","Monarr will use the scan locations you selected.")
+        }),
+        options,
+        div_s("field-hint","Scanning leaves your other apps running. Monarr saves the results and encrypts any credentials it finds in the Vault."),
+        dyn_v(move || match scan_issue(ctx) {
+            Some(issue)=>div_s("banner warn",issue),
+            None =>empty()
+        }),
+        show_if(move || !reviewed(),move ||el1("flex",btn_dyn(||"btn primary",
+           move ||ctx.busy.get()||changes_locked(ctx,app)||scan_issue(ctx).is_some(),
+           move || if ctx.busy.get(){"Scanning…"}else{"Review scan"}.into(),
+           move ||review.set(ctx.status_val.get_untracked())))),
+        show_if(reviewed, move ||el("subbox stack",vec![
+            strong_s("Scan and save credentials?"),
+            div_s("banner warn","Matching Vault credentials may be replaced. Restoring a migration snapshot won’t bring the old credentials back."),
+            show_if(move ||is_session_active(&ctx.status_val.get()),||
+               div_s("field-hint","A new scan starts a new migration. Import progress and restore points from this session will no longer appear here.")),
+            el2("flex wrap",btn("btn","Cancel",move || review.set(Value::Null)),
+              btn_dis_fn("btn primary","Scan and save",Box::new(move ||ctx.busy.get()||changes_locked(ctx,app)),"",Box::new(run_discover)))
+        ])),
+    ]);
     let result_panel = dyn_v(move || {
         let st = ctx.status_val.get();
         let Some(disc) = st.get("discovery").filter(|v| v.is_object()) else {
-            return empty_state(
-                "Ready to inspect your *arr stack",
-                "Click Discover Stack above to locate *arr apps, download clients, autobrr, cross-seed, Plex, and notifications.",
-            );
+            return empty();
         };
         let apps = arr_field(disc, &["apps"]).to_vec();
         let total_apps = apps.len();
+        if total_apps == 0 {
+            return el("card stack", vec![
+                div_s("card-title","No apps found"),
+                div_s("field-hint","Check the folders and server addresses below. For a new installation, use Setup & modules."),
+                bullet_banner("banner warn","Scan warnings",str_list(disc,"warnings")),
+                el1("flex",btn("btn","Open setup",move ||app.navigate(Route::Settings(SettingsTab::Setup))))
+            ]);
+        }
         let reachable_apps = apps.iter().filter(|a| b_field(a, &["reachable"])).count();
         let eco = disc.get("ecosystem").cloned().unwrap_or(Value::Null);
         let sealed_cnt = i_field(disc, &["secrets_sealed_count"]);
@@ -1006,7 +1034,7 @@ fn step_discover(ctx: TxCtx, app: AppState) -> AnyView {
             ),
         ];
 
-        let summary_strip = crate::components::dom::el4(
+        let summary_strip = el4(
             "flex wrap",
             status_badge(
                 if reachable_apps == total_apps && total_apps > 0 {
@@ -1082,9 +1110,9 @@ fn step_discover(ctx: TxCtx, app: AppState) -> AnyView {
                     crate::api::sbuf!(s_field(&a, &["name"]), " (", s_field(&a, &["kind"]), ")");
                 let full_title = full_name.clone();
                 let roots_cnt = arr_field(&a, &["root_folders"]).len();
-                crate::components::dom::el4(
+                el4(
                     "subbox stack",
-                    crate::components::dom::el2(
+                    el2(
                         "row nowrap ai-start g-8",
                         crate::views::ops::div_safe_title(
                             app,
@@ -1092,7 +1120,7 @@ fn step_discover(ctx: TxCtx, app: AppState) -> AnyView {
                             full_title,
                             full_name,
                         ),
-                        crate::components::dom::el1(
+                        el1(
                             "shrink-0",
                             status_badge(
                                 if reach { "ok" } else { "warn" },
@@ -1104,7 +1132,7 @@ fn step_discover(ctx: TxCtx, app: AppState) -> AnyView {
                         "field-hint mono trunc sensitive-text",
                         crate::api::sbuf!(fam, " · ", sub),
                     ),
-                    crate::components::dom::el3(
+                    el3(
                         "flex wrap",
                         status_badge(auth_tone, albl.to_string()),
                         span_t(
@@ -1139,13 +1167,10 @@ fn step_discover(ctx: TxCtx, app: AppState) -> AnyView {
             "card",
             vec![
                 card_head(
-                    "Discovered Stack & Ecosystem",
-                    "Read-only inventory of running services, credentials, and harvested configuration",
-                    vec![btn("btn sm primary", "Continue to Shadow Sync →", move || {
-                        ctx.step_picked.set(true);
-                        ctx.active_step.set(2);
-                    })],
-                ),
+                "Apps found",
+                "Check which apps Monarr can reach. You can supply missing credentials in step 3.",
+                vec![step_link(ctx,2,"Review import")],
+            ),
                 summary_strip,
                 bullet_banner("banner warn", "Discovery Warnings", warns),
                 kv_grid(stats),
@@ -1158,7 +1183,46 @@ fn step_discover(ctx: TxCtx, app: AppState) -> AnyView {
         )
     });
 
-    crate::components::dom::el2("stack", scan_card, result_panel)
+    el(
+        "stack",
+        vec![
+            result_panel,
+            hide_when(
+                Box::new(move || {
+                    ctx.status_val
+                        .with(|s| s_field(s, &["phase"]) == "cut_over")
+                }),
+                scan_card,
+            ),
+            show_if(
+                move || !is_session_active(&ctx.status_val.get()),
+                move || {
+                    el2(
+                        "row wrap",
+                        div_s("field-hint", "Starting fresh? You can skip migration."),
+                        btn("btn", "Open setup", move || {
+                            app.navigate(Route::Settings(SettingsTab::Setup))
+                        }),
+                    )
+                },
+            ),
+            show_if(
+                move || {
+                    ctx.status_val
+                        .with(|s| s_field(s, &["phase"]) == "cut_over")
+                },
+                move || {
+                    el2(
+                        "subbox row wrap",
+                        text(
+                            "Monarr is live. Restore a snapshot before starting another migration.",
+                        ),
+                        step_link(ctx, 4, "Review restore options"),
+                    )
+                },
+            ),
+        ],
+    )
 }
 
 fn sync_status_row(label: &'static str, v: &Value) -> AnyView {
@@ -1251,21 +1315,21 @@ fn render_shadow_summary(out: Value) -> AnyView {
         (
             "banner info",
             "info",
-            "Dry-Run Preview",
-            "Shadow Sync Dry-Run Preview — no live config or database tables modified".to_string(),
+            "Preview",
+            "Monarr hasn’t changed your settings or imported data.".to_string(),
         )
     } else {
         (
             "banner ok",
             "ok",
-            "Shadow Synced",
-            "Shadow Sync Applied (Read-Only / Dry-Run Safety Locks Active)".to_string(),
+            "Imported",
+            "Monarr saved the import. Review each result before switching.".to_string(),
         )
     };
 
-    let banner = crate::components::dom::el2(
+    let banner = el2(
         banner_cls,
-        crate::components::dom::el2(
+        el2(
             "flex wrap",
             status_badge(banner_tone, banner_lbl.to_string()),
             strong_t(headline),
@@ -1289,19 +1353,18 @@ fn render_shadow_summary(out: Value) -> AnyView {
             .map(|m| m.len())
             .unwrap_or(0);
         let stats = vec![
-            ("Mode", "Dry-Run Preview".to_string(), "kv-val"),
             (
-                "Recommended Modules",
+                "Recommended modules",
                 rec_mods.len().to_string(),
                 "kv-val mono",
             ),
             (
-                "Native Indexers Planned",
+                "Search sources to import",
                 i_field(&out, &["native_indexers_planned"]).to_string(),
                 "kv-val mono",
             ),
             (
-                "Config Sections Staged",
+                "Settings groups to change",
                 patch_sections.to_string(),
                 "kv-val mono",
             ),
@@ -1315,13 +1378,13 @@ fn render_shadow_summary(out: Value) -> AnyView {
             vec![
                 banner,
                 kv_grid(stats),
-                pill_strip("Recommended Modules", rec_mods, "badge accent"),
+                pill_strip("Recommended modules", rec_mods, "badge"),
                 if note_rows.is_empty() {
                     empty()
                 } else {
                     el("stack", note_rows)
                 },
-                fallback_structured(out, "Run Dry-Run Preview or Shadow Sync above."),
+                fallback_structured(out, "No import details available."),
             ],
         );
     }
@@ -1334,10 +1397,9 @@ fn render_shadow_summary(out: Value) -> AnyView {
         .and_then(|p| p.get("overall_score"))
         .and_then(Value::as_i64);
     let stats = vec![
-        ("Phase", "Shadow Synced".to_string(), "kv-val"),
         (
-            "Native Indexers",
-            crate::api::sbuf!(upserted, " upserted / ", loaded, " loaded"),
+            "Search sources",
+            crate::api::sbuf!(upserted, " saved / ", loaded, " loaded"),
             "kv-val mono",
         ),
         (
@@ -1346,7 +1408,7 @@ fn render_shadow_summary(out: Value) -> AnyView {
             "kv-val mono",
         ),
         (
-            "Parity Score",
+            "Readiness score",
             parity_score
                 .map(|s| crate::api::fmt_suf(&(s), "%"))
                 .unwrap_or_else(|| "Pending".to_string()),
@@ -1369,73 +1431,111 @@ fn render_shadow_summary(out: Value) -> AnyView {
     let lib_sync = out.get("library_sync").cloned().unwrap_or(Value::Null);
     let plx_sync = out.get("plex_sync").cloned().unwrap_or(Value::Null);
 
-    crate::components::dom::el4(
+    el4(
         "stack",
         banner,
         kv_grid(stats),
-        crate::components::dom::el4(
+        el4(
             "stack",
             sync_status_row("Indexers Sync", &idx_sync),
             sync_status_row("Library Metadata & Catalog Sync", &lib_sync),
             sync_status_row("Plex Library Sync", &plx_sync),
             export_row,
         ),
-        fallback_structured(out, "Run Dry-Run Preview or Shadow Sync above."),
+        fallback_structured(out, "No import details available."),
     )
 }
 
-fn step_topology_shadow(ctx: TxCtx, app: AppState) -> AnyView {
-    let art_tab = RwSignal::new("monarr_toml".to_string());
+fn shadow_ready(st: &Value, out: &Value) -> bool {
+    let sid = s_field(st, &["session_id"]);
+    !sid.is_empty()
+        && sid == s_field(out, &["session_id"])
+        && s_field(st, &["phase"]) != "cut_over"
+        && b_field(out, &["dry_run"])
+        && !s_field(out, &["plan_digest"]).is_empty()
+        && out.get("shadow_config_patch").is_some_and(Value::is_object)
+}
 
+fn step_topology_shadow(ctx: TxCtx, app: AppState) -> AnyView {
+    let art_tab = sig_str("monarr_toml");
+    let acknowledged = sig_bool(false);
+    let previewed = move || {
+        ctx.status_val
+            .with(|st| ctx.shadow_out.with(|out| shadow_ready(st, out)))
+    };
     let run_shadow = move |dry_run: bool| {
-        if ctx.busy.get_untracked() {
+        if ctx.busy.get_untracked()
+            || untrack(|| changes_locked(ctx, app))
+            || (!dry_run && (!untrack(previewed) || !acknowledged.get_untracked()))
+        {
             return;
+        }
+        let before = ctx.status_val.get_untracked();
+        if s_field(&before, &["phase"]) == "cut_over"
+            || s_field(&before, &["session_id"]).is_empty()
+        {
+            return;
+        }
+        let mut payload =
+            json!({"dry_run":dry_run,"reviewed_session_id":s_field(&before,&["session_id"])});
+        if !dry_run {
+            payload["reviewed_plan_digest"] = ctx
+                .shadow_out
+                .with_untracked(|out| json!(s_field(out, &["plan_digest"])));
         }
         ctx.action_err.set(None);
         ctx.busy.set(true);
-        // Never send arbitrary write_config_path from browser UI.
+        clear_reviews(ctx);
+        acknowledged.set(false);
         spawn_req_res(
             "POST",
             "/api/v1/transition/shadow".to_string(),
-            Some(json!({ "dry_run": dry_run })),
+            Some(payload),
             Box::new(move |res| {
-                let _ = ctx.busy.try_set(false);
+                if ctx.busy.try_set(false).is_some() {
+                    return;
+                }
                 match res {
-                    Ok(v) => {
-                        let _ = ctx.shadow_out.try_set(v.clone());
-                        if dry_run {
-                            app.toast("info", "Shadow Sync dry-run preview generated");
-                        } else {
-                            app.toast(
-                                "ok",
-                                crate::api::sbuf!(
-                                    "Shadow Sync complete (",
-                                    i_field(&v, &["native_indexers_upserted"]),
-                                    " indexers, ",
-                                    i_field(&v, &["retention_rules_imported"]),
-                                    " retention rules)"
-                                ),
-                            );
-                            refresh_tx_state(ctx, Some(app));
+                    Ok(v) if dry_run => {
+                        if !ctx
+                            .status_val
+                            .with_untracked(|s| current_revision(s, &before))
+                            || !shadow_ready(&before, &v)
+                        {
+                            ctx.action_err.set(Some(
+                                "The migration changed. Refresh and preview the import again."
+                                    .into(),
+                            ));
+                            return;
                         }
+                        ctx.shadow_out.set(v);
+                    }
+                    Ok(v) => {
+                        ctx.shadow_out.set(v);
+                        app.toast("ok", "Import saved. Review the results before switching.");
+                        refresh_tx_state(ctx, Some(app));
                     }
                     Err(e) => {
-                        let msg = crate::api::fmt_wrap("Shadow Sync failed: ", &(e), ". Ensure Step 1 discovery completed and runtime mutations are unlocked.");
-                        let _ = ctx.action_err.try_set(Some(msg));
-                        app.toast("danger", crate::api::fmt_pre("Shadow Sync failed: ", &(e)));
+                        ctx.action_err.set(Some(crate::api::fmt_pre(
+                            "Couldn’t finish the import step. ",
+                            &e,
+                        )));
+                        app.toast(
+                            "danger",
+                            "Import step failed. Check the details at the top of Migration.",
+                        );
+                        if !dry_run {
+                            refresh_tx_state(ctx, None);
+                        }
                     }
                 }
             }),
         );
     };
-
     let topo_card = dyn_v(move || {
         let st = ctx.status_val.get();
         let Some(topo) = st.get("topology").filter(|v| v.is_object()) else {
-            return empty_state(
-                "No topology or plan yet",
-                "Run Step 1 (Discover Stack) first.",
-            );
+            return empty_state("No folder information yet", "Finish the scan in step 1.");
         };
         let rm_maps = st
             .pointer("/discovery/ecosystem/remote_path_mappings")
@@ -1464,60 +1564,6 @@ fn step_topology_shadow(ctx: TxCtx, app: AppState) -> AnyView {
                 s != "verified_same_fs" && s != "cross_filesystem_copy"
             })
             .count();
-        let (hl_tone, hl_summary) = if hl_total == 0 {
-            ("info", "No Hardlink Pairs Checked".to_string())
-        } else if hl_bad > 0 {
-            (
-                "danger",
-                crate::api::sbuf!(
-                    hl_ok,
-                    " / ",
-                    hl_total,
-                    " Hardlinks Verified · ",
-                    hl_bad,
-                    " Unreachable"
-                ),
-            )
-        } else if hl_ok < hl_total {
-            (
-                "warn",
-                crate::api::sbuf!(
-                    hl_ok,
-                    " / ",
-                    hl_total,
-                    " Same-FS Hardlinks (",
-                    hl_total - hl_ok,
-                    " Cross-FS)"
-                ),
-            )
-        } else {
-            (
-                "ok",
-                crate::api::sbuf!(hl_ok, " / ", hl_total, " Same-FS Hardlinks Verified"),
-            )
-        };
-
-        let summary_badges = crate::components::dom::el4(
-            "flex wrap",
-            status_badge(hl_tone, hl_summary),
-            status_badge(
-                if path_issues.is_empty() { "ok" } else { "warn" },
-                crate::api::fmt_suf(&(path_issues.len()), " Path Issue(s)"),
-            ),
-            span_t(
-                "badge mono",
-                crate::api::fmt_suf(&(rm_maps.len()), " Remote Path Mapping(s)"),
-            ),
-            if whitelists.is_empty() {
-                empty()
-            } else {
-                status_badge(
-                    "info",
-                    crate::api::fmt_suf(&(whitelists.len()), " Strict Tracker Pin(s)"),
-                )
-            },
-        );
-
         let roots: Vec<(&'static str, String, &'static str)> = [
             ("TV Roots", str_list(topo, "resolved_tv_roots").join(", ")),
             (
@@ -1580,9 +1626,9 @@ fn step_topology_shadow(ctx: TxCtx, app: AppState) -> AnyView {
                 checklist_row(
                     "warn",
                     if exists {
-                        "Path Warning".to_string()
+                        "Check path".to_string()
                     } else {
-                        "Missing on Host".to_string()
+                        "Missing on server".to_string()
                     },
                     crate::api::sbuf!("[", app_id, "] ", issue),
                     fix.to_string(),
@@ -1594,8 +1640,8 @@ fn step_topology_shadow(ctx: TxCtx, app: AppState) -> AnyView {
             .into_iter()
             .map(|hl| {
                 let (tone, blbl) = match s_field(&hl, &["status"]) {
-                    "verified_same_fs" => ("ok", "Same-FS Hardlink"),
-                    "cross_filesystem_copy" => ("warn", "Cross-FS Copy"),
+                    "verified_same_fs" => ("ok", "Hard link available"),
+                    "cross_filesystem_copy" => ("warn", "Requires a copy"),
                     _ => ("danger", "Unreachable"),
                 };
                 checklist_row(
@@ -1631,297 +1677,122 @@ fn step_topology_shadow(ctx: TxCtx, app: AppState) -> AnyView {
             })
             .collect();
 
-        let no_details = roots.is_empty()
-            && rm_rows.is_empty()
-            && issue_rows.is_empty()
-            && hl_rows.is_empty()
-            && wl_rows.is_empty();
-
-        el(
-            "card",
-            vec![
-                card_head(
-                    "2A. Media Roots, RemotePathMappings & Hardlink Proof",
-                    "Verify atomic same-FS hardlinks and strict-whitelist tracker pinning",
-                    vec![btn(vol_cls, "Copy Volume Flags", move || {
-                        copy_to_clipboard(app, &vol_flags, "Copied volume flags");
-                    })],
-                ),
-                summary_badges,
-                if roots.is_empty() {
-                    empty()
-                } else {
-                    kv_grid(roots)
-                },
-                if rm_rows.is_empty() {
-                    empty()
-                } else {
-                    el("stack", rm_rows)
-                },
-                if issue_rows.is_empty() {
-                    empty()
-                } else {
-                    el("stack", issue_rows)
-                },
-                if hl_rows.is_empty() {
-                    empty()
-                } else {
-                    el("stack", hl_rows)
-                },
-                if wl_rows.is_empty() {
-                    empty()
-                } else {
-                    el("stack", wl_rows)
-                },
-                if no_details {
-                    crate::components::dom::div_s("field-hint", "No local volume roots or hardlink pairs reported yet — remote-only stacks can proceed directly to Shadow Sync.")
-                } else {
-                    empty()
-                },
-                fallback_structured(topo.clone(), "No topology payload."),
-            ],
-        )
+        let has_issues = !issue_rows.is_empty() || hl_bad > 0 || hl_ok < hl_total;
+        let mut rows = vec![];
+        if !issue_rows.is_empty() {
+            rows.push(el("stack", issue_rows));
+        }
+        if !hl_rows.is_empty() {
+            rows.push(el("stack", hl_rows));
+        }
+        if !roots.is_empty() {
+            rows.push(kv_grid(roots));
+        }
+        if !rm_rows.is_empty() {
+            rows.push(el("stack", rm_rows));
+        }
+        if !wl_rows.is_empty() {
+            rows.push(el("stack", wl_rows));
+        }
+        if rows.is_empty() && vol_flags.is_empty() {
+            return empty();
+        }
+        rows.push(btn(vol_cls, "Copy Docker volume options", move || {
+            copy_to_clipboard(app, &vol_flags, "Docker volume options copied");
+        }));
+        rows.push(fallback_structured(topo.clone(), "No folder information."));
+        let folders = el("stack mt-8", rows);
+        if has_issues {
+            el2("card stack",div_s("banner warn","Review these folders before importing. Files on different drives may need a full copy."),folders)
+        } else {
+            details_box(
+                "card",
+                "ptr fw-600",
+                text("Folders, file links and tracker settings"),
+                vec![folders],
+            )
+        }
     });
-
-    let mod_toggle_busy = crate::components::dom::sig_opt_str();
-    let shadow_card = crate::components::dom::el4("card", card_head(
-                "2B. Module Selection & Read-Only Shadow Sync",
-                "Sync catalogs, profiles, native indexers & retention safely with dry_run / read_only locks",
-                vec![
-                    btn_busy("btn sm", "Dry-Run Preview", ctx.busy, move || run_shadow(true)),
-                    btn_busy(
-                        "btn sm primary",
-                        "Run Shadow Sync (Read-Only)",
-                        ctx.busy,
-                        move || {
-                            app.danger_confirm.set(Some(crate::state::DangerConfirmReq {
-                                title: "Run live Shadow Sync?".to_string(),
-                                subtitle: "POST /api/v1/transition/shadow (dry_run: false)".to_string(),
-                                blast_summary: "Writes imported catalogs, profiles, native indexers, retention rules, and a rollback snapshot into Monarr DB/config.".to_string(),
-                                confirm_label: "Run Shadow Sync".to_string(),
-                                ack_label: Some("I have reviewed the dry-run shadow preview.".to_string()),
-                                endpoint: "/api/v1/transition/shadow".to_string(),
-                                method: "POST".to_string(),
-                                payload: json!({ "dry_run": false }),
-                                on_done_msg: "Shadow Sync complete".to_string(),
-                            }));
-                        },
-                    ),
-                ],
-            ), crate::components::dom::div_s("field-hint", "★ indicates modules recommended for your discovered stack. Click any module chip to toggle it."), crate::components::dom::el1("flex wrap", dyn_v(move || {
-                    let st = ctx.status_val.get();
-                    let cfg = ctx.live_cfg.get();
-                    let locked = cfg
-                        .pointer("/general/lock_runtime_mutations")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false)
-                        || app.status.get().get("runtime_mutations_locked").and_then(Value::as_bool)
-                            == Some(true);
-                    let rec = st
-                        .get("plan")
-                        .map(|p| str_list(p, "recommended_modules"))
-                        .unwrap_or_default();
-                    let live_mods = app.modules.get();
-                    let mut shown: BTreeSet<String> = rec.iter().cloned().collect();
-                    if shown.is_empty() {
-                        for m in &live_mods {
-                            shown.insert(s_field(m, &["id", "name"]).to_string());
-                        }
-                    }
-                    let chips: Vec<AnyView> = shown
-                        .into_iter()
-                        .map(|id| {
-                            let is_web = id.eq_ignore_ascii_case("web");
-                            let on = live_mods
-                                .iter()
-                                .find(|m| s_field(m, &["id", "name"]) == id)
-                                .is_some_and(|m| b_field(m, &["running", "enabled"]));
-                            let deps: Vec<String> = live_mods
-                                .iter()
-                                .filter(|row| {
-                                    b_field(row, &["running", "enabled"])
-                                        && arr_field(row, &["dependencies"])
-                                            .iter()
-                                            .filter_map(Value::as_str)
-                                            .any(|d| d.eq_ignore_ascii_case(&id))
-                                })
-                                .map(|row| s_field(row, &["id", "name"]).to_string())
-                                .collect();
-                            let lbl = if rec.contains(&id) {
-                                crate::api::fmt_suf(&(id), " ★")
-                            } else {
-                                id.clone()
-                            };
-                            let id_click = id.clone();
-                            let id_busy = id.clone();
-                            let dis = is_web
-                                || locked
-                                || ctx.busy.get()
-                                || mod_toggle_busy.get().is_some();
-                            let tip = if is_web {
-                                "Cannot disable the web UI module".to_string()
-                            } else if locked {
-                                "Runtime mutations are locked".to_string()
-                            } else {
-                                String::new()
-                            };
-                            btn_aria_boxed(
-                                if on { "chip active" } else { "chip" },
-                                lbl,
-                                crate::api::sbuf!(if on { "Disable" } else { "Enable" }, " module ", id),
-                                tip,
-                                dis,
-                                Box::new(move || {
-                                    if is_web || locked || ctx.busy.get_untracked() || mod_toggle_busy.get_untracked().is_some() {
-                                        return;
-                                    }
-                                    let m = id_click.clone();
-                                    if on {
-                                        let blast = if deps.is_empty() {
-                                            "No running dependent modules reported; disabling stops this module immediately.".to_string()
-                                        } else {
-                                            crate::api::fmt_wrap("Dependent modules that may be interrupted: ", &deps.join(", "), ".")
-                                        };
-                                        app.danger_confirm.set(Some(crate::state::DangerConfirmReq {
-                                            title: crate::api::fmt_wrap("Disable module ", &m, "?"),
-                                            subtitle: crate::api::fmt_pre("Runtime module: ", &m),
-                                            blast_summary: blast,
-                                            confirm_label: "Disable Module".to_string(),
-                                            ack_label: Some("I understand disabling stops this live module.".to_string()),
-                                            endpoint: crate::api::fmt_wrap("/api/v1/modules/", &(url_encode(&m)), "/toggle"),
-                                            method: "POST".to_string(),
-                                            payload: json!({ "enabled": false }),
-                                            on_done_msg: crate::api::fmt_wrap("Module ", &m, " disabled"),
-                                        }));
-                                        return;
-                                    }
-                                    mod_toggle_busy.set(Some(id_busy.clone()));
-                                    spawn_req_res(
-                                        "POST",
-                                        crate::api::fmt_wrap("/api/v1/modules/", &(url_encode(&m)), "/toggle"),
-                                        Some(json!({ "enabled": true })),
-                                        Box::new(move |res| {
-                                            let _ = mod_toggle_busy.try_set(None);
-                                            match res {
-                                                Ok(_) => {
-                                                    hydrate_shell(app);
-                                                    app.toast("ok", crate::api::fmt_wrap("Module ", &(m), " updated"));
-                                                }
-                                                Err(e) => {
-                                                    app.toast("danger", crate::api::fmt_pre("Toggle module failed: ", &e));
-                                                }
-                                            }
-                                        }),
-                                    );
-                                }),
-                            )
-                        })
-                        .collect();
-                    chips.into_any()
-                })), dyn_v(move || {
-                let out = ctx.shadow_out.get();
-                if !out.is_null() {
-                    return render_shadow_summary(out);
+    let shadow_card = el("card stack",vec![
+        div_s("card-title","Import into Monarr"),
+        div_s("fg-2","Preview the settings and search sources Monarr can import. Your other apps keep running until you decide how to switch."),
+        dyn_v(move || {
+            let st=ctx.status_val.get();
+            let out=ctx.shadow_out.get();
+            if s_field(&st,&["phase"])=="cut_over"{
+                return el2("row wrap",text("Monarr is live. Restore a snapshot before importing again."),step_link(ctx,4,"Review restore options"));
+            }
+            let mut controls=vec![btn_dyn(||"btn primary",
+                move ||ctx.busy.get()||changes_locked(ctx,app),
+                move || if ctx.busy.get() {"Working…"} else {"Preview import"}.into(),
+                move ||run_shadow(true))];
+            if has_import(&st){controls.push(step_link(ctx,3,"Check setup"));}
+            let mut parts=vec![el("flex wrap",controls)];
+            if !out.is_null(){parts.push(render_shadow_summary(out));}
+            else if has_import(&st){parts.push(div_s("field-hint","This scan has already been imported. Preview again only if you want to repeat the import."));}
+            else if let Some(plan)=st.get("plan") {
+                let notes=str_list(plan,"summary_notes");
+                if !notes.is_empty() {
+                    parts.push(details_box("subbox","ptr fw-600",text("Import notes"),vec![el("stack g-6",notes.into_iter().map(|n|div_t("field-hint",n)).collect())]));
                 }
-                let st = ctx.status_val.get();
-                let phase = s_field(&st, &["phase"]);
-                if let Some(plan) = st.get("plan").filter(|p| p.is_object()) {
-                    let rec = str_list(plan, "recommended_modules");
-                    let idx_cnt = arr_field(plan, &["native_indexers"]).len();
-                    let notes = str_list(plan, "summary_notes");
-                    let already_synced = matches!(
-                        phase,
-                        "shadow_synced" | "parity_verified" | "cutover_ready" | "cut_over"
-                    );
-                    let stats = vec![
-                        (
-                            "Shadow Status",
-                            if already_synced {
-                                "Completed (Persisted)".to_string()
-                            } else {
-                                "Planned (Not Run)".to_string()
-                            },
-                            "kv-val",
-                        ),
-                        ("Recommended Modules", rec.len().to_string(), "kv-val mono"),
-                        ("Native Indexers Planned", idx_cnt.to_string(), "kv-val mono"),
-                        ("Summary Notes", notes.len().to_string(), "kv-val mono"),
-                    ];
-                    let note_rows: Vec<AnyView> = notes
-                        .into_iter()
-                        .map(|n| checklist_row("info", "Plan".to_string(), n, String::new()))
-                        .collect();
-                    return crate::components::dom::el3("stack", crate::components::dom::el1(if already_synced { "banner ok" } else { "banner info" }, span_t(
-                                    "",
-                                    if already_synced {
-                                        "Shadow Sync has already run for this session. Run Dry-Run Preview or Run Shadow Sync again to view a fresh run report.".to_string()
-                                    } else {
-                                        "Transition plan generated from Step 1 discovery. Run Dry-Run Preview or Run Shadow Sync (Read-Only) above.".to_string()
-                                    },
-                                )), kv_grid(stats), if note_rows.is_empty() {
-                                empty()
-                            } else {
-                                el("stack", note_rows)
-                            });
-                }
-                empty_state(
-                    "Shadow Sync not run yet",
-                    "Run Dry-Run Preview or Run Shadow Sync (Read-Only) above.",
-                )
-            }));
-
-    let artifacts_card = crate::components::dom::el3(
+            }
+            el("stack",parts)
+        }),
+        show_if(previewed,move ||el("subbox stack",vec![
+            strong_s("Apply this import?"),
+            div_s("field-hint","Monarr will save a restore point, update its settings, import search sources and cleanup rules, and sync library data. This does not switch control of your services."),
+            checkbox_row("check-row","I reviewed the preview and want to update Monarr.",acknowledged),
+            el2("flex wrap",btn("btn","Discard preview",move ||{acknowledged.set(false);ctx.shadow_out.set(Value::Null);}),
+                btn_dis_fn("btn primary","Import into Monarr",Box::new(move ||!acknowledged.get()||ctx.busy.get()||changes_locked(ctx,app)),"",
+                    Box::new(move ||run_shadow(false))))
+        ])),
+        details_box("debug-raw","",text("Manage live modules"),vec![
+            div_s("field-hint","Module changes take effect immediately. If you change them, preview the import again."),
+            btn("btn sm","Open module settings",move ||app.open_modules(""))
+        ])
+    ]);
+    let artifacts_card = el3(
         "card",
         card_head(
-            "2C. Secret-Free Config, Compose & Proxy Artifacts",
+            "Configuration files",
             "Copy or download monarr.toml and docker-compose.monarr.yml",
-            vec![
-                btn_dyn(
-                    || "btn sm",
-                    move || {
-                        s_field(&ctx.status_val.get(), &["session_id"]).is_empty() || ctx.busy.get()
-                    },
-                    || "Refresh Artifacts".to_string(),
-                    move || {
-                        if s_field(&ctx.status_val.get_untracked(), &["session_id"]).is_empty()
-                            || ctx.busy.get_untracked()
-                        {
-                            return;
-                        }
-                        ctx.action_err.set(None);
-                        ctx.busy.set(true);
-                        spawn_req_res(
-                            "GET",
-                            "/api/v1/transition/artifacts".to_string(),
-                            None,
-                            Box::new(move |res| {
-                                let _ = ctx.busy.try_set(false);
-                                match res {
-                                    Ok(v) => {
-                                        let _ = ctx.artifacts_val.try_set(v);
-                                        app.toast("ok", "Artifacts refreshed");
-                                    }
-                                    Err(e) => {
-                                        let _ = ctx.action_err.try_set(Some(crate::api::fmt_pre(
-                                            "Failed refreshing artifacts: ",
-                                            &(e),
-                                        )));
-                                        app.toast("danger", e.to_string());
-                                    }
+            vec![btn_dyn(
+                || "btn sm",
+                move || {
+                    s_field(&ctx.status_val.get(), &["session_id"]).is_empty() || ctx.busy.get()
+                },
+                || "Refresh files".to_string(),
+                move || {
+                    if s_field(&ctx.status_val.get_untracked(), &["session_id"]).is_empty()
+                        || ctx.busy.get_untracked()
+                    {
+                        return;
+                    }
+                    ctx.action_err.set(None);
+                    ctx.busy.set(true);
+                    spawn_req_res(
+                        "GET",
+                        "/api/v1/transition/artifacts".to_string(),
+                        None,
+                        Box::new(move |res| {
+                            let _ = ctx.busy.try_set(false);
+                            match res {
+                                Ok(v) => {
+                                    let _ = ctx.artifacts_val.try_set(v);
+                                    app.toast("ok", "Configuration files refreshed");
                                 }
-                            }),
-                        );
-                    },
-                ),
-                btn(
-                    "btn sm primary",
-                    "Continue to Secrets & Parity →",
-                    move || {
-                        ctx.step_picked.set(true);
-                        ctx.active_step.set(3);
-                    },
-                ),
-            ],
+                                Err(e) => {
+                                    let _ = ctx.action_err.try_set(Some(crate::api::fmt_pre(
+                                        "Couldn’t refresh configuration files. ",
+                                        &(e),
+                                    )));
+                                    app.toast("danger", e.to_string());
+                                }
+                            }
+                        }),
+                    );
+                },
+            )],
         ),
         segmented(
             vec![
@@ -1959,9 +1830,9 @@ fn step_topology_shadow(ctx: TxCtx, app: AppState) -> AnyView {
                 _ => ("monarr.toml", "text/plain"),
             };
             let (c1, c2, is_empty) = (content.clone(), content.clone(), content.is_empty());
-            crate::components::dom::el2(
+            el2(
                 "stack",
-                crate::components::dom::el2(
+                el2(
                     "flex wrap",
                     btn_dis("btn sm", "Copy".to_string(), is_empty, move || {
                         copy_to_clipboard(app, &c1, crate::api::fmt_pre("Copied ", &(fname)));
@@ -1976,10 +1847,10 @@ fn step_topology_shadow(ctx: TxCtx, app: AppState) -> AnyView {
                         },
                     ),
                 ),
-                crate::components::dom::el1(
+                el1(
                     "sensitive-text",
                     pre_code(if is_empty {
-                        "Run Step 1 (Discover) to generate artifacts.".to_string()
+                        "No file was generated. Refresh files after scanning.".to_string()
                     } else {
                         content
                     }),
@@ -1988,275 +1859,169 @@ fn step_topology_shadow(ctx: TxCtx, app: AppState) -> AnyView {
         }),
     );
 
-    crate::components::dom::el3("stack", topo_card, shadow_card, artifacts_card)
+    el3(
+        "stack",
+        topo_card,
+        shadow_card,
+        details_box(
+            "card",
+            "ptr fw-600",
+            text("Export configuration and proxy files"),
+            vec![artifacts_card],
+        ),
+    )
+}
+
+fn credential_prompts(st: &Value) -> Vec<&Value> {
+    // An empty list from the newer check supersedes the original scan.
+    let mut seen = BTreeSet::new();
+    st.pointer("/parity/unresolved_secrets")
+        .and_then(Value::as_array)
+        .or_else(|| {
+            st.pointer("/discovery/unresolved_secrets")
+                .and_then(Value::as_array)
+        })
+        .into_iter()
+        .flatten()
+        .filter(|row| {
+            let key = s_field(row, &["vault_key"]);
+            !key.is_empty() && seen.insert(key)
+        })
+        .collect()
 }
 
 fn step_secrets_parity(ctx: TxCtx, app: AppState) -> AnyView {
-    let secret_inputs = RwSignal::new(BTreeMap::<String, String>::new());
-    let revealed_keys = crate::components::dom::sig_set_str();
-    let custom_key = crate::components::dom::sig_str("");
-    let custom_val = crate::components::dom::sig_str("");
-    let seal_summary = crate::components::dom::sig_null();
-
-    let submit_secrets = move || {
-        if ctx.busy.get_untracked() {
+    let inputs = RwSignal::new(BTreeMap::<String, String>::new());
+    let revealed = sig_set_str();
+    let custom_key = sig_str("");
+    let custom_val = sig_str("");
+    let session = Memo::new(move |_| {
+        ctx.status_val
+            .with(|s| s_field(s, &["session_id"]).to_owned())
+    });
+    Effect::new(move |_| {
+        let _ = session.get();
+        inputs.set(BTreeMap::new());
+        custom_val.set(String::new());
+        custom_key.set(String::new());
+        revealed.set(BTreeSet::new());
+    });
+    Effect::new(move |_| {
+        if app.incognito.get() {
+            revealed.set(BTreeSet::new());
+        }
+    });
+    let disabled = move || ctx.busy.get() || changes_locked(ctx, app);
+    let submit = move |custom: bool| {
+        if untrack(disabled) {
             return;
         }
-        ctx.action_err.set(None);
         let st = ctx.status_val.get_untracked();
-        let prompts = st
-            .get("parity")
-            .map(|p| arr_field(p, &["unresolved_secrets"]))
-            .filter(|a| !a.is_empty())
-            .or_else(|| {
-                st.get("discovery")
-                    .map(|d| arr_field(d, &["unresolved_secrets"]))
-            })
-            .unwrap_or(&[]);
-        let mut items = Vec::<Value>::new();
-        let entered = secret_inputs.get_untracked();
-        for p in prompts {
-            let key = s_field(p, &["vault_key"]);
-            if let Some(val) = entered.get(key) {
-                let t = val.trim();
-                if !t.is_empty() {
-                    items.push(json!({
-                        "key": key,
-                        "value": t,
-                        "label": crate::api::sbuf!(s_field(p, &["app_name"]), " ", s_field(p, &["field"]))
-                    }));
+        let mut items = Vec::new();
+        if custom {
+            let key = custom_key.get_untracked();
+            let val = custom_val.get_untracked();
+            if key.trim().is_empty() || val.trim().is_empty() {
+                return;
+            }
+            items.push(json!({"key":key.trim(),"value":val.trim(),"label":key.trim()}));
+            custom_key.set(String::new());
+            custom_val.set(String::new());
+        } else {
+            let entered = inputs.get_untracked();
+            for slot in credential_prompts(&st) {
+                let k = s_field(slot, &["vault_key"]);
+                if let Some(v) = entered.get(k).map(|v| v.trim()).filter(|v| !v.is_empty()) {
+                    items.push(json!({"key":k,"value":v,"label":crate::api::sbuf!(s_field(slot,&["app_name"])," ",s_field(slot,&["field"]))}));
                 }
             }
+            if items.is_empty() {
+                return;
+            }
+            inputs.set(BTreeMap::new());
         }
-        let (ck, cv) = (custom_key.get_untracked(), custom_val.get_untracked());
-        if !ck.trim().is_empty() && !cv.trim().is_empty() {
-            items.push(json!({ "key": ck.trim(), "value": cv.trim(), "label": ck.trim() }));
-        }
-        // Clear plaintext inputs & local reveal toggles synchronously before network I/O.
-        secret_inputs.set(BTreeMap::new());
-        revealed_keys.set(BTreeSet::new());
-        custom_val.set(String::new());
-        if items.is_empty() {
-            app.toast("warn", "Enter at least one secret value");
-            return;
-        }
-        custom_key.set(String::new());
+        revealed.set(BTreeSet::new());
+        clear_reviews(ctx);
+        ctx.action_err.set(None);
         ctx.busy.set(true);
         spawn_req_res(
             "POST",
             "/api/v1/transition/secrets".to_string(),
-            Some(json!({ "secrets": items })),
-            Box::new(move |res| match res {
-                Ok(v) => {
-                    let _ = seal_summary.try_set(v.clone());
-                    app.toast(
-                        "ok",
-                        crate::api::fmt_wrap(
-                            "Sealed ",
-                            &(i_field(&v, &["sealed_count"])),
-                            " secret(s) in Vault",
-                        ),
-                    );
-                    spawn_req_res(
-                        "POST",
-                        "/api/v1/transition/parity".to_string(),
-                        Some(json!({})),
-                        Box::new(move |parity_res| {
-                            let _ = ctx.busy.try_set(false);
-                            if let Err(e) = parity_res {
-                                let msg = crate::api::fmt_pre(
-                                    "Secrets sealed, but parity refresh failed: ",
-                                    &e,
-                                );
-                                let _ = ctx.action_err.try_set(Some(msg.clone()));
-                                app.toast("warn", msg);
-                            }
-                            refresh_tx_state(ctx, None);
-                        }),
-                    );
+            Some(json!({"secrets":items,"reviewed_session_id":s_field(&st,&["session_id"])})),
+            Box::new(move |res| {
+                if ctx.busy.try_set(false).is_some() {
+                    return;
                 }
-                Err(e) => {
-                    let _ = ctx.busy.try_set(false);
-                    let _ = ctx.action_err.try_set(Some(crate::api::fmt_wrap(
-                        "Secret intake failed: ",
-                        &(e),
-                        ". Verify allowed Vault key prefix and unlocked runtime mutations.",
-                    )));
-                    app.toast(
-                        "danger",
-                        crate::api::fmt_pre("Secret intake failed: ", &(e)),
-                    );
+                match res {
+                    Ok(_) => app.toast("ok", "Credentials saved. Monarr is refreshing the checks."),
+                    Err(e) => {
+                        ctx.action_err.set(Some(crate::api::fmt_pre(
+                            "Couldn’t save all credentials. Review the Vault before retrying. ",
+                            &e,
+                        )));
+                        app.toast("danger","Check the Vault before retrying. Some credentials may have been saved.");
+                    }
                 }
+                refresh_tx_state(ctx, None);
             }),
         );
     };
-
-    let custom_secret_input = view! {
-        <input
-            type=move || if revealed_keys.get().contains("__custom") { "text" } else { "password" }
-            autocomplete="off"
-            class="f-170"
-            placeholder="Secret value..."
-            prop:value=move || custom_val.get()
-            on:input=move |ev| custom_val.set(event_target_value(&ev))
-        />
-    }
-    .into_any();
-
-    let secrets_card = crate::components::dom::el4("card", card_head(
-                "3A. Write-Only Vault Secrets Intake",
-                "Encrypted into AES-256-GCM SecretVault; never written to localStorage or echoed",
-                vec![btn_busy(
-                    "btn primary",
-                    "Seal Secrets into Vault",
-                    ctx.busy,
-                    submit_secrets,
-                )],
-            ), dyn_v(move || {
-                let st = ctx.status_val.get();
-                let vc = i_field(&st, &["vault_secrets_count"]);
-                let persistent = st
-                    .get("vault_persistent")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(true);
-                let key_src = s_field(&st, &["vault_key_source"]);
-                let unres = st
-                    .get("parity")
-                    .map(|p| arr_field(p, &["unresolved_secrets"]).to_vec())
-                    .filter(|a| !a.is_empty())
-                    .or_else(|| {
-                        st.get("discovery")
-                            .map(|d| arr_field(d, &["unresolved_secrets"]).to_vec())
-                    })
-                    .unwrap_or_default();
-                let unres_cnt = unres.len();
-                let status_strip = crate::components::dom::el3("flex wrap", status_badge("ok", crate::api::fmt_suf(&(vc), " Secret(s) in Vault")), status_badge(
-                            if unres_cnt == 0 { "ok" } else { "warn" },
-                            if unres_cnt == 0 {
-                                "0 Missing Slots".to_string()
-                            } else {
-                                crate::api::fmt_suf(&(unres_cnt), " Slot(s) Need Entry")
-                            },
-                        ), status_badge(
-                            if persistent { "info" } else { "warn" },
-                            if persistent {
-                                if key_src.is_empty() {
-                                    "Persistent Vault Key".to_string()
-                                } else {
-                                    crate::api::fmt_wrap("Persistent Key (", &(key_src), ")")
-                                }
-                            } else {
-                                "Ephemeral Vault Key (Set MONARR_VAULT_KEY_FILE)".to_string()
-                            },
-                        ));
-                let body = if unres.is_empty() {
-                    crate::components::dom::el1("banner ok", crate::components::dom::span_s("", "All required discovered credential slots are sealed in Vault."))
-                } else {
-                    let rows: Vec<AnyView> = unres
-                        .into_iter()
-                        .map(|slot| {
-                            let vk = s_field(&slot, &["vault_key"]).to_string();
-                            let field = s_field(&slot, &["field"]).to_string();
-                            let label =
-                                crate::api::sbuf!(s_field(&slot, &["app_name"]), " (", field, ")");
-                            let reason = s_field(&slot, &["reason"]).to_string();
-                            secret_slot_row(label, vk, field, reason, secret_inputs, revealed_keys)
-                        })
-                        .collect();
-                    el("stack", rows)
-                };
-                crate::components::dom::el2("stack", status_strip, body)
-            }), crate::components::dom::el2("subbox stack", crate::components::dom::div_s("field-label", "Optional Custom Secret Slot"), crate::components::dom::el3("flex wrap", input_sig(
-                                "text",
-                                "mono f-170",
-                                "Custom slot (e.g. clients.qbittorrent.password)",
-                                custom_key,
-                            ), custom_secret_input, view! {
-                                <button
-                                    type="button"
-                                    class="btn sm"
-                                    aria-pressed=move || if revealed_keys.get().contains("__custom") { "true" } else { "false" }
-                                    on:click=move |_| {
-                                        revealed_keys.update(|s| {
-                                            if !s.remove("__custom") {
-                                                s.insert("__custom".to_string());
-                                            }
-                                        });
-                                    }
-                                >{move || if revealed_keys.get().contains("__custom") { "Hide" } else { "Reveal" }}</button>
-                            }
-                            .into_any())), dyn_v(move || {
-                let s = seal_summary.get();
-                if s.is_null() {
-                    return empty();
-                }
-                let pills: Vec<AnyView> = arr_field(&s, &["sealed"])
-                    .iter()
-                    .map(|it| {
-                        span_t(
-                            "badge ok sensitive-text",
-                            crate::api::sbuf!(s_field(it, &["key"]), " = ", s_field(it, &["hint"])),
-                        )
-                    })
-                    .collect();
-                crate::components::dom::el1("banner ok", crate::components::dom::el2("stack w-full g-6", strong_t(crate::api::fmt_wrap(
-                                "Sealed ",
-                                &(i_field(&s, &["sealed_count"])),
-                                " secret(s) into Vault",
-                            )), el("chip-bar", pills)))
-            }));
-
-    let parity_card = crate::components::dom::el2("card", card_head(
-                "3B. 6-Dimension Parity Scorecard",
-                "Live health & completeness across catalog, profiles, indexers, hardlinks, transfers, and vault secrets",
-                vec![
-                    btn_busy("btn sm", "Evaluate Parity", ctx.busy, move || {
-                        if ctx.busy.get_untracked() {
-                            return;
-                        }
-                        ctx.action_err.set(None);
-                        ctx.busy.set(true);
-                        spawn_req_res(
-                            "POST",
-                            "/api/v1/transition/parity".to_string(),
-                            Some(json!({})),
-                            Box::new(move |res| {
-                                let _ = ctx.busy.try_set(false);
-                                match res {
-                                    Ok(v) => {
-                                        app.toast(
-                                            "ok",
-                                            crate::api::fmt_wrap("Parity evaluated: ", &(v.get("parity")
-                                                    .map(|p| i_field(p, &["overall_score"]))
-                                                    .unwrap_or(0)), "%"),
-                                        );
-                                        refresh_tx_state(ctx, None);
-                                    }
-                                    Err(e) => {
-                                        let _ = ctx.action_err.try_set(Some(crate::api::fmt_wrap("Parity check failed: ", &(e), ". Run Step 1 discovery first.")));
-                                        app.toast("danger", crate::api::fmt_pre("Parity failed: ", &(e)));
-                                    }
-                                }
-                            }),
-                        );
-                    }),
-                    btn("btn sm primary", "Continue to Cut Over →", move || {
-                        ctx.step_picked.set(true);
-                        ctx.active_step.set(4);
-                    }),
-                ],
-            ), dyn_v(move || {
-                let st = ctx.status_val.get();
+    let secrets_card=el("card stack",vec![
+        div_s("card-title","Credentials"),
+        show_if(move || ctx.status_val.with(|s|s.get("vault_persistent").and_then(Value::as_bool)==Some(false)),||
+            div_s("banner warn","The Vault key is temporary. Set MONARR_VAULT_KEY_FILE on the server to keep access after a restart.")),
+        dyn_v(move || {
+            let st=ctx.status_val.get();
+            let prompts=credential_prompts(&st);
+            if prompts.is_empty(){return div_s("field-hint","No missing credentials reported.");}
+            let mut rows=vec![div_s("field-hint","Enter the missing values you have. Monarr encrypts them in the Vault and applies them to connected services immediately.")];
+            for slot in prompts {
+                let key=s_field(slot,&["vault_key"]).to_string();
+                let field=s_field(slot,&["field"]).replace('_'," ");
+                let label=crate::api::sbuf!(s_field(slot,&["app_name","app_kind"])," · ",field);
+                rows.push(secret_slot_row(app,label,key,field,s_field(slot,&["reason"]).into(),inputs,revealed));
+            }
+            rows.push(el1("flex",btn_dis_fn("btn primary","Save entered credentials",Box::new(move || disabled()
+                ||inputs.with(|m|m.values().all(|v|v.trim().is_empty()))),"",Box::new(move ||submit(false)))));
+            fieldset_dis("migration-fields stack",Box::new(disabled),rows)
+        }),
+        details_box("debug-raw","",text("Add another credential by key"),vec![
+            fieldset_dis("migration-fields stack mt-8",Box::new(disabled),vec![
+                div_s("field-hint","Only use a migration key you know. Saving replaces the matching Vault credential and applies it immediately."),
+                field_input("Vault key","clients.qbittorrent.password",custom_key),
+                field_input_ty("Credential value","password","New value",custom_val),
+                el1("flex",btn_dis_fn("btn","Save this credential",Box::new(move || disabled()
+                    || custom_key.with(|v|v.trim().is_empty()) || custom_val.with(|v|v.trim().is_empty())),"",Box::new(move ||submit(true))))
+            ])
+        ])
+    ]);
+    let parity_card = el("card stack",vec![
+        card_head("Check the import","Compare the library, search sources, transfers and access settings with the original apps.",vec![
+            btn_dis_fn("btn sm","Run checks", Box::new(move ||disabled()|| !ctx.status_val.with(has_import)),"",Box::new(move || {
+                if untrack(disabled)||!ctx.status_val.with_untracked(has_import){return;}
+                clear_reviews(ctx);
+                ctx.action_err.set(None);
+                ctx.busy.set(true);
+                spawn_req_res("POST","/api/v1/transition/parity".into(),Some(json!({})),Box::new(move |res| {
+                    if ctx.busy.try_set(false).is_some(){return;}
+                    if let Err(e)=res {
+                        ctx.action_err.set(Some(crate::api::fmt_pre("Couldn’t run the checks. ",&e)));
+                        app.toast("danger","Checks failed. Review the message at the top of Migration.");
+                    }
+                    refresh_tx_state(ctx,None);
+                }));
+            }))
+        ]),
+        dyn_v(move || {
+            let st = ctx.status_val.get();
+            if !has_import(&st){return el2("row wrap", text("Finish the import in step 2 before checking the results."),step_link(ctx,2,"Review import"));}
                 let Some(parity) = st.get("parity").filter(|p| p.get("dimensions").is_some()) else {
-                    return empty_state(
-                        "Parity not evaluated yet",
-                        "Run Shadow Sync or click Evaluate Parity above.",
-                    );
+                    return div_s("field-hint","Run checks to see which issues need attention before switching.");
                 };
                 let score = i_field(parity, &["overall_score"]).clamp(0, 100);
                 let (rtone, rlbl, fcls) = match s_field(parity, &["readiness"]) {
-                    "ready" => ("ok", "Ready for Cutover", "progress-fill ok"),
-                    "ready_with_warnings" => ("warn", "Ready with Warnings", "progress-fill warn"),
+                    "ready" => ("ok", "Checks passed", "progress-fill ok"),
+                    "ready_with_warnings" => ("warn", "Review warnings", "progress-fill warn"),
                     _ => ("danger", "Blocked", "progress-fill danger"),
                 };
                 let blockers = str_list(parity, "blockers");
@@ -2281,9 +2046,9 @@ fn step_secrets_parity(ctx: TxCtx, app: AppState) -> AnyView {
                             "warn" => ("warn", "Warn", "progress-fill warn"),
                             _ => ("danger", "Fail", "progress-fill danger"),
                         };
-                        crate::components::dom::el3("subbox stack", crate::components::dom::el2("row", strong_cls("fs-13", s_field(d, &["label"]).to_string()), status_badge(bcls, crate::api::sbuf!(blbl, " · ", ds, "%"))), crate::views::ops::progress_bar_aria(ds as f64, "progress-track", df, ds, 100, "Domain parity score"), div_t(
+                        el3("subbox stack", el2("row", strong_cls("fs-13", s_field(d, &["label"]).to_string()), status_badge(bcls, crate::api::sbuf!(blbl, " · ", ds, "%"))), crate::views::ops::progress_bar_aria(ds as f64, "progress-track", df, ds, 100, "Comparison score"), div_t(
                                     "field-hint sensitive-text",
-                                    crate::api::sbuf!("Monarr ", i_field(d, &["monarr_count"]), " / Upstream ", i_field(d, &["upstream_count"]), " · ", s_field(d, &["detail"])),
+                                    crate::api::sbuf!("Monarr ", i_field(d, &["monarr_count"]), " / Original ", i_field(d, &["upstream_count"]), " · ", s_field(d, &["detail"])),
                                 ))
                     })
                     .collect();
@@ -2291,85 +2056,56 @@ fn step_secrets_parity(ctx: TxCtx, app: AppState) -> AnyView {
                 el(
                     "stack",
                     vec![
-                        crate::components::dom::el2("subbox stack", crate::components::dom::el2("row", crate::components::dom::el3("flex wrap", div_t("fs-20 fw-700", crate::api::fmt_suf(&(score), "%")), status_badge(rtone, rlbl.to_string()), span_t(
+                        el2("subbox stack", el2("row", el3("flex wrap", div_t("fs-20 fw-700", crate::api::fmt_suf(&(score), "%")), status_badge(rtone, rlbl.to_string()), span_t(
                                                     "badge mono",
                                                     crate::api::sbuf!(pass_cnt, " Pass · ", warn_cnt, " Warn · ", fail_cnt, " Fail"),
                                                 )), span_t(
                                             "field-hint",
                                             short_iso_time(s_field(parity, &["evaluated_at"])),
-                                        )), crate::views::ops::progress_bar_aria(score as f64, "progress-track", fcls, score, 100, "Overall parity score")),
-                        bullet_banner("banner danger", "Cutover Blockers", blockers),
-                        bullet_banner("banner warn", "Parity Warnings", warnings),
-                        el("auto-grid", dim_cards),
-                        fallback_structured(st.get("capabilities").cloned().unwrap_or(Value::Null), "No instance evidence."),
-                        fallback_structured(parity.clone(), "No parity data."),
-                    ],
-                )
-            }));
-
-    crate::components::dom::el2("stack", secrets_card, parity_card)
+                                        )), crate::views::ops::progress_bar_aria(score as f64, "progress-track", fcls, score, 100, "Overall comparison score")),
+                        bullet_banner("banner danger", "Resolve before switching", blockers),
+                        bullet_banner("banner warn", "Review before switching", warnings),
+                        details_box("subbox","ptr fw-600",text("Compare each area"),vec![el("auto-grid mt-8",dim_cards)]),
+                    details_box("debug-raw","",text("App checks and comparison data"),vec![
+                        structured(st.get("capabilities").cloned().unwrap_or(Value::Null),"No app checks.",true),
+                        structured(parity.clone(),"No comparison data.",true)
+                    ]),
+                    el1("flex",step_link(ctx,4,"Preview switch or restore")),
+                ])
+        })]);
+    el2("stack", secrets_card, parity_card)
 }
 
-fn render_cutover_summary(mut res: Value) -> AnyView {
-    if let Some(result) = res.as_object_mut() {
-        result.remove("stop_commands");
+fn render_cutover_summary(mut res: Value, ready: bool) -> AnyView {
+    if let Some(object) = res.as_object_mut() {
+        object.remove("stop_commands");
     }
     if res.is_null() {
-        return crate::components::dom::div_s(
-            "field-hint",
-            "Preview the affected modules and check who can still write.",
-        );
+        return empty();
     }
-    let dry_run = b_field(&res, &["dry_run"]);
-    let snap_id = s_field(&res, &["snapshot_id"]);
-    let domains = str_list(&res, "domains");
-    let modules = str_list(&res, "enabled_modules");
-
-    let warnings = str_list(&res, "warnings");
-    let blockers = res
+    let dry = b_field(&res, &["dry_run"]);
+    let mut blockers = res
         .pointer("/writer_fence/verdict")
         .map(|v| str_list(v, "blockers"))
         .unwrap_or_default();
+    if dry && !ready && blockers.is_empty() {
+        blockers.push("Monarr couldn’t verify every selected service. Review the selection, run checks in step 3 and preview again.".to_string());
+    }
+    let warnings = str_list(&res, "warnings");
+    let domains = str_list(&res, "domains")
+        .iter()
+        .map(|k| domain_label(k).to_string())
+        .collect();
+    let modules = str_list(&res, "enabled_modules");
     let transfer_mig = res.get("transfer_migration").filter(|v| !v.is_null());
-
-    let banner = crate::components::dom::el2(
-        if dry_run { "banner info" } else { "banner ok" },
-        crate::components::dom::el2(
-            "flex wrap",
-            status_badge(
-                if dry_run { "info" } else { "ok" },
-                if dry_run {
-                    "Dry-Run Preview".to_string()
-                } else {
-                    "Live Cutover Applied".to_string()
-                },
-            ),
-            strong_t(if dry_run {
-                "Preview only. Live settings are unchanged.".to_string()
-            } else {
-                "Settings applied. Verify ownership before changing any other service.".to_string()
-            }),
-        ),
-        if snap_id.is_empty() {
-            empty()
-        } else {
-            span_t(
-                "badge mono sensitive-text",
-                crate::api::fmt_pre("Snapshot ", &(short_id(snap_id))),
-            )
-        },
-    );
-
-    let stats = vec![
-        (
-            "Mode",
-            if dry_run { "Dry-Run Preview" } else { "Live" }.to_string(),
-            "kv-val",
-        ),
-        ("Domains", domains.len().to_string(), "kv-val mono"),
-        ("Modules Enabled", modules.len().to_string(), "kv-val mono"),
-    ];
-
+    let banner = if dry {
+        div_s("banner info", "Preview only. Your services are unchanged.")
+    } else {
+        div_s(
+            "banner ok",
+            "Switch applied. Verify which app controls each service before making other changes.",
+        )
+    };
     let mig_row = match transfer_mig {
         Some(tm) => {
             let err = s_field(tm, &["error"]);
@@ -2378,7 +2114,7 @@ fn render_cutover_summary(mut res: Value) -> AnyView {
                 checklist_row(
                     "warn",
                     "Transfer Migration".to_string(),
-                    "Non-whitelist transfer migration warning".to_string(),
+                    "Some transfers could not be moved".to_string(),
                     err.to_string(),
                 )
             } else if !skipped.is_empty() {
@@ -2397,7 +2133,7 @@ fn render_cutover_summary(mut res: Value) -> AnyView {
                     } else {
                         "Complete".to_string()
                     },
-                    "Non-whitelist transfers evaluated".to_string(),
+                    "Transfers checked".to_string(),
                     crate::api::sbuf!(
                         "Migrated: ",
                         i_field(tm, &["migrated", "migrated_count"]),
@@ -2419,480 +2155,494 @@ fn render_cutover_summary(mut res: Value) -> AnyView {
         "stack",
         vec![
             banner,
-            bullet_banner("banner danger", "Ownership checks failed", blockers),
-            kv_grid(stats),
-            pill_strip("Cutover Domains", domains, "badge accent"),
-            pill_strip("Enabled Modules", modules, "badge ok"),
-            bullet_banner("banner warn", "Cutover Notes & Warnings", warnings),
+            bullet_banner("banner danger", "Resolve before switching", blockers),
+            bullet_banner("banner warn", "Review these changes", warnings),
+            pill_strip(
+                if dry {
+                    "Planned services"
+                } else {
+                    "Live services"
+                },
+                domains,
+                "badge",
+            ),
+            pill_strip(
+                if dry {
+                    "Modules to enable"
+                } else {
+                    "Enabled modules"
+                },
+                modules,
+                "badge",
+            ),
             mig_row,
-            fallback_structured(res, "No cutover output yet."),
+            if dry || s_field(&res, &["snapshot_id"]).is_empty() {
+                empty()
+            } else {
+                div_t(
+                    "field-hint",
+                    format!(
+                        "Saved a restore point before the switch ({})",
+                        short_id(s_field(&res, &["snapshot_id"]))
+                    ),
+                )
+            },
+            fallback_structured(res, "No switch details."),
         ],
     )
+}
+
+fn snapshot_label(raw: &str) -> &str {
+    match raw {
+        "pre-shadow" => "Before import",
+        "pre-cutover" => "Before switch",
+        "" => "Restore point",
+        other => other,
+    }
+}
+
+fn snapshot_options(st: &Value) -> Vec<(String, String)> {
+    arr_field(st, &["snapshots"])
+        .iter()
+        .filter_map(|s| {
+            let id = s_field(s, &["id"]);
+            if id.is_empty() {
+                return None;
+            }
+            Some((
+                id.to_string(),
+                crate::api::sbuf!(
+                    snapshot_label(s_field(s, &["label"])),
+                    " · ",
+                    short_iso_time(s_field(s, &["created_at"])),
+                    " (",
+                    short_id(id),
+                    ")"
+                ),
+            ))
+        })
+        .collect()
 }
 
 fn render_rollback_summary(res: Value, app: AppState) -> AnyView {
     if res.is_null() {
-        return crate::components::dom::div_s(
-            "field-hint",
-            "Rollback dry-run or execution summary will appear here.",
-        );
+        return empty();
     }
-    let dry_run = b_field(&res, &["dry_run"]);
-    let snap_id = s_field(&res, &["snapshot_id"]);
-    let snap_lbl = s_field(&res, &["snapshot_label"]);
+    let dry = b_field(&res, &["dry_run"]);
     let restored = str_list(&res, "restored_modules");
-    let restarts = arr_field(&res, &["restart_commands"]).to_vec();
-    let note = s_field(&res, &["note"]).to_string();
-
-    let snap_display = if snap_lbl.is_empty() {
-        short_id(snap_id)
-    } else if snap_id.is_empty() {
-        snap_lbl.to_string()
-    } else {
-        crate::api::sbuf!(snap_lbl, " (", short_id(snap_id), ")")
-    };
-
-    let banner = crate::components::dom::el2(
-        if dry_run { "banner info" } else { "banner ok" },
-        crate::components::dom::el2(
-            "flex wrap",
-            status_badge(
-                if dry_run { "info" } else { "ok" },
-                if dry_run {
-                    "Dry-Run Preview".to_string()
-                } else {
-                    "Rolled Back".to_string()
-                },
-            ),
-            strong_t(if dry_run {
-                "Dry-Run Rollback Ready — no live config or DB restored yet".to_string()
-            } else {
-                "Rolled Back to Safe Shadow Snapshot".to_string()
-            }),
-        ),
-        if snap_display.is_empty() {
-            empty()
+    let restarts = arr_field(&res, &["restart_commands"]);
+    let mut rows = vec![
+        if dry {
+            div_s(
+                "banner info",
+                "Preview only. No settings have been restored.",
+            )
         } else {
-            span_t("badge mono sensitive-text", snap_display.clone())
+            div_s(
+                "banner ok",
+                "Monarr restored its saved settings. Check your other apps and any running jobs.",
+            )
         },
-    );
-
-    let stats = vec![
-        (
-            "Mode",
-            if dry_run {
-                "Dry-Run Preview"
-            } else {
-                "Restored"
-            }
-            .to_string(),
-            "kv-val",
+        div_t(
+            "field-hint",
+            crate::api::sbuf!(
+                snapshot_label(s_field(&res, &["snapshot_label"])),
+                " · ",
+                short_id(s_field(&res, &["snapshot_id"]))
+            ),
         ),
-        (
-            "Snapshot",
-            if snap_display.is_empty() {
-                "—".to_string()
+        pill_strip(
+            if dry {
+                "Modules to restore"
             } else {
-                snap_display
+                "Restored modules"
             },
-            "kv-val mono sensitive-text",
-        ),
-        (
-            "Restored Modules",
-            restored.len().to_string(),
-            "kv-val mono",
-        ),
-        (
-            "Services to Restart",
-            restarts.len().to_string(),
-            "kv-val mono",
+            restored,
+            "badge",
         ),
     ];
+    if !restarts.is_empty() {
+        rows.push(details_box("subbox","ptr fw-600",text("Review possible restarts for other apps"),vec![
+            div_s("field-hint","Monarr does not run these commands. Check which app controls each service before restarting anything."),
+            cmd_runbook_checklist(restarts,"start_command","Copy restart commands","Restart commands copied","No restart commands.",app)
+        ]));
+    }
+    rows.push(fallback_structured(res, "No restore details."));
+    el("stack", rows)
+}
 
-    el(
-        "stack",
-        vec![
-            banner,
-            kv_grid(stats),
-            if note.is_empty() {
-                empty()
-            } else {
-                div_t("subbox field-hint sensitive-text", note)
-            },
-            pill_strip("Restored Modules", restored, "badge info"),
-            cmd_runbook_checklist(
-                &restarts,
-                "start_command",
-                "Copy Restart Commands",
-                "Copied restart commands",
-                "No legacy restart commands generated.",
-                app,
-            ),
-            fallback_structured(res, "No rollback output yet."),
-        ],
-    )
+fn switch_controls(ctx: TxCtx, app: AppState) -> AnyView {
+    let ack = sig_bool(false);
+    let reviewed = RwSignal::new(Vec::<String>::new());
+    let chosen = move || {
+        ctx.selected_domains
+            .with(|set| set.iter().cloned().collect::<Vec<_>>())
+    };
+    let ready = move || {
+        let selection = chosen();
+        ctx.status_val.with(has_import)
+            && reviewed.with(|scope| {
+                ctx.cutover_out.with(|out| {
+                    crate::views::ops::transition_cutover_preview_ok(out, &selection, scope)
+                })
+            })
+    };
+    Effect::new(move |_| {
+        let current = chosen();
+        if reviewed.with_untracked(|scope| *scope != current) {
+            ack.set(false);
+            if ctx.cutover_out.with_untracked(|v| b_field(v, &["dry_run"])) {
+                ctx.cutover_out.set(Value::Null);
+            }
+        }
+    });
+    let submit = move |preview: bool| {
+        if ctx.busy.get_untracked()
+            || !ctx.status_val.with_untracked(has_import)
+            || (!preview
+                && (!untrack(ready)
+                    || !ack.get_untracked()
+                    || untrack(|| changes_locked(ctx, app))))
+        {
+            return;
+        }
+        let services = untrack(chosen);
+        if services.is_empty() {
+            return;
+        }
+        let st = ctx.status_val.get_untracked();
+        let compat = services.iter().any(|s| s == "compat_shims");
+        let mut payload = json!({"domains":services.clone(),"dry_run":preview,"enable_compat_shims":compat,
+            "reviewed_session_id":s_field(&st,&["session_id"])});
+        if !preview {
+            payload["generation"] = ctx.cutover_out.with_untracked(|o| {
+                o.pointer("/writer_fence/next_generation")
+                    .cloned()
+                    .unwrap_or(Value::Null)
+            });
+            payload["reviewed_plan_digest"] = ctx.cutover_out.with_untracked(|o| {
+                o.pointer("/writer_fence/plan_digest")
+                    .cloned()
+                    .unwrap_or(Value::Null)
+            });
+        }
+        ack.set(false);
+        clear_reviews(ctx);
+        reviewed.set(Vec::new());
+        ctx.busy.set(true);
+        ctx.action_err.set(None);
+        spawn_req_res(
+            "POST",
+            "/api/v1/transition/cutover".into(),
+            Some(payload),
+            Box::new(move |result| {
+                if ctx.busy.try_set(false).is_some() {
+                    return;
+                }
+                match result {
+                    Ok(out) if preview => {
+                        if services != untrack(chosen)
+                            || !ctx.status_val.with_untracked(|s| current_revision(&st, s))
+                        {
+                            app.toast(
+                                "warn",
+                                "The migration changed. Preview the current selection again.",
+                            );
+                            return;
+                        }
+                        reviewed.set(services);
+                        ctx.cutover_out.set(out);
+                    }
+                    Ok(out) => {
+                        ctx.cutover_out.set(out);
+                        app.toast("ok", "Monarr applied the switch.");
+                        refresh_tx_state(ctx, Some(app));
+                    }
+                    Err(e) => {
+                        ctx.action_err
+                            .set(Some(crate::api::fmt_pre("Switch failed. ", &e)));
+                        app.toast(
+                            "danger",
+                            "Couldn’t switch services. Review the message at the top of Migration.",
+                        );
+                        if !preview {
+                            refresh_tx_state(ctx, None);
+                        }
+                    }
+                }
+            }),
+        );
+    };
+    el("card stack",vec![
+        div_s("card-title","Choose which services Monarr controls"),
+        div_s("field-hint","Each choice covers the entire service, including every folder and category. Services already live must stay selected."),
+        dyn_v(move ||{
+            let st=ctx.status_val.get();
+            let choices=available_domains(&st);
+            if !has_import(&st) {return el2("subbox row wrap",text("Import the current scan before switching."),step_link(ctx,2,"Review import"));}
+            if choices.is_empty(){return el2("subbox row wrap",text("No supported services to switch. Apps such as Plex and download clients must stay running."),step_link(ctx,1,"Review apps"));}
+            let active=active_domains(&st);
+            let mut parts=vec![];
+            let external:BTreeSet<_>=arr_field(&st,&["capabilities"]).iter().filter(|c|s_field(c,&["disposition"])=="adapter")
+                .map(|c|s_field(c,&["kind"]).to_string()).filter(|v|!v.is_empty()).collect();
+            if !external.is_empty(){
+                parts.push(pill_strip("Keep running separately",external.into_iter().collect(),"badge"));
+            }
+            if st.pointer("/parity/readiness").and_then(Value::as_str)==Some("blocked") {
+                parts.push(el2("banner warn",text("Step 3 found issues. Preview the selected services to see what needs attention."),step_link(ctx,3,"Review checks")));
+            }
+            let compat=choices.contains("compat_shims");
+            if choices.len()>2 {
+                parts.push(el2("flex wrap",btn("btn xs","Select all",move ||ctx.selected_domains.set(ctx.status_val.with_untracked(available_domains))),
+                    btn("btn xs",if active.is_empty(){"Clear selection"}else{"Keep only live services"},move ||ctx.selected_domains.set(ctx.status_val.with_untracked(active_domains)))));
+            }
+            let rows=choices.into_iter().map(|key|{let fixed=active.contains(&key);domain_checkbox(key,fixed,ctx.selected_domains)}).collect();
+            parts.push(el("domain-grid",rows));
+            if compat{
+                parts.push(div_s("field-hint","API compatibility lets other apps keep using the Sonarr or Radarr interface through Monarr."));
+            }
+            fieldset_dis("migration-fields stack",Box::new(move ||ctx.busy.get()),parts)
+        }),
+        show_if(move ||ctx.status_val.with(|st|has_import(st)&&!available_domains(st).is_empty()),move ||el("stack",vec![
+            el1("flex",btn_dis_fn("btn primary","Preview switch",Box::new(move || ctx.busy.get() || ctx.selected_domains.with(BTreeSet::is_empty)),"",Box::new(move ||submit(true)))),
+            dyn_v(move ||render_cutover_summary(ctx.cutover_out.get(),ready())),
+            show_if(move ||ready() && !changes_locked(ctx,app),move ||el("subbox stack",vec![
+                strong_s("Switch control to Monarr?"),
+                div_s("field-hint","Monarr will save a new restore point just before switching. Keep external download clients and media servers running."),
+                checkbox_row("check-row","I reviewed the affected services and understand this changes live settings.",ack),
+                el2("flex wrap",btn("btn","Discard preview",move ||{ack.set(false);ctx.cutover_out.set(Value::Null);}),
+                btn_dis_fn("btn primary","Switch live services",Box::new(move ||!ack.get()||ctx.busy.get()),"",Box::new(move ||submit(false))))
+            ]))
+        ]))
+    ])
+}
+
+fn restore_controls(ctx: TxCtx, app: AppState) -> AnyView {
+    // Pin a concrete ID even when the user accepts the first option. A new
+    // backup between preview and restore must not retarget the restore.
+    let selected = sig_str("");
+    let reviewed = sig_str("");
+    let ack = sig_bool(false);
+    Effect::new(move |_| {
+        let options = ctx.status_val.with(snapshot_options);
+        let id = selected.get_untracked();
+        if !options.iter().any(|(key, _)| key == &id) {
+            selected.set(
+                options
+                    .first()
+                    .map(|(key, _)| key.to_string())
+                    .unwrap_or_default(),
+            );
+        }
+    });
+    Effect::new(move |_| {
+        if selected.get() != reviewed.get_untracked() {
+            ack.set(false);
+            if ctx
+                .rollback_out
+                .with_untracked(|v| b_field(v, &["dry_run"]))
+            {
+                ctx.rollback_out.set(Value::Null);
+            }
+        }
+    });
+    let ready = move || {
+        crate::views::ops::transition_rollback_preview_ok(
+            &ctx.rollback_out.get(),
+            &selected.get(),
+            &reviewed.get(),
+        )
+    };
+    let submit = move |preview: bool| {
+        if ctx.busy.get_untracked()
+            || (!preview
+                && (!untrack(ready)
+                    || !ack.get_untracked()
+                    || untrack(|| changes_locked(ctx, app))))
+        {
+            return;
+        }
+        let id = selected.get_untracked();
+        let before = ctx.status_val.get_untracked();
+        if !snapshot_options(&before).iter().any(|(k, _)| k == &id) {
+            return;
+        }
+        ack.set(false);
+        clear_reviews(ctx);
+        reviewed.set(String::new());
+        ctx.action_err.set(None);
+        ctx.busy.set(true);
+        spawn_req_res(
+            "POST",
+            "/api/v1/transition/rollback".into(),
+            Some(json!({"dry_run":preview,"snapshot_id":id.clone()})),
+            Box::new(move |result| {
+                if ctx.busy.try_set(false).is_some() {
+                    return;
+                }
+                match result {
+                    Ok(out) if preview => {
+                        if selected.get_untracked() != id
+                            || !ctx
+                                .status_val
+                                .with_untracked(|s| current_revision(&before, s))
+                            || !crate::views::ops::transition_rollback_preview_ok(&out, &id, &id)
+                        {
+                            app.toast(
+                                "warn",
+                                "The restore point changed. Select and preview it again.",
+                            );
+                            return;
+                        }
+                        reviewed.set(id);
+                        ctx.rollback_out.set(out);
+                    }
+                    Ok(out) => {
+                        ctx.rollback_out.set(out);
+                        app.toast("ok", "Monarr settings restored.");
+                        refresh_tx_state(ctx, Some(app));
+                    }
+                    Err(e) => {
+                        ctx.action_err.set(Some(crate::api::fmt_pre(
+                            "Couldn’t restore this snapshot. ",
+                            &e,
+                        )));
+                        app.toast(
+                            "danger",
+                            "Restore failed. Check the message at the top of Migration.",
+                        );
+                        if !preview {
+                            refresh_tx_state(ctx, None);
+                        }
+                    }
+                }
+            }),
+        );
+    };
+    el("card stack",vec![
+        div_s("card-title","Restore an earlier setup"),
+        div_s("field-hint","Restore saved Monarr settings and affected database entries. This won’t restore old Vault credentials or restart other apps."),
+        fieldset_dis("migration-fields stack",Box::new(move || ctx.busy.get()),vec![
+            labelled_control("Restore point",select_ex("tx-rollback-snap","","Restore point",Box::new(move ||selected.get()),
+                Box::new(move |s|selected.set(s)),Box::new(move ||ctx.status_val.with(snapshot_options)))),
+            el1("flex",btn_dis_fn("btn","Preview restore",Box::new(move ||selected.with(String::is_empty)||ctx.busy.get()),"",Box::new(move ||submit(true))))
+        ]),
+        dyn_v(move ||render_rollback_summary(ctx.rollback_out.get(),app)),
+        show_if(move ||ready()&&!changes_locked(ctx,app),move ||el("subbox stack",vec![
+            strong_s("Restore this snapshot?"),
+            div_s("field-hint","Changes since the selected restore point may be lost. Check running transfers and other services separately."),
+            checkbox_row("check-row","I reviewed which settings will be replaced.",ack),
+            el2("flex wrap",btn("btn","Discard preview",move ||{ack.set(false);ctx.rollback_out.set(Value::Null);}),
+                btn_dis_fn("btn danger","Restore this snapshot",Box::new(move ||!ack.get()||ctx.busy.get()),"",Box::new(move ||submit(false))))
+        ]))
+    ])
 }
 
 fn step_cutover_rollback(ctx: TxCtx, app: AppState) -> AnyView {
-    let enable_compat_shims = crate::components::dom::sig_bool(true);
-    let cutover_gate = crate::components::dom::sig_bool(false);
-    let cutover_ack = crate::components::dom::sig_bool(false);
-    let previewed_domains = RwSignal::new(Vec::<String>::new());
-    let selected_snapshot = crate::components::dom::sig_str("");
-    let previewed_snap = crate::components::dom::sig_str("");
-    let rollback_gate = crate::components::dom::sig_bool(false);
-    let rollback_ack = crate::components::dom::sig_bool(false);
-
-    Effect::new(move |_| {
-        let cur: Vec<String> = ctx.selected_domains.get().into_iter().collect();
-        if cur != previewed_domains.get_untracked() {
-            cutover_ack.set(false);
-            cutover_gate.set(false);
-        }
-    });
-    Effect::new(move |_| {
-        let sid = selected_snapshot.get();
-        let key = if sid.trim().is_empty() {
-            "__latest__".to_string()
-        } else {
-            sid.trim().to_string()
-        };
-        if key != previewed_snap.get_untracked() {
-            rollback_ack.set(false);
-            rollback_gate.set(false);
-        }
-    });
-
-    let cutover_preview_ready = move || {
-        let cur: Vec<String> = ctx.selected_domains.get().into_iter().collect();
-        crate::views::ops::transition_cutover_preview_ok(
-            &ctx.cutover_out.get(),
-            &cur,
-            &previewed_domains.get(),
-        )
-    };
-    let rollback_preview_ready = move || {
-        let sid = selected_snapshot.get();
-        let key = if sid.trim().is_empty() {
-            "__latest__"
-        } else {
-            sid.trim()
-        };
-        crate::views::ops::transition_rollback_preview_ok(
-            &ctx.rollback_out.get(),
-            key,
-            &previewed_snap.get(),
-        )
-    };
-
-    let run_cutover = move |dry_run: bool| {
+    let restore = sig_bool(ctx.status_val.with_untracked(|s| {
+        matches!(s_field(s, &["phase"]), "rolled_back" | "cut_over") || !has_import(s)
+    }));
+    let change_mode = move || {
         if ctx.busy.get_untracked() {
             return;
         }
-        let doms: Vec<String> = ctx.selected_domains.get_untracked().into_iter().collect();
-        if doms.is_empty() {
-            ctx.action_err
-                .set(Some("Select at least one domain.".into()));
-            return;
-        }
-        if !dry_run
-            && !crate::views::ops::transition_cutover_preview_ok(
-                &ctx.cutover_out.get_untracked(),
-                &doms,
-                &previewed_domains.get_untracked(),
-            )
-        {
-            ctx.action_err.set(Some(
-                "Run Dry-Run Cutover for the currently selected domains before executing live cutover.".into(),
-            ));
-            return;
-        }
-        ctx.action_err.set(None);
-        ctx.busy.set(true);
-        let doms_saved = doms.clone();
-        let payload = json!({
-            "domains": doms,
-            "enable_compat_shims": enable_compat_shims.get_untracked(),
-            "dry_run": dry_run,
-        });
-        spawn_req_res(
-            "POST",
-            "/api/v1/transition/cutover".to_string(),
-            Some(payload),
-            Box::new(move |res| {
-                let _ = ctx.busy.try_set(false);
-                match res {
-                    Ok(v) => {
-                        let _ = ctx.cutover_out.try_set(v.clone());
-                        let _ = cutover_gate.try_set(false);
-                        let _ = cutover_ack.try_set(false);
-                        if dry_run {
-                            let _ = previewed_domains.try_set(doms_saved);
-                            app.toast("info", "Cutover dry-run preview ready");
-                        } else {
-                            let _ = previewed_domains.try_set(Vec::new());
-                            app.toast(
-                                "ok",
-                                crate::api::fmt_wrap(
-                                    "Live cutover applied (",
-                                    &(arr_field(&v, &["enabled_modules"]).len()),
-                                    " module(s))",
-                                ),
-                            );
-                            refresh_tx_state(ctx, Some(app));
-                        }
-                    }
-                    Err(e) => {
-                        let _ = ctx.action_err.try_set(Some(crate::api::fmt_wrap("Cutover failed: ", &(e), ". Ensure Step 2 Shadow Sync succeeded and Step 3 parity blockers are resolved.")));
-                        app.toast("danger", crate::api::fmt_pre("Cutover failed: ", &(e)));
-                    }
-                }
-            }),
-        );
+        clear_reviews(ctx);
+        restore.update(|v| *v = !*v);
     };
-
-    let run_rollback = move |dry_run: bool| {
-        if ctx.busy.get_untracked() {
-            return;
-        }
-        let sid = selected_snapshot.get_untracked();
-        let snap_key = if sid.trim().is_empty() {
-            "__latest__".to_string()
-        } else {
-            sid.trim().to_string()
-        };
-        if !dry_run
-            && !crate::views::ops::transition_rollback_preview_ok(
-                &ctx.rollback_out.get_untracked(),
-                &snap_key,
-                &previewed_snap.get_untracked(),
-            )
-        {
-            ctx.action_err.set(Some(
-                "Run Dry-Run Rollback for the selected snapshot before executing rollback.".into(),
-            ));
-            return;
-        }
-        ctx.action_err.set(None);
-        ctx.busy.set(true);
-        let mut payload = json!({ "dry_run": dry_run });
-        if !sid.trim().is_empty() {
-            payload["snapshot_id"] = json!(sid.trim());
-        }
-        spawn_req_res(
-            "POST",
-            "/api/v1/transition/rollback".to_string(),
-            Some(payload),
-            Box::new(move |res| {
-                let _ = ctx.busy.try_set(false);
-                match res {
-                    Ok(v) => {
-                        let _ = ctx.rollback_out.try_set(v.clone());
-                        let _ = rollback_gate.try_set(false);
-                        let _ = rollback_ack.try_set(false);
-                        if dry_run {
-                            let _ = previewed_snap.try_set(snap_key);
-                            app.toast("info", "Rollback dry-run preview ready");
-                        } else {
-                            let _ = previewed_snap.try_set(String::new());
-                            app.toast("ok", "Rolled back to safe shadow snapshot");
-                            refresh_tx_state(ctx, Some(app));
-                        }
-                    }
-                    Err(e) => {
-                        let _ = ctx.action_err.try_set(Some(crate::api::fmt_wrap(
-                            "Rollback failed: ",
-                            &(e),
-                            ". Verify a snapshot exists and runtime mutations are unlocked.",
-                        )));
-                        app.toast("danger", crate::api::fmt_pre("Rollback failed: ", &(e)));
-                    }
-                }
-            }),
-        );
-    };
-
-    let cutover_card = el(
-        "card",
-        vec![
-            card_head(
-                "4A. Progressive Per-Domain Cutover",
-                "Applies to entire domains. Include all active domains. A folder or category cannot limit this change.",
-                vec![
-                    btn_busy("btn sm", "Dry-Run Cutover", ctx.busy, move || {
-                        run_cutover(true)
-                    }),
-                    btn_dyn(
-                        || "btn sm primary",
-                        move || ctx.busy.get() || !cutover_preview_ready(),
-                        move || {
-                            if ctx.busy.get() {
-                                "Working...".to_string()
-                            } else {
-                                "Apply Live Cutover...".to_string()
-                            }
-                        },
-                        move || {
-                            if !cutover_preview_ready() {
-                                app.toast("warn", "Run Dry-Run Cutover for the selected domains first.");
-                                return;
-                            }
-                            cutover_ack.set(false);
-                            cutover_gate.update(|v| *v = !*v);
-                        },
+    el(
+        "stack",
+        vec![dyn_v(move || {
+            if ctx
+                .status_val
+                .with_untracked(|s| snapshot_options(s).is_empty())
+            {
+                return el2(
+                    "row wrap",
+                    text("A restore point is created when you import."),
+                    step_link(ctx, 2, "Review import"),
+                );
+            }
+            if restore.get() {
+                el2(
+                    "stack",
+                    el1(
+                        "flex",
+                        btn_dis_fn(
+                            "btn",
+                            "Switch services instead",
+                            Box::new(move || ctx.busy.get()),
+                            "",
+                            Box::new(change_mode),
+                        ),
                     ),
-                ],
-            ),
-            dyn_v(move || {
-                let st = ctx.status_val.get();
-                let readiness = st
-                    .get("parity")
-                    .map(|p| s_field(p, &["readiness"]))
-                    .unwrap_or("");
-                if readiness == "blocked" {
-                    crate::components::dom::el2("banner warn", crate::components::dom::span_s("", "Step 3 parity check currently has blockers — Dry-Run Cutover works, but live cutover will block until resolved."), btn("btn xs", "Review Step 3", move || {
-                                ctx.step_picked.set(true);
-                                ctx.active_step.set(3);
-                            }))
-                } else {
-                    empty()
-                }
-            }),
-            el_cls_dyn(
-                move || {
-                    if ctx.live_cfg.get().get("web").is_some() {
-                        "subbox mono"
-                    } else {
-                        "hidden"
-                    }
-                },
-                vec![dyn_v(move || {
-                    let web = ctx.live_cfg.get().get("web").cloned().unwrap_or(Value::Null);
-                    span_t(
-                        "",
-                        crate::api::sbuf!("Live Compat Shims — /sonarr: ", if b_field(&web, &["enable_sonarr_compat"]) {
-                                "Active"
-                            } else {
-                                "Off"
-                            }, " · /radarr: ", if b_field(&web, &["enable_radarr_compat"]) {
-                                "Active"
-                            } else {
-                                "Off"
-                            }),
-                    )
-                })],
-            ),
-            crate::components::dom::el2("row", crate::components::dom::el2("flex wrap", crate::components::dom::span_s("field-label", "Cutover Domains"), dyn_v(move || {
-                                span_t(
-                                    "badge mono",
-                                    crate::api::sbuf!(ctx.selected_domains.get().len(), " / ", available_domains(&ctx.status_val.get()).len(), " selected"),
-                                )
-                            })), crate::components::dom::el3("flex wrap", btn("btn xs", "Select Discovered", move || {
-                                ctx.selected_domains
-                                    .set(infer_domains_from_status(&ctx.status_val.get_untracked()))
-                            }), btn("btn xs", "Select All", move || {
-                                ctx.selected_domains.set(
-                                    available_domains(&ctx.status_val.get_untracked())
-                                        .into_iter()
-                                        .collect(),
-                                )
-                            }), btn("btn xs ghost", "Clear", move || {
-                                ctx.selected_domains.set(BTreeSet::new())
-                            }))),
-            dyn_v(move || {
-                let boxes = available_domains(&ctx.status_val.get())
-                    .into_iter()
-                    .map(|key| domain_checkbox(key, ctx.selected_domains))
-                    .collect();
-                el("domain-grid", boxes)
-            }),
-            checkbox_row(
-                "check-row",
-                "Enable /sonarr & /radarr compatibility shims",
-                enable_compat_shims,
-            ),
-            el_cls_dyn(
-                move || if cutover_gate.get() { "banner warn" } else { "hidden" },
-                vec![crate::components::dom::el3("stack w-full", crate::components::dom::strong_s("Confirm Live Cutover Execution"), checkbox_row(
-                            "check-row",
-                            "I verified the preview, rollback snapshot and which services must remain active.",
-                            cutover_ack,
-                        ), crate::components::dom::el2("flex wrap", btn_dyn(
-                                    || "btn sm primary",
-                                    move || !cutover_ack.get() || !cutover_preview_ready() || ctx.busy.get(),
-                                    || "Execute Live Cutover".to_string(),
-                                    move || run_cutover(false),
-                                ), btn("btn sm", "Cancel", move || cutover_gate.set(false))))],
-            ),
-            dyn_v(move || render_cutover_summary(ctx.cutover_out.get())),
-        ],
-    );
+                    restore_controls(ctx, app),
+                )
+            } else {
+                el2(
+                    "stack",
+                    switch_controls(ctx, app),
+                    el1(
+                        "flex",
+                        btn_dis_fn(
+                            "btn",
+                            "Restore from a snapshot",
+                            Box::new(move || ctx.busy.get()),
+                            "",
+                            Box::new(change_mode),
+                        ),
+                    ),
+                )
+            }
+        })],
+    )
+}
 
-    let rollback_card = crate::components::dom::el4("card", card_head(
-                "4B. One-Click Rollback",
-                "Restore pre-shadow or pre-cutover snapshot & restart legacy services",
-                vec![],
-            ), dyn_v(move || {
-                let snaps = arr_field(&ctx.status_val.get(), &["snapshots"]).to_vec();
-                if snaps.is_empty() {
-                    return empty_state(
-                        "No rollback snapshots yet",
-                        "Captured automatically on live Shadow Sync or Cutover.",
-                    );
-                }
-                let mut opts = vec![(String::new(), "Latest Snapshot".to_string())];
-                for s in snaps {
-                    let sid = s_field(&s, &["id"]).to_string();
-                    let lbl = crate::api::sbuf!(s_field(&s, &["label"]), " · ", short_iso_time(s_field(&s, &["created_at"])), " (", short_id(&sid), ")");
-                    opts.push((sid, lbl));
-                }
-                crate::components::dom::el3("flex wrap", select_ex(
-                            "tx-rollback-snap",
-                            "f-220",
-                            "Rollback snapshot",
-                            Box::new(move || selected_snapshot.get()),
-                            Box::new(move |v| selected_snapshot.set(v)),
-                            Box::new(move || opts.clone()),
-                        ), btn_busy("btn sm", "Dry-Run Rollback", ctx.busy, move || {
-                            run_rollback(true)
-                        }), btn_dyn(
-                            || "btn sm danger",
-                            move || ctx.busy.get() || !rollback_preview_ready(),
-                            move || {
-                                if ctx.busy.get() {
-                                    "Working...".to_string()
-                                } else {
-                                    "Execute Rollback...".to_string()
-                                }
-                            },
-                            move || {
-                                if !rollback_preview_ready() {
-                                    app.toast("warn", "Run Dry-Run Rollback for the selected snapshot first.");
-                                    return;
-                                }
-                                rollback_ack.set(false);
-                                rollback_gate.update(|v| *v = !*v);
-                            },
-                        ))
-            }), el_cls_dyn(
-                move || {
-                    if rollback_gate.get() {
-                        "banner danger"
-                    } else {
-                        "hidden"
-                    }
-                },
-                vec![crate::components::dom::el3("stack w-full", crate::components::dom::strong_s("Confirm Transition Rollback"), checkbox_row(
-                            "check-row",
-                            "I confirm rolling back active automation & compat shims to safe shadow defaults.",
-                            rollback_ack,
-                        ), crate::components::dom::el2("flex wrap", btn_dyn(
-                                    || "btn sm danger",
-                                    move || !rollback_ack.get() || !rollback_preview_ready() || ctx.busy.get(),
-                                    || "Confirm Rollback".to_string(),
-                                    move || run_rollback(false),
-                                ), btn("btn sm", "Cancel", move || rollback_gate.set(false))))],
-            ), dyn_v(move || render_rollback_summary(ctx.rollback_out.get(), app)));
-
-    crate::components::dom::el2("stack", cutover_card, rollback_card)
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn a_recheck_replaces_stale_credential_requests_and_ignores_duplicate_prompts() {
+        let mut st = json!({"discovery":{"unresolved_secrets":[{"vault_key":"first"},{"vault_key":"first"}]}});
+        assert_eq!(credential_prompts(&st).len(), 1);
+        st["parity"] = json!({"unresolved_secrets":[]});
+        assert!(credential_prompts(&st).is_empty());
+    }
+    #[test]
+    fn a_preview_cannot_authorize_an_import_for_another_scan_or_an_active_handoff() {
+        let mut st = json!({"session_id":"first","phase":"discovered"});
+        let preview = json!({"session_id":"first","dry_run":true,"shadow_config_patch":{},"plan_digest":"header"});
+        assert!(shadow_ready(&st, &preview));
+        st["phase"] = json!("cut_over");
+        assert!(!shadow_ready(&st, &preview));
+        assert!(!shadow_ready(
+            &json!({"session_id":"other","phase":"discovered"}),
+            &preview
+        ));
+    }
+    #[test]
+    fn offer_only_detected_candidates_and_keep_existing_live_services() {
+        let mut st = json!({"cutover_domains_available":["tv","movies","plex","compat_shims","transfers"],"capabilities":[
+            {"domain":"tv","disposition":"candidate"},{"domain":"plex","disposition":"adapter"},
+            {"domain":"transfers","disposition":"adapter"}]});
+        assert_eq!(
+            available_domains(&st),
+            BTreeSet::from(["compat_shims".into(), "tv".into()])
+        );
+        st["cutover_domains"] = json!(["movies"]);
+        assert_eq!(
+            infer_domains_from_status(&st),
+            BTreeSet::from(["movies".into()])
+        );
+        assert!(available_domains(&st).contains("movies"));
+        assert_eq!(
+            next_step(
+                &json!({"phase":"parity_verified","snapshots":[{"id":"1","label":"pre-shadow"}]})
+            ),
+            3
+        );
+        assert_eq!(
+            next_step(&json!({"phase":"cutover_ready","discovery":{"apps":[{}]}})),
+            2
+        );
+    }
 }
