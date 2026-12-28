@@ -892,25 +892,19 @@ pub fn plex_workspace() -> AnyView {
         );
     }));
 
-    let disabled_banner = d::show_if_boxed(
-        Box::new(move || !app.module_active("plex")),
-        Box::new(move || {
-            d::el_role(
-                "banner info",
-                "status",
-                String::new(),
-                false,
-                vec![
-                    crate::components::dom::span_s("", "Turn on Plex to sync libraries, review differences and see what’s playing."),
-                    d::btn(
-                        "btn sm primary",
-                        "Open Setup & Modules",
-                        Box::new(move || app.open_modules("plex")),
-                    ),
-                ],
+    let disabled_banner = d::dyn_v(move || {
+        if app.module_active("plex") {
+            d::empty()
+        } else {
+            super::inactive_feature(
+                app,
+                "plex",
+                "Plex Server",
+                "Turn on Plex to sync libraries, review differences and see what’s playing.",
+                "Open Plex setup",
             )
-        }),
-    );
+        }
+    });
 
     let header_status = d::dyn_v_boxed(Box::new(move || {
         if !app.module_active("plex") {

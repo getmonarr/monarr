@@ -9,8 +9,10 @@ use crate::api::{b_field, s_field};
 use crate::components::dom;
 use crate::components::modals::ui_kit as k;
 use crate::json_lite::{json, Map, Value};
-use crate::state::{AppState, LiveTvSubTab, OpsTab, Route, SettingsTab};
-use crate::views::schedule::kit as sk;
+use crate::state::{
+    canonical_mod_id, parse_module_status, AppState, LiveTvSubTab, ModuleStatus, OpsTab, Route,
+    SettingsTab,
+};
 use automation::automation_workspace;
 use guardian::guardian_workspace;
 use leptos::prelude::*;
@@ -532,51 +534,88 @@ pub(super) fn manage_nav(app: AppState) -> AnyView {
     })
 }
 
+/// Distinguish an unavailable feature from one the user can enable in Setup.
+fn inactive_feature(
+    app: AppState,
+    id: &'static str,
+    name: &'static str,
+    purpose: &'static str,
+    action: &'static str,
+) -> AnyView {
+    let (loading, status) = app.modules.with(|rows| {
+        let row = rows
+            .iter()
+            .find(|row| canonical_mod_id(s_field(row, &["id", "name"])).eq_ignore_ascii_case(id));
+        (rows.is_empty(), row.map(parse_module_status))
+    });
+    let (label, detail) = match status {
+        None if loading => (
+            "Checking",
+            "Waiting for the server to report available features.",
+        ),
+        None => (
+            "Status unavailable",
+            "The server did not report this feature. Refresh to check again.",
+        ),
+        Some(ModuleStatus::NotCompiled) => (
+            "Not included",
+            "You need a version of Monarr with this feature installed.",
+        ),
+        Some(ModuleStatus::Disabled) => ("Off", purpose),
+        Some(ModuleStatus::Starting) => ("Starting", "Wait for startup to finish, then refresh."),
+        Some(ModuleStatus::Stopping) => (
+            "Stopping",
+            "Wait for shutdown to finish before changing settings.",
+        ),
+        Some(ModuleStatus::Failed) => (
+            "Failed to start",
+            "Open Setup to see what prevented this feature from starting.",
+        ),
+        _ => (
+            "Blocked",
+            "Check the requirements in Setup. Another service needs attention.",
+        ),
+    };
+    let next = match status {
+        Some(ModuleStatus::NotCompiled) => dom::empty(),
+        None | Some(ModuleStatus::Starting | ModuleStatus::Stopping) => {
+            dom::btn("btn", "Refresh", move || app.trigger_refresh())
+        }
+        _ => dom::btn("btn primary", action, move || app.open_modules(id)),
+    };
+    dom::el3(
+        "card workspace-empty",
+        dom::h3_t("", format!("{name} · {label}")),
+        dom::p_s("workspace-description", detail),
+        next,
+    )
+}
+
 #[component]
 pub fn OpsView(tab: Signal<OpsTab>) -> impl IntoView {
     let app = expect_context::<AppState>();
-
-    let live_tv = Memo::new(move |_| {
-        (!app.modules.with(Vec::is_empty)).then(|| {
-            (
-                app.is_module_compiled("live-tv"),
-                app.module_active("live-tv"),
-            )
-        })
-    });
-    let body = k::dyn_v(Box::new(move || match tab.get() {
-        OpsTab::Guardian => guardian_workspace(),
-        OpsTab::Automation => automation_workspace(),
-        OpsTab::Plex => plex_workspace(),
-        OpsTab::LiveTv(sub) => {
-            let Some((compiled, active)) = live_tv.get() else {
-                return k::div(
-                    "page-wrap",
-                    vec![dom::div_t("field-hint", "Checking Live TV…".into())],
+    let live_tv = Memo::new(move |_| app.module_active("live-tv"));
+    let body =
+        k::dyn_v(Box::new(move || match tab.get() {
+            OpsTab::Guardian => guardian_workspace(),
+            OpsTab::Automation => automation_workspace(),
+            OpsTab::Plex => plex_workspace(),
+            OpsTab::LiveTv(sub) => {
+                if !live_tv.get() {
+                    let notice = inactive_feature(
+                    app, "live-tv", "Live TV",
+                    "Turn on Live TV to add a provider, browse channels and schedule recordings.",
+                    "Open Live TV setup",
                 );
-            };
-            if !active {
-                let notice = if compiled {
-                    dom::empty_state_actions(
-                        "Live TV is off",
-                        "Turn on Live TV in Setup to add a provider, browse channels and schedule recordings.",
-                        vec![dom::btn("btn primary", "Open Live TV setup", move || app.open_modules("live-tv"))],
-                    )
-                } else {
-                    sk::empty_state(
-                        "Live TV is unavailable",
-                        "This installation does not include Live TV. Use a build with Live TV support to watch or record channels.",
-                    )
-                };
-                return k::div("page-wrap", vec![notice]);
+                    return k::div("page-wrap", vec![notice]);
+                }
+                let sub_sig = Signal::derive(move || match tab.get() {
+                    OpsTab::LiveTv(cur) => cur,
+                    _ => sub,
+                });
+                view! { <crate::views::livetv::LiveTvWorkspace sub=sub_sig /> }.into_any()
             }
-            let sub_sig = Signal::derive(move || match tab.get() {
-                OpsTab::LiveTv(cur) => cur,
-                _ => sub,
-            });
-            view! { <crate::views::livetv::LiveTvWorkspace sub=sub_sig /> }.into_any()
-        }
-    }));
+        }));
 
     k::div("", vec![manage_nav(app), body])
 }

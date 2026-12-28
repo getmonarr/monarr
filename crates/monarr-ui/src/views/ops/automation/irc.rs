@@ -156,31 +156,58 @@ pub(super) fn render(s: IrcState) -> AnyView {
     let edit = d::sig_opt_val();
     let tools_open = d::sig_bool(false);
     let module_banner = d::dyn_v_boxed(Box::new(move || {
-        let mods_empty = app.modules.get().is_empty();
-        if !mods_empty && !app.is_module_compiled("racer") {
+        let modules = app.modules.get();
+        if modules.is_empty() || app.module_active("racer") {
+            return d::empty();
+        }
+        if !app.is_module_compiled("racer") {
             return d::el_role(
                 "ops-callout warn",
                 "alert",
                 String::new(),
                 false,
-                vec![crate::components::dom::el2("f-1 mw-0", crate::components::dom::strong_s("IRC Racer module not compiled"), crate::components::dom::div_s("field-hint", "Rebuild Monarr with the racer feature to connect to tracker IRC announce channels."))],
+                vec![d::el2(
+                    "stack g-4 f-280 mw-0",
+                    d::strong_s("IRC Announcer is unavailable in this build"),
+                    d::div_s(
+                        "field-hint",
+                        "To watch for new releases in your tracker’s IRC chat, install a Monarr build with the racer feature.",
+                    ),
+                )],
             );
         }
-        if !mods_empty && !app.module_active("racer") {
-            return d::el_role(
-                "ops-callout info",
-                "status",
-                String::new(),
-                false,
-                vec![
-                    crate::components::dom::el2("f-1 mw-0", crate::components::dom::strong_s("IRC Announcer is disabled"), crate::components::dom::div_s("field-hint", "Turn on the racer module to read release announcements and use download filters.")),
-                    d::btn("btn sm primary", "Open module settings", move || {
-                        app.open_modules("racer")
-                    }),
-                ],
-            );
-        }
-        d::empty()
+        let module = modules
+            .iter()
+            .find(|m| s_field(m, &["id", "name"]).eq_ignore_ascii_case("racer"));
+        let name = module
+            .map(|m| s_field(m, &["display_name"]))
+            .filter(|s| !s.is_empty())
+            .unwrap_or("racer");
+        let action = if module.is_some_and(|m| m["enabled"].as_bool() == Some(false)) {
+            "Enable “"
+        } else {
+            "Check “"
+        };
+        d::el_role(
+            "ops-callout info",
+            "status",
+            String::new(),
+            false,
+            vec![
+                d::el3(
+                    "stack g-4 f-280 mw-0",
+                    d::strong_s("Watch for new releases"),
+                    d::div_s(
+                        "field-hint",
+                        "If your tracker announces releases in IRC chat, Monarr can match them to your download filters.",
+                    ),
+                    d::div_t("field-hint", crate::api::fmt_wrap(action, name, "” in Setup.")),
+                ),
+                d::btn("btn sm primary", "Open module in Setup", move || {
+                    app.open_modules("racer")
+                }),
+            ],
+        )
     }));
 
     // Compact Mode & Telemetry Control Bar (blue reserved for interactive toggle)

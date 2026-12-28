@@ -5,7 +5,7 @@ use crate::api::{
 };
 use crate::components::dom::{self as d, IconKind};
 use crate::json_lite::{json, Value};
-use crate::state::{AppState, DangerConfirmReq, ModuleStatus};
+use crate::state::{AppState, DangerConfirmReq};
 use leptos::prelude::*;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -45,69 +45,37 @@ pub fn guardian_workspace() -> AnyView {
         if active.get() {
             return active_guardian(app);
         }
-        let (title, message) = if app.modules.get().is_empty() {
-            (
-                "Checking Guardian status",
-                "Waiting for the module report. Protection has not been verified.",
-            )
-        } else {
-            match app.module_status("guardian") {
-                ModuleStatus::Disabled => ("Guardian is disabled", "Enable Guardian in module settings to audit seeding obligations and shared files."),
-                ModuleStatus::NotCompiled => ("Guardian is unavailable", "This installation does not report a compiled Guardian module."),
-                _ => ("Guardian is offline", "Check the module and its dependencies before reviewing transfers."),
-            }
-        };
-        crate::components::dom::el3(
+        let steps = d::el(
+            "guard-guide",
+            [
+                ("1 · Check", "Review seeding rules and shared files."),
+                (
+                    "2 · Preview",
+                    "See which files each removal policy would affect.",
+                ),
+                (
+                    "3 · Confirm",
+                    "Review the selected transfers before approving removal.",
+                ),
+            ]
+            .into_iter()
+            .map(|(heading, text)| {
+                d::el2(
+                    "",
+                    d::strong_s(heading),
+                    d::p_s("workspace-description", text),
+                )
+            })
+            .collect(),
+        );
+        d::el2(
             "page-wrap guardian-page",
-            crate::components::dom::el1(
-                "workspace-heading",
-                d::h2_cls("workspace-title", vec![d::text("Seeding protection")]),
+            super::inactive_feature(
+                app, "guardian", "Seeding protection",
+                "Turn on Guardian to check seeding requirements and shared files before removing a transfer.",
+                "Open Guardian setup",
             ),
-            d::section(
-                "card guard-off",
-                vec![
-                    d::icon(IconKind::Shield, 28),
-                    crate::components::dom::el3(
-                        "stack",
-                        d::h3_t("card-title", title.into()),
-                        d::p_t("workspace-description", message.into()),
-                        crate::components::dom::el2(
-                            "flex wrap",
-                            d::btn("btn primary", "Open module settings", move || {
-                                app.open_modules("guardian")
-                            }),
-                            d::btn("btn", "Refresh", move || app.trigger_refresh()),
-                        ),
-                    ),
-                ],
-            ),
-            crate::components::dom::el3(
-                "guard-guide",
-                crate::components::dom::el2(
-                    "",
-                    crate::components::dom::strong_s("1 · Audit"),
-                    crate::components::dom::p_s(
-                        "workspace-description",
-                        "Check seeding rules and shared files.",
-                    ),
-                ),
-                crate::components::dom::el2(
-                    "",
-                    crate::components::dom::strong_s("2 · Preview"),
-                    crate::components::dom::p_s(
-                        "workspace-description",
-                        "See what each removal policy would change.",
-                    ),
-                ),
-                crate::components::dom::el2(
-                    "",
-                    crate::components::dom::strong_s("3 · Approve"),
-                    crate::components::dom::p_s(
-                        "workspace-description",
-                        "Review the selected transfers before confirming.",
-                    ),
-                ),
-            ),
+            d::details_box("setup-options", "", d::text("How a removal review works"), vec![steps]),
         )
     })
 }

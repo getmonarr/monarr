@@ -599,6 +599,135 @@ fn overlay_thumb(label: &'static str, url: String, alt: &'static str) -> AnyView
     .into_any()
 }
 
+// All Media uses the most actionable state across its catalog modules. A
+// running catalog takes precedence over any optional features that are off.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum LibraryAccess {
+    Checking,
+    Unreported,
+    NotIncluded,
+    Failed,
+    Stopping,
+    Blocked,
+    Off,
+    Starting,
+    Active,
+}
+
+fn library_access(app: AppState, target: &'static str) -> Memo<LibraryAccess> {
+    use crate::state::{canonical_mod_id, parse_module_status, ModuleStatus};
+    Memo::new(move |_| {
+        app.modules.with(|modules| {
+            if modules.is_empty() {
+                return LibraryAccess::Checking;
+            }
+            modules
+                .iter()
+                .filter(|m| {
+                    let id = canonical_mod_id(s_field(m, &["id", "name"]));
+                    if target == "media-" {
+                        [
+                            "media-tv",
+                            "media-movies",
+                            "media-music",
+                            "media-books",
+                            "media-illustrated",
+                            "media-feeds",
+                        ]
+                        .iter()
+                        .any(|key| id.eq_ignore_ascii_case(key))
+                    } else {
+                        id.eq_ignore_ascii_case(target)
+                    }
+                })
+                .map(|m| match parse_module_status(m) {
+                    ModuleStatus::NotCompiled => LibraryAccess::NotIncluded,
+                    ModuleStatus::Starting => LibraryAccess::Starting,
+                    ModuleStatus::Stopping => LibraryAccess::Stopping,
+                    _ if m.get("dependency_satisfied").and_then(Value::as_bool) == Some(false) => {
+                        LibraryAccess::Blocked
+                    }
+                    ModuleStatus::Disabled => LibraryAccess::Off,
+                    ModuleStatus::Failed => LibraryAccess::Failed,
+                    ModuleStatus::Running | ModuleStatus::Degraded => LibraryAccess::Active,
+                })
+                .max()
+                .unwrap_or(LibraryAccess::Unreported)
+        })
+    })
+}
+
+fn library_notice(app: AppState, target: &'static str, access: LibraryAccess) -> AnyView {
+    let (feature, purpose) = match target {
+        "media-tv" => ("TV series", "add series and monitor episodes"),
+        "media-movies" => ("Movies", "add movies and monitor releases"),
+        "media-feeds" => ("YouTube & Feeds", "follow channels, podcasts and RSS feeds"),
+        "collections" => (
+            "Collections & Overlays",
+            "organize Plex shelves and add poster badges",
+        ),
+        _ => ("Media management", "add and monitor titles"),
+    };
+    let (status, detail) = match access {
+        LibraryAccess::Checking => return div_s("card", "Checking available features…"),
+        LibraryAccess::Active => return empty(),
+        LibraryAccess::NotIncluded => (
+            "Not included",
+            format!("To {purpose}, you need a version of Monarr that includes this feature."),
+        ),
+        LibraryAccess::Unreported => (
+            "Status unavailable",
+            "The server did not report this feature. Check which modules are installed.".into(),
+        ),
+        LibraryAccess::Off => ("Off", format!("Check the module settings to {purpose}.")),
+        LibraryAccess::Blocked => (
+            "Blocked",
+            "Another required module is unavailable. Check the requirements in Setup.".into(),
+        ),
+        LibraryAccess::Failed => (
+            "Failed to start",
+            "Check the module settings for errors before trying again.".into(),
+        ),
+        LibraryAccess::Starting => (
+            "Starting",
+            "Wait for startup to finish, then refresh.".into(),
+        ),
+        LibraryAccess::Stopping => (
+            "Stopping",
+            "Wait for shutdown to finish before changing settings.".into(),
+        ),
+    };
+    let label = if matches!(target, "media-feeds" | "collections") {
+        "Open module settings"
+    } else {
+        "Setup & modules"
+    };
+    let mut actions = vec![btn("btn primary", label, move || app.open_modules(target))];
+    if target != "media-" {
+        actions.push(btn("btn", "Open All Media", move || {
+            app.navigate(Route::Library(LibraryTab::All))
+        }));
+    }
+    el3(
+        "card library-notice",
+        h3_t("", format!("{feature} · {status}")),
+        p_t("workspace-description", detail),
+        el("flex wrap g-8", actions),
+    )
+}
+
+fn optional_workspace(
+    app: AppState,
+    target: &'static str,
+    render: fn(AppState) -> AnyView,
+) -> AnyView {
+    let access = library_access(app, target);
+    dyn_v(move || match access.get() {
+        LibraryAccess::Active => render(app),
+        status => el1("page-wrap", library_notice(app, target, status)),
+    })
+}
+
 pub fn library_view(tab: Signal<LibraryTab>) -> AnyView {
     let app = expect_context::<AppState>();
     let entries = [
@@ -652,37 +781,9 @@ pub fn library_view(tab: Signal<LibraryTab>) -> AnyView {
             }
             LibraryTab::Duplicates => super::ops::cleanup::workspace(app),
             LibraryTab::Storage => super::ops::storage::workspace(app),
-            LibraryTab::Youtube => youtube_workspace(app),
+            LibraryTab::Youtube => optional_workspace(app, "media-feeds", active_youtube_workspace),
             LibraryTab::Collections => {
-                let active = Memo::new(move |_| app.module_active("collections"));
-                dyn_v(move || {
-                    if active.get() {
-                        return collections_workspace(app);
-                    }
-                    if app.modules.with(Vec::is_empty) {
-                        return div_s("card", "Checking collections…");
-                    }
-                    let detail = if app.is_module_compiled("collections") {
-                        "Turn on Collections to organize Plex shelves and preview poster badges."
-                    } else {
-                        "This installation does not include Collections. You can still organize your library with groups."
-                    };
-                    el1(
-                        "page-wrap",
-                        empty_state_actions(
-                            "Collections are unavailable",
-                            detail,
-                            vec![
-                                btn("btn primary", "Open module settings", move || {
-                                    app.open_modules("collections")
-                                }),
-                                btn("btn", "Open Library", move || {
-                                    app.navigate(Route::Library(LibraryTab::All))
-                                }),
-                            ],
-                        ),
-                    )
-                })
+                optional_workspace(app, "collections", collections_workspace)
             }
             LibraryTab::Schedule => crate::views::schedule::schedule_view(),
         }),
@@ -736,23 +837,13 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
         "movie" => "Movies",
         _ => "All media",
     };
-    let disabled = move || {
-        !app.modules.with(Vec::is_empty)
-            && match kind {
-                "tv" => !app.module_active("media-tv"),
-                "movie" => !app.module_active("media-movies"),
-                _ => ![
-                    "media-tv",
-                    "media-movies",
-                    "media-music",
-                    "media-books",
-                    "media-illustrated",
-                    "media-feeds",
-                ]
-                .iter()
-                .any(|id| app.module_active(id)),
-            }
+    let target = match kind {
+        "tv" => "media-tv",
+        "movie" => "media-movies",
+        _ => "media-",
     };
+    let access = library_access(app, target);
+    let disabled = move || access.get() != LibraryAccess::Active;
     let tv_active = Memo::new(move |_| app.module_active("media-tv"));
     let can_scan = move || app.module_active("media-tv") || app.module_active("media-movies");
 
@@ -1306,30 +1397,7 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
         move || if total.get() == 0 { "hidden" } else { "stack" },
         filters,
     );
-    let notice = show_if(disabled, move || {
-        crate::components::dom::el3(
-            "card library-notice",
-            strong_t(
-                match kind {
-                    "tv" => "Series management is off",
-                    "movie" => "Movie management is off",
-                    _ => "Media modules are off",
-                }
-                .into(),
-            ),
-            crate::components::dom::p_s(
-                "workspace-description",
-                "Enable the relevant media module to add and monitor titles.",
-            ),
-            btn("btn primary", "Setup & modules", move || {
-                app.open_modules(match kind {
-                    "tv" => "media-tv",
-                    "movie" => "media-movies",
-                    _ => "media-",
-                })
-            }),
-        )
-    });
+    let notice = dyn_v(move || library_notice(app, target, access.get()));
     let mut page_kids = vec![
         heading,
         notice,
@@ -1821,50 +1889,6 @@ fn channel_image(class: &'static str, url: &str) -> AnyView {
             on:error=move |ev| { event_target::<web_sys::HtmlElement>(&ev).set_hidden(true) } />
     }
     .into_any()
-}
-
-fn youtube_workspace(app: AppState) -> AnyView {
-    let active = Memo::new(move |_| {
-        app.modules
-            .with(|mods| crate::state::module_active_in(mods, "media-feeds"))
-    });
-    dyn_v(move || {
-        if active.get() {
-            return active_youtube_workspace(app);
-        }
-        if app.modules.with(Vec::is_empty) {
-            return crate::components::dom::el1(
-                "page-wrap",
-                empty_state(
-                    "Checking YouTube / Media Feeds status",
-                    "Waiting for module status.",
-                ),
-            );
-        }
-        let msg = if app.module_status("media-feeds") == crate::state::ModuleStatus::NotCompiled {
-            "This installation does not include the media feeds module."
-        } else {
-            "Turn on media feeds to manage YouTube channels, podcasts and RSS feeds."
-        };
-        crate::components::dom::el1(
-            "page-wrap",
-            crate::components::dom::el2(
-                "card guard-off",
-                icon(IconKind::Youtube, 24),
-                crate::components::dom::el3(
-                    "stack",
-                    crate::components::dom::h3_s("card-title", "YouTube / Media Feeds is disabled"),
-                    p_t("workspace-description", msg.into()),
-                    crate::components::dom::el1(
-                        "flex wrap",
-                        btn("btn sm primary", "Open module settings", move || {
-                            app.open_modules("media-feeds")
-                        }),
-                    ),
-                ),
-            ),
-        )
-    })
 }
 
 fn active_youtube_workspace(app: AppState) -> AnyView {

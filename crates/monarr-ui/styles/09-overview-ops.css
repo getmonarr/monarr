@@ -3,12 +3,12 @@
   display: grid;
   grid-template-columns: repeat(3,minmax(0,1fr));
 }
-.guard-summary, .guard-off {
+.guard-summary {
   display: flex;
   align-items: center;
   gap: .65rem;
 }
-.guard-summary svg, .guard-off svg { color: var(--accent-fg); flex: none; }
+.guard-summary svg { color: var(--accent-fg); flex: none; }
 .overview-detail, .overview-page .field-hint, .overview-page .card-sub {
   color: var(--ink-2);
   font-size: .9rem;
@@ -49,14 +49,6 @@
 .work-disclosure > summary:hover, .work-disclosure[open] > summary { color: var(--ink-1); }
 .work-disclosure > summary:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .work-disclosure[open] { padding-bottom: 1rem; }
-.guard-off {
-  flex-direction: row;
-  align-items: flex-start;
-  gap: 1rem;
-  padding: clamp(1rem,3vw,2rem);
-}
-.guard-off .workspace-description { max-width: 54ch; }
-.guard-off .flex { margin-top: .65rem; }
 .guard-guide { gap: 1.5rem; }
 .guard-guide > div { border-top: 2px solid var(--border); padding-top: 1rem; }
 .guard-guide p { margin-top: .5rem; max-width: 34ch; }
@@ -332,7 +324,6 @@
   .guard-guide { grid-template-columns: minmax(0,1fr); }
   .overview-columns .subbox { flex-wrap: wrap; }
   .overview-columns .subbox > .f-1 { min-width: min(100%,10rem); }
-  .guard-off { flex-direction: column; }
   .guardian-page .workspace-heading { gap: 6px; }
   .guardian-page .workspace-heading .ops-action-bar { justify-content: space-between; }
   .guardian-page .ops-header-bar .segmented {
