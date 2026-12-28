@@ -6754,7 +6754,10 @@ impl ControlPlane for MonarrRuntime {
     #[cfg(feature = "requests")]
     async fn seerr_create_user(&self, req: Value) -> Result<Value> {
         self.ensure_mutations_allowed("seerr_create_user").await?;
-        if req.get("__action").and_then(Value::as_str) == Some("import_plex_friends") {
+        if matches!(
+            req.get("__action").and_then(Value::as_str),
+            Some("import_plex_friends" | "preview_plex_friends" | "import_selected_plex_friends")
+        ) {
             return self.seerr_import_plex_friends(&req).await;
         }
         let input: monarr_arr::ops::seerr::auth::CreateUserInput = serde_json::from_value(req)

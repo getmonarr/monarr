@@ -5,6 +5,8 @@ use chrono::Utc;
 
 #[cfg(feature = "requests")]
 mod discovery;
+#[cfg(feature = "requests")]
+mod plex_friends;
 #[cfg(all(feature = "media-subtitles", feature = "media-library"))]
 mod subtitle_provenance;
 #[cfg(feature = "media-subtitles")]
@@ -3104,6 +3106,8 @@ impl MonarrRuntime {
     }
 
     pub(super) async fn seerr_import_plex_friends(&self, req: &Value) -> Result<Value> {
+        use plex_friends::Import;
+        let intent = Import::parse(req)?;
         let (tv_base, allow_private_test_loopback) =
             resolve_plex_tv_base_url(req.get("plex_tv_base_url"))?;
         let token_opt = req
@@ -3160,76 +3164,54 @@ impl MonarrRuntime {
             .json()
             .await
             .map_err(|e| MonarrError::Parse(format!("plex.tv friends JSON error: {e}")))?;
-        let friends_arr = val
-            .as_array()
-            .cloned()
-            .or_else(|| val.get("friends").and_then(Value::as_array).cloned())
-            .unwrap_or_default();
-        let existing_users = self.auth_service.list_users().await?;
-        let mut imported = Vec::new();
-        let mut skipped = 0usize;
-        for f in friends_arr {
-            let Some(pid) = f
-                .get("id")
-                .and_then(|v| {
-                    v.as_u64()
-                        .map(|n| n.to_string())
-                        .or_else(|| v.as_str().map(ToOwned::to_owned))
+        let (candidates, total) = plex_friends::candidates(&val)?;
+        let mut eligible = self.auth_service.eligible_plex_friends(candidates).await?;
+        let mut skipped = total - eligible.len();
+        if matches!(intent, Import::Review) {
+            let friends = eligible
+                .iter()
+                .map(|user| {
+                    json!({
+                        "id": user.plex_user_id,
+                        "username": user.plex_username,
+                    })
                 })
-                .or_else(|| f.get("uuid").and_then(Value::as_str).map(ToOwned::to_owned))
-            else {
-                skipped += 1;
-                continue;
-            };
-            let Some(uname) = f
-                .get("username")
-                .or_else(|| f.get("title"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            else {
-                skipped += 1;
-                continue;
-            };
-            if existing_users.iter().any(|u| {
-                u.plex_user_id.as_deref() == Some(pid.as_str())
-                    || u.username.eq_ignore_ascii_case(uname)
-            }) {
-                skipped += 1;
-                continue;
-            }
-            let email = f
-                .get("email")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned);
-            let thumb_url = f
-                .get("thumb")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned);
-            match self
+                .collect::<Vec<_>>();
+            return Ok(json!({"friends": friends, "skipped": skipped}));
+        }
+        if matches!(intent, Import::Selected(_)) {
+            intent.select(&mut eligible)?;
+            let count = self
                 .auth_service
-                .authenticate_plex(
-                    monarr_arr::ops::seerr::auth::PlexUserLinkInput {
-                        plex_user_id: pid,
-                        plex_username: uname.to_string(),
-                        email,
-                        thumb_url,
-                        plex_token: None,
-                    },
-                    true,
-                    monarr_arr::ops::seerr::auth::UserRole::Requester,
-                    None,
-                    None,
-                )
-                .await
-            {
-                Ok((user, _sess)) => imported.push(user),
-                Err(_) => skipped += 1,
+                .import_selected_plex_friends(eligible)
+                .await?;
+            return Ok(json!({"imported": count, "skipped": 0, "failed": 0}));
+        }
+
+        // Only the original bulk endpoint attempts every eligible friend.
+        // Older clients expect the successfully created accounts as well as a count.
+        let mut imported = Vec::new();
+        let mut failed = 0usize;
+        let mut first_error = None;
+        for friend in eligible {
+            match self.auth_service.import_plex_friend(friend).await {
+                Ok(Some(user)) => imported.push(user),
+                Ok(None) => skipped += 1,
+                Err(err) => {
+                    failed += 1;
+                    first_error.get_or_insert(err);
+                }
+            }
+        }
+        if imported.is_empty() {
+            if let Some(err) = first_error {
+                return Err(err);
             }
         }
         Ok(json!({
             "imported": imported.len(),
             "skipped": skipped,
+            "failed": failed,
             "users": imported,
         }))
     }
@@ -3669,6 +3651,7 @@ mod tests {
             // Must reject before token lookup (missing token would otherwise return Config).
             let friends_err = rt
                 .seerr_import_plex_friends(&json!({
+                "__action":"import_plex_friends",
                     "plex_tv_base_url": bad_base,
                 }))
                 .await
@@ -3684,6 +3667,7 @@ mod tests {
         rt.config.write().await.plex.token = Some(SecretString::new(secret_tok));
         let leaked_check = rt
             .seerr_import_plex_friends(&json!({
+                "__action":"import_plex_friends",
                 "plex_tv_base_url": "https://attacker.invalid",
             }))
             .await
@@ -3696,13 +3680,16 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let srv = tokio::spawn(async move {
             use tokio::io::{AsyncReadExt, AsyncWriteExt};
-            if let Ok((mut sock, _)) = listener.accept().await {
+            for _ in 0..4 {
+                let (mut sock, _) = listener.accept().await.unwrap();
                 let mut buf = [0u8; 2048];
                 let _ = sock.read(&mut buf).await;
                 let body = json!([{
                     "id": 777,
                     "username": "friend_one",
                     "email": "friend1@example.com"
+                }, {
+                    "id": 888, "username": "friend_two"
                 }])
                 .to_string();
                 let resp = format!(
@@ -3713,14 +3700,46 @@ mod tests {
                 let _ = sock.write_all(resp.as_bytes()).await;
             }
         });
+        let url = format!("http://{addr}");
+        let preview = rt
+            .seerr_import_plex_friends(&json!({
+                "__action": "preview_plex_friends", "plex_tv_base_url": url,
+            }))
+            .await
+            .unwrap();
+        assert_eq!(
+            preview,
+            json!({"friends":[
+            {"id":"777", "username":"friend_one"},
+            {"id":"888", "username":"friend_two"},
+        ],"skipped":0})
+        );
+        let stale = rt
+            .seerr_import_plex_friends(&json!({
+                "__action":"import_selected_plex_friends", "plex_tv_base_url": url,
+                "friends":[preview["friends"][0], {"id":"888", "username":"changed"}],
+            }))
+            .await;
+        assert!(matches!(stale, Err(MonarrError::Policy(_))));
+        let selected = rt
+            .seerr_import_plex_friends(&json!({
+                "__action":"import_selected_plex_friends", "plex_tv_base_url": url,
+                "friends":[preview["friends"][1]],
+            }))
+            .await
+            .unwrap();
+        assert_eq!(selected, json!({"imported":1,"skipped":0,"failed":0}));
+        // Neither the preview nor the stale selection created the first user.
         let imported = rt
             .seerr_import_plex_friends(&json!({
-                "plex_tv_base_url": format!("http://{addr}"),
+                "__action":"import_plex_friends", "plex_tv_base_url": url,
             }))
             .await
             .expect("loopback friends import");
         assert_eq!(imported["imported"], 1);
+        assert_eq!(imported["skipped"], 1);
         assert_eq!(imported["users"][0]["username"], "friend_one");
+        assert!(imported["users"][0]["last_login_at"].is_null());
         srv.abort();
 
         rt.shutdown(std::time::Duration::from_secs(3)).await;

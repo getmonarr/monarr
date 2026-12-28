@@ -855,6 +855,9 @@ impl ControlPlane for ParityMockControl {
     }
 
     async fn seerr_create_user(&self, req: Value) -> Result<Value> {
+        if req.get("__action").and_then(Value::as_str) == Some("import_plex_friends") {
+            return Err(MonarrError::ModuleNotCompiled(ModuleId::Requests));
+        }
         Ok(req)
     }
 
@@ -3326,7 +3329,18 @@ impl ControlPlane for Fix01MockControl {
     }
 
     async fn seerr_create_user(&self, req: Value) -> Result<Value> {
-        Ok(json!({ "imported_count": 3, "req": req }))
+        match req.get("__action").and_then(Value::as_str) {
+            Some("import_plex_friends") => Ok(json!({ "imported": 3, "skipped": 1 })),
+            Some("preview_plex_friends") => Ok(json!({
+                "friends": [{"id":"7","username":"Alice"}, {"id":"8","username":"Bob"}],
+                "skipped": 0,
+            })),
+            Some("import_selected_plex_friends") => {
+                assert_eq!(req["friends"], json!([{"id":"8","username":"Bob"}]));
+                Ok(json!({"imported":1, "skipped":0, "failed":0}))
+            }
+            _ => Ok(req),
+        }
     }
 
     async fn seerr_redeem_invite(&self, req: Value) -> Result<Value> {
@@ -3411,6 +3425,23 @@ fn fix01_state(
         events: EventBus::default(),
         mcp: None,
     }
+}
+
+#[tokio::test]
+async fn unavailable_plex_import_reports_requests_instead_of_syncing_the_library() {
+    let (state, _) = parity_state(Some("adm-tok"));
+    let (status, error) = send(
+        &build_router(state, None),
+        "POST",
+        "/api/v1/users/import-plex",
+        Some("adm-tok"),
+        None,
+        None,
+    )
+    .await;
+    // A fallback to plex_sync would report the Plex module here.
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(error["module"], ModuleId::Requests.as_str());
 }
 
 #[tokio::test]
@@ -3967,6 +3998,62 @@ async fn fix01_web_api_parity_fixes_verified() {
     .await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(v["imported_count"], 3);
+    assert_eq!(v["result"]["skipped"], 1);
+
+    let path = "/api/v1/auth/plex/friends";
+    let admin = Some("adm-tok");
+    let selection = json!({"friends":[{"id":"8","username":"Bob"}]});
+    for bulk in [
+        "/api/v1/auth/plex/import-friends",
+        "/api/v1/users/import-plex",
+    ] {
+        let (s, _) = send(&app, "POST", bulk, admin, None, Some(selection.clone())).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        let one = format!("{bulk}?friends=8");
+        let (s, _) = send(&app, "POST", &one, admin, None, Some(json!({}))).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        let (s, _) = send(&app, "POST", bulk, admin, None, Some(json!({}))).await;
+        assert_eq!(s, StatusCode::OK);
+    }
+    let (s, _) = send(&app, "GET", path, None, None, None).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    let (s, _) = send(
+        &app,
+        "POST",
+        path,
+        None,
+        Some("monarr_session=tok-req-a"),
+        Some(selection.clone()),
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let (s, preview) = send(&app, "GET", path, admin, None, None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(preview["friends"].as_array().unwrap().len(), 2);
+    for invalid in [
+        json!({"friends":[]}),
+        json!({"friends":[{"id":"8","username":" "}]}),
+        json!({"friends":[{"id":"8","username":"Bob"},{"id":" 8 ","username":"Alice"}]}),
+        json!({"friends":[{"id":"8","username":"Bob","role":"admin"}]}),
+        json!({"friends":[{"id":"8","username":"Bob"}],"plex_tv_base_url":"https://example.test"}),
+    ] {
+        let (s, _) = send(&app, "POST", path, admin, None, Some(invalid)).await;
+        assert!(s.is_client_error(), "invalid selection returned {s}");
+    }
+    let (s, result) = send(&app, "POST", path, admin, None, Some(selection)).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(result["imported"], 1);
+    assert_eq!(result, json!({"imported":1, "skipped":0, "failed":0}));
+    let (s, _) = send(
+        &app,
+        "POST",
+        "/api/v1/users",
+        admin,
+        None,
+        Some(json!({"__action":"import_plex_friends"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
 
     // 10. Request delete owner/pending RBAC, decline reason, sync-availability, discover enrichment, scoring explain
     let req_cookie = "monarr_session=tok-req-a";

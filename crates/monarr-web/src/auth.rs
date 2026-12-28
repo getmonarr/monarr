@@ -2096,6 +2096,10 @@ pub fn router() -> Router<WebAppState> {
         .route("/api/v1/auth/plex/pin", post(api_auth_plex_pin_create))
         .route("/api/v1/auth/plex/pin/{id}", get(api_auth_plex_pin_check))
         .route(
+            "/api/v1/auth/plex/friends",
+            get(api_auth_plex_friends).post(api_auth_plex_import_selected),
+        )
+        .route(
             "/api/v1/auth/plex/import-friends",
             post(api_auth_plex_import_friends),
         )
@@ -2289,10 +2293,16 @@ async fn api_auth_me(
 ) -> Response {
     if let Some(p) = principal {
         if check_auth(&st.cfg, &headers) || p.kind == "session" {
-            let quota = if let Some(ref uid) = p.user_id {
-                st.control.seerr_user_quota(uid).await.ok()
+            // The member portal cannot fetch the admin module list. Its existing
+            // quota check already tells us whether Requests is explicitly off.
+            let (quota, requests_available) = if let Some(ref uid) = p.user_id {
+                match st.control.seerr_user_quota(uid).await {
+                    Ok(quota) => (Some(quota), Some(true)),
+                    Err(err) if err.is_module_unavailable() => (None, Some(false)),
+                    Err(_) => (None, None),
+                }
             } else {
-                None
+                (None, None)
             };
             return Json(json!({
                 "authenticated": true,
@@ -2305,6 +2315,7 @@ async fn api_auth_me(
                 "movie_quota_limit": p.movie_quota_limit,
                 "tv_quota_limit": p.tv_quota_limit,
                 "quota": quota,
+                "requests_available": requests_available,
                 "user": p.raw_user,
             }))
             .into_response();
@@ -2616,7 +2627,7 @@ async fn api_auth_plex_pin_check(
     }
 }
 
-async fn api_auth_plex_import_friends(
+async fn api_auth_plex_friends(
     State(st): State<WebAppState>,
     Extension(principal): Extension<Option<AuthPrincipal>>,
     headers: HeaderMap,
@@ -2624,34 +2635,106 @@ async fn api_auth_plex_import_friends(
     if let Err(r) = require_admin(&st, &headers, principal.as_ref()) {
         return r;
     }
+    json_control_result(
+        st.control
+            .seerr_create_user(json!({ "__action": "preview_plex_friends" }))
+            .await,
+    )
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PlexFriendSelection {
+    friends: Vec<SelectedPlexFriend>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SelectedPlexFriend {
+    id: String,
+    username: String,
+}
+
+async fn api_auth_plex_import_selected(
+    State(st): State<WebAppState>,
+    Extension(principal): Extension<Option<AuthPrincipal>>,
+    headers: HeaderMap,
+    Json(selection): Json<PlexFriendSelection>,
+) -> Response {
+    if let Err(r) = require_admin(&st, &headers, principal.as_ref()) {
+        return r;
+    }
+    if !(1..=500).contains(&selection.friends.len()) {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "Select between 1 and 500 Plex friends.",
+        );
+    }
+    let mut ids = std::collections::HashSet::with_capacity(selection.friends.len());
+    let mut friends = Vec::with_capacity(selection.friends.len());
+    for friend in &selection.friends {
+        let id = friend.id.trim();
+        let username = friend.username.trim();
+        if id.is_empty() || username.is_empty() || !ids.insert(id) {
+            return json_err(
+                StatusCode::BAD_REQUEST,
+                "The selection has a missing name, missing ID or duplicate friend. Refresh the list and select again.",
+            );
+        }
+        friends.push(json!({ "id": id, "username": username }));
+    }
+    json_control_result(
+        st.control
+            .seerr_create_user(json!({
+                "__action": "import_selected_plex_friends",
+                "friends": friends,
+            }))
+            .await,
+    )
+}
+
+async fn api_auth_plex_import_friends(
+    State(st): State<WebAppState>,
+    Extension(principal): Extension<Option<AuthPrincipal>>,
+    headers: HeaderMap,
+    uri: Uri,
+    body: Bytes,
+) -> Response {
+    if let Err(r) = require_admin(&st, &headers, principal.as_ref()) {
+        return r;
+    }
+    // The legacy aliases import everyone. Never silently widen a selection
+    // or malformed payload to the entire friends list.
+    let payload = match parse_optional_json_body(&body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    if uri.query().is_some_and(|q| !q.is_empty())
+        || !payload.as_object().is_some_and(|obj| obj.is_empty())
+    {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "This endpoint imports every eligible friend. Use /api/v1/auth/plex/friends to choose accounts.",
+        );
+    }
     match st
         .control
         .seerr_create_user(json!({ "__action": "import_plex_friends" }))
         .await
     {
         Ok(v) => {
-            let count = v
-                .get("imported_count")
-                .or_else(|| v.get("friends_imported"))
-                .and_then(Value::as_u64)
-                .unwrap_or_else(|| {
-                    v.get("users")
-                        .and_then(Value::as_array)
-                        .map_or(0, |a| a.len() as u64)
-                });
+            let Some(count) = ["imported_count", "friends_imported", "imported"]
+                .iter()
+                .find_map(|key| v.get(*key).and_then(Value::as_u64))
+                .or_else(|| v.get("users")?.as_array().map(|users| users.len() as u64))
+            else {
+                return json_err(
+                    StatusCode::BAD_GATEWAY,
+                    "Plex did not confirm the import count. Check Users before retrying.",
+                );
+            };
             Json(json!({ "ok": true, "imported_count": count, "result": v })).into_response()
         }
-        Err(e) if e.is_module_unavailable() => match st.control.plex_sync().await {
-            Ok(v) => {
-                let count = v
-                    .get("friends_imported")
-                    .or_else(|| v.get("imported_count"))
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
-                Json(json!({ "ok": true, "imported_count": count, "sync": v })).into_response()
-            }
-            Err(e) => monarr_err_response(&e),
-        },
         Err(e) => monarr_err_response(&e),
     }
 }
@@ -2675,6 +2758,12 @@ async fn api_users_create(
 ) -> Response {
     if let Err(r) = require_admin(&st, &headers, principal.as_ref()) {
         return r;
+    }
+    if body.get("__action").is_some() {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "Use the Plex friends import page to import accounts.",
+        );
     }
     match st.control.seerr_create_user(body).await {
         Ok(v) => (StatusCode::CREATED, Json(v)).into_response(),
