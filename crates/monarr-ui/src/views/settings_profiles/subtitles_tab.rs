@@ -17,9 +17,9 @@ impl ProviderCredDraft {
     }
 
     fn clear(self) {
-        self.api_key.set(String::new());
-        self.username.set(String::new());
-        self.password.set(String::new());
+        let _ = self.api_key.try_set(String::new());
+        let _ = self.username.try_set(String::new());
+        let _ = self.password.try_set(String::new());
     }
 }
 
@@ -36,12 +36,12 @@ struct ProviderGuide {
 fn provider_guide(pid: &str) -> ProviderGuide {
     match pid {
         "opensubtitles" => ProviderGuide {
-            subtitle: "Movies & TV · Hash + IMDb/TMDB",
+            subtitle: "Movies and TV",
             vault_service: Some("OpenSubtitles"),
             needs_key: true,
             ext_url: Some("https://www.opensubtitles.com/en/consumers"),
             ext_label: "Open OpenSubtitles Consumers",
-            summary: "Free accounts allow basic daily downloads. VIP accounts raise user download quota; a paid REST API consumer plan is billed separately.",
+            summary: "Use your own API key. You can also add your OpenSubtitles sign-in.",
             steps: &[
                 "1. Create an account at opensubtitles.com.",
                 "2. Register a REST API Consumer and copy your API key.",
@@ -49,7 +49,7 @@ fn provider_guide(pid: &str) -> ProviderGuide {
             ],
         },
         "subdl" => ProviderGuide {
-            subtitle: "Movies & TV · Free API key",
+            subtitle: "Movies and TV",
             vault_service: Some("SubDL"),
             needs_key: true,
             ext_url: Some("https://subdl.com/panel/api"),
@@ -57,11 +57,11 @@ fn provider_guide(pid: &str) -> ProviderGuide {
             summary: "Fast search across movies and TV episodes with a free personal API key.",
             steps: &[
                 "1. Create a free account at subdl.com.",
-                "2. Copy your API key from the SubDL API panel and seal it below.",
+                "2. Copy your API key from the SubDL API panel and paste it below.",
             ],
         },
         "podnapisi" => ProviderGuide {
-            subtitle: "Movies & TV · Free, no key required",
+            subtitle: "Movies and TV",
             vault_service: None,
             needs_key: false,
             ext_url: None,
@@ -70,7 +70,7 @@ fn provider_guide(pid: &str) -> ProviderGuide {
             steps: &[],
         },
         "gestdown" => ProviderGuide {
-            subtitle: "TV episodes · Free, no key required",
+            subtitle: "TV episodes",
             vault_service: None,
             needs_key: false,
             ext_url: None,
@@ -136,7 +136,7 @@ fn run_provider_test(
                     app.toast(
                         "danger",
                         if err.is_empty() {
-                            crate::api::fmt_suf(&pid, " probe failed")
+                            crate::api::fmt_suf(&pid, " connection failed")
                         } else {
                             crate::api::sbuf!(pid, ": ", err)
                         },
@@ -222,11 +222,11 @@ fn render_provider_card(
     let guide = provider_guide(&pid);
 
     let (key_style, key_status) = if !guide.needs_key {
-        ("badge", "No key needed")
+        ("badge", "No login needed")
     } else if configured {
-        ("badge ok", "Key sealed")
+        ("badge ok", "Key saved")
     } else {
-        ("badge warn", "Setup required")
+        ("badge", "Needs a key")
     };
 
     let pid_tog = pid.clone();
@@ -307,35 +307,39 @@ fn render_provider_card(
 
     let mut acts = Vec::new();
     if guide.needs_key {
-        acts.push(mk_toggle_btn(
-            !enabled,
-            if enabled { "Disable" } else { "Enable" },
-        ));
-        acts.push(sk::btn_dis_fn(
-            "btn xs primary",
-            "Test provider",
-            Box::new(move || {
-                !app.is_module_running("media-subtitles")
-                    || prov_busy.get().as_deref() == Some(pid_tst_cmp.as_str())
-            }),
-            "Run a sample subtitle search",
-            Box::new(move || {
-                if prov_busy.get_untracked().is_some() {
-                    return;
-                }
-                prov_busy.set(Some(pid_tst.clone()));
-                run_provider_test(app, pid_tst.clone(), prov_busy, local_tick);
-            }),
-        ));
-        if let Some(service) = guide.vault_service {
-            acts.push(sk::btn_aria_boxed(
-                "btn xs ghost",
-                "Manage in Vault".into(),
-                crate::api::fmt_pre("Manage in Vault for ", service),
-                String::new(),
-                false,
-                Box::new(move || crate::views::settings::open_vault(app, service)),
+        if configured || enabled {
+            acts.push(mk_toggle_btn(
+                !enabled,
+                if enabled { "Disable" } else { "Enable" },
             ));
+        }
+        if configured {
+            acts.push(sk::btn_dis_fn(
+                "btn xs primary",
+                "Test provider",
+                Box::new(move || {
+                    !app.is_module_running("media-subtitles")
+                        || prov_busy.get().as_deref() == Some(pid_tst_cmp.as_str())
+                }),
+                "Run a sample subtitle search",
+                Box::new(move || {
+                    if prov_busy.get_untracked().is_some() {
+                        return;
+                    }
+                    prov_busy.set(Some(pid_tst.clone()));
+                    run_provider_test(app, pid_tst.clone(), prov_busy, local_tick);
+                }),
+            ));
+            if let Some(service) = guide.vault_service {
+                acts.push(sk::btn_aria_boxed(
+                    "btn xs ghost",
+                    "Manage in Vault".into(),
+                    crate::api::fmt_pre("Manage in Vault for ", service),
+                    String::new(),
+                    false,
+                    Box::new(move || crate::views::settings::open_vault(app, service)),
+                ));
+            }
         }
     } else {
         let btn_lbl = if enabled { "Test" } else { "Enable & Test" };
@@ -387,14 +391,11 @@ fn render_provider_card(
         if let Some(url) = guide.ext_url {
             body.push(sk::ext_link("btn xs", url.to_string(), guide.ext_label));
         }
-        body.push(sk::div_s(
-            "badge info",
-            "Write-only AES-256-GCM Vault — values are never echoed back",
-        ));
+        body.push(sk::div_s("field-hint", "Saving enables this provider, stores credentials in the vault and runs a sample search."));
         body.push(ctrl_field(
             "API Key",
             if configured {
-                "Leave blank to keep existing sealed key"
+                "Leave blank to keep the saved key"
             } else {
                 "Required to query this provider"
             },
@@ -405,12 +406,12 @@ fn render_provider_card(
                 "stack g-6",
                 ctrl_field(
                     "Username (optional)",
-                    "For user-tier daily quota",
-                    sig_input("text", "opensubtitles username", draft.username),
+                    "Use your account’s daily quota",
+                    sig_input("text", "OpenSubtitles username", draft.username),
                 ),
                 ctrl_field(
                     "Password (optional)",
-                    "Sealed write-only",
+                    "Stored in the vault",
                     secret_input("Password", "OpenSubtitles password", draft.password),
                 ),
             ));
@@ -419,12 +420,16 @@ fn render_provider_card(
         let p_submit_cmp = pid;
         body.push(sk::btn_dis_fn(
             "btn sm primary",
-            "Save & Test",
+            if enabled {
+                "Save and test"
+            } else {
+                "Save, enable and test"
+            },
             Box::new(move || {
                 !app.is_module_running("media-subtitles")
                     || prov_busy.get().as_deref() == Some(p_submit_cmp.as_str())
             }),
-            "Save credentials to Vault and probe provider",
+            "Save credentials to the vault and test the connection",
             Box::new(move || {
                 if prov_busy.get_untracked().is_some() {
                     return;
@@ -448,7 +453,6 @@ fn render_provider_card(
                         pairs.push(("password", j_s(pw)));
                     }
                 }
-                draft.clear();
                 let p = p_submit.clone();
                 let p_test = p_submit.clone();
                 prov_busy.set(Some(p.clone()));
@@ -458,7 +462,8 @@ fn render_provider_card(
                     Some(j_obj(&pairs)),
                     Box::new(move |res| match res {
                         Ok(_) => {
-                            app.toast("ok", "Saved credentials to Vault — testing…");
+                            draft.clear();
+                            app.toast("ok", "Provider enabled. Testing the connection…");
                             run_provider_test(app, p_test, prov_busy, local_tick);
                         }
                         Err(e) => {
@@ -469,12 +474,23 @@ fn render_provider_card(
                 );
             }),
         ));
+        let open = draft.api_key.with_untracked(|v| !v.is_empty())
+            || draft.username.with_untracked(|v| !v.is_empty())
+            || draft.password.with_untracked(|v| !v.is_empty());
         sk::details_box_open(
             "provider-onboard",
             "",
-            !configured,
-            sk::text("Setup & Access"),
-            vec![sk::el("stack g-6", body)],
+            open,
+            sk::text(if configured {
+                "Change sign-in details"
+            } else {
+                "Set up provider"
+            }),
+            vec![sk::fieldset_dis(
+                "subtitle-profile-editor stack g-6",
+                Box::new(move || prov_busy.get().is_some()),
+                body,
+            )],
         )
     } else {
         sk::div_s("field-hint", guide.summary)
@@ -497,6 +513,9 @@ pub(super) fn render_subtitles_tab(ctx: ProfilesCtx) -> AnyView {
     let local_tick = crate::components::dom::sig_u64(0);
     let saving = sig_bool(false);
 
+    let editing = sig_bool(false);
+    let profile_error = sig_bool(false);
+    let provider_error = sig_bool(false);
     let edit_base = crate::components::dom::sig_opt_val();
     let p_name = sig_str("");
     let languages = SubtitleLanguages::new();
@@ -511,6 +530,7 @@ pub(super) fn render_subtitles_tab(ctx: ProfilesCtx) -> AnyView {
     let subdl_draft = ProviderCredDraft::new();
 
     let reset_form = move || {
+        editing.set(false);
         edit_base.set(None);
         p_name.set(String::new());
         languages.load(Vec::new());
@@ -540,6 +560,7 @@ pub(super) fn render_subtitles_tab(ctx: ProfilesCtx) -> AnyView {
                     }
                     match res {
                         Ok(v) => {
+                            let _ = profile_error.try_set(false);
                             let _ = languages.catalog.try_set(
                                 v.get("language_catalog")
                                     .and_then(Value::as_array)
@@ -549,15 +570,16 @@ pub(super) fn render_subtitles_tab(ctx: ProfilesCtx) -> AnyView {
                             let _ =
                                 profiles.try_set(arr_field(&v, &["profiles", "items"]).to_vec());
                         }
-                        Err(e) => app.toast(
-                            "danger",
-                            crate::api::fmt_pre("Subtitle profiles load failed: ", &e),
-                        ),
+                        Err(_) => {
+                            let _ = profile_error.try_set(true);
+                        }
                     }
                 }),
             );
         } else {
             profiles.set(Vec::new());
+            providers.set(Vec::new());
+            return;
         }
         spawn_req_res(
             "GET",
@@ -569,12 +591,12 @@ pub(super) fn render_subtitles_tab(ctx: ProfilesCtx) -> AnyView {
                 }
                 match res {
                     Ok(v) => {
+                        let _ = provider_error.try_set(false);
                         let _ = providers.try_set(arr_field(&v, &["providers", "items"]).to_vec());
                     }
-                    Err(e) => app.toast(
-                        "danger",
-                        crate::api::fmt_pre("Subtitle providers load failed: ", &e),
-                    ),
+                    Err(_) => {
+                        let _ = provider_error.try_set(true);
+                    }
                 }
             }),
         );
@@ -605,9 +627,20 @@ pub(super) fn render_subtitles_tab(ctx: ProfilesCtx) -> AnyView {
             return;
         }
         let cutoff = p_cutoff.get_untracked().trim().to_string();
+        if !cutoff.is_empty()
+            && !items
+                .iter()
+                .any(|it| s_field(it, &["lang"]).eq_ignore_ascii_case(&cutoff))
+        {
+            app.toast(
+                "warn",
+                "Choose a stopping language from this profile or select All languages.",
+            );
+            return;
+        }
         let min_ep = match crate::views::ops::parse_req_i64(
             &p_min_ep.get_untracked(),
-            "Min EP %",
+            "Minimum episode match (%)",
             Some(0),
             Some(100),
         ) {
@@ -619,7 +652,7 @@ pub(super) fn render_subtitles_tab(ctx: ProfilesCtx) -> AnyView {
         };
         let min_mv = match crate::views::ops::parse_req_i64(
             &p_min_mv.get_untracked(),
-            "Min MV %",
+            "Minimum movie match (%)",
             Some(0),
             Some(100),
         ) {
@@ -691,25 +724,84 @@ pub(super) fn render_subtitles_tab(ctx: ProfilesCtx) -> AnyView {
             })),
             sk::field_input_ty("Name", "text", "English + Spanish", p_name),
             languages.picker(),
-            sk::el2(
-                "two-col",
-                sk::field_input_ty("Cutoff Language (optional)", "text", "en", p_cutoff),
-                sk::el2(
-                    "two-col",
-                    sk::field_input_ty("Min EP %", "number", "70", p_min_ep),
-                    sk::field_input_ty("Min MV %", "number", "75", p_min_mv),
-                ),
-            ),
-            sk::el(
-                "flex wrap",
-                vec![
-                    sk::checkbox_row("check-row", "Default", p_default),
-                    languages.check("Forced only", "forced", languages.forced),
-                    languages.check("Include HI", "hi", languages.hi),
-                    languages.check("Skip matching audio", "audio_exclude", languages.audio),
-                    sk::checkbox_row("check-row", "Upgrades", p_upgrade),
-                    sk::checkbox_row("check-row", "Auto-Sync", p_sync),
-                ],
+            sk::checkbox_row("check-row", "Use as the library default", p_default),
+            sk::details_box(
+                "subbox",
+                "field-label",
+                sk::text("Matching, upgrades and timing"),
+                vec![sk::el(
+                    "stack g-8",
+                    vec![
+                        sk::labelled_control(
+                            "Stop checking later languages when these subtitles are present",
+                            sk::select_ex(
+                                "",
+                                "",
+                                "",
+                                Box::new(move || p_cutoff.get()),
+                                Box::new(move |v| p_cutoff.set(v)),
+                                Box::new(move || {
+                                    let mut options = vec![(String::new(), "All languages".into())];
+                                    for item in languages.items.get() {
+                                        let code = s_field(&item, &["lang"]);
+                                        if !options.iter().any(|(key, _)| key == code) {
+                                            options.push((
+                                                code.to_string(),
+                                                languages
+                                                    .catalog
+                                                    .with(|c| language_display(c, code).1),
+                                            ));
+                                        }
+                                    }
+                                    let prev = p_cutoff.get();
+                                    if !options.iter().any(|(key, _)| key == &prev) {
+                                        options.push((
+                                            prev.clone(),
+                                            crate::api::fmt_suf(&prev, " (no longer selected)"),
+                                        ));
+                                    }
+                                    options
+                                }),
+                            ),
+                        ),
+                        sk::el2(
+                            "two-col",
+                            sk::field_input_ty(
+                                "Minimum match for episodes (%)",
+                                "number",
+                                "70",
+                                p_min_ep,
+                            ),
+                            sk::field_input_ty(
+                                "Minimum match for movies (%)",
+                                "number",
+                                "75",
+                                p_min_mv,
+                            ),
+                        ),
+                        languages.check(
+                            "Only forced subtitles for foreign-language dialogue",
+                            "forced",
+                            languages.forced,
+                        ),
+                        languages.check(
+                            "Include captions for deaf and hard-of-hearing viewers",
+                            "hi",
+                            languages.hi,
+                        ),
+                        languages.check(
+                            "Skip full subtitles when the audio matches",
+                            "audio_exclude",
+                            languages.audio,
+                        ),
+                        sk::checkbox_row(
+                            "check-row",
+                            "Replace subtitles with better matches",
+                            p_upgrade,
+                        ),
+                        sk::checkbox_row("check-row", "Automatically sync subtitle timing", p_sync),
+                    ],
+                )],
             ),
             sk::el2(
                 "flex",
@@ -721,46 +813,45 @@ pub(super) fn render_subtitles_tab(ctx: ProfilesCtx) -> AnyView {
                     Box::new(move || saving.get() || !app.is_module_running("media-subtitles")),
                     Box::new(save_profile),
                 ),
-                sk::show_if_boxed(
-                    Box::new(move || edit_base.get().is_some()),
-                    Box::new(move || {
-                        sk::btn_boxed("btn sm", "Cancel".to_string(), false, Box::new(reset_form))
-                    }),
-                ),
+                sk::btn("btn sm", "Cancel", reset_form),
             ),
         ],
     );
 
     let profiles_card = sk::el3(
         "card",
-        sk::el2(
-            "card-head",
-            sk::dyn_v_boxed(Box::new(move || {
-                sk::div_t(
-                    "card-title",
-                    crate::api::fmt_wrap(
-                        "Subtitle Language Profiles (",
-                        &profiles.get().len(),
-                        ")",
-                    ),
-                )
-            })),
-            sk::show_if_boxed(
-                Box::new(move || edit_base.get().is_some()),
-                Box::new(move || {
-                    sk::btn_boxed(
-                        "btn xs",
-                        "+ New Profile".to_string(),
-                        false,
-                        Box::new(reset_form),
-                    )
-                }),
-            ),
+        sk::card_head(
+            "Subtitle languages",
+            "Choose which languages Monarr should look for.",
+            vec![sk::show_if(
+                move || !editing.get() && !profile_error.get(),
+                move || {
+                    sk::btn("btn sm", "New profile", move || {
+                        reset_form();
+                        editing.set(true);
+                    })
+                },
+            )],
         ),
         sk::dyn_v_boxed(Box::new(move || {
+            if profile_error.get() {
+                return sk::empty_state_actions(
+                    "Couldn’t load language profiles",
+                    "Retry before editing saved profiles.",
+                    vec![sk::btn("btn", "Retry", move || {
+                        local_tick.update(|v| *v += 1)
+                    })],
+                );
+            }
+            if editing.get() {
+                return sk::empty();
+            }
             let list = profiles.get();
             if list.is_empty() {
-                return sk::empty_state("No subtitle language profiles yet", "");
+                return sk::div_s(
+                    "field-hint",
+                    "Create a profile to choose languages for your library.",
+                );
             }
             let rows: Vec<AnyView> = list
                 .into_iter()
@@ -774,14 +865,14 @@ pub(super) fn render_subtitles_tab(ctx: ProfilesCtx) -> AnyView {
                             .map(|it| {
                                 let tag = s_field(it, &["lang"]);
                                 let (icon, label) = language_display(c, tag);
-                                sk::span_t_title("language-summary", label, icon)
+                                sk::span_t_title("language-summary", label.clone(), crate::api::sbuf!(icon, " ", label))
                             })
                             .collect()
                     });
                     let score_hint = crate::api::sbuf!(
-                        "Min score EP ",
+                        "Minimum match · episodes ",
                         i_field(&p, &["min_score_episode"]),
-                        "% / MV ",
+                        "% · movies ",
                         i_field(&p, &["min_score_movie"]),
                         "%"
                     );
@@ -800,7 +891,8 @@ pub(super) fn render_subtitles_tab(ctx: ProfilesCtx) -> AnyView {
                             false,
                             Box::new(move || {
                                 let pf = &p_for_edit;
-                                edit_base.set(Some(pf.clone()));
+                                editing.set(true);
+                            edit_base.set(Some(pf.clone()));
                                 p_name.set(s_field(pf, &["name"]).to_string());
                                 languages.load(arr_field(pf, &["items"]).to_vec());
                                 p_cutoff.set(s_field(pf, &["cutoff_lang"]).to_string());
@@ -840,9 +932,11 @@ pub(super) fn render_subtitles_tab(ctx: ProfilesCtx) -> AnyView {
                 .collect();
             sk::el("stack", rows)
         })),
-        editor,
+        sk::hide_when(
+            Box::new(move || !editing.get() || profile_error.get()),
+            editor,
+        ),
     );
-
     let profiles_card = sk::fieldset_dis(
         "subtitle-profile-editor",
         Box::new(move || saving.get()),
@@ -853,13 +947,15 @@ pub(super) fn render_subtitles_tab(ctx: ProfilesCtx) -> AnyView {
         "card stack",
         sk::card_head(
             "Subtitle Providers",
-            "Connect providers with guided setup and write-only Vault sealing",
+            "Enabled providers supply search results. A test sends a sample search to that provider.",
             vec![],
         ),
         sk::dyn_v_boxed(Box::new(move || {
-            let cards: Vec<AnyView> = providers
-                .get()
-                .into_iter()
+            if provider_error.get() {return sk::empty_state_actions("Couldn’t load subtitle providers","Check the connection and try again.",
+                vec![sk::btn("btn","Retry",move ||local_tick.update(|v|*v+=1))]);}
+            let mut rows=providers.get();
+            rows.sort_by_key(|pr|!b_field(pr,&["enabled"]));
+            let cards: Vec<AnyView> = rows.into_iter()
                 .map(|pr| {
                     let pid = s_field(&pr, &["provider", "id"]);
                     let draft = if pid == "subdl" {
@@ -880,18 +976,21 @@ pub(super) fn render_subtitles_tab(ctx: ProfilesCtx) -> AnyView {
 
     sk::el2(
         "stack",
-        sk::show_if_boxed(
-            Box::new(move || !app.is_module_running("media-subtitles")),
-            Box::new(|| {
-                sk::el1(
-                    "banner warn",
-                    sk::span_s(
-                        "",
-                        "Subtitles module is disabled. Enable media-subtitles in Settings → Setup.",
-                    ),
+        sk::show_if(
+            move || !app.is_module_running("media-subtitles"),
+            move || {
+                sk::empty_state_actions(
+                    "Subtitles are off",
+                    "Turn on subtitles to choose languages and connect providers.",
+                    vec![sk::btn("btn primary", "Open module settings", move || {
+                        app.open_modules("media-subtitles")
+                    })],
                 )
-            }),
+            },
         ),
-        sk::el2("stack", providers_card, profiles_card),
+        sk::hide_when(
+            Box::new(move || !app.is_module_running("media-subtitles")),
+            sk::el2("stack", profiles_card, providers_card),
+        ),
     )
 }
