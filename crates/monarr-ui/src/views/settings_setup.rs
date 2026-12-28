@@ -126,13 +126,16 @@ pub(crate) mod set_kit {
     }
 }
 
-const ARCHETYPE_FALLBACKS: &[(&str, &str)] = &[
-    ("catalog_acquisition", "Catalog Acquisition"),
-    ("discovery_and_signal", "Discovery & Signal"),
-    ("transport_and_lifecycle", "Transport & Seed Lifecycle"),
-    ("post_import_ops", "Post-Import Ops"),
-    ("policy_and_scoring", "Policy & Scoring-as-Code"),
-    ("requests_and_ops", "Requests, Retention & Ops"),
+const MODULE_GROUPS: &[(&str, &str)] = &[
+    ("catalog_acquisition", "Library & feeds"),
+    ("discovery_and_signal", "Search, announcements & calendar"),
+    ("transport_and_lifecycle", "Downloads, sharing & seeding"),
+    ("post_import_ops", "Subtitles, files & collections"),
+    ("policy_and_scoring", "Release rules & scoring"),
+    (
+        "requests_and_ops",
+        "Requests, notifications & server features",
+    ),
 ];
 
 fn pct_of(done: i64, total: i64) -> f64 {
@@ -158,7 +161,10 @@ fn mod_matches_query(m: &Value, arch_title: &str, arch_slug: &str, q: &str) -> b
     if q.is_empty() {
         return true;
     }
-    if arch_title.to_ascii_lowercase().contains(q) || arch_slug.to_ascii_lowercase().contains(q) {
+    if module_id(m).eq_ignore_ascii_case(q)
+        || arch_title.to_ascii_lowercase().contains(q)
+        || arch_slug.to_ascii_lowercase().contains(q)
+    {
         return true;
     }
     for key in [
@@ -187,8 +193,6 @@ fn mod_matches_query(m: &Value, arch_title: &str, arch_slug: &str, q: &str) -> b
 
 struct EcoGroup {
     title: String,
-    description: String,
-    total_count: usize,
     modules: Vec<(Value, ModuleStatus)>,
 }
 
@@ -203,68 +207,82 @@ fn merge_module_with_live(eco_mod: &Value, live_opt: Option<&Value>) -> Value {
     merged
 }
 
+fn module_id(row: &Value) -> &str {
+    canonical_mod_id(s_field(row, &["id", "name"]))
+}
+
 #[inline(never)]
 fn build_ecosystem_groups(eco: &Value, live_modules: &[Value], query: &str) -> Vec<EcoGroup> {
     let q = query.trim().to_ascii_lowercase();
     let arches = arr_field(eco, &["archetypes"]);
-    if !arches.is_empty() {
-        return arches
+    let mut groups = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for a in arches {
+        let slug = s_field(a, &["archetype"]);
+        let heading = s_field(a, &["display_name"]);
+        let title = MODULE_GROUPS
             .iter()
-            .map(|a| {
-                let slug = s_field(a, &["archetype"]).to_string();
-                let title = s_field(a, &["display_name"]).to_string();
-                let description = s_field(a, &["description"]).to_string();
-                let raw_mods = arr_field(a, &["modules"]);
-                let total_count = a
-                    .get("module_count")
-                    .and_then(Value::as_u64)
-                    .map(|n| n as usize)
-                    .unwrap_or(raw_mods.len());
-                let modules = raw_mods
-                    .iter()
-                    .map(|m| {
-                        let id = canonical_mod_id(s_field(m, &["id", "name"]));
-                        let live = live_modules.iter().find(|lm| {
-                            canonical_mod_id(s_field(lm, &["id", "name"])).eq_ignore_ascii_case(id)
-                        });
-                        merge_module_with_live(m, live)
-                    })
-                    .filter(|m| mod_matches_query(m, &title, &slug, &q))
-                    .map(|m| {
-                        let st = parse_module_status(&m);
-                        (m, st)
-                    })
-                    .collect();
-                EcoGroup {
-                    title,
-                    description,
-                    total_count,
-                    modules,
-                }
-            })
-            .collect();
-    }
-    ARCHETYPE_FALLBACKS
-        .iter()
-        .map(|(slug, title)| {
-            let matching: Vec<(Value, ModuleStatus)> = live_modules
+            .find(|(k, _)| k.eq_ignore_ascii_case(slug))
+            .map_or(heading, |(_, label)| *label);
+        let mut modules = Vec::new();
+        for row in arr_field(a, &["modules"]) {
+            let id = module_id(row);
+            seen.insert(id);
+            let live = live_modules
                 .iter()
-                .filter(|m| s_field(m, &["archetype"]).eq_ignore_ascii_case(slug))
-                .filter(|m| mod_matches_query(m, title, slug, &q))
-                .map(|m| (m.clone(), parse_module_status(m)))
-                .collect();
-            let total_count = live_modules
-                .iter()
-                .filter(|m| s_field(m, &["archetype"]).eq_ignore_ascii_case(slug))
-                .count();
-            EcoGroup {
-                title: (*title).to_string(),
-                description: String::new(),
-                total_count,
-                modules: matching,
+                .find(|m| module_id(m).eq_ignore_ascii_case(id));
+            let m = merge_module_with_live(row, live);
+            if mod_matches_query(&m, title, slug, &q) || heading.to_ascii_lowercase().contains(&q) {
+                let st = parse_module_status(&m);
+                modules.push((m, st));
             }
-        })
-        .collect()
+        }
+        groups.push(EcoGroup {
+            title: title.into(),
+            modules,
+        });
+    }
+
+    // The live service list can arrive before the catalog or contain a newer feature.
+    // Always keep those controls reachable, even when group metadata is missing.
+    for m in live_modules {
+        if seen.iter().any(|id| id.eq_ignore_ascii_case(module_id(m))) {
+            continue;
+        }
+        let slug = s_field(m, &["archetype"]);
+        let title = MODULE_GROUPS
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(slug))
+            .map_or("Other features", |(_, label)| *label);
+        if !mod_matches_query(m, title, slug, &q) {
+            continue;
+        }
+        let entry = (m.clone(), parse_module_status(m));
+        if let Some(group) = groups.iter_mut().find(|group| group.title == title) {
+            group.modules.push(entry);
+        } else {
+            groups.push(EcoGroup {
+                title: title.into(),
+                modules: vec![entry],
+            });
+        }
+    }
+
+    // Exact IDs from shortcuts take priority over text in group names and descriptions.
+    // A partial search and the multi-feature "media-" shortcut still return all matches.
+    if !q.is_empty()
+        && groups
+            .iter()
+            .flat_map(|g| &g.modules)
+            .any(|(m, _)| module_id(m).eq_ignore_ascii_case(&q))
+    {
+        for group in &mut groups {
+            group
+                .modules
+                .retain(|(m, _)| module_id(m).eq_ignore_ascii_case(&q));
+        }
+    }
+    groups
 }
 
 fn ptr_str(v: &Value, ptr: &str) -> String {
@@ -390,89 +408,111 @@ fn readiness_tile(
 }
 
 #[inline(never)]
-fn render_module_row(m: &Value, include_err: bool, right_kids: Vec<AnyView>) -> (String, AnyView) {
+fn render_module_row(
+    m: &Value,
+    include_err: bool,
+    mut right_kids: Vec<AnyView>,
+) -> (String, AnyView) {
     let id = s_field(m, &["id", "name"]).to_string();
     let dn = s_field(m, &["display_name"]);
-    let name = if dn.is_empty() {
-        id.clone()
-    } else {
-        dn.to_string()
+    let name = if dn.is_empty() { id.as_str() } else { dn };
+    let key = canonical_mod_id(&id);
+    let desc = s_field(m, &["description", "shared_foundation"]);
+    let purpose = match key {
+        "indexers" => "Search connected sites for releases.",
+        "bt-external" => "Send torrents to qBittorrent or Transmission and track downloads.",
+        "usenet" => "Download releases from a Usenet provider using NZB files.",
+        "media-tv" => "Track series and find missing episodes or upgrades.",
+        "media-movies" => "Find, download and organize movies.",
+        "media-subtitles" => "Find subtitles for movies and episodes.",
+        "media-feeds" => "Import videos and podcasts from feeds.",
+        "media-music" => "Organize artists, albums and tracks.",
+        "media-books" => "Organize books and audiobooks.",
+        "media-illustrated" => "Organize comics and manga.",
+        "cross-seed" => "Share files you already have on other trackers.",
+        "guardian" => "Protect downloads that still need to seed or have linked library files.",
+        "racer" => "Match tracker announcements in IRC chat to your download filters.",
+        "transcode" => "Convert media files to other formats.",
+        "integrity" => "Check for damaged or unreadable files.",
+        "collections" => "Group titles into collections and sync them with Plex.",
+        "policy-sync" => "Apply shared quality settings and release preferences.",
+        "requests" => "Let people request movies or TV seasons and report playback problems.",
+        "retention" => "Review older titles for cleanup using watch history and seeding rules.",
+        "notifications" => "Send alerts about downloads, requests and other activity.",
+        "live-tv" => "Watch live channels and browse the program guide.",
+        "horizon" => "Track upcoming premieres and new releases.",
+        "media-server" => "Stream files directly from your library.",
+        "plex" => "Sync your Plex library and see what’s playing.",
+        "web" => "Run this dashboard and connect other apps to Monarr.",
+        "mcp" => "Let an assistant use Monarr tools with the permissions you grant.",
+        "swarm" => "Share files with trusted peers in a private group.",
+        _ => desc,
     };
-    let desc = s_field(m, &["description", "shared_foundation"]).to_string();
-    let upstream = join_arr_str(m, "upstream_projects");
-    let aliases = join_arr_str(m, "aliases");
-    let deps = join_arr_str(m, "dependencies");
-    let blocked_deps = join_arr_str(m, "blocked_dependencies");
-    let op_qual = m.get("operationally_qualified").and_then(Value::as_bool);
-    let qual_status = s_field(m, &["qualification_status"]);
-    let restart_req = m.get("restart_required").and_then(Value::as_bool) == Some(true);
-    let healthy = m.get("healthy").and_then(Value::as_bool);
-    let compiled = m.get("compiled").and_then(Value::as_bool).unwrap_or(true);
-
-    let mut head_badges = vec![d::strong_t(name), d::span_t("badge mono", id.clone())];
-    if compiled {
-        let is_h = healthy == Some(true);
-        head_badges.push(d::span_t(
-            if is_h { "badge ok" } else { "badge info" },
-            if is_h { "Healthy" } else { "Compiled" }.to_string(),
+    let mut body = vec![d::strong_t(name.to_owned())];
+    if !purpose.is_empty() {
+        body.push(d::div_t("field-hint", purpose.to_owned()));
+    }
+    if m["operationally_qualified"].as_bool() == Some(false) {
+        let caution = match key {
+            "usenet" => {
+                "Experimental. Archive extraction and repair have limited support. Restart Monarr after changing server settings."
+            }
+            "media-music" | "media-books" | "media-illustrated" => {
+                "Preview only. Automatic downloads are off."
+            }
+            "retention" => "Cleanup moves are reversible. Permanent deletion is off.",
+            "media-feeds" => "Scheduled cleanup only previews what would be removed.",
+            "swarm" => "Preview only. Some features are still in development.",
+            _ => match s_field(m, &["qualification_note"]) {
+                "" => "Preview only.",
+                note => note,
+            },
+        };
+        body.push(d::div_t("field-hint fg-warn", caution.to_owned()));
+    }
+    if b_field(m, &["restart_required"]) && key != "swarm" {
+        body.push(d::div_s(
+            "field-hint fg-warn",
+            "Restart Monarr to apply changes.",
         ));
     }
-    if op_qual == Some(false) {
-        let lbl = if qual_status.is_empty() {
-            "Preview"
-        } else {
-            qual_status
-        };
-        head_badges.push(d::span_t("badge warn", lbl.to_string()));
-    }
-    if restart_req {
-        head_badges.push(crate::components::dom::span_s(
-            "badge warn",
-            "Restart Required",
-        ));
+    let err = s_field(m, &["last_error"]);
+    if include_err && !err.is_empty() {
+        body.push(d::div_t("field-hint fg-danger", err.to_owned()));
     }
 
-    let mut left_kids = vec![d::el("flex wrap g-6", head_badges)];
-    if !desc.is_empty() {
-        left_kids.push(d::div_t("field-hint", desc));
-    }
-    if !upstream.is_empty() || !aliases.is_empty() {
-        let txt = match (upstream.is_empty(), aliases.is_empty()) {
-            (false, false) => crate::api::sbuf!("Parity: ", upstream, " · Aliases: ", aliases),
-            (false, true) => crate::api::fmt_pre("Parity: ", &upstream),
-            _ => crate::api::fmt_pre("Aliases: ", &aliases),
-        };
-        left_kids.push(d::div_t("field-hint mono", txt));
-    }
-    if !deps.is_empty() {
-        let cls = if blocked_deps.is_empty() {
-            "field-hint"
-        } else {
-            "field-hint fg-warn"
-        };
-        let dep_txt = if blocked_deps.is_empty() {
-            crate::api::fmt_pre("Requires: ", &deps)
-        } else {
-            crate::api::sbuf!("Requires: ", deps, " (Blocked: ", blocked_deps, ")")
-        };
-        left_kids.push(d::div_t(cls, dep_txt));
-    }
-    let lifecycle_note = s_field(m, &["lifecycle_note", "qualification_note"]);
-    if !lifecycle_note.is_empty() && (restart_req || op_qual == Some(false)) {
-        left_kids.push(d::div_t("field-hint", lifecycle_note.to_string()));
-    }
-    if include_err {
-        let last_err = s_field(m, &["last_error"]).to_string();
-        if !last_err.is_empty() {
-            left_kids.push(d::div_t("field-hint fg-danger", last_err));
+    let mut details = vec![d::div_t("mono", crate::api::fmt_pre("Module ID · ", &id))];
+    for (field, label) in [
+        ("aliases", "Other names · "),
+        ("upstream_projects", "Related projects · "),
+        ("restart_triggers", "Restart after changing · "),
+    ] {
+        let values = join_arr_str(m, field);
+        if !values.is_empty() {
+            details.push(d::div_t("", crate::api::fmt_pre(label, &values)));
         }
     }
-    let row = crate::components::dom::el2(
-        "subbox row",
-        d::el("mw-0 f-1", left_kids),
-        d::el("flex wrap", right_kids),
-    );
-    (id, row)
+    let qualification = s_field(m, &["qualification_status"]);
+    if !qualification.is_empty() {
+        details.push(d::div_t(
+            "mono",
+            crate::api::fmt_pre("Qualification · ", qualification),
+        ));
+    }
+    for field in ["description", "qualification_note", "lifecycle_note"] {
+        let value = s_field(m, &[field]);
+        if !value.is_empty() && value != purpose {
+            details.push(d::div_t("", value.to_owned()));
+        }
+    }
+    right_kids.push(d::details_box(
+        "setup-paths field-hint mw-0",
+        "",
+        d::text("Technical details"),
+        vec![d::el("stack g-4", details)],
+    ));
+    body.push(d::el("row g-6", right_kids));
+    (id, d::el("subbox stack g-4 brk-word", body))
 }
 
 fn module_block(m: &Value, st: ModuleStatus, locked: bool) -> Option<String> {
@@ -542,13 +582,55 @@ pub(crate) fn runtime_locked(status: &Value) -> bool {
 }
 
 pub(crate) fn module_actions(app: AppState, m: &Value, st: ModuleStatus) -> AnyView {
+    fn module_name(row: &Value) -> &str {
+        match s_field(row, &["display_name"]) {
+            "" => s_field(row, &["id", "name"]),
+            name => name,
+        }
+    }
+
     let id = s_field(m, &["id", "name"]).to_string();
     let enabled = b_field(m, &["enabled"]);
     let locked = !app.auth.get().is_admin || app.status.with(runtime_locked);
-    let mut kids = vec![d::status_badge(st.badge_tone(), st.label().to_string())];
+    let mut kids = Vec::new();
+    if st != ModuleStatus::NotCompiled {
+        let label = if st == ModuleStatus::Degraded {
+            "Running with issues"
+        } else {
+            st.label()
+        };
+        kids.push(d::status_badge(st.badge_tone(), label.to_owned()));
+    }
+    let blocked = str_list(m, "blocked_dependencies");
+    let mut required = str_list(m, "dependencies");
+    for dep in &blocked {
+        if !required.contains(dep) {
+            required.push(dep.clone());
+        }
+    }
+    for dep in required {
+        let name = app.modules.with_untracked(|rows| {
+            rows.iter()
+                .find(|r| canonical_mod_id(s_field(r, &["id", "name"])) == canonical_mod_id(&dep))
+                .map(module_name)
+                .unwrap_or(&dep)
+                .to_owned()
+        });
+        if blocked.contains(&dep) {
+            kids.push(d::div_t(
+                "field-hint fg-warn",
+                format!("Requires {name} to be running."),
+            ));
+        } else {
+            kids.push(d::div_t("field-hint", format!("Requires {name}.")));
+        }
+    }
     if let Some(reason) = module_block(m, st, locked) {
-        kids.push(d::span_t("field-hint", reason));
+        if blocked.is_empty() || !reason.starts_with("Enable dependencies first") {
+            kids.push(d::span_t("field-hint", reason));
+        }
     } else {
+        let name = module_name(m).to_owned();
         let impacted = app.modules.with_untracked(|rows| {
             rows.iter()
                 .filter(|row| {
@@ -557,7 +639,7 @@ pub(crate) fn module_actions(app: AppState, m: &Value, st: ModuleStatus) -> AnyV
                             .iter()
                             .any(|d| canonical_mod_id(d) == canonical_mod_id(&id))
                 })
-                .map(|row| s_field(row, &["id"]).to_string())
+                .map(module_name)
                 .collect::<Vec<_>>()
                 .join(", ")
         });
@@ -570,12 +652,13 @@ pub(crate) fn module_actions(app: AppState, m: &Value, st: ModuleStatus) -> AnyV
         } else if !impacted.is_empty() {
             format!("May interrupt {impacted}.")
         } else {
-            "No dependent modules detected; disabling stops this service immediately.".into()
+            "No other modules were found that require this service.".into()
         };
         let target = id.clone();
         let action = if enabled { "Disable" } else { "Enable" };
+        let label = format!("{action} {name}");
         kids.push(view! {
-            <button type="button" class="btn xs" aria-label=format!("{action} {id}")
+            <button type="button" class="btn xs" aria-label=label
                 disabled=move || app.module_change.get().is_some()
                 on:click=move |_| {
                     if app.module_change.get_untracked().is_some() || !app.auth.get_untracked().is_admin
@@ -583,15 +666,15 @@ pub(crate) fn module_actions(app: AppState, m: &Value, st: ModuleStatus) -> AnyV
                     if enabled {
                         let key = target.clone();
                         app.danger_confirm.set(Some(crate::state::DangerConfirmReq {
-                            title: format!("Disable module {key}?"),
-                            subtitle: format!("Runtime module: {key}"),
+                            title: format!("Disable {name}?"),
+                            subtitle: "This stops the service immediately.".into(),
                             blast_summary: warning.clone(),
                             confirm_label: "Disable Module".to_string(),
                             ack_label: Some("I understand disabling this module stops its active service.".to_string()),
                             endpoint: crate::api::fmt_wrap("/api/v1/modules/", &url_encode(&key), "/toggle"),
                             method: "POST".to_string(),
                             payload: json!({ "enabled": false }),
-                            on_done_msg: format!("Module {key} disabled"),
+                            on_done_msg: format!("{name} disabled"),
                         }));
                         return;
                     }
@@ -1082,9 +1165,6 @@ fn render_readiness_section(
             )
         }));
     }
-    if app.incognito.get() {
-        root_preview.clear();
-    }
     let roots_tile = readiness_tile(
         "Library folders",
         d::status_badge(
@@ -1128,7 +1208,9 @@ fn render_readiness_section(
                     "Set media_roots and download_roots under [storage] in monarr.toml.".into()
                 },
             ),
-            if root_preview.is_empty() {
+            if app.incognito.get() {
+                d::div_s("field-hint", "Folder paths are hidden in Private mode.")
+            } else if root_preview.is_empty() {
                 d::empty()
             } else {
                 view! { <details class="setup-paths" id="setup-folders" open=!roots_ok>
@@ -1655,7 +1737,10 @@ fn render_readiness_section(
 
     let tiles = match goal {
         Goal::Download => vec![roots_tile, clients_tile, idx_tile, meta_tile],
-        Goal::Browse => vec![roots_tile],
+        Goal::Browse => vec![view! {
+            <div id="setup-folder-check" tabindex="-1">{roots_tile}</div>
+        }
+        .into_any()],
         _ => vec![clients_tile],
     };
     let mut content = vec![meter];
@@ -2841,7 +2926,9 @@ fn render_qbit_fleet_card(
 }
 
 pub fn setup_workspace() -> AnyView {
+    use crate::state::SetupTarget;
     let app = expect_context::<AppState>();
+    let arrival = app.setup_target.get_untracked();
     let live_cfg = d::sig_null();
     let cfg_err = d::sig_opt_str();
     let optional_open = d::sig_bool(false);
@@ -2863,11 +2950,9 @@ pub fn setup_workspace() -> AnyView {
     let port_busy = d::sig_bool(false);
     let mod_search = d::sig_str("");
     Effect::new(move |_| {
-        use crate::state::SetupTarget;
         let Some(target) = app.setup_target.get() else {
             return;
         };
-        app.setup_target.set(None);
         match target {
             SetupTarget::Modules(filter) => {
                 mod_search.set(filter.to_owned());
@@ -2878,9 +2963,32 @@ pub fn setup_workspace() -> AnyView {
             }
             SetupTarget::Folders => {
                 checks.choice.set(Goal::Browse.key().into());
-                request_animation_frame(|| open_setup_section("setup-folders"));
+                // Both replies rebuild the folder card. Focusing its loading
+                // placeholder would lose the user's place on the next reply.
+                if onboarding_err.with(Option::is_none)
+                    && (onboarding.with(Value::is_null)
+                        || (live_cfg.with(Value::is_null) && cfg_err.with(Option::is_none)))
+                {
+                    return;
+                }
+                request_animation_frame(|| {
+                    if crate::api::document()
+                        .get_element_by_id("setup-folders")
+                        .is_some()
+                    {
+                        open_setup_section("setup-folders");
+                    } else if let Some(card) =
+                        crate::api::document().get_element_by_id("setup-folder-check")
+                    {
+                        if let Ok(el) = wasm_bindgen::JsCast::dyn_into::<web_sys::HtmlElement>(card)
+                        {
+                            let _ = el.focus();
+                        }
+                    }
+                });
             }
         }
+        app.setup_target.set(None);
     });
 
     Effect::new(move |_| {
@@ -3080,7 +3188,8 @@ pub fn setup_workspace() -> AnyView {
             let live_mods = app.modules.get();
             let q = mod_search.get();
             let groups = build_ecosystem_groups(&eco_val, &live_mods, &q);
-            let total_groups = groups.len();
+            let searching = !q.trim().is_empty();
+            let single = groups.iter().map(|g| g.modules.len()).sum::<usize>() == 1;
             let mut domain_sections: Vec<AnyView> = Vec::new();
             if let Some(err) = eco_err.get() {
                 domain_sections.push(warn_banner_pre(
@@ -3101,34 +3210,32 @@ pub fn setup_workspace() -> AnyView {
                 if compiled_in_grp.is_empty() {
                     continue;
                 }
-                let shown = compiled_in_grp.len();
-                let header = crate::components::dom::el2(
-                    "row",
-                    crate::components::dom::el2(
-                        "stack g-2",
-                        d::span_t("field-label caps", grp.title),
-                        if !grp.description.is_empty() {
-                            d::div_t("field-hint", grp.description)
-                        } else {
-                            d::empty()
-                        },
-                    ),
-                    d::span_t(
-                        "badge mono",
-                        crate::api::sbuf!(shown, " / ", grp.total_count),
-                    ),
+                let count = compiled_in_grp.len();
+                let attention = compiled_in_grp.iter().any(|(m, status)| {
+                    matches!(status, ModuleStatus::Failed | ModuleStatus::Degraded)
+                        || b_field(m, &["restart_required"])
+                        || (b_field(m, &["enabled"])
+                            && m.get("dependency_satisfied").and_then(Value::as_bool)
+                                == Some(false))
+                });
+                let cards = d::el(
+                    "auto-grid mt-10",
+                    compiled_in_grp
+                        .into_iter()
+                        .map(|(m, st)| render_module_card(app, m, st))
+                        .collect(),
                 );
-                domain_sections.push(crate::components::dom::el2(
-                    "stack g-8",
-                    header,
-                    d::el(
-                        "auto-grid",
-                        compiled_in_grp
-                            .into_iter()
-                            .map(|(m, st)| render_module_card(app, m, st))
-                            .collect(),
-                    ),
-                ));
+                domain_sections.push(if single && searching {
+                    cards
+                } else {
+                    d::details_box_open(
+                        "setup-options",
+                        "",
+                        searching || attention,
+                        d::text_s(format!("{} ({count})", grp.title)),
+                        vec![cards],
+                    )
+                });
             }
 
             let total_caps = live_mods.len();
@@ -3140,13 +3247,9 @@ pub fn setup_workspace() -> AnyView {
                             "Checking which features are available.",
                         )
                     } else {
-                        crate::components::primitives::empty_state_s(
-                            "No matching modules".to_string(),
-                            format!(
-                                "Clear the search to see all {} groups and {} modules.",
-                                total_groups.max(6),
-                                total_caps
-                            ),
+                        d::empty_state(
+                            "No matching modules",
+                            "Choose Show all modules or search by feature or app name.",
                         )
                     }
                 } else {
@@ -3292,19 +3395,28 @@ pub fn setup_workspace() -> AnyView {
 
     let qbit_fleet_card = render_qbit_fleet_card(app, live_cfg, cfg_err, checks);
 
-    crate::components::dom::el4(
+    // Keep the requested section first in both visual and keyboard order.
+    // The setup checklist grows asynchronously and mustn't push it off screen.
+    let connections = view! { <details class="card setup-downloads" id="setup-downloads">
+        <summary>"qBittorrent connections"</summary>
+        {qbit_fleet_card}
+    </details> }
+    .into_any();
+    let modules = view! { <details class="card setup-downloads" id="setup-modules">
+        <summary>"Modules and services"</summary>
+        {modules_card}
+    </details> }
+    .into_any();
+    let (first, second, third) = match arrival {
+        Some(SetupTarget::Modules(_)) => (modules, onboarding_card, connections),
+        Some(SetupTarget::Connections) => (connections, onboarding_card, modules),
+        _ => (onboarding_card, connections, modules),
+    };
+    d::el4(
         "page-wrap",
-        onboarding_card,
-        view! { <details class="card setup-downloads" id="setup-downloads">
-            <summary>"qBittorrent connections"</summary>
-            {qbit_fleet_card}
-        </details> }
-        .into_any(),
-        view! { <details class="card setup-downloads" id="setup-modules">
-            <summary>"Modules and services"</summary>
-            {modules_card}
-        </details> }
-        .into_any(),
+        first,
+        second,
+        third,
         d::details_box(
             "card",
             "",
@@ -3417,6 +3529,30 @@ mod tests {
         update_connection(&mut list, pos, json!({"display_name":"Kitchen"}));
         assert_eq!(list[1]["require_vpn_bound"].as_bool(), Some(true));
         assert_eq!(list[1]["display_name"].as_str(), Some("Kitchen"));
+    }
+
+    #[test]
+    fn setup_shortcuts_prefer_the_feature_to_its_group_and_survive_missing_metadata() {
+        let eco = json!({"archetypes":[{
+            "archetype":"requests_and_ops", "display_name":"Requests and operations",
+            "modules":[{"id":"requests"},{"id":"plex"}]
+        }]});
+        let live = vec![
+            json!({"id":"requests","state":"running"}),
+            json!({"id":"unknown-id"}),
+        ];
+        let exact = build_ecosystem_groups(&eco, &live, "requests");
+        assert_eq!(exact[0].modules.len(), 1);
+        assert_eq!(module_id(&exact[0].modules[0].0), "requests");
+        assert_eq!(exact[0].modules[0].1, ModuleStatus::Running);
+        assert_eq!(
+            build_ecosystem_groups(&eco, &live, "reque")[0]
+                .modules
+                .len(),
+            2
+        );
+        let fallback = build_ecosystem_groups(&Value::Null, &live, "unknown-id");
+        assert_eq!(module_id(&fallback[0].modules[0].0), "unknown-id");
     }
 
     #[test]
