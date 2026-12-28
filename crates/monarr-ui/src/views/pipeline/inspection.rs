@@ -115,11 +115,20 @@ pub(crate) fn valid_hash(hash: &str) -> bool {
     matches!(hash.len(), 40 | 64) && hash.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+// Only qBittorrent supplies map locations per torrent. The Globe endpoint
+// accepts v1 hashes, while the inspector can also open a v2 hash.
+pub(super) fn supports_globe(backend: &str, hash: &str) -> bool {
+    backend.eq_ignore_ascii_case("qbittorrent") && hash.len() == 40 && valid_hash(hash)
+}
+
 pub(super) fn supports_tab(backend: &str, tab: &str) -> bool {
     match tab {
         "general" | "files" => true,
-        "limits" | "peers" => backend == "qbittorrent",
-        "trackers" => matches!(backend, "qbittorrent" | "transmission"),
+        "limits" | "peers" => backend.eq_ignore_ascii_case("qbittorrent"),
+        "trackers" => {
+            backend.eq_ignore_ascii_case("qbittorrent")
+                || backend.eq_ignore_ascii_case("transmission")
+        }
         _ => false,
     }
 }
@@ -180,7 +189,7 @@ pub(super) fn overview(data: &Value) -> AnyView {
             metrics::cell_text(&row, key),
         );
     }
-    if matches!(row.backend.as_str(), "qbittorrent" | "transmission") {
+    if supports_tab(&row.backend, "trackers") {
         paths.push(pk::kv_line(
             if row.is_private {
                 "Private tracker · "
@@ -470,6 +479,22 @@ mod tests {
                 supports_tab(backend, "trackers"),
                 matches!(backend, "qbittorrent" | "transmission")
             );
+        }
+        for tab in ["peers", "limits", "trackers"] {
+            assert!(supports_tab("qBittorrent", tab));
+        }
+    }
+
+    #[test]
+    fn globe_shortcuts_require_a_mappable_transfer() {
+        let hash = "A".repeat(40);
+        for backend in ["qbittorrent", "qBittorrent"] {
+            assert!(supports_globe(backend, &hash));
+            assert!(!supports_globe(backend, &"b".repeat(64)));
+            assert!(!supports_globe(backend, &"z".repeat(40)));
+        }
+        for backend in ["usenet", "monarr_swarm", "transmission", ""] {
+            assert!(!supports_globe(backend, &hash));
         }
     }
 

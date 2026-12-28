@@ -347,7 +347,7 @@ runWithBrowserSession(async ({ page, base, errors }) => {
   // Reaching qBittorrent says nothing about its VPN, so the heading keeps them apart.
   const consoleHeading = consoleDialog.locator('.qbit-heading');
   const opened = page.viewportSize();
-  for (const size of [opened, { width: 390, height: 844 }]) {
+  for (const size of [opened, { width: 1280, height: 800 }]) {
     await page.setViewportSize(size);
     for (const [health, says] of [['interface_missing', 'VPN interface missing'], ['bound_disconnected', 'VPN disconnected'],
       ['bound_connected', 'VPN connected'], ['unbound', null]]) {

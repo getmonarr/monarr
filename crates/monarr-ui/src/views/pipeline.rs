@@ -4073,8 +4073,9 @@ fn transfer_inspector_drawer(
         requests,
     } = inspector;
     refresh_inspector(hash.clone(), inspected_hash, inspect_data, inspect_diag);
-    let backend =
-        Memo::new(move |_| inspect_data.with(|v| s_field(&v["info"], &["backend"]).to_owned()));
+    let backend = Memo::new(move |_| {
+        inspect_data.with(|v| s_field(&v["info"], &["backend"]).to_ascii_lowercase())
+    });
     Effect::new(move |_| {
         let client = backend.get();
         if !client.is_empty() && !inspect_tab.with(|tab| inspection::supports_tab(&client, tab)) {
@@ -4123,7 +4124,7 @@ fn transfer_inspector_drawer(
         k::effect(Box::new(move || {
             if inspect_tab.with(|tab| tab != "general")
                 || inspect_data.with(|v| {
-                    v.get("info").is_none() || s_field(&v["info"], &["backend"]) != "qbittorrent"
+                    !s_field(&v["info"], &["backend"]).eq_ignore_ascii_case("qbittorrent")
                 })
                 || !app.module_active("bt-external")
             {
@@ -4285,6 +4286,8 @@ fn transfer_inspector_drawer(
 
     let h_rm = hash.clone();
     let h_b = hash.clone();
+    let globe_hash = hash.clone();
+    let show_globe = move || backend.with(|client| inspection::supports_globe(client, &globe_hash));
     let h_g = hash.clone();
     let h_exp = hash.clone();
     let h_body = hash.clone();
@@ -4381,15 +4384,14 @@ fn transfer_inspector_drawer(
                     });
                 }),
             ),
-            k::btn(
-                "btn sm",
-                "Globe",
-                Box::new(move || {
-                    app.globe_hash_filter.set(Some(h_g.clone()));
+            d::show_if(show_globe, move || {
+                let target = h_g.clone();
+                d::btn("btn sm", "Globe", move || {
+                    app.globe_hash_filter.set(Some(target.clone()));
                     inspected_hash.set(None);
                     app.navigate(Route::Globe);
-                }),
-            ),
+                })
+            }),
         ],
     );
     let priority_row = k::div(
@@ -4513,8 +4515,8 @@ fn transfer_inspector_drawer(
         let inf = d.get("info").unwrap_or(&d);
         let is_private = b_field(inf, &["is_private"]);
         let tab = inspect_tab.get();
-        let client = s_field(inf, &["backend"]);
-        if !inspection::supports_tab(client, &tab) {
+        let client = backend.get();
+        if !inspection::supports_tab(&client, &tab) {
             return d::empty();
         }
         let qbit = client == "qbittorrent";
@@ -4529,7 +4531,7 @@ fn transfer_inspector_drawer(
                         "No file list is available yet. Check progress in Overview.",
                     );
                 }
-                if !matches!(client, "qbittorrent" | "transmission") {
+                if !matches!(client.as_str(), "qbittorrent" | "transmission") {
                     return d::el(
                         "stack",
                         files

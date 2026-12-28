@@ -172,6 +172,7 @@ impl Queue {
     fn controls(self, key: String, hash: String) -> AnyView {
         let pause_key = key.clone();
         let inspect = hash.clone();
+        let globe_key = key.clone();
         let globe = hash.clone();
         let paused = Memo::new(move |_| {
             self.by_key.with(|rows| {
@@ -218,14 +219,25 @@ impl Queue {
                 }),
             ),
             toggle,
-            pk::btn_stop(
-                "btn sm",
-                "Globe",
-                Box::new(|| false),
-                Box::new(move || {
-                    self.app.globe_hash_filter.set(Some(globe.clone()));
-                    self.app.navigate(Route::Globe);
-                }),
+            d::show_if(
+                move || {
+                    self.by_key.with(|rows| {
+                        rows.get(&globe_key)
+                            .is_some_and(|r| inspection::supports_globe(&r.backend, &r.hash))
+                    })
+                },
+                move || {
+                    let target = globe.clone();
+                    pk::btn_stop(
+                        "btn sm",
+                        "Globe",
+                        Box::new(|| false),
+                        Box::new(move || {
+                            self.app.globe_hash_filter.set(Some(target.clone()));
+                            self.app.navigate(Route::Globe);
+                        }),
+                    )
+                },
             ),
         )
     }
@@ -233,17 +245,19 @@ impl Queue {
     // Focus follows the (client, hash) key. No per-torrent requests are needed
     // to browse the list or see the live summary with the arrow keys.
     pub(super) fn details(self) -> AnyView {
-        d::dyn_v(move || {
+        // Keep focus on the shortcuts as rates change, but update them if the client changes.
+        let target = Memo::new(move |_| {
             if self.layout.cards.get() {
-                return d::empty();
+                return None;
             }
-            let Some(key) = self.focus.get() else {
-                return d::empty();
-            };
-            let Some(hash) = self
-                .by_key
-                .with_untracked(|m| m.get(&key).map(|r| r.hash.clone()))
-            else {
+            let key = self.focus.get()?;
+            self.by_key.with(|rows| {
+                rows.get(&key)
+                    .map(|r| (key, r.hash.clone(), r.backend.clone()))
+            })
+        });
+        d::dyn_v(move || {
+            let Some((key, hash, backend)) = target.get() else {
                 return d::empty();
             };
             let controls = self.controls(key.clone(), hash.clone());
@@ -254,6 +268,9 @@ impl Queue {
                 ("peers", "Peers"),
                 ("limits", "Limits"),
             ] {
+                if !inspection::supports_tab(&backend, id) {
+                    continue;
+                }
                 let hash = hash.clone();
                 tabs.push(d::btn("btn sm ghost", title, move || {
                     self.inspector.open(hash.clone(), id)
