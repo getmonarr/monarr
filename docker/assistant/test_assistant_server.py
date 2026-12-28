@@ -224,6 +224,143 @@ class AssistantAutoRemediateTests(unittest.TestCase):
         self.assertFalse(p_ret["incident"]["dismissed"])
         self.assertFalse(p_ret["incident"]["auto_repair"])
 
+    def test_guarded_incident_actions_reject_stale_reviews_without_side_effects(self):
+        url = "https://github.com/getmonarr/monarr/pull/42"
+        reviewed = {"status": "verified_pass", "pr_number": 42, "head_sha": "sha-current", "pr_url": url}
+        item = {
+            "id": "inc-1", **reviewed, "tv_alert_id": "alert-1",
+            "verification": {"status": "pass", "head_sha": reviewed["head_sha"]},
+        }
+        with assistant_server._INCIDENTS_LOCK:
+            assistant_server._save_incidents_locked([item])
+
+        with patch.object(assistant_server, "run_cmd", return_value=(0, "", "")) as cmd, \
+             patch.object(assistant_server, "_clear_incident_tv_alerts") as clear, \
+             patch.object(assistant_server, "_enqueue_incident_id", return_value=True) as enqueue:
+            for expected, status in (
+                (None, 400),
+                ({"status": "verified_pass"}, 400),
+                (dict(reviewed, pr_number=True), 400),
+                (dict(reviewed, pr_number=42.0), 400),
+                (dict(reviewed, head_sha=None), 400),
+                (dict(reviewed, pr_url=None), 400),
+                (dict(reviewed, status="verified_fail"), 409),
+                (dict(reviewed, pr_number=41), 409),
+                (dict(reviewed, head_sha="sha-old"), 409),
+                (dict(reviewed, pr_url=url.replace("getmonarr", "other")), 409),
+            ):
+                with self.subTest(expected=expected):
+                    req = {"id": item["id"], "expected": expected, "head_sha": reviewed["head_sha"]}
+                    self.assertEqual(assistant_server.handle_retry_incident(req)[0], status)
+                    self.assertEqual(assistant_server.handle_dismiss_incident(req)[0], status)
+                    self.assertEqual(assistant_server.handle_incident_merge(item["id"], req)[0], status)
+            self.assertEqual(assistant_server.handle_dismiss_incident({"all": True, "expected": reviewed})[0], 400)
+            without_url = dict(reviewed)
+            without_url.pop("pr_url")
+            req = {"id": item["id"], "expected": without_url, "head_sha": reviewed["head_sha"]}
+            self.assertEqual(assistant_server.handle_retry_incident(req)[0], 409)
+            self.assertEqual(assistant_server.handle_incident_merge(item["id"], req)[0], 409)
+            self.assertEqual(assistant_server._get_incident_copy(item["id"]), item)
+            cmd.assert_not_called()
+            clear.assert_not_called()
+            enqueue.assert_not_called()
+
+            live = {"url": url, "number": 42, "state": "OPEN", "headRefOid": "sha-current"}
+            cmd.return_value = (0, json.dumps(live), "")
+            code, result = assistant_server.handle_retry_incident({"id": "inc-1", "expected": reviewed})
+            self.assertEqual(code, 202)
+            self.assertEqual(result["closed_pr"], 42)
+            self.assertEqual(cmd.call_args.args[0][:4], ["gh", "pr", "close", url])
+            enqueue.assert_called_once_with("inc-1")
+            empty = {"status": "queued", "pr_number": 0, "head_sha": ""}
+            req = {"id": "inc-1", "expected": empty}
+            self.assertEqual(assistant_server.handle_dismiss_incident(req)[0], 200)
+            self.assertEqual(assistant_server.handle_dismiss_incident(req)[0], 409)
+
+    def test_guarded_pr_actions_reject_live_drift_and_unconfirmed_close(self):
+        url = "https://github.com/getmonarr/monarr/pull/42"
+        reviewed = {"status": "verified_pass", "pr_number": 42, "head_sha": "sha-current", "pr_url": url}
+        req = {"id": "inc-1", "head_sha": "sha-current", "expected": reviewed}
+        item = {
+            "id": "inc-1", **reviewed, "tv_alert_id": "alert-1",
+            "verification": {"status": "pass", "head_sha": "sha-current"},
+        }
+        with assistant_server._INCIDENTS_LOCK:
+            assistant_server._save_incidents_locked([item])
+        live = {"url": url, "number": 42, "state": "OPEN", "headRefOid": "sha-current"}
+        with patch.object(assistant_server, "run_cmd") as cmd, \
+             patch.object(assistant_server, "_clear_incident_tv_alerts") as clear, \
+             patch.object(assistant_server, "_enqueue_incident_id") as enqueue:
+            for drift in (
+                {"url": url.replace("getmonarr", "other")},
+                {"number": 43},
+                {"headRefOid": "sha-new"},
+                {"state": "CLOSED"},
+            ):
+                with self.subTest(drift=drift):
+                    cmd.return_value = (0, json.dumps({**live, **drift}), "")
+                    self.assertEqual(assistant_server.handle_retry_incident(req)[0], 412)
+                    self.assertEqual(assistant_server.handle_incident_merge("inc-1", req)[0], 412)
+            self.assertTrue(all(call.args[0][:3] == ["gh", "pr", "view"] for call in cmd.call_args_list))
+            cmd.side_effect = [(0, json.dumps(live), ""), (1, "", "close failed")]
+            code, result = assistant_server.handle_retry_incident(req)
+            self.assertEqual(code, 502)
+            self.assertFalse(result["queued"])
+            self.assertEqual(assistant_server._get_incident_copy("inc-1"), item)
+            clear.assert_not_called()
+            enqueue.assert_not_called()
+
+            cmd.side_effect = [(0, json.dumps(live), ""), (0, "Closed", "")]
+            enqueue.return_value = False
+            code, result = assistant_server.handle_retry_incident(req)
+            self.assertEqual(code, 429)
+            self.assertEqual(result["closed_pr"], 42)
+            self.assertFalse(result["queued"])
+
+    def test_guarded_merge_rechecks_incident_around_github_calls(self):
+        url = "https://github.com/getmonarr/monarr/pull/42"
+        reviewed = {"status": "verified_pass", "pr_number": 42, "head_sha": "sha-reviewed", "pr_url": url}
+        req = {"head_sha": reviewed["head_sha"], "expected": reviewed}
+        item = {
+            "id": "inc-1", **reviewed,
+            "verification": {"status": "pass", "head_sha": reviewed["head_sha"]},
+        }
+
+        def fake_gh(cmd, **kwargs):
+            if "mergeCommit,mergedAt" in cmd:
+                self.assertEqual(cmd[3], url)
+                if change_during == "pending":
+                    return 0, '{"mergedAt":null,"mergeCommit":null}', ""
+                return 0, '{"mergeCommit":{"oid":"merged-sha"}}', ""
+            if cmd[2] == "merge":
+                self.assertEqual(cmd[3], url)
+                self.assertEqual(cmd[cmd.index("--match-head-commit") + 1], "sha-reviewed")
+            if cmd[2] == change_during:
+                assistant_server._update_incident("inc-1", pr_number=43, tv_alert_id="new-alert")
+            return 0, json.dumps({"state": "OPEN", "headRefOid": "sha-reviewed", "url": url, "number": 42}), ""
+
+        for change_during, status in (("view", 409), ("merge", 200), ("pending", 502)):
+            with self.subTest(change_during=change_during), \
+                 patch.object(assistant_server, "REPO_DIR", self.cfg_dir), \
+                 patch.object(assistant_server, "run_cmd", side_effect=fake_gh) as cmd, \
+                 patch.object(assistant_server, "_clear_incident_tv_alerts") as clear:
+                with assistant_server._INCIDENTS_LOCK:
+                    assistant_server._save_incidents_locked([item])
+                code, payload = assistant_server.handle_incident_merge("inc-1", req)
+                self.assertEqual(code, status)
+                if change_during == "view":
+                    self.assertEqual(cmd.call_count, 1)
+                elif change_during == "pending":
+                    self.assertFalse(payload["ok"])
+                    self.assertNotIn("merged", payload)
+                else:
+                    self.assertTrue(payload["merged"])
+                    self.assertEqual(payload["pr_number"], 42)
+                replacement = assistant_server._get_incident_copy("inc-1")
+                self.assertEqual(replacement["pr_number"], 42 if change_during == "pending" else 43)
+                self.assertEqual(replacement["status"], "verified_pass")
+                clear.assert_not_called()
+
     def test_sync_compat_mode_waits_and_returns_flat_schema(self):
         assistant_server.handle_update_config({"auto_repair_enabled": True})
         verdict_json = '{"root_cause":"UI null deref","severity":"warning","remediation_kind":"code_fix","safe_to_auto_repair":true,"confidence":"high","proposed_fix":"Guard null","affected_files":["crates/monarr-web/src/ui/app.js"],"operator_steps":[]}'
@@ -1756,6 +1893,9 @@ class AssistantAutoRemediateTests(unittest.TestCase):
             changed_files=["crates/monarr-clients/src/qbit_sync.rs"],
             blast_radius="low",  # even if stale cached blast_radius is lower
         )
+        _, preview = assistant_server.handle_list_incidents()
+        self.assertEqual(preview["incidents"][0]["blast_radius"], "high")
+        self.assertEqual(assistant_server._get_incident_copy(inc_id)["blast_radius"], "low")
         cfg = assistant_server.load_config()
         cfg["auto_merge_enabled"] = True
         assistant_server.save_config(cfg)

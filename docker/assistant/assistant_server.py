@@ -1414,6 +1414,41 @@ def extract_pr_number(pr_url):
     return int(m.group(1)) if m else None
 
 
+def _incident_pr_url(item):
+    return item.get("pr_url") or (item.get("repair") or {}).get("pr_url") or ""
+
+
+def _incident_pr_number(item):
+    return item.get("pr_number") or extract_pr_number(_incident_pr_url(item))
+
+
+def _incident_action_error(req, item):
+    """Compare a reviewed incident under _INCIDENTS_LOCK. Older clients omit expected."""
+    if "expected" not in req:
+        return None
+    expected = req["expected"]
+    if (
+        not isinstance(expected, dict)
+        or expected.keys() - {"pr_url"} != {"status", "pr_number", "head_sha"}
+        or not isinstance(expected.get("pr_url", ""), str)
+        or not isinstance(expected["status"], str)
+        or not expected["status"].strip()
+        or type(expected["pr_number"]) is not int
+        or expected["pr_number"] < 0
+        or not isinstance(expected["head_sha"], str)
+    ):
+        return 400, {"ok": False, "error": "Invalid incident review details."}
+    if (
+        item.get("dismissed")
+        or expected["status"] != item.get("status")
+        or expected["pr_number"] != (_incident_pr_number(item) or 0)
+        or ("pr_url" in expected and expected["pr_url"] != _incident_pr_url(item))
+        or expected["head_sha"] != (item.get("head_sha") or (item.get("repair") or {}).get("head_sha") or "")
+    ):
+        return 409, {"ok": False, "error": "Incident changed. Review it again."}
+    return None
+
+
 _HIGH_BLAST_PREFIXES = (
     "crates/monarr-db/migrations",
     "crates/monarr-guardian/",
@@ -1440,6 +1475,13 @@ def classify_blast_radius(changed_files):
         if any(path.startswith(p) or path == p for p in _MEDIUM_BLAST_PREFIXES):
             return "medium"
     return "low"
+
+
+def _incident_blast_radius(item):
+    rank = {"low": 0, "medium": 1, "high": 2}
+    stored = str(item.get("blast_radius") or "low").strip().lower()
+    computed = classify_blast_radius(item.get("changed_files"))
+    return stored if rank.get(stored, 0) >= rank[computed] else computed
 
 
 def sweep_zombie_incidents_on_startup():
@@ -1489,12 +1531,14 @@ def _get_incident_copy(incident_id):
     return None
 
 
-def _update_incident(incident_id, **fields):
+def _update_incident(incident_id, *, guard_request=None, **fields):
     with _INCIDENTS_LOCK:
         items = _load_incidents_locked()
         updated = None
         for item in items:
             if item.get("id") == incident_id:
+                if guard_request is not None and _incident_action_error(guard_request, item):
+                    return None
                 item.update(fields)
                 item["updated_at"] = _utc_now_iso()
                 item["updated_at_epoch"] = time.time()
@@ -2183,6 +2227,9 @@ def handle_list_incidents(include_dismissed=False):
         visible = [i for i in items if not i.get("dismissed")]
     else:
         visible = list(items)
+    for item in visible:
+        if item.get("changed_files") or item.get("blast_radius") or _incident_pr_number(item):
+            item["blast_radius"] = _incident_blast_radius(item)
     active_count = sum(
         1 for i in items if i.get("status") in ("queued", "researching", "remediating")
     )
@@ -2198,6 +2245,8 @@ def handle_list_incidents(include_dismissed=False):
 
 def handle_dismiss_incident(req):
     dismiss_all = bool(req.get("all"))
+    if dismiss_all and "expected" in req:
+        return 400, {"ok": False, "error": "Review one incident at a time."}
     inc_id = str(req.get("incident_id") or req.get("id") or "").strip()
     if not dismiss_all and not inc_id:
         return 400, {"ok": False, "error": "incident_id or all=true is required"}
@@ -2208,6 +2257,9 @@ def handle_dismiss_incident(req):
         matched = False
         for item in items:
             if dismiss_all or item.get("id") == inc_id:
+                error = _incident_action_error(req, item)
+                if error:
+                    return error
                 was_dismissed = bool(item.get("dismissed"))
                 item["dismissed"] = True
                 item["updated_at"] = _utc_now_iso()
@@ -2223,11 +2275,101 @@ def handle_dismiss_incident(req):
     return 200, {"ok": True, "dismissed": True}
 
 
+def _live_pr_target(req, number, head_sha, cwd):
+    """Resolve the checkout's PR, then pin reviewed writes to its verified URL."""
+    guarded = "expected" in req
+    fields = "state,headRefOid,mergeable"
+    if guarded:
+        url = req["expected"].get("pr_url", "")
+        if not head_sha.strip() or not re.fullmatch(
+            rf"https://[A-Za-z0-9.-]+/[A-Za-z0-9-]+/[A-Za-z0-9_.-]+/pull/{number}", url
+        ):
+            return 409, {"ok": False, "error": "A verified pull request link and commit are required."}
+        fields += ",number,url"
+    rc, out, err = run_cmd(
+        ["gh", "pr", "view", str(number), "--json", fields],
+        cwd=cwd,
+        timeout=20,
+    )
+    if rc != 0:
+        return 502, {"ok": False, "error": f"Failed querying GitHub PR #{number}: {err or out}"}
+    try:
+        info = json.loads(out or "{}")
+    except (TypeError, ValueError):
+        info = None
+    if not isinstance(info, dict):
+        return 502, {"ok": False, "error": "Invalid GitHub pull request response."}
+    if guarded and (info.get("url") != url or info.get("number") != number):
+        return 412, {"ok": False, "error": "Pull request changed. Verify its repository and number."}
+    if str(info.get("state") or "").upper() != "OPEN":
+        return 412, {"ok": False, "error": f"PR #{number} is not open."}
+    if str(info.get("headRefOid") or "").strip() != head_sha:
+        return 412, {"ok": False, "error": f"PR #{number} changed. Review the latest commit."}
+    return 200, url if guarded else str(number)
+
+
+def _superseded_pr(item):
+    if item.get("status") in ("pr_open", "remediated", "verifying", "verified_pass", "verified_fail"):
+        return _incident_pr_number(item)
+    return None
+
+
+def _close_reviewed_pr(inc_id, req):
+    def candidate():
+        with _INCIDENTS_LOCK:
+            item = next((i for i in _load_incidents_locked() if i.get("id") == inc_id), None)
+            if not item:
+                return 404, {"ok": False, "error": "Incident not found."}
+            error = _incident_action_error(req, item)
+            if error:
+                return error
+            return 200, _superseded_pr(item)
+
+    code, number = candidate()
+    if code != 200 or not number:
+        return code, number
+    cwd = REPO_DIR if os.path.isdir(REPO_DIR) else HOME_DIR
+    code, target = _live_pr_target(req, number, req["expected"]["head_sha"], cwd)
+    if code != 200:
+        return code, target
+    # The report can change during the GitHub lookup. Don't hold the global
+    # incident lock over either network call or clear alerts before success.
+    code, current = candidate()
+    if code != 200:
+        return code, current
+    rc, _, _ = run_cmd(
+        ["gh", "pr", "close", target, "--comment", f"Superseded by retry on `{inc_id}`."],
+        cwd=cwd,
+        timeout=20,
+    )
+    if rc != 0:
+        return 502, {
+            "ok": False, "queued": False,
+            "error": f"Could not confirm closure of PR #{number}. Check GitHub before retrying.",
+        }
+    return 200, number
+
+
 def handle_retry_incident(req):
     inc_id = str(req.get("incident_id") or req.get("id") or "").strip()
     if not inc_id:
         return 400, {"ok": False, "error": "incident_id is required"}
 
+    closed_pr = None
+    if "expected" in req:
+        code, closed_pr = _close_reviewed_pr(inc_id, req)
+        if code != 200:
+            return code, closed_pr
+    code, result = _queue_retry(inc_id, req)
+    if closed_pr:
+        result["closed_pr"] = closed_pr
+        if code != 202:
+            result["queued"] = False
+            result["error"] = f"PR #{closed_pr} closed, but the investigation was not queued. " + result["error"]
+    return code, result
+
+
+def _queue_retry(inc_id, req):
     stale_pr = None
     prior_inc = None
     with _INCIDENTS_LOCK:
@@ -2235,19 +2377,14 @@ def handle_retry_incident(req):
         target = None
         for item in items:
             if item.get("id") == inc_id:
+                error = _incident_action_error(req, item)
+                if error:
+                    return error
                 if item.get("status") in ("queued", "researching", "remediating"):
                     return 409, {"ok": False, "error": "Incident is already in progress"}
                 prior_inc = copy.deepcopy(item)
-                old_pr = item.get("pr_number") or extract_pr_number(
-                    item.get("pr_url") or (item.get("repair") or {}).get("pr_url")
-                )
-                if old_pr and item.get("status") in (
-                    "pr_open",
-                    "remediated",
-                    "verifying",
-                    "verified_pass",
-                    "verified_fail",
-                ):
+                old_pr = _superseded_pr(item)
+                if old_pr:
                     stale_pr = old_pr
                     superseded = item.setdefault("superseded_prs", [])
                     superseded.append(
@@ -2283,7 +2420,7 @@ def handle_retry_incident(req):
     if prior_inc is not None:
         _clear_incident_tv_alerts(prior_inc)
 
-    if stale_pr:
+    if stale_pr and "expected" not in req:
         cwd = REPO_DIR if os.path.isdir(REPO_DIR) else HOME_DIR
         run_cmd(
             ["gh", "pr", "close", str(stale_pr), "--comment", f"Superseded by retry on `{inc_id}`."],
@@ -2417,21 +2554,18 @@ def handle_incident_verification(inc_id, req):
     return 200, resp
 
 
-def handle_incident_merge(inc_id, req):
-    expected_sha = str(req.get("head_sha") or "").strip()
-    confirm_phrase = str(req.get("confirm_phrase") or "").strip()
-    auto_merge_enabled = bool(load_config().get("auto_merge_enabled", DEFAULT_AUTO_MERGE_ENABLED))
-    auto_merge = bool(req.get("auto_merge")) and auto_merge_enabled
-    if not expected_sha:
-        return 400, {"ok": False, "error": "head_sha is required"}
+def _merge_candidate(inc_id, req, expected_sha, confirm_phrase):
+    with _INCIDENTS_LOCK:
+        inc = next((i for i in _load_incidents_locked() if i.get("id") == inc_id), None)
+        if not inc:
+            return 404, {"ok": False, "error": f"incident '{inc_id}' not found"}
+        error = _incident_action_error(req, inc)
+        if error:
+            return error
+        if "expected" in req and req["expected"]["head_sha"] != expected_sha:
+            return 409, {"ok": False, "error": "Commit changed. Review the pull request again."}
 
-    inc = _get_incident_copy(inc_id)
-    if not inc:
-        return 404, {"ok": False, "error": f"incident '{inc_id}' not found"}
-
-    pr_num = inc.get("pr_number") or extract_pr_number(
-        inc.get("pr_url") or (inc.get("repair") or {}).get("pr_url")
-    )
+    pr_num = _incident_pr_number(inc)
     if not pr_num:
         return 409, {"ok": False, "error": "Incident has no associated GitHub PR"}
 
@@ -2449,49 +2583,47 @@ def handle_incident_merge(inc_id, req):
             "error": "PR is not verified_pass for the requested head_sha (fail-closed)",
         }
 
-    _blast_rank = {"low": 0, "medium": 1, "high": 2}
-    stored_blast = str(inc.get("blast_radius") or "low").strip().lower()
-    computed_blast = classify_blast_radius(inc.get("changed_files"))
-    blast = (
-        stored_blast
-        if _blast_rank.get(stored_blast, 0) >= _blast_rank.get(computed_blast, 0)
-        else computed_blast
-    )
+    blast = _incident_blast_radius(inc)
     if blast == "high" and confirm_phrase != f"merge #{pr_num}":
         return 400, {
             "ok": False,
             "error": f"High blast-radius PR requires confirm_phrase='merge #{pr_num}'",
         }
 
-    cwd = REPO_DIR if os.path.isdir(REPO_DIR) else HOME_DIR
-    rc_v, v_out, v_err = run_cmd(
-        ["gh", "pr", "view", str(pr_num), "--json", "state,headRefOid,mergeable"],
-        cwd=cwd,
-        timeout=20,
-    )
-    if rc_v != 0:
-        return 502, {"ok": False, "error": f"Failed querying GitHub PR #{pr_num}: {v_err or v_out}"}
-    try:
-        pr_info = json.loads(v_out or "{}")
-    except Exception as exc:
-        return 502, {"ok": False, "error": f"Invalid gh pr view JSON: {exc}"}
+    return 200, (inc, pr_num, blast)
 
-    live_state = str(pr_info.get("state") or "").upper()
-    live_sha = str(pr_info.get("headRefOid") or "").strip()
-    if live_state != "OPEN":
-        return 412, {"ok": False, "error": f"PR #{pr_num} state is {live_state}, expected OPEN"}
-    if live_sha != expected_sha:
-        return 412, {
-            "ok": False,
-            "error": f"PR #{pr_num} head SHA drifted to {live_sha} (expected {expected_sha})",
-        }
+
+def handle_incident_merge(inc_id, req):
+    expected_sha = str(req.get("head_sha") or "").strip()
+    confirm_phrase = str(req.get("confirm_phrase") or "").strip()
+    auto_merge_enabled = bool(load_config().get("auto_merge_enabled", DEFAULT_AUTO_MERGE_ENABLED))
+    auto_merge = bool(req.get("auto_merge")) and auto_merge_enabled
+    if not expected_sha:
+        return 400, {"ok": False, "error": "head_sha is required"}
+
+    code, candidate = _merge_candidate(inc_id, req, expected_sha, confirm_phrase)
+    if code != 200:
+        return code, candidate
+    inc, pr_num, blast = candidate
+    cwd = REPO_DIR if os.path.isdir(REPO_DIR) else HOME_DIR
+    code, target = _live_pr_target(req, pr_num, expected_sha, cwd)
+    if code != 200:
+        return code, target
+
+    # GitHub's lookup can outlast a retry or a new verification. Recheck
+    # without holding the incident lock during any network calls.
+    if "expected" in req:
+        code, candidate = _merge_candidate(inc_id, req, expected_sha, confirm_phrase)
+        if code != 200:
+            return code, candidate
+        inc, pr_num, blast = candidate
 
     rc_m, m_out, m_err = run_cmd(
         [
             "gh",
             "pr",
             "merge",
-            str(pr_num),
+            target,
             "--squash",
             "--match-head-commit",
             expected_sha,
@@ -2513,11 +2645,11 @@ def handle_incident_merge(inc_id, req):
 
     merge_commit_sha = None
     rc_mc, mc_out, _ = run_cmd(
-        ["gh", "pr", "view", str(pr_num), "--json", "mergeCommit,mergedAt"],
+        ["gh", "pr", "view", target, "--json", "mergeCommit,mergedAt"],
         cwd=cwd,
         timeout=15,
     )
-    merged_at = _utc_now_iso()
+    merged_at = None
     if rc_mc == 0 and mc_out:
         try:
             mc_data = json.loads(mc_out)
@@ -2526,6 +2658,13 @@ def handle_incident_merge(inc_id, req):
                 merged_at = mc_data["mergedAt"]
         except Exception:
             pass
+
+    if "expected" in req and not (merged_at or merge_commit_sha):
+        # A merge request can be accepted by GitHub but still be queued.
+        return 502, {
+            "ok": False, "pr_number": pr_num,
+            "error": "Merge unconfirmed. Check the pull request on GitHub before trying again.",
+        }
 
     repo_synced = False
     repo_head = ""
@@ -2537,11 +2676,15 @@ def handle_incident_merge(inc_id, req):
 
     updated = _update_incident(
         inc_id,
+        guard_request=req,
         status="pr_merged",
-        merged_at=merged_at,
+        merged_at=merged_at or _utc_now_iso(),
         merge_commit_sha=merge_commit_sha,
     )
-    _clear_incident_tv_alerts(updated or inc)
+    # The merge succeeded even if the report changed while GitHub ran.
+    # Leave a replacement investigation and its alerts alone.
+    if updated is not None or "expected" not in req:
+        _clear_incident_tv_alerts(updated or inc)
     log_event(
         "info",
         "incident_pr_merged",

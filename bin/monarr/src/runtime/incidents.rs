@@ -3,7 +3,7 @@
 use super::*;
 use chrono::Utc;
 use monarr_core::config::WebConfig;
-use monarr_kernel::control::IncidentCommand;
+use monarr_kernel::control::{IncidentCommand, ReviewedIncidentAction};
 use monarr_web::scrub_diagnostic;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, Notify};
@@ -95,6 +95,32 @@ enum Stage {
     Failed,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IncidentReview {
+    status: Stage,
+    updated_at: String,
+    pr_number: u64,
+    head_sha: String,
+}
+
+impl IncidentReview {
+    fn parse(value: Value) -> Result<Self> {
+        let invalid = || MonarrError::Parse("Invalid incident review details.".into());
+        if !value["status"].is_string() {
+            return Err(invalid());
+        }
+        let review: Self = serde_json::from_value(value).map_err(|_| invalid())?;
+        if review.pr_number != 0
+            || !review.head_sha.is_empty()
+            || chrono::DateTime::parse_from_rfc3339(&review.updated_at).is_err()
+        {
+            return Err(invalid());
+        }
+        Ok(review)
+    }
+}
+
 fn default_approved_revision() -> u64 {
     1
 }
@@ -164,6 +190,7 @@ impl Incident {
             .expect("incident record")
             .remove("manual");
         item["backend"] = json!("ollama");
+        item["native_incident"] = json!(true);
         item["auto_repair"] = json!(false);
         item["repo_synced"] = json!(false);
         item
@@ -311,6 +338,32 @@ impl History {
                 let result = json!({"ok":true,"queued":true,"incident":item.view()});
                 self.items.insert(0, item);
                 Ok(result)
+            }
+            IncidentCommand::Reviewed {
+                id,
+                action,
+                expected,
+            } => {
+                let review = IncidentReview::parse(expected)?;
+                let item = self
+                    .items
+                    .iter()
+                    .find(|i| i.id == id)
+                    .ok_or_else(not_found)?;
+                if item.dismissed
+                    || item.status != review.status
+                    || item.updated_at != review.updated_at
+                {
+                    return Ok(json!({
+                        "ok": false, "conflict": true, "error": "Incident changed. Review it again."
+                    }));
+                }
+                // The writer lock covers both the comparison and the original action.
+                let command = match action {
+                    ReviewedIncidentAction::Retry => IncidentCommand::Retry(id),
+                    ReviewedIncidentAction::Dismiss => IncidentCommand::Dismiss(Some(id)),
+                };
+                self.apply(command, cfg)
             }
             IncidentCommand::Dismiss(id) => {
                 let mut matched = false;
@@ -645,6 +698,64 @@ mod tests {
             history.apply(fault(), &cfg),
             Err(MonarrError::RateLimited { .. })
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn local_incident_review_rejects_stale_actions_before_retry_budget() -> Result<()> {
+        let cfg = config();
+        let mut history = History::default();
+        let first = history.apply(Submit(json!({"title":"Queue stalled"})), &cfg)?;
+        assert_eq!(first["incident"]["native_incident"], true);
+        let id = first["incident"]["id"].as_str().unwrap();
+        let reviewed = |action, expected| Reviewed {
+            id: id.into(),
+            action,
+            expected,
+        };
+        let snapshot = |item: &Incident| {
+            json!({
+                "status": item.status, "updated_at": item.updated_at,
+                "pr_number": 0, "head_sha": ""
+            })
+        };
+        history.items[0].fail("Interrupted");
+        let current = snapshot(&history.items[0]);
+        let mut stale = current.clone();
+        stale["updated_at"] = json!("2000-01-01T00:00:00Z");
+        assert_eq!(
+            history.apply(reviewed(ReviewedIncidentAction::Retry, stale), &cfg)?["conflict"],
+            true
+        );
+        let mut changed = current.clone();
+        changed["status"] = json!("diagnosed");
+        assert_eq!(
+            history.apply(reviewed(ReviewedIncidentAction::Dismiss, changed), &cfg)?["conflict"],
+            true
+        );
+        let mut invalid = current.clone();
+        invalid["pr_number"] = json!(1);
+        assert!(matches!(
+            history.apply(reviewed(ReviewedIncidentAction::Retry, invalid), &cfg),
+            Err(MonarrError::Parse(_))
+        ));
+        assert_eq!(history.starts.len(), 1);
+        assert_eq!(history.items[0].error.as_deref(), Some("Interrupted"));
+        assert!(!history.items[0].dismissed);
+        assert_eq!(
+            history.apply(reviewed(ReviewedIncidentAction::Retry, current), &cfg)?["queued"],
+            true
+        );
+        let queued = snapshot(&history.items[0]);
+        assert_eq!(
+            history.apply(reviewed(ReviewedIncidentAction::Dismiss, queued), &cfg)?["dismissed"],
+            true
+        );
+        let dismissed = snapshot(&history.items[0]);
+        assert_eq!(
+            history.apply(reviewed(ReviewedIncidentAction::Retry, dismissed), &cfg)?["conflict"],
+            true
+        );
         Ok(())
     }
 

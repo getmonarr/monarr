@@ -62,13 +62,29 @@ pub struct JobMetrics {
     pub held: u64,
 }
 
+/// Only single-incident actions can be conditional on a review.
+pub enum ReviewedIncidentAction {
+    Retry,
+    Dismiss,
+}
+
 /// Local triage has no code execution or repository operations.
 pub enum IncidentCommand {
-    List { include_dismissed: bool },
+    List {
+        include_dismissed: bool,
+    },
     Submit(Value),
     Retry(String),
     Dismiss(Option<String>),
-    Resolve { fingerprint: String, reason: String },
+    Reviewed {
+        id: String,
+        action: ReviewedIncidentAction,
+        expected: Value,
+    },
+    Resolve {
+        fingerprint: String,
+        reason: String,
+    },
 }
 
 /// Decoupled control-plane interface consumed by `monarr-web` and `monarr-mcp`

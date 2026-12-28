@@ -15,7 +15,7 @@ use axum::response::IntoResponse;
 use axum::response::Response;
 use axum::Json;
 use monarr_core::config::WebConfig;
-use monarr_kernel::control::IncidentCommand;
+use monarr_kernel::control::{IncidentCommand, ReviewedIncidentAction};
 use monarr_kernel::read_bounded_json;
 use monarr_kernel::validate_http_url_with_policy;
 use monarr_kernel::HttpClientPool;
@@ -684,7 +684,19 @@ pub(crate) async fn api_assistant_incidents_dismiss(
         } else {
             return json_err(StatusCode::BAD_REQUEST, "missing or invalid incident id");
         };
-        return local_response(&st, IncidentCommand::Dismiss(id)).await;
+        let command = if let Some(expected) = body.get("expected") {
+            let Some(id) = id else {
+                return json_err(StatusCode::BAD_REQUEST, "Review one incident at a time.");
+            };
+            IncidentCommand::Reviewed {
+                id,
+                action: ReviewedIncidentAction::Dismiss,
+                expected: expected.clone(),
+            }
+        } else {
+            IncidentCommand::Dismiss(id)
+        };
+        return local_response(&st, command).await;
     }
     assistant_proxy_post(eff_cfg, &headers, "/v1/incidents/dismiss", body, 15).await
 }
@@ -706,9 +718,24 @@ pub(crate) async fn api_assistant_incidents_retry(
         let Some(id) = incident_id(&body) else {
             return json_err(StatusCode::BAD_REQUEST, "missing or invalid incident id");
         };
-        return local_response(&st, IncidentCommand::Retry(id)).await;
+        let command = if let Some(expected) = body.get("expected") {
+            IncidentCommand::Reviewed {
+                id,
+                action: ReviewedIncidentAction::Retry,
+                expected: expected.clone(),
+            }
+        } else {
+            IncidentCommand::Retry(id)
+        };
+        return local_response(&st, command).await;
     }
-    assistant_proxy_post(eff_cfg, &headers, "/v1/incidents/retry", body, 15).await
+    // A reviewed retry may need to verify and close a GitHub pull request.
+    let timeout = if body.pointer("/expected/pr_url").is_some() {
+        90
+    } else {
+        15
+    };
+    assistant_proxy_post(eff_cfg, &headers, "/v1/incidents/retry", body, timeout).await
 }
 
 pub(crate) async fn api_assistant_incidents_verification(
