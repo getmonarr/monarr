@@ -191,6 +191,17 @@ fn safe_http_url(raw: &str) -> Option<String> {
     (!rest.is_empty()).then(|| trimmed.to_string())
 }
 
+// A disconnected server can still have playback holds and a cached index.
+fn plex_has_server(st: &Value) -> bool {
+    b_field(st, &["configured"])
+        || is_plex_connected(st)
+        || !s_field(st, &["url", "server_url"]).trim().is_empty()
+        || !arr_field(st, &["sections"]).is_empty()
+        || !arr_field(st, &["active_sessions"]).is_empty()
+        || !st["last_sync"].is_null()
+        || b_field(st, &["retention_stream_hold"])
+}
+
 fn is_plex_connected(st: &Value) -> bool {
     let h = st.get("health");
     h.and_then(|x| x.get("state"))
@@ -760,6 +771,11 @@ pub fn plex_workspace() -> AnyView {
     let scanning_key = crate::components::dom::sig_opt_str();
 
     let test_result = crate::components::dom::sig_opt_val();
+    ui_k::effect(Box::new(move || {
+        plex_url.track();
+        plex_tok.track();
+        test_result.set(None);
+    }));
     let pin_info = crate::components::dom::sig_opt_val();
     let pin_check_out = crate::components::dom::sig_opt_val();
     let scan_callout = RwSignal::new(Option::<ScanCallout>::None);
@@ -776,12 +792,13 @@ pub fn plex_workspace() -> AnyView {
         }
     }));
 
+    let configured = Memo::new(move |_| app.module_active("plex") && status.with(plex_has_server));
     let is_panel_open = Signal::derive(move || {
-        if let Some(forced) = settings_override.get() {
-            return forced;
-        }
         if !app.module_active("plex") {
             return false;
+        }
+        if let Some(forced) = settings_override.get() {
+            return forced;
         }
         let st = status.get();
         let has_err = status_err.get().is_some();
@@ -815,53 +832,60 @@ pub fn plex_workspace() -> AnyView {
                     Ok(v) => {
                         let u = s_field(&v, &["url", "server_url"]).to_string();
                         if !u.is_empty()
+                            && status.with_untracked(Value::is_null)
                             && plex_url.try_get_untracked().is_some_and(|s| s.is_empty())
                         {
                             let _ = plex_url.try_set(u);
                         }
                         let _ = status_err.try_set(None);
+                        let has_server = plex_has_server(&v);
                         let _ = status.try_set(v);
+                        if !has_server {
+                            let _ = sessions_val.try_set(Value::Null);
+                            let _ = drift.try_set(Value::Null);
+                            return;
+                        }
+                        spawn_req_res(
+                            "GET",
+                            "/api/v1/plex/sessions".to_string(),
+                            None,
+                            Box::new(move |res| {
+                                if fetch_seq.try_get_untracked() != Some(seq) {
+                                    return;
+                                }
+                                match res {
+                                    Ok(v) => {
+                                        let _ = sessions_err.try_set(None);
+                                        let _ = sessions_val.try_set(v);
+                                    }
+                                    Err(e) => {
+                                        let _ = sessions_err.try_set(Some(e.to_string()));
+                                    }
+                                }
+                            }),
+                        );
+                        spawn_req_res(
+                            "GET",
+                            "/api/v1/plex/drift".to_string(),
+                            None,
+                            Box::new(move |res| {
+                                if fetch_seq.try_get_untracked() != Some(seq) {
+                                    return;
+                                }
+                                match res {
+                                    Ok(v) => {
+                                        let _ = drift_err.try_set(None);
+                                        let _ = drift.try_set(v);
+                                    }
+                                    Err(e) => {
+                                        let _ = drift_err.try_set(Some(e.to_string()));
+                                    }
+                                }
+                            }),
+                        );
                     }
                     Err(e) => {
                         let _ = status_err.try_set(Some(e.to_string()));
-                    }
-                }
-            }),
-        );
-        spawn_req_res(
-            "GET",
-            "/api/v1/plex/sessions".to_string(),
-            None,
-            Box::new(move |res| {
-                if fetch_seq.try_get_untracked() != Some(seq) {
-                    return;
-                }
-                match res {
-                    Ok(v) => {
-                        let _ = sessions_err.try_set(None);
-                        let _ = sessions_val.try_set(v);
-                    }
-                    Err(e) => {
-                        let _ = sessions_err.try_set(Some(e.to_string()));
-                    }
-                }
-            }),
-        );
-        spawn_req_res(
-            "GET",
-            "/api/v1/plex/drift".to_string(),
-            None,
-            Box::new(move |res| {
-                if fetch_seq.try_get_untracked() != Some(seq) {
-                    return;
-                }
-                match res {
-                    Ok(v) => {
-                        let _ = drift_err.try_set(None);
-                        let _ = drift.try_set(v);
-                    }
-                    Err(e) => {
-                        let _ = drift_err.try_set(Some(e.to_string()));
                     }
                 }
             }),
@@ -897,7 +921,7 @@ pub fn plex_workspace() -> AnyView {
             if let Some(err) = status_err.get() {
                 return crate::components::dom::el2(
                     "flex wrap mw-0 g-8",
-                    crate::components::dom::badge_s("warn", "Check Config"),
+                    crate::components::dom::badge_s("warn", "Check connection"),
                     d::span_t("field-hint sensitive-text", err),
                 );
             }
@@ -932,9 +956,9 @@ pub fn plex_workspace() -> AnyView {
         } else if connected {
             ("ok", "Connected".to_string())
         } else if health_state.eq_ignore_ascii_case("auth_failed") {
-            ("danger", "Check Config".to_string())
+            ("danger", "Check connection".to_string())
         } else {
-            ("warn", "Check Config".to_string())
+            ("warn", "Check connection".to_string())
         };
 
         let summary_label = if !friendly.is_empty() && !url_str.is_empty() {
@@ -1059,13 +1083,29 @@ pub fn plex_workspace() -> AnyView {
         "page-wrap",
         vec![
             disabled_banner,
-            header_bar,
+            d::hide_when(
+                Box::new(move || {
+                    !app.module_active("plex")
+                        || (!configured.get() && is_panel_open.get() && status_err.get().is_none())
+                }),
+                header_bar,
+            ),
             render_connection_panel(app, conn_state),
-            render_kpi_strip(app, status, drift),
-            render_sessions_card(app, sessions_state),
-            render_drift_workbench(app, drift_state),
-            render_drift_resolve_modal(app, drift_state),
-            raw_json,
+            d::show_if(
+                move || configured.get(),
+                move || {
+                    d::el(
+                        "stack",
+                        vec![
+                            render_kpi_strip(app, status, drift),
+                            render_sessions_card(app, sessions_state),
+                            render_drift_workbench(app, drift_state),
+                            render_drift_resolve_modal(app, drift_state),
+                        ],
+                    )
+                },
+            ),
+            d::hide_when(Box::new(move || !configured.get()), raw_json),
         ],
     )
 }
@@ -1074,15 +1114,41 @@ fn render_connection_panel(app: AppState, s: PlexConnState) -> AnyView {
     d::show_if_boxed(
         Box::new(move || s.is_panel_open.get()),
         Box::new(move || {
-            let head = crate::components::dom::el2("card-head", crate::components::dom::el2("mw-0", crate::components::dom::div_s("card-title", "Plex Server Connection"), crate::components::dom::div_s("card-sub", "Configure your Plex server URL and X-Plex-Token (sealed in Vault) or link via Plex.tv PIN.")), d::btn(
+            let existing = s.status.with_untracked(plex_has_server);
+            let head = d::el2(
+                "card-head",
+                d::el2(
+                    "mw-0",
+                    d::h2_cls(
+                        "card-title",
+                        vec![d::text(if existing {
+                            "Plex connection"
+                        } else {
+                            "Connect Plex"
+                        })],
+                    ),
+                    d::div_s(
+                        "card-sub",
+                        if existing {
+                            "Test your connection or update the server address and access token."
+                        } else {
+                            "Link your Plex account to sync your library and see what’s playing. You’ll approve a PIN on Plex, then return here to finish."
+                        },
+                    ),
+                ),
+                d::hide_when(
+                    Box::new(move || !s.status.with(plex_has_server)),
+                    d::btn(
                         "btn xs ghost",
-                        "Collapse",
+                        "Close settings",
                         Box::new(move || {
                             s.plex_tok.set(String::new());
                             s.defer_override.set(None);
                             s.settings_override.set(Some(false));
                         }),
-                    ));
+                    ),
+                ),
+            );
 
             let err_alert = d::dyn_v_boxed(Box::new(move || {
                 let st = s.status.get();
@@ -1131,9 +1197,9 @@ fn render_connection_panel(app: AppState, s: PlexConnState) -> AnyView {
                 ),
                 plex_field(
                     "plex-server-token",
-                    "X-Plex-Token (Vault)",
+                    "Plex access token (X-Plex-Token)",
                     "password",
-                    "X-Plex-Token (leave blank to keep Vault secret)",
+                    "Stored in the vault",
                     s.plex_tok,
                 ),
             );
@@ -1157,17 +1223,25 @@ fn render_connection_panel(app: AppState, s: PlexConnState) -> AnyView {
                         Box::new(move |v| s.defer_override.set(Some(v))),
                     ), crate::components::dom::div_s("field-hint", "Automatically pauses transcodes, integrity scans, subtitle recovery, and collection syncs while Plex streams are active, then resumes when playback ends. Destructive cleanup and retention always wait for playback to stop."));
 
-            let actions = crate::components::dom::el3(
+            let actions = crate::components::dom::el2(
                 "flex wrap",
                 d::btn_busy_dis(
                     "btn sm",
-                    "Test Connection",
+                    "Test connection",
                     "Testing...",
                     Box::new(move || s.testing.get()),
                     Box::new(move || !app.module_active("plex") || s.testing.get()),
                     Box::new(move || {
                         let u = s.plex_url.get_untracked().trim().to_string();
-                        let t = s.plex_tok.get_untracked();
+                        if safe_http_url(&u).is_none() {
+                            app.toast(
+                                "warn",
+                                "Enter the server address starting with http:// or https://.",
+                            );
+                            return;
+                        }
+                        let t = s.plex_tok.get_untracked().trim().to_string();
+                        s.test_result.set(None);
                         s.testing.set(true);
                         spawn_req_res(
                             "POST",
@@ -1207,7 +1281,7 @@ fn render_connection_panel(app: AppState, s: PlexConnState) -> AnyView {
                 ),
                 d::btn_busy_dis(
                     "btn sm primary",
-                    "Save",
+                    "Save Plex connection",
                     "Saving...",
                     Box::new(move || s.saving.get()),
                     Box::new(move || !app.module_active("plex") || s.saving.get()),
@@ -1297,27 +1371,34 @@ fn render_connection_panel(app: AppState, s: PlexConnState) -> AnyView {
                         );
                     }),
                 ),
-                d::btn_busy_dis(
-                    "btn sm",
-                    "Sign in with Plex PIN",
-                    "Creating PIN...",
-                    Box::new(move || s.pin_creating.get()),
-                    Box::new(move || !app.module_active("plex") || s.pin_creating.get()),
-                    Box::new(move || {
-                        s.pin_check_out.set(None);
-                        spawn_req_cb(
-                            app,
-                            "POST",
-                            "/api/v1/plex/auth/pin".to_string(),
-                            Some(json!({})),
-                            Some(s.pin_creating),
-                            "Failed to create Plex PIN",
-                            Box::new(move |v| {
-                                let _ = s.pin_info.try_set(Some(v));
-                            }),
-                        );
-                    }),
-                ),
+            );
+            let sign_in = d::btn_busy_dis(
+                if existing { "btn sm" } else { "btn primary" },
+                "Sign in with Plex PIN",
+                "Creating PIN...",
+                Box::new(move || s.pin_creating.get()),
+                Box::new(move || {
+                    !app.module_active("plex")
+                        || s.pin_creating.get()
+                        || s.pin_checking.get()
+                        || s.testing.get()
+                        || s.saving.get()
+                }),
+                Box::new(move || {
+                    s.pin_check_out.set(None);
+                    s.pin_info.set(None);
+                    spawn_req_cb(
+                        app,
+                        "POST",
+                        "/api/v1/plex/auth/pin".to_string(),
+                        Some(json!({})),
+                        Some(s.pin_creating),
+                        "Failed to create Plex PIN",
+                        Box::new(move |v| {
+                            let _ = s.pin_info.try_set(Some(v));
+                        }),
+                    );
+                }),
             );
 
             let pin_callout = d::dyn_v_boxed(Box::new(move || {
@@ -1330,12 +1411,19 @@ fn render_connection_panel(app: AppState, s: PlexConnState) -> AnyView {
                 let expires = short_iso_time(s_field(&pin, &["expires_at"]));
                 let mut head_row = vec![
                     crate::components::dom::strong_s("Plex PIN Authorization"),
-                    d::span_t("badge mono", code),
+                    d::span_t("badge mono sensitive-text", code),
                 ];
                 if !expires.is_empty() {
                     head_row.push(d::span_t(
                         "field-hint",
                         crate::api::fmt_pre("Expires ", &(expires)),
+                    ));
+                }
+                let destination = s.plex_url.get_untracked();
+                if !destination.trim().is_empty() {
+                    head_row.push(d::span_t(
+                        "field-hint sensitive-text",
+                        format!("Server · {destination}"),
                     ));
                 }
                 let mut bar_btns = Vec::new();
@@ -1344,7 +1432,7 @@ fn render_connection_panel(app: AppState, s: PlexConnState) -> AnyView {
                 }
                 bar_btns.push(d::btn_busy_dis(
                     "btn xs",
-                    "Check PIN & Apply",
+                    "Finish linking Plex",
                     "Checking...",
                     Box::new(move || s.pin_checking.get()),
                     Box::new(move || s.pin_checking.get() || pin_id <= 0),
@@ -1389,7 +1477,8 @@ fn render_connection_panel(app: AppState, s: PlexConnState) -> AnyView {
                                                         .to_string();
                                                     let _ = s.pin_check_out.try_set(Some(applied_v));
                                                     if applied {
-                                                        if !applied_url.is_empty() {
+                                                    let _ = s.plex_tok.try_set(String::new());
+                                                    if !applied_url.is_empty() {
                                                             let _ = s.plex_url.try_set(applied_url);
                                                         }
                                                         let _ = s.pin_info.try_set(None);
@@ -1426,10 +1515,16 @@ fn render_connection_panel(app: AppState, s: PlexConnState) -> AnyView {
                         );
                     }),
                 ));
-                bar_btns.push(d::btn(
+                bar_btns.push(d::btn_busy_dis(
                     "btn xs ghost",
-                    "Dismiss",
-                    Box::new(move || s.pin_info.set(None)),
+                    "Cancel PIN",
+                    "Finishing…",
+                    Box::new(move || s.pin_checking.get()),
+                    Box::new(move || s.pin_checking.get()),
+                    Box::new(move || {
+                        s.pin_info.set(None);
+                        s.pin_check_out.set(None);
+                    }),
                 ));
 
                 d::el_role(
@@ -1438,7 +1533,7 @@ fn render_connection_panel(app: AppState, s: PlexConnState) -> AnyView {
                     String::new(),
                     false,
                     vec![
-                        crate::components::dom::el2("stack g-6 f-260 mw-0", d::el("flex wrap g-8", head_row), crate::components::dom::div_s("field-hint", "Authorize the PIN on plex.tv/link, then click Check PIN & Apply to seal the token into Vault.")),
+                        crate::components::dom::el2("stack g-6 f-260 mw-0", d::el("flex wrap g-8", head_row), crate::components::dom::div_s("field-hint", "Approve this PIN on plex.tv/link. Return here and select Finish linking Plex to save the token in the vault.")),
                         d::el("ops-action-bar", bar_btns),
                     ],
                 )
@@ -1615,17 +1710,36 @@ fn render_connection_panel(app: AppState, s: PlexConnState) -> AnyView {
                 )
             }));
 
+            let manual = d::fieldset_dis("stack g-12 plex-fields",
+                Box::new(move || s.testing.get() || s.saving.get() || s.pin_checking.get()), vec![
+                    fields,
+                    d::p_s("field-hint", "Use the address Monarr can reach. Leave the token blank to keep a saved one. Test checks the connection without saving changes."),
+                    defer_toggle,
+                    actions,
+                    test_callout,
+                ]);
+            let manual = if existing {
+                manual
+            } else {
+                d::details_box(
+                    "subbox",
+                    "field-label",
+                    d::text("Use a server URL and token instead"),
+                    vec![manual],
+                )
+            };
             d::el(
-                "card",
+                "card stack g-12",
                 vec![
                     head,
                     err_alert,
-                    fields,
-                    defer_toggle,
-                    actions,
+                    d::hide_when(
+                        Box::new(move || s.pin_info.with(Option::is_some)),
+                        d::el1("flex", sign_in),
+                    ),
                     pin_callout,
                     pin_linked,
-                    test_callout,
+                    d::hide_when(Box::new(move || s.pin_info.with(Option::is_some)), manual),
                     sections_view,
                 ],
             )

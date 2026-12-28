@@ -996,3 +996,5 @@
 #collection-form-title { margin:0; scroll-margin-top:100px; }
 .collection-fields { align-items:end; }
 .collection-form { border:0; margin:0; padding:0; min-inline-size:0; }
+
+.plex-fields { min-width:0; padding:0; margin:10px 0 0; border:0; }
