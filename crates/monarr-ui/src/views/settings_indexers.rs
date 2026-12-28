@@ -4,7 +4,7 @@ use crate::api::{
 };
 use crate::components::dom::{self as d, IconKind};
 use crate::json_lite::{json, Map, Value};
-use crate::state::{AppState, ModuleStatus, Route, SettingsTab};
+use crate::state::{AppState, ModuleStatus, Route};
 use leptos::prelude::*;
 use std::collections::BTreeSet;
 
@@ -2777,7 +2777,7 @@ pub fn indexers_workspace() -> AnyView {
                     crate::components::dom::el2(
                         "flex wrap",
                         d::btn("btn primary", "Open module settings", move || {
-                            app.navigate(Route::Settings(SettingsTab::Setup))
+                            app.open_modules("indexers")
                         }),
                         d::btn("btn", "Refresh", move || app.trigger_refresh()),
                     ),

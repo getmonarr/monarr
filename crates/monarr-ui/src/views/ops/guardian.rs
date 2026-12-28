@@ -5,7 +5,7 @@ use crate::api::{
 };
 use crate::components::dom::{self as d, IconKind};
 use crate::json_lite::{json, Value};
-use crate::state::{AppState, DangerConfirmReq, ModuleStatus, Route, SettingsTab};
+use crate::state::{AppState, DangerConfirmReq, ModuleStatus};
 use leptos::prelude::*;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -74,7 +74,7 @@ pub fn guardian_workspace() -> AnyView {
                         crate::components::dom::el2(
                             "flex wrap",
                             d::btn("btn primary", "Open module settings", move || {
-                                app.navigate(Route::Settings(SettingsTab::Setup))
+                                app.open_modules("guardian")
                             }),
                             d::btn("btn", "Refresh", move || app.trigger_refresh()),
                         ),

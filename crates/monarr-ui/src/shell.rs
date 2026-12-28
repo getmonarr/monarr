@@ -1609,9 +1609,9 @@ pub fn admin_shell(children: AnyView) -> AnyView {
                                 dom::btn_kids(
                                     "qbit-fleet-btn",
                                     tip,
-                                    "3-IP Fleet Egress Audit".to_string(),
+                                    "Check qBittorrent network addresses".to_string(),
                                     Box::new(move || {
-                                        app.navigate(Route::Settings(SettingsTab::Setup));
+                                        app.open_setup(crate::state::SetupTarget::Connections);
                                     }),
                                     vec![dom::badge_icon(
                                         tone,

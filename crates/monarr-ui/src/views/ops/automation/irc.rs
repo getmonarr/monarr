@@ -7,7 +7,6 @@ use crate::api::{
 };
 use crate::components::dom as d;
 use crate::json_lite::{json, Value};
-use crate::state::{Route, SettingsTab};
 use leptos::prelude::*;
 use std::collections::{BTreeMap, HashSet};
 
@@ -171,9 +170,9 @@ pub(super) fn render(s: IrcState) -> AnyView {
                 String::new(),
                 false,
                 vec![
-                    crate::components::dom::el2("f-1 mw-0", crate::components::dom::strong_s("IRC Announcer is disabled"), crate::components::dom::div_s("field-hint", "Enable the racer module in Settings → Setup to monitor announce channels and auto-snatch filters.")),
+                    crate::components::dom::el2("f-1 mw-0", crate::components::dom::strong_s("IRC Announcer is disabled"), crate::components::dom::div_s("field-hint", "Turn on the racer module to read release announcements and use download filters.")),
                     d::btn("btn sm primary", "Open module settings", move || {
-                        app.navigate(Route::Settings(SettingsTab::Setup))
+                        app.open_modules("racer")
                     }),
                 ],
             );

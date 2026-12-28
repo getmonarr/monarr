@@ -152,6 +152,15 @@ pub enum Route {
     Settings(SettingsTab),
 }
 
+/// One-shot intent from a contextual setup link. This survives lazy loading
+/// of the settings workspace without changing the user's saved setup goal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SetupTarget {
+    Modules(&'static str),
+    Connections,
+    Folders,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LibraryTab {
     Tv,
@@ -790,6 +799,7 @@ pub struct AppState {
     pub livetv_event_tick: RwSignal<u64>,
     pub livetv_focus_channel: RwSignal<Option<String>>,
     pub vault_search: RwSignal<String>,
+    pub setup_target: RwSignal<Option<SetupTarget>>,
     pub duplicates_search: RwSignal<String>,
     pub refresh_tick: RwSignal<u64>,
 }
@@ -884,6 +894,7 @@ impl AppState {
             livetv_event_tick: RwSignal::new(0),
             livetv_focus_channel: RwSignal::new(None),
             vault_search: RwSignal::new(String::new()),
+            setup_target: RwSignal::new(None),
             duplicates_search: RwSignal::new(String::new()),
             refresh_tick: RwSignal::new(0),
         }
@@ -900,7 +911,19 @@ impl AppState {
         self.session_generation.try_get_untracked() == Some(self.view_generation)
     }
 
+    pub fn open_setup(&self, section: SetupTarget) {
+        self.setup_target.set(Some(section));
+        self.navigate(Route::Settings(SettingsTab::Setup));
+    }
+
+    pub fn open_modules(&self, feature: &'static str) {
+        self.open_setup(SetupTarget::Modules(feature));
+    }
+
     pub fn navigate(&self, target: Route) {
+        if target != Route::Settings(SettingsTab::Setup) {
+            self.setup_target.set(None);
+        }
         let cur = self.route.get_untracked();
         if cur == target {
             self.more_open.set(false);
@@ -930,6 +953,7 @@ impl AppState {
     }
 
     pub fn end_session_notifications(&self) {
+        self.setup_target.set(None);
         self.request_filter.set(String::new());
         self.peer_requests.set(Default::default());
         self.transfer_view.set(None);

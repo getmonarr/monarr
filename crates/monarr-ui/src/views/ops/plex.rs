@@ -6,7 +6,7 @@ use crate::components::dom::{self as d, IconKind};
 use crate::components::modals::ui_kit as ui_k;
 use crate::components::verification;
 use crate::json_lite::{json, Value};
-use crate::state::{AppState, DangerConfirmReq, DetailTarget, Route, SettingsTab};
+use crate::state::{AppState, DangerConfirmReq, DetailTarget};
 use leptos::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 use wasm_bindgen_futures::spawn_local;
@@ -877,11 +877,11 @@ pub fn plex_workspace() -> AnyView {
                 String::new(),
                 false,
                 vec![
-                    crate::components::dom::span_s("", "Plex module is disabled. Enable [modules] plex in Settings → Setup & Modules to sync libraries, audit drift, and monitor playback sessions."),
+                    crate::components::dom::span_s("", "Turn on Plex to sync libraries, review differences and see what’s playing."),
                     d::btn(
                         "btn sm primary",
                         "Open Setup & Modules",
-                        Box::new(move || app.navigate(Route::Settings(SettingsTab::Setup))),
+                        Box::new(move || app.open_modules("plex")),
                     ),
                 ],
             )

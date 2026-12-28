@@ -1,5 +1,4 @@
 use super::*;
-use crate::state::{Route, SettingsTab};
 
 const OPTIONS: [(&str, &str, &str); 3] = [
     ("HD", "720p", "bluray720p"),
@@ -135,9 +134,7 @@ pub(super) fn pending(ctx: ProfilesCtx) -> Option<AnyView> {
                     crate::components::dom::el2(
                         "flex wrap",
                         sk::btn("btn primary", "Retry", move || bump_local_tick(ctx)),
-                        sk::btn("btn", "Check modules", move || {
-                            ctx.app.navigate(Route::Settings(SettingsTab::Setup))
-                        }),
+                        sk::btn("btn", "Check modules", move || ctx.app.open_modules("")),
                     ),
                 ))
             }
@@ -245,7 +242,7 @@ pub(super) fn header(ctx: ProfilesCtx) -> AnyView {
                     .collect_view();
                 let setup_link = if any_missing {
                     sk::btn("btn xs ghost", "Setup & modules", move || {
-                        ctx.app.navigate(Route::Settings(SettingsTab::Setup));
+                        ctx.app.open_modules("");
                     })
                 } else {
                     sk::empty()

@@ -7,9 +7,7 @@ use crate::components::dom::*;
 use crate::components::media_kind::*;
 use crate::components::verification;
 use crate::json_lite::{json, Value};
-use crate::state::{
-    AppState, DangerConfirmReq, DeleteTarget, DetailTarget, LibraryTab, Route, SettingsTab,
-};
+use crate::state::{AppState, DangerConfirmReq, DeleteTarget, DetailTarget, LibraryTab, Route};
 use leptos::prelude::*;
 use std::cell::Cell;
 use std::collections::BTreeSet;
@@ -1262,7 +1260,11 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
                 "Enable the relevant media module to add and monitor titles.",
             ),
             btn("btn primary", "Setup & modules", move || {
-                app.navigate(Route::Settings(SettingsTab::Setup))
+                app.open_modules(match kind {
+                    "tv" => "media-tv",
+                    "movie" => "media-movies",
+                    _ => "media-",
+                })
             }),
         )
     });
@@ -1756,9 +1758,9 @@ fn youtube_workspace(app: AppState) -> AnyView {
             );
         }
         let msg = if app.module_status("media-feeds") == crate::state::ModuleStatus::NotCompiled {
-            "This build excludes the media-feeds module."
+            "This installation does not include the media feeds module."
         } else {
-            "Enable media-feeds in Setup & Modules to manage channels, queues, and RSS feeds."
+            "Turn on media feeds to manage YouTube channels, podcasts and RSS feeds."
         };
         crate::components::dom::el1(
             "page-wrap",
@@ -1772,7 +1774,7 @@ fn youtube_workspace(app: AppState) -> AnyView {
                     crate::components::dom::el1(
                         "flex wrap",
                         btn("btn sm primary", "Open module settings", move || {
-                            app.navigate(Route::Settings(SettingsTab::Setup))
+                            app.open_modules("media-feeds")
                         }),
                     ),
                 ),

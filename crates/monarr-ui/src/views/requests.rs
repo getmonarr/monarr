@@ -4,7 +4,7 @@ use crate::api::{
 };
 use crate::components::dom as d;
 use crate::json_lite::{json, Value};
-use crate::state::{AppState, AuthSession, DetailTarget, RequestsTab, Route, SettingsTab};
+use crate::state::{AppState, AuthSession, DetailTarget, RequestsTab, Route};
 use leptos::prelude::*;
 
 mod suggestions;
@@ -677,7 +677,7 @@ fn unavailable(app: AppState) -> AnyView {
             "Enable Requests to let people find and request titles and report issues.".into(),
         ));
         body.push(d::btn("btn primary", "Setup & modules", move || {
-            app.navigate(Route::Settings(SettingsTab::Setup))
+            app.open_modules("requests")
         }));
     } else {
         body.push(d::p_t(

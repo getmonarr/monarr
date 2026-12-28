@@ -134,7 +134,7 @@ impl FolderImport {
                     } else if new == 0 && existing == 0 {
                         rows.push(div_s("field-hint","Check that Monarr can read your media folders."));
                         let app = self.app;
-                        rows.push(btn("btn", "Check folders in Setup", move || app.navigate(Route::Settings(SettingsTab::Setup))));
+                        rows.push(btn("btn", "Check folders in Setup", move || app.open_setup(crate::state::SetupTarget::Folders)));
                     }
                     if !issues.is_empty(){
                         rows.push(details_box_open("setup-paths","",true,text_s(format!("Scan problems ({})",issues.len())),issues));

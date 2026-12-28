@@ -5,7 +5,7 @@ use super::{
 use crate::api::{arr_field, b_field, i_field, s_field};
 use crate::components::dom as d;
 use crate::json_lite::{json, Value};
-use crate::state::{AppState, OpsTab, Route, SettingsTab};
+use crate::state::{AppState, OpsTab, Route};
 use leptos::prelude::*;
 
 fn open_hygiene_confirm(app: AppState) {
@@ -38,7 +38,7 @@ fn disabled_module_note(app: AppState, mod_id: &'static str, label: &'static str
                     crate::api::fmt_suf(label, " module is disabled."),
                 ),
                 d::btn("btn xs ghost", "Open settings", move || {
-                    app.navigate(Route::Settings(SettingsTab::Setup))
+                    app.open_modules(mod_id)
                 }),
             )
         }),

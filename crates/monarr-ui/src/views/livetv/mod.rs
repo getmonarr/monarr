@@ -12,7 +12,7 @@ use crate::api::{arr_field, i_field};
 use crate::components::dom::{self, IconKind};
 use crate::components::modals::ui_kit as k;
 use crate::json_lite::Value;
-use crate::state::{AppState, LiveTvSubTab, OpsTab, Route, SettingsTab};
+use crate::state::{AppState, LiveTvSubTab, OpsTab, Route};
 use kit::{self as lt, ask_danger, fetch_json, run_api, trigger_vod_download};
 
 fn fetch_list(url: String, keys: &'static [&'static str], target: RwSignal<Vec<Value>>) {
@@ -184,7 +184,7 @@ pub fn LiveTvWorkspace(sub: Signal<LiveTvSubTab>) -> impl IntoView {
                     k::btn(
                         "btn sm primary",
                         "Open module settings",
-                        Box::new(move || app.navigate(Route::Settings(SettingsTab::Setup))),
+                        Box::new(move || app.open_modules("live-tv")),
                     ),
                 ],
             )

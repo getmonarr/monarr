@@ -1135,13 +1135,11 @@ fn render_readiness_section(
             if root_preview.is_empty() {
                 d::empty()
             } else {
-                d::details_box_open(
-                    "setup-paths",
-                    "",
-                    !roots_ok,
-                    d::text("Show folder paths"),
-                    root_preview,
-                )
+                view! { <details class="setup-paths" id="setup-folders" open=!roots_ok>
+                    <summary>"Folder paths"</summary>
+                    {root_preview}
+                </details> }
+                .into_any()
             },
         ],
         if goal == Goal::Browse && roots_ok {
@@ -1298,7 +1296,7 @@ fn render_readiness_section(
                         "Check qBittorrent settings"
                     },
                     move || {
-                        open_download_settings();
+                        open_setup_section("setup-downloads");
                         if new {
                             checks.connect.set(true);
                         }
@@ -2144,8 +2142,8 @@ fn next_connection_id(existing: &[Value]) -> String {
         .unwrap()
 }
 
-fn open_download_settings() {
-    if let Some(section) = crate::api::document().get_element_by_id("setup-downloads") {
+fn open_setup_section(id: &str) {
+    if let Some(section) = crate::api::document().get_element_by_id(id) {
         let _ = section.set_attribute("open", "");
         if let Ok(Some(summary)) = section.query_selector("summary") {
             if let Ok(summary) = wasm_bindgen::JsCast::dyn_into::<web_sys::HtmlElement>(summary) {
@@ -2868,6 +2866,26 @@ pub fn setup_workspace() -> AnyView {
     let port_out = d::sig_null();
     let port_busy = d::sig_bool(false);
     let mod_search = d::sig_str("");
+    Effect::new(move |_| {
+        use crate::state::SetupTarget;
+        let Some(target) = app.setup_target.get() else {
+            return;
+        };
+        app.setup_target.set(None);
+        match target {
+            SetupTarget::Modules(filter) => {
+                mod_search.set(filter.to_owned());
+                request_animation_frame(|| open_setup_section("setup-modules"));
+            }
+            SetupTarget::Connections => {
+                request_animation_frame(|| open_setup_section("setup-downloads"))
+            }
+            SetupTarget::Folders => {
+                checks.choice.set(Goal::Browse.key().into());
+                request_animation_frame(|| open_setup_section("setup-folders"));
+            }
+        }
+    });
 
     Effect::new(move |_| {
         let _tick = app.refresh_tick.get();
@@ -3035,19 +3053,29 @@ pub fn setup_workspace() -> AnyView {
                         if unhealthy > 0 { "warn" } else { "ok" },
                         crate::api::sbuf!(
                             run,
-                            " running / ",
+                            " running · ",
                             comp,
-                            " compiled / ",
+                            " installed · ",
                             comp + not_comp,
                             " total"
                         ),
                     )
                 })),
-                d::input_sig(
+                d::input_aria(
                     "search",
                     "input-sm mw-210",
                     "Find a feature or app",
+                    "Find a module",
                     mod_search,
+                    None,
+                ),
+                d::show_if(
+                    move || mod_search.with(|s| !s.is_empty()),
+                    move || {
+                        d::btn("btn sm", "Show all modules", move || {
+                            mod_search.set(String::new())
+                        })
+                    },
                 ),
             ],
         ),
@@ -3112,12 +3140,12 @@ pub fn setup_workspace() -> AnyView {
                 if domain_sections.is_empty() && uncompiled_mods.is_empty() {
                     if total_caps == 0 {
                         d::empty_state(
-                            "Loading runtime modules…",
-                            "Fetching capability status from the daemon.",
+                            "Checking modules…",
+                            "Checking which features are available.",
                         )
                     } else {
                         crate::components::primitives::empty_state_s(
-                            "No matching runtime modules".to_string(),
+                            "No matching modules".to_string(),
                             format!(
                                 "Clear the search to see all {} groups and {} modules.",
                                 total_groups.max(6),
@@ -3136,11 +3164,12 @@ pub fn setup_workspace() -> AnyView {
                     .into_iter()
                     .map(|m| render_module_card(app, m, ModuleStatus::NotCompiled))
                     .collect();
-                wrap.push(d::details_box(
+                wrap.push(d::details_box_open(
                     "debug-raw",
                     "",
+                    !q.trim().is_empty(),
                     d::text_s(crate::api::fmt_wrap(
-                        "Not compiled in this build (",
+                        "Unavailable in this installation (",
                         &(cnt),
                         ")",
                     )),
@@ -3275,12 +3304,11 @@ pub fn setup_workspace() -> AnyView {
             {qbit_fleet_card}
         </details> }
         .into_any(),
-        d::details_box(
-            "card",
-            "",
-            d::text("Modules and services"),
-            vec![modules_card],
-        ),
+        view! { <details class="card setup-downloads" id="setup-modules">
+            <summary>"Modules and services"</summary>
+            {modules_card}
+        </details> }
+        .into_any(),
         d::details_box(
             "card",
             "",

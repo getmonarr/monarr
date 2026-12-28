@@ -982,7 +982,7 @@
 }
 
 .setup-path { display:block; overflow-wrap:anywhere; margin-block:6px; }
-.setup-downloads, #qbit-connection-form { scroll-margin-top:90px; }
+.setup-downloads, #qbit-connection-form, #setup-folders { scroll-margin-top:90px; }
 .setup-connection { min-inline-size:0; }
 .setup-connection h3 { margin:0; }
 .setup-connection .field { min-width:0; }

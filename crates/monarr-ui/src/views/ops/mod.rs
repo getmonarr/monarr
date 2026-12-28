@@ -537,7 +537,7 @@ pub fn OpsView(tab: Signal<OpsTab>) -> impl IntoView {
                                     "btn sm primary",
                                     "Open Setup & Modules",
                                     Box::new(move || {
-                                        app.navigate(Route::Settings(SettingsTab::Setup))
+                                        app.open_modules("live-tv")
                                     }),
                                 ),
                             ],

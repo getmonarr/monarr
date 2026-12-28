@@ -364,9 +364,7 @@ pub fn overview_view() -> AnyView {
                             " modules degraded or failed"
                         },
                     )),
-                    btn("btn", "Check modules", move || {
-                        app.navigate(Route::Settings(SettingsTab::Setup))
-                    }),
+                    btn("btn", "Check modules", move || app.open_modules("")),
                 ],
             ));
         }
