@@ -154,9 +154,9 @@ pub enum Route {
 
 /// One-shot intent from a contextual setup link. This survives lazy loading
 /// of the settings workspace without changing the user's saved setup goal.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SetupTarget {
-    Modules(&'static str),
+    Modules { filter: &'static str, origin: Route },
     Connections,
     Folders,
 }
@@ -439,6 +439,7 @@ pub struct AuthSession {
     pub username: String,
     pub portal_preview: bool,
     pub session_user: bool,
+    pub requests_available: Option<bool>,
     pub suggestions_available: bool,
     pub logout_pending: bool,
 }
@@ -461,6 +462,7 @@ impl AuthSession {
             role: s_field(me, &["role"]).into(),
             username: s_field(me, &["username"]).into(),
             session_user,
+            requests_available: me.get("requests_available").and_then(Value::as_bool),
             suggestions_available: session_user
                 && me
                     .get("quota")
@@ -486,6 +488,7 @@ impl Default for AuthSession {
             username: "admin".to_string(),
             portal_preview: false,
             session_user: false,
+            requests_available: None,
             suggestions_available: false,
             logout_pending: false,
         }
@@ -915,7 +918,10 @@ impl AppState {
     }
 
     pub fn open_modules(&self, feature: &'static str) {
-        self.open_setup(SetupTarget::Modules(feature));
+        self.open_setup(SetupTarget::Modules {
+            filter: feature,
+            origin: self.route.get_untracked(),
+        });
     }
 
     pub fn open_profiles(&self, section: &'static str) {

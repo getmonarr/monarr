@@ -859,6 +859,7 @@ fn summarize_download_clients(
 #[derive(Clone, Copy)]
 struct SetupChecks {
     connect: RwSignal<bool>,
+    connection_open: RwSignal<bool>,
     choice: RwSignal<String>,
     client: RwSignal<String>,
     routing: RwSignal<Value>,
@@ -2241,7 +2242,7 @@ fn render_qbit_fleet_card(
 ) -> AnyView {
     let cfg_loaded = d::sig_bool(false);
     let cfg_seq = crate::components::dom::sig_u64(0);
-    let form_open = d::sig_bool(false);
+    let form_open = checks.connection_open;
     let editing_orig_id = d::sig_opt_str();
     let form = QbitFormSignals::new();
     let testing = d::sig_bool(false);
@@ -2928,6 +2929,7 @@ pub fn setup_workspace() -> AnyView {
     let optional_open = d::sig_bool(false);
     let checks = SetupChecks {
         connect: d::sig_bool(false),
+        connection_open: d::sig_bool(false),
         choice: RwSignal::new(crate::api::get_stored("monarr_setup_goal").unwrap_or_default()),
         client: d::sig_str("any"),
         routing: d::sig_null(),
@@ -2943,12 +2945,19 @@ pub fn setup_workspace() -> AnyView {
     let port_out = d::sig_null();
     let port_busy = d::sig_bool(false);
     let mod_search = d::sig_str("");
+    let module_origin = RwSignal::new(None::<Route>);
     Effect::new(move |_| {
         let Some(target) = app.setup_target.get() else {
             return;
         };
         match target {
-            SetupTarget::Modules(filter) => {
+            SetupTarget::Modules { filter, origin } => {
+                // A shortcut is a task, not a search the user typed. Keep the
+                // internal module ID out of the visible search field.
+                module_origin.set(
+                    (!filter.is_empty() && origin != Route::Settings(SettingsTab::Setup))
+                        .then_some(origin),
+                );
                 mod_search.set(filter.to_owned());
                 request_animation_frame(|| open_setup_section("setup-modules"));
             }
@@ -3136,46 +3145,50 @@ pub fn setup_workspace() -> AnyView {
         })),
     );
 
-    let modules_card = crate::components::dom::el2(
+    let modules_card = d::el3(
         "card",
-        d::card_head(
-            "Manage modules",
-            "Turn features on or off and see which changes need a restart.",
-            vec![
-                d::dyn_v_boxed(Box::new(move || {
-                    let (run, comp, unhealthy, not_comp) = app.module_counts();
-                    if comp + not_comp == 0 && app.modules.with(|m| m.is_empty()) {
-                        return d::status_badge("muted", "Loading…".into());
-                    }
-                    d::status_badge(
-                        if unhealthy > 0 { "warn" } else { "ok" },
-                        crate::api::sbuf!(
-                            run,
-                            " running · ",
-                            comp,
-                            " installed · ",
-                            comp + not_comp,
-                            " total"
+        d::show_if(
+            move || module_origin.with(Option::is_none),
+            move || {
+                d::card_head(
+                    "Manage modules",
+                    "Turn features on or off and see which changes need a restart.",
+                    vec![
+                        d::dyn_v_boxed(Box::new(move || {
+                            let (run, comp, unhealthy, not_comp) = app.module_counts();
+                            if comp + not_comp == 0 && app.modules.with(|m| m.is_empty()) {
+                                return d::status_badge("muted", "Loading…".into());
+                            }
+                            d::status_badge(
+                                if unhealthy > 0 { "warn" } else { "ok" },
+                                if not_comp == 0 {
+                                    format!("{run} of {comp} running")
+                                } else {
+                                    format!(
+                                        "{run} running · {comp} installed · {not_comp} unavailable"
+                                    )
+                                },
+                            )
+                        })),
+                        d::input_aria(
+                            "search",
+                            "input-sm mw-210",
+                            "Find a feature or app",
+                            "Find a module",
+                            mod_search,
+                            None,
                         ),
-                    )
-                })),
-                d::input_aria(
-                    "search",
-                    "input-sm mw-210",
-                    "Find a feature or app",
-                    "Find a module",
-                    mod_search,
-                    None,
-                ),
-                d::show_if(
-                    move || mod_search.with(|s| !s.is_empty()),
-                    move || {
-                        d::btn("btn sm", "Show all modules", move || {
-                            mod_search.set(String::new())
-                        })
-                    },
-                ),
-            ],
+                        d::show_if(
+                            move || mod_search.with(|s| !s.is_empty()),
+                            move || {
+                                d::btn("btn sm", "Show all modules", move || {
+                                    mod_search.set(String::new())
+                                })
+                            },
+                        ),
+                    ],
+                )
+            },
         ),
         d::dyn_v_boxed(Box::new(move || {
             let eco_val = eco.get();
@@ -3272,6 +3285,51 @@ pub fn setup_workspace() -> AnyView {
 
             d::el("stack", wrap)
         })),
+        d::dyn_v(move || {
+            let Some(origin) = module_origin.get() else {
+                return d::empty();
+            };
+            let name = origin
+                .title()
+                .rsplit(" · ")
+                .next()
+                .unwrap_or(origin.title());
+            d::el2(
+                "flex wrap g-8",
+                d::btn_dyn(
+                    || "btn sm",
+                    move || app.module_change.get().is_some(),
+                    move || format!("Back to {name}"),
+                    move || {
+                        if checks.connection_open.get_untracked() {
+                            app.toast(
+                                "warn",
+                                "Save or cancel the open connection before leaving Setup.",
+                            );
+                            focus_connection();
+                        } else {
+                            app.navigate(origin.clone());
+                        }
+                    },
+                ),
+                d::btn("btn sm", "Show all modules", move || {
+                    mod_search.set(String::new());
+                    module_origin.set(None);
+                    request_animation_frame(|| {
+                        let doc = crate::api::document();
+                        if let Ok(Some(node)) =
+                            doc.query_selector("#setup-modules input[type=search]")
+                        {
+                            if let Ok(input) =
+                                wasm_bindgen::JsCast::dyn_into::<web_sys::HtmlElement>(node)
+                            {
+                                let _ = input.focus();
+                            }
+                        }
+                    });
+                }),
+            )
+        }),
     );
 
     let discover_card = crate::components::dom::el4("card", d::card_head(
@@ -3402,7 +3460,7 @@ pub fn setup_workspace() -> AnyView {
     </details> }
     .into_any();
     let (first, second, third) = match arrival {
-        Some(SetupTarget::Modules(_)) => (modules, onboarding_card, connections),
+        Some(SetupTarget::Modules { .. }) => (modules, onboarding_card, connections),
         Some(SetupTarget::Connections) => (connections, onboarding_card, modules),
         _ => (onboarding_card, connections, modules),
     };

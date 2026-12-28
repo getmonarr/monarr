@@ -1687,7 +1687,7 @@ fn swarm_host(app: AppState) -> AnyView {
                         "This installation does not include Mycelium, the optional private transfer client.");
                 }
                 return d::empty_state_actions("Mycelium is off",
-                    "Mycelium shares files with people you invite. Turn it on in Setup to manage private transfers.",
+                    "Mycelium shares files with people you invite. To turn it on, change the server configuration and restart Monarr. Setup shows the steps.",
                     vec![d::btn("btn primary", "Open Mycelium setup", move || app.open_modules("swarm"))]);
             }
             let host = leptos::html::div()
@@ -3930,9 +3930,17 @@ fn transfers_workspace(app: AppState) -> AnyView {
                         "This build does not include BitTorrent, Usenet, or Mycelium. Check which modules are installed in Setup.",
                         vec![setup("btn primary")]);
                 }
-                return queue_notice(IconKind::Settings, "Download clients are off",
-                    "Open Setup to enable BitTorrent, Usenet, or Monarr Mycelium. Transfers will appear here once a client is connected.",
-                    vec![setup("btn primary")]);
+                let hint = if app.is_module_compiled("swarm") {
+                    "Check available clients in Setup. Mycelium needs a server configuration change and restart."
+                } else {
+                    "Choose a client in Setup. Transfers appear here after you connect it."
+                };
+                return queue_notice(
+                    IconKind::Settings,
+                    "Download clients are off",
+                    hint,
+                    vec![setup("btn primary")],
+                );
             }
             if route_pending.get() {
                 return loading();
