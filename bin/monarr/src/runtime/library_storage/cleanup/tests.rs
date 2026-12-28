@@ -95,13 +95,13 @@ fn approval_covers_one_exact_list_for_one_person_once() {
     ]);
     let issue = || {
         let now = Utc::now();
-        let digest = plan.digest(&policy, now);
+        let digest = plan.digest(&policy, now, &[]);
         let receipt = BatchReviewReceipt::from_decisions_for_principal(&digest, "A", &[], now, 900);
         store.issue(SCOPE, "A", receipt, now).review_digest
     };
     let apply = |who: &str, token: &str, plan: &Plan, policy: &StoragePolicy| -> Result<()> {
         let seen = store.peek_for_apply(SCOPE, who, token, Utc::now())?;
-        let current = plan.digest(policy, seen.reviewed_at);
+        let current = plan.digest(policy, seen.reviewed_at, &[]);
         store
             .validate_and_consume(
                 SCOPE,
@@ -114,6 +114,15 @@ fn approval_covers_one_exact_list_for_one_person_once() {
             )
             .map(|_| ())
     };
+    let now = Utc::now();
+    assert_ne!(
+        plan.digest(&policy, now, &[json!(["hash", "client", ["episode-1"]])]),
+        plan.digest(
+            &policy,
+            now,
+            &[json!(["hash", "client", ["episode-1", "episode-2"]])]
+        )
+    );
     let token = issue();
     assert!(apply("B", &token, &plan, &policy).is_err());
     apply("A", &token, &plan, &policy).unwrap();
@@ -206,6 +215,8 @@ async fn interrupted_cleanup_neither_reports_kept_nor_admits_more_work() {
     let report = job.snapshot();
     assert_eq!(seen.load(Ordering::SeqCst), 1);
     assert_eq!(report["uncertain"], 1);
+    assert_eq!(report["logical_removed_bytes"], 0);
+    assert_eq!(report.get("physical_reclaimed_bytes"), Some(&Value::Null));
     assert_eq!(report["kept"], 0);
     assert_eq!(report["deleted"], 0);
     assert_eq!(report["state"], "stopped");
@@ -438,7 +449,10 @@ async fn same_resolution_tv_pairs_pick_smaller_exclude_triples_and_bind_digest()
     let mut s_same = step("b720");
     s_same.same_resolution = true;
     let p_same = Plan(vec![(None, vec![s_same])]);
-    assert_ne!(p_target.digest(&policy, now), p_same.digest(&policy, now));
+    assert_ne!(
+        p_target.digest(&policy, now, &[]),
+        p_same.digest(&policy, now, &[])
+    );
     Ok(())
 }
 

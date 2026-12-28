@@ -112,6 +112,8 @@ fn complete_review(plan: &Value) -> bool {
         return false;
     }
     let mut subtitles = 0;
+    let mut ids = BTreeSet::new();
+    let mut removals = BTreeSet::new();
     for row in rows {
         let Some(paths) = row["subtitles"].as_array() else {
             return false;
@@ -119,13 +121,24 @@ fn complete_review(plan: &Value) -> bool {
         if s_field(row, &["id"]).is_empty()
             || s_field(row, &["path"]).is_empty()
             || s_field(row, &["keep_path"]).is_empty()
-            || paths.iter().any(|v| v.as_str().is_none_or(str::is_empty))
+            || !ids.insert(s_field(row, &["id"]))
+            || !removals.insert(s_field(row, &["path"]))
+            || paths.iter().any(|v| {
+                v.as_str()
+                    .is_none_or(|p| p.is_empty() || !removals.insert(p))
+            })
         {
             return false;
         }
         subtitles += paths.len();
     }
     plan["subtitles"].as_u64() == Some(subtitles as u64)
+        && rows
+            .iter()
+            .all(|r| !removals.contains(s_field(r, &["keep_path"])))
+        && arr_field(plan, &["torrents"])
+            .iter()
+            .all(|r| r["staying"].is_array() && !s_field(&r["seed"], &["name"]).is_empty())
 }
 
 fn is_same_res(row: &Value) -> bool {
@@ -507,15 +520,25 @@ fn reason_list(rows: &[&Value]) -> AnyView {
     )
 }
 
+fn removed_size(job: &Value) -> String {
+    job["logical_removed_bytes"]
+        .as_u64()
+        .or_else(|| job["freed_bytes"].as_u64())
+        .map(fmt_bytes)
+        .unwrap_or_else(|| "—".into())
+}
+
+fn free_space_note(report: &Value) -> String {
+    let observed = report["available_bytes"]
+        .as_u64()
+        .map(|v| format!("{} free at the last scan.", fmt_bytes(v)))
+        .unwrap_or_else(|| "Free space unavailable for this library.".into());
+    format!("{observed} Removed file sizes can exceed the space recovered because links or snapshots can still hold the data.")
+}
+
 fn job_line(job: &Value) -> String {
     let (deleted, count) = (number(job, "deleted"), number(job, "files"));
-    let done = crate::api::sbuf!(
-        deleted,
-        " of ",
-        videos(count),
-        " deleted · ",
-        size(job, "freed_bytes")
-    );
+    let done = crate::api::sbuf!(deleted, " of ", videos(count), " deleted");
     if number(job, "uncertain") > 0 {
         return crate::api::fmt_pre("Interrupted · ", &done);
     }
@@ -903,7 +926,7 @@ impl Cleanup {
         let bar = el_role(
             "progress-track cleanup-track",
             "progressbar",
-            crate::api::sbuf!(d, " deleted, ", k, " kept of ", videos(c)),
+            crate::api::sbuf!(d, " deleted, ", k, " skipped of ", videos(c)),
             false,
             vec![
                 fill_seg("progress-fill ok", d as f64 * 100.0 / total),
@@ -927,22 +950,15 @@ impl Cleanup {
         };
         let stats = crate::components::dom::el4(
             "cleanup-job-stats",
-            crate::components::dom::el2(
-                "",
-                text("Videos deleted"),
-                strong_t(crate::api::sbuf!(
-                    d,
-                    " / ",
-                    c,
-                    " · ",
-                    size(j, "freed_bytes")
-                )),
-            ),
-            crate::components::dom::el2("", text("Kept"), strong_t(videos(k))),
+            crate::components::dom::el2("", text("File size removed"), strong_t(removed_size(j))),
+            crate::components::dom::el2("", text("Skipped"), strong_t(videos(k))),
             crate::components::dom::el2("", text("Speed"), strong_t(speed)),
             crate::components::dom::el2("", text("Time"), strong_t(time)),
         );
         let mut items = vec![header, bar, stats];
+        if d > 0 {
+            items.push(p_t("field-hint", self.report.with(free_space_note)));
+        }
         if running {
             let stage = s_field(j, &["stage"]);
             let mut active_names: Vec<&str> = arr_field(j, &["current_files"])
@@ -1017,7 +1033,7 @@ impl Cleanup {
                     Box::new(move || {
                         let kept = self.job.with(|j| number(j, "kept"));
                         if kept > 0 {
-                            crate::api::fmt_suf(&videos(kept), " kept — see why")
+                            crate::api::fmt_suf(&videos(kept), " skipped · See why")
                         } else {
                             "Why it stopped".into()
                         }
@@ -1189,7 +1205,7 @@ impl Cleanup {
                 }),
             ),
             tile(
-                "Kept for now".into(),
+                "On hold".into(),
                 crate::api::sbuf!(videos(held_count), " · ", fmt_bytes(held_b)),
                 Box::new(move || self.show.get() == "held" && self.match_filter.get().is_empty()),
                 Box::new(move || {
@@ -1211,7 +1227,7 @@ impl Cleanup {
             "chip",
             "chip active",
             Box::new(move || self.reason_filter.get().is_empty()),
-            crate::api::fmt_wrap("All kept (", &all_n, ")"),
+            crate::api::fmt_wrap("All on hold (", &all_n, ")"),
             Box::new(move || self.reason_filter.set(String::new())),
         )];
         for (reason, n) in grouped {
@@ -1236,7 +1252,7 @@ impl Cleanup {
         let mut items = vec![el_role(
             "cleanup-pairs chip-bar",
             "group",
-            "Filter kept files by reason".into(),
+            "Filter held files by reason".into(),
             false,
             chips,
         )];
@@ -1449,7 +1465,7 @@ impl Cleanup {
                 show,
                 &[
                     ("ready", "Can be deleted"),
-                    ("held", "Kept for now"),
+                    ("held", "On hold"),
                     ("all", "All matches"),
                 ],
             ),
@@ -1716,7 +1732,7 @@ impl Cleanup {
         if group.held_count > 0 {
             pair_badges.push(span_t(
                 "badge warn",
-                crate::api::fmt_suf(&group.held_count, " kept"),
+                crate::api::fmt_suf(&group.held_count, " on hold"),
             ));
         }
 
@@ -1859,7 +1875,7 @@ impl Cleanup {
         }
         let keep = &row["keep"];
         let keep_label = crate::api::sbuf!(
-            "Keep ",
+            if ready { "Keep " } else { "Other copy " },
             s_field(keep, &["resolution"]),
             " · ",
             size(keep, "bytes")
@@ -1871,12 +1887,23 @@ impl Cleanup {
                 crate::components::dom::el2(
                     "sensitive-text",
                     heading,
-                    div_t("field-hint", s_field(row, &["path"]).to_string()),
+                    div_t(
+                        "field-hint",
+                        if ready {
+                            format!(
+                                "Keep {}\nRemove {}",
+                                s_field(keep, &["path"]),
+                                s_field(row, &["path"])
+                            )
+                        } else {
+                            s_field(row, &["path"]).to_string()
+                        },
+                    ),
                 ),
                 crate::components::dom::el2(
                     "",
                     strong_t(crate::api::sbuf!(
-                        if ready { "Delete " } else { "Keep " },
+                        if ready { "Remove " } else { "On hold · " },
                         s_field(row, &["resolution"]),
                         " · ",
                         size(row, "bytes")
@@ -1888,7 +1915,7 @@ impl Cleanup {
                     if ready {
                         crate::components::dom::span_s("badge ok", "Can be deleted")
                     } else {
-                        crate::components::dom::span_s("badge warn", "Kept for now")
+                        crate::components::dom::span_s("badge warn", "On hold")
                     },
                     div_t("field-hint sensitive-text", note),
                 ),
@@ -2017,7 +2044,7 @@ impl Cleanup {
                         body.push(el_role("dup-note sensitive-text", "status", String::new(), false, vec![text_s(note)]));
                     }
                     let foot = if self.app.incognito.get() {
-                        body.push(crate::components::dom::div_s("dup-note", "Privacy mask is on. Turn it off to check these files before deleting them."));
+                        body.push(crate::components::dom::div_s("dup-note", "Turn off Private mode to compare the files before deleting anything."));
                         empty()
                     } else {
                         self.plan.with(|plan| self.plan_view(plan, &mut body))
@@ -2098,24 +2125,6 @@ impl Cleanup {
                 "None of these files can be deleted now.",
             ));
         } else {
-            body.push(strong_t(crate::api::sbuf!(
-                "Delete ",
-                files(delete_count),
-                " permanently",
-                " · ",
-                size(plan, "bytes"),
-                " of video"
-            )));
-            if own > 0 {
-                body.push(p_t(
-                    "field-hint",
-                    crate::api::sbuf!(
-                        "Includes ",
-                        subtitles(own),
-                        ". The copies you keep have those subtitle languages."
-                    ),
-                ));
-            }
             let keep_note = if same_res_count == 0 {
                 crate::api::fmt_wrap("The verified ", &px, "p copies stay.")
             } else if target_count == 0 {
@@ -2127,13 +2136,52 @@ impl Cleanup {
                     "p versions and one file from each same-resolution pair.",
                 )
             };
+            body.push(strong_t(keep_note));
+            let rows = arr_field(plan, &["reviewed_files"]);
             body.push(p_t(
-                "field-hint",
-                crate::api::fmt_suf(
-                    &keep_note,
-                    " Monarr rechecks each file and pauses during playback.",
+                "",
+                format!(
+                    "Permanently remove {} ({} of video) and {}.",
+                    videos(count),
+                    size(plan, "bytes"),
+                    subtitles(own)
                 ),
             ));
+            let mut paths = Vec::new();
+            for r in rows {
+                paths.push(strong_t(name(r)));
+                paths.push(div_t(
+                    "field-hint",
+                    format!("Keep · {}", s_field(r, &["keep_path"])),
+                ));
+                paths.push(div_t(
+                    "field-hint",
+                    format!("Remove · {}", s_field(r, &["path"])),
+                ));
+                for sub in arr_field(r, &["subtitles"]) {
+                    paths.push(div_t(
+                        "field-hint",
+                        format!("Remove subtitle · {}", sub.as_str().unwrap_or_default()),
+                    ));
+                }
+            }
+            body.push(if rows.len() <= 2 {
+                el("cleanup-details sensitive-text", paths)
+            } else {
+                details_box(
+                    "cleanup-details sensitive-text",
+                    "",
+                    text("Compare every file to keep and remove"),
+                    paths,
+                )
+            });
+            if own > 0 {
+                body.push(crate::components::dom::p_s(
+                    "field-hint",
+                    "The copies you keep have the same subtitle languages.",
+                ));
+            }
+            body.push(crate::components::dom::p_s("field-hint","Monarr rechecks the files and pauses during playback. Links or snapshots can keep using disk space."));
         }
         if !torrents.is_empty() {
             let word = if torrents.len() == 1 {
@@ -2151,37 +2199,13 @@ impl Cleanup {
         if !skipped.is_empty() {
             body.push(h3_t(
                 "",
-                crate::api::fmt_suf(&videos(skipped.len()), " will be kept"),
+                crate::api::fmt_suf(&videos(skipped.len()), " excluded from cleanup"),
             ));
             body.push(reason_list(&skipped));
         }
         if count == 0 {
             return empty();
         }
-        let mut paths = Vec::new();
-        for r in arr_field(plan, &["reviewed_files"]) {
-            paths.push(strong_t(name(r)));
-            paths.push(div_t(
-                "field-hint",
-                crate::api::fmt_pre("Keep · ", s_field(r, &["keep_path"])),
-            ));
-            paths.push(div_t(
-                "field-hint",
-                crate::api::fmt_pre("Delete · ", s_field(r, &["path"])),
-            ));
-            for sub in arr_field(r, &["subtitles"]) {
-                paths.push(div_t(
-                    "field-hint",
-                    crate::api::fmt_pre("Delete · ", sub.as_str().unwrap_or_default()),
-                ));
-            }
-        }
-        body.push(details_box(
-            "cleanup-details sensitive-text",
-            "",
-            text("Compare files to keep and delete"),
-            paths,
-        ));
         let ack = if torrents.is_empty() {
             "I understand that deletion is permanent."
         } else {
@@ -2239,6 +2263,24 @@ fn torrent(row: &Value) -> AnyView {
         ),
     ];
     if !staying.is_empty() {
+        if let Some(f) = staying.first() {
+            let extra = staying.len() - 1;
+            let rest = if extra == 0 {
+                String::new()
+            } else {
+                format!(" and {extra} more")
+            };
+            body.push(div_t(
+                "banner warn sensitive-text",
+                format!(
+                    "Also stops seeding {}{rest}. These files stay in your library.",
+                    name(f)
+                ),
+            ));
+            if extra == 0 {
+                return el("dup-group", body);
+            }
+        }
         body.push(details_box(
             "cleanup-details",
             "",
@@ -2277,6 +2319,11 @@ mod tests {
             "id":"old", "path":"old.mkv", "keep_path":"new.mkv", "subtitles":["old.en.srt"]
         }]);
         assert!(complete_review(&plan));
+        for keeper in ["old.mkv", "old.en.srt"] {
+            let mut conflict = plan.clone();
+            conflict["reviewed_files"].as_array_mut().unwrap()[0]["keep_path"] = json!(keeper);
+            assert!(!complete_review(&conflict));
+        }
         plan["subtitles"] = json!(2);
         assert!(!complete_review(&plan));
         plan["subtitles"] = json!(1);
@@ -2377,7 +2424,11 @@ mod tests {
     #[test]
     fn progress_never_claims_more_than_the_server_deleted_and_groups_problems() {
         let mut job = json!({"state":"stopped","files":3,"deleted":1,"freed_bytes":1048576});
-        assert_eq!(job_line(&job), "Stopped · 1 of 3 videos deleted · 1.00 MiB");
+        assert_eq!(job_line(&job), "Stopped · 1 of 3 videos deleted");
+        assert_eq!(removed_size(&job), "1.00 MiB");
+        assert!(free_space_note(&job).contains("unavailable"));
+        assert!(free_space_note(&json!({"available_bytes":2097152}))
+            .starts_with("2.00 MiB free at the last scan"));
         assert!(!active(&job));
         job["state"] = json!("blocked");
         assert!(!active(&job));

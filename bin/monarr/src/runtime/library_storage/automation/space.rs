@@ -65,7 +65,9 @@ fn available(_samples: &HashMap<u64, (String, u64)>) -> Option<u64> {
 }
 
 impl MonarrRuntime {
-    pub(super) async fn replacement_space(&self, videos: &[Video]) -> Value {
+    pub(in crate::runtime::library_storage) async fn observed_library_space(
+        videos: &[Video],
+    ) -> (Option<u64>, Option<bool>) {
         let mut samples = HashMap::new();
         for v in videos
             .iter()
@@ -75,10 +77,12 @@ impl MonarrRuntime {
                 .entry(v.inode.0)
                 .or_insert_with(|| (v.path.clone(), v.inode.1));
         }
-        let (free, zfs) =
-            tokio::task::spawn_blocking(move || (available(&samples), library_zfs(&samples)))
-                .await
-                .unwrap_or_default();
+        tokio::task::spawn_blocking(move || (available(&samples), library_zfs(&samples)))
+            .await
+            .unwrap_or_default()
+    }
+    pub(super) async fn replacement_space(&self, videos: &[Video]) -> Value {
+        let (free, zfs) = Self::observed_library_space(videos).await;
         let mut report = self.guardian.replacement_removal_totals().await.unwrap_or_else(|_|json!({"physical_reclaimed_bytes":null,"logical_removed_bytes":null,"files":null}));
         report["available_bytes"] = json!(free);
         report["zfs"] = json!(zfs);

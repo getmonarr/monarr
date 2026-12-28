@@ -169,9 +169,9 @@ impl Plan {
         self.0.iter().flat_map(|(_, steps)| steps)
     }
 
-    fn digest(&self, policy: &StoragePolicy, issued: DateTime<Utc>) -> String {
+    fn digest(&self, policy: &StoragePolicy, issued: DateTime<Utc>, releases: &[Value]) -> String {
         compute_policy_digest(
-            &json!(["library.cleanup.v1", issued, policy, self]).to_string(),
+            &json!(["library.cleanup.v2", issued, policy, self, releases]).to_string(),
             None,
         )
     }
@@ -275,6 +275,9 @@ impl Job {
                 Value::Null
             } else {
                 let mut val = json!(p);
+                // The historical freed_bytes field sums removed file sizes.
+                val["logical_removed_bytes"] = json!(p.freed_bytes);
+                val["physical_reclaimed_bytes"] = Value::Null;
                 let elapsed_secs = p
                     .started_at
                     .map(|start| {
@@ -902,8 +905,9 @@ impl MonarrRuntime {
             .iter()
             .filter(|s| used.contains(&s.transfer_id))
             .collect();
+        let (free, _) = Self::observed_library_space(&videos).await;
         Ok(
-            json!({"target_resolution":policy.target_resolution,"hold":hold,
+            json!({"target_resolution":policy.target_resolution,"hold":hold,"available_bytes":free,
                 "interrupted":interrupted,
                 "last_check":self.library_cleanup.last_check.lock().unwrap_or_else(PoisonError::into_inner).clone(),
                 "fleet_blocker":fleet_blocker,
@@ -919,7 +923,7 @@ impl MonarrRuntime {
         policy: &StoragePolicy,
         ids: &[String],
         for_review: bool,
-    ) -> Result<(Plan, Value)> {
+    ) -> Result<(Plan, Value, Vec<Value>)> {
         let selected: HashSet<_> = ids.iter().map(String::as_str).collect();
         if selected.is_empty() || selected.len() > MAX_FILES {
             return Err(MonarrError::Parse(format!(
@@ -956,18 +960,39 @@ impl MonarrRuntime {
         }
         let plan = Plan::new(rows.iter());
         let going: HashSet<_> = plan.steps().map(|s| s.id.as_str()).collect();
+        // Inventory the other episodes once. Consent to stop a torrent covers
+        // the affected client and files, never transient ratios or seed times.
+        let stopping: HashSet<&str> = plan.0.iter().filter_map(|(h, _)| h.as_deref()).collect();
+        let mut companions = BTreeMap::<String, BTreeMap<&str, &Video>>::new();
+        if !stopping.is_empty() {
+            for video in videos
+                .iter()
+                .filter(|f| !f.superseded && !going.contains(f.id.as_str()))
+            {
+                for seed in video.seeds(&seeds) {
+                    if stopping.contains(seed.info_hash.as_str()) {
+                        companions
+                            .entry(seed.info_hash)
+                            .or_default()
+                            .insert(video.id.as_str(), video);
+                    }
+                }
+            }
+        }
+        let mut releases = Vec::new();
         let torrents: Vec<_> = plan
             .0
             .iter()
             .filter_map(|(hash, steps)| {
                 let hash = hash.as_deref()?;
                 let status = seeds.by_hash(hash);
-                let staying: Vec<_> = videos
-                    .iter()
-                    .filter(|f| !f.superseded && !going.contains(f.id.as_str()))
-                    .filter(|f| f.seeds(&seeds).iter().any(|s| s.info_hash == hash))
+                let clients:BTreeSet<_>=status.iter().map(|s|(&s.instance_id,&s.name,&s.tracker_domain)).collect();
+                let retained=companions.remove(hash).unwrap_or_default();
+                let staying: Vec<_> = retained.values()
                     .map(|f| json!({"title":f.title,"episode":f.episode,"resolution":resolution(f.px),"bytes":f.bytes}))
                     .collect();
+                let identities:Vec<_>=retained.iter().map(|(id,f)|(id,f.inode)).collect();
+                releases.push(json!([hash,clients,identities,staying]));
                 Some(json!({"seed":status.first(),"files":steps.len(),
                     "bytes":steps.iter().map(|s| s.bytes).sum::<u64>(),"staying":staying}))
             })
@@ -1000,7 +1025,7 @@ impl MonarrRuntime {
             summary["reviewed_files"] =
                 Value::Array(rows.iter().filter_map(Row::reviewed_file).collect());
         }
-        Ok((plan, summary))
+        Ok((plan, summary, releases))
     }
 
     pub(in crate::runtime) async fn cleanup_verified(
@@ -1032,11 +1057,12 @@ impl MonarrRuntime {
                 Ok(json!({"job":self.library_cleanup.snapshot()}))
             }
             Some(Request::Review { file_ids }) => {
-                let (plan, mut summary) = self.cleanup_plan(&policy, &file_ids, true).await?;
+                let (plan, mut summary, releases) =
+                    self.cleanup_plan(&policy, &file_ids, true).await?;
                 if plan.steps().next().is_some() && summary["fleet_blocker"].is_null() {
                     let now = Utc::now();
                     let receipt = BatchReviewReceipt::from_decisions_for_principal(
-                        &plan.digest(&policy, now),
+                        &plan.digest(&policy, now, &releases),
                         principal,
                         &[],
                         now,
@@ -1065,14 +1091,20 @@ impl MonarrRuntime {
                 self.gate_media_kind(Some(MediaKind::Tv))?;
                 self.ensure_mutations_allowed_for_kind(MediaKind::Tv, "library_storage")
                     .await?;
-                let (plan, _) = self.cleanup_plan(&policy, &file_ids, false).await?;
+                let (plan, summary, releases) =
+                    self.cleanup_plan(&policy, &file_ids, false).await?;
+                if !summary["fleet_blocker"].is_null() {
+                    return Err(MonarrError::Policy(
+                        "A torrent client needs attention. Review the files again.".into(),
+                    ));
+                }
                 store.validate_and_consume(
                     SCOPE,
                     principal,
                     &review_digest,
                     &reviewed.policy_digest,
                     &[],
-                    &plan.digest(&policy, reviewed.reviewed_at),
+                    &plan.digest(&policy, reviewed.reviewed_at, &releases),
                     Utc::now(),
                 )?;
                 let job = self.library_cleanup.clone();
