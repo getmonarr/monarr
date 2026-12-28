@@ -409,7 +409,7 @@ fn render_event_actions(
             let prefer_youtube = crate::components::media_kind::youtube_network(&ev.network);
             actions.push(sk::btn_boxed(
                 "btn xs primary",
-                "Search".to_string(),
+                "Find releases".to_string(),
                 false,
                 Box::new(move || {
                     app.isearch_target.set(Some(ISearchTarget {
@@ -433,7 +433,7 @@ fn render_event_actions(
             let key_track_cmp = key_track.clone();
             actions.push(sk::btn_dis_fn(
                 "btn xs primary",
-                "Track",
+                "Add and monitor",
                 Box::new(move || on_action_busy.get().as_deref() == Some(&key_track_cmp)),
                 "",
                 Box::new(move || {
@@ -447,12 +447,16 @@ fn render_event_actions(
                         ep,
                         json!({}),
                         key_track.clone(),
-                        "Tracked title added to library",
+                        "Title is in your library. Check monitoring in its details.",
                         on_action_busy,
                     );
                 }),
             ));
 
+            actions.push(crate::components::dom::span_t(
+                "field-hint",
+                "Monitoring can download matching releases automatically.".into(),
+            ));
             let tid_ign = tid.clone();
             let key_ign = crate::api::fmt_pre("ignore:", &(tid_ign));
             let key_ign_cmp = key_ign.clone();

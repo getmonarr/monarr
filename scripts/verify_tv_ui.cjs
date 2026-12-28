@@ -1499,7 +1499,7 @@ async function runTvPilot() {
     setStage('direct_tv_create');
     const mediaTypeSelect = addDialog.getByRole('combobox', { name: MEDIA_TYPE_SELECT_RE });
     await mediaTypeSelect.selectOption(targetKind);
-    const monitoredCheck = addDialog.getByRole('checkbox', { name: 'Monitored' });
+    const monitoredCheck = addDialog.getByRole('checkbox', { name: 'Allow automatic downloads' });
     await monitoredCheck.waitFor({ state: 'visible' });
     assert.equal(await monitoredCheck.isChecked(), true, `${targetKind} item must be monitored`);
     await addDialog.locator('.field', { hasText: 'Title *' }).getByRole('textbox').fill(targetTitle);
@@ -1593,7 +1593,7 @@ async function runTvPilot() {
     const releaseRow = isearchModal.locator('tr', { hasText: targetRelease });
     await releaseRow.waitFor({ state: 'visible' });
     await releaseRow.getByText('Approved', { exact: true }).waitFor({ state: 'visible' });
-    const grabBtn = releaseRow.getByRole('button', { name: 'Grab', exact: true });
+    const grabBtn = releaseRow.getByRole('button', { name: 'Download now', exact: true });
     await grabBtn.waitFor({ state: 'visible' });
 
     setStage('grab_release');

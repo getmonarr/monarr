@@ -753,7 +753,7 @@ fn discover_workspace(app: AppState, st: ReqState, sug: suggestions::Suggestions
             ),
             d::p_t(
                 "workspace-description",
-                "Open a title to read about it, or to choose seasons or 4K.".into(),
+                "Requests go to your server. Approved titles may download automatically. Open a title to choose seasons or 4K.".into(),
             ),
         ],
     )];
@@ -1052,7 +1052,13 @@ fn discover_card(app: AppState, st: ReqState, mut it: Value, source: &'static st
         modal_status_label(&status)
     };
     let key = request_key(&it).filter(|_| !title.trim().is_empty() && can_quick_request(&status));
+    let incog = app.incognito.get();
     let row = StoredValue::new(it);
+    let (title, context, art) = if incog {
+        ("Hidden title".into(), String::new(), d::empty())
+    } else {
+        (title, context, art)
+    };
     let mut meta = vec![
         d::div_t("poster-title", title),
         d::div_t("poster-sub", context),
@@ -1063,7 +1069,6 @@ fn discover_card(app: AppState, st: ReqState, mut it: Value, source: &'static st
             crate::api::fmt_pre("● ", label),
         ));
     }
-    let incog = app.incognito.get();
     let details = d::btn_kids(
         "poster-details",
         String::new(),
@@ -1076,11 +1081,20 @@ fn discover_card(app: AppState, st: ReqState, mut it: Value, source: &'static st
         } else {
             crate::api::sbuf!(name, " ", label)
         },
-        Box::new(move || st.open_discover_detail(row.get_value())),
+        Box::new(move || {
+            if incog {
+                app.toast(
+                    "info",
+                    "Turn off Private mode to review or request this title.",
+                )
+            } else {
+                st.open_discover_detail(row.get_value())
+            }
+        }),
         vec![d::el("poster-art", vec![art]), d::el("poster-meta", meta)],
     );
     let mut children = vec![details];
-    if let Some(key) = key {
+    if let Some(key) = key.filter(|_| !incog) {
         let idle = if kind == "tv" {
             "Request all seasons"
         } else {
@@ -3042,7 +3056,8 @@ fn request_scope(kind: &str, seasons: &str, is_4k: bool) -> String {
 fn request_outcome(response: &Value) -> &'static str {
     match s_field(response, &["status"]) {
         "pending" => "Waiting for a manager to approve your request.",
-        "approved" | "processing" => "Approved. Check tracking for availability.",
+        "approved" => "Approved. Check tracking for availability.",
+        "processing" => "Your request is being processed. Follow progress in Tracking.",
         "available" => "This title is available.",
         "partially_available" => "Some episodes are available.",
         _ => "Check tracking for the latest status.",

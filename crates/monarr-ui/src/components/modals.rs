@@ -2270,13 +2270,16 @@ fn detail_drawer(app: AppState) -> AnyView {
                                         "field",
                                         dom::div_t(
                                             "field-label",
-                                            "Monitor New Seasons".to_string(),
+                                            "Monitor future episodes in new seasons".to_string(),
                                         ),
                                         dom::select_static(
                                             "input-sm",
                                             "Monitor New Seasons",
                                             monitor_new_edit,
-                                            &[("all", "All future"), ("none", "None")],
+                                            &[
+                                                ("all", "Monitor new seasons"),
+                                                ("none", "Leave new seasons off"),
+                                            ],
                                         ),
                                     ),
                                     k::check("Use season folders", season_folder_edit),
@@ -2295,10 +2298,7 @@ fn detail_drawer(app: AppState) -> AnyView {
                                     "Edit Monitoring, Quality & Bucket".to_string(),
                                 ),
                                 folder_view,
-                                k::check(
-                                    "Monitored for automated acquisition & upgrades",
-                                    mon_edit,
-                                ),
+                                k::check("Allow automatic downloads and upgrades", mon_edit),
                                 dom::el(
                                     "field",
                                     vec![
@@ -3557,6 +3557,11 @@ fn unified_result_rows(response: &Value, youtube_all: bool) -> Vec<Value> {
     rows
 }
 
+fn search_time() -> String {
+    let now = js_sys::Date::new_0();
+    format!("{:02}:{:02}", now.get_hours(), now.get_minutes())
+}
+
 fn find_add_search_status(
     sources: &[Value],
     matches: usize,
@@ -3577,7 +3582,9 @@ fn find_add_search_status(
         .collect();
     let total = sources.len();
     let searched = total - failures.len();
-    let message = if !failures.is_empty() && searched == 0 {
+    let message = if total == 0 && matches == 0 {
+        "No sources reported a result. Check the selected sources and try again.".into()
+    } else if !failures.is_empty() && searched == 0 {
         "Search unavailable. None of the selected sources could be searched.".into()
     } else if !failures.is_empty() {
         let outcome = if matches == 0 {
@@ -3609,6 +3616,7 @@ fn find_add_modal(app: AppState) -> AnyView {
     let result_query = StoredValue::new(String::new());
     let results = dom::sig_vals();
     let src_status = dom::sig_vals();
+    let checked = dom::sig_str("");
     let busy = dom::sig_bool(false);
     let ran = dom::sig_bool(false);
     let err_msg = dom::sig_opt_str();
@@ -3665,6 +3673,7 @@ fn find_add_modal(app: AppState) -> AnyView {
                 }
                 let _ = busy.try_set(false);
                 let _ = ran.try_set(true);
+                let _ = checked.try_set(search_time());
                 match res {
                     Ok(v) => {
                         result_query.set_value(s_field(&v, &["query"]).to_string());
@@ -3749,7 +3758,21 @@ fn find_add_modal(app: AppState) -> AnyView {
                                     },
                                     move || new_bucket_open.update(|o| *o = !*o),
                                 ),
-                                dom::checkbox_row("check-row", "Monitored", monitored),
+                                dom::checkbox_row(
+                                    "check-row",
+                                    "Allow automatic downloads",
+                                    monitored,
+                                ),
+                                k::dyn_v(Box::new(move || {
+                                    dom::div_s(
+                                        "field-hint",
+                                        if monitored.get() {
+                                            "Monarr can download matching releases and upgrades automatically. Turn this off to save titles only."
+                                        } else {
+                                            "Save to the library without starting automatic downloads."
+                                        },
+                                    )
+                                })),
                             ],
                         ),
                         k::show_if(
@@ -3992,7 +4015,18 @@ fn find_add_modal(app: AppState) -> AnyView {
                             results.with(Vec::len),
                             src_filter.get() == "youtube" && channel_scope.get() == "official",
                         );
-                        let summary = dom::text_s(message);
+                        let sources = src_status.with(|rows| {
+                            rows.iter()
+                                .filter(|row| b_field(row, &["ok"]))
+                                .map(|row| unified_source_badge(s_field(row, &["source"])).1)
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        });
+                        let summary = dom::text_s(if sources.is_empty() {
+                            format!("{message} · Checked at {}", checked.get())
+                        } else {
+                            format!("{message} · {sources} · Checked at {}", checked.get())
+                        });
                         if failures.is_empty() {
                             return div_role("field-hint", "status", vec![summary]);
                         }
@@ -4152,9 +4186,11 @@ fn find_add_modal(app: AppState) -> AnyView {
                                                 if pending.with(|v| v.contains(&k_lbl)) {
                                                     "Adding...".to_string()
                                                 } else if is_channel {
-                                                    "Add feed".to_string()
+                                                    if monitored.get() { "Add and monitor feed" } else { "Save feed" }.to_string()
+                                                } else if monitored.get() {
+                                                    "Add and monitor".into()
                                                 } else {
-                                                    "Add".to_string()
+                                                    "Add to library".to_string()
                                                 }
                                             },
                                             move || {
@@ -4165,10 +4201,11 @@ fn find_add_modal(app: AppState) -> AnyView {
                                                     return;
                                                 }
                                                 let b = sel_bucket.get_untracked();
+                                                let auto = monitored.get_untracked();
                                                 let mut payload = json!({
                                                     "source": src,
                                                     "title": t_add,
-                                                    "monitored": monitored.get_untracked(),
+                                                    "monitored": auto,
                                                 });
                                                 if let Some(obj) = payload.as_object_mut() {
                                                     if !ext_id.is_empty() {
@@ -4220,17 +4257,23 @@ fn find_add_modal(app: AppState) -> AnyView {
                                                             v.retain(|key| key != &k_done)
                                                         });
                                                         match res {
-                                                            Ok(_) => {
+                                                            Ok(reply) => {
                                                                 let _ =
                                                                     added_keys.try_update(|v| {
                                                                         v.push(k_done.clone())
                                                                     });
-                                                                app.toast(
-                                                                    "ok",
-                                                                    crate::api::fmt_pre(
-                                                                        "Added ", &t_toast,
-                                                                    ),
-                                                                );
+                                                                let note = if b_field(&reply, &["already_in_library"]) {
+                                                                    "Already in your library. Existing settings kept."
+                                                                } else if auto {
+                                                                    "Added. Automatic downloads enabled."
+                                                                } else {
+                                                                    "Added. Automatic downloads off."
+                                                                };
+                                                                app.toast("ok", if app.incognito.get_untracked() {
+                                                                    note.into()
+                                                                } else {
+                                                                    format!("{t_toast} · {note}")
+                                                                });
                                                                 app.refresh_buckets();
                                                                 app.trigger_refresh();
                                                             }
@@ -4313,7 +4356,7 @@ fn find_add_modal(app: AppState) -> AnyView {
                             h3_el("", "Find & Add".to_string()),
                             k::div_text(
                                 "card-sub",
-                                "Monitoring lets Monarr look for releases automatically."
+                                "Search for a title first. You choose whether Monarr can download it automatically."
                                     .to_string(),
                             ),
                         ],

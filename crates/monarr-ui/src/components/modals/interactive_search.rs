@@ -57,7 +57,10 @@ impl Search {
                     {
                         self.app.detail_target.notify();
                     }
-                    let data = response.unwrap_or_else(|e| json!({"failure":e.to_string()}));
+                    let mut data = response.unwrap_or_else(|e| json!({"failure":e.to_string()}));
+                    if let Some(obj) = data.as_object_mut() {
+                        obj.insert("checked_local".into(), json!(super::search_time()));
+                    }
                     self.report.set(Arc::new(data));
                     self.loading.set(false);
                 }
@@ -361,8 +364,8 @@ fn results(search: Search, report: Arc<Value>) -> AnyView {
             _ => {}
         }
     }
-    if let Some(ms) = report["duration_ms"].as_u64() {
-        stats.push(format!("{ms} ms"));
+    if let Some(time) = report["checked_local"].as_str() {
+        stats.push(format!("Checked at {time}"));
     }
     if let Some(errors) = report["errors"].as_object() {
         for (name, msg) in errors.iter() {
@@ -380,6 +383,17 @@ fn results(search: Search, report: Arc<Value>) -> AnyView {
         }
     }
     let incomplete = !notices.is_empty();
+    if notices.len() > 1 {
+        let n = notices.len();
+        notices = vec![dom::details_box(
+            "isearch-note",
+            "",
+            dom::text_s(format!(
+                "{n} source issues · Check details and retry options"
+            )),
+            notices,
+        )];
+    }
     if names.len() > 36 {
         notices.push(dom::details_box(
             "isearch-note",
@@ -661,7 +675,7 @@ fn release_summary(
             first.to_owned()
         });
     } else if verdict != Decision::Approved {
-        info.push("No reason provided".into());
+        info.push("No reason supplied. Review the release rules before proceeding.".into());
     }
 
     let mut detail = vec![];
@@ -770,7 +784,9 @@ fn release_row(search: Search, row: &Value, tv: bool, job: Job) -> AnyView {
             job.button(search, endpoint, grab, false)
         } else {
             let title = title.to_owned();
-            let mut summary = "Forcing this grab bypasses your release rules.".to_owned();
+            let mut summary =
+                "This sends the release to your download client now and bypasses the listed rules."
+                    .to_owned();
             if !reasons.is_empty() {
                 summary.push(' ');
                 summary.push_str(&reasons.join(" · "));
@@ -783,15 +799,15 @@ fn release_row(search: Search, row: &Value, tv: bool, job: Job) -> AnyView {
                         title: "Override release rules?".into(),
                         subtitle: title.clone(),
                         blast_summary: summary.clone(),
-                        confirm_label: "Force Grab".into(),
+                        confirm_label: "Override and download".into(),
                         ack_label: Some(
-                            "I reviewed the skipped rules and want to force-grab this release."
+                            "I reviewed the skipped rules and want to download this release."
                                 .into(),
                         ),
                         endpoint: endpoint.clone(),
                         method: "POST".into(),
                         payload: grab.clone(),
-                        on_done_msg: "Release grabbed & queued".into(),
+                        on_done_msg: "Release sent to your download client".into(),
                     }));
                 }),
             )
@@ -846,9 +862,9 @@ impl Job {
                 } else if episode {
                     "Download episode"
                 } else if youtube {
-                    "Grab via YouTube"
+                    "Download from YouTube"
                 } else {
-                    "Grab"
+                    "Download now"
                 }
                 .into()
             },
@@ -871,7 +887,13 @@ impl Job {
                             let _ = search.downloading.try_set(false);
                         }
                         if let Err(e) = res {
-                            app.toast("danger", crate::api::sbuf!("Grab failed: ", e));
+                            app.toast(
+                                "danger",
+                                crate::api::sbuf!(
+                                    "Download unconfirmed. Check Transfers before retrying. ",
+                                    e
+                                ),
+                            );
                             return;
                         }
                         let _ = self.queued.try_set(true);
@@ -888,7 +910,7 @@ impl Job {
                         } else if youtube {
                             app.toast("ok", "Queued for YouTube download");
                         } else {
-                            app.toast("ok", "Release grabbed & queued");
+                            app.toast("ok", "Release sent to your download client");
                         }
                         if youtube {
                             app.trigger_refresh();

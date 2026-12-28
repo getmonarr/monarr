@@ -591,7 +591,24 @@ pub(super) fn native_manual_add_panel(
                 ],
             ),
             err_banner(err_msg),
-            submit_row("btn primary", "Add to library", busy, Box::new(submit)),
+            dom::el1(
+                "flex jc-end",
+                dom::btn_dyn(
+                    || "btn primary",
+                    move || busy.get(),
+                    move || {
+                        if busy.get() {
+                            "Adding…"
+                        } else if monitored.get() {
+                            "Add and monitor"
+                        } else {
+                            "Add to library"
+                        }
+                        .to_string()
+                    },
+                    submit,
+                ),
+            ),
         ],
     )
 }

@@ -15,7 +15,7 @@ const { createHash } = require('node:crypto');
 const RUN_TIMEOUT_MS = 60000;
 const MANUAL_TAB_RE = /^(Manual Native Item|Add manually)$/;
 const MEDIA_TYPE_SELECT_RE = /^(Catalog kind|Media type)$/;
-const CREATE_ITEM_BTN_RE = /^(Create Native Item|Add to library)$/;
+const CREATE_ITEM_BTN_RE = /^(Create Native Item|Add to library|Add and monitor)$/;
 const ADD_CHILD_SUMMARY_RE = /^(\+ Register Child Node \/ Occurrence|Add to this title)$/;
 const ENTRY_TYPE_SELECT_RE = /^(Child node kind|Entry type)$/;
 const PARENT_SELECT_RE = /^(Parent node|Parent)$/;
@@ -652,6 +652,7 @@ function runSelfTest() {
   assert.ok(!MEDIA_TYPE_SELECT_RE.test('Target bucket'));
   assert.ok(CREATE_ITEM_BTN_RE.test('Create Native Item'));
   assert.ok(CREATE_ITEM_BTN_RE.test('Add to library'));
+  assert.ok(CREATE_ITEM_BTN_RE.test('Add and monitor'));
   assert.ok(ADD_CHILD_SUMMARY_RE.test('+ Register Child Node / Occurrence'));
   assert.ok(ADD_CHILD_SUMMARY_RE.test('Add to this title'));
   assert.ok(ENTRY_TYPE_SELECT_RE.test('Child node kind'));
