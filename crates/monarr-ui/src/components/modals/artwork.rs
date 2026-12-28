@@ -277,9 +277,9 @@ pub(super) fn render(
     view!{
         <div class="stack">
             <div class="flex wrap artwork-controls">
-                <button type="button" class="btn sm" disabled=move|| picker.busy.get() aria-pressed=move||kind.get()=="poster"
+                <button type="button" class="btn sm" disabled=move|| picker.busy.get() aria-pressed=move||(kind.get()=="poster").to_string()
                     on:click=move |_|kind.set("poster".into())>"Posters"</button>
-                <button type="button" class="btn sm" disabled=move|| picker.busy.get() aria-pressed=move||kind.get()=="fanart"
+                <button type="button" class="btn sm" disabled=move|| picker.busy.get() aria-pressed=move||(kind.get()=="fanart").to_string()
                     on:click=move |_|kind.set("fanart".into())>"Backgrounds"</button>
                 <button type="button" class="btn sm" disabled=move|| picker.busy.get()||loading.get()
                     on:click=move |_|picker.reload.update(|n|*n+=1)>"Reload choices"</button>
