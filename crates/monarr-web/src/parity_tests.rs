@@ -315,6 +315,10 @@ impl ControlPlane for ParityMockControl {
         Ok(json!({ "synced": id.unwrap_or("all"), "force": force }))
     }
 
+    async fn retention_item_exempt(&self, id: &str, exempt: bool) -> Result<Value> {
+        Ok(json!({"catalog_item_id": id, "exempt": exempt}))
+    }
+
     async fn retention_queue_restore(
         &self,
         operation: &str,
@@ -1419,7 +1423,7 @@ async fn parity_01_02_library_tv_movies_import_profiles_and_retention() {
         let (st_code, _) = send(&app, m, u, Some("adm-tok"), None, b).await;
         assert!(st_code.is_success(), "{m} {u} returned {st_code}");
     }
-    let (exempt_code, _) = send(
+    let (exempt_code, outcome) = send(
         &app,
         "POST",
         "/api/v1/retention/items/mv-1/exempt",
@@ -1428,7 +1432,18 @@ async fn parity_01_02_library_tv_movies_import_profiles_and_retention() {
         Some(json!({"exempt": true})),
     )
     .await;
-    assert_eq!(exempt_code, StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(exempt_code, StatusCode::OK);
+    assert_eq!(outcome, json!({"catalog_item_id":"mv-1", "exempt":true}));
+    let (invalid, _) = send(
+        &app,
+        "POST",
+        "/api/v1/retention/items/mv-1/exempt",
+        Some("adm-tok"),
+        None,
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(invalid, StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]

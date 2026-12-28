@@ -2162,6 +2162,14 @@ impl ControlPlane for MonarrRuntime {
     }
 
     #[cfg(feature = "retention")]
+    async fn retention_item_exempt(&self, id: &str, exempt: bool) -> Result<Value> {
+        let _mutation_guard = self.try_acquire_transition_read_gate("retention_item_exempt")?;
+        self.gate(ModuleId::Retention)?;
+        self.ensure_mutations_allowed("retention_item_exempt").await?;
+        self.maintainerr.set_queue_exemption(id, exempt).await
+    }
+
+    #[cfg(feature = "retention")]
     async fn retention_queue_list(&self, status: Option<&str>) -> Result<Value> {
         self.gate(ModuleId::Retention)?;
         let rows = self.maintainerr.list_queue(status).await?;

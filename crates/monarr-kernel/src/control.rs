@@ -568,6 +568,9 @@ pub trait ControlPlane: Send + Sync {
     async fn retention_rule_delete(&self, _id: &str) -> Result<Value> {
         Err(MonarrError::ModuleNotCompiled(ModuleId::Retention))
     }
+    async fn retention_item_exempt(&self, _id: &str, _exempt: bool) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Retention))
+    }
     async fn retention_queue_list(&self, _status: Option<&str>) -> Result<Value> {
         Err(MonarrError::ModuleNotCompiled(ModuleId::Retention))
     }

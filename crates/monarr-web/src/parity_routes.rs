@@ -6940,18 +6940,13 @@ async fn api_retention_item_exempt(
         Ok(v) => v,
         Err(resp) => return with_no_store(resp),
     };
-    if let Some(exempt_val) = payload.get("exempt") {
-        if !exempt_val.is_boolean() {
-            return json_err_no_store(StatusCode::BAD_REQUEST, "'exempt' must be a boolean");
-        }
-    }
+    let Some(exempt) = payload.get("exempt").and_then(Value::as_bool) else {
+        return json_err_no_store(StatusCode::BAD_REQUEST, "'exempt' must be a boolean");
+    };
     if let Err(e) = st.control.require_module_enabled(ModuleId::Retention).await {
         return with_no_store(monarr_err_response(&e));
     }
-    json_err_no_store(
-        StatusCode::NOT_IMPLEMENTED,
-        "retention item exemption is not yet implemented on ControlPlane; use retention rules to exclude items",
-    )
+    control_result_sanitized(st.control.retention_item_exempt(&id, exempt).await)
 }
 
 // ---------------------------------------------------------------------------
@@ -8939,6 +8934,9 @@ mod tests {
                 "api_key": "super-secret-key"
             }))
         }
+        async fn retention_item_exempt(&self, id: &str, _exempt: bool) -> Result<Value> {
+            Err(MonarrError::NotFound(id.to_owned()))
+        }
         async fn require_module_enabled(&self, _id: ModuleId) -> Result<()> {
             Ok(())
         }
@@ -9456,7 +9454,7 @@ mod tests {
         let app = router().with_state(make_state(ctrl.clone(), Some("adm-tok")));
         let auth = &[("authorization", "Bearer adm-tok")];
 
-        // 1. Maintainerr retention exempt returns honest 501 instead of miswiring guardian_restore_orphan.
+        // Missing titles must never report successful protection.
         let (st, hdrs, _) = send_req(
             &app,
             "POST",
@@ -9465,7 +9463,7 @@ mod tests {
             Some(json!({ "exempt": true })),
         )
         .await;
-        assert_eq!(st, StatusCode::NOT_IMPLEMENTED);
+        assert_eq!(st, StatusCode::NOT_FOUND);
         assert_eq!(hdrs.get(header::CACHE_CONTROL).unwrap(), "no-store");
 
         // 2. Hygiene rules upsert fails closed on Parse error (ZERO fabricated 200 ok:true).

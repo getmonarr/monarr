@@ -168,6 +168,7 @@ struct RestoreReceipt {
 
 #[derive(Default)]
 struct RetentionSafetyState {
+    kept_items: HashSet<String>,
     watch_progress_latest: HashMap<String, chrono::DateTime<Utc>>,
     active_request_items: HashSet<String>,
     unresolved_reader_items: HashSet<String>,
@@ -293,6 +294,86 @@ fn hold(reason: &str) -> MonarrError {
 
 fn db_error(error: monarr_db::rusqlite::Error) -> MonarrError {
     MonarrError::Database(error.to_string())
+}
+
+fn update_queue_exemption(
+    conn: &monarr_db::rusqlite::Connection,
+    id: &str,
+    exempt: bool,
+) -> Result<Value> {
+    let tx = monarr_db::rusqlite::Transaction::new_unchecked(
+        conn,
+        monarr_db::rusqlite::TransactionBehavior::Immediate,
+    )
+    .map_err(db_error)?;
+    let raw: String = tx
+        .query_row(
+            "SELECT metadata_json FROM catalog_items
+                 WHERE id=?1 AND status='available' AND NOT monarr_restricted_kind(kind)",
+            [id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(db_error)?
+        .ok_or_else(|| MonarrError::NotFound("Available title not found".into()))?;
+    let mut metadata: Value =
+        serde_json::from_str(&raw).map_err(|_| hold("unreadable catalog metadata"))?;
+    let fields = metadata
+        .as_object_mut()
+        .ok_or_else(|| hold("unreadable catalog metadata"))?;
+    let busy: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM retention_queue
+                        WHERE catalog_item_id=?1 AND status IN ('staging','restoring'))",
+            [id],
+            |r| r.get(0),
+        )
+        .map_err(db_error)?;
+    if busy {
+        return Err(hold(
+            "finish the pending file move before changing this protection",
+        ));
+    }
+
+    // Only remove protection that this command established. In particular,
+    // a restored item or an independent opt-out must remain protected.
+    let held = fields.get("retention_opt_out").is_some_and(|v| v != false);
+    let manual = fields.get("retention_manual_keep").and_then(Value::as_bool) == Some(true);
+    if held && !manual {
+        return Err(hold("this title is already protected separately"));
+    }
+    let (from, to) = if exempt {
+        ("queued", "exempt")
+    } else {
+        ("exempt", "cancelled")
+    };
+    let now = Utc::now().to_rfc3339();
+    let changed = tx
+        .execute(
+            "UPDATE retention_queue SET status=?1, eligible=0, updated_at=?2
+                 WHERE catalog_item_id=?3 AND status=?4",
+            params![to, now, id, from],
+        )
+        .map_err(db_error)?;
+    if changed == 0 {
+        return Err(hold(
+            "the retention queue changed. Refresh it before trying again",
+        ));
+    }
+    if exempt {
+        fields.insert("retention_opt_out".into(), json!(true));
+        fields.insert("retention_manual_keep".into(), json!(true));
+    } else if manual {
+        fields.remove("retention_manual_keep");
+        fields.remove("retention_opt_out");
+    }
+    tx.execute(
+        "UPDATE catalog_items SET metadata_json=?1, updated_at=?2 WHERE id=?3",
+        params![metadata.to_string(), now, id],
+    )
+    .map_err(db_error)?;
+    tx.commit().map_err(db_error)?;
+    Ok(json!({"catalog_item_id":id,"exempt":exempt,"updated":changed}))
 }
 
 fn opted_out(item: &CatalogItem) -> bool {
@@ -857,7 +938,8 @@ impl RetentionEngine {
                     min_ratio: 0.0,
                     max_seed_days: None,
                 }),
-                protected_tag_or_category: opted_out(&item),
+                protected_tag_or_category: opted_out(&item)
+                    || safety_state.kept_items.contains(&item.id),
                 active_transfer_busy: false,
                 siblings: Vec::new(),
                 offline_siblings: 0,
@@ -891,7 +973,7 @@ impl RetentionEngine {
                 safety.safe_to_delete_file = false;
                 safety.safe_to_transcode_in_place = false;
             }
-            if opted_out(&item) {
+            if opted_out(&item) || safety_state.kept_items.contains(&item.id) {
                 safety.reasons.push("item opted out of retention".into());
             }
             if has_active_request {
@@ -967,6 +1049,18 @@ impl RetentionEngine {
         self.db
             .with_conn(|conn| {
                 let mut state = RetentionSafetyState::default();
+                // A stale provider write may replace catalog metadata. Keep the user's
+                // explicit queue hold independently effective until they release it.
+                let mut kept = conn
+                    .prepare_cached(
+                        "SELECT catalog_item_id FROM retention_queue WHERE status = 'exempt'",
+                    )
+                    .map_err(db_error)?;
+                state.kept_items = kept
+                    .query_map([], |r| r.get::<_, String>(0))
+                    .map_err(db_error)?
+                    .collect::<std::result::Result<HashSet<_>, _>>()
+                    .map_err(db_error)?;
                 {
                     let mut stmt = conn
                         .prepare_cached(
@@ -1048,14 +1142,11 @@ impl RetentionEngine {
 
     pub async fn delete_rule(&self, id: &str) -> Result<bool> {
         let _guard = self.writer.lock().await;
-        if self
-            .list_queue(None)
-            .await?
-            .iter()
-            .any(|q| q.rule_id == id && matches!(q.status.as_str(), "staging" | "restoring"))
-        {
+        if self.list_queue(None).await?.iter().any(|q| {
+            q.rule_id == id && matches!(q.status.as_str(), "staging" | "restoring" | "exempt")
+        }) {
             return Err(hold(
-                "reconcile outstanding staging before deleting the rule",
+                "resolve file moves and protected titles before deleting this rule",
             ));
         }
         self.db.delete_retention_rule(id).await
@@ -1063,6 +1154,17 @@ impl RetentionEngine {
 
     pub async fn list_queue(&self, status: Option<&str>) -> Result<Vec<RetentionQueueRow>> {
         self.db.list_retention_queue(status).await
+    }
+
+    /// A hold applies to the title, including proposals from other rules.
+    /// Releasing it retires the old proposals. Only a fresh evaluation may
+    /// propose another removal, with a new grace period and review.
+    pub async fn set_queue_exemption(&self, item_id: &str, exempt: bool) -> Result<Value> {
+        let _guard = self.writer.lock().await;
+        let id = item_id.to_owned();
+        self.db
+            .with_conn(move |conn| update_queue_exemption(conn, &id, exempt))
+            .await
     }
 
     pub async fn queue_candidates(&self, rule_id: &str) -> Result<Vec<RetentionQueueRow>> {
@@ -1102,7 +1204,10 @@ impl RetentionEngine {
             }
             if existing.iter().any(|q| {
                 q.catalog_item_id == cand.catalog_item_id
-                    && matches!(q.status.as_str(), "queued" | "staging" | "restoring")
+                    && matches!(
+                        q.status.as_str(),
+                        "queued" | "staging" | "restoring" | "exempt"
+                    )
             }) {
                 continue;
             }
@@ -1584,6 +1689,9 @@ impl RetentionEngine {
                     }
                     let mut metadata = catalog.metadata_json.clone();
                     metadata["retention_opt_out"] = json!(true);
+                    if let Some(obj) = metadata.as_object_mut() {
+                        obj.remove("retention_manual_keep");
+                    }
                     let changed = tx.execute("UPDATE catalog_items SET status=?2,monitored=?3,updated_at=?4,
                         metadata_json=?5 WHERE id=?1",
                         params![item,prior_status,prior_monitored,now,metadata.to_string()]).map_err(db_error)?;
@@ -2180,6 +2288,8 @@ impl RetentionEngine {
                       AND NOT monarr_restricted_kind(c.kind)
                       AND c.status='available' AND c.monitored=1 AND c.updated_at=?13 AND c.root_path=?14
                       AND COALESCE(json_type(c.metadata_json, '$.retention_opt_out'), 'false')='false'
+                      AND NOT EXISTS (SELECT 1 FROM retention_queue held
+                                      WHERE held.catalog_item_id=c.id AND held.status='exempt')
                       AND NOT EXISTS (SELECT 1 FROM media_files WHERE catalog_item_id=c.id AND superseded=2)
                       AND r.respect_hnr_lock=?15 AND r.respect_hardlinks=?16
                       AND (SELECT COUNT(*) FROM media_files WHERE catalog_item_id=c.id AND superseded=0)=?17
@@ -2504,6 +2614,50 @@ mod tests {
             updated_at: Utc::now(),
         };
         engine.upsert_rule(rule).await.expect("upsert rule")
+    }
+
+    #[tokio::test]
+    async fn manual_keep_blocks_retention_and_never_revives_old_removals() {
+        let (_dir, db, engine, library_dir) = setup_engine().await;
+        let (item, files) =
+            seed_item_with_files(&db, &library_dir, "keep-me", &[("film.mkv", b"video")]).await;
+        let rule = create_rule(&engine, "keep").await;
+        let rows = engine.queue_candidates(&rule.id).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        let preview = engine.execute_due_queue(Some(true)).await.unwrap();
+        assert_eq!(preview["would_prune"], 1);
+        assert!(engine.set_queue_exemption(&rows[0].id, true).await.is_err());
+        engine.set_queue_exemption(&item.id, true).await.unwrap();
+        assert!(engine.list_queue(Some("queued")).await.unwrap().is_empty());
+        assert_eq!(engine.list_queue(Some("exempt")).await.unwrap().len(), 1);
+        assert_eq!(
+            engine.execute_due_queue(Some(true)).await.unwrap()["would_prune"],
+            0
+        );
+        assert!(engine.delete_rule(&rule.id).await.is_err());
+        let stale = engine
+            .execute_due_queue_reviewed(
+                Some(false),
+                preview["review_digest"].as_str(),
+                preview["policy_digest"].as_str(),
+            )
+            .await;
+        assert!(stale.is_err() || stale.unwrap()["pruned"] == 0);
+        // Simulate a provider refresh writing a pre-hold copy of the item.
+        db.upsert_catalog_item(&item).await.unwrap();
+        assert!(engine.queue_candidates(&rule.id).await.unwrap().is_empty());
+        assert_eq!(
+            engine
+                .evaluate_retention(Some(30), Some(true))
+                .await
+                .unwrap()
+                .eligible_count,
+            0
+        );
+        engine.set_queue_exemption(&item.id, false).await.unwrap();
+        assert!(engine.list_queue(Some("queued")).await.unwrap().is_empty());
+        assert_eq!(engine.list_queue(Some("cancelled")).await.unwrap().len(), 1);
+        assert!(files[0].path.exists());
     }
 
     #[tokio::test]
