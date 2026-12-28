@@ -1076,12 +1076,68 @@ fn parse(source: &str, globe: bool) -> Parse<Vec<Token>> {
     .tokens(0)
 }
 
+/// Promote only a fully checked staging directory. A native build may be
+/// snapshotting the previous dist, even when it uses a different Cargo target.
+fn publish(staged: &std::path::Path) -> std::io::Result<()> {
+    use std::{io, time::SystemTime};
+
+    let invalid = || io::Error::other("expected a staged UI under dist/.build.*");
+    let live = staged.parent().ok_or_else(invalid)?;
+    if !live.ends_with("dist")
+        || !staged
+            .file_name()
+            .and_then(|v| v.to_str())
+            .is_some_and(|s| s.starts_with(".build."))
+        || !staged.join("monarr_boot.js").is_file()
+    {
+        return Err(invalid());
+    }
+    let mut lock = fs::File::options()
+        .read(true)
+        .write(true)
+        .open(live.with_extension("files"))?;
+    lock.lock()?;
+    let mut files = String::new();
+    io::Read::read_to_string(&mut lock, &mut files)?;
+    let mut actual = fs::read_dir(staged)?
+        .map(|entry| {
+            let entry = entry?;
+            if !entry.file_type()?.is_file() {
+                return Err(invalid());
+            }
+            entry.file_name().into_string().map_err(|_| invalid())
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+    actual.sort();
+    if actual.iter().map(String::as_str).ne(files.lines()) {
+        return Err(io::Error::other("staged UI does not match dist.files"));
+    }
+    // A killed publisher releases the OS lock but leaves this marker. A new
+    // successful publication clears it without any manual lock removal.
+    let marker = live.join(".incomplete");
+    fs::write(&marker, [])?;
+    for file in actual {
+        let path = live.join(&file);
+        fs::rename(staged.join(file), &path)?;
+        // A web build may have finished between staging and promotion.
+        // Rename retains the old mtime, which would hide the change from Cargo.
+        fs::File::options()
+            .write(true)
+            .open(path)?
+            .set_modified(SystemTime::now())?;
+    }
+    fs::remove_file(marker)
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = env::args_os().skip(1);
     let (Some(globe), Some(dist), None) = (args.next(), args.next(), args.next()) else {
         return Err("usage: monarr-js GLOBE_JS DIST_DIR".into());
     };
     let dist = PathBuf::from(dist);
+    if globe == "--publish" {
+        return Ok(publish(&dist)?);
+    }
     let js = dist.join("monarr_ui.js");
     let boot = dist.join("monarr_boot.js");
     let wasm = dist.join("monarr_ui_bg.wasm");
@@ -1121,6 +1177,40 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn publish_requires_a_complete_set_before_replacing_assets() {
+        let root = env::temp_dir().join(format!("monarr-ui-publish-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let live = root.join("dist");
+        let staged = live.join(".build.test");
+        fs::create_dir_all(&staged).unwrap();
+        fs::write(
+            root.join("dist.files"),
+            "monarr_boot.js\nmonarr_ui_bg.wasm\n",
+        )
+        .unwrap();
+        let boot = live.join("monarr_boot.js");
+        let marker = live.join(".incomplete");
+        fs::write(&boot, "old").unwrap();
+        fs::write(staged.join("monarr_boot.js"), "new").unwrap();
+
+        assert!(publish(&staged).is_err());
+        assert_eq!(fs::read_to_string(&boot).unwrap(), "old");
+        assert!(!marker.exists());
+
+        // Simulate the marker left by a previous interrupted publication.
+        fs::write(&marker, []).unwrap();
+        fs::write(staged.join("monarr_ui_bg.wasm"), b"new wasm").unwrap();
+        publish(&staged).unwrap();
+        assert_eq!(fs::read_to_string(boot).unwrap(), "new");
+        assert_eq!(
+            fs::read(live.join("monarr_ui_bg.wasm")).unwrap(),
+            b"new wasm"
+        );
+        assert!(!marker.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn preserves_js_boundaries_and_nested_template_data() {

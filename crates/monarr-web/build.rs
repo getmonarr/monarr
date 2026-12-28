@@ -24,25 +24,46 @@ fn emit_asset(
 fn main() {
     println!("cargo:rerun-if-changed=ui_bundle.rs");
     let ui_dir = Path::new("src/ui");
-    let dist_dir = ui_dir.join("dist");
+    let out_dir = env::var("OUT_DIR").expect("OUT_DIR set by Cargo");
+    let out_path = Path::new(&out_dir);
+    let dist_dir = out_path.join("raw-dist");
 
+    // Snapshot one publication before compression. The UI can be rebuilt
+    // while Cargo compiles this crate, even between build.rs and rustc.
+    // Readers share the lock. Only the publisher takes it exclusively.
+    {
+        println!("cargo:rerun-if-changed=src/ui/dist.files");
+        let mut lock = fs::File::open(ui_dir.join("dist.files")).expect("open UI file list");
+        lock.lock_shared().expect("lock UI inputs");
+        assert!(
+            !ui_dir
+                .join("dist/.incomplete")
+                .try_exists()
+                .expect("check UI publication"),
+            "UI publication was interrupted. Run scripts/build_ui_wasm.sh again."
+        );
+        // An incremental build must not reuse a file removed from the list.
+        if dist_dir.try_exists().expect("check previous UI snapshot") {
+            fs::remove_dir_all(&dist_dir).expect("discard previous UI snapshot");
+        }
+        fs::create_dir(&dist_dir).expect("create UI snapshot");
+        let mut files = String::new();
+        std::io::Read::read_to_string(&mut lock, &mut files).expect("read UI file list");
+        for file in files.lines() {
+            assert_eq!(
+                Path::new(file).file_name().and_then(|s| s.to_str()),
+                Some(file)
+            );
+            println!("cargo:rerun-if-changed=src/ui/dist/{file}");
+            let raw = fs::read(ui_dir.join("dist").join(file))
+                .unwrap_or_else(|e| panic!("snapshot ui/dist/{file} failed: {e}"));
+            fs::write(dist_dir.join(file), raw).expect("save raw UI asset");
+        }
+    }
     for file in [
-        "dist/globe.min.js",
-        "dist/monarr_globe.js",
-        "dist/monarr_globe_bg.wasm",
-        "dist/monarr_swarm.css",
-        "dist/monarr_swarm.js",
-        "dist/monarr_swarm_bg.wasm",
         "world_land.bin",
         "world_borders.bin",
         "world_fiber.bin",
-        "dist/index.html",
-        "dist/monarr_ui.css",
-        "dist/monarr_ui.js",
-        "dist/monarr_ui_bg.wasm",
-        "dist/monarr_admin.wasm",
-        "dist/monarr_settings.wasm",
-        "dist/monarr_boot.js",
         "player.js",
         "reader.js",
         "backlog.js",
@@ -51,8 +72,6 @@ fn main() {
         println!("cargo:rerun-if-changed=src/ui/{file}");
     }
 
-    let out_dir = env::var("OUT_DIR").expect("OUT_DIR set by Cargo");
-    let out_path = Path::new(&out_dir);
     let mut meta = String::new();
 
     let geometry_js = emit_asset(

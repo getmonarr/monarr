@@ -17964,7 +17964,7 @@ async fn p17b_served_boot_asset_matches_ui_bundle_and_fits_2mib_budget() {
         .expect("gunzip served /assets/monarr-boot.js");
 
     // 3. Exact byte parity with ui_bundle::render_boot_with_swarm_css and zero unresolved __*_V__ tokens.
-    let raw_boot = include_str!("ui/dist/monarr_boot.js");
+    let raw_boot = include_str!(concat!(env!("OUT_DIR"), "/raw-dist/monarr_boot.js"));
     let expected_boot = p17b_ui_bundle::render_boot_with_swarm_css(
         raw_boot,
         assets::MONARR_UI_JS_ETAG.trim_matches('"'),
@@ -18061,7 +18061,7 @@ async fn p17b_served_boot_asset_matches_ui_bundle_and_fits_2mib_budget() {
         .read_to_string(&mut served_globe)
         .expect("gunzip embedded globe.js");
     let expected_globe = p17b_ui_bundle::render_globe(
-        include_str!("ui/dist/globe.min.js"),
+        globe::UI_GLOBE_JS,
         assets::GEOMETRY_JS_ETAG.trim_matches('"'),
         assets::GEOMETRY_WASM_ETAG.trim_matches('"'),
     );

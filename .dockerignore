@@ -2,6 +2,8 @@
 target*/
 **/target*/
 crates/*/target/
+crates/monarr-web/src/ui/dist/.build.*
+crates/monarr-web/src/ui/dist/.incomplete
 **/*.rs.bk
 *.pyc
 __pycache__/

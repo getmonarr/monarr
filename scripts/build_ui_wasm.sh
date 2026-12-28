@@ -403,10 +403,5 @@ if [[ "$SKIP_XTASK_BUNDLE" -eq 0 ]]; then
 else
   echo "==> Skipping host xtask bundle check (--skip-xtask-bundle; verified in builder stage)"
 fi
-# A web build can finish after staging but before promotion. Cargo only
-# watches the published paths and rename retains the old modification time.
-for output in "$DIST_DIR"/*; do
-  mv "$output" "$FINAL_DIST/"
-  touch "$FINAL_DIST/${output##*/}"
-done
+"$JS_TOOL" --publish "$DIST_DIR"
 echo "==> UI WASM dist staged after embedded budget checks"

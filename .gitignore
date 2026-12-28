@@ -1,5 +1,7 @@
 /target
 /target-wasm
+/crates/monarr-web/src/ui/dist/.build.*
+/crates/monarr-web/src/ui/dist/.incomplete
 **/*.rs.bk
 *.db
 *.db-wal

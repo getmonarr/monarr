@@ -23,7 +23,8 @@ pub(crate) const WORLD_BORDERS_BIN: &[u8] = include_bytes!("ui/world_borders.bin
 #[cfg(test)]
 pub(crate) const WORLD_FIBER_BIN: &[u8] = include_bytes!("ui/world_fiber.bin");
 #[cfg(test)]
-pub(crate) const UI_GLOBE_JS: &str = include_str!("ui/dist/globe.min.js");
+pub(crate) const UI_GLOBE_JS: &str =
+    include_str!(concat!(env!("OUT_DIR"), "/raw-dist/globe.min.js"));
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct GlobeSnapshotQuery {
