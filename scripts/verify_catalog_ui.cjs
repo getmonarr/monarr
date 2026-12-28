@@ -1070,9 +1070,13 @@ async function runVerification() {
 
     setStage('toggle_monitor');
     await trackRow.getByRole('button', { name: 'Unmonitor' }).click();
-    await trackRow.getByRole('button', { name: 'Monitor' }).waitFor({ state: 'visible' });
-    await trackRow.locator('.item-entry-status .badge').getByText('Unmonitored', { exact: true }).waitFor({ state: 'visible' });
-    await trackRow.locator('.item-entry-status .field-hint', { hasText: /^Unmonitored$/ }).waitFor({ state: 'visible' });
+    const checkUnmonitored = async row => {
+      await row.getByRole('button', { name: 'Monitor', exact: true }).waitFor({ state: 'visible' });
+      const status = row.locator('.item-entry-status');
+      await status.locator('.badge').getByText('Unmonitored', { exact: true }).waitFor({ state: 'visible' });
+      assert.equal(await status.getByText('Unmonitored', { exact: true }).count(), 1);
+    };
+    await checkUnmonitored(trackRow);
 
     setStage('verify_api');
     const authHeaders = { Authorization: `Bearer ${token}` };
@@ -1113,12 +1117,10 @@ async function runVerification() {
     await drawer.locator('.item-entry[role="listitem"]', { hasText: editionTitle }).waitFor({ state: 'visible' });
     const reloadedRow = drawer.locator('.item-entry[role="listitem"]', { hasText: trackTitle });
     await reloadedRow.waitFor({ state: 'visible' });
-    await reloadedRow.getByRole('button', { name: 'Monitor' }).waitFor({ state: 'visible' });
-    await reloadedRow.locator('.item-entry-status .badge').getByText('Unmonitored', { exact: true }).waitFor({ state: 'visible' });
-    await reloadedRow.locator('.item-entry-status .field-hint', { hasText: /^Unmonitored$/ }).waitFor({ state: 'visible' });
+    await checkUnmonitored(reloadedRow);
 
     setStage('toggle_remonitor');
-    await reloadedRow.getByRole('button', { name: 'Monitor' }).click();
+    await reloadedRow.getByRole('button', { name: 'Monitor', exact: true }).click();
     await reloadedRow.getByRole('button', { name: 'Unmonitor' }).waitFor({ state: 'visible' });
     await reloadedRow.locator('.item-entry-status .badge').getByText('Missing', { exact: true }).waitFor({ state: 'visible' });
     await reloadedRow.locator('.item-entry-status .field-hint', { hasText: /^Monitored$/ }).waitFor({ state: 'visible' });

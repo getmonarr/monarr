@@ -859,7 +859,12 @@ impl List {
                     <div class="item-entry-label"><strong>{label}</strong>{name}
                         <span class="field-hint">{date}</span>
                     </div>
-                    <div class="item-entry-status">{dom::status_badge(tone,status.into())}<span class="field-hint">{monitoring}</span></div>
+                    <div class="item-entry-status">
+                        {dom::status_badge(tone,status.into())}
+                        {(!monitoring.is_empty() && monitoring != status).then(|| view! {
+                            <span class="field-hint">{monitoring}</span>
+                        })}
+                    </div>
                     <div class="flex wrap item-entry-actions">{actions}</div>
                 </div>
             }.into_any()
