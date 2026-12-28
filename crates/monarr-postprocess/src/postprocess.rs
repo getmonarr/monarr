@@ -5,9 +5,8 @@ use crate::providers::{
     list_subtitle_blacklist_for_file, list_subtitle_tracks_for_file,
     record_subtitle_provider_failure, record_track_sync_result_tx,
     resolve_effective_profile_for_item, search_providers_parallel_with_status,
-    update_subtitle_track_sync_state, upsert_subtitle_track_tx, EmbeddedTrackExtractor,
-    ProviderError, SubtitleBlacklistRow, SubtitleCandidate, SubtitleHistoryRow, SubtitleProvider,
-    SubtitleSearchQuery, SubtitleTrackRow,
+    upsert_subtitle_track_tx, EmbeddedTrackExtractor, ProviderError, SubtitleBlacklistRow,
+    SubtitleCandidate, SubtitleHistoryRow, SubtitleProvider, SubtitleSearchQuery, SubtitleTrackRow,
 };
 use crate::subtitle_module::{dedupe_wanted_slots, merge_sidecar_rows, subtitle_file_revision};
 use crate::subtitles::{
@@ -827,7 +826,7 @@ async fn install_staged_sidecar_replacement(
     ctx: &JobContext,
     staged: StagedSidecarReplacement,
 ) -> Result<()> {
-    install_staged_sidecar_replacement_inner(ctx, staged, None, None).await
+    install_staged_sidecar_replacement_inner(ctx, staged, None, None, None).await
 }
 
 #[cfg(test)]
@@ -836,13 +835,62 @@ async fn install_staged_sidecar_replacement_with_hook(
     staged: StagedSidecarReplacement,
     before_commit_receipt: BeforeCommitReceiptHook,
 ) -> Result<()> {
-    install_staged_sidecar_replacement_inner(ctx, staged, None, Some(before_commit_receipt)).await
+    install_staged_sidecar_replacement_inner(ctx, staged, None, None, Some(before_commit_receipt))
+        .await
+}
+
+/// Automatic timing happens inside a fetch job. Bind the outcome to the exact
+/// input it fetched, including when a failed or no-op sync installs no bytes.
+struct FetchedSubtitleSync {
+    target: SidecarInstallTarget,
+    path: String,
+    input_sha256: String,
+    outcome: SyncOutcome,
+}
+
+impl FetchedSubtitleSync {
+    fn record(
+        self,
+        tx: &monarr_db::rusqlite::Transaction<'_>,
+        installed: Option<(&str, i64)>,
+    ) -> Result<()> {
+        let changed = tx
+            .execute(
+                "UPDATE subtitle_tracks SET sha256 = COALESCE(?1, sha256),
+                 size_bytes = COALESCE(?2, size_bytes), updated_at = ?3,
+                 synced = ?9, sync_engine = ?10, sync_offset_ms = ?11, sync_error = ?12
+                 WHERE id = ?4 AND media_file_id = ?5 AND catalog_item_id = ?6
+                   AND path = ?7 AND sha256 = ?8",
+                params![
+                    installed.map(|(sha, _)| sha),
+                    installed.map(|(_, size)| size),
+                    Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                    self.target.track_id,
+                    self.target.media_file_id,
+                    self.target.catalog_item_id,
+                    self.path,
+                    self.input_sha256,
+                    self.outcome.synced,
+                    self.outcome.sync_engine,
+                    self.outcome.sync_offset_ms,
+                    self.outcome.error,
+                ],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+        if installed.is_some() && changed != 1 {
+            return Err(MonarrError::Policy(
+                "subtitle track changed before automatic timing adjustment".into(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 async fn install_staged_sidecar_replacement_inner(
     ctx: &JobContext,
     staged: StagedSidecarReplacement,
     track_guard: Option<&TrackInstallGuard>,
+    auto_sync: Option<FetchedSubtitleSync>,
     #[cfg(test)] before_commit_receipt: Option<BeforeCommitReceiptHook>,
 ) -> Result<()> {
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -911,6 +959,14 @@ async fn install_staged_sidecar_replacement_inner(
                 return Err(MonarrError::Policy(
                     "staged subtitle digest changed before install".into(),
                 ));
+            }
+            if let Some(sync) = auto_sync {
+                // Commit the verified bytes and status with the rename. A failed
+                // rename rolls back the update. Never adopt a later disk edit.
+                sync.record(
+                    tx,
+                    Some((&receipt.staged_sha256, staged_bytes.len() as i64)),
+                )?;
             }
             if receipt.old_existed {
                 if subtitle_file_revision(&dest) != receipt.old_revision {
@@ -1062,10 +1118,24 @@ async fn install_sidecar_claimed_with_guard(
     else {
         return Ok(());
     };
+    // Explicit track and path syncs already record guarded results separately.
+    // Only a fetch job adjusts an existing track without a separate sync guard.
+    let auto_sync = match (pending_sync, track_guard, &target.track_id) {
+        (Some(outcome), None, Some(_)) => Some(FetchedSubtitleSync {
+            target: target.clone(),
+            path: dest_path.to_string_lossy().into_owned(),
+            input_sha256: staged.receipt.old_sha256.clone().ok_or_else(|| {
+                MonarrError::Policy("missing original subtitle for automatic timing".into())
+            })?,
+            outcome: outcome.clone(),
+        }),
+        _ => None,
+    };
     install_staged_sidecar_replacement_inner(
         ctx,
         staged,
         track_guard,
+        auto_sync,
         #[cfg(test)]
         None,
     )
@@ -4223,7 +4293,13 @@ impl SubtitlePostProcessHandler {
 
         if auto_sync_enabled {
             let _ = self
-                .run_sync_for_track(ctx, &ctx_data.video_path, &dest, &target)
+                .run_sync_for_track(
+                    ctx,
+                    &ctx_data.video_path,
+                    &dest,
+                    &target,
+                    utf8_content.as_bytes(),
+                )
                 .await;
         }
 
@@ -4436,7 +4512,13 @@ impl SubtitlePostProcessHandler {
 
         if auto_sync_enabled {
             let _ = self
-                .run_sync_for_track(ctx, &ctx_data.video_path, &dest, &target)
+                .run_sync_for_track(
+                    ctx,
+                    &ctx_data.video_path,
+                    &dest,
+                    &target,
+                    dl.content.as_bytes(),
+                )
                 .await;
         }
 
@@ -5145,6 +5227,7 @@ impl SubtitlePostProcessHandler {
                                         &ctx_data.video_path,
                                         &dest,
                                         &install_target,
+                                        dl.content.as_bytes(),
                                     )
                                     .await;
                                 if !self.is_auto_live_permitted(job) {
@@ -5265,7 +5348,6 @@ impl SubtitlePostProcessHandler {
         track_guard: Option<&TrackInstallGuard>,
         expected_pre_sync_bytes: Option<&[u8]>,
         audio_stream_index: Option<u32>,
-        persist_sync_state: bool,
     ) -> Option<SyncOutcome> {
         if !ctx.is_claim_active().await {
             return None;
@@ -5288,19 +5370,6 @@ impl SubtitlePostProcessHandler {
         if !ctx.is_claim_active().await {
             return None;
         }
-        if persist_sync_state {
-            if let Some(track_id) = install_target.track_id.as_deref() {
-                let _ = update_subtitle_track_sync_state(
-                    &self.db,
-                    track_id,
-                    outcome.synced,
-                    &outcome.sync_engine,
-                    outcome.sync_offset_ms,
-                    outcome.error.as_deref(),
-                )
-                .await;
-            }
-        }
         Some(outcome)
     }
 
@@ -5310,18 +5379,31 @@ impl SubtitlePostProcessHandler {
         video_path: &Path,
         sidecar_path: &Path,
         install_target: &SidecarInstallTarget,
+        fetched_bytes: &[u8],
     ) -> Option<SyncOutcome> {
-        self.run_sync_for_track_with_options(
-            ctx,
-            video_path,
-            sidecar_path,
-            install_target,
-            None,
-            None,
-            None,
-            true,
-        )
-        .await
+        let outcome = self
+            .run_sync_for_track_with_options(
+                ctx,
+                video_path,
+                sidecar_path,
+                install_target,
+                None,
+                Some(fetched_bytes),
+                None,
+            )
+            .await?;
+        // A replacement already saved its result and changed the hash. Record
+        // unchanged or failed timing only if the originally fetched row remains.
+        let sync = FetchedSubtitleSync {
+            target: install_target.clone(),
+            path: sidecar_path.to_string_lossy().into_owned(),
+            input_sha256: sha256_hex(fetched_bytes),
+            outcome: outcome.clone(),
+        };
+        ctx.install_in_claim(move |tx| sync.record(tx, None))
+            .await
+            .ok()?;
+        Some(outcome)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -6053,7 +6135,6 @@ impl SubtitlePostProcessHandler {
                 track_guard.as_ref(),
                 Some(&pre_sync_bytes),
                 audio_stream_index,
-                false,
             )
             .await
         else {
@@ -6394,7 +6475,6 @@ impl SubtitlePostProcessHandler {
                 Some(&track_guard),
                 Some(&pre_sync_bytes),
                 audio_stream_index,
-                false,
             )
             .await
         else {
@@ -12591,6 +12671,39 @@ printf '1\n00:00:02,500 --> 00:00:04,500\nManual line\n\n2\n00:00:06,500 --> 00:
             .unwrap();
         assert_eq!(history.len(), 1);
         assert_eq!(history[0].action, "synced");
+
+        // A fetch can adjust timing directly, without a separate SubtitleSync job.
+        // Its output must pass the same later review as the explicit sync above.
+        crate::providers::upsert_subtitle_language_profile(
+            &db,
+            &crate::providers::SubtitleLanguageProfile {
+                auto_sync_enabled: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let mut fetch = EnqueuePostprocessJob::new(
+            "job-auto-sync-digest",
+            "subtitles",
+            PostProcessJobKind::SubtitleFetch,
+            false,
+        );
+        fetch.catalog_item_id = Some("mov-digest-upd".into());
+        fetch.media_file_id = Some("mf-digest-upd".into());
+        fetch.detail_json = json!({
+            "source": "manual_upload", "language": "es", "format": "srt", "content": orig_srt
+        });
+        worker.enqueue(&fetch).await.unwrap();
+        assert!(worker.process_once(&cancel).await.unwrap());
+        let auto = get_subtitle_track(&db, "mf-digest-upd:DigestUpdate.2025.es.srt")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(auto.synced);
+        assert_eq!(std::fs::read(&auto.path).unwrap(), synced_bytes);
+        assert_eq!(auto.sha256.as_deref(), Some(synced_sha.as_str()));
+        assert_eq!(auto.size_bytes, synced_bytes.len() as i64);
     }
 
     #[cfg(unix)]
