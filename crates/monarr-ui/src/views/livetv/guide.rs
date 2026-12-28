@@ -307,7 +307,7 @@ pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
                 if automatch_busy.get() {
                     "Matching…"
                 } else {
-                    "Auto-Match EPG"
+                    "Match guide listings"
                 }
                 .to_string()
             },
@@ -966,6 +966,13 @@ pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
     );
 
     let vp_h = RwSignal::new(kit::estimate_vlist_height(true));
+    let no_channels = Memo::new(move |_| {
+        !loading.get()
+            && err_msg.with(String::is_empty)
+            && guide_rows.with(Vec::is_empty)
+            && filter_group.with(String::is_empty)
+            && search_q.with(String::is_empty)
+    });
     let grid_card = kit::card(vec![
         toolbar,
         k::dyn_v(Box::new(move || {
@@ -974,9 +981,22 @@ pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
                 return kit::loading_box("Loading guide schedule…");
             }
             if !has_any {
+                if !err_msg.get().is_empty() {
+                    return dom::empty();
+                }
+                if !search_q.get().is_empty() || !filter_group.get().is_empty() {
+                    return kit::empty_box(
+                        "No channels match these filters",
+                        "Clear the search and group to see all channels.",
+                        Some(dom::btn("btn sm", "Clear filters", move || {
+                            search_q.set(String::new());
+                            filter_group.set(String::new());
+                        })),
+                    );
+                }
                 return kit::empty_box(
-                    "No guide listings in this window",
-                    "Sync a guide source under Sources & Clients, or try a different group or time range.",
+                    "No listings in this time range",
+                    "Try another time or sync a TV guide under Sources & Clients.",
                     None,
                 );
             }
@@ -1199,11 +1219,18 @@ pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
     dom::el(
         "stack lt-view-stack",
         vec![
-            heading_bar,
+            dom::hide_when(Box::new(move || no_channels.get()), heading_bar),
             err_view,
+            dom::show_if(
+                move || no_channels.get(),
+                move || {
+                    kit::provider_setup(app, "No channels in the guide",
+                    "Connect a provider and sync channels in Sources & Clients. Add a TV guide there to see program times.")
+                },
+            ),
             automatch_panel,
             detail_sheet,
-            grid_card,
+            dom::hide_when(Box::new(move || no_channels.get()), grid_card),
         ],
     )
 }

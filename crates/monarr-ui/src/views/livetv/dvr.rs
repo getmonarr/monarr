@@ -13,6 +13,7 @@ pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
     let recordings = dom::sig_vals();
     let rules = dom::sig_vals();
     let channels = dom::sig_vals();
+    let channels_checked = dom::sig_bool(false);
 
     let rec_loading = dom::sig_bool(true);
     let rules_loading = dom::sig_bool(true);
@@ -129,6 +130,7 @@ pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
             ),
             Box::new(move |v| {
                 let _ = channels.try_set(arr_field(&v, &["channels", "items"]).to_vec());
+                let _ = channels_checked.try_set(true);
             }),
             Box::new(move |st, msg| {
                 if st != 503 {
@@ -144,6 +146,14 @@ pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
         );
     }));
 
+    let new_dvr = Memo::new(move |_| {
+        !rec_loading.get()
+            && !rules_loading.get()
+            && err_msg.with(String::is_empty)
+            && recordings.with(Vec::is_empty)
+            && rules.with(Vec::is_empty)
+    });
+    let needs_channel = Memo::new(move |_| channels_checked.get() && channels.with(Vec::is_empty));
     let headline = k::dyn_v(Box::new(move || {
         let recs = recordings.get();
         let rl_cnt = rules.with(|l| l.len());
@@ -152,6 +162,9 @@ pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
                 "workspace-title headline",
                 vec![dom::text("Checking DVR recordings…")],
             );
+        }
+        if new_dvr.get() {
+            return dom::h2_cls("workspace-title headline", vec![dom::text("Record a show")]);
         }
         let mut live_n = 0usize;
         let mut sched_n = 0usize;
@@ -208,27 +221,30 @@ pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
     let heading_bar = kit::view_head(
         headline,
         vec![
-            dom::btn_expanded_kids(
-                "btn sm",
-                Box::new(move || show_rec_form.get()),
-                Box::new(move || {
-                    let next = !show_rec_form.get_untracked();
-                    show_rec_form.set(next);
-                    if next {
-                        show_rule_form.set(false);
-                    }
-                }),
-                vec![dom::span_dyn(
-                    "",
+            dom::hide_when(
+                Box::new(move || needs_channel.get() && !show_rec_form.get()),
+                dom::btn_expanded_kids(
+                    "btn sm",
+                    Box::new(move || show_rec_form.get()),
                     Box::new(move || {
-                        if show_rec_form.get() {
-                            "Close Quick Record"
-                        } else {
-                            "+ Quick Record"
+                        let next = !show_rec_form.get_untracked();
+                        show_rec_form.set(next);
+                        if next {
+                            show_rule_form.set(false);
                         }
-                        .to_string()
                     }),
-                )],
+                    vec![dom::span_dyn(
+                        "",
+                        Box::new(move || {
+                            if show_rec_form.get() {
+                                "Close Quick Record"
+                            } else {
+                                "+ Quick Record"
+                            }
+                            .to_string()
+                        }),
+                    )],
+                ),
             ),
             dom::btn_expanded_kids(
                 "btn sm",
@@ -1144,11 +1160,35 @@ pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
     dom::el(
         "stack lt-view-stack",
         vec![
-            heading_bar,
+            dom::hide_when(
+                Box::new(move || {
+                    new_dvr.get()
+                        && needs_channel.get()
+                        && !show_rule_form.get()
+                        && !show_rec_form.get()
+                }),
+                heading_bar,
+            ),
             err_view,
             rec_composer,
             rule_composer,
-            crate::components::dom::el2("lt-dvr-grid", recordings_card, rules_card),
+            dom::show_if(
+                move || new_dvr.get() && !show_rec_form.get() && !show_rule_form.get(),
+                move || {
+                    if needs_channel.get() {
+                        return dom::empty_state_actions("Add channels to start recording",
+                        "Connect a provider and sync your channels. You can also create a rule for when guide listings arrive.",
+                        vec![dom::btn("btn primary", "Open Sources & Clients", move || app.navigate(Route::Ops(OpsTab::LiveTv(LiveTvSubTab::Endpoints)))),
+                            dom::btn("btn", "Create recurring rule", move || { reset_rule_form(); show_rule_form.set(true); })]);
+                    }
+                    kit::empty_box("No recordings yet",
+                    "Pick a show in the guide, use Quick Record for a channel and duration, or set a recurring rule for future episodes.", None)
+                },
+            ),
+            dom::hide_when(
+                Box::new(move || new_dvr.get()),
+                crate::components::dom::el2("lt-dvr-grid", recordings_card, rules_card),
+            ),
             dvr_del_modal,
         ],
     )

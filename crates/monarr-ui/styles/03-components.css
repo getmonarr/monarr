@@ -1474,3 +1474,6 @@ body:has(.qbit-tabs) { overflow:hidden; }
 .auth-help { font-size: 13px; overflow-wrap: anywhere; }
 .auth-help summary { color: var(--accent); cursor: pointer; }
 .auth-help p { margin-top: 8px; line-height: 1.55; }
+
+.conditional-content:not([hidden]) { display: contents; }
+.conditional-content[hidden] { display: none; }

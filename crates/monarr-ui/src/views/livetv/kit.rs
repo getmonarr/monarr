@@ -875,7 +875,7 @@ pub(crate) fn input_ac(c: Inp) -> AnyView {
     let min = (!c.min.is_empty()).then_some(c.min);
     let max = (!c.max.is_empty()).then_some(c.max);
     let step = (!c.step.is_empty()).then_some(c.step);
-    let aria = (!c.ph.is_empty()).then_some(c.ph);
+    let aria = (c.ty == "search" && !c.ph.is_empty()).then_some(c.ph);
     let sig = c.sig;
     let extra = c.on_extra;
     view! {
@@ -1454,4 +1454,20 @@ mod tests {
         assert_eq!(classify_watch_error("MSE codec unsupported").0, "browser");
         assert_eq!(classify_watch_error("HTTP 503 Off Air").0, "server");
     }
+}
+
+pub(crate) fn provider_setup(app: AppState, title: &'static str, detail: &'static str) -> AnyView {
+    dom::empty_state_actions(
+        title,
+        detail,
+        vec![dom::btn(
+            "btn primary",
+            "Open Sources & Clients",
+            move || {
+                app.navigate(crate::state::Route::Ops(crate::state::OpsTab::LiveTv(
+                    crate::state::LiveTvSubTab::Endpoints,
+                )));
+            },
+        )],
+    )
 }

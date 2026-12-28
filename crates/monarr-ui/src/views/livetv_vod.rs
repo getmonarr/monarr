@@ -1585,6 +1585,13 @@ pub(super) fn live_tv_vod(app: AppState, watch: RwSignal<Option<Value>>) -> AnyV
     }));
 
     // Header band.
+    let empty_kind = Memo::new(move |_| {
+        !st.loading.get()
+            && st.items.with(Vec::is_empty)
+            && st.offset.get() == 0
+            && !st.has_filters()
+            && st.search_raw.with(String::is_empty)
+    });
     let head = crate::components::dom::el2(
         "vod-head",
         crate::components::dom::el2(
@@ -2115,13 +2122,16 @@ pub(super) fn live_tv_vod(app: AppState, watch: RwSignal<Option<Value>>) -> AnyV
             return dom::el("vod-grid", skels);
         }
         if list.is_empty() {
+            if !st.err.get().is_empty() {
+                return dom::empty();
+            }
             if st.has_filters() {
                 return crate::components::dom::el3(
                     "empty-state",
                     crate::components::dom::strong_s("No titles match these filters"),
                     crate::components::dom::div_s(
                         "field-hint",
-                        "Adjust your search or clear active facets.",
+                        "Try a different search or clear the filters.",
                     ),
                     k::btn(
                         "btn sm primary",
@@ -2130,20 +2140,26 @@ pub(super) fn live_tv_vod(app: AppState, watch: RwSignal<Option<Value>>) -> AnyV
                     ),
                 );
             }
-            return crate::components::dom::el3(
-                "empty-state",
-                crate::components::dom::strong_s("No VOD or series items cataloged yet"),
-                crate::components::dom::div_s(
-                    "field-hint",
-                    "Enable VOD/Series sync in Sources & Endpoints to populate this explorer.",
-                ),
-                k::btn(
-                    "btn sm primary",
-                    "Open Sources & Endpoints",
-                    Box::new(move || {
+            if st.offset.get() > 0 {
+                return lt::empty_box(
+                    "No more titles on this page",
+                    "Return to the start of the catalog.",
+                    Some(dom::btn("btn sm", "First page", move || st.offset.set(0))),
+                );
+            }
+            let series = st.kind.get() == "series";
+            return dom::empty_state_actions(
+                if series { "No on-demand series yet" } else { "No on-demand movies yet" },
+                "Connect a provider and turn on Sync Movies & Series under Sources & Clients. Your provider must offer on-demand titles.",
+                vec![
+                    dom::btn("btn primary", "Open Sources & Clients", move || {
                         app.navigate(Route::Ops(OpsTab::LiveTv(LiveTvSubTab::Endpoints)))
                     }),
-                ),
+                    dom::btn("btn", if series { "Browse movies" } else { "Browse series" }, move || {
+                        st.kind.set(if series { "movie" } else { "series" }.into());
+                        st.offset.set(0);
+                    }),
+                ],
             );
         }
         if st.view_mode.get() == "table" {
@@ -2247,12 +2263,18 @@ pub(super) fn live_tv_vod(app: AppState, watch: RwSignal<Option<Value>>) -> AnyV
     dom::el(
         "vod-page",
         vec![
-            head,
+            dom::hide_when(
+                Box::new(move || empty_kind.get() && st.dls.with(Vec::is_empty)),
+                head,
+            ),
             strip,
-            controls,
+            dom::hide_when(Box::new(move || empty_kind.get()), controls),
             err_banner,
             catalog,
-            pager,
+            dom::hide_when(
+                Box::new(move || st.offset.get() == 0 && st.total.get() <= st.limit.get()),
+                pager,
+            ),
             render_detail_drawer(st),
             render_queue_drawer(st),
         ],

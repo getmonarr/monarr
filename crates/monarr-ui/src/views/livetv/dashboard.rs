@@ -13,7 +13,6 @@ use leptos::prelude::*;
 #[inline(never)]
 pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
     let app = ctx.app;
-    let telemetry = dom::sig_null();
     let status_val = dom::sig_null();
     let sessions = dom::sig_vals();
     let sources = dom::sig_vals();
@@ -24,7 +23,6 @@ pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
     let kick_target = crate::components::dom::sig_opt_val();
     let kick_busy = dom::sig_bool(false);
 
-    let g_tel = crate::components::dom::sig_u64(0);
     let g_ses = crate::components::dom::sig_u64(0);
     let g_src = crate::components::dom::sig_u64(0);
     let g_sta = crate::components::dom::sig_u64(0);
@@ -33,29 +31,6 @@ pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
         let _tick = app.refresh_tick.get();
         let _ev = app.livetv_event_tick.get();
         err_msg.set(String::new());
-
-        let t1 = g_tel.get_untracked().wrapping_add(1);
-        g_tel.set(t1);
-        kit::fetch_json_gen(
-            g_tel,
-            t1,
-            "/api/v1/livetv/telemetry".into(),
-            Box::new(move |v| {
-                let _ = telemetry.try_set(v);
-                ctx.mark_loaded();
-            }),
-            Box::new(move |st, msg| {
-                if st != 503 {
-                    let _ = err_msg.try_set(crate::api::sbuf!(
-                        "Could not load telemetry (HTTP ",
-                        st,
-                        ": ",
-                        msg,
-                        ")"
-                    ));
-                }
-            }),
-        );
 
         let t2 = g_ses.get_untracked().wrapping_add(1);
         g_ses.set(t2);
@@ -90,7 +65,6 @@ pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
                 let _ = loaded_sources.try_set(true);
             }),
             Box::new(move |st, msg| {
-                let _ = loaded_sources.try_set(true);
                 if st != 503 {
                     let _ = err_msg.try_set(crate::api::sbuf!(
                         "Could not load providers (HTTP ",
@@ -119,29 +93,13 @@ pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
     let headline = k::dyn_v(Box::new(move || {
         let srcs = sources.get();
         let live = app.livetv_telemetry.get();
-        let snap = telemetry.get();
+        let snap = ctx.telemetry.get();
         let stat = status_val.get();
         let now_s = ctx.clock_secs.get();
 
-        if !loaded_sources.get() && srcs.is_empty() {
-            return dom::h2_cls(
-                "workspace-title headline",
-                vec![dom::text("Checking Live TV status…")],
-            );
-        }
         if srcs.is_empty() {
-            return dom::h2_cls(
-                "workspace-title headline",
-                vec![
-                    dom::text("No TV provider connected yet."),
-                    crate::components::dom::span_s(
-                        "quiet",
-                        " Add an IPTV source to unlock channels, guide, and DVR.",
-                    ),
-                ],
-            );
+            return dom::empty();
         }
-
         let err_srcs = srcs
             .iter()
             .filter(|s| {
@@ -258,20 +216,17 @@ pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
 
     let main_body = k::dyn_v(Box::new(move || {
         let srcs = sources.get();
-        if !loaded_sources.get() && srcs.is_empty() {
-            return kit::loading_box("Loading Live TV status…");
-        }
         if srcs.is_empty() {
-            return kit::card(vec![crate::components::dom::el2("lt-day0", crate::components::dom::el3("lt-day0-steps", crate::components::dom::el2("", crate::components::dom::strong_s("1 · Connect a provider"), crate::components::dom::p_s("field-hint", "Add an Xtream Codes or M3U playlist URL. Credentials stay sealed in your vault.")), crate::components::dom::el2("", crate::components::dom::strong_s("2 · Pick channels & guide"), crate::components::dom::p_s("field-hint", "Keep your Plex lineup under 480 channels and match EPG listings automatically.")), crate::components::dom::el2("", crate::components::dom::strong_s("3 · Watch or record"), crate::components::dom::p_s("field-hint", "Stream straight from the Guide, share scoped links with TV apps, or schedule DVR."))), k::btn(
-                        "btn primary",
-                        "Set up a provider",
-                        Box::new(move || {
-                            app.navigate(Route::Ops(OpsTab::LiveTv(LiveTvSubTab::Endpoints)))
-                        }),
-                    ))]);
+            if !err_msg.get().is_empty() {
+                return dom::empty();
+            }
+            if !loaded_sources.get() {
+                return kit::loading_box("Checking TV providers…");
+            }
+            return kit::provider_setup(app, "Connect a TV provider",
+                "Add an M3U playlist or an Xtream Codes account, then choose channels to watch or record.");
         }
-
-        let snap = telemetry.get();
+        let snap = ctx.telemetry.get();
         let live = app.livetv_telemetry.get();
         let stat = status_val.get();
         let now_s = ctx.clock_secs.get();
@@ -656,7 +611,7 @@ pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
 
     crate::components::dom::el4(
         "stack lt-view-stack",
-        heading,
+        dom::hide_when(Box::new(move || sources.with(Vec::is_empty)), heading),
         err_view,
         main_body,
         kick_modal,

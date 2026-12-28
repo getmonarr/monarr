@@ -963,6 +963,9 @@ pub fn label_for(for_id: &'static str, text: String) -> AnyView {
 
 #[inline(never)]
 pub fn label_field(for_id: &'static str, label: &'static str, control: AnyView) -> AnyView {
+    if for_id.is_empty() {
+        return labelled_control(label, control);
+    }
     el("field", vec![label_for(for_id, label.to_string()), control])
 }
 
@@ -1268,6 +1271,13 @@ pub fn labelled_control(label: &'static str, control: AnyView) -> AnyView {
     }
     view! {<label class="field"><span class="field-label">{label}</span>{control}</label>}
         .into_any()
+}
+
+/// Preserve form edits and focus across background refreshes. Use only for
+/// local controls, never as a substitute for gating a network request.
+#[inline(never)]
+pub fn hide_when(condition: Box<dyn Fn() -> bool + Send + Sync>, content: AnyView) -> AnyView {
+    view! { <div class="conditional-content" hidden=move || condition()>{content}</div> }.into_any()
 }
 
 /// An empty workspace should answer both “where am I?” and “what can I do here?”.

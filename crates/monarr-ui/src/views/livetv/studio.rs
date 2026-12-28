@@ -362,6 +362,9 @@ impl StudioState {
 pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
     let app = ctx.app;
     let st = StudioState::new();
+    let sources_loaded = dom::sig_bool(false);
+    let streams_loaded = dom::sig_bool(false);
+    let tools_open = dom::sig_bool(false);
 
     k::effect(Box::new(move || {
         let _tick = app.refresh_tick.get();
@@ -394,6 +397,7 @@ pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
                 let _ = st
                     .sources
                     .try_set(arr_field(&v, &["sources", "items"]).to_vec());
+                let _ = sources_loaded.try_set(true);
             }),
             None,
         );
@@ -515,6 +519,7 @@ pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
                 let total = i_field(&v, &["total"]).max(items.len() as i64) as usize;
                 let _ = st.streams.try_set(items);
                 let _ = st.streams_total.try_set(total);
+                let _ = streams_loaded.try_set(true);
             }),
             Box::new(move |code, msg| {
                 if code != 503 {
@@ -805,11 +810,27 @@ pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
         ),
     );
 
-    dom::el(
+    let fresh = Memo::new(move |_| {
+        sources_loaded.get()
+            && streams_loaded.get()
+            && !st.channels_loading.get()
+            && st.studio_err.with(String::is_empty)
+            && st.sources.with(Vec::is_empty)
+            && st.channels_total.get() == 0
+            && st.streams_total.get() == 0
+            && st.rules.with(Vec::is_empty)
+            && st.groups.with(Vec::is_empty)
+            && st.search.with(String::is_empty)
+            && st.filter_group.with(String::is_empty)
+            && st.filter_source.with(String::is_empty)
+            && !tools_open.get()
+            && !st.show_new_ch.get()
+            && !st.show_new_grp.get()
+    });
+    let manual = dom::el(
         "stack lt-view-stack",
         vec![
             heading_bar,
-            err_view,
             new_ch_composer,
             new_grp_composer,
             toolbar,
@@ -817,6 +838,25 @@ pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
                 "rules" => rules_view(app, st),
                 mode => catalog_view(ctx, st, mode == "streams"),
             })),
+        ],
+    );
+    dom::el(
+        "stack lt-view-stack",
+        vec![
+            err_view,
+            dom::show_if(
+                move || fresh.get(),
+                move || {
+                    dom::empty_state_actions("Set up your channels",
+                "Sync a provider to choose which channels appear in the guide. You can also create channels, groups and rules by hand.",
+                vec![
+                    dom::btn("btn primary", "Open Sources & Clients", move || app.navigate(
+                        crate::state::Route::Ops(crate::state::OpsTab::LiveTv(crate::state::LiveTvSubTab::Endpoints)))),
+                    dom::btn("btn", "Open channel editor", move || tools_open.set(true)),
+                ])
+                },
+            ),
+            dom::hide_when(Box::new(move || fresh.get()), manual),
         ],
     )
 }
@@ -929,12 +969,20 @@ fn catalog_view(ctx: LiveTvCtx, st: StudioState, is_streams: bool) -> AnyView {
                 if rows.is_empty() {
                     return kit::empty_box(
                         if is_streams {
-                            "No raw streams on this page"
+                            "No provider streams on this page"
                         } else {
-                            "No channels match your filter"
+                            "No channels to display"
                         },
-                        "Sync a provider under Sources & Clients or clear the search box.",
-                        None,
+                        "Sync a provider under Sources & Clients, add a channel, or clear the filters.",
+                        (!st.search.get().is_empty() || !st.filter_group.get().is_empty() || !st.filter_source.get().is_empty()).then(|| {
+                            dom::btn("btn sm", "Clear filters", move || {
+                                st.search.set(String::new());
+                                st.filter_group.set(String::new());
+                                st.filter_source.set(String::new());
+                                st.ch_offset.set(0);
+                                st.st_offset.set(0);
+                            })
+                        }),
                     );
                 }
                 let win =

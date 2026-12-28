@@ -30,6 +30,7 @@ use wasm_bindgen::JsCast;
 pub(crate) struct LiveTvCtx {
     pub app: AppState,
     pub watch_target: RwSignal<Option<Value>>,
+    pub telemetry: RwSignal<Value>,
     pub clock_secs: RwSignal<i64>,
     pub last_loaded_ms: RwSignal<f64>,
 }
@@ -44,6 +45,7 @@ impl LiveTvCtx {
 pub fn LiveTvWorkspace(sub: Signal<LiveTvSubTab>) -> impl IntoView {
     let app = expect_context::<AppState>();
     let module_unavail = dom::sig_bool(false);
+    let telemetry = dom::sig_null();
     let watch_target = crate::components::dom::sig_opt_val();
     let clock_secs = RwSignal::new(kit::now_epoch_secs());
     let clock_ms = RwSignal::new(kit::now_ms());
@@ -68,7 +70,7 @@ pub fn LiveTvWorkspace(sub: Signal<LiveTvSubTab>) -> impl IntoView {
 
     k::effect(Box::new(move || {
         let _tick = app.refresh_tick.get();
-        if !app.is_module_compiled("live-tv") {
+        if !app.module_active("live-tv") {
             module_unavail.set(true);
             return;
         }
@@ -78,7 +80,8 @@ pub fn LiveTvWorkspace(sub: Signal<LiveTvSubTab>) -> impl IntoView {
             probe_gen,
             my_gen,
             "/api/v1/livetv/telemetry".to_string(),
-            Box::new(move |_| {
+            Box::new(move |snapshot| {
+                let _ = telemetry.try_set(snapshot);
                 let _ = module_unavail.try_set(false);
                 let _ = last_loaded_ms.try_set(kit::now_ms());
             }),
@@ -93,6 +96,7 @@ pub fn LiveTvWorkspace(sub: Signal<LiveTvSubTab>) -> impl IntoView {
     let ctx = LiveTvCtx {
         app,
         watch_target,
+        telemetry,
         clock_secs,
         last_loaded_ms,
     };
@@ -119,8 +123,13 @@ pub fn LiveTvWorkspace(sub: Signal<LiveTvSubTab>) -> impl IntoView {
         .collect();
 
     let status_pill = k::dyn_v(Box::new(move || {
-        let live = app.livetv_telemetry.get();
         let ws = app.ws_state.get();
+        let live = app.livetv_telemetry.get();
+        let live = if !ws.is_live() || live.is_null() {
+            telemetry.get()
+        } else {
+            live
+        };
         let ws_live = ws.is_live();
         let active = i_field(&live, &["active_channels"]);
         let viewers = i_field(&live, &["active_clients"]);
@@ -140,6 +149,9 @@ pub fn LiveTvWorkspace(sub: Signal<LiveTvSubTab>) -> impl IntoView {
         } else {
             "lt-status-dot"
         };
+        if active == 0 && viewers == 0 && ws_live {
+            return dom::empty();
+        }
         let counts = if active > 0 || viewers > 0 {
             crate::api::sbuf!(active, " live · ", viewers, " watching")
         } else {
@@ -192,6 +204,9 @@ pub fn LiveTvWorkspace(sub: Signal<LiveTvSubTab>) -> impl IntoView {
     );
 
     let panel = k::dyn_v(Box::new(move || {
+        if module_unavail.get() {
+            return dom::empty();
+        }
         let body = match sub.get() {
             LiveTvSubTab::Dashboard => dashboard::view(ctx),
             LiveTvSubTab::Guide => guide::view(ctx),
