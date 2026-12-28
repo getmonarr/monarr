@@ -189,13 +189,19 @@ fn config_guardrail_confirm(
 }
 
 fn fmt_uptime(secs: i64) -> String {
-    if secs <= 0 {
-        return "0d 0h 0m".to_string();
+    if secs < 60 {
+        return "Under 1 min".to_string();
     }
     let d = secs / 86_400;
     let h = (secs % 86_400) / 3600;
     let m = (secs % 3600) / 60;
-    crate::api::sbuf!(d, "d ", h, "h ", m, "m")
+    if d > 0 {
+        crate::api::sbuf!(d, "d ", h, "h ", m, "m")
+    } else if h > 0 {
+        crate::api::sbuf!(h, "h ", m, "m")
+    } else {
+        crate::api::fmt_suf(&m, " min")
+    }
 }
 
 fn validate_optional_url(label: &str, raw: &str) -> Result<Value, String> {
@@ -318,7 +324,7 @@ fn render_health_kpis(tel: &Value, readiness: &Value) -> AnyView {
     };
     let started = short_iso_time(s_field(tel, &["started_utc"]));
     let uptime_detail = if started.is_empty() {
-        "Daemon uptime".to_string()
+        "Since the last restart".to_string()
     } else {
         crate::api::fmt_pre("Since ", &(started))
     };
@@ -333,9 +339,9 @@ fn render_health_kpis(tel: &Value, readiness: &Value) -> AnyView {
         None => "—".into(),
     };
     let rss_detail = if sample.is_some() {
-        "Latest readiness reading"
+        "Latest reading"
     } else {
-        "Process resident memory"
+        "Memory in use"
     }
     .to_string();
 
@@ -351,18 +357,26 @@ fn render_health_kpis(tel: &Value, readiness: &Value) -> AnyView {
         "—".to_string()
     };
     let http_detail = if loaded {
-        crate::api::sbuf!(
-            in_flight,
-            " active · ",
-            s4xx,
-            " 4xx · ",
-            s5xx,
-            " 5xx · ",
-            slow,
-            " >1s"
-        )
+        let mut parts = Vec::new();
+        if in_flight > 0 {
+            parts.push(crate::api::fmt_suf(&in_flight, " active"));
+        }
+        if s4xx > 0 {
+            parts.push(crate::api::fmt_suf(&s4xx, " rejected"));
+        }
+        if s5xx > 0 {
+            parts.push(crate::api::fmt_suf(&s5xx, " server errors"));
+        }
+        if slow > 0 {
+            parts.push(crate::api::fmt_suf(&slow, " over 1 second"));
+        }
+        if parts.is_empty() {
+            "Since restart".to_string()
+        } else {
+            parts.join(" · ")
+        }
     } else {
-        "Loading HTTP metrics...".to_string()
+        "Checking…".to_string()
     };
     let http_tone = if s5xx > 0 {
         "danger"
@@ -375,36 +389,25 @@ fn render_health_kpis(tel: &Value, readiness: &Value) -> AnyView {
     let ws = tel.get("websocket").unwrap_or(&Value::Null);
     let ws_ev = i_field(ws, &["ws_events_active"]);
     let ws_gl = i_field(ws, &["ws_globe_active"]);
-    let ws_tot = i_field(ws, &["ws_total_connected"]);
     let ws_err = i_field(ws, &["ws_errors"]);
     let ws_val = if loaded {
         (ws_ev + ws_gl).to_string()
     } else {
-        "—".to_string()
+        "—".into()
     };
     let ws_detail = if !loaded {
-        "Loading WebSocket streams...".to_string()
+        "Checking…".into()
     } else if ws_err > 0 {
-        crate::api::sbuf!(
-            ws_ev,
-            " events · ",
-            ws_gl,
-            " globe · ",
-            ws_tot,
-            " total · ",
-            ws_err,
-            " err"
-        )
+        crate::api::fmt_suf(&ws_err, " connection errors")
     } else {
-        crate::api::sbuf!(ws_ev, " events · ", ws_gl, " globe · ", ws_tot, " total")
+        "Live updates and globe".into()
     };
-
     crate::components::dom::el4(
         "kpi-grid",
-        d::kpi_card("Runtime Uptime", uptime, uptime_detail),
-        d::kpi_card("Memory RSS", rss_val, rss_detail),
-        d::kpi_tone("HTTP Traffic & Errors", http_val, http_detail, http_tone),
-        d::kpi_card("Live WebSockets", ws_val, ws_detail),
+        d::kpi_card("Time running", uptime, uptime_detail),
+        d::kpi_card("Monarr memory", rss_val, rss_detail),
+        d::kpi_tone("Web requests", http_val, http_detail, http_tone),
+        d::kpi_card("Live connections", ws_val, ws_detail),
     )
 }
 
@@ -412,25 +415,26 @@ fn render_mcp_card(
     app: AppState,
     cfg: RwSignal<Value>,
     mcp_tab: RwSignal<String>,
-    mcp_audit: RwSignal<Vec<Value>>,
+    mcp_audit: RwSignal<Value>,
     audit_unavail: RwSignal<bool>,
 ) -> AnyView {
     let head = d::card_head(
-        "MCP Control Plane",
-        "Model Context Protocol bridge, security guardrails & recent tool audit log",
+        "Connect an assistant",
+        "Use the Model Context Protocol (MCP) to let a compatible assistant work with Monarr.",
         vec![d::dyn_v_boxed(Box::new(move || {
             let c = cfg.get();
+            if c.is_null() || app.modules.get().is_empty() {
+                return d::span_s("badge info", "Checking…");
+            }
+            if !app.module_active("mcp") {
+                return d::span_s("badge", "Off");
+            }
             let mcp_cfg = c.get("mcp").unwrap_or(&Value::Null);
             let web_cfg = c.get("web").unwrap_or(&Value::Null);
-            let has_mods = !app.modules.get().is_empty();
             let mod_st = app.module_status("mcp");
-            let (badge_tone, badge_lbl) = if has_mods {
-                (mod_st.badge_tone(), mod_st.label().to_string())
-            } else {
-                ("info", "Checking...".to_string())
-            };
-            let enable_http = b_field(mcp_cfg, &["enable_http"])
-                && (web_cfg.is_null() || b_field(web_cfg, &["enable_mcp_http"]));
+            let (badge_tone, badge_lbl) = (mod_st.badge_tone(), mod_st.label().to_string());
+            let enable_http =
+                b_field(mcp_cfg, &["enable_http"]) && b_field(web_cfg, &["enable_mcp_http"]);
             let enable_stdio = b_field(mcp_cfg, &["enable_stdio"]);
             crate::components::dom::el3(
                 "flex wrap",
@@ -454,6 +458,9 @@ fn render_mcp_card(
 
     let guardrails = d::dyn_v_boxed(Box::new(move || {
         let c = cfg.get();
+        if c.is_null() || !app.module_active("mcp") {
+            return d::empty();
+        }
         let mcp_cfg = c.get("mcp").unwrap_or(&Value::Null);
         let read_only = b_field(mcp_cfg, &["read_only"]);
         let confirm_req = mcp_cfg
@@ -474,7 +481,7 @@ fn render_mcp_card(
             .map(ToString::to_string)
             .collect();
         let toolsets_badge = if toolsets.is_empty() {
-            crate::components::dom::span_s("badge info", "Toolsets: All Active")
+            crate::components::dom::span_s("badge info", "All tool groups")
         } else {
             let joined = toolsets.join(", ");
             let cnt = toolsets.len();
@@ -490,9 +497,9 @@ fn render_mcp_card(
                 d::badge_icon(
                     if read_only { "ok" } else { "warn" },
                     if read_only {
-                        "Read-Only (Fail-Closed)"
+                        "Read only"
                     } else {
-                        "Read / Write"
+                        "Can make changes"
                     }
                     .to_string(),
                     if read_only {
@@ -504,9 +511,9 @@ fn render_mcp_card(
                 d::badge_icon(
                     if confirm_req { "ok" } else { "warn" },
                     if confirm_req {
-                        "Destructive Confirm Required"
+                        "Destructive actions require confirmation"
                     } else {
-                        "Destructive Confirm Optional"
+                        "Destructive actions may run without confirmation"
                     }
                     .to_string(),
                     IconKind::Shield,
@@ -514,18 +521,18 @@ fn render_mcp_card(
                 d::status_badge(
                     if fence_untrusted { "ok" } else { "warn" },
                     if fence_untrusted {
-                        "Untrusted Data Fencing"
+                        "Untrusted content isolated"
                     } else {
-                        "Data Fencing Off"
+                        "Content isolation off"
                     }
                     .to_string(),
                 ),
                 d::status_badge(
                     if has_mcp_tok { "accent" } else { "info" },
                     if has_mcp_tok {
-                        "Auth: Dedicated MCP Token"
+                        "Uses a separate MCP token"
                     } else {
-                        "Auth: Web Auth"
+                        "Uses the web token"
                     }
                     .to_string(),
                 ),
@@ -534,56 +541,65 @@ fn render_mcp_card(
         )
     }));
 
-    let snippets = crate::components::dom::el3("subbox stack", crate::components::dom::el2("row", d::el_role(
-                        "segmented",
-                        "tablist",
-                        "MCP Quick-Connect Snippets".to_string(),
-                        false,
-                        vec![
-                            d::tab_btn(mcp_tab, "endpoint", "Endpoint URL"),
-                            d::tab_btn(mcp_tab, "json", "Claude / Cursor / AGY JSON"),
-                            d::tab_btn(mcp_tab, "curl", "curl Probe"),
-                        ],
-                    ), d::btn_boxed(
-                        "btn sm primary",
-                        "Copy Snippet".to_string(),
-                        false,
-                        Box::new(move || {
-                            let snippet = mcp_snippet(
-                                mcp_tab.get_untracked().as_str(),
-                                &mcp_url_for(&cfg.get_untracked()),
-                            );
-                            copy_to_clipboard(app, snippet, "Copied MCP quick-connect snippet");
-                        }),
-                    )), d::pre_dyn(
-                "code-block scroll-xs sensitive-text",
-                Box::new(move || mcp_snippet(mcp_tab.get().as_str(), &mcp_url_for(&cfg.get()))),
-            ), crate::components::dom::el3("field-hint", d::text("Never embed live tokens in shared configs — replace "), crate::components::dom::span_s("mono", "<YOUR_MCP_TOKEN>"), d::text(" with your MCP/Web bearer token. Static route/token or weakening edits require restart.")));
+    let snippets = crate::components::dom::el3(
+        "subbox stack",
+        crate::components::dom::el2(
+            "row",
+            d::el_role(
+                "segmented",
+                "tablist",
+                "Connection format".to_string(),
+                false,
+                vec![
+                    d::tab_btn(mcp_tab, "endpoint", "Endpoint URL"),
+                    d::tab_btn(mcp_tab, "json", "Client JSON"),
+                    d::tab_btn(mcp_tab, "curl", "curl command"),
+                ],
+            ),
+            d::btn_boxed(
+                "btn sm primary",
+                "Copy".to_string(),
+                false,
+                Box::new(move || {
+                    let snippet = mcp_snippet(
+                        mcp_tab.get_untracked().as_str(),
+                        &mcp_url_for(&cfg.get_untracked()),
+                    );
+                    copy_to_clipboard(app, snippet, "Copied MCP connection details");
+                }),
+            ),
+        ),
+        d::pre_dyn(
+            "code-block scroll-xs sensitive-text",
+            Box::new(move || mcp_snippet(mcp_tab.get().as_str(), &mcp_url_for(&cfg.get()))),
+        ),
+        crate::components::dom::el3(
+            "field-hint",
+            d::text("For JSON or curl, replace "),
+            crate::components::dom::span_s("mono", "<YOUR_MCP_TOKEN>"),
+            d::text(" with your access token. Keep it out of shared files."),
+        ),
+    );
 
     let audit_log = d::dyn_v_boxed(Box::new(move || {
-        let audit_rows = mcp_audit.get();
-        let is_unavail = audit_unavail.get();
-        let count_badge = if is_unavail {
-            crate::components::dom::span_s("badge", "Audit endpoint unavailable")
-        } else {
-            d::span_t(
-                "badge mono",
-                crate::api::fmt_suf(&(audit_rows.len()), " entries"),
-            )
-        };
+        if !app.module_active("mcp") {
+            return d::empty();
+        }
+        if audit_unavail.get() {
+            return d::el2(
+                "banner warn",
+                d::text("Couldn’t load recent assistant activity."),
+                d::btn("btn xs", "Retry", move || app.trigger_refresh()),
+            );
+        }
+        let response = mcp_audit.get();
+        if response.is_null() {
+            return d::div_s("field-hint", "Checking recent assistant activity…");
+        }
+        let audit_rows = arr_field(&response, &["items", "audit", "rows", "entries"]).to_vec();
+        let count_badge = d::span_t("badge mono", audit_rows.len().to_string());
         let body = if audit_rows.is_empty() {
-            d::empty_state(
-                if is_unavail {
-                    "MCP audit log unavailable"
-                } else {
-                    "No MCP tool calls recorded yet"
-                },
-                if is_unavail {
-                    "The /api/v1/mcp/audit endpoint is disabled or not exposed on this daemon."
-                } else {
-                    "Tool invocations over HTTP or stdio appear here with dry-run, confirmation, and outcome status."
-                },
-            )
+            d::div_s("field-hint", "No assistant actions recorded yet.")
         } else {
             let rows: Vec<AnyView> = audit_rows
                 .into_iter()
@@ -632,14 +648,66 @@ fn render_mcp_card(
             "stack g-8",
             crate::components::dom::el2(
                 "row",
-                crate::components::dom::strong_cls_s("fs-13", "Recent MCP Audit Log"),
+                crate::components::dom::strong_cls_s("fs-13", "Recent tool calls"),
                 count_badge,
             ),
             body,
         )
     }));
 
-    crate::components::dom::el4("card", head, guardrails, snippets, audit_log)
+    let connect = d::dyn_v(move || {
+        let c = cfg.get();
+        if c.is_null() || app.modules.get().is_empty() {
+            return d::div_s("field-hint", "Waiting for server settings…");
+        }
+        if !app.module_active("mcp") {
+            return if app.is_module_compiled("mcp") {
+                d::el2(
+                    "subbox stack",
+                    d::text("MCP is off. Enable the module to connect an assistant."),
+                    d::btn("btn", "Open MCP module", move || app.open_modules("mcp")),
+                )
+            } else {
+                d::div_s("field-hint", "This build does not include MCP.")
+            };
+        }
+        let token = if c
+            .pointer("/mcp/auth_token")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty())
+        {
+            "mcp.auth_token"
+        } else {
+            "web.auth_token"
+        };
+        let http = c.pointer("/mcp/enable_http").and_then(Value::as_bool) == Some(true)
+            && c.pointer("/web/enable_mcp_http").and_then(Value::as_bool) == Some(true);
+        let mut items = Vec::new();
+        if !http {
+            items.push(d::div_s("field-hint", "HTTP access is off. An assistant cannot connect by URL until both mcp.enable_http and web.enable_mcp_http are enabled in monarr.toml and Monarr has restarted."));
+        }
+        items.push(d::el1(
+            "flex",
+            d::btn("btn", "Manage access token", move || {
+                super::settings::open_vault(app, token)
+            }),
+        ));
+        d::el("stack", items)
+    });
+    let snippets = d::hide_when(
+        Box::new(move || {
+            !app.module_active("mcp")
+                || cfg.with(|c| {
+                    c.pointer("/mcp/enable_http").and_then(Value::as_bool) != Some(true)
+                        || c.pointer("/web/enable_mcp_http").and_then(Value::as_bool) != Some(true)
+                })
+        }),
+        snippets,
+    );
+    d::el(
+        "card stack",
+        vec![head, connect, guardrails, snippets, audit_log],
+    )
 }
 
 fn render_config_editor_card(
@@ -650,7 +718,15 @@ fn render_config_editor_card(
     cfg_error: RwSignal<Option<String>>,
 ) -> AnyView {
     let save_cfg = move || {
-        if cfg_saving.get_untracked() {
+        if cfg_saving.get_untracked()
+            || !form.dirty.get_untracked()
+            || cfg.with_untracked(|c| {
+                c.is_null()
+                    || c.pointer("/general/lock_runtime_mutations")
+                        .and_then(Value::as_bool)
+                        == Some(true)
+            })
+        {
             return;
         }
         let patch = match form.patch() {
@@ -701,8 +777,8 @@ fn render_config_editor_card(
     };
 
     let head = d::card_head(
-        "Live Runtime Configuration",
-        "Structured PATCH /api/v1/config (rolls back on error; web stop & static route/token edits need restart)",
+        "Server settings",
+        "Changes apply when saved. Some server options require restarting Monarr.",
         vec![
             d::show_if_boxed(
                 Box::new(move || form.dirty.get()),
@@ -723,7 +799,16 @@ fn render_config_editor_card(
                 "Save Configuration",
                 "Saving...",
                 Box::new(move || cfg_saving.get()),
-                Box::new(move || cfg_saving.get() || cfg.get().is_null()),
+                Box::new(move || {
+                    cfg_saving.get()
+                        || !form.dirty.get()
+                        || cfg.with(|c| {
+                            c.is_null()
+                                || c.pointer("/general/lock_runtime_mutations")
+                                    .and_then(Value::as_bool)
+                                    == Some(true)
+                        })
+                }),
                 Box::new(save_cfg),
             ),
         ],
@@ -745,7 +830,7 @@ fn render_config_editor_card(
                     d::span_kids(
                         "",
                         vec![
-                            crate::components::dom::strong_s("Runtime mutations are locked"),
+                            crate::components::dom::strong_s("Server changes are locked"),
                             d::text(" — settings cannot be changed here. To unlock, stop Monarr, run monarr unlock-mutations, set lock_runtime_mutations = false in monarr.toml and start it again."),
                         ],
                     ),
@@ -779,9 +864,9 @@ fn render_config_editor_card(
     let col_safety = d::el(
         "subbox stack",
         vec![
-            crate::components::dom::strong_cls_s("fs-13", "Safety & Guardrails"),
+            crate::components::dom::strong_cls_s("fs-13", "Safety settings"),
             cfg_checkbox(
-                "Lock runtime mutations (shadow mode)",
+                "Lock server changes (read-only mode)",
                 form.lock_mutations,
                 form.dirty,
             ),
@@ -791,10 +876,18 @@ fn render_config_editor_card(
                     crate::components::dom::div_s("field-hint", "Once saved, this page cannot turn the lock off. Stop Monarr and run monarr unlock-mutations to release it.")
                 }),
             ),
-            cfg_checkbox(
-                "Guardian dry-run (simulate prunes)",
-                form.guardian_dry_run,
-                form.dirty,
+            d::check_ex(
+                "Preview seeding cleanup without deleting",
+                Box::new(move || form.guardian_dry_run.get()),
+                Box::new(move || {
+                    cfg.with(|v| {
+                        v.pointer("/guardian/lock_dry_run").and_then(Value::as_bool) == Some(true)
+                    })
+                }),
+                Box::new(move |next| {
+                    form.guardian_dry_run.set(next);
+                    form.dirty.set(true);
+                }),
             ),
             d::dyn_v_boxed(Box::new(move || {
                 let hard_lock = cfg
@@ -805,14 +898,14 @@ fn render_config_editor_card(
                 if hard_lock {
                     crate::components::dom::div_s(
                         "field-hint",
-                        "guardian.lock_dry_run is active in monarr.toml.",
+                        "Preview mode is locked by guardian.lock_dry_run in monarr.toml.",
                     )
                 } else {
                     d::empty()
                 }
             })),
             cfg_checkbox(
-                "Disable qBit default share limits",
+                "Disable qBittorrent’s default sharing limits",
                 form.disable_qbt_limits,
                 form.dirty,
             ),
@@ -823,7 +916,7 @@ fn render_config_editor_card(
         "subbox stack",
         crate::components::dom::strong_cls_s("fs-13", "Web & Integrations"),
         cfg_checkbox(
-            "Enable Torznab proxy (/torznab)",
+            "Let other apps search through /torznab",
             form.torznab_proxy,
             form.dirty,
         ),
@@ -832,20 +925,58 @@ fn render_config_editor_card(
             d::dyn_v_boxed(Box::new(move || {
                 // The running daemon refuses a new assistant address, and one
                 // refused key rejects the whole save.
-                let url = cfg
-                    .get()
-                    .pointer("/web/assistant_url")
-                    .and_then(Value::as_str)
-                    .unwrap_or("not set")
-                    .to_string();
-                crate::components::dom::el3(
-                    "field",
-                    crate::components::dom::strong_cls_s("fs-12", "Assistant Sidecar URL"),
-                    d::span_t("mono", url),
-                    crate::components::dom::div_s(
-                        "field-hint",
-                        "Change web.assistant_url in monarr.toml and restart.",
-                    ),
+                let current = cfg.get();
+                let native = current
+                    .pointer("/web/assistant_native_incidents")
+                    .and_then(Value::as_bool)
+                    == Some(true);
+                let auto = current
+                    .pointer("/web/assistant_auto_triage")
+                    .and_then(Value::as_bool)
+                    == Some(true);
+                let repair = current
+                    .pointer("/web/assistant_auto_repair")
+                    .and_then(Value::as_bool)
+                    == Some(true);
+                let destination = if native {
+                    "Local diagnosis"
+                } else {
+                    current
+                        .pointer("/web/assistant_url")
+                        .and_then(Value::as_str)
+                        .filter(|u| !u.trim().is_empty())
+                        .unwrap_or("http://127.0.0.1:8788 (default)")
+                };
+                d::details_box(
+                    "debug-raw",
+                    "",
+                    d::text("Website issue assistant"),
+                    vec![
+                        d::div_t(
+                            "field-hint",
+                            crate::api::fmt_pre("Destination for reports · ", destination),
+                        ),
+                        d::div_s(
+                            "field-hint",
+                            if auto {
+                                "The server allows automatic reports. You can pause them in Status."
+                            } else {
+                                "Automatic reporting is off. Set web.assistant_auto_triage in monarr.toml to allow it."
+                            },
+                        ),
+                        d::div_s(
+                            if repair { "banner warn" } else { "field-hint" },
+                            if repair {
+                                "The assistant can apply fixes when it receives an issue report."
+                            } else {
+                                "The assistant can investigate an issue without applying fixes."
+                            },
+                        ),
+                        d::div_s(
+                            "field-hint",
+                            "Restart Monarr after editing these server settings.",
+                        ),
+                    ],
                 )
             })),
         ),
@@ -861,12 +992,12 @@ fn render_config_editor_card(
         ),
     );
 
-    let col_storage = crate::components::dom::el4(
+    let col_storage = d::el4(
         "subbox stack",
-        crate::components::dom::strong_cls_s("fs-13", "Storage & Media"),
-        crate::components::dom::el2(
+        d::strong_cls_s("fs-13", "Storage and artwork"),
+        d::el3(
             "field",
-            d::label_for("cfg-import-mode", "Import Mode".to_string()),
+            d::label_for("cfg-import-mode", "How to import files".to_string()),
             d::select_ex(
                 "cfg-import-mode",
                 "input-sm",
@@ -878,26 +1009,37 @@ fn render_config_editor_card(
                 }),
                 Box::new(|| {
                     [
-                        ("hardlink_or_copy", "hardlink_or_copy (Recommended)"),
-                        ("hardlink", "hardlink (Strict)"),
-                        ("copy", "copy"),
-                        ("move", "move"),
-                        ("reflink", "reflink"),
-                        ("symlink", "symlink"),
+                        ("hardlink_or_copy", "Hardlink or copy (recommended)"),
+                        ("hardlink", "Hardlink only"),
+                        ("copy", "Copy"),
+                        ("move", "Move"),
+                        ("reflink", "Reflink"),
+                        ("symlink", "Symbolic link"),
                     ]
                     .into_iter()
                     .map(|(v, l)| (v.to_string(), l.to_string()))
                     .collect()
                 }),
             ),
+            d::dyn_v(move || {
+                let mode = form.import_mode.get();
+                d::div_s(if mode == "move" { "banner warn" } else { "field-hint" }, match mode.as_str() {
+                    "hardlink" => "Keep the download for seeding without a second copy. Both folders must support hardlinks on the same filesystem.",
+                    "copy" => "Keep the original and use extra space for the library copy.",
+                    "move" => "Removes the file from its original folder. This can interrupt seeding.",
+                    "reflink" => "Use a copy that shares storage until it changes. Requires a compatible filesystem.",
+                    "symlink" => "Point the library at the download. Moving or deleting the source breaks the link.",
+                    _ => "Share the file with the download folder when possible. Otherwise make a separate copy.",
+                })
+            }),
         ),
         cfg_checkbox(
-            "Read local poster/fanart sidecars",
+            "Use artwork saved next to media files",
             form.sidecar_read,
             form.dirty,
         ),
         cfg_checkbox(
-            "Write local poster/fanart sidecars",
+            "Save artwork next to media files",
             form.sidecar_write,
             form.dirty,
         ),
@@ -913,14 +1055,14 @@ fn render_config_editor_card(
         d::details_box(
             "debug-raw",
             "",
-            d::text("Full Effective Configuration (Redacted JSON)"),
+            d::text("Advanced · view saved settings as JSON"),
             vec![crate::components::dom::el2(
                 "stack mt-8",
                 crate::components::dom::el2(
                     "row",
                     crate::components::dom::span_s(
                         "field-hint",
-                        "All SecretString credentials are automatically redacted.",
+                        "Credentials are masked. Check paths and server names before sharing.",
                     ),
                     d::btn_boxed(
                         "btn xs",
@@ -949,7 +1091,19 @@ fn render_config_editor_card(
             head,
             lock_banner,
             err_banner,
-            crate::components::dom::el3("three-col", col_safety, col_web, col_storage),
+            d::fieldset_dis(
+                "system-options three-col",
+                Box::new(move || {
+                    cfg_saving.get()
+                        || cfg.with(|c| {
+                            c.is_null()
+                                || c.pointer("/general/lock_runtime_mutations")
+                                    .and_then(Value::as_bool)
+                                    == Some(true)
+                        })
+                }),
+                vec![col_storage, col_safety, col_web],
+            ),
             raw_cfg,
         ],
     )
@@ -959,13 +1113,15 @@ fn render_routes_card(tel: RwSignal<Value>, route_filter: RwSignal<String>) -> A
     crate::components::dom::el2(
         "card",
         d::card_head(
-            "Route Performance & Latency",
-            "Top normalized HTTP routes sorted by peak latency (>=500ms or 5xx highlighted)",
-            vec![d::input_sig(
+            "Web request performance",
+            "Slowest requests first. Highlights responses taking at least 500 ms and server errors.",
+            vec![d::input_aria(
                 "search",
                 "input-sm mw-190",
-                "Filter routes...",
+                "Search request paths",
+                "Filter web request paths",
                 route_filter,
+                None,
             )],
         ),
         d::dyn_v_boxed(Box::new(move || {
@@ -1076,60 +1232,81 @@ fn render_routes_card(tel: RwSignal<Value>, route_filter: RwSignal<String>) -> A
 fn render_errors_panel(
     app: AppState,
     web_errors: RwSignal<Value>,
-    tel: RwSignal<Value>,
+    cfg: RwSignal<Value>,
     errors_unavail: RwSignal<bool>,
     busy_fp: RwSignal<Option<String>>,
 ) -> AnyView {
     let auto_rem_busy = d::sig_bool(false);
-    let auto_rem_chk = d::check_ex(
-        "Auto-Remediate",
-        Box::new(move || {
-            let err_snap = web_errors.get();
-            let t = tel.get();
-            err_snap
-                .get("auto_remediate_enabled")
-                .and_then(Value::as_bool)
-                .unwrap_or_else(|| b_field(&t, &["auto_remediate_enabled"]))
-        }),
-        Box::new(move || errors_unavail.get() || auto_rem_busy.get()),
-        Box::new(move |next| {
-            if auto_rem_busy.get_untracked() {
-                return;
-            }
-            auto_rem_busy.set(true);
-            spawn_local(async move {
-                match api_post(
-                    "/api/v1/web/errors/config",
-                    json!({ "auto_remediate_enabled": next }),
-                )
-                .await
-                {
-                    Ok(v) => {
-                        let _ = web_errors.try_set(v);
-                        app.toast(
-                            "ok",
-                            if next {
-                                "Auto-remediate enabled"
-                            } else {
-                                "Auto-remediate paused until Monarr restarts"
-                            },
-                        );
-                    }
-                    Err(e) => {
-                        app.toast("danger", e.to_string());
-                        app.trigger_refresh();
-                    }
-                }
-                let _ = auto_rem_busy.try_set(false);
+    let auto_rem_chk = d::show_if(
+        move || {
+            cfg.with(|c| {
+                c.pointer("/web/assistant_auto_triage")
+                    .and_then(Value::as_bool)
+                    == Some(true)
+            })
+        },
+        move || {
+            let allow_fixes = cfg.with(|c| {
+                c.pointer("/web/assistant_auto_repair")
+                    .and_then(Value::as_bool)
+                    == Some(true)
             });
-        }),
+            d::check_ex(
+                if allow_fixes {
+                    "Automatically send issues to the assistant for repair"
+                } else {
+                    "Automatically send issues to the assistant for diagnosis"
+                },
+                Box::new(move || {
+                    let err_snap = web_errors.get();
+                    err_snap
+                        .get("auto_remediate_enabled")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                }),
+                Box::new(move || {
+                    errors_unavail.get() || web_errors.with(Value::is_null) || auto_rem_busy.get()
+                }),
+                Box::new(move |next| {
+                    if auto_rem_busy.get_untracked() {
+                        return;
+                    }
+                    auto_rem_busy.set(true);
+                    spawn_local(async move {
+                        match api_post(
+                            "/api/v1/web/errors/config",
+                            json!({ "auto_remediate_enabled": next }),
+                        )
+                        .await
+                        {
+                            Ok(v) => {
+                                let _ = web_errors.try_set(v);
+                                app.toast(
+                                    "ok",
+                                    if next {
+                                        "Automatic issue reporting enabled"
+                                    } else {
+                                        "Automatic issue reporting paused until Monarr restarts"
+                                    },
+                                );
+                            }
+                            Err(e) => {
+                                app.toast("danger", e.to_string());
+                                app.trigger_refresh();
+                            }
+                        }
+                        let _ = auto_rem_busy.try_set(false);
+                    });
+                }),
+            )
+        },
     );
 
     crate::components::dom::el2(
         "card",
         d::card_head(
-            "Active Site Errors",
-            "HTTP 5xx, slow routes & browser telemetry incidents",
+            "Website issues",
+            "Server errors, slow responses and problems reported by the browser.",
             vec![auto_rem_chk],
         ),
         d::dyn_v_boxed(Box::new(move || {
@@ -1141,31 +1318,18 @@ fn render_errors_panel(
                 .cloned()
                 .collect();
 
-            // An old empty list does not show that nothing is wrong now.
-            if unavail && active_items.is_empty() {
-                return d::empty_state(
-                    "Site errors endpoint unavailable",
-                    "Could not query /api/v1/web/errors on this daemon.",
+            if unavail {
+                return d::el2(
+                    "banner warn",
+                    d::text("Couldn’t check current website issues."),
+                    d::btn("btn xs", "Retry", move || app.trigger_refresh()),
                 );
             }
-
+            if !err_snap.get("items").is_some_and(Value::is_array) {
+                return d::div_s("field-hint", "Checking for issues…");
+            }
             if active_items.is_empty() {
-                return crate::components::dom::el1(
-                    "banner ok",
-                    d::span_kids(
-                        "flex",
-                        vec![
-                            d::icon(IconKind::Check, 16),
-                            d::span_kids(
-                                "",
-                                vec![
-                                    crate::components::dom::strong_s("0 active errors"),
-                                    d::text(" — HTTP routes and UI telemetry are healthy."),
-                                ],
-                            ),
-                        ],
-                    ),
-                );
+                return d::div_s("banner ok", "No active website issues.");
             }
 
             d::el(
@@ -1226,8 +1390,19 @@ fn render_errors_panel(
                             "flex wrap",
                             d::btn_dis_fn(
                                 "btn xs primary",
-                                "Remediate",
-                                Box::new(move || busy_fp.get().as_deref() == Some(fp_cmp.as_str())),
+                                if cfg.with(|c| {
+                                    c.pointer("/web/assistant_auto_repair")
+                                        .and_then(Value::as_bool)
+                                        == Some(true)
+                                }) {
+                                    "Send to assistant for repair"
+                                } else {
+                                    "Send to assistant for diagnosis"
+                                },
+                                Box::new(move || {
+                                    cfg.with(Value::is_null)
+                                        || busy_fp.get().as_deref() == Some(fp_cmp.as_str())
+                                }),
                                 "",
                                 Box::new(move || {
                                     if busy_fp.get_untracked().is_some() {
@@ -1247,7 +1422,7 @@ fn render_errors_panel(
                                         .await
                                         {
                                             Ok(_) => {
-                                                app.toast("ok", "Remediation dispatched");
+                                                app.toast("ok", "Issue sent to assistant");
                                                 app.trigger_refresh();
                                             }
                                             Err(e) => app.toast("danger", e.to_string()),
@@ -1302,11 +1477,12 @@ fn render_errors_panel(
 
 pub fn system_workspace() -> AnyView {
     let app = expect_context::<AppState>();
+    let section = d::sig_str("health");
     let cfg = d::sig_null();
     let tel = d::sig_null();
     let web_errors = d::sig_null();
     let errors_unavail = d::sig_bool(false);
-    let mcp_audit = d::sig_vals();
+    let mcp_audit = d::sig_null();
     let audit_unavail = d::sig_bool(false);
     let mcp_tab = d::sig_str("endpoint");
     let route_filter = d::sig_str("");
@@ -1366,30 +1542,60 @@ pub fn system_workspace() -> AnyView {
                     }
                 }
             }
-            match api_get("/api/v1/mcp/audit?limit=50").await {
-                Ok(v) => {
-                    if sys_seq.try_get_untracked() == Some(seq) {
-                        let _ = mcp_audit.try_set(
-                            arr_field(&v, &["items", "audit", "rows", "entries"]).to_vec(),
-                        );
-                        let _ = audit_unavail.try_set(false);
-                    }
-                }
-                Err(_) => {
-                    if sys_seq.try_get_untracked() == Some(seq) {
-                        let _ = audit_unavail.try_set(true);
-                    }
-                }
+        });
+    });
+    // Query the assistant activity log only when this section is open.
+    let audit_epoch = d::sig_u64(0);
+    Effect::new(move |_| {
+        let _tick = app.refresh_tick.get();
+        let id = audit_epoch.get_untracked().wrapping_add(1);
+        audit_epoch.set(id);
+        if section.get() != "mcp" || !app.module_active("mcp") {
+            return;
+        }
+        leptos::task::spawn_local_scoped_with_cancellation(async move {
+            let result = api_get("/api/v1/mcp/audit?limit=50").await;
+            if audit_epoch.try_get_untracked() != Some(id) {
+                return;
+            }
+            audit_unavail.set(result.is_err());
+            if let Ok(v) = result {
+                mcp_audit.set(v);
             }
         });
     });
-
+    let nav = d::el_role(
+        "system-tabs",
+        "tablist",
+        "System sections".into(),
+        false,
+        vec![
+            d::tab_btn(section, "health", "Status"),
+            d::tab_btn(section, "server", "Server settings"),
+            d::tab_btn(section, "mcp", "MCP access"),
+            d::tab_btn(section, "diagnostics", "Diagnostics"),
+        ],
+    );
     let readiness = d::sig_null();
     let fallback_rss =
         Signal::derive(move || tel.get().get("process_rss_bytes").and_then(Value::as_u64));
     d::el(
-        "page-wrap",
+        "page-wrap system-workspace",
         vec![
+            d::h2_cls("workspace-title", vec![d::text("System & MCP")]),
+            nav,
+            d::show_if(
+                move || form.dirty.get() && section.get() != "server",
+                move || {
+                    d::el2(
+                        "banner warn",
+                        d::text("Server settings have unsaved changes."),
+                        d::btn("btn xs", "Review settings", move || {
+                            section.set("server".into())
+                        }),
+                    )
+                },
+            ),
             d::dyn_v_boxed(Box::new(move || {
                 let mut banners = Vec::new();
                 if let Some(err) = cfg_load_err.get() {
@@ -1401,7 +1607,7 @@ pub fn system_workspace() -> AnyView {
                         vec![
                             d::span_t(
                                 "sensitive-text",
-                                crate::api::fmt_pre("Could not load /api/v1/config: ", &err),
+                                crate::api::fmt_pre("Couldn’t load server settings. ", &err),
                             ),
                             d::btn("btn xs", "Retry", move || app.trigger_refresh()),
                         ],
@@ -1416,7 +1622,7 @@ pub fn system_workspace() -> AnyView {
                         vec![
                             d::span_t(
                                 "sensitive-text",
-                                crate::api::fmt_pre("Could not load /api/v1/web/telemetry: ", &err),
+                                crate::api::fmt_pre("Couldn’t load usage data. ", &err),
                             ),
                             d::btn("btn xs", "Retry", move || app.trigger_refresh()),
                         ],
@@ -1428,17 +1634,60 @@ pub fn system_workspace() -> AnyView {
                     d::el("stack g-8", banners)
                 }
             })),
-            d::dyn_v_boxed(Box::new(move || {
-                render_health_kpis(&tel.get(), &readiness.get())
-            })),
-            super::readiness::panel(app, true, readiness, Some(fallback_rss)),
-            super::overview::event_viewer(app),
-            render_mcp_card(app, cfg, mcp_tab, mcp_audit, audit_unavail),
-            render_config_editor_card(app, cfg, form, cfg_saving, cfg_error),
-            crate::components::dom::el2(
-                "two-col",
-                render_routes_card(tel, route_filter),
-                render_errors_panel(app, web_errors, tel, errors_unavail, busy_fp),
+            d::hide_when(
+                Box::new(move || section.get() != "health"),
+                d::el(
+                    "stack",
+                    vec![
+                        d::dyn_v_boxed(Box::new(move || {
+                            render_health_kpis(&tel.get(), &readiness.get())
+                        })),
+                        render_errors_panel(app, web_errors, cfg, errors_unavail, busy_fp),
+                        d::show_if(
+                            move || !tel.with(Value::is_null) || tel_load_err.with(Option::is_some),
+                            move || {
+                                super::readiness::panel(app, true, readiness, Some(fallback_rss))
+                            },
+                        ),
+                    ],
+                ),
+            ),
+            d::show_if(
+                move || section.get() == "server",
+                move || {
+                    d::el2(
+                        "stack",
+                        render_config_editor_card(app, cfg, form, cfg_saving, cfg_error),
+                        d::el2(
+                            "card row",
+                            d::el2(
+                                "stack g-4",
+                                d::strong_s("Web and API access"),
+                                d::div_s(
+                                    "field-hint",
+                                    "Manage the token used for browser sign-in and API clients.",
+                                ),
+                            ),
+                            d::btn("btn", "Open access key", move || {
+                                super::settings::open_vault(app, "web.auth_token")
+                            }),
+                        ),
+                    )
+                },
+            ),
+            d::show_if(
+                move || section.get() == "mcp",
+                move || render_mcp_card(app, cfg, mcp_tab, mcp_audit, audit_unavail),
+            ),
+            d::show_if(
+                move || section.get() == "diagnostics",
+                move || {
+                    d::el2(
+                        "stack",
+                        super::overview::event_viewer(app),
+                        render_routes_card(tel, route_filter),
+                    )
+                },
             ),
         ],
     )

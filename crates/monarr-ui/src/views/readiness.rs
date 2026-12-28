@@ -85,7 +85,7 @@ fn memory(report: &Value, history: &[u64], fallback_rss: Option<u64>) -> AnyView
     };
     let mut rows = vec![
         (
-            "Process RSS",
+            "Monarr process",
             m.get("rss_bytes")
                 .and_then(Value::as_u64)
                 .or(fallback_rss)
@@ -105,24 +105,29 @@ fn memory(report: &Value, history: &[u64], fallback_rss: Option<u64>) -> AnyView
         ("Host available", bytes(m, "host_available_bytes"), "kv-val"),
         ("Host total", bytes(m, "host_total_bytes"), "kv-val"),
     ];
-    rows.push((
-        "Recent process readings",
-        if history.is_empty() {
-            "Unavailable".into()
-        } else {
+    rows.retain(|(_, value, _)| value != "Unavailable");
+    if history.len() > 1 {
+        rows.push((
+            "Recent process readings",
             history
                 .iter()
                 .copied()
                 .map(resident)
                 .collect::<Vec<_>>()
-                .join(" → ")
-        },
-        "kv-val",
-    ));
-    el("stack",vec![
-        kv_grid(rows),
-        div_t("overview-detail", "The process, its cgroup and the host overlap. Do not add these figures. Process readings use Linux /proc/self/status. The cgroup working set excludes inactive file cache. Host use is total minus available from /proc/meminfo. Recheck for a trend while this page is open.".into())
-    ])
+                .join(" → "),
+            "kv-val",
+        ));
+    }
+    if rows.is_empty() {
+        return div_s("field-hint", "This host did not report memory usage.");
+    }
+    let mut body = vec![kv_grid(rows)];
+    if c.get("working_set_bytes").and_then(Value::as_u64).is_some()
+        || m.get("host_total_bytes").and_then(Value::as_u64).is_some()
+    {
+        body.push(div_s("field-hint","Process, container and host readings overlap. The container working set excludes inactive file cache."));
+    }
+    details_box("debug-raw", "", text("Memory readings"), body)
 }
 
 pub fn panel(
@@ -175,7 +180,7 @@ pub fn panel(
                     "Handoff status"
                 },
                 if system {
-                    "Current readings and process thresholds"
+                    "Recheck to compare recent readings."
                 } else {
                     "Current ownership and safeguards for future changes"
                 },
@@ -270,7 +275,7 @@ pub fn panel(
                     let detail = if use_fb_detail {
                         let b = fb_rss.unwrap_or(0);
                         format!(
-                            "{} resident via process API. Linux /proc/self/status and cgroup counters are unavailable on this host.",
+                            "Monarr is using {}. This host only reports process memory.",
                             resident(b)
                         )
                     } else {
@@ -316,7 +321,7 @@ pub fn panel(
                             super::overview::open_workspace(app, route.clone())
                         }));
                     }
-                    if tone != "ok" && tone != "info" {
+                    if !system && tone != "ok" && tone != "info" {
                         let id = key.to_owned();
                         let done = reviewed.with(|ids| ids.contains(&id));
                         actions.push(btn_boxed(
