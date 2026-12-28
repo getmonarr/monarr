@@ -61,8 +61,9 @@ pub(super) fn language_name(languages: RwSignal<Vec<Value>>, code: &str) -> Stri
             .iter()
             .find(|row| s_field(row, &["code"]) == code)
             .map(|row| s_field(row, &["name"]))
-            .unwrap_or(code)
-            .to_owned()
+            .filter(|name| !name.trim().is_empty() && !name.eq_ignore_ascii_case(code))
+            .map(str::to_owned)
+            .unwrap_or_else(|| dom::language_name(code))
     })
 }
 

@@ -4,7 +4,6 @@ use crate::api::{
 };
 use crate::components::dom as sk;
 use crate::components::dom::{self, IconKind};
-use crate::components::overlays::safe_http_url;
 use crate::components::verification;
 use crate::json_lite::{json, Value};
 use crate::state::{
@@ -20,9 +19,13 @@ mod catalog_entry;
 mod channels;
 mod episodes;
 mod help;
+mod incidents;
+pub(crate) use incidents::incident_status;
 mod interactive_search;
 mod removal;
 mod search_reasons;
+mod subtitle_track;
+pub(crate) use subtitle_track::allow_subtitle_download;
 mod title_info;
 mod transfer_removal;
 
@@ -73,7 +76,7 @@ pub fn global_modals() -> AnyView {
         interactive_search::modal(app),
         find_add_modal(app),
         help::dialog(app),
-        pr_merge_modal(app),
+        incidents::dialog(app),
         removal::dialog(app),
         transfer_removal::dialog(app),
     ]
@@ -125,24 +128,6 @@ fn h3_el(cls: &'static str, text: String) -> AnyView {
 
 fn div_role(cls: &'static str, role: &'static str, kids: Vec<AnyView>) -> AnyView {
     dom::el_role(cls, role, String::new(), false, kids)
-}
-
-fn ext_link_btn(href: String, label: &'static str) -> AnyView {
-    dom::ext_link("btn xs", href, label)
-}
-
-fn input_ph_str(ph: String, sig: RwSignal<String>) -> AnyView {
-    dom::input_ex(dom::InputCfg {
-        id: "",
-        cls: "",
-        min: "",
-        step: "",
-        ty: Box::new(|| "text"),
-        placeholder: Box::new(move || ph.clone()),
-        value: Box::new(move || sig.get()),
-        on_input: Box::new(move |v| sig.set(v)),
-        on_enter: None,
-    })
 }
 
 fn opt_i_field(v: &Value, keys: &[&str]) -> Option<i64> {
@@ -2484,6 +2469,9 @@ fn detail_drawer(app: AppState) -> AnyView {
                         active_tab.get() == "subtitles" && app.is_module_compiled("media-subtitles")
                     }),
                     Box::new(move || {
+                        if app.incognito.get() {
+                            return dom::div_s("banner info", "Turn off Private mode to review or change subtitles for this title.");
+                        }
                         if !app.is_module_running("media-subtitles") {
                             return dom::empty_state_actions(
                                 "Subtitles are off",
@@ -3141,19 +3129,23 @@ fn render_subtitles_drawer_tab(app: AppState, item_id: String, series: bool) -> 
                 }
                 let mut cards: Vec<AnyView> = files
                     .iter()
-                    .filter(|f|s_field(f,&["media_file_id"])==selected)
+                    .filter(|f| s_field(f, &["media_file_id"]) == selected)
                     .map(|f| {
                         let fpath = s_field(f, &["path"]).to_string();
                         let tracks = arr_field(f, &["tracks", "sidecar_tracks"]).to_vec();
-                        let embedded = if f.get("embedded_known").and_then(Value::as_bool) == Some(false) {
-                            "Built-in tracks not checked".to_owned()
-                        } else {
-                            format!("{} built in", arr_field(f, &["embedded_tracks"]).len())
-                        };
+                        let embedded =
+                            if f.get("embedded_known").and_then(Value::as_bool) == Some(false) {
+                                "Built-in tracks not checked".to_owned()
+                            } else {
+                                format!("{} built in", arr_field(f, &["embedded_tracks"]).len())
+                            };
                         let missing: String = arr_field(f, &["missing_slots"])
                             .iter()
                             .map(|ms| {
-                                let ml = captions::language_name(languages,s_field(ms,&["lang","language"]));
+                                let ml = captions::language_name(
+                                    languages,
+                                    s_field(ms, &["lang", "language"]),
+                                );
                                 if b_field(ms, &["is_upgrade"]) {
                                     format!("Upgrade {ml}")
                                 } else {
@@ -3162,129 +3154,57 @@ fn render_subtitles_drawer_tab(app: AppState, item_id: String, series: bool) -> 
                             })
                             .collect::<Vec<_>>()
                             .join(" · ");
-                        let separate = f.get("sidecars").and_then(Value::as_array).map_or(tracks.len(), Vec::len);
-                        let summary = crate::api::sbuf!(embedded, " · ", separate, " separate", if missing.is_empty() {
+                        let separate = f
+                            .get("sidecars")
+                            .and_then(Value::as_array)
+                            .map_or(tracks.len(), Vec::len);
+                        let summary = crate::api::sbuf!(
+                            embedded,
+                            " · ",
+                            separate,
+                            " separate",
+                            if missing.is_empty() {
                                 String::new()
                             } else {
                                 crate::api::fmt_pre(" · ", &(missing))
-                            });
+                            }
+                        );
                         let tracks_view = if tracks.is_empty() {
                             if separate > 0 {
-                                k::div_text("field-hint", "These subtitle files are managed outside Monarr.".to_string())
+                                k::div_text(
+                                    "field-hint",
+                                    "These subtitle files are managed outside Monarr.".to_string(),
+                                )
                             } else {
                                 sk::empty()
                             }
                         } else {
-                            let rows: Vec<Vec<AnyView>> = tracks
-                                .into_iter()
-                                .map(|t| {
-                                    let tid = s_field(&t, &["id"]).to_string();
-                                    let tpath = s_field(&t, &["path"]).to_string();
-                                    let lang = s_field(&t, &["language"]).to_string();
-                                    let prov = match s_field(&t,&["provider"]) {
-                                    "manual_upload"=>"Uploaded","youtube_creator"=>"YouTube creator",
-                                    "youtube_auto"=>"YouTube automatic","whisper"=>"Whisper",name=>name
-                                }.to_string();
-                                    let score = i_field(&t, &["score"]);
-                                    let synced = b_field(&t, &["synced"]);
-                                    let off_ms = i_field(&t, &["sync_offset_ms"]);
-                                    let sync_lbl = if synced {
-                                        if off_ms != 0 {
-                                            crate::api::fmt_wrap("Synced (", &(off_ms), "ms)")
-                                        } else {
-                                            "Synced".to_string()
-                                        }
-                                    } else {
-                                        "Unsynced".to_string()
-                                    };
-                                    let tid_sy = tid.clone();
-                                    let tid_bl = tid.clone();
-                                    let tid_dl = tid;
-                                    let sub_del = crate::api::sbuf!(
-                                        lang,
-                                        " · ",
-                                        if prov.is_empty() { "sidecar" } else { &prov }
-                                    );
-                                    let sub_bl = sub_del.clone();
-                                    let vp = fpath.clone();
-                                    let sp = tpath;
-                                    let sync_busy = dom::sig_bool(false);
-                                    let acts = k::div(
-                                        "flex",
-                                        vec![
-                                            k::btn_dis(
-                                                "btn xs",
-                                                "Sync",
-                                                Box::new(move || sync_busy.get()),
-                                                "",
-                                                Box::new(move || {
-                                                    if sync_busy.get_untracked() {
-                                                        return;
-                                                    }
-                                                    let body = json!({ "video_path": vp, "sidecar_path": sp });
-                                                    spawn_req_cb(
-                                                        app,
-                                                        "POST",
-                                                        crate::api::fmt_wrap("/api/v1/subtitles/tracks/", &(url_encode(&tid_sy)), "/sync"),
-                                                        Some(body),
-                                                        Some(sync_busy),
-                                                        "Subtitle sync failed",
-                                                        Box::new(move |v| {
-                                                            if b_field(&v, &["synced"]) {
-                                                                let off = i_field(&v, &["offset_ms", "sync_offset_ms"]);
-                                                                let msg = if off != 0 { crate::api::fmt_wrap("Subtitle synced (", &(off), " ms)") } else { "Subtitle synced".to_string() };
-                                                                app.toast("ok", msg);
-                                                            } else {
-                                                                let err = s_field(&v, &["error", "message"]);
-                                                                app.toast("danger", if err.is_empty() { "Subtitle sync failed" } else { err });
-                                                            }
-                                                            let _ = local_tick.try_update(|n| *n += 1);
-                                                        }),
-                                                    );
-                                                }),
-                                            ),
-                                            k::btn("btn xs warning", "Blacklist", Box::new(move || {
-                                                app.danger_confirm.set(Some(DangerConfirmReq {
-                                                    title: "Blacklist Subtitle Track?".to_string(),
-                                                    subtitle: sub_bl.clone(),
-                                                    blast_summary: "Prevents Monarr from automatically re-downloading this subtitle track in future searches.".to_string(),
-                                                    confirm_label: "Blacklist Track".to_string(),
-                                                    ack_label: Some("I want to blacklist this subtitle track.".to_string()),
-                                                    endpoint: crate::api::fmt_wrap("/api/v1/subtitles/tracks/", &(url_encode(&tid_bl)), "/blacklist"),
-                                                    method: "POST".to_string(),
-                                                    payload: json!({ "reason": "blacklisted via UI" }),
-                                                    on_done_msg: "Subtitle blacklisted".to_string(),
-                                                }));
-                                            })),
-                                            k::btn("btn xs danger", "Delete", Box::new(move || {
-                                                app.confirm_delete(
-                                                    "Delete Subtitle Track?",
-                                                    sub_del.clone(),
-                                                    "Permanently deletes this subtitle track and its managed sidecar file from disk.".to_string(),
-                                                    "Delete Track",
-                                                    crate::api::fmt_pre("/api/v1/subtitles/tracks/", &(url_encode(&tid_dl))),
-                                                    "Subtitle track deleted",
-                                                );
-                                            })),
-                                        ],
-                                    );
-                                    vec![
-                                        k::span("badge", lang),
-                                        k::span("", if prov.is_empty() { "sidecar".to_string() } else { prov }),
-                                        k::span("mono", if score > 0 { crate::api::fmt_suf(&(score), "%") } else { "—".to_string() }),
-                                        k::span(if synced { "badge ok" } else { "badge info" }, sync_lbl),
-                                        acts,
-                                    ]
-                                })
-                                .collect();
-                            k::table(&["Lang", "Provider", "Score", "Sync", "Actions"], rows, "")
+                            k::div(
+                                "stack g-8",
+                                tracks
+                                    .iter()
+                                    .map(|track| {
+                                        subtitle_track::row(app, f, track, languages, local_tick)
+                                    })
+                                    .collect(),
+                            )
                         };
-                        let name=fpath.rsplit('/').next().unwrap_or(&fpath).to_owned();
-                        k::div("card sub-file", vec![
-                            k::div_text("card-title sensitive-text",name),verification::file_badge(f),
-                            k::div_text("field-hint",summary), k::language_badges(f), tracks_view,
-                            captions::job_status(app,&f["caption_job"],local_tick)
-                        ])
+                        let name = fpath
+                            .rsplit(['/', '\\'])
+                            .next()
+                            .unwrap_or(&fpath)
+                            .to_owned();
+                        k::div(
+                            "card sub-file",
+                            vec![
+                                k::div_text("card-title sensitive-text", name),
+                                verification::file_badge(f),
+                                k::div_text("field-hint", summary),
+                                k::language_badges(f),
+                                tracks_view,
+                                captions::job_status(app, &f["caption_job"], local_tick),
+                            ],
+                        )
                     })
                     .collect();
                 cards.push(captions::actions(
@@ -3364,7 +3284,8 @@ fn render_subtitles_drawer_tab(app: AppState, item_id: String, series: bool) -> 
                                     app.toast("ok", "Subtitle uploaded");
                                     let _ = local_tick.try_update(|n| *n += 1);
                                 }
-                                Err(e) => app.toast("danger", e.to_string()),
+                                Err(e) if e.status == 409 => app.toast("warn", "This subtitle file already exists. The existing file was kept. Review the files for this video."),
+                                Err(e) => app.toast("danger", e.message),
                             }
                         });
                     }),
@@ -3374,6 +3295,7 @@ fn render_subtitles_drawer_tab(app: AppState, item_id: String, series: bool) -> 
                     "card",
                     vec![
                         k::div_text("card-title", "Upload subtitles for this video".to_string()),
+                        k::div_text("field-hint", "Existing files are kept. Choose Forced for translated dialogue only, or Hearing impaired for captions with sound cues.".to_string()),
                         k::div(
                             "flex wrap",
                             vec![
@@ -4510,260 +4432,6 @@ pub(crate) fn is_reviewable_pr(status: &str, has_pr: bool) -> bool {
             status,
             "pr_open" | "verifying" | "verified_pass" | "verified_fail" | "remediated"
         )
-}
-
-fn pr_merge_modal(app: AppState) -> AnyView {
-    let busy = dom::sig_bool(false);
-    let ack = dom::sig_bool(false);
-    let phrase = dom::sig_str("");
-
-    k::effect(Box::new(move || {
-        if app.pr_merge_target.get().is_some() {
-            ack.set(false);
-            phrase.set(String::new());
-            busy.set(false);
-        }
-    }));
-
-    k::dyn_v(Box::new(move || {
-        let Some(inc) = app.pr_merge_target.get() else {
-            return sk::empty();
-        };
-        let id = s_field(&inc, &["id"]).to_string();
-        let title = s_field(&inc, &["title", "summary", "error"]).to_string();
-        let status = s_field(&inc, &["status"]).to_string();
-        let branch = {
-            let b = incident_str(&inc, "pr_branch");
-            if b.is_empty() {
-                incident_str(&inc, "branch").to_string()
-            } else {
-                b.to_string()
-            }
-        };
-        let (pr_url, pr_number, has_pr) = incident_has_pr(&inc);
-        let safe_pr_url = safe_http_url(&pr_url);
-        let head_sha = incident_str(&inc, "head_sha").to_string();
-        let blast_radius = incident_str(&inc, "blast_radius").to_string();
-        let ver = inc.get("verification");
-        let ver_status = ver
-            .map(|v| s_field(v, &["status"]))
-            .unwrap_or("")
-            .to_string();
-        let ver_summary = ver
-            .map(|v| s_field(v, &["summary"]))
-            .unwrap_or("")
-            .to_string();
-        let root_cause = inc
-            .get("verdict")
-            .map(|v| s_field(v, &["root_cause"]))
-            .unwrap_or("")
-            .to_string();
-
-        let reviewable = is_reviewable_pr(&status, has_pr);
-        let modal_title = if reviewable {
-            "Review & Merge Remediation PR"
-        } else {
-            "Incident Diagnosis & Details"
-        };
-        let status_badge_cls = match status.as_str() {
-            "verified_pass" | "pr_merged" | "deployed" | "resolved" => "badge ok",
-            "pr_open" | "verifying" | "queued" | "researching" | "remediating" => "badge info",
-            "failed" | "verified_fail" => "badge danger",
-            _ => "badge warn",
-        };
-        let status_lbl = if status == "pr_merged" {
-            "Merged · awaiting deploy".to_string()
-        } else {
-            crate::api::fmt_pre("Status: ", &(status))
-        };
-        let blast_cls = match blast_radius.as_str() {
-            "high" => "badge danger",
-            "medium" => "badge warn",
-            _ => "badge info",
-        };
-
-        let can_retry = matches!(
-            status.as_str(),
-            "diagnosed" | "failed" | "verified_fail" | "needs_repo_auth"
-        );
-        let can_merge = has_pr && status == "verified_pass" && !head_sha.is_empty();
-        let high_blast = can_merge && blast_radius == "high" && pr_number > 0;
-        let expected_phrase = crate::api::fmt_pre("merge #", &(pr_number));
-        let expected_for_btn = expected_phrase.clone();
-        let wait_hint = if status == "pr_merged" {
-            Some("PR merged; awaiting NAS build & deploy.")
-        } else if has_pr && !can_merge {
-            Some("Awaiting Mac PR verifier pass attestation before merge.")
-        } else {
-            None
-        };
-
-        let id_retry = id.clone();
-        let id_merge = id;
-        let sha_merge = head_sha;
-
-        let mut head_left = vec![h3_el("", modal_title.to_string())];
-        if !branch.is_empty() {
-            head_left.push(k::div_text("card-sub sensitive-text", branch));
-        }
-
-        let mut summary_badges = vec![k::span(status_badge_cls, status_lbl)];
-        if !blast_radius.is_empty() {
-            summary_badges.push(k::span(
-                blast_cls,
-                crate::api::fmt_pre("Blast: ", &(blast_radius)),
-            ));
-        }
-        if !ver_status.is_empty() {
-            summary_badges.push(k::span(
-                "badge mono",
-                crate::api::fmt_pre("Verifier: ", &(ver_status)),
-            ));
-        }
-        if let Some(url) = safe_pr_url {
-            summary_badges.push(ext_link_btn(url, "Open PR"));
-        }
-
-        let mut summary_kids = Vec::new();
-        if !title.is_empty() {
-            summary_kids.push(dom::strong_cls("sensitive-text", title));
-        }
-        summary_kids.push(k::div("flex wrap", summary_badges));
-        if !root_cause.is_empty() {
-            summary_kids.push(k::div_text(
-                "field-hint sensitive-text",
-                crate::api::fmt_pre("Root cause: ", &(root_cause)),
-            ));
-        }
-        if !ver_summary.is_empty() {
-            summary_kids.push(k::div_text(
-                "field-hint sensitive-text",
-                crate::api::fmt_pre("Verification: ", &(ver_summary)),
-            ));
-        }
-
-        let mut body = vec![
-            k::div("subbox stack", summary_kids),
-            sk::structured(inc, "", true),
-        ];
-        if let Some(hint) = wait_hint {
-            body.push(k::div("banner info", vec![k::span("", hint.to_string())]));
-        }
-        if can_merge {
-            let mut merge_kids = vec![k::check(
-                "Confirm verification & blast-radius review before merging",
-                ack,
-            )];
-            if high_blast {
-                merge_kids.push(k::div(
-                    "field",
-                    vec![
-                        k::span(
-                            "field-label",
-                            crate::api::fmt_wrap(
-                                "High blast-radius guard — type \"",
-                                &(expected_phrase),
-                                "\" to confirm",
-                            ),
-                        ),
-                        input_ph_str(expected_phrase, phrase),
-                    ],
-                ));
-            }
-            body.push(k::div("stack", merge_kids));
-        }
-
-        let foot = (can_retry || can_merge).then(|| {
-            let mut btns = Vec::new();
-            if can_retry {
-                btns.push(k::btn_dis(
-                    "btn",
-                    "Retry Auto-Repair",
-                    Box::new(move || busy.get()),
-                    "",
-                    Box::new(move || {
-                        spawn_req_cb(
-                            app,
-                            "POST",
-                            "/api/v1/assistant/incidents/retry".to_string(),
-                            Some(json!({ "id": id_retry })),
-                            Some(busy),
-                            "Auto-repair failed",
-                            Box::new(move |_| {
-                                let _ = app.pr_merge_target.try_set(None);
-                                app.toast("ok", "Auto-repair queued");
-                                app.trigger_refresh();
-                            }),
-                        );
-                    }),
-                ));
-            }
-            if can_merge {
-                btns.push(k::btn_dis(
-                    "btn primary",
-                    "Approve & Merge",
-                    Box::new(move || {
-                        !ack.get()
-                            || busy.get()
-                            || (high_blast && phrase.get().trim() != expected_for_btn)
-                    }),
-                    "",
-                    Box::new(move || {
-                        let phrase_val = phrase.get_untracked().trim().to_string();
-                        let mut body = json!({ "head_sha": sha_merge });
-                        if !phrase_val.is_empty() {
-                            body["confirm_phrase"] = json!(phrase_val);
-                        }
-                        spawn_req_cb(
-                            app,
-                            "POST",
-                            crate::api::fmt_wrap(
-                                "/api/v1/assistant/incidents/",
-                                &(url_encode(&id_merge)),
-                                "/merge",
-                            ),
-                            Some(body),
-                            Some(busy),
-                            "PR merge failed",
-                            Box::new(move |_| {
-                                let _ = app.pr_merge_target.try_set(None);
-                                app.toast("ok", "PR merged");
-                                app.trigger_refresh();
-                            }),
-                        );
-                    }),
-                ));
-            }
-            btns
-        });
-
-        modal_shell(
-            "backdrop confirm-layer",
-            "modal-card narrow",
-            "",
-            Box::new(move || {
-                if !busy.get_untracked() {
-                    app.pr_merge_target.set(None);
-                }
-            }),
-            vec![
-                k::div("", head_left),
-                k::btn_dis(
-                    "btn sm",
-                    "Close",
-                    Box::new(move || busy.get()),
-                    "",
-                    Box::new(move || {
-                        if !busy.get_untracked() {
-                            app.pr_merge_target.set(None);
-                        }
-                    }),
-                ),
-            ],
-            body,
-            foot,
-        )
-    }))
 }
 
 fn mentions_seeding_policy(text: &str) -> bool {

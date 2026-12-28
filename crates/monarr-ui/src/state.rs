@@ -584,6 +584,12 @@ pub struct ISearchTarget {
 }
 
 #[derive(Clone, Debug)]
+pub struct IncidentReview {
+    pub report: Value,
+    pub allow_ui_merge: bool,
+}
+
+#[derive(Clone, Debug)]
 pub struct DangerConfirmReq {
     pub title: String,
     pub subtitle: String,
@@ -787,7 +793,7 @@ pub struct AppState {
     pub last_transfer_delta: RwSignal<Value>,
     pub escape_tick: RwSignal<u64>,
     pub help_ctx: RwSignal<Option<Route>>,
-    pub pr_merge_target: RwSignal<Option<Value>>,
+    pub pr_merge_target: RwSignal<Option<IncidentReview>>,
     pub globe_hash_filter: RwSignal<Option<String>>,
     pub globe_backend_filter: RwSignal<Option<String>>,
     pub dl_rate_bps: RwSignal<u64>,
@@ -968,6 +974,8 @@ impl AppState {
     }
 
     pub fn end_session_notifications(&self) {
+        self.pr_merge_target.set(None);
+        self.danger_confirm.set(None);
         self.setup_target.set(None);
         self.profile_target.set(None);
         self.request_filter.set(String::new());
@@ -1073,6 +1081,10 @@ impl AppState {
     }
 
     pub fn set_incognito(&self, on: bool) {
+        if on {
+            self.pr_merge_target.set(None);
+            self.danger_confirm.set(None);
+        }
         self.toasts.set(Vec::new());
         self.incognito.set(on);
         set_root_dataset("incognito", if on { "true" } else { "false" });

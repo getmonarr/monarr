@@ -967,9 +967,9 @@ fn render_config_editor_card(
                         d::div_s(
                             if repair { "banner warn" } else { "field-hint" },
                             if repair {
-                                "The assistant can apply fixes when it receives an issue report."
+                                "The bundled assistant can save a proposed fix on a local branch for review. Deployment is separate."
                             } else {
-                                "The assistant can investigate an issue without applying fixes."
+                                "The assistant can investigate reports. Automatic repairs are off."
                             },
                         ),
                         d::div_s(

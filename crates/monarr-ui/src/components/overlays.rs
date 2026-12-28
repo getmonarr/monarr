@@ -185,6 +185,42 @@ fn run_result(
         }
         return ("ok", all_done);
     }
+    if let Some(path) = endpoint.strip_prefix("/api/v1/subtitles/") {
+        let confirmed = if let Some(id) = path.strip_prefix("blacklist/") {
+            b_field(reply, &["unblocked"]) && url_encode(s_field(reply, &["block_id"])) == id
+        } else if path.starts_with("tracks/") && path.ends_with("/blacklist") {
+            let reviewed = &payload["expected"];
+            ["provider", "provider_sub_id", "media_file_id"]
+                .into_iter()
+                .all(|key| {
+                    reviewed[key]
+                        .as_str()
+                        .is_some_and(|s| !s.is_empty() && reply[key].as_str() == Some(s))
+                })
+        } else if let Some(id) = path.strip_prefix("tracks/") {
+            if b_field(reply, &["deleted"]) && url_encode(s_field(reply, &["track_id"])) == id {
+                if !b_field(reply, &["file_removed"]) {
+                    return (
+                        "warn",
+                        "Track removed. Monarr did not confirm deleting the file.".into(),
+                    );
+                }
+                true
+            } else {
+                false
+            }
+        } else {
+            return ("ok", all_done);
+        };
+        return if confirmed {
+            ("ok", all_done)
+        } else {
+            (
+                "warn",
+                "Couldn’t confirm the subtitle change. Check the refreshed list.".into(),
+            )
+        };
+    }
     let (done, asked, verb) = match endpoint {
         "/api/v1/guardian/prune" => (len(reply, "pruned"), len(payload, "info_hashes"), "removed"),
         "/api/v1/guardian/orphans/stage" => (len(reply, "staged"), len(payload, "ids"), "moved"),
@@ -363,6 +399,7 @@ pub fn danger_confirm_modal() -> AnyView {
     dom::dyn_v(move || {
         let req_seq = preview_seq.next();
         let Some(req) = app.danger_confirm.get() else {
+            busy.set(false);
             return dom::empty();
         };
         ack.set(false);
@@ -456,6 +493,14 @@ pub fn danger_confirm_modal() -> AnyView {
                 req.endpoint.clone(),
                 body,
                 Box::new(move |res| {
+                    // A change of session or privacy mode can retire this confirmation
+                    // before its response arrives. Never close a newer dialog.
+                    if !preview_seq.is_current(req_seq) {
+                        if res.is_ok() && app.current_session() {
+                            app.trigger_refresh();
+                        }
+                        return;
+                    }
                     busy.set(false);
                     match res {
                         Ok(v) => {
@@ -767,6 +812,52 @@ mod danger_preview_tests {
                 parse_danger_preview_ex(&payload, &preview, "", false, true, true);
             assert!(blocked);
         }
+    }
+
+    #[test]
+    fn subtitle_actions_need_matching_receipts() {
+        let action = |path: &str, body: &Value, response: &Value| {
+            run_result(path, body, response, "Saved".into()).0
+        };
+        let empty = Value::Null;
+        let item = json!({"media_file_id":"video","provider":"subdl","provider_sub_id":"123"});
+        let body = json!({"expected":item.clone()});
+        let block = "/api/v1/subtitles/tracks/track/blacklist";
+        assert_eq!(action(block, &body, &item), "ok");
+        assert_eq!(action(block, &body, &empty), "warn");
+        assert_eq!(
+            action(
+                "/api/v1/subtitles/blacklist/block",
+                &empty,
+                &json!({"unblocked":true,"block_id":"other"})
+            ),
+            "warn"
+        );
+        assert_eq!(
+            action(
+                "/api/v1/subtitles/blacklist/block",
+                &empty,
+                &json!({"unblocked":true,"block_id":"block"})
+            ),
+            "ok"
+        );
+        let delete = "/api/v1/subtitles/tracks/track";
+        assert_eq!(
+            action(
+                delete,
+                &empty,
+                &json!({"deleted":true,"file_removed":false,"track_id":"track"})
+            ),
+            "warn"
+        );
+        assert_eq!(
+            action(
+                delete,
+                &empty,
+                &json!({"deleted":true,"file_removed":true,"track_id":"track"})
+            ),
+            "ok"
+        );
     }
 
     #[test]

@@ -12,9 +12,12 @@ use crate::api::{
 use crate::components::dom::*;
 use crate::components::icons::IconKind;
 use crate::components::modals::ui_kit::effect;
-use crate::components::modals::{incident_has_pr, is_reviewable_pr};
-use crate::json_lite::{json, Value};
+use crate::components::modals::{incident_has_pr, incident_status, is_reviewable_pr};
+#[cfg(test)]
+use crate::json_lite::json;
+use crate::json_lite::Value;
 use crate::shell::services::{Indexers, Reports};
+use crate::state::IncidentReview;
 use crate::state::{AppState, LibraryTab, OpsTab, PipelineTab, Route, SettingsTab, TransferFocus};
 use layout::Widget;
 use leptos::prelude::*;
@@ -98,10 +101,12 @@ fn disclosure(label: &'static str, body: AnyView) -> AnyView {
 }
 
 fn open_incident(inc: &Value) -> bool {
-    !matches!(
-        s_field(inc, &["status"]),
-        "deployed" | "resolved" | "dismissed_benign" | "pr_closed"
-    )
+    inc.is_object()
+        && !b_field(inc, &["dismissed"])
+        && !matches!(
+            s_field(inc, &["status"]),
+            "deployed" | "resolved" | "dismissed_benign" | "pr_closed"
+        )
 }
 
 #[inline(never)]
@@ -149,9 +154,8 @@ pub fn overview_view() -> AnyView {
     let tx_seq = RwSignal::new(0u64);
     let tx_banner_dismissed =
         RwSignal::new(get_stored("monarr_tx_banner_dismissed").as_deref() == Some("true"));
-    let incidents = RwSignal::new(None::<Result<Vec<Value>, String>>);
+    let incidents = RwSignal::new(None::<Result<Vec<IncidentReview>, String>>);
     let inc_seq = RwSignal::new(0u64);
-    let dismissing = RwSignal::new(std::collections::BTreeSet::<String>::new());
     let dashboard = widgets::Dashboard::new();
     let admin = expect_context::<crate::AdminViews>();
     let queue = expect_context::<crate::shell::nav::Queue>();
@@ -194,10 +198,14 @@ pub fn overview_view() -> AnyView {
                     return;
                 }
                 let _ = incidents.try_set(Some(res.map(|v| {
+                    let allow_ui_merge = v["allow_ui_merge"].as_bool() == Some(true);
                     arr_field(&v, &["incidents", "items"])
                         .iter()
                         .filter(|i| open_incident(i))
-                        .cloned()
+                        .map(|report| IncidentReview {
+                            report: report.clone(),
+                            allow_ui_merge,
+                        })
                         .collect()
                 })));
             }),
@@ -472,7 +480,7 @@ pub fn overview_view() -> AnyView {
                 vec![
                     div_t(
                         "f-1",
-                        if err.is_empty() {
+                        if app.incognito.get() || err.is_empty() {
                             "Incident reports unavailable.".to_string()
                         } else {
                             format!("Incident reports unavailable: {err}")
@@ -561,13 +569,19 @@ pub fn overview_view() -> AnyView {
         if list.is_empty() {
             return empty();
         }
-        let rows: Vec<AnyView> = list
+        if app.incognito.get() {
+            return div_s(
+                "banner info",
+                "Turn off Private mode to review assistant reports.",
+            );
+        }
+        let mut rows: Vec<AnyView> = list
             .into_iter()
-            .map(|inc| {
-                let id = s_field(&inc, &["id"]).to_string();
-                let title = s_field(&inc, &["title", "summary", "error"]).to_string();
-                let status = s_field(&inc, &["status"]).to_string();
-                let (_, _, has_pr) = incident_has_pr(&inc);
+            .map(|review| {
+                let inc = &review.report;
+                let title = s_field(inc, &["title", "summary", "error"]).to_string();
+                let status = s_field(inc, &["status"]).to_string();
+                let (_, _, has_pr) = incident_has_pr(inc);
                 let banner_cls = match status.as_str() {
                     "pr_merged" | "queued" | "researching" | "remediating" | "verifying" => {
                         "banner info"
@@ -578,7 +592,7 @@ pub fn overview_view() -> AnyView {
                     .get("verdict")
                     .map(|v| s_field(v, &["root_cause"]))
                     .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| s_field(&inc, &["summary", "error"]));
+                    .unwrap_or_else(|| s_field(inc, &["summary", "error"]));
                 let detail = if detail_raw.is_empty() || detail_raw == title {
                     String::new()
                 } else if detail_raw.chars().count() > 160 {
@@ -588,10 +602,11 @@ pub fn overview_view() -> AnyView {
                 } else {
                     detail_raw.to_string()
                 };
-                let status_txt = if status == "pr_merged" {
-                    "Merged · awaiting deploy".to_string()
+                let status_txt = incident_status(inc).to_string();
+                let title = if title.trim().is_empty() {
+                    "Assistant report".into()
                 } else {
-                    crate::api::fmt_pre("Status: ", &(status))
+                    title
                 };
                 let mut info_kids = vec![strong_t(title)];
                 if !detail.is_empty() {
@@ -601,62 +616,28 @@ pub fn overview_view() -> AnyView {
                 let (btn_cls, btn_lbl) = if is_reviewable_pr(&status, has_pr) {
                     ("btn sm primary", "Review pull request")
                 } else {
-                    ("btn xs", "Inspect")
+                    ("btn sm", "View incident")
                 };
-                let inc_c = inc.clone();
-                let id_btn = id.clone();
-                let id_act = id.clone();
-                el(
+                el2(
                     banner_cls,
-                    vec![
-                        el("mw-0 f-1 sensitive-text", info_kids),
-                        el(
-                            "flex",
-                            vec![
-                                btn(btn_cls, btn_lbl, move || {
-                                    app.pr_merge_target.set(Some(inc_c.clone()))
-                                }),
-                                btn_busy_lbl(
-                                    "btn xs",
-                                    "Dismiss",
-                                    "Dismissing…",
-                                    Box::new(move || dismissing.with(|s| s.contains(&id_btn))),
-                                    Box::new(move || {
-                                        if dismissing.with_untracked(|s| s.contains(&id_act)) {
-                                            return;
-                                        }
-                                        let key = id_act.clone();
-                                        dismissing.update(|s| {
-                                            s.insert(key.clone());
-                                        });
-                                        spawn_req_res(
-                                            "POST",
-                                            "/api/v1/assistant/incidents/dismiss".to_string(),
-                                            Some(json!({ "id": key.clone() })),
-                                            Box::new(move |res| {
-                                                let _ = dismissing.try_update(|s| {
-                                                    s.remove(&key);
-                                                });
-                                                match res {
-                                                    Ok(_) => {
-                                                        app.toast("ok", "Incident dismissed");
-                                                        app.trigger_refresh();
-                                                    }
-                                                    Err(e) => app.toast(
-                                                        "danger",
-                                                        format!("Dismiss failed: {e}"),
-                                                    ),
-                                                }
-                                            }),
-                                        );
-                                    }),
-                                ),
-                            ],
-                        ),
-                    ],
+                    el("mw-0 f-1 brk-word sensitive-text", info_kids),
+                    btn(btn_cls, btn_lbl, move || {
+                        if !app.incognito.get_untracked() {
+                            app.pr_merge_target.set(Some(review.clone()));
+                        }
+                    }),
                 )
             })
             .collect();
+        if rows.len() > 3 {
+            let more = rows.split_off(3);
+            rows.push(details_box(
+                "work-disclosure",
+                "",
+                text_s(format!("{} more assistant reports", more.len())),
+                vec![el("stack", more)],
+            ));
+        }
         el("stack", rows)
     });
 

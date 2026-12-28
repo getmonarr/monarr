@@ -439,15 +439,6 @@ fn state_filter_options() -> Vec<(String, String)> {
 // ── Shared helpers (non-generic to avoid monomorphization/inlining bloat) ──
 
 #[inline(never)]
-fn or_dash(s: &str) -> String {
-    if s.is_empty() {
-        "—".to_string()
-    } else {
-        s.to_string()
-    }
-}
-
-#[inline(never)]
 fn str_or_dash(s: String) -> String {
     if s.is_empty() {
         "—".to_string()
@@ -5983,6 +5974,7 @@ fn wanted_workspace(app: AppState) -> AnyView {
     let rows = hk::sig_vals();
     let wanted_loading = hk::sig_bool(true);
     let wanted_err = hk::sig_str("");
+    let subtitle_mode = hk::sig_str("wanted");
     let scan_report = RwSignal::new(Option::<(bool, Value)>::None);
     let scan_busy = hk::sig_bool(false);
 
@@ -6081,7 +6073,9 @@ fn wanted_workspace(app: AppState) -> AnyView {
             "Subtitle scan failed",
             Box::new(move |v| {
                 let _ = scan_report.try_set(Some((dry_run, v)));
-                if sub.try_get_untracked().as_deref() != Some("subtitles") {
+                if sub.try_get_untracked().as_deref() != Some("subtitles")
+                    || subtitle_mode.try_get_untracked().as_deref() != Some("wanted")
+                {
                     app.toast(
                         "ok",
                         if dry_run {
@@ -6115,7 +6109,11 @@ fn wanted_workspace(app: AppState) -> AnyView {
 
     let toolbar = k::div("toolbar", vec![k::div("segmented", seg_btns)]);
     let report_banner = k::show_if(
-        Box::new(move || sub.get() == "subtitles" && app.is_module_running("media-subtitles")),
+        Box::new(move || {
+            sub.get() == "subtitles"
+                && subtitle_mode.get() == "wanted"
+                && app.is_module_running("media-subtitles")
+        }),
         Box::new(move || {
             let preview = hk::btn_busy_dis(
                 "btn sm",
@@ -6149,15 +6147,17 @@ fn wanted_workspace(app: AppState) -> AnyView {
         }),
     );
 
+    // A module list refresh must not reset the selected subtitle view.
+    let subtitles_running = Memo::new(move |_| app.is_module_running("media-subtitles"));
     let main_body = k::dyn_v(Box::new(move || {
         let cur_sub = sub.get();
         if cur_sub == "subtitles" {
-            if !app.is_module_running("media-subtitles") {
+            if !subtitles_running.get() {
                 return d::empty_state_actions("Subtitles are off",
                     "Enable Subtitles in Setup to find missing tracks, search providers and review previous downloads.",
                     vec![d::btn("btn primary", "Open subtitle setup", move || app.open_modules("media-subtitles"))]);
             }
-            return render_subtitles_wanted_panel(app);
+            return render_subtitles_wanted_panel(app, subtitles_running, subtitle_mode);
         }
         let all_list = rows.get();
         let is_missing = cur_sub == "missing";
@@ -6592,8 +6592,11 @@ fn wanted_workspace(app: AppState) -> AnyView {
     )
 }
 
-fn render_subtitles_wanted_panel(app: AppState) -> AnyView {
-    let mode = hk::sig_str("wanted");
+fn render_subtitles_wanted_panel(
+    app: AppState,
+    running: Memo<bool>,
+    mode: RwSignal<String>,
+) -> AnyView {
     let rows = hk::sig_vals();
     let sub_seq = crate::components::dom::sig_u64(0);
     let sub_loading = hk::sig_bool(false);
@@ -6601,6 +6604,8 @@ fn render_subtitles_wanted_panel(app: AppState) -> AnyView {
     let providers = hk::sig_vals();
     let provider_status = hk::sig_str("loading");
     let sub_filter = hk::sig_str("");
+    let block_filter = d::sig_str("");
+    let block_limit = d::sig_usize(BLOCK_PAGE_SIZE);
     let search_target = RwSignal::new(Option::<(String, String, Value)>::None);
     let local_tick = crate::components::dom::sig_u64(0);
 
@@ -6610,7 +6615,7 @@ fn render_subtitles_wanted_panel(app: AppState) -> AnyView {
         let m = mode.get();
         let my_seq = sub_seq.get_untracked().wrapping_add(1);
         sub_seq.set(my_seq);
-        if !app.is_module_running("media-subtitles") {
+        if !running.get() {
             rows.set(Vec::new());
             sub_loading.set(false);
             sub_err.set(String::new());
@@ -6624,6 +6629,7 @@ fn render_subtitles_wanted_panel(app: AppState) -> AnyView {
             "blacklist" => "/api/v1/subtitles/blacklist",
             _ => "/api/v1/subtitles/wanted",
         };
+        let wanted = m == "wanted";
         let m_chk = m.clone();
         spawn_req_res(
             "GET",
@@ -6647,9 +6653,11 @@ fn render_subtitles_wanted_panel(app: AppState) -> AnyView {
                     }
                     Err(e) => {
                         let _ = sub_err.try_set(crate::api::sbuf!(
-                            "Failed to load subtitles ",
-                            m,
-                            ": ",
+                            match m.as_str() {
+                                "blacklist" => "Could not load blocked subtitles. ",
+                                "history" => "Could not load subtitle history. ",
+                                _ => "Could not load wanted subtitles. ",
+                            },
                             e
                         ));
                     }
@@ -6657,6 +6665,9 @@ fn render_subtitles_wanted_panel(app: AppState) -> AnyView {
                 let _ = sub_loading.try_set(false);
             }),
         );
+        if !wanted {
+            return;
+        }
         spawn_req_res(
             "GET",
             "/api/v1/subtitles/providers".to_string(),
@@ -6676,7 +6687,7 @@ fn render_subtitles_wanted_panel(app: AppState) -> AnyView {
     }));
 
     let provider_strip = k::dyn_v(Box::new(move || {
-        if !app.is_module_running("media-subtitles") {
+        if mode.get() != "wanted" || !running.get() {
             return sk::empty();
         }
         match provider_status.get().as_str() {
@@ -6763,6 +6774,19 @@ fn render_subtitles_wanted_panel(app: AppState) -> AnyView {
                 None,
             ));
         }
+        if cur == "blacklist"
+            && !app.incognito.get()
+            && (rows.with(|list| list.len() > 8) || !block_filter.with(String::is_empty))
+        {
+            btns.push(d::input_aria(
+                "search",
+                "input-sm w-full",
+                "Title, release, language or provider",
+                "Filter blocked subtitles",
+                block_filter,
+                None,
+            ));
+        }
         k::div("chip-bar", btns)
     }));
 
@@ -6772,6 +6796,9 @@ fn render_subtitles_wanted_panel(app: AppState) -> AnyView {
             provider_strip,
             chips,
             k::dyn_v(Box::new(move || {
+                if mode.get() != "wanted" || app.incognito.get() {
+                    return sk::empty();
+                }
                 let Some((stitle, sitem_id, sr)) = search_target.get() else {
                     return sk::empty();
                 };
@@ -6792,10 +6819,16 @@ fn render_subtitles_wanted_panel(app: AppState) -> AnyView {
                 )
             })),
             k::dyn_v(Box::new(move || {
-                if !app.is_module_running("media-subtitles") {
+                if !running.get() {
                     return sk::empty();
                 }
                 let m = mode.get();
+                if m != "wanted" && app.incognito.get() {
+                    return d::div_s(
+                        "banner info",
+                        "Turn off Private mode to review these subtitles.",
+                    );
+                }
                 let list = rows.get();
                 let s_err = sub_err.get();
                 if !s_err.is_empty() && list.is_empty() {
@@ -6819,68 +6852,8 @@ fn render_subtitles_wanted_panel(app: AppState) -> AnyView {
                     return sk::empty_state(empty, "");
                 }
                 match m.as_str() {
-                    "history" => {
-                        let trows: Vec<Vec<AnyView>> = list
-                            .into_iter()
-                            .map(|h| {
-                                let act = s_field(&h, &["action"]).to_string();
-                                let cls = if act == "blacklisted" || act == "deleted" {
-                                    "badge warn"
-                                } else {
-                                    "badge ok"
-                                };
-                                let prov = s_field(&h, &["provider"]);
-                                let score = i_field(&h, &["score"]);
-                                let sync = s_field(&h, &["sync_engine"]);
-                                vec![
-                                    k::span(cls, act),
-                                    k::span("badge", s_field(&h, &["language"]).to_string()),
-                                    k::span("", or_dash(prov)),
-                                    k::span(
-                                        "mono",
-                                        if score > 0 {
-                                            crate::api::fmt_suf(&(score), "%")
-                                        } else {
-                                            "—".to_string()
-                                        },
-                                    ),
-                                    k::span("mono", or_dash(sync)),
-                                    k::span("mono", short_iso_time(s_field(&h, &["created_at"]))),
-                                ]
-                            })
-                            .collect();
-                        k::table(
-                            &["Action", "Lang", "Provider", "Score", "Sync", "Time"],
-                            trows,
-                            "",
-                        )
-                    }
-                    "blacklist" => {
-                        let trows: Vec<Vec<AnyView>> = list
-                            .into_iter()
-                            .map(|b| {
-                                vec![
-                                    k::span("", s_field(&b, &["provider"]).to_string()),
-                                    k::span("badge", s_field(&b, &["language"]).to_string()),
-                                    k::span(
-                                        "mono trunc sensitive-text",
-                                        s_field(&b, &["release_name", "provider_sub_id"])
-                                            .to_string(),
-                                    ),
-                                    k::span(
-                                        "field-hint sensitive-text",
-                                        s_field(&b, &["reason"]).to_string(),
-                                    ),
-                                    k::span("mono", short_iso_time(s_field(&b, &["created_at"]))),
-                                ]
-                            })
-                            .collect();
-                        k::table(
-                            &["Provider", "Lang", "Release / Sub ID", "Reason", "Time"],
-                            trows,
-                            "",
-                        )
-                    }
+                    "history" => subtitle_history(&list),
+                    "blacklist" => blocked_subtitles(app, &list, block_filter, block_limit),
                     _ => {
                         let q = sub_filter.get().trim().to_ascii_lowercase();
                         let trows: Vec<Vec<AnyView>> = list
@@ -7049,6 +7022,184 @@ fn render_subtitles_wanted_panel(app: AppState) -> AnyView {
             })),
         ],
     )
+}
+
+const BLOCK_PAGE_SIZE: usize = 20;
+
+fn subtitle_source(row: &Value) -> String {
+    let lang = d::language_name(s_field(row, &["language", "lang"]));
+    let provider = match s_field(row, &["provider"]).trim() {
+        "opensubtitles" => "OpenSubtitles",
+        "podnapisi" => "Podnapisi",
+        "gestdown" => "Gestdown",
+        "subdl" => "SubDL",
+        "manual_upload" => "Uploaded",
+        "youtube_creator" => "YouTube creator",
+        "youtube_auto" => "YouTube automatic",
+        name => name,
+    };
+    match (lang.is_empty(), provider.is_empty()) {
+        (true, true) => "Subtitle".into(),
+        (false, true) => lang,
+        (true, false) => provider.into(),
+        (false, false) => crate::api::sbuf!(lang, " · ", provider),
+    }
+}
+
+fn blocked_subtitles(
+    app: AppState,
+    rows: &[Value],
+    filter: RwSignal<String>,
+    limit: RwSignal<usize>,
+) -> AnyView {
+    let query = filter.get().trim().to_lowercase();
+    let visible = limit.get();
+    let mut matched = 0;
+    let mut cards = vec![d::div_s(
+        "field-hint",
+        "Allow a subtitle to include it in future searches for the same video. This won’t start a download.",
+    )];
+    if rows.len() >= 200 {
+        cards.push(d::div_s(
+            "field-hint",
+            "This list covers the 200 most recent blocks.",
+        ));
+    }
+    for row in rows {
+        let title = s_field(
+            row,
+            &[
+                "title",
+                "item_title",
+                "catalog_title",
+                "series_title",
+                "movie_title",
+            ],
+        )
+        .trim();
+        let release = s_field(row, &["release_name", "file_name"])
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or_default()
+            .trim();
+        let source = subtitle_source(row);
+        if !query.is_empty()
+            && ![title, release, &source, s_field(row, &["language"])]
+                .iter()
+                .any(|value| value.to_lowercase().contains(&query))
+        {
+            continue;
+        }
+        matched += 1;
+        if matched > visible {
+            continue;
+        }
+        let mut lines = Vec::new();
+        if !title.is_empty() {
+            lines.push(title.to_owned());
+        }
+        if !release.is_empty() && release != title {
+            lines.push(release.to_owned());
+        }
+        lines.push(source);
+        let date = short_iso_time(s_field(row, &["created_at"]));
+        if !date.is_empty() {
+            lines.push(crate::api::fmt_pre("Blocked ", &date));
+        }
+        let summary = lines.join(" · ");
+        let mut info = vec![d::strong_t(lines.remove(0))];
+        if !lines.is_empty() {
+            info.push(d::div_t("field-hint", lines.join(" · ")));
+        }
+        let reason = s_field(row, &["reason"]).trim();
+        if !matches!(
+            reason.to_ascii_lowercase().as_str(),
+            "" | "blocked by user" | "blacklisted by user" | "blacklisted via ui"
+        ) {
+            info.push(d::div_t("field-hint", reason.to_owned()));
+        }
+        let id = s_field(row, &["id", "block_id"]);
+        let action = if id.is_empty()
+            || id.trim() != id
+            || id.len() > 256
+            || id == "."
+            || id.contains("..")
+            || id.contains(['/', '\\'])
+            || id.chars().any(char::is_control)
+        {
+            d::div_s(
+                "field-hint",
+                "Cannot identify this block. Refresh the list.",
+            )
+        } else {
+            let block_id = id.to_owned();
+            d::btn("btn sm", "Allow download", move || {
+                crate::components::modals::allow_subtitle_download(app, &block_id, &summary);
+            })
+        };
+        cards.push(d::el2(
+            "subbox row brk-word",
+            d::el("stack g-4 f-240 sensitive-text", info),
+            action,
+        ));
+    }
+    if matched == 0 {
+        cards.push(d::el2(
+            "subbox row",
+            d::strong_s("No blocked subtitles match this filter"),
+            d::btn("btn sm", "Clear filter", move || filter.set(String::new())),
+        ));
+    } else if matched > visible {
+        cards.push(d::el2(
+            "row",
+            d::div_t("field-hint", crate::api::sbuf!(visible, " of ", matched)),
+            d::btn("btn sm", "Show more", move || {
+                limit.update(|n| *n += BLOCK_PAGE_SIZE)
+            }),
+        ));
+    }
+    d::el("stack", cards)
+}
+
+fn subtitle_history(rows: &[Value]) -> AnyView {
+    let cards = rows
+        .iter()
+        .map(|row| {
+            let (tone, label) = match s_field(row, &["action"]) {
+                "blacklisted" => ("warn", "Download blocked".to_owned()),
+                "unblocked" => ("ok", "Download allowed".to_owned()),
+                "manual_upload" => ("ok", "Uploaded".to_owned()),
+                "deleted" if b_field(&row["detail_json"], &["file_removed"]) => {
+                    ("warn", "File deleted".to_owned())
+                }
+                "deleted" => ("warn", "Track removed".to_owned()),
+                "sync_failed" => ("danger", "Sync failed".to_owned()),
+                "synced" => ("ok", "Synced".to_owned()),
+                "downloaded" => ("ok", "Downloaded".to_owned()),
+                "" => ("info", "Recorded".to_owned()),
+                other => ("info", format_token_label(other)),
+            };
+            let mut details = vec![subtitle_source(row)];
+            let score = i_field(row, &["score"]);
+            if score > 0 {
+                details.push(crate::api::sbuf!(score, "% match"));
+            }
+            let sync = s_field(row, &["sync_engine"]);
+            if !matches!(sync, "" | "none") {
+                details.push(crate::api::fmt_pre("Sync with ", sync));
+            }
+            d::el2(
+                "subbox stack g-4 brk-word sensitive-text",
+                d::el2(
+                    "row",
+                    sk::status_badge(tone, label),
+                    d::div_t("field-hint", short_iso_time(s_field(row, &["created_at"]))),
+                ),
+                d::div_t("", details.join(" · ")),
+            )
+        })
+        .collect();
+    d::el("stack g-4", cards)
 }
 
 // ── Cross-Seed & History Helpers ─────────────────────────────────────────────
@@ -8324,8 +8475,6 @@ mod tests {
 
     #[test]
     fn pipeline_helpers_preserve_formatting_and_endpoints() {
-        assert_eq!(or_dash(""), "—");
-        assert_eq!(or_dash("ok"), "ok");
         assert_eq!(str_or_dash(String::new()), "—");
         assert_eq!(str_or_dash("val".to_string()), "val");
         assert_eq!(split_csv(" a, , b ,c "), vec!["a", "b", "c"]);
