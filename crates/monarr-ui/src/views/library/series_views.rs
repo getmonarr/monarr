@@ -318,6 +318,8 @@ pub(super) struct CatalogActions {
     pub saving_mon: RwSignal<BTreeSet<String>>,
     pub selected: RwSignal<BTreeSet<String>>,
     pub targets: Memo<BTreeSet<String>>,
+    pub scope: Memo<BulkScope>,
+    pub review: RwSignal<Option<BulkReview>>,
     pub last_selected: RwSignal<Option<String>>,
     pub batch_busy: RwSignal<bool>,
     pub batch_message: RwSignal<String>,
@@ -895,10 +897,10 @@ pub(super) fn power_table(
         let vis_hdr = Rc::clone(&vis);
         head_cells.push(th_cell(
             "col-chk",
-            "Select all visible",
+            "Select all matching titles across all pages",
             sel_chk(
                 all_checked,
-                "Select all visible".into(),
+                format!("Select all {} matches across all pages", vis.len()),
                 Box::new(move |_| {
                     actions.selected.update(|sel| {
                         let full = vis_hdr.iter().all(|id| sel.contains(id));
@@ -1117,14 +1119,14 @@ pub(super) fn mass_select_bar(actions: CatalogActions, vis: Rc<Vec<String>>) -> 
             strong_t(summary),
             btn_s(
                 "btn xs",
-                crate::api::sbuf!("Select all visible (", vis_count, ")"),
+                format!("Select all {vis_count} matches"),
                 move || {
                     actions
                         .selected
                         .update(|s| s.extend(vis_all.iter().cloned()))
                 },
             ),
-            btn("btn xs", "Invert", move || {
+            btn("btn xs", "Invert matches", move || {
                 actions.selected.update(|sel| {
                     for id in vis.iter() {
                         if !sel.remove(id) {
@@ -1133,12 +1135,46 @@ pub(super) fn mass_select_bar(actions: CatalogActions, vis: Rc<Vec<String>>) -> 
                     }
                 });
             }),
-            btn("btn xs ghost", "Clear", move || {
+            btn("btn xs ghost", "Clear selection", move || {
                 actions.selected.update(BTreeSet::clear);
+                actions.last_selected.set(None);
             }),
-            span_s("field-hint", "Tip: Shift+Click checkboxes for range"),
+            span_s("field-hint", "All pages · Shift-click to select a range"),
         ],
     )
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct BulkScope {
+    pub epoch: u64,
+    pub sort: String,
+    pub filters: Vec<String>,
+}
+
+pub(super) struct BulkReview {
+    action: BulkAction,
+    ids: BTreeSet<String>,
+    selected: BTreeSet<String>,
+    scope: BulkScope,
+}
+
+impl BulkReview {
+    fn matches(
+        &self,
+        scope: &BulkScope,
+        ids: &BTreeSet<String>,
+        selected: &BTreeSet<String>,
+    ) -> bool {
+        !ids.is_empty() && &self.scope == scope && &self.ids == ids && &self.selected == selected
+    }
+
+    fn current(&self, actions: CatalogActions) -> bool {
+        actions.scope.with(|scope| {
+            actions
+                .targets
+                .with(|ids| actions.selected.with(|sel| self.matches(scope, ids, sel)))
+        })
+    }
 }
 
 enum BulkAction {
@@ -1151,6 +1187,73 @@ enum BulkAction {
         tag: String,
         add: bool,
     },
+}
+
+impl BulkAction {
+    fn summary(&self, app: AppState) -> String {
+        let masked = app.incognito.get();
+        match self {
+            Self::Tags { tag, add } => {
+                let verb = if *add { "Add tag" } else { "Remove tag" };
+                if masked {
+                    verb.to_string()
+                } else {
+                    format!("{verb} “{tag}”")
+                }
+            }
+            Self::Patch {
+                body,
+                label,
+                mon_only,
+            } => {
+                if let Some(yes) = mon_only {
+                    return if *yes {
+                        "Start monitoring"
+                    } else {
+                        "Stop monitoring"
+                    }
+                    .into();
+                }
+                if let Some(yes) = body["season_folder"].as_bool() {
+                    return if yes {
+                        "Use season folders"
+                    } else {
+                        "Stop using season folders"
+                    }
+                    .into();
+                }
+                if let Some(key) = body["monitor_type"].as_str() {
+                    let strategy = MONITOR_STRATEGIES
+                        .iter()
+                        .find(|(k, _)| *k == key)
+                        .map(|(_, name)| *name)
+                        .unwrap_or(key);
+                    return format!("Season Pass · {strategy}");
+                }
+                if let Some(id) = body["bucket_id"].as_str() {
+                    if id.is_empty() {
+                        return "Remove from bucket".into();
+                    }
+                    if masked {
+                        return "Change bucket".into();
+                    }
+                    let name = bucket_options(app)
+                        .into_iter()
+                        .find(|(k, _)| k == id)
+                        .map(|(_, name)| name)
+                        .unwrap_or_else(|| id.to_string());
+                    return format!("Move to bucket “{name}”");
+                }
+                if masked && body["quality_profile"].as_str().is_some() {
+                    return "Set quality profile".into();
+                }
+                format!(
+                    "Set {label} to {}",
+                    s_field(body, &["quality_profile", "series_type"])
+                )
+            }
+        }
+    }
 }
 
 fn bulk_btn(
@@ -1194,6 +1297,37 @@ fn run_bulk_action(actions: CatalogActions, action: BulkAction) {
     if ids.is_empty() || actions.batch_busy.get_untracked() {
         return;
     }
+    let selected = actions.selected.get_untracked();
+    if ids.len() > 1 || ids.len() != selected.len() {
+        actions.review.set(Some(BulkReview {
+            ids,
+            selected,
+            scope: actions.scope.get_untracked(),
+            action,
+        }));
+        return;
+    }
+    apply_bulk_action(actions, ids, action);
+}
+
+fn confirm_bulk_action(actions: CatalogActions) {
+    if actions.batch_busy.get_untracked() {
+        return;
+    }
+    let Some(review) = actions.review.try_update(Option::take).flatten() else {
+        return;
+    };
+    if !untrack(|| review.current(actions)) {
+        actions
+            .app
+            .toast("warn", "The list changed. Review the selection again.");
+        return;
+    }
+    apply_bulk_action(actions, review.ids, review.action);
+}
+
+#[inline(never)]
+fn apply_bulk_action(actions: CatalogActions, ids: BTreeSet<String>, action: BulkAction) {
     let is_tags = matches!(action, BulkAction::Tags { .. });
     let (mut tv_ids, mut movie_ids, mut other_ids) = (Vec::new(), Vec::new(), Vec::new());
     let mut errors = BTreeMap::<String, String>::new();
@@ -1388,6 +1522,17 @@ pub(super) fn mass_tray(actions: CatalogActions, kind: &'static str) -> AnyView 
     let bucket_pick = sig_str("");
     let series_type_pick = sig_str("standard");
     let tag_pick = sig_str("");
+    Effect::new(move |_| {
+        if actions
+            .review
+            .with(|r| r.as_ref().is_some_and(|r| !r.current(actions)))
+        {
+            actions.review.set(None);
+            actions
+                .app
+                .toast("warn", "Selection changed. The pending edit was canceled.");
+        }
+    });
     show_if(
         move || actions.mass_edit.get() && !actions.selected.with(BTreeSet::is_empty),
         move || {
@@ -1407,8 +1552,31 @@ pub(super) fn mass_tray(actions: CatalogActions, kind: &'static str) -> AnyView 
             if count == 0 {
                 return el("tray mass-bar", heading);
             }
-            // Any change to the visible selection rebuilds this confirmation.
-            let confirm_pass = sig_bool(false);
+            if let Some(summary) = actions
+                .review
+                .with(|r| r.as_ref().map(|r| r.action.summary(actions.app)))
+            {
+                return el_role(
+                    "tray mass-bar",
+                    "group",
+                    "Review changes".into(),
+                    false,
+                    vec![
+                        strong_t(summary),
+                        span_t("", selected_summary(actions, None)),
+                        btn("btn sm ghost", "Cancel", move || actions.review.set(None)),
+                        btn_s(
+                            "btn sm primary",
+                            if count == 1 {
+                                "Apply to 1 title".into()
+                            } else {
+                                format!("Apply to {count} titles")
+                            },
+                            move || confirm_bulk_action(actions),
+                        ),
+                    ],
+                );
+            }
             let is_tv = kind == "tv";
             let mut controls = vec![
                 bulk_btn(
@@ -1472,7 +1640,7 @@ pub(super) fn mass_tray(actions: CatalogActions, kind: &'static str) -> AnyView 
                         }),
                     ),
                 ));
-                controls.push(el3(
+                controls.push(el2(
                     "flex g-4 ai-c",
                     select_static(
                         "input-sm",
@@ -1480,40 +1648,18 @@ pub(super) fn mass_tray(actions: CatalogActions, kind: &'static str) -> AnyView 
                         strategy_pick,
                         MONITOR_STRATEGIES,
                     ),
-                    btn_dyn(
-                        move || {
-                            if confirm_pass.get() && count > 1 {
-                                "btn sm warning"
-                            } else {
-                                "btn sm"
-                            }
-                        },
-                        move || actions.batch_busy.get(),
-                        move || {
-                            if confirm_pass.get() && count > 1 {
-                                "Confirm Season Pass"
-                            } else {
-                                "Apply Season Pass"
-                            }
-                            .into()
-                        },
-                        move || {
-                            if !confirm_pass.get_untracked() && count > 1 {
-                                confirm_pass.set(true);
-                            } else {
-                                confirm_pass.set(false);
-                                bulk_patch(
-                                    actions,
-                                    json!({ "monitor_type": strategy_pick.get_untracked() }),
-                                    "Season Pass",
-                                    None,
-                                );
-                            }
-                        },
-                    ),
-                    show_if(
-                        move || confirm_pass.get() && count > 1,
-                        move || btn("btn sm ghost", "Cancel", move || confirm_pass.set(false)),
+                    bulk_btn(
+                        actions,
+                        "btn sm",
+                        "Apply Season Pass",
+                        Box::new(move || {
+                            bulk_patch(
+                                actions,
+                                json!({ "monitor_type": strategy_pick.get_untracked() }),
+                                "Season Pass",
+                                None,
+                            );
+                        }),
                     ),
                 ));
                 controls.push(el2(
@@ -1687,6 +1833,54 @@ pub(super) fn mass_tray(actions: CatalogActions, kind: &'static str) -> AnyView 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mass_edit_review_tracks_all_pages_and_invalidates_on_scope_change() {
+        let rows: Vec<_> = (0..103).map(|i| json!({"id":i.to_string()})).collect();
+        let across_pages = BTreeSet::from(["4".to_owned(), "102".to_owned()]);
+        let ids = visible_selection(&rows, &(0..rows.len()).collect::<Vec<_>>(), &across_pages);
+        let scope = BulkScope {
+            epoch: 3,
+            sort: "title".into(),
+            filters: vec!["monitored".into()],
+        };
+        let review = BulkReview {
+            action: BulkAction::Patch {
+                body: json!({"monitor_type":"future"}),
+                label: "Season Pass",
+                mon_only: None,
+            },
+            scope: scope.clone(),
+            ids: ids.clone(),
+            selected: across_pages.clone(),
+        };
+        assert_eq!(ids, across_pages);
+        assert!(review.matches(&scope, &ids, &across_pages));
+        for changed in [
+            BulkScope {
+                epoch: 4,
+                ..scope.clone()
+            },
+            BulkScope {
+                sort: "year".into(),
+                ..scope.clone()
+            },
+            BulkScope {
+                filters: vec!["all".into()],
+                ..scope.clone()
+            },
+        ] {
+            assert!(!review.matches(&changed, &ids, &across_pages));
+        }
+        let mut hidden = across_pages.clone();
+        hidden.insert("80".into());
+        assert!(!review.matches(&scope, &ids, &hidden));
+        assert!(!review.matches(
+            &scope,
+            &visible_selection(&rows, &[4], &across_pages),
+            &across_pages
+        ));
+    }
 
     #[test]
     fn mass_edit_only_targets_selected_titles_in_current_results() {
