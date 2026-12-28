@@ -1465,3 +1465,12 @@ body:has(.qbit-tabs) { overflow:hidden; }
     &.prefs-table input:not([type="checkbox"]), &.prefs-table select { width:100%; }
   }
 }
+
+.auth-title { display: flex; align-items: center; gap: 10px; font-size: 1.3rem; line-height: 1.25; }
+.auth-title svg { color: var(--accent); }
+.auth-token-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; align-items: end; }
+.auth-field { min-width: 0; }
+.auth-field input { width: 100%; min-width: 0; }
+.auth-help { font-size: 13px; overflow-wrap: anywhere; }
+.auth-help summary { color: var(--accent); cursor: pointer; }
+.auth-help p { margin-top: 8px; line-height: 1.55; }

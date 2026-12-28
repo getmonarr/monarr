@@ -6,14 +6,39 @@ use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
 #[inline(never)]
-fn enter_input(
-    ty: Box<dyn Fn() -> &'static str + Send + Sync>,
-    cls: &'static str,
-    ph: &'static str,
-    sig: RwSignal<String>,
-    on_enter: Box<dyn Fn()>,
+fn credential(
+    label: &'static str,
+    placeholder: &'static str,
+    autocomplete: &'static str,
+    value: RwSignal<String>,
+    reveal: Option<RwSignal<bool>>,
+    on_enter: Option<Box<dyn Fn()>>,
 ) -> AnyView {
-    dom::enter_input(ty, cls, ph, sig, on_enter)
+    let kind = move || {
+        if autocomplete == "username" || reveal.is_some_and(|shown| shown.get()) {
+            "text"
+        } else {
+            "password"
+        }
+    };
+    view! {
+        <label class="field auth-field">
+            <span class="field-label">{label}</span>
+            <input type=kind placeholder=placeholder autocomplete=autocomplete
+                autocapitalize="off" spellcheck="false"
+                prop:value=move || value.get()
+                on:input=move |ev| value.set(event_target_value(&ev))
+                on:keydown=move |ev: web_sys::KeyboardEvent| {
+                    if ev.key()=="Enter" && !ev.is_composing() {
+                        if let Some(submit) = &on_enter {
+                            ev.prevent_default();
+                            submit();
+                        }
+                    }
+                } />
+        </label>
+    }
+    .into_any()
 }
 
 fn parse_invite_query() -> Option<String> {
@@ -218,7 +243,13 @@ pub fn auth_gate(on_unlocked: std::sync::Arc<dyn Fn() + Send + Sync>) -> AnyView
                     let _ = reveal_tok.try_set(false);
                     finish_unlock(app, &cb, v);
                 }
-                Ok(_) => error_msg.set("Invalid access token.".to_string()),
+                Ok(_)
+                | Err(crate::api::ApiError {
+                    status: 401 | 403, ..
+                }) => error_msg.set(
+                    "That token didn’t work. Copy the full administrator token for this server."
+                        .into(),
+                ),
                 Err(e) => error_msg.set(e.message),
             }
         });
@@ -258,6 +289,7 @@ pub fn auth_gate(on_unlocked: std::sync::Arc<dyn Fn() + Send + Sync>) -> AnyView
                     finish_unlock(app, &cb, me)
                 }
                 Ok(_) => error_msg.set("Sign-in succeeded, but session check failed.".to_string()),
+                Err(e) if e.status == 401 => error_msg.set("Check your username and password. Use Invite if you haven’t created an account yet.".into()),
                 Err(e) => error_msg.set(e.message),
             }
         });
@@ -265,7 +297,7 @@ pub fn auth_gate(on_unlocked: std::sync::Arc<dyn Fn() + Send + Sync>) -> AnyView
 
     let on_plex = on_unlocked.clone();
     let start_plex = move || {
-        if busy.get_untracked() {
+        if busy.get_untracked() || !plex_code.get_untracked().is_empty() {
             return;
         }
         crate::api::clear_token();
@@ -280,12 +312,13 @@ pub fn auth_gate(on_unlocked: std::sync::Arc<dyn Fn() + Send + Sync>) -> AnyView
                     let id = crate::api::i_field(&v, &["id", "pin_id"]);
                     let code = s_field(&v, &["code"]).to_string();
                     let url = s_field(&v, &["auth_url", "url"]).to_string();
+                    if id <= 0 || code.is_empty() {
+                        plex_status.set(String::new());
+                        error_msg.set("Plex didn’t provide a code. Try again.".into());
+                        return;
+                    }
                     plex_code.set(code.clone());
-                    plex_status.set(crate::api::fmt_wrap(
-                        "Authorize PIN ",
-                        &(code),
-                        " at plex.tv/link — polling...",
-                    ));
+                    plex_status.set("Approve sign-in in the Plex window. If it didn’t open, enter this code at plex.tv/link.".into());
                     if !url.is_empty() && is_safe_plex_auth_url(&url) {
                         let _ = crate::api::window().open_with_url_and_target_and_features(
                             &url,
@@ -313,11 +346,19 @@ pub fn auth_gate(on_unlocked: std::sync::Arc<dyn Fn() + Send + Sync>) -> AnyView
                                 transient_errs = 0;
                                 if b_field(&chk, &["authenticated", "authorized"]) {
                                     match api_get("/api/v1/auth/me").await {
+                                        _ if mode.try_get_untracked().as_deref()
+                                            != Some("plex")
+                                            || plex_code.try_get_untracked().as_ref()
+                                                != Some(&code) =>
+                                        {
+                                            return
+                                        }
                                         Ok(me) if b_field(&me, &["authenticated"]) => {
                                             finish_unlock(app, &cb, me);
                                             return;
                                         }
                                         Ok(_) => {
+                                            let _ = plex_code.try_set(String::new());
                                             let _ = plex_status.try_set(String::new());
                                             let _ = error_msg.try_set(
                                                 "Plex authorized, but session check failed."
@@ -326,6 +367,7 @@ pub fn auth_gate(on_unlocked: std::sync::Arc<dyn Fn() + Send + Sync>) -> AnyView
                                             return;
                                         }
                                         Err(e) => {
+                                            let _ = plex_code.try_set(String::new());
                                             let _ = plex_status.try_set(String::new());
                                             let _ = error_msg.try_set(e.message);
                                             return;
@@ -334,14 +376,16 @@ pub fn auth_gate(on_unlocked: std::sync::Arc<dyn Fn() + Send + Sync>) -> AnyView
                                 }
                             }
                             Err(e) if e.status == 429 => {
+                                let _ = plex_code.try_set(String::new());
                                 let _ = plex_status.try_set(String::new());
                                 let _ = error_msg.try_set(
-                                    "Too many Plex PIN checks (HTTP 429). Wait briefly and try again."
+                                    "Plex paused sign-in attempts. Wait a moment and request a new code."
                                         .to_string(),
                                 );
                                 return;
                             }
                             Err(e) if (400..500).contains(&e.status) => {
+                                let _ = plex_code.try_set(String::new());
                                 let _ = plex_status.try_set(String::new());
                                 let _ = error_msg.try_set(e.message);
                                 return;
@@ -349,6 +393,7 @@ pub fn auth_gate(on_unlocked: std::sync::Arc<dyn Fn() + Send + Sync>) -> AnyView
                             Err(e) => {
                                 transient_errs = transient_errs.saturating_add(1);
                                 if transient_errs >= 3 {
+                                    let _ = plex_code.try_set(String::new());
                                     let _ = plex_status.try_set(String::new());
                                     let _ = error_msg.try_set(e.message);
                                     return;
@@ -360,10 +405,13 @@ pub fn auth_gate(on_unlocked: std::sync::Arc<dyn Fn() + Send + Sync>) -> AnyView
                             }
                         }
                     }
-                    let _ = plex_status.try_set("Plex PIN timed out. Try again.".to_string());
+                    let _ = plex_code.try_set(String::new());
+                    let _ = plex_status
+                        .try_set("The code expired. Sign in with Plex to get another one.".into());
                 }
                 Err(e) => {
                     busy.set(false);
+                    plex_status.set(String::new());
                     error_msg.set(e.message);
                 }
             }
@@ -416,173 +464,107 @@ pub fn auth_gate(on_unlocked: std::sync::Arc<dyn Fn() + Send + Sync>) -> AnyView
         });
     };
 
-    let mode_tabs = dom::el(
+    let mode_tabs = dom::el_role(
         "segmented w-full jc-c",
+        "group",
+        "Sign-in method".into(),
+        false,
         [
-            ("token", "Token"),
+            ("token", "Admin token"),
             ("password", "Password"),
-            ("plex", "Plex PIN"),
+            ("plex", "Plex"),
             ("invite", "Invite"),
         ]
         .into_iter()
-        .map(|(m, lbl)| {
-            dom::btn_dyn(
-                move || {
-                    if mode.get() == m {
-                        "seg-btn active"
-                    } else {
-                        "seg-btn"
-                    }
-                },
-                move || busy.get(),
-                move || lbl.to_string(),
-                move || {
-                    error_msg.set(String::new());
-                    if m != "invite" && mode.get_untracked() == "invite" {
-                        invite_code.set(String::new());
-                        invite_prefilled.set(false);
-                        invite_user.set(String::new());
+        .map(|(key, label)| {
+            let current = move || mode.with(|v| v == key);
+            view! {
+                <button type="button" class="seg-btn" class:active=current
+                    aria-pressed=move || current().to_string() disabled=move || busy.get()
+                    on:click=move |_| {
+                        if mode.get_untracked() == key { return; }
+                        error_msg.set(String::new());
+                        reveal_tok.set(false);
+                        plex_code.set(String::new());
+                        plex_status.set(String::new());
+                        pass_in.set(String::new());
                         invite_pass.set(String::new());
-                    }
-                    mode.set(m.to_string());
-                },
-            )
+                        mode.set(key.to_string());
+                    }>{label}</button>
+            }
+            .into_any()
         })
         .collect(),
     );
-
-    let panel = dom::dyn_v(move || match mode.get().as_str() {
-        "password" => dom::el(
-            "stack",
-            vec![
-                dom::input_sig("text", "", "Username or email", user_in),
-                enter_input(
-                    Box::new(|| "password"),
-                    "",
-                    "Password",
-                    pass_in,
-                    Box::new(submit_password.clone()),
-                ),
-                dom::btn_busy("btn primary", "Sign In", busy, submit_password.clone()),
-            ],
-        ),
-        "plex" => dom::el(
-            "stack",
-            vec![
-                dom::btn_busy("btn primary", "Sign in with Plex", busy, start_plex.clone()),
+    let panel = dom::dyn_v(move || {
+        match mode.get().as_str() {
+        "password" => dom::el("stack",vec![
+            dom::p_s("field-hint", "Use the account you created on this server."),
+            credential("Username or email", "Username or email", "username", user_in, None, None),
+            credential("Password", "Password", "current-password", pass_in, None, Some(Box::new(submit_password.clone()))),
+            dom::btn_busy("btn primary", "Sign In", busy, submit_password.clone()),
+        ]),
+        "plex" => {
+            let start = start_plex.clone();
+            dom::el("stack",vec![
+                dom::p_s("field-hint", "Use your Plex account if the server owner has enabled Plex sign-in."),
                 dom::dyn_v(move || {
-                    let c = plex_code.get();
-                    if c.is_empty() {
-                        dom::empty()
+                    let code = plex_code.get();
+                    if code.is_empty(){
+                        dom::btn_busy("btn primary", "Sign in with Plex", busy, start.clone())
                     } else {
-                        dom::div_t("subbox mono ta-c fs-18 fw-700", c)
+                        dom::el("stack",vec![
+                            dom::div_t("subbox mono ta-c fs-18 fw-700", code),
+                            dom::btn("btn","Stop waiting", move ||{
+                                plex_code.set(String::new());
+                                plex_status.set(String::new());
+                            })
+                        ])
                     }
                 }),
-                dom::dyn_v(move || {
-                    let s = plex_status.get();
-                    if s.is_empty() {
-                        dom::empty()
-                    } else {
-                        dom::div_t("field-hint", s)
-                    }
-                }),
-            ],
-        ),
-        "invite" => dom::el(
-            "stack",
-            vec![
-                dom::show_if(
-                    move || invite_prefilled.get(),
-                    || {
-                        dom::div_t(
-                            "banner info",
-                            "Invite code loaded — set a username & password to join".to_string(),
-                        )
-                    },
-                ),
-                dom::input_sig("text", "", "Invite code", invite_code),
-                dom::input_sig("text", "", "Choose username", invite_user),
-                enter_input(
-                    Box::new(|| "password"),
-                    "",
-                    "Choose password",
-                    invite_pass,
-                    Box::new(submit_invite.clone()),
-                ),
-                dom::btn_busy(
-                    "btn primary",
-                    "Redeem Invite & Sign In",
-                    busy,
-                    submit_invite.clone(),
-                ),
-            ],
-        ),
-        _ => dom::el(
-            "stack",
-            vec![
-                dom::el(
-                    "flex",
-                    vec![
-                        enter_input(
-                            Box::new(move || if reveal_tok.get() { "text" } else { "password" }),
-                            "f-1",
-                            ADMIN_TOKEN_PLACEHOLDER,
-                            token_in,
-                            Box::new(submit_token.clone()),
-                        ),
-                        dom::btn_dyn(
-                            || "btn",
-                            || false,
-                            move || if reveal_tok.get() { "Hide" } else { "Show" }.to_string(),
-                            move || reveal_tok.update(|v| *v = !*v),
-                        ),
-                        dom::btn_busy("btn primary", "Unlock", busy, submit_token.clone()),
-                    ],
-                ),
-                dom::checkbox_row("check-row", "Keep unlocked in this browser", remember),
-            ],
-        ),
+                dom::el_role("field-hint","status",String::new(),false,vec![dom::dyn_v(move || dom::text_s(plex_status.get()))]),
+            ])
+        }
+        "invite" => dom::el("stack",vec![
+            dom::dyn_v(move || dom::p_s("field-hint", if invite_prefilled.get() {
+                "Your invite code is filled in. Create your account below."
+            } else { "Use the code from the server owner to create an account." })),
+            credential("Invite code","Paste your code","off",invite_code,None,None),
+            credential("Choose a username","Username","username",invite_user,None,None),
+            credential("Choose a password","At least 8 characters","new-password",invite_pass,None,Some(Box::new(submit_invite.clone()))),
+            dom::btn_busy("btn primary","Create account and sign in",busy,submit_invite.clone()),
+        ]),
+        _ => dom::el("stack",vec![
+            dom::p_s("field-hint","Setting up this server? Use the administrator token. If someone invited you, choose Invite."),
+            dom::el("auth-token-row",vec![
+                credential("Administrator token", ADMIN_TOKEN_PLACEHOLDER,"off",token_in,Some(reveal_tok),Some(Box::new(submit_token.clone()))),
+                dom::btn_dyn(||"btn",||false,move||if reveal_tok.get() {"Hide token"} else {"Show token"}.to_string(),move||reveal_tok.update(|v|*v=!*v)),
+            ]),
+            dom::details_box("auth-help","",dom::text("Where do I find my token?"),vec![
+                dom::p_s("field-hint",ADMIN_AUTH_HINT),
+                dom::p_s("field-hint","Keep this token private. It gives full access to the server."),
+            ]),
+            dom::checkbox_row("check-row","Stay signed in on this trusted browser",remember),
+            dom::btn_busy("btn primary","Sign in as administrator",busy,submit_token.clone()),
+        ]),
+    }
     });
 
-    dom::el(
-        "auth-gate",
-        vec![dom::el(
-            "auth-card",
-            vec![
-                dom::el(
-                    "flex",
-                    vec![
-                        dom::span_kids("brand-badge", vec![dom::icon(IconKind::Brand, 18)]),
-                        dom::el(
-                            "",
-                            vec![
-                                dom::div_t("brand-title", "MONARR".to_string()),
-                                dom::div_t(
-                                    "field-hint",
-                                    "Unified Media, Acquisition & HnR Control Plane".to_string(),
-                                ),
-                            ],
-                        ),
-                    ],
-                ),
-                mode_tabs,
-                panel,
-                dom::dyn_v(move || {
-                    let e = error_msg.get();
-                    if e.is_empty() {
-                        dom::empty()
-                    } else {
-                        dom::div_t("banner danger", e)
-                    }
-                }),
-                dom::div_t("subbox field-hint", ADMIN_AUTH_HINT.to_string()),
-            ],
-        )],
-    )
+    dom::el("auth-gate",vec![dom::el_role("auth-card","main","Sign in".into(), false,vec![
+        view! { <h1 class="auth-title">{dom::icon(IconKind::Brand,26)} "Sign in to Monarr"</h1> }.into_any(),
+        mode_tabs,
+        panel,
+        dom::dyn_v(move || {
+            let e=error_msg.get();
+            if e.is_empty() {dom::empty()} else {
+                dom::el_role("banner danger","alert",String::new(),false,vec![dom::text_s(e)])
+            }
+        }),
+    ])])
 }
 
-const ADMIN_TOKEN_PLACEHOLDER: &str = "Token from /config/bootstrap.token or monarr.toml...";
-const ADMIN_AUTH_HINT: &str = "Admins: paste your first-boot token from /config/bootstrap.token (Docker), <data_dir>/bootstrap.token, MONARR_AUTH_TOKEN, or monarr.toml (web.auth_token). Household members: sign in with Plex, local account, or an invite link.";
+const ADMIN_TOKEN_PLACEHOLDER: &str = "Paste your token";
+const ADMIN_AUTH_HINT: &str = "For Docker Compose, open ./config/bootstrap.token on the host or /config/bootstrap.token in the container. For a native install, open <data_dir>/bootstrap.token. If you supplied your own token, use MONARR_AUTH_TOKEN or monarr.toml (web.auth_token).";
 
 async fn gloo_wait_ms(ms: i32) {
     let p = js_sys::Promise::new(&mut |resolve, _| {
@@ -655,8 +637,8 @@ mod tests {
     #[test]
     fn admin_auth_copy_cites_bootstrap_token_and_monarr_toml() {
         use super::{ADMIN_AUTH_HINT, ADMIN_TOKEN_PLACEHOLDER};
-        assert!(ADMIN_TOKEN_PLACEHOLDER.contains("/config/bootstrap.token"));
-        assert!(ADMIN_TOKEN_PLACEHOLDER.contains("monarr.toml"));
+        assert_eq!(ADMIN_TOKEN_PLACEHOLDER, "Paste your token");
+        assert!(ADMIN_AUTH_HINT.contains("./config/bootstrap.token"));
         assert!(ADMIN_AUTH_HINT.contains("/config/bootstrap.token"));
         assert!(ADMIN_AUTH_HINT.contains("<data_dir>/bootstrap.token"));
         assert!(ADMIN_AUTH_HINT.contains("MONARR_AUTH_TOKEN"));

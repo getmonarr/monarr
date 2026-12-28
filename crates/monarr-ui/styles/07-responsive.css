@@ -732,11 +732,11 @@
 @media (max-width: 480px) {
   .auth-gate { padding: 12px; }
   .auth-card { padding: 18px; }
-  .auth-card .segmented, .auth-card .flex:has(> input.f-1) {
+  .auth-card .segmented {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
-  .auth-card input.f-1 { grid-column: 1 / -1; }
+  .auth-card .seg-btn { min-height: 42px; }
   .portal-main { padding: 0 0 calc(68px + env(safe-area-inset-bottom)); }
   .portal-header { gap: 6px; padding-inline: 12px; }
   .portal-header .field-hint { overflow-wrap: anywhere; }
