@@ -663,7 +663,8 @@ fn modules_popover_view(app: AppState) -> AnyView {
                         "flex",
                         vec![
                             dom::btn("btn xs", "Refresh", move || {
-                                crate::views::settings_setup::refresh_modules(app)
+                                crate::views::settings_setup::refresh_modules(app);
+                                app.trigger_refresh();
                             }),
                             dom::btn("btn xs", "Close", move || {
                                 app.modules_popover_open.set(false);
@@ -673,34 +674,39 @@ fn modules_popover_view(app: AppState) -> AnyView {
                 ],
             ),
             services::details(app),
-            dom::strong_t("Runtime modules".into()),
-            dom::div_t(
-                "field-hint",
-                "Changes affect this running server. Startup settings stay unchanged.".into(),
-            ),
-            dom::el(
-                "module-list",
-                vec![dom::dyn_v(move || {
-                    let mut rows = Vec::new();
-                    for m in app.modules.get() {
-                        let st = parse_module_status(&m);
+            dom::dyn_v(move || {
+                let problems = app
+                    .modules
+                    .get()
+                    .into_iter()
+                    .filter_map(|m| {
+                        let status = parse_module_status(&m);
+                        if !matches!(
+                            status,
+                            crate::state::ModuleStatus::Failed
+                                | crate::state::ModuleStatus::Degraded
+                        ) {
+                            return None;
+                        }
                         let name = s_field(&m, &["display_name", "name", "id"]);
-                        let mut labels = vec![dom::strong_t(name.to_string())];
+                        let mut labels =
+                            vec![dom::strong_t(format!("{name} · {}", status.label()))];
                         let error = s_field(&m, &["last_error"]);
                         if !error.is_empty() {
-                            labels.push(dom::div_t("field-hint fg-danger", error.into()));
+                            labels.push(dom::div_t(
+                                "field-hint fg-danger sensitive-text",
+                                error.into(),
+                            ));
                         }
-                        rows.push(dom::el(
-                            "module-line",
-                            vec![
-                                dom::el("mw-0", labels),
-                                crate::views::settings_setup::module_actions(app, &m, st),
-                            ],
-                        ));
-                    }
-                    rows.into_any()
-                })],
-            ),
+                        Some(dom::el("module-line", labels))
+                    })
+                    .collect::<Vec<_>>();
+                if problems.is_empty() {
+                    dom::empty()
+                } else {
+                    dom::el("module-list", problems)
+                }
+            }),
         ],
     )
 }
@@ -1331,13 +1337,6 @@ fn connection(app: AppState) -> AnyView {
             .get()
             .can_lock_session(crate::api::get_token().is_some())
     };
-    let lock_label = move || {
-        if can_lock() {
-            "Lock session"
-        } else {
-            "Lock session unavailable in LAN-bypass or open-auth mode"
-        }
-    };
     view! {
         <div class="ws-status" role="status" aria-label=move || app.ws_state.get().label()>
             <span class=move || app.ws_state.get().dot_class() aria-hidden="true"></span>
@@ -1345,10 +1344,12 @@ fn connection(app: AppState) -> AnyView {
             {move || (!app.ws_state.get().is_live()).then(|| {
                 dom::btn("btn xs", "Reconnect", move || reconnect_events_ws(app))
             })}
-            <button class="btn xs ghost" type="button" disabled=move || !can_lock()
-                aria-label=lock_label title=lock_label on:click=move |_| lock_or_logout(app)>
-                {dom::icon(IconKind::Lock, 14)}
-            </button>
+            {move || can_lock().then(|| view! {
+                <button class="btn xs ghost" type="button"
+                    title="Lock Monarr until you sign in again" on:click=move |_| lock_or_logout(app)>
+                    {dom::icon(IconKind::Lock, 14)} "Lock session"
+                </button>
+            })}
         </div>
     }
     .into_any()

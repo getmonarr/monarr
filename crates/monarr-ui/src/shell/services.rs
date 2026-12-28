@@ -202,12 +202,12 @@ fn service_row(
     name: &'static str,
     detail: impl Fn() -> String + Send + Sync + 'static,
     label: &'static str,
-    route: Route,
+    open: impl Fn() + Send + Sync + 'static,
 ) -> AnyView {
     view! {
         <div class="service-row">
             <div><strong>{name}</strong><div class="field-hint">{detail}</div></div>
-            {dom::btn("btn sm", label, move || app.navigate(route.clone()))}
+            {dom::btn("btn sm", label, move || { app.modules_popover_open.set(false); open(); })}
         </div>
     }
     .into_any()
@@ -234,26 +234,36 @@ pub(crate) fn details(app: AppState) -> AnyView {
                     if app.modules.with(Vec::is_empty) {
                         "Status unavailable".into()
                     } else {
-                        format!("{running} of {compiled} running · {degraded} degraded or failed")
+                        if degraded == 0 {
+                            format!("{running} of {compiled} running")
+                        } else {
+                            format!("{running} of {compiled} running · {degraded} need attention")
+                        }
                     }
                 },
-                "Open setup",
-                Route::Settings(SettingsTab::Setup),
+                "Manage modules",
+                move || app.open_modules(""),
             ),
             service_row(
                 app,
-                "Indexer access",
+                "Search sources",
                 move || {
                     if !app.module_active("indexers") {
                         return inactive("indexers");
                     }
                     reports.get().indexers.map_or_else(
                         || "Report unavailable".into(),
-                        |i| format!("{} enabled · {} reporting issues", i.enabled, i.issues),
+                        |i| {
+                            if i.enabled == 0 && i.issues == 0 {
+                                "No search sources enabled".into()
+                            } else {
+                                format!("{} enabled · {} reporting issues", i.enabled, i.issues)
+                            }
+                        },
                     )
                 },
-                "Indexers",
-                Route::Settings(SettingsTab::Indexers),
+                "Open sources",
+                move || app.navigate(Route::Settings(SettingsTab::Indexers)),
             ),
             service_row(
                 app,
@@ -263,21 +273,12 @@ pub(crate) fn details(app: AppState) -> AnyView {
                         return inactive("guardian");
                     }
                     reports.get().guardian.map_or_else(
-                        || "No complete transfer audit".into(),
-                        |g| {
-                            format!(
-                                "{} protected · {} HnR · {} bonus · {} tag · {} hardlink",
-                                g.total(),
-                                g.hnr,
-                                g.bonus,
-                                g.tag,
-                                g.hardlink
-                            )
-                        },
+                        || "Waiting for a transfer check".into(),
+                        |g| format!("{} protected transfers", g.total()),
                     )
                 },
-                "Guardian",
-                Route::Ops(OpsTab::Guardian),
+                "Review protection",
+                move || app.navigate(Route::Ops(OpsTab::Guardian)),
             ),
         ],
     )
