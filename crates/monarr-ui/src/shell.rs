@@ -624,6 +624,7 @@ fn skip_navigation() -> AnyView {
 }
 
 pub fn admin_shell(children: AnyView) -> AnyView {
+    crate::api::enable_admin_diagnostics();
     let app = expect_context::<AppState>();
 
     let last_esc = RwSignal::new(app.escape_tick.get_untracked());
@@ -879,12 +880,9 @@ pub fn admin_shell(children: AnyView) -> AnyView {
 pub fn portal_shell(children: AnyView) -> AnyView {
     let app = expect_context::<AppState>();
 
-    let requests_label = if app
-        .auth
-        .get_untracked()
-        .role
-        .eq_ignore_ascii_case("manager")
-    {
+    let auth = app.auth.get_untracked();
+    let available = auth.requests_available != Some(false);
+    let requests_label = if auth.role.eq_ignore_ascii_case("manager") {
         "All Requests"
     } else {
         "My Requests"
@@ -900,18 +898,18 @@ pub fn portal_shell(children: AnyView) -> AnyView {
                         <div class="field-hint sensitive-text">{move || crate::api::fmt_pre("Signed in as ", &(app.auth.get().username))}</div>
                     </div>
                 </div>
-                <div class="segmented desktop-only">
+                {available.then(|| view! { <div class="segmented desktop-only">
                     {portal_seg_tab(app, RequestsTab::Discover, "Discover")}
                     {portal_seg_tab(app, RequestsTab::Requests, requests_label)}
                     {portal_seg_tab(app, RequestsTab::Issues, "Issues")}
-                </div>
+                </div> })}
                 <div class="flex">
                     {dom::btn_kids(
                         "btn sm ghost",
                         "Toggle theme".to_string(),
                         "Toggle theme".to_string(),
                         Box::new(move || app.toggle_theme()),
-                        vec![dom::icon(IconKind::Theme, 15)],
+                        vec![dom::icon(IconKind::Theme, 15), dom::text("Theme")],
                     )}
                     <button type="button" class="btn sm" aria-pressed=move||app.incognito.get().to_string() on:click=move |_|app.toggle_incognito()>"Private"</button>
                 {dom::btn("btn sm", "Sign Out", move || lock_or_logout(app))}
@@ -923,11 +921,11 @@ pub fn portal_shell(children: AnyView) -> AnyView {
                 {children}
             </main>
 
-            <nav class="portal-bottom-nav" aria-label="Requests Portal Navigation">
+            {available.then(|| view! { <nav class="portal-bottom-nav" aria-label="Requests Portal Navigation">
                 {portal_bottom_btn(app, RequestsTab::Discover, IconKind::Requests, "Discover")}
                 {portal_bottom_btn(app, RequestsTab::Requests, IconKind::Schedule, requests_label)}
                 {portal_bottom_btn(app, RequestsTab::Issues, IconKind::Help, "Issues")}
-            </nav>
+            </nav> })}
 
             {toast_stack()}
         </div>

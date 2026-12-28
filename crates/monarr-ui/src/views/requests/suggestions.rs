@@ -329,7 +329,11 @@ pub fn bind_suggestions_effects(app: AppState, sug: SuggestionsState) {
         let auth = app.auth.get();
         let _tick = app.refresh_tick.get();
         let mods_loaded = !app.modules.get().is_empty();
-        let req_active = !mods_loaded || app.module_active("requests");
+        let req_active = if mods_loaded {
+            app.module_active("requests")
+        } else {
+            auth.requests_available != Some(false)
+        };
         let horizon_active =
             auth.suggestions_available && (!mods_loaded || app.module_active("horizon"));
 

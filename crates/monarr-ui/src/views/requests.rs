@@ -11,6 +11,7 @@ use crate::state::{
 use leptos::prelude::*;
 
 mod channels;
+mod plex_friends;
 mod suggestions;
 
 // ---------------------------------------------------------------------------
@@ -294,7 +295,9 @@ fn is_requests_portal_available(
     if modules_loaded {
         requests_module_active
     } else {
-        !auth.is_admin && suggestions::can_use_suggestions_session(auth)
+        !auth.is_admin
+            && auth.requests_available != Some(false)
+            && suggestions::can_use_suggestions_session(auth)
     }
 }
 
@@ -409,7 +412,6 @@ struct ReqState {
     issue_msg: RwSignal<String>,
     issue_submitting: RwSignal<bool>,
     issue_busy_id: RwSignal<Option<String>>,
-    import_plex_busy: RwSignal<bool>,
     inv_role: RwSignal<String>,
     inv_max_uses: RwSignal<String>,
     inv_creating: RwSignal<bool>,
@@ -449,7 +451,6 @@ impl ReqState {
             issue_msg: d::sig_str(""),
             issue_submitting: d::sig_bool(false),
             issue_busy_id: d::sig_opt_str(),
-            import_plex_busy: d::sig_bool(false),
             inv_role: d::sig_str("requester"),
             inv_max_uses: d::sig_str("1"),
             inv_creating: d::sig_bool(false),
@@ -745,6 +746,17 @@ fn direct_add_source(modules: &[Value]) -> Option<&'static str> {
 
 fn unavailable(app: AppState, tab: RequestsTab) -> AnyView {
     if !is_admin(app) {
+        if app.auth.with(|auth| auth.requests_available == Some(false)) {
+            return d::empty_state_actions(
+                "Requests are off",
+                "You’re signed in. Ask the server owner to turn on Requests so you can find titles and report issues.",
+                vec![d::btn("btn", "Check again", || {
+                    // Recheck the session, including server availability, without
+                    // asking for the admin-only module list.
+                    let _ = crate::api::window().location().reload();
+                })],
+            );
+        }
         let mut body = vec![
             d::h3_t("", "Requests are unavailable".into()),
             d::p_s(
@@ -2132,18 +2144,16 @@ fn enabled_admin_role(user: &Value) -> bool {
         && user["enabled"].as_bool().unwrap_or(true)
 }
 
-fn new_admin_login_error(
+fn new_account_login_error(
     role: &str,
     enabled: bool,
     username: &str,
     email: &str,
     password: &str,
 ) -> Option<&'static str> {
-    if role != "admin" || !enabled {
-        return None;
-    }
     if password.is_empty() {
-        return Some("Set a password so this admin can sign in, or leave the account disabled.");
+        return (role == "admin" && enabled)
+            .then_some("Set a password so this admin can sign in, or leave the account disabled.");
     }
     if username.starts_with("__") && (email.is_empty() || email.starts_with("__")) {
         return Some("Choose a username without the reserved __ prefix or add a sign-in email.");
@@ -2400,7 +2410,7 @@ impl UserAdminUi {
         let em = self.email.get_untracked().trim().to_string();
         if !is_edit {
             if let Some(error) =
-                new_admin_login_error(&role, self.enabled.get_untracked(), &uname, &em, &pw)
+                new_account_login_error(&role, self.enabled.get_untracked(), &uname, &em, &pw)
             {
                 self.err.set(error.into());
                 return;
@@ -2518,18 +2528,26 @@ fn quota_editor_block(
 }
 
 #[inline(never)]
-fn role_guide(role: RwSignal<String>) -> AnyView {
+fn role_guide(app: AppState, role: RwSignal<String>) -> AnyView {
     d::dyn_v(move || {
         match role.get().as_str() {
         "admin" => d::div_s(
             "banner warn",
             "Admins can change server settings and manage all accounts.",
         ),
+        "manager" if !requests_portal_available(app) => d::div_s(
+            "banner warn",
+            "New managers get playback, 4K and automatic approvals. When Requests is on, managers can review everyone’s requests and issues.",
+        ),
         "manager" => d::div_s(
             "banner warn",
             "Managers can review everyone’s requests and issues. New managers also get playback, 4K and automatic approvals.",
         ),
         "viewer" => d::div_s("field-hint", "Viewers can’t request titles."),
+        _ if !requests_portal_available(app) => d::div_s(
+            "field-hint",
+            "Requesters can sign in. They can ask for titles and report issues once Requests is on.",
+        ),
         _ => d::div_s(
             "field-hint",
             "Requesters can ask for titles, track their own requests and report issues.",
@@ -2593,7 +2611,11 @@ fn render_user_modal(app: AppState, ui: UserAdminUi) -> AnyView {
                             "Password for local sign-in"
                         },
                         "password",
-                        if is_edit {"Leave blank to keep the current password"}else{"At least 8 characters"},
+                        if is_edit {
+                            "Leave blank to keep the current password"
+                        } else {
+                            "At least 8 characters"
+                        },
                         ui.password,
                     ),
                     d::dyn_v(move || {
@@ -2646,7 +2668,7 @@ fn render_user_modal(app: AppState, ui: UserAdminUi) -> AnyView {
                 if admin_access() && ui.role.get() != "admin" {
                     d::div_s("banner warn", "A separate admin permission gives this account full server access despite its assigned role.")
                 } else {
-                    role_guide(ui.role)
+                    role_guide(app, ui.role)
                 }
             }),
             d::show_if(
@@ -2933,36 +2955,7 @@ fn render_users_invites_tab(app: AppState, st: ReqState) -> AnyView {
                                 "",
                                 Box::new(move || ui.open_create()),
                             ),
-                            d::details_box("work-disclosure", "", d::text("Import Plex friends"), vec![
-                                d::div_s("field-hint", "Creates enabled requester accounts for all eligible Plex friends. Existing accounts are skipped."),
-                            d::btn_busy_lbl(
-                                "btn sm",
-                                "Import eligible friends",
-                                "Importing...",
-                                Box::new(move || st.import_plex_busy.get()),
-                                Box::new(move || {
-                                    st.import_plex_busy.set(true);
-                                    run_api(
-                                        "POST",
-                                        "/api/v1/auth/plex/import-friends".to_string(),
-                                        json!({}),
-                                        Box::new(move |v| {
-                                            let cnt = i_field(
-                                                &v,
-                                                &["imported_count", "friends_imported"],
-                                            );
-                                            let skipped = i_field(&v["result"], &["skipped"]);
-                                            app.toast("ok", crate::api::sbuf!("Plex accounts imported · ", cnt, " · Skipped ", skipped));
-                                            app.trigger_refresh();
-                                        }),
-                                        Box::new(move |e| app.toast("danger", e)),
-                                        Some(Box::new(move || {
-                                            let _ = st.import_plex_busy.try_set(false);
-                                        })),
-                                    );
-                                }),
-                            ),
-                            ]),
+                            plex_friends::render(app),
                         ],
                     ),
                 ],
@@ -2977,10 +2970,7 @@ fn render_users_invites_tab(app: AppState, st: ReqState) -> AnyView {
                     return d::div_s("field-hint","No users yet. Add an account here or create a link so someone can set their own password.");
                 }
                 let auth = app.auth.get();
-                let enabled_admin_count = list
-                    .iter()
-                    .filter(|u| enabled_admin_role(u))
-                    .count();
+                let enabled_admin_count = list.iter().filter(|u| enabled_admin_role(u)).count();
                 let rows = list
                     .into_iter()
                     .map(|u| {
@@ -3182,7 +3172,7 @@ fn render_users_invites_tab(app: AppState, st: ReqState) -> AnyView {
                     ),
                 ],
             ),
-            role_guide(st.inv_role),
+            role_guide(app, st.inv_role),
             d::dyn_v_boxed(Box::new(move || {
                 let mut list = match admin_read(app, st.invites, &["invites", "items"]) {
                     Ok(rows) => rows,
@@ -3241,7 +3231,8 @@ fn render_users_invites_tab(app: AppState, st: ReqState) -> AnyView {
                             if let Some(hint) = linked {
                                 top.push(d::div_s("field-hint", hint));
                             } else {
-                                let share_url = crate::api::sbuf!(origin, "/requests?invite=", url_encode(&code));
+                                // Keep the code out of the HTTP request and proxy access logs.
+                                let share_url = crate::api::sbuf!(origin, "/requests#invite=", url_encode(&code));
                                 details.push(d::div_t("field-hint mono sensitive-text brk-word", share_url.clone()));
                                 actions.push(d::btn("btn xs primary", "Copy Invite Link", move || {
                                     copy_to_clipboard(app, &share_url, "Invite link copied");
@@ -3278,7 +3269,7 @@ fn render_users_invites_tab(app: AppState, st: ReqState) -> AnyView {
     );
 
     d::el(
-        "",
+        "stack",
         vec![
             d::show_if(
                 move || !requests_portal_available(app),
@@ -5409,14 +5400,25 @@ mod tests {
 
     #[test]
     fn new_enabled_admin_needs_a_browser_login() {
-        use super::new_admin_login_error;
-        assert!(new_admin_login_error("admin", true, "alex", "", "").is_some());
-        assert!(new_admin_login_error("admin", true, "__alex", "", "a-password").is_some());
+        use super::new_account_login_error;
+        assert!(new_account_login_error("admin", true, "alex", "", "").is_some());
+        assert!(new_account_login_error("admin", true, "__alex", "", "a-password").is_some());
         assert!(
-            new_admin_login_error("admin", true, "__alex", "a@example.org", "a-password").is_none()
+            new_account_login_error("admin", true, "__alex", "a@example.org", "a-password")
+                .is_none()
         );
-        assert!(new_admin_login_error("admin", false, "alex", "", "").is_none());
-        assert!(new_admin_login_error("requester", true, "alex", "", "").is_none());
+        assert!(new_account_login_error("admin", false, "alex", "", "").is_none());
+        assert!(new_account_login_error("requester", true, "alex", "", "").is_none());
+        assert!(new_account_login_error("requester", true, "__alex", "", "a-password").is_some());
+        assert!(new_account_login_error(
+            "manager",
+            true,
+            "__alex",
+            "__a@example.org",
+            "a-password"
+        )
+        .is_some());
+        assert!(new_account_login_error("requester", false, "__alex", "", "").is_none());
     }
 
     #[test]
@@ -5665,6 +5667,11 @@ mod tests {
             ..requester.clone()
         };
         assert!(!is_requests_portal_available(&admin, false, false));
+        let off = AuthSession::verified(&crate::json_lite::json!({
+            "authenticated":true, "kind":"session", "role":"requester",
+            "user_id":"viewer", "requests_available":false
+        }));
+        assert!(!is_requests_portal_available(&off, false, false));
         // When modules are explicitly loaded, never infer over a disabled module.
         assert!(!is_requests_portal_available(&requester, true, false));
         assert!(is_requests_portal_available(&requester, true, true));

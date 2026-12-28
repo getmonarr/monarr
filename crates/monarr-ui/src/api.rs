@@ -771,8 +771,22 @@ fn diagnostic_area(path: &str) -> &'static str {
     }
 }
 
+thread_local! {
+    static ADMIN_SHELL_ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Only a signed-in administrator may submit client diagnostics. In particular,
+/// reporting a household member's failed request would generate another 403.
+pub(crate) fn enable_admin_diagnostics() {
+    ADMIN_SHELL_ACTIVE.set(true);
+    leptos::prelude::on_cleanup(|| ADMIN_SHELL_ACTIVE.set(false));
+}
+
 #[inline(never)]
 fn report_client_error(path: &str, status: u16) {
+    if !ADMIN_SHELL_ACTIVE.get() {
+        return;
+    }
     // Never submit an item path, query, server reply or credential as telemetry.
     let tab = diagnostic_area(path);
     let message = format!("HTTP {status}");
