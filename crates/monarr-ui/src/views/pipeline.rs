@@ -1717,6 +1717,8 @@ struct TransferClients {
     qbit: bool,
     torrent: bool,
     external_torrent: bool,
+    qbit_writable: bool,
+    mycelium: bool,
     mycelium_live: bool,
     nzb: bool,
     online: bool,
@@ -1794,6 +1796,8 @@ fn transfer_clients(
             result.nzb |= nzb;
             result.torrent |= !nzb;
             result.external_torrent |= !nzb && !swarm;
+            result.qbit_writable |= qbit;
+            result.mycelium |= swarm;
         }
     }
     result
@@ -1965,6 +1969,21 @@ fn render_add_transfer_modal(
     let share_mode_in = d::sig_str("");
     let share_act_in = d::sig_str("");
     let forced_in = d::sig_bool(false);
+    let submitting = d::sig_bool(false);
+    // A change in client health must never silently reroute a selected file.
+    let destination = d::sig_str("");
+    Effect::new(move |_| {
+        if app.transfer_add_open.get() && destination.with_untracked(String::is_empty) {
+            destination.set(
+                if clients.get_untracked().mycelium_only() {
+                    "mycelium"
+                } else {
+                    "auto"
+                }
+                .into(),
+            );
+        }
+    });
 
     k::show_if(
         Box::new(move || app.transfer_add_open.get()),
@@ -2074,11 +2093,28 @@ fn render_add_transfer_modal(
                 let filename = torrent_filename.get();
                 let nzb = (filename.is_empty() && !client.torrent)
                     || filename.to_ascii_lowercase().ends_with(".nzb");
-                let supported = if nzb { client.nzb } else { client.torrent };
-                let mycelium = !nzb && client.mycelium_only();
+                let selected = destination.get();
+                let mycelium = !nzb && selected == "mycelium";
+                let supported = if nzb {
+                    client.nzb
+                } else if mycelium {
+                    client.mycelium
+                } else {
+                    selected == "auto" && client.external_torrent
+                };
                 let stage_only = mycelium && !client.mycelium_live;
+                if !nzb && ((client.mycelium && client.external_torrent) || !supported) {
+                    body.push(d::field_select(
+                        "Torrent destination",
+                        destination,
+                        &[
+                            ("auto", "Use tracker routing rules"),
+                            ("mycelium", "Private Mycelium torrent"),
+                        ],
+                    ));
+                }
                 if !supported {
-                    body.push(crate::components::dom::p_s("banner warn", "No writable client accepts this file type. Clear the file to choose another."));
+                    body.push(crate::components::dom::p_s("banner warn", "This destination is unavailable for the selected file. Choose a writable client or clear the file."));
                 } else if nzb {
                     body.push(d::field_input(
                         "Usenet instance ID",
@@ -2092,23 +2128,28 @@ fn render_add_transfer_modal(
                         tags_in,
                     ));
                     body.push(k::check("Start paused", paused_in));
-                } else if stage_only {
-                    body.push(crate::components::dom::p_s(
-                        "field-hint",
-                        "Peer connection unavailable. Save the transfer paused and resume it when connected.",
-                    ));
                 } else if mycelium {
-                    body.push(k::check("Start paused", paused_in));
+                    body.push(d::p_s("field-hint", "Mycelium saves each private hybrid .torrent in a separate folder in its seed storage."));
+                    if stage_only {
+                        body.push(d::p_s(
+                            "banner warn",
+                            "Peer connection unavailable. Save paused, then resume when connected.",
+                        ));
+                    } else {
+                        body.push(k::check("Start paused", paused_in));
+                    }
                 } else {
-                    body.push(d::field_input(
-                        "Or Magnet URI",
-                        "magnet:?xt=urn:btih:...",
-                        magnet_in,
-                    ));
+                    if filename.is_empty() {
+                        body.push(d::field_input(
+                            "Or paste a magnet link",
+                            "magnet:?xt=urn:btih:...",
+                            magnet_in,
+                        ));
+                    }
 
                     // Target qBit instance + Live Category selector
                     let insts = app.qbit_instances.get();
-                    if insts.len() > 1 {
+                    if client.qbit_writable && insts.len() > 1 {
                         let mut i_opts =
                             vec![(String::new(), "Auto / Default Instance".to_string())];
                         for i in &insts {
@@ -2131,7 +2172,7 @@ fn render_add_transfer_modal(
                     }
 
                     let live_cats = qbit_categories.get();
-                    if !live_cats.is_empty() {
+                    if client.qbit_writable && !live_cats.is_empty() {
                         let c_opts = cat_opts_from_values("No Category / Custom Below", &live_cats);
                         body.push(d::label_field(
                             "",
@@ -2160,114 +2201,149 @@ fn render_add_transfer_modal(
                         "/downloads/tv",
                         save_path_in,
                     ));
-                    body.push(d::el(
-                        "flex wrap g-10",
-                        vec![
-                            k::check("Start paused / stopped", paused_in),
-                            k::check("Force start", forced_in),
-                            k::check("Auto TMM", auto_tmm_in),
-                            k::check("seedMode (skip hash check)", skip_hash_in),
-                            k::check("Add to top of queue", top_queue_in),
-                        ],
-                    ));
-                    body.push(d::details_box(
-                        "subbox",
-                        "",
-                        d::text("Advanced qBittorrent Options (Layout, Stop Condition, Limits)"),
-                        vec![d::el(
-                            "stack g-8 mt-10",
-                            vec![
-                                crate::components::dom::el2(
-                                    "two-col",
-                                    d::field_select(
-                                        "Content Layout",
-                                        layout_in,
-                                        &[
-                                            ("", "Client Default"),
-                                            ("Original", "Original"),
-                                            ("Subfolder", "Create Subfolder"),
-                                            ("NoSubfolder", "Don't Create Subfolder"),
-                                        ],
+                    body.push(k::check("Start paused", paused_in));
+                    if client.qbit_writable {
+                        body.push(d::details_box(
+                            "subbox",
+                            "",
+                            d::text("Advanced qBittorrent options"),
+                            vec![d::el(
+                                "stack g-8 mt-10",
+                                vec![
+                                    k::check("Force start", forced_in),
+                                    k::check("Manage folders automatically", auto_tmm_in),
+                                    k::check(
+                                        "Skip file verification (trusted existing files only)",
+                                        skip_hash_in,
                                     ),
-                                    d::field_select(
-                                        "Stop Condition",
-                                        stop_cond_in,
-                                        &[
-                                            ("", "None"),
-                                            ("MetadataReceived", "Metadata Received"),
-                                            ("FilesChecked", "Files Checked"),
-                                        ],
-                                    ),
-                                ),
-                                d::field_input("Rename Torrent (optional)", "", rename_in),
-                                k::check("Use Incomplete / Download Path", use_dl_path_in),
-                                d::show_if_boxed(
-                                    Box::new(move || use_dl_path_in.get()),
-                                    Box::new(move || {
-                                        d::field_input(
-                                            "Download Path",
-                                            "/downloads/incomplete",
-                                            dl_path_in,
-                                        )
-                                    }),
-                                ),
-                                d::el(
-                                    "two-col",
-                                    vec![
-                                        d::num_field(
-                                            "DL Limit (KiB/s)",
-                                            "0",
-                                            "",
-                                            "Unlimited",
-                                            dl_lim_in,
-                                        ),
-                                        d::num_field(
-                                            "UL Limit (KiB/s)",
-                                            "0",
-                                            "",
-                                            "Unlimited",
-                                            ul_lim_in,
-                                        ),
-                                        d::num_field("Ratio Limit", "", "0.1", "Default", ratio_in),
-                                        d::num_field(
-                                            "Seed Time (mins)",
-                                            "",
-                                            "",
-                                            "Default",
-                                            seed_mins_in,
-                                        ),
-                                        d::num_field(
-                                            "Inactive Limit (mins)",
-                                            "",
-                                            "",
-                                            "Default",
-                                            inactive_mins_in,
-                                        ),
+                                    k::check("Add to top of queue", top_queue_in),
+                                    crate::components::dom::el2(
+                                        "two-col",
                                         d::field_select(
-                                            "Share Limits Mode (qBit 5.3+)",
-                                            share_mode_in,
+                                            "Content Layout",
+                                            layout_in,
                                             &[
                                                 ("", "Client Default"),
-                                                ("Default", "Default"),
-                                                ("MatchAny", "Match Any"),
-                                                ("MatchAll", "Match All"),
+                                                ("Original", "Original"),
+                                                ("Subfolder", "Create Subfolder"),
+                                                ("NoSubfolder", "Don't Create Subfolder"),
                                             ],
                                         ),
                                         d::field_select(
-                                            "Share Limit Action (qBit 5+)",
-                                            share_act_in,
+                                            "Stop Condition",
+                                            stop_cond_in,
                                             &[
-                                                ("", "Client Default"),
-                                                ("Default", "Default"),
-                                                ("Stop", "Stop / Pause"),
-                                                ("EnableSuperSeeding", "Enable Super-Seeding"),
+                                                ("", "None"),
+                                                ("MetadataReceived", "Metadata Received"),
+                                                ("FilesChecked", "Files Checked"),
                                             ],
                                         ),
-                                    ],
-                                ),
-                            ],
-                        )],
-                    ));
+                                    ),
+                                    d::field_input("Rename Torrent (optional)", "", rename_in),
+                                    k::check("Use Incomplete / Download Path", use_dl_path_in),
+                                    d::show_if_boxed(
+                                        Box::new(move || use_dl_path_in.get()),
+                                        Box::new(move || {
+                                            d::field_input(
+                                                "Download Path",
+                                                "/downloads/incomplete",
+                                                dl_path_in,
+                                            )
+                                        }),
+                                    ),
+                                    d::el(
+                                        "two-col",
+                                        vec![
+                                            d::num_field(
+                                                "DL Limit (KiB/s)",
+                                                "0",
+                                                "",
+                                                "Unlimited",
+                                                dl_lim_in,
+                                            ),
+                                            d::num_field(
+                                                "UL Limit (KiB/s)",
+                                                "0",
+                                                "",
+                                                "Unlimited",
+                                                ul_lim_in,
+                                            ),
+                                            d::num_field(
+                                                "Ratio Limit",
+                                                "",
+                                                "0.1",
+                                                "Default",
+                                                ratio_in,
+                                            ),
+                                            d::num_field(
+                                                "Seed Time (mins)",
+                                                "",
+                                                "",
+                                                "Default",
+                                                seed_mins_in,
+                                            ),
+                                            d::num_field(
+                                                "Inactive Limit (mins)",
+                                                "",
+                                                "",
+                                                "Default",
+                                                inactive_mins_in,
+                                            ),
+                                            d::field_select(
+                                                "Share Limits Mode (qBit 5.3+)",
+                                                share_mode_in,
+                                                &[
+                                                    ("", "Client Default"),
+                                                    ("Default", "Default"),
+                                                    ("MatchAny", "Match Any"),
+                                                    ("MatchAll", "Match All"),
+                                                ],
+                                            ),
+                                            d::field_select(
+                                                "Share Limit Action (qBit 5+)",
+                                                share_act_in,
+                                                &[
+                                                    ("", "Client Default"),
+                                                    ("Default", "Default"),
+                                                    ("Stop", "Stop / Pause"),
+                                                    ("EnableSuperSeeding", "Enable Super-Seeding"),
+                                                ],
+                                            ),
+                                        ],
+                                    ),
+                                ],
+                            )],
+                        ));
+                    }
+                }
+                let qbit = !mycelium && !nzb && client.qbit_writable;
+                let conflict = move || qbit && forced_in.get() && paused_in.get();
+                if supported && !stage_only {
+                    body.push(k::dyn_v(Box::new(move || {
+                        if conflict() {
+                            return d::p_s(
+                                "banner warn",
+                                "Turn off Force start or clear Start paused before adding.",
+                            );
+                        }
+                        let dest = if nzb {
+                            "Usenet download folder"
+                        } else if mycelium {
+                            "Mycelium seed storage"
+                        } else if qbit && auto_tmm_in.get() {
+                            "Client-managed folder"
+                        } else if save_path_in.with(|p| p.trim().is_empty()) {
+                            "Client’s default download folder"
+                        } else {
+                            "Save path above"
+                        };
+                        let when = if paused_in.get() {
+                            "Waits for you to resume"
+                        } else {
+                            "Starts when the client is ready"
+                        };
+                        d::p_t("field-hint", format!("{dest} · {when}"))
+                    })));
                 }
                 body.push(k::btn_dis(
                     "btn primary",
@@ -2280,12 +2356,15 @@ fn render_add_transfer_modal(
                     },
                     Box::new(move || {
                         !supported
+                            || submitting.get() || conflict()
                             || torrent_reading.get()
                             || ((nzb || mycelium) && torrent_b64.with(Option::is_none))
                     }),
                     "",
                     Box::new(move || {
-                        if !supported || torrent_reading.get_untracked() {
+                        if !supported || submitting.get_untracked() || untrack(conflict)
+                            || clients.get_untracked() != client || destination.get_untracked() != selected
+                            || torrent_reading.get_untracked() {
                             return;
                         }
                         let b64 = torrent_b64.get_untracked();
@@ -2329,15 +2408,15 @@ fn render_add_transfer_modal(
                             if !tgs.is_empty() {
                                 req_body.insert("tags".into(), json!(tgs));
                             }
-                            insert_opt_str(
-                                &mut req_body,
-                                "instance_id",
-                                if nzb { nzb_instance } else { inst_in },
-                            );
+                            if nzb || qbit {
+                                insert_opt_str(&mut req_body, "instance_id", if nzb { nzb_instance } else { inst_in });
+                            }
                             insert_flag(&mut req_body, "paused", paused_in);
                         }
                         if !nzb && !mycelium {
                             insert_opt_str(&mut req_body, "save_path", save_path_in);
+                        }
+                        if qbit {
                             insert_flag(&mut req_body, "forced", forced_in);
                             insert_flag(&mut req_body, "auto_tmm", auto_tmm_in);
                             insert_flag(&mut req_body, "skip_hash_check", skip_hash_in);
@@ -2370,13 +2449,17 @@ fn render_add_transfer_modal(
                             insert_opt_str(&mut req_body, "share_limits_mode", share_mode_in);
                             insert_opt_str(&mut req_body, "share_limit_action", share_act_in);
                         }
+                        submitting.set(true);
                         spawn_req_res(
                             "POST",
                             "/api/v1/transfers".to_string(),
                             Some(Value::Object(req_body)),
-                            Box::new(move |res| match res {
+                            Box::new(move |res| {
+                                let _ = submitting.try_set(false);
+                                match res {
                                 Ok(_) => {
                                     app.transfer_add_open.set(false);
+                                    let _ = destination.try_set(String::new());
                                     let _ = magnet_in.try_set(String::new());
                                     let _ = nzb_instance.try_set(String::new());
                                     let _ = cat_in.try_set(String::new());
@@ -2393,8 +2476,8 @@ fn render_add_transfer_modal(
                                     );
                                     app.trigger_refresh();
                                 }
-                                Err(e) => app.toast("danger", e.to_string()),
-                            }),
+                                Err(e) => app.toast("danger", format!("Couldn’t confirm the transfer. Check the queue before retrying. {e}")),
+                            }}),
                         );
                     }),
                 ));
@@ -8080,6 +8163,8 @@ mod tests {
         let writable = [json!({"reachable":true})];
         let mixed = transfer_clients(&route, &writable, active, false, false);
         assert!(mixed.torrent && !mixed.mycelium_only() && mixed.nzb);
+        assert!(mixed.mycelium && !mixed.mycelium_live && mixed.qbit_writable);
+        assert!(!locked.mycelium && !local.qbit_writable);
         let timeout = json!({
             "registered_backends":["monarr_swarm"],
             "clients":[{"backend":"monarr_swarm","api_version":null,"reachable":false}]

@@ -405,9 +405,10 @@ function startServer(assets, state) {
       if (p === '/api/v1/swarm/ingest/preview') {
         return jsonResp(res, 200, {
           dry_run: true,
-          candidates: 2,
-          would_publish: 1,
-          blocked_exclusive_source: 1,
+          preview: { count: 2, items: [
+            {media_file_id: 'test-1', disposition: 'publish', reason: 'Eligible'},
+            {media_file_id: 'test-2', disposition: 'blocked_exclusive_source', reason: 'Exclusive source'}
+          ] },
         });
       }
       if (body.dry_run !== false) {
@@ -585,12 +586,13 @@ async function main() {
     await page.locator('input[type="password"]').fill('svch1.test-voucher-value');
     await page.getByRole('button', { name: 'Preview Voucher' }).click();
     await page.waitForSelector('.swarm-confirm');
+    assert.ok(!(await page.locator('.swarm-confirm').textContent()).includes('svch1.test-voucher-value'), 'echoed voucher must not reach the confirmation');
     assert.equal(await page.locator('input[type="password"]').inputValue(), '', 'voucher input must clear after preview');
     await page.getByRole('button', { name: 'Cancel' }).click();
     await page.getByRole('button', { name: 'Reconcile Pending Voucher' }).click();
     await page.waitForSelector('.swarm-confirm');
     const recTxt = await page.locator('.swarm-confirm').innerText();
-    assert.ok(recTxt.includes('vouchers/reconcile'), 'reconcile button must trigger 2-phase voucher reconcile preview');
+    assert.ok(recTxt.includes('Check pending voucher') && !recTxt.includes('confirm_token'), 'reconcile button must trigger 2-phase voucher reconcile preview');
     await page.getByRole('button', { name: 'Cancel' }).click();
 
     // Cluster Tree panel (light theme screenshot) + 2-phase confirm
@@ -598,7 +600,7 @@ async function main() {
     await page.waitForSelector('.swarm-depth-4');
     await setPrefs(page, 'light', 'comfortable', false);
     await page.screenshot({ path: path.join(SHOT_DIR, 'swarm_desktop_light_tree.png'), fullPage: true });
-    const freeze = page.getByRole('button', { name: 'Freeze Subtree' }).first();
+    const freeze = page.getByRole('button', { name: 'Review invite freeze' }).first();
     await freeze.click();
     await page.waitForSelector('text=Paste signed JSON matching this member');
     assert.equal(await page.locator('.swarm-confirm').count(), 0);
@@ -606,7 +608,7 @@ async function main() {
     await page.getByLabel('Signed order or certificate (JSON)').fill(JSON.stringify(order));
     await freeze.click();
     await page.waitForSelector('.swarm-confirm');
-    await page.getByRole('button', { name: 'Confirm & Apply' }).click();
+    await page.getByRole('button', { name: 'Freeze invitations' }).click();
     await page.waitForTimeout(300);
     const appliedFreeze = state.appliedActions.find(a => a.path === '/api/v1/swarm/subtree-freeze');
     assert.ok(appliedFreeze, 'confirmed freeze must apply');
@@ -624,8 +626,10 @@ async function main() {
     // Ingest Policy panel + dry-run batch preview
     await page.getByRole('tab', { name: 'Ingest Policy' }).click();
     await page.waitForSelector('text=4-Wall BTN/PTP Isolation Lock Active');
-    await page.getByRole('button', { name: 'Run Dry-Run Preview' }).click();
-    await page.waitForSelector('.swarm-fenced');
+    await page.getByRole('button', { name: 'Check imported files' }).click();
+    await page.getByText('2 checked · 1 would publish · 0 would cross-seed · 1 excluded').waitFor();
+    await page.getByText('File decisions and reasons').click();
+    await page.getByText(/test-2 · Exclusive source/).waitFor();
     await page.screenshot({ path: path.join(SHOT_DIR, 'swarm_desktop_dark_ingest.png'), fullPage: true });
 
     // Incognito blur verification

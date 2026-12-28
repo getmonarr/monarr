@@ -157,7 +157,11 @@ fn render(st: &Rc<RefCell<SwarmState>>, data: &JsValue) -> Result<(), JsValue> {
 
             let acts = el(&doc, "div", "flex wrap")?;
             for (label, field, endpoint) in [
-                ("Freeze Subtree", "order", "/api/v1/swarm/subtree-freeze"),
+                (
+                    "Review invite freeze",
+                    "order",
+                    "/api/v1/swarm/subtree-freeze",
+                ),
                 ("Adopt", "certificate", "/api/v1/swarm/adopt"),
             ] {
                 let target = member.clone();

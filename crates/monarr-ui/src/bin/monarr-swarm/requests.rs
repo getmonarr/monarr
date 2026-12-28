@@ -134,12 +134,13 @@ fn render(
         &form,
         &btn_click(&doc, "btn sm primary", "Preview Request", move || {
             let title = ti.value().trim().to_string();
-            let bp = bi
-                .value()
-                .trim()
-                .parse::<f64>()
-                .unwrap_or(1000.0)
-                .max(1000.0);
+            let Some(milli) = super::pledge_milli_points(bi.value().trim()) else {
+                set_status(
+                    &st_cr,
+                    "Enter at least 1,000 BP, with up to three decimal places.",
+                );
+                return;
+            };
             if title.is_empty() {
                 set_status(&st_cr, "Enter a request title");
                 return;
@@ -147,7 +148,7 @@ fn render(
             let p = js_sys::Object::new();
             obj_set(&p, "title", JsValue::from_str(&title));
             obj_set(&p, "media_kind", JsValue::from_str(ki.value().trim()));
-            obj_set(&p, "escrow_mbp", JsValue::from_f64(bp * 1000.0));
+            obj_set(&p, "escrow_mbp", JsValue::from_f64(milli as f64));
             obj_set(&p, "notes", JsValue::from_str(ni.value().trim()));
             request_two_phase(Rc::clone(&st_cr), "/api/v1/swarm/requests", p);
         })?,

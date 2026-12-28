@@ -6,6 +6,8 @@
 #[cfg(target_arch = "wasm32")]
 mod bounties;
 #[cfg(target_arch = "wasm32")]
+mod confirm;
+#[cfg(target_arch = "wasm32")]
 mod ingest;
 #[cfg(target_arch = "wasm32")]
 mod repairs;
@@ -35,6 +37,32 @@ use web_sys::{
 };
 
 fn main() {}
+
+// Keep the posted amount exact through the JSON number round trip.
+#[cfg(any(target_arch = "wasm32", test))]
+fn pledge_milli_points(input: &str) -> Option<u64> {
+    let (whole, fraction) = input.split_once('.').unwrap_or((input, ""));
+    if fraction.len() > 3 || !fraction.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let milli = whole
+        .parse::<u64>()
+        .ok()?
+        .checked_mul(1000)?
+        .checked_add(format!("{fraction:0<3}").parse::<u64>().ok()?)?;
+    (1_000_000..=(1_u64 << 53) - 1)
+        .contains(&milli)
+        .then_some(milli)
+}
+
+#[test]
+fn request_amounts_are_exact_and_never_rounded_up_to_the_minimum() {
+    for value in ["", "999.999", "1e4", "0", "1000.0001", "9007199254741"] {
+        assert_eq!(pledge_milli_points(value), None);
+    }
+    assert_eq!(pledge_milli_points("1000.07"), Some(1_000_070));
+    assert_eq!(pledge_milli_points("1001.001"), Some(1_001_001));
+}
 
 /// A preview belongs to one intent in a panel. Once submitted, the outcome
 /// belongs to the mounted console and survives panel navigation.
@@ -121,7 +149,7 @@ impl Panel {
 #[cfg(target_arch = "wasm32")]
 pub(crate) struct PendingConfirm {
     pub endpoint: String,
-    pub action: String,
+    pub action: &'static str,
     pub confirm_token: String,
     pub expires_in_secs: i64,
     pub payload_obj: js_sys::Object,
@@ -624,7 +652,6 @@ pub(crate) fn request_two_phase(
                     set_status(&st, "Preview returned no confirm token");
                     return;
                 }
-                let action = get_str(&v, "action");
                 let expires = get_num(&v, "expires_in_secs") as i64;
                 let preview = get_val(&v, "preview");
                 let repair = endpoint == repairs::ENDPOINT;
@@ -638,17 +665,11 @@ pub(crate) fn request_two_phase(
                     return;
                 }
                 let can_apply = !repair || get_bool(&preview, "can_rebuild");
-                let preview_text = if repair {
-                    repairs::preview_text(&preview)
-                } else {
-                    js_sys::JSON::stringify_with_replacer_and_space(
-                        &preview,
-                        &JsValue::NULL,
-                        &JsValue::from_f64(2.0),
-                    )
-                    .ok()
-                    .and_then(|s| s.as_string())
-                    .unwrap_or_else(|| "{}".to_string())
+                let Some((action, preview_text)) = confirm::summary(endpoint, &payload, &preview)
+                else {
+                    show_confirm_msg(&st, "banner danger", "The server did not return enough detail to review this change. Nothing was sent for approval.");
+                    set_status(&st, "Review unavailable");
+                    return;
                 };
                 st.borrow_mut().confirm = Some(PendingConfirm {
                     endpoint: endpoint.to_string(),
@@ -670,7 +691,12 @@ pub(crate) fn request_two_phase(
                 );
             }
             Err(e) => {
-                show_confirm_msg(&st, "banner danger", &format!("Preview failed: {e}"));
+                let message = if endpoint.ends_with("/redeem") {
+                    "Check the voucher and membership status before trying again.".to_string()
+                } else {
+                    format!("Review failed. {e}")
+                };
+                show_confirm_msg(&st, "banner danger", &message);
                 set_status(&st, "Preview failed");
             }
         }
@@ -699,7 +725,7 @@ fn render_confirm(st: &Rc<RefCell<SwarmState>>, intent: u64) {
             return;
         };
         (
-            c.action.clone(),
+            c.action,
             c.expires_in_secs,
             c.preview_text.clone(),
             c.endpoint == repairs::ENDPOINT,
@@ -718,118 +744,116 @@ fn render_confirm(st: &Rc<RefCell<SwarmState>>, intent: u64) {
             "More space may be needed".into()
         }
     } else {
-        format!("Review {} · valid for {ttl}s", action.replace('_', " "))
+        format!("{action}? · Review valid for {ttl}s")
     };
     if let Ok(h) = el_text(&doc, "strong", "", &title) {
         let _ = panel.append_child(&h);
     }
-    if let Ok(pre) = el_text(
-        &doc,
-        if repair { "p" } else { "pre" },
-        "swarm-fenced sensitive-text",
-        &preview_text,
-    ) {
+    if let Ok(pre) = el_text(&doc, "p", "swarm-fenced sensitive-text", &preview_text) {
         let _ = panel.append_child(&pre);
     }
     if let Ok(row) = el(&doc, "div", "flex wrap") {
         let st_ok = Rc::clone(st);
         if can_apply {
-            if let Ok(ok_btn) = btn_click(
-                &doc,
-                "btn sm primary",
-                if repair {
-                    "Rebuild files"
-                } else {
-                    "Confirm & Apply"
-                },
-                move || {
-                    let (c, epoch) = {
-                        let mut s = st_ok.borrow_mut();
-                        if s.confirm.is_none() || !s.action.submit(intent) {
+            if let Ok(ok_btn) = btn_click(&doc, "btn sm primary", action, move || {
+                if st_ok
+                    .borrow()
+                    .doc
+                    .document_element()
+                    .and_then(|e| e.get_attribute("data-incognito"))
+                    .as_deref()
+                    == Some("true")
+                {
+                    set_status(&st_ok, "Turn off Private mode to review the details first.");
+                    return;
+                }
+                let (c, epoch) = {
+                    let mut s = st_ok.borrow_mut();
+                    if s.confirm.is_none() || !s.action.submit(intent) {
+                        return;
+                    }
+                    (
+                        s.confirm.take().expect("checked pending confirmation"),
+                        s.epoch,
+                    )
+                };
+                obj_set(&c.payload_obj, "dry_run", JsValue::from_bool(false));
+                obj_set(
+                    &c.payload_obj,
+                    "confirm_token",
+                    JsValue::from_str(&c.confirm_token),
+                );
+                let st_r = Rc::clone(&st_ok);
+                show_confirm_msg(&st_r, "banner info", "Applying confirmed action…");
+                set_status(&st_r, "Applying…");
+                spawn_local(async move {
+                    let res = api_json("POST", &c.endpoint, Some(&c.payload_obj)).await;
+                    {
+                        let mut s = st_r.borrow_mut();
+                        if s.action.intent != intent || !s.action.applying {
                             return;
                         }
-                        (
-                            s.confirm.take().expect("checked pending confirmation"),
-                            s.epoch,
-                        )
-                    };
-                    obj_set(&c.payload_obj, "dry_run", JsValue::from_bool(false));
-                    obj_set(
-                        &c.payload_obj,
-                        "confirm_token",
-                        JsValue::from_str(&c.confirm_token),
-                    );
-                    let st_r = Rc::clone(&st_ok);
-                    show_confirm_msg(&st_r, "banner info", "Applying confirmed action…");
-                    set_status(&st_r, "Applying…");
-                    spawn_local(async move {
-                        let res = api_json("POST", &c.endpoint, Some(&c.payload_obj)).await;
-                        {
-                            let mut s = st_r.borrow_mut();
-                            if s.action.intent != intent || !s.action.applying {
-                                return;
+                        s.action.finish();
+                    }
+                    match res {
+                        Ok(result) => {
+                            if is_live(&st_r, epoch) {
+                                let p = st_r.borrow().active;
+                                switch_panel(&st_r, p);
                             }
-                            s.action.finish();
-                        }
-                        match res {
-                            Ok(result) => {
-                                if is_live(&st_r, epoch) {
-                                    let p = st_r.borrow().active;
-                                    switch_panel(&st_r, p);
-                                }
-                                if c.endpoint == repairs::ENDPOINT {
-                                    if !is_live(&st_r, epoch)
-                                        && st_r.borrow().active == Panel::Standing
-                                    {
-                                        switch_panel(&st_r, Panel::Standing);
-                                    }
-                                    show_confirm_msg(
-                                        &st_r,
-                                        "banner info",
-                                        "Check File repairs in Standing & Economy for the result.",
-                                    );
-                                } else if c.endpoint == "/api/v1/swarm/invites" {
-                                    let invite = get_val(&result, "invite");
-                                    if let Some(text) = invite
-                                        .is_object()
-                                        .then(|| js_sys::JSON::stringify(&invite).ok())
-                                        .flatten()
-                                        .and_then(|s| s.as_string())
-                                    {
-                                        show_confirm_msg(&st_r, "banner info", "Copy the signed invite now and share it privately. Refreshing clears this view.");
-                                        let s = st_r.borrow();
-                                        if let Ok(pre) = el_text(
-                                            &s.doc,
-                                            "pre",
-                                            "swarm-fenced sensitive-text",
-                                            &text,
-                                        ) {
-                                            let _ = s.confirm_el.append_child(&pre);
-                                        }
-                                    } else {
-                                        show_confirm_msg(&st_r, "banner danger", "The server did not return an invite. Check your quota before retrying.");
-                                    }
-                                } else {
-                                    show_confirm_msg(
-                                        &st_r,
-                                        "banner info",
-                                        "Confirmed and applied.",
-                                    );
-                                }
-                            }
-                            Err(e) => {
-                                if c.endpoint == repairs::ENDPOINT
-                                    && st_r.borrow().active == Panel::Standing
+                            if c.endpoint == repairs::ENDPOINT {
+                                if !is_live(&st_r, epoch) && st_r.borrow().active == Panel::Standing
                                 {
                                     switch_panel(&st_r, Panel::Standing);
                                 }
-                                show_confirm_msg(&st_r, "banner danger", &format!("Could not confirm the result. Check the current state before retrying. {e}"));
-                                set_status(&st_r, "Result unconfirmed");
+                                show_confirm_msg(
+                                    &st_r,
+                                    "banner info",
+                                    "Check File repairs in Standing & Economy for the result.",
+                                );
+                            } else if c.endpoint == "/api/v1/swarm/invites" {
+                                let invite = get_val(&result, "invite");
+                                if let Some(text) = invite
+                                    .is_object()
+                                    .then(|| js_sys::JSON::stringify(&invite).ok())
+                                    .flatten()
+                                    .and_then(|s| s.as_string())
+                                {
+                                    show_confirm_msg(&st_r, "banner info", "Copy the signed invite now and share it privately. Refreshing clears this view.");
+                                    let s = st_r.borrow();
+                                    if let Ok(pre) =
+                                        el_text(&s.doc, "pre", "swarm-fenced sensitive-text", &text)
+                                    {
+                                        let _ = s.confirm_el.append_child(&pre);
+                                    }
+                                } else {
+                                    show_confirm_msg(&st_r, "banner danger", "The server did not return an invite. Check your quota before retrying.");
+                                }
+                            } else {
+                                show_confirm_msg(
+                                    &st_r,
+                                    "banner info",
+                                    &format!("{} · Done", c.action),
+                                );
                             }
                         }
-                    });
-                },
-            ) {
+                        Err(e) => {
+                            let e = if c.endpoint.contains("/vouchers/") {
+                                "Check pending vouchers.".to_string()
+                            } else {
+                                e
+                            };
+                            if c.endpoint == repairs::ENDPOINT
+                                && st_r.borrow().active == Panel::Standing
+                            {
+                                switch_panel(&st_r, Panel::Standing);
+                            }
+                            show_confirm_msg(&st_r, "banner danger", &format!("Could not confirm the result. Check the current state before retrying. {e}"));
+                            set_status(&st_r, "Result unconfirmed");
+                        }
+                    }
+                });
+            }) {
                 let _ = row.append_child(&ok_btn);
             }
         }

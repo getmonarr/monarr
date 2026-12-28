@@ -294,6 +294,8 @@ runWithBrowserSession(async ({ page, base, errors }) => {
   await report.getByText('Working', { exact: true }).waitFor();
   await report.getByText(/Tracker list locked/).waitFor();
   const notice = report.locator('.inspect-notice');
+  assert.equal(await notice.getByRole('button', { name: 'Remove', exact: true }).count(), 0);
+  await notice.getByText('More actions', { exact: true }).click();
   for (const label of ['Find another release', 'Blocklist', 'Remove', 'Open in Library']) {
     await notice.getByRole('button', { name: label, exact: true }).waitFor();
   }

@@ -394,16 +394,14 @@ pub(super) fn diagnosis(app: AppState, inspector: Inspector, hash: String) -> An
         }
         if writable && (stalled || tab == "trackers") && inspection::valid_hash(&hash) {
             let target = hash.clone();
-            if body.is_empty() {
-                body.push(crate::components::dom::div_s(
-                    "inspect-explanation",
-                    "Ask the tracker for an updated peer list.",
-                ));
-            }
+            body.push(crate::components::dom::div_s(
+                "inspect-explanation",
+                "Request peers asks the tracker for more connections.",
+            ));
             actions.push(d::btn_dyn_title(
                 if stalled { "btn primary" } else { "btn" },
                 Box::new(move || matches!(request.get(), Some(Request::Sending | Request::Sent))),
-                Box::new(|| "Reannounce this transfer to its trackers"),
+                Box::new(|| "Ask the tracker for more connections"),
                 Box::new(move || {
                     match request.get() {
                         None => "Request peers",
@@ -426,17 +424,18 @@ pub(super) fn diagnosis(app: AppState, inspector: Inspector, hash: String) -> An
                 }
             }
             if writable {
+                let mut extra = Vec::new();
                 if lt.as_ref().is_some_and(|l| l.blocklisted) {
-                    actions.push(crate::components::dom::badge_s("warn", "Blocklisted"));
+                    extra.push(crate::components::dom::badge_s("warn", "Blocklisted"));
                 } else {
                     let h_b = hash.clone();
-                    actions.push(d::btn("btn", "Blocklist", move || {
+                    extra.push(d::btn("btn", "Blocklist", move || {
                         app.danger_confirm.set(Some(blocklist_confirm(h_b.clone())))
                     }));
                 }
                 let h_r = hash.clone();
                 let meta = remove_meta.get();
-                actions.push(d::btn("btn danger", "Remove", move || {
+                extra.push(d::btn("btn danger", "Remove", move || {
                     let (label, is_private, tracker) = meta
                         .clone()
                         .unwrap_or_else(|| (h_r.clone(), false, String::new()));
@@ -447,6 +446,12 @@ pub(super) fn diagnosis(app: AppState, inspector: Inspector, hash: String) -> An
                         tracker,
                     }));
                 }));
+                actions.push(d::details_box(
+                    "inspect-more",
+                    "btn",
+                    d::text("More actions"),
+                    extra,
+                ));
             }
             if can_search {
                 if let Some(ref title) = lt {

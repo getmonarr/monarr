@@ -129,12 +129,17 @@ fn render(st: &Rc<RefCell<SwarmState>>, data: &JsValue) -> Result<(), JsValue> {
     let p_card = el(&doc, "div", "card stack")?;
     add(
         &p_card,
-        &el_text(&doc, "h3", "card-title", "Update Policy (2-Phase)")?,
+        &el_text(&doc, "h3", "card-title", "Automatic sharing rules")?,
     )?;
     let form = el(&doc, "div", "swarm-form-grid")?;
     let (cw, ci) = labeled_input(&doc, "Max auto-publishes/hr (1–10)", "10", "number")?;
     ci.set_value(&max_hr.max(0).to_string());
-    let (hw, hi) = labeled_input(&doc, "Min height (px)", "720", "number")?;
+    let (hw, hi) = labeled_input(
+        &doc,
+        "Minimum height in pixels (blank for any)",
+        "720",
+        "number",
+    )?;
     let min_h_val = get_val(data, "min_height_px");
     if let Some(n) = min_h_val.as_f64().filter(|n| n.is_finite()) {
         hi.set_value(&(n as i64).to_string());
@@ -159,8 +164,29 @@ fn render(st: &Rc<RefCell<SwarmState>>, data: &JsValue) -> Result<(), JsValue> {
     add(
         &form,
         &btn_click(&doc, "btn sm primary", "Preview Policy Update", move || {
-            let cap = ci.value().trim().parse::<u32>().unwrap_or(0).min(10);
-            let min_h = hi.value().trim().parse::<u32>().unwrap_or(0);
+            let Some(cap) = ci
+                .value()
+                .trim()
+                .parse::<u32>()
+                .ok()
+                .filter(|v| (1..=10).contains(v))
+            else {
+                set_status(&st_save, "Enter a limit of 1 to 10 releases per hour.");
+                return;
+            };
+            let min_h = match hi.value().trim() {
+                "" => 0,
+                value => match value.parse::<u32>() {
+                    Ok(v) => v,
+                    Err(_) => {
+                        set_status(
+                            &st_save,
+                            "Use a whole number of pixels, or leave the height blank.",
+                        );
+                        return;
+                    }
+                },
+            };
             let p = js_sys::Object::new();
             obj_set(
                 &p,
@@ -188,7 +214,7 @@ fn render(st: &Rc<RefCell<SwarmState>>, data: &JsValue) -> Result<(), JsValue> {
     let prev_card = el(&doc, "div", "card stack")?;
     add(
         &prev_card,
-        &el_text(&doc, "h3", "card-title", "Dry-Run Batch Preview")?,
+        &el_text(&doc, "h3", "card-title", "Check what would be shared")?,
     )?;
     add(
         &prev_card,
@@ -196,7 +222,7 @@ fn render(st: &Rc<RefCell<SwarmState>>, data: &JsValue) -> Result<(), JsValue> {
             &doc,
             "p",
             "field-hint",
-            "Evaluates eligible imported items without writing torrents or mutating DB state.",
+            "Check imported files against the saved rules. This does not share anything or change your library.",
         )?,
     )?;
     let out = el(&doc, "div", "stack")?;
@@ -205,14 +231,14 @@ fn render(st: &Rc<RefCell<SwarmState>>, data: &JsValue) -> Result<(), JsValue> {
     let st_prev = Rc::clone(st);
     add(
         &prev_card,
-        &btn_click(&doc, "btn sm", "Run Dry-Run Preview", move || {
+        &btn_click(&doc, "btn sm", "Check imported files", move || {
             let epoch = st_prev.borrow().epoch;
             let p = js_sys::Object::new();
             obj_set(&p, "dry_run", JsValue::from_bool(true));
             let st_r = Rc::clone(&st_prev);
             let doc_r = doc_c.clone();
             let out_r = out_c.clone();
-            set_status(&st_r, "Running dry-run preview…");
+            set_status(&st_r, "Checking imported files…");
             spawn_local(async move {
                 let res = api_json("POST", "/api/v1/swarm/ingest/preview", Some(&p)).await;
                 if !is_live(&st_r, epoch) {
@@ -227,26 +253,9 @@ fn render(st: &Rc<RefCell<SwarmState>>, data: &JsValue) -> Result<(), JsValue> {
                         } else {
                             &preview
                         };
-                        let txt = js_sys::JSON::stringify_with_replacer_and_space(
-                            display_val,
-                            &JsValue::NULL,
-                            &JsValue::from_f64(2.0),
-                        )
-                        .ok()
-                        .and_then(|s| s.as_string())
-                        .unwrap_or_else(|| "{}".to_string());
-                        if let Ok(card) = el(&doc_r, "div", "swarm-confirm") {
-                            if let Ok(head) =
-                                el_text(&doc_r, "strong", "", "Dry-run preview result")
-                            {
-                                let _ = card.append_child(&head);
-                            }
-                            if let Ok(pre) =
-                                el_text(&doc_r, "pre", "swarm-fenced sensitive-text", &txt)
-                            {
-                                let _ = card.append_child(&pre);
-                            }
-                            let _ = out_r.append_child(&card);
+                        if render_result(&doc_r, &out_r, display_val).is_err() {
+                            set_status(&st_r, "The check returned incomplete results. Try again.");
+                            return;
                         }
                         set_status(&st_r, &now_hhmm());
                     }
@@ -269,4 +278,64 @@ fn render(st: &Rc<RefCell<SwarmState>>, data: &JsValue) -> Result<(), JsValue> {
     add(&body, &prev_card)?;
 
     Ok(())
+}
+
+fn render_result(
+    doc: &web_sys::Document,
+    out: &web_sys::Element,
+    value: &JsValue,
+) -> Result<(), JsValue> {
+    let rows = get_arr(value, "items");
+    let count = rows.length();
+    if get_val(value, "count").as_f64() != Some(count as f64)
+        || !js_sys::Array::is_array(&get_val(value, "items"))
+    {
+        return Err(JsValue::NULL);
+    }
+    let card = el(doc, "div", "swarm-confirm")?;
+    let details = el(doc, "details", "")?;
+    add(
+        &details,
+        &el_text(doc, "summary", "", "File decisions and reasons")?,
+    )?;
+    let (mut publish, mut seed) = (0, 0);
+    for row in rows.iter() {
+        let what = match get_str(&row, "disposition").as_str() {
+            "publish" => {
+                publish += 1;
+                "Publish"
+            }
+            "cross_seed" => {
+                seed += 1;
+                "Seed an existing release"
+            }
+            "skipped_disabled" => "Sharing disabled",
+            "blocked_rate_cap" => "Hourly limit reached",
+            "blocked_circuit_breaker" => "Sharing on hold",
+            "blocked_exclusive_source" => "Exclusive source",
+            "blocked_no_swarm" => "Sharing excluded",
+            "blocked_unsafe_ext" => "File type excluded",
+            "blocked_quality" => "Quality check failed",
+            _ => "Not eligible",
+        };
+        let text = format!(
+            "{} · {what} · {}",
+            get_str(&row, "media_file_id"),
+            get_str(&row, "reason")
+        );
+        add(&details, &el_text(doc, "p", "sensitive-text", &text)?)?;
+    }
+    let summary = if count == 0 {
+        "No imported files to check.".into()
+    } else {
+        format!(
+            "{count} checked · {publish} would publish · {seed} would cross-seed · {} excluded",
+            count - publish - seed
+        )
+    };
+    add(&card, &el_text(doc, "strong", "", &summary)?)?;
+    if count > 0 {
+        add(&card, &details)?;
+    }
+    add(out, &card)
 }
