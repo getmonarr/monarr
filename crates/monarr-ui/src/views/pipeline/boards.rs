@@ -173,8 +173,8 @@ impl Loss {
     fn words(self) -> (&'static str, &'static str) {
         match self {
             Self::Frees => (
-                "Gives space back",
-                "Some or all of their files exist nowhere else. Deleting them frees that space, and each may be your only copy.",
+                "Unshared files",
+                "These may be your only copies. You can keep them in place or move them to .RecycleBin.",
             ),
             Self::Kept => (
                 "Kept by a rule",
@@ -193,8 +193,8 @@ impl Loss {
                 "Monarr could not tell what removing these would do.",
             ),
             Self::Shared => (
-                "Frees little or nothing",
-                "The library or another transfer holds the same files, so deleting these gives almost nothing back.",
+                "Mostly shared",
+                "The library or another transfer uses most of these files. Shared files stay in place.",
             ),
         }
     }
@@ -208,7 +208,7 @@ impl Loss {
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Verdict {
     loss: Loss,
-    /// Bytes that go when its files go.
+    /// Bytes held only by this transfer, including any that could move to .RecycleBin.
     frees: u64,
     /// A rule, a tag or a debt stops Monarr from removing it.
     held: bool,
@@ -270,7 +270,7 @@ fn verdict(entry: Option<&Value>, stage: Stage) -> Verdict {
 type Verdicts = HashMap<String, Verdict>;
 
 /// `None` when the answer is not an audit. Incomplete audits prove nothing about
-/// shared files, so nothing in them may be offered as free space.
+/// shared files, so omit unverified estimates of unshared bytes.
 fn verdicts(audit: &Value, wall: &Wall) -> Option<Verdicts> {
     let entries: HashMap<&str, &Value> = audit
         .get("entries")?
@@ -316,8 +316,9 @@ fn space_line(sums: Sums) -> (String, String) {
     if frees.0 > 0 {
         return (
             format!(
-                "{} would free {}.",
+                "{} {} {} in unshared files.",
                 plural(frees.0, "transfer", "transfers"),
+                if frees.0 == 1 { "has" } else { "have" },
                 fmt_bytes(frees.1)
             ),
             if unknown > 0 {
@@ -326,13 +327,13 @@ fn space_line(sums: Sums) -> (String, String) {
                     wall::thousands(unknown as u64)
                 )
             } else {
-                "The rest are owed, kept by a rule or share their files.".into()
+                "Files in .RecycleBin still use disk space.".into()
             },
         );
     }
     if kept.0 > 0 {
         return (
-            "Nothing is free to go.".into(),
+            "No files ready to move.".into(),
             format!(
                 "{} {} {}, but a rule or a tag keeps {}.",
                 plural(kept.0, "transfer", "transfers"),
@@ -344,7 +345,7 @@ fn space_line(sums: Sums) -> (String, String) {
     }
     if unknown > 0 {
         return (
-            "Nothing here is known to free space.".into(),
+            "No unshared files confirmed.".into(),
             format!(
                 "{} could not be checked.",
                 plural(unknown, "transfer", "transfers")
@@ -352,8 +353,8 @@ fn space_line(sums: Sums) -> (String, String) {
         );
     }
     (
-        "Removing seeds would free nothing.".into(),
-        "Everything here is owed or shares its files.".into(),
+        "No files ready to move.".into(),
+        "These transfers share files, are still importing or need more seeding time.".into(),
     )
 }
 
@@ -738,7 +739,7 @@ impl Boards {
             }
             groups
         });
-        // Groups that give space back name that, the others their whole size.
+        // Show unshared bytes where known and total size for the other groups.
         let total = move |loss: Loss| {
             let Some(Ok(wall)) = report.get() else {
                 return (0, 0);
@@ -932,7 +933,7 @@ impl Boards {
             if audit.with(|a| matches!(a, Some(Ok(a)) if b_field(a, &["hydration_degraded"]))) {
                 return crate::components::dom::p_s(
                     "field-hint",
-                    "Some files could not be checked, so nothing is offered as free space.",
+                    "Some files could not be checked. Unshared file sizes are unavailable.",
                 );
             }
             if old.get() {
@@ -957,7 +958,7 @@ impl Boards {
         .into_any()
     }
 
-    /// What is chosen, what removing it gives back, and the way to a preview.
+    /// What is chosen, how much is unshared, and the way to a preview.
     fn tray(
         self,
         report: Report,
@@ -1062,7 +1063,7 @@ struct Weight {
     held: usize,
 }
 
-/// Total size, the part that removing would give back, and what is held.
+/// Total size, confirmed unshared bytes, and what is held.
 fn weigh(wall: &Wall, known: Option<&Verdicts>, chosen: &Chosen) -> Weight {
     wall.frames
         .iter()
@@ -1087,8 +1088,8 @@ fn weight_line(sum: Weight) -> String {
             "Rules, tags or trackers hold {} of them, so Monarr will not remove these.",
             wall::thousands(n as u64)
         ),
-        (_, 0) => "Removing them frees nothing that Monarr can confirm.".into(),
-        (_, bytes) => format!("Deleting their files frees about {}.", fmt_bytes(bytes)),
+        (_, 0) => "Check the preview to see which files can move.".into(),
+        (_, bytes) => format!("About {} in unshared files. Moving them to .RecycleBin keeps that space in use.", fmt_bytes(bytes)),
     }
 }
 
@@ -1300,21 +1301,21 @@ mod tests {
         };
         assert_eq!(
             line((3, 2 * GIB), (1, GIB), 0),
-            "3 transfers would free 2.00 GiB. The rest are owed, kept by a rule or share their files."
+            "3 transfers have 2.00 GiB in unshared files. Files in .RecycleBin still use disk space."
         );
         assert_eq!(
             line((3, 2 * GIB), (1, GIB), 4),
-            "3 transfers would free 2.00 GiB. Another 4 could not be checked."
+            "3 transfers have 2.00 GiB in unshared files. Another 4 could not be checked."
         );
         assert_eq!(
             line((0, 0), (1, GIB), 4),
-            "Nothing is free to go. 1 transfer holds 1.00 GiB, but a rule or a tag keeps it."
+            "No files ready to move. 1 transfer holds 1.00 GiB, but a rule or a tag keeps it."
         );
         assert_eq!(
             line((0, 0), (0, 0), 4),
-            "Nothing here is known to free space. 4 transfers could not be checked."
+            "No unshared files confirmed. 4 transfers could not be checked."
         );
-        assert!(line((0, 0), (0, 0), 0).starts_with("Removing seeds would free nothing."));
+        assert!(line((0, 0), (0, 0), 0).starts_with("No files ready to move."));
     }
 
     #[test]

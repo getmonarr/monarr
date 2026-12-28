@@ -241,7 +241,7 @@ runWithBrowserSession(async ({ page, base, errors }) => {
   await rmDialog.locator('[value=safe_hardlink]').check();
   await pauseBtn.waitFor();
   await pauseBtn.click();
-  await rmDialog.getByText(/No unshared files to delete/).waitFor();
+  await rmDialog.getByText(/No unshared files to move/).waitFor();
   assert.ok(await rmDialog.locator('[value=safe_hardlink]').isChecked(), 'policy preserved across pause');
   await rmDialog.getByRole('checkbox').check();
   assert.ok(await rmDialog.getByRole('button', { name: 'Remove transfer', exact: true }).isEnabled());
@@ -463,14 +463,15 @@ runWithBrowserSession(async ({ page, base, errors }) => {
 
   // Choosing by space previews first. Nothing is removed from here.
   await views.getByRole('button', { name: 'By space' }).click();
-  await page.getByRole('heading', { name: /^1 transfer would free 921(\.\d+)? MiB\./ }).waitFor();
-  const frees = page.getByRole('region', { name: 'Gives space back' });
-  const loose = frees.getByRole('button', { name: /^Winter Crossing/ });
+  await page.getByRole('heading', { name: /^1 transfer has 921(\.\d+)? MiB in unshared files\./ }).waitFor();
+  const unshared = page.getByRole('region', { name: 'Unshared files' });
+  const loose = unshared.getByRole('button', { name: /^Winter Crossing/ });
   await loose.focus();
   await page.keyboard.press('Enter');
   assert.equal(await loose.getAttribute('aria-pressed'), 'true');
   const tray = page.getByRole('region', { name: 'Chosen transfers' });
   await tray.getByText(/^1 chosen, 921(\.\d+)? MiB/).waitFor();
+  await tray.getByText(/Moving them to \.RecycleBin keeps that space in use/).waitFor();
   await tray.getByRole('button', { name: 'See what removing does' }).click();
   const preview = page.locator('.confirm-layer');
   await preview.getByRole('checkbox').waitFor();
@@ -479,11 +480,11 @@ runWithBrowserSession(async ({ page, base, errors }) => {
   await tray.getByRole('button', { name: 'Choose none' }).click();
   await tray.waitFor({ state: 'detached' });
   assert.equal(await loose.getAttribute('aria-pressed'), 'false');
-  // An incomplete audit proves nothing, so it must not offer free space.
+  // An incomplete audit cannot establish which bytes are unshared.
   audit = { ...audit, hydration_degraded: true };
   await refresh();
-  await page.getByText('Some files could not be checked, so nothing is offered as free space.').waitFor();
-  await frees.waitFor({ state: 'hidden' });
+  await page.getByText('Some files could not be checked. Unshared file sizes are unavailable.').waitFor();
+  await unshared.waitFor({ state: 'hidden' });
   audit = found({});
   await refresh();
   // A choice ends when what removing it does has changed.
@@ -496,9 +497,9 @@ runWithBrowserSession(async ({ page, base, errors }) => {
   // What a rule keeps is never offered, only explained.
   const kept = page.getByRole('region', { name: 'Kept by a rule' });
   await kept.waitFor();
-  await frees.waitFor({ state: 'hidden' });
+  await unshared.waitFor({ state: 'hidden' });
   assert.equal(await kept.getByRole('button', { name: /^Choose/ }).count(), 0);
-  await page.getByRole('heading', { name: /^Nothing is free to go\./ }).waitFor();
+  await page.getByRole('heading', { name: /^No files ready to move\./ }).waitFor();
   // Without a measurement there is no answer, whatever the link count says.
   audit = found({ disk_bytes: undefined, only_here_bytes: undefined });
   await refresh();
@@ -506,7 +507,7 @@ runWithBrowserSession(async ({ page, base, errors }) => {
   await kept.waitFor({ state: 'hidden' });
   audit = found({ only_here_bytes: 0 });
   await refresh();
-  await page.getByRole('region', { name: 'Frees little or nothing' }).waitFor();
+  await page.getByRole('region', { name: 'Mostly shared' }).waitFor();
   await tray.getByRole('button', { name: 'Choose none' }).click();
   assert.deepEqual(errors, []);
   console.log('PASS Activity by space, choosing by keyboard and a preview before removal');
@@ -751,7 +752,7 @@ runWithBrowserSession(async ({ page, base, errors }) => {
   await dialog.locator('input[type=checkbox]:enabled').waitFor();
   assert.ok(!await ack.isChecked() && await submit.isDisabled());
 
-  // A delayed rejection of the earlier delete preview must not replace the newer receipt.
+  // A delayed rejection of the earlier move preview must not replace the newer receipt.
   await ack.check();
   const done = page.waitForEvent('requestfinished', req => req === pending.request());
   await pending.fulfill({ json: { safe_to_remove: false, blocked_transfers: 1 } });
@@ -759,9 +760,11 @@ runWithBrowserSession(async ({ page, base, errors }) => {
   await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
   assert.ok(await ack.isChecked() && await submit.isEnabled());
   await del.check();
-  await dialog.getByText(/3 unshared files to delete/).waitFor();
+  await dialog.getByText(/3 unshared files to move/).waitFor();
+  await dialog.getByText(/Files in \.RecycleBin still use disk space/).waitFor();
+  await dialog.getByRole('button', { name: 'Remove and move 3 files', exact: true }).waitFor();
   assert.ok(!await ack.isChecked() && await submit.isDisabled());
-  await dialog.getByText('Review files to delete').click();
+  await dialog.getByText('Review files to move').click();
   await dialog.getByText('three.mkv').waitFor();
   await dialog.getByRole('button', { name: 'Cancel' }).click();
   assert.deepEqual(errors, []);

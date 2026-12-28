@@ -203,6 +203,10 @@ impl St {
         let epoch = self.preview_epoch.get_untracked();
         self.ack.set(false);
         let cnt = list.len();
+        let expected = self
+            .dry_run_preview
+            .with_untracked(unshared_count)
+            .unwrap_or(0);
         let pol = self.delete_policy.get_untracked();
         let rd = self.review_digest.get_untracked();
         let pd = self.policy_digest.get_untracked();
@@ -233,34 +237,81 @@ impl St {
                     app.transfer_remove_target.set(None);
                     app.escape_tick.update(|n| *n += 1);
                 }
-                let held = !arr_field(&result, &["holds"]).is_empty()
-                    || result.get("ok").and_then(Value::as_bool) == Some(false);
-                if held {
-                    app.toast(
-                        "warn",
-                        "Removal incomplete. Review the transfer and remaining files.",
-                    );
-                } else {
-                    let n = i_field(&result, &["deleted_files"]);
-                    app.toast(
-                        "ok",
-                        crate::api::sbuf!(
-                            "Removed ",
-                            cnt,
-                            " ",
-                            noun(cnt),
-                            " · ",
-                            n,
-                            " ",
-                            if n == 1 { "file" } else { "files" },
-                            " deleted"
-                        ),
-                    );
-                }
+                let (tone, message) = removal_notice(&result, cnt, expected);
+                app.toast(tone, message);
                 app.trigger_refresh();
             }),
         );
     }
+}
+
+fn removal_notice(result: &Value, count: usize, expected: i64) -> (&'static str, String) {
+    if !b_field(result, &["ok"])
+        || b_field(result, &["dry_run"])
+        || !arr_field(result, &["holds"]).is_empty()
+        || result
+            .get("affected_transfers")
+            .is_some_and(|v| v.as_u64() != Some(count as u64))
+    {
+        return (
+            "warn",
+            "Removal incomplete. Review the transfer and remaining files.".into(),
+        );
+    }
+
+    // The legacy deleted_files count also includes reversible moves. Only
+    // the individual file outcomes distinguish those from permanent deletion.
+    let files = arr_field(result, &["file_results"]);
+    let mut moved = 0i64;
+    let mut deleted = 0i64;
+    for file in files {
+        match s_field(file, &["action"]) {
+            "staged" => moved += 1,
+            "deleted" | "unlinked" => deleted += 1,
+            _ => {}
+        }
+    }
+    if files.is_empty() {
+        moved = arr_field(result, &["staging_receipts"])
+            .iter()
+            .filter(|r| s_field(r, &["state"]) == "staged")
+            .count() as i64;
+    }
+    let mut message = format!("Removed {count} {}.", noun(count));
+    if moved > 0 {
+        let unit = if moved == 1 { "file" } else { "files" };
+        message.push_str(&format!(" Moved {moved} {unit} to .RecycleBin."));
+    }
+    if deleted > 0 {
+        let unit = if deleted == 1 { "file" } else { "files" };
+        message.push_str(&format!(" Permanently deleted {deleted} {unit}."));
+    }
+    if moved + deleted != expected || result["deleted_files"].as_i64() != Some(expected) {
+        message.push_str(" Check the files and .RecycleBin to confirm what changed.");
+        return ("warn", message);
+    }
+    if expected == 0 {
+        message.push_str(" All files kept.");
+    }
+    (if deleted > 0 { "warn" } else { "ok" }, message)
+}
+
+#[test]
+fn removal_reports_only_confirmed_file_outcomes() {
+    let mut result = json!({"ok":true,"affected_transfers":1,"deleted_files":1});
+    let (tone, message) = removal_notice(&result, 1, 1);
+    assert_eq!(tone, "warn");
+    assert!(!message.contains("deleted"));
+    result["file_results"] = json!([{"action":"staged"}]);
+    let (tone, message) = removal_notice(&result, 1, 1);
+    assert_eq!(tone, "ok");
+    assert!(message.contains("Moved 1 file to .RecycleBin") && !message.contains("deleted"));
+    result["file_results"] = json!([{"action":"deleted"}]);
+    let (tone, message) = removal_notice(&result, 1, 1);
+    assert_eq!(tone, "warn");
+    assert!(message.contains("Permanently deleted 1 file"));
+    result["holds"] = json!([{"scope":"local_recheck"}]);
+    assert!(removal_notice(&result, 1, 1).1.contains("incomplete"));
 }
 
 fn target_key(hashes: &[String]) -> String {
@@ -334,38 +385,38 @@ fn policy_choice(st: St, val: &'static str, title: &'static str, desc: &'static 
 
 #[inline(never)]
 fn render_ready(safety: &TransferRemoveSafetyUi, dr: &Value, pol: &str) -> AnyView {
-    let deleting = pol == "safe_hardlink";
+    let moving = pol == "safe_hardlink";
     let unshared = unshared_count(dr).unwrap_or(0).max(0);
     let preserved = i_field(
         dr,
         &["hardlinks_preserved", "preserved_files", "shared_hardlinks"],
     )
     .max(0);
-    let (tone, impact) = if deleting && unshared > 0 {
+    let (tone, impact) = if moving && unshared > 0 {
         (
             "banner warn",
             crate::api::sbuf!(
                 unshared,
                 " unshared ",
                 if unshared == 1 { "file" } else { "files" },
-                " to delete · ",
+                " to move · ",
                 preserved,
-                " shared hardlinks preserved"
+                " shared files kept"
             ),
         )
-    } else if deleting && preserved > 0 {
+    } else if moving && preserved > 0 {
         (
             "banner info",
             crate::api::fmt_wrap(
-                "No unshared files to delete · ",
+                "No unshared files to move · ",
                 &preserved,
-                " shared hardlinks preserved",
+                " shared files kept",
             ),
         )
-    } else if deleting {
+    } else if moving {
         (
             "banner info",
-            "No unshared files to delete — only the transfer entry will be removed.".into(),
+            "No unshared files to move. All files stay in place.".into(),
         )
     } else if b_field(dr, &["verified_empty_queue"]) {
         (
@@ -396,11 +447,11 @@ fn render_ready(safety: &TransferRemoveSafetyUi, dr: &Value, pol: &str) -> AnyVi
         ));
     }
     let names = arr_field(dr, &["files_to_remove"]);
-    if deleting && !names.is_empty() {
+    if moving && !names.is_empty() {
         kids.push(dom::details_box(
             "remove-details",
             "",
-            dom::text("Review files to delete"),
+            dom::text("Review files to move"),
             names
                 .iter()
                 .filter_map(Value::as_str)
@@ -814,11 +865,11 @@ pub(super) fn dialog(app: AppState) -> AnyView {
                             count,
                             " ",
                             t,
-                            " (no files on disk will be deleted)."
+                            " and leave all files in place."
                         )
                     } else {
                         crate::api::sbuf!(
-                            "I reviewed which files will be deleted when removing ",
+                            "I reviewed which files will move to .RecycleBin when I remove ",
                             count,
                             " ",
                             t,
@@ -916,12 +967,12 @@ pub(super) fn dialog(app: AppState) -> AnyView {
                                         if n == 0 {
                                             crate::api::fmt_pre("Remove ", noun(count))
                                         } else if n == 1 {
-                                            "Remove and delete 1 file".into()
+                                            "Remove and move 1 file".into()
                                         } else {
-                                            crate::api::fmt_wrap("Remove and delete ", &n, " files")
+                                            crate::api::fmt_wrap("Remove and move ", &n, " files")
                                         }
                                     } else {
-                                        "Remove and delete unshared files".into()
+                                        "Remove and move unshared files".into()
                                     }
                                 }),
                                 Box::new(move || st.submit_remove(app, list.clone())),
@@ -943,8 +994,8 @@ pub(super) fn dialog(app: AppState) -> AnyView {
                         policy_choice(
                             st,
                             "safe_hardlink",
-                            "Delete unshared files only",
-                            "Delete files unique to this transfer. Shared hardlinks are kept.",
+                            "Move unshared files to .RecycleBin",
+                            "Shared files stay in place. Files in .RecycleBin still use disk space.",
                         ),
                     ],
                 );
