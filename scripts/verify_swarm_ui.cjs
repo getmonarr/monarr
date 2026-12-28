@@ -722,20 +722,36 @@ async function main() {
       }
     }
 
-    // Globe isolation: numeric Private Swarm KPI only, 0 GeoIP peer markers
+    // Enter from Mycelium using the phone's Activity picker. Only the private count belongs on the map.
+    await page.setViewportSize({ width: 375, height: 812 });
+    await page.getByRole('combobox', { name: 'Activity', exact: true }).selectOption({ label: 'Swarm globe' });
+    await page.waitForURL(base + '/globe');
+    const globe = page.locator('#globe-stage[data-bt="false"][data-swarm="true"]');
+    const swarmCount = globe.locator('#globe-stat-swarm').filter({ hasText: /^Private Swarm: 3$/ });
+    await swarmCount.waitFor({ timeout: 10000 });
+    await globe.getByText('Private swarm connected', { exact: true }).waitFor();
+    await globe.getByRole('button', { name: 'Map controls', exact: true }).click();
+    await globe.locator('#globe-map-key').waitFor();
+    await globe.getByRole('button', { name: 'Hide controls', exact: true }).click();
+    await globe.locator('#globe-map-key').waitFor({ state: 'hidden' });
+
     await page.setViewportSize({ width: 1440, height: 900 });
-    await page.goto(base + '/globe', { waitUntil: 'networkidle' });
-    await page.waitForSelector('#globe-stat-swarm');
-    await page.waitForFunction(
-      () => {
-        const el = document.getElementById('globe-stat-swarm');
-        return el && !el.classList.contains('hidden') && el.textContent.includes('Private Swarm: 3');
-      },
-      { timeout: 10000 },
-    );
-    const peerRows = await page.locator('#globe-table-body tr').count().catch(() => 0);
-    assert.equal(peerRows, 0, 'private swarm peers must produce 0 GeoIP markers/rows');
+    await swarmCount.waitFor({ timeout: 10000 });
+    assert.deepEqual(await globe.locator('.globe-kpi:visible').allInnerTexts(), ['Private Swarm: 3']);
     await page.screenshot({ path: path.join(SHOT_DIR, 'swarm_globe_kpi.png'), fullPage: false });
+
+    // The table is populated only when open. Require the real table body before counting rows.
+    await globe.getByRole('button', { name: 'Peers', exact: true }).click();
+    const drawer = globe.locator('#globe-table-drawer');
+    await drawer.waitFor();
+    const peers = drawer.locator('#globe-peer-tbody');
+    assert.equal(await peers.count(), 1, 'connected peers table must exist');
+    assert.equal(await peers.locator('tr').count(), 0, 'private swarm peers must produce 0 GeoIP markers/rows');
+    await drawer.getByRole('button', { name: 'Hide', exact: true }).click();
+    await drawer.waitFor({ state: 'hidden' });
+    await globe.locator('#globe-exit-btn').click();
+    await page.waitForURL(base + '/pipeline/swarm');
+    await page.locator('.swarm-shell').waitFor();
     await checkNoCsp(page);
     await ctx.close();
 

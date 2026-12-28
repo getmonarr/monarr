@@ -103,7 +103,8 @@
 .globe-stage[data-bt="false"] #globe-backend-seg,
 .globe-stage[data-bt="false"][data-swarm="false"] .globe-kpi-strip,
 .globe-stage[data-bt="false"] #globe-torrent-select { display: none; }
-.globe-stage[data-bt="false"][data-swarm="true"] .globe-kpi:not(#globe-stat-swarm) { display: none; }
+.globe-stage[data-bt="false"][data-swarm="true"] .globe-kpi:not(#globe-stat-swarm),
+.globe-stage.no-live-data .globe-kpi:not(#globe-stat-swarm) { display: none; }
 @media(max-width: 950px) {
   .quality-builder.card {grid-template-columns: 1fr;}
   .quality-preview {border: none; border-top: 1px solid var(--border-subtle);}
@@ -412,7 +413,9 @@
 
 /* Keep the empty map navigable. Replay and transfer controls need data. */
 .globe-tools-btn { display:none; }
-.globe-stage.no-live-data :is(.globe-kpi-strip, #globe-backend-seg, .globe-filter-bar, .globe-dock, [data-gaction="flyTopFlow"]) { display:none; }
+/* The private peer count is useful even with no public connections to map. */
+.globe-stage.no-live-data .globe-kpi-strip:has(#globe-stat-swarm.hidden),
+.globe-stage.no-live-data :is(#globe-backend-seg, .globe-filter-bar, .globe-dock, [data-gaction="flyTopFlow"]) { display:none; }
 .globe-stage .globe-priv-pill:disabled { opacity:1; }
 .globe-cam-btn:focus-visible, .globe-priv-pill:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
 @media (max-width:900px) {

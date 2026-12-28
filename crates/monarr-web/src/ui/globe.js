@@ -3382,10 +3382,12 @@
           } else if (hidden > 0) {
             [title, desc] = [`${hidden} peer(s) hidden or unmapped`, 'Private addresses and connections without a known location stay off the map.'];
             if (noCity) addAct('Globe setup', () => this.toggleSettings());
+          } else if (this.stats.private_swarm_peers > 0 && !this.stats.total_peers && !this.stats.active_torrents) {
+            [title, desc] = ['Private swarm connected', 'Only the number of Mycelium peers is shown. Their locations stay off the map.'];
           } else if (this.backends.some(b => b.reachable)) {
             [title, desc] = ['Waiting for peers', 'Connections appear as transfers start.'];
           } else if ($id('globe-stage')?.dataset.swarm === 'true') {
-            [title, desc] = ['Private swarm active', 'Mycelium peer IPs stay hidden on the public map.'];
+            [title, desc] = ['No private peers connected', 'When Mycelium connects, only the peer count appears here.'];
           } else {
             offerSetup = true;
             [title, desc] = ['No live connection', 'Explore the map or check your torrent client in Setup.'];
