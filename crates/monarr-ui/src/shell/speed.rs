@@ -157,15 +157,7 @@ impl Editor {
         });
     }
     fn locked(self) -> bool {
-        let id = self.target.get();
-        self.app.status.with(runtime_locked)
-            || !self.app.module_active("bt-external")
-            || self.app.qbit_fleet_error.with(Option::is_some)
-            || self.app.qbit_instances.with(|rows| {
-                rows.iter()
-                    .find(|row| s_field(row, &["instance_id"]) == id)
-                    .is_none_or(|row| b_field(row, &["read_only"]) || !b_field(row, &["reachable"]))
-            })
+        crate::views::qbit_drawers::client_write_block(self.app, &self.target.get()).is_some()
     }
     fn has_edits(self) -> bool {
         self.saved.get().is_some_and(|values| {
@@ -326,12 +318,7 @@ fn live_controls(ctx: Editor) -> AnyView {
         }) else {
             return dom::empty();
         };
-        if ctx.locked() {
-            let why = if !b_field(&row, &["reachable"]) {
-                "This client is offline. Check its connection before changing limits."
-            } else {
-                "Settings are read-only. Check this client and the server's write permissions in Setup."
-            };
+        if let Some(why) = crate::views::qbit_drawers::client_write_block(app, &id) {
             return dom::el(
                 "stack g-6",
                 vec![dom::div_t("field-hint", why.into()), setup(app)],

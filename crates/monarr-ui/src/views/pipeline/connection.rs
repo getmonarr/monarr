@@ -20,6 +20,9 @@ fn count(value: &Value) -> String {
 // The client can fail to populate its peer list. Do not infer zero from a
 // missing list, or mix the tracker's announced swarm with actual connections.
 pub(super) fn connections(data: &Value) -> Option<u64> {
+    if s_field(&data["info"], &["backend"]) == "usenet" {
+        return None;
+    }
     let peers = arr_field(data, &["peers"]);
     if !peers.is_empty() {
         return Some(peers.len() as u64);
@@ -58,6 +61,9 @@ pub(super) fn header(inspector: Inspector) -> AnyView {
                 ));
             }
             for (key, arrow) in [("download_rate_bps", "↓"), ("upload_rate_bps", "↑")] {
+                if key == "upload_rate_bps" && s_field(info, &["backend"]) == "usenet" {
+                    continue;
+                }
                 if let Some(rate) = info.get(key).and_then(Value::as_u64) {
                     line.push(d::span_t(
                         "",
@@ -197,7 +203,7 @@ fn notice(data: &Value, diag: &Value) -> Option<Notice> {
         class,
         title: title.into(),
         hint: if action.is_empty() { hint } else { action }.into(),
-        link,
+        link: link.filter(|(_, tab)| inspection::supports_tab(s_field(info, &["backend"]), tab)),
         request,
     })
 }
@@ -576,6 +582,16 @@ pub(super) fn tracker_row(tr: &Value, actions: AnyView) -> AnyView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn usenet_has_no_peer_count_or_torrent_limit_action() {
+        let data = json!({"info":{"backend":"usenet","num_seeds":0,"num_leechs":0}});
+        assert_eq!(connections(&data), None);
+        assert!(notice(&data, &json!({"cause":"rate_limited"}))
+            .unwrap()
+            .link
+            .is_none());
+    }
 
     #[test]
     fn tracker_reports_are_not_client_connections() {

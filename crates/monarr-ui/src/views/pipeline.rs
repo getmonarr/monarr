@@ -1976,6 +1976,14 @@ fn render_transfer_progress_cell(r: &TransferRow) -> AnyView {
     )
 }
 
+fn looks_like_magnet(value: &str) -> bool {
+    let trimmed = value.trim();
+    trimmed.len() > 8
+        && trimmed
+            .get(..8)
+            .is_some_and(|s| s.eq_ignore_ascii_case("magnet:?"))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_add_transfer_modal(
     app: AppState,
@@ -2033,7 +2041,7 @@ fn render_add_transfer_modal(
                 let (accept, hint) = match (client.torrent, client.nzb) {
                     (true, true) if client.mycelium_only() => (
                         ".torrent,.nzb,application/x-bittorrent,application/x-nzb",
-                        "Choose a private hybrid .torrent made for Mycelium (up to 9,152 KiB) or an .nzb (up to 8 MiB).",
+                        "Choose a private Mycelium .torrent (up to 9,152 KiB) or an .nzb (up to 8 MiB).",
                     ),
                     (true, false) if client.mycelium_only() => (
                         ".torrent,application/x-bittorrent",
@@ -2041,15 +2049,15 @@ fn render_add_transfer_modal(
                     ),
                     (true, true) => (
                         ".torrent,.nzb,application/x-bittorrent,application/x-nzb",
-                        "Drop a .torrent or .nzb file here. NZB uploads can be up to 8 MiB.",
+                        "Choose or drop a .torrent or .nzb file. NZB limit is 8 MiB.",
                     ),
                     (true, false) => (
                         ".torrent,application/x-bittorrent",
-                        "Drop a .torrent file here or paste a magnet link below.",
+                        "Choose or drop a .torrent file.",
                     ),
                     (false, true) => (
                         ".nzb,application/x-nzb",
-                        "Drop an .nzb file here, up to 8 MiB.",
+                        "Choose or drop an .nzb file up to 8 MiB.",
                     ),
                     _ => {
                         return pk::modal(
@@ -2057,21 +2065,24 @@ fn render_add_transfer_modal(
                             "Add transfer",
                             Rc::new(move || app.transfer_add_open.set(false)),
                             crate::components::dom::h3_s("", "Adding transfers is unavailable"),
-                            vec![crate::components::dom::p_s(
-                                "",
-                                "Check your download clients and write permissions in Setup.",
-                            )],
+                            vec![
+                                d::p_s("", "Check your download clients and write permissions in Setup."),
+                                d::btn("btn primary", "Open setup", move || {
+                                    app.transfer_add_open.set(false);
+                                    app.navigate(Route::Settings(SettingsTab::Setup));
+                                }),
+                            ],
                         )
                     }
                 };
-                let drop_head = vec![crate::components::dom::span_s(
-                    "field-label",
-                    "Transfer file",
-                )];
+                let filename = torrent_filename.get();
                 let mut body = Vec::new();
                 body.push(pk::drop_zone(
                     drag_over,
                     Box::new(move |file| {
+                        if submitting.get_untracked() {
+                            return;
+                        }
                         read_transfer_file(
                             app,
                             file,
@@ -2081,35 +2092,39 @@ fn render_add_transfer_modal(
                         );
                     }),
                     vec![
-                        k::div("row", drop_head),
-                        d::file_input(
-                            "Transfer file",
-                            accept,
-                            Box::new(|| false),
-                            Box::new(move |_input, file| {
-                                read_transfer_file(
-                                    app,
-                                    file,
-                                    torrent_b64,
-                                    torrent_filename,
-                                    torrent_reading,
-                                );
-                            }),
-                        ),
+                        if filename.is_empty() {
+                            d::file_input(
+                                "Transfer file",
+                                accept,
+                                Box::new(move || torrent_reading.get() || submitting.get()),
+                                Box::new(move |input, file| {
+                                    input.set_value("");
+                                    read_transfer_file(
+                                        app,
+                                        file,
+                                        torrent_b64,
+                                        torrent_filename,
+                                        torrent_reading,
+                                    );
+                                }),
+                            )
+                        } else {
+                            d::span_s("field-label", "Selected file")
+                        },
                         crate::components::dom::el1(
                             "field-hint",
                             k::dyn_v(Box::new(move || {
                                 let msg = if torrent_reading.get() {
-                                    "Reading file...".to_string()
+                                    "Reading file…".to_string()
                                 } else if !torrent_filename.get().is_empty() {
-                                    crate::api::fmt_pre("Loaded: ", &(torrent_filename.get()))
+                                    torrent_filename.get()
                                 } else {
                                     hint.to_string()
                                 };
                                 let cls = if !torrent_filename.get().is_empty()
                                     && !torrent_reading.get()
                                 {
-                                    "sensitive-text"
+                                    "sensitive-text brk-word"
                                 } else {
                                     ""
                                 };
@@ -2119,9 +2134,11 @@ fn render_add_transfer_modal(
                         k::show_if(
                             Box::new(move || torrent_b64.with(Option::is_some)),
                             Box::new(move || {
-                                k::btn(
+                                k::btn_dis(
                                     "btn xs",
                                     "Clear file",
+                                    Box::new(move || submitting.get()),
+                                    "",
                                     Box::new(move || {
                                         torrent_b64.set(None);
                                         torrent_filename.set(String::new());
@@ -2131,7 +2148,6 @@ fn render_add_transfer_modal(
                         ),
                     ],
                 ));
-                let filename = torrent_filename.get();
                 let nzb = (filename.is_empty() && !client.torrent)
                     || filename.to_ascii_lowercase().ends_with(".nzb");
                 let selected = destination.get();
@@ -2155,7 +2171,11 @@ fn render_add_transfer_modal(
                     ));
                 }
                 if !supported {
-                    body.push(crate::components::dom::p_s("banner warn", "This destination is unavailable for the selected file. Choose a writable client or clear the file."));
+                    body.push(d::p_s("banner warn", if nzb {
+                        "No Usenet client can accept this NZB. Clear the file or check Setup."
+                    } else {
+                        "This destination can’t accept the torrent. Change destination or clear the file."
+                    }));
                 } else if nzb {
                     body.push(d::details_box(
                         "subbox",
@@ -2164,11 +2184,7 @@ fn render_add_transfer_modal(
                         vec![d::el(
                             "stack g-8 mt-10",
                             vec![
-                                d::field_input(
-                                    "Usenet client ID",
-                                    "Leave blank for the default client",
-                                    nzb_instance,
-                                ),
+                                d::field_input("Usenet client ID", "Default client", nzb_instance),
                                 d::field_input("Category", "Optional, e.g. tv", cat_in),
                                 d::field_input("Tags (comma-separated)", "Optional", tags_in),
                             ],
@@ -2192,13 +2208,18 @@ fn render_add_transfer_modal(
                             "magnet:?xt=urn:btih:...",
                             magnet_in,
                         ));
+                        body.push(d::show_if(
+                            move || {
+                                magnet_in.with(|s| !s.trim().is_empty() && !looks_like_magnet(s))
+                            },
+                            || d::p_s("field-hint", "Paste the full link, starting with magnet:?"),
+                        ));
                     }
 
-                    // Target qBit instance + Live Category selector
+                    let mut options = Vec::new();
                     let insts = app.qbit_instances.get();
                     if client.qbit_writable && insts.len() > 1 {
-                        let mut i_opts =
-                            vec![(String::new(), "Auto / Default Instance".to_string())];
+                        let mut i_opts = vec![(String::new(), "Choose automatically".to_string())];
                         for i in &insts {
                             let id = s_field(i, &["instance_id"]).to_string();
                             let dn = s_field(i, &["display_name"]);
@@ -2211,7 +2232,7 @@ fn render_add_transfer_modal(
                                 i_opts.push((id, lbl));
                             }
                         }
-                        body.push(d::label_field(
+                        options.push(d::label_field(
                             "",
                             "qBittorrent client",
                             d::select_sig("", i_opts, inst_in),
@@ -2222,7 +2243,7 @@ fn render_add_transfer_modal(
                     if client.qbit_writable && !live_cats.is_empty() {
                         let c_opts =
                             cat_opts_from_values("No category or enter one below", &live_cats);
-                        body.push(d::label_field(
+                        options.push(d::label_field(
                             "",
                             "Existing category",
                             d::select_ex(
@@ -2235,7 +2256,7 @@ fn render_add_transfer_modal(
                             ),
                         ));
                     }
-                    body.push(crate::components::dom::el2(
+                    options.push(crate::components::dom::el2(
                         "two-col",
                         d::field_input(
                             if live_cats.is_empty() {
@@ -2248,14 +2269,27 @@ fn render_add_transfer_modal(
                         ),
                         d::field_input(
                             "Tags (comma-separated)",
-                            "e.g. cross-seed, permaseed",
+                            "Optional, e.g. family, weekend",
                             tags_in,
                         ),
                     ));
-                    body.push(d::field_input(
-                        "Save Path (optional)",
-                        "/downloads/tv",
+                    options.push(d::field_input(
+                        "Save folder",
+                        "Client’s default folder",
                         save_path_in,
+                    ));
+                    body.push(d::details_box_open(
+                        "subbox",
+                        "",
+                        [inst_in, cat_in, tags_in, save_path_in]
+                            .iter()
+                            .any(|s| s.with_untracked(|v| !v.trim().is_empty())),
+                        d::text(if client.qbit_writable && insts.len() > 1 {
+                            "Client, folder, category and tags"
+                        } else {
+                            "Folder, category and tags"
+                        }),
+                        vec![d::el("stack g-8 mt-10", options)],
                     ));
                     body.push(k::check("Start paused", paused_in));
                     if client.qbit_writable {
@@ -2391,7 +2425,7 @@ fn render_add_transfer_modal(
                         } else if save_path_in.with(|p| p.trim().is_empty()) {
                             "Client’s default download folder"
                         } else {
-                            "Save path above"
+                            "Custom save folder"
                         };
                         let when = if paused_in.get() {
                             "Waits for you to resume"
@@ -2401,23 +2435,29 @@ fn render_add_transfer_modal(
                         d::p_t("field-hint", format!("{dest} · {when}"))
                     })));
                 }
-                body.push(k::btn_dis(
-                    "btn primary",
-                    if stage_only {
-                        "Save for later"
-                    } else if mycelium {
-                        "Add to Mycelium"
-                    } else {
-                        "Add Transfer"
-                    },
-                    Box::new(move || {
+                body.push(d::btn_dyn(
+                    || "btn primary",
+                    move || {
                         !supported
                             || submitting.get() || conflict()
                             || torrent_reading.get()
-                            || ((nzb || mycelium) && torrent_b64.with(Option::is_none))
-                    }),
-                    "",
-                    Box::new(move || {
+                            || (torrent_b64.with(Option::is_none)
+                                && (nzb || mycelium || !magnet_in.with(|s| looks_like_magnet(s))))
+                    },
+                    move || {
+                        if submitting.get() {
+                            "Adding…"
+                        } else if stage_only {
+                            "Save for later"
+                        } else if mycelium {
+                            "Add to Mycelium"
+                        } else if nzb {
+                            "Add NZB"
+                        } else {
+                            "Add transfer"
+                        }.into()
+                    },
+                    move || {
                         if !supported || submitting.get_untracked() || untrack(conflict)
                             || clients.get_untracked() != client || destination.get_untracked() != selected
                             || torrent_reading.get_untracked() {
@@ -2430,25 +2470,10 @@ fn render_add_transfer_modal(
                         if let Some(encoded) = b64.filter(|s| !s.is_empty()) {
                             let field = if nzb { "nzb_base64" } else { "torrent_base64" };
                             req_body.insert(field.to_string(), Value::String(encoded));
-                        } else if mycelium || nzb {
-                            return;
-                        } else if m_trim
-                            .get(..7)
-                            .is_some_and(|s| s.eq_ignore_ascii_case("magnet:"))
-                        {
+                        } else if !mycelium && !nzb && looks_like_magnet(m_trim) {
                             req_body
                                 .insert("magnet".to_string(), Value::String(m_trim.to_string()));
-                        } else if !m_trim.is_empty() {
-                            app.toast(
-                                "warn",
-                                "Enter a magnet link or upload a .torrent or .nzb file",
-                            );
-                            return;
                         } else {
-                            app.toast(
-                                "warn",
-                                "Upload a .torrent or .nzb file or enter a magnet link",
-                            );
                             return;
                         }
                         if mycelium {
@@ -2515,11 +2540,20 @@ fn render_add_transfer_modal(
                                 match res {
                                 Ok(_) => {
                                     app.transfer_add_open.set(false);
-                                    let _ = destination.try_set(String::new());
-                                    let _ = magnet_in.try_set(String::new());
-                                    let _ = nzb_instance.try_set(String::new());
-                                    let _ = cat_in.try_set(String::new());
-                                    let _ = paused_in.try_set(false);
+                                    // A new transfer must never inherit a different transfer's
+                                    // destination, labels, limits or verification overrides.
+                                    for field in [
+                                        destination, magnet_in, inst_in, nzb_instance, cat_in, tags_in,
+                                        save_path_in, layout_in, stop_cond_in, dl_path_in, rename_in,
+                                        dl_lim_in, ul_lim_in, ratio_in, seed_mins_in, inactive_mins_in,
+                                        share_mode_in, share_act_in,
+                                    ] {
+                                        let _ = field.try_set(String::new());
+                                    }
+                                    for flag in [paused_in, forced_in, auto_tmm_in, skip_hash_in,
+                                        top_queue_in, use_dl_path_in, drag_over] {
+                                        let _ = flag.try_set(false);
+                                    }
                                     let _ = torrent_b64.try_set(None);
                                     let _ = torrent_filename.try_set(String::new());
                                     app.toast(
@@ -2535,7 +2569,7 @@ fn render_add_transfer_modal(
                                 Err(e) => app.toast("danger", format!("Couldn’t confirm the transfer. Check the queue before retrying. {e}")),
                             }}),
                         );
-                    }),
+                    },
                 ));
 
                 pk::modal(
@@ -3982,7 +4016,7 @@ fn transfers_workspace(app: AppState) -> AnyView {
             }
             .into_any(),
             inspector_drawer,
-            render_qbit_cats_drawer(app, qbit_categories),
+            render_qbit_cats_drawer(app),
             render_qbit_fleet_drawer(app),
             render_create_torrent_modal(app),
             render_add_transfer_modal(
@@ -4017,7 +4051,16 @@ fn transfer_inspector_drawer(
         requests,
     } = inspector;
     refresh_inspector(hash.clone(), inspected_hash, inspect_data, inspect_diag);
+    let backend =
+        Memo::new(move |_| inspect_data.with(|v| s_field(&v["info"], &["backend"]).to_owned()));
+    Effect::new(move |_| {
+        let client = backend.get();
+        if !client.is_empty() && !inspect_tab.with(|tab| inspection::supports_tab(&client, tab)) {
+            inspect_tab.set("general".into());
+        }
+    });
     let selected_files = RwSignal::new(BTreeSet::<usize>::new());
+    let rename_open = d::sig_bool(false);
     let batch_prio = hk::sig_str("1");
     let file_policy_err = crate::components::dom::sig_opt_str();
     let armed_ban_peer = crate::components::dom::sig_opt_str();
@@ -4058,9 +4101,7 @@ fn transfer_inspector_drawer(
         k::effect(Box::new(move || {
             if inspect_tab.with(|tab| tab != "general")
                 || inspect_data.with(|v| {
-                    v.get("info").is_none()
-                        || s_field(&v["info"], &["backend"]) == "monarr_swarm"
-                        || s_field(&v["info"], &["backend"]) == "usenet"
+                    v.get("info").is_none() || s_field(&v["info"], &["backend"]) != "qbittorrent"
                 })
                 || !app.module_active("bt-external")
             {
@@ -4291,7 +4332,12 @@ fn transfer_inspector_drawer(
                 "Recheck started",
                 "Recheck failed",
             ),
-            d::btn("btn sm", "Fleet & VPN", move || {
+        ],
+    );
+    let torrent_actions = k::div(
+        "flex wrap",
+        vec![
+            d::btn("btn sm", "Clients and VPN", move || {
                 app.qbit_drawer_open.set(true);
                 if transfers.is_none() {
                     app.navigate(Route::Pipeline(PipelineTab::Transfers));
@@ -4334,6 +4380,13 @@ fn transfer_inspector_drawer(
             prio_btn("Bottom", "bottom"),
         ],
     );
+    let client_actions = view! {
+        <div hidden=move || backend.with(|v| v != "qbittorrent")>
+            {torrent_actions}
+            {priority_row}
+        </div>
+    }
+    .into_any();
     let danger_row = crate::components::dom::el2(
         "flex wrap inspector-danger",
         k::btn(
@@ -4368,34 +4421,43 @@ fn transfer_inspector_drawer(
         ),
     );
 
-    let tab_bar = hk::div_role(
-        "inspect-tabs",
-        "",
-        "tablist",
-        "Transfer Inspector Sections",
-        [
-            ("general", "Overview"),
-            ("files", "Files"),
-            ("peers", "Peers"),
-            ("trackers", "Trackers"),
-            ("limits", "Limits"),
-        ]
-        .into_iter()
-        .map(|(id, lbl)| d::tab_btn(inspect_tab, id, lbl))
-        .collect(),
-    );
+    let tab_bar = d::dyn_v(move || {
+        let client = backend.get();
+        hk::div_role(
+            "inspect-tabs",
+            "",
+            "tablist",
+            "Transfer Inspector Sections",
+            [
+                ("general", "Overview"),
+                ("files", "Files"),
+                ("peers", "Peers"),
+                ("trackers", "Trackers"),
+                ("limits", "Limits"),
+            ]
+            .into_iter()
+            .filter(|(id, _)| inspection::supports_tab(&client, id))
+            .map(|(id, lbl)| d::tab_btn(inspect_tab, id, lbl))
+            .collect(),
+        )
+    });
 
-    // A rate tick must not reset an expanded tracker address or interrupt
-    // edits. Only refresh the reports for changes to the tracker list or flags.
-    let tracker_data = Memo::new(move |_| {
-        if inspect_tab.with(|tab| tab != "trackers") {
+    // Keep forms and disclosures mounted across rate updates. Overview
+    // reads live metrics separately, and Limits edits local draft signals.
+    let panel_data = Memo::new(move |_| {
+        let tab = inspect_tab.get();
+        if !matches!(tab.as_str(), "general" | "trackers" | "limits") {
             return None;
         }
         inspect_data.with(|data| {
             let info = data.get("info")?;
             let mut snapshot = Value::Null;
+            snapshot["info"]["backend"] = info["backend"].clone();
+            snapshot["info"]["is_private"] = info["is_private"].clone();
+            if tab != "trackers" {
+                return Some(snapshot);
+            }
             for key in [
-                "is_private",
                 "has_tracker_error",
                 "has_tracker_warning",
                 "has_other_announce_error",
@@ -4415,7 +4477,7 @@ fn transfer_inspector_drawer(
     });
 
     let tab_body = k::dyn_v(Box::new(move || {
-        let d = tracker_data.get().unwrap_or_else(|| inspect_data.get());
+        let d = panel_data.get().unwrap_or_else(|| inspect_data.get());
         if d.is_null() {
             return crate::components::dom::div_s("field-hint", "Loading transfer details...");
         }
@@ -4429,11 +4491,43 @@ fn transfer_inspector_drawer(
         let inf = d.get("info").unwrap_or(&d);
         let is_private = b_field(inf, &["is_private"]);
         let tab = inspect_tab.get();
+        let client = s_field(inf, &["backend"]);
+        if !inspection::supports_tab(client, &tab) {
+            return d::empty();
+        }
+        let qbit = client == "qbittorrent";
         let h_tab = h_body.clone();
 
         match tab.as_str() {
             "files" => {
                 let files = arr_field(inf, &["files"]).to_vec();
+                if files.is_empty() {
+                    return d::p_s(
+                        "field-hint",
+                        "No file list is available yet. Check progress in Overview.",
+                    );
+                }
+                if !matches!(client, "qbittorrent" | "transmission") {
+                    return d::el(
+                        "stack",
+                        files
+                            .iter()
+                            .map(|f| {
+                                d::el2(
+                                    "subbox stack g-6",
+                                    d::span_t(
+                                        "sensitive-text brk-word",
+                                        s_field(f, &["path"]).to_owned(),
+                                    ),
+                                    d::span_t(
+                                        "field-hint",
+                                        fmt_bytes(i_field(f, &["size_bytes"]).max(0) as u64),
+                                    ),
+                                )
+                            })
+                            .collect(),
+                    );
+                }
                 let total_sz: u64 = files
                     .iter()
                     .map(|f| i_field(f, &["size_bytes"]).max(0) as u64)
@@ -4457,7 +4551,7 @@ fn transfer_inspector_drawer(
                 let file_indices: Vec<usize> = files
                     .iter()
                     .enumerate()
-                    .map(|(i, f)| i_field(f, &["index"]).max(i as i64) as usize)
+                    .map(|(i, f)| f["index"].as_u64().map_or(i, |n| n as usize))
                     .collect();
                 let all_ids_chk = file_indices.clone();
 
@@ -4470,7 +4564,7 @@ fn transfer_inspector_drawer(
                         "",
                         vec![k::span(
                             "",
-                            crate::api::fmt_wrap("Private tracker partial-pack notice: ", &(fmt_fixed1(active_pct)), "% selected. Some private trackers (e.g. BTN) prohibit partial season-pack downloads between 10% and <100%."),
+                            crate::api::fmt_wrap("You selected ", &(fmt_fixed1(active_pct)), "% of this pack. Check your private tracker’s rules before skipping files."),
                         )],
                     ));
                 }
@@ -4499,7 +4593,15 @@ fn transfer_inspector_drawer(
                     "row",
                     k::span(
                         "field-label",
-                        crate::api::sbuf!(files.len(), " file(s) · Total ", fmt_bytes(total_sz)),
+                        crate::api::sbuf!(
+                            files.len(),
+                            if files.len() == 1 {
+                                " file · "
+                            } else {
+                                " files · "
+                            },
+                            fmt_bytes(total_sz)
+                        ),
                     ),
                     metrics::Verification::from_value(inf)
                         .badge()
@@ -4516,7 +4618,7 @@ fn transfer_inspector_drawer(
                         ),
                         k::btn_dis(
                             "btn sm primary",
-                            "Apply to Selected",
+                            "Apply priority",
                             Box::new(move || selected_files.with(|s| s.is_empty())),
                             "",
                             Box::new(move || {
@@ -4539,15 +4641,10 @@ fn transfer_inspector_drawer(
                         ),
                     ),
                 ));
-                let h_rf = h_tab.clone();
-                let h_rdir = h_tab.clone();
-                stack.push(crate::components::dom::el2(
-                    "subbox stack g-6",
-                    crate::components::dom::span_s(
-                        "field-label",
-                        "Rename File or Folder (qBittorrent)",
-                    ),
-                    crate::components::dom::el4(
+                if qbit {
+                    let h_rf = h_tab.clone();
+                    let h_rdir = h_tab.clone();
+                    let rename_form = crate::components::dom::el4(
                         "flex wrap g-6",
                         d::input_aria(
                             "text",
@@ -4568,7 +4665,7 @@ fn transfer_inspector_drawer(
                         rename_path_btn(
                             app,
                             "btn xs primary",
-                            "Rename File",
+                            "Rename file",
                             "Enter both old and new paths",
                             "/rename-file",
                             "File renamed",
@@ -4583,7 +4680,7 @@ fn transfer_inspector_drawer(
                         rename_path_btn(
                             app,
                             "btn xs",
-                            "Rename Folder",
+                            "Rename folder",
                             "Enter both old and new folder paths",
                             "/rename-folder",
                             "Folder renamed",
@@ -4595,9 +4692,20 @@ fn transfer_inspector_drawer(
                             inspect_data,
                             inspect_diag,
                         ),
-                    ),
-                ));
-                let ths = vec![
+                    );
+                    stack.push(view! {
+                    <details class="subbox" prop:open=move || rename_open.get()
+                        on:toggle=move |ev| {
+                            let target = event_target::<web_sys::HtmlElement>(&ev);
+                            let _ = rename_open.try_set(target.has_attribute("open"));
+                        }>
+                        <summary>"Rename a file or folder"</summary>
+                        <p class="field-hint">"Use paths relative to the save folder. Choose Rename on a file to fill in its current path."</p>
+                        {rename_form}
+                    </details>
+                }.into_any());
+                }
+                let mut ths = vec![
                     d::th_cell(
                         "pipeline-pick-file",
                         "",
@@ -4626,8 +4734,10 @@ fn transfer_inspector_drawer(
                     d::th_cell("", "", d::text("Size")),
                     d::th_cell("", "", d::text("Progress")),
                     d::th_cell("", "", d::text("Priority")),
-                    d::th_cell("", "", d::text("Rename")),
                 ];
+                if qbit {
+                    ths.push(d::th_cell("", "", d::text("Rename")));
+                }
                 let rows: Vec<AnyView> = files
                     .into_iter()
                     .enumerate()
@@ -4652,7 +4762,7 @@ fn transfer_inspector_drawer(
                         };
                         let h_one = h_tab.clone();
                         let path_pick = path.clone();
-                        sk::tr_cells(vec![
+                        let mut cells = vec![
                             sk::td_v(
                                 "",
                                 d::checkbox_aria(
@@ -4704,14 +4814,18 @@ fn transfer_inspector_drawer(
                                     Box::new(prio_options),
                                 ),
                             ),
-                            sk::td_v(
+                        ];
+                        if qbit {
+                            cells.push(sk::td_v(
                                 "",
                                 d::btn("btn xs", "Rename", move || {
                                     rename_old_in.set(path_pick.clone());
                                     rename_new_in.set(path_pick.clone());
+                                    rename_open.set(true);
                                 }),
-                            ),
-                        ])
+                            ));
+                        }
+                        sk::tr_cells(cells)
                     })
                     .collect();
                 stack.push(d::table_custom(ths, "fill-scroll", rows));
@@ -4959,7 +5073,7 @@ fn transfer_inspector_drawer(
                 let trackers = arr_field(&d, &["trackers"]).to_vec();
                 let h_add = h_tab.clone();
                 let h_ed = h_tab.clone();
-                let writable = !is_private && requests.writable.get();
+                let writable = qbit && !is_private && requests.writable.get();
                 let mut stack = vec![connection::tracker_heading(inf, is_private)];
                 if trackers.is_empty() {
                     stack.push(crate::components::dom::div_s(
@@ -5114,17 +5228,17 @@ fn transfer_inspector_drawer(
                 let h_loc = h_tab;
                 let mut swarm_head = vec![crate::components::dom::span_s(
                     "field-label",
-                    "Swarm Piece Policies",
+                    "Download order and seeding",
                 )];
                 if is_private {
                     swarm_head.push(crate::components::dom::span_s(
                         "badge warn",
-                        "Disabled on Private Trackers",
+                        "Locked for private torrents",
                     ));
                 }
                 let mut swarm_kids = vec![k::div("row", swarm_head)];
                 if is_private {
-                    swarm_kids.push(crate::components::dom::div_s("field-hint", "Sequential download, first/last piece priority, and super-seeding are disabled on private torrents to protect rarest-first swarm health and tracker rules."));
+                    swarm_kids.push(crate::components::dom::div_s("field-hint", "Monarr keeps the client’s download order and seeding settings for private torrents."));
                 }
                 for (lbl, sig) in [
                     ("Sequential download", seq_in),
@@ -5146,7 +5260,7 @@ fn transfer_inspector_drawer(
                         vec![
                             crate::components::dom::div_s(
                                 "field-label",
-                                "Per-Torrent Rate & Share Limits",
+                                "Speed and seeding limits for this torrent",
                             ),
                             k::div(
                                 "two-col",
@@ -5182,11 +5296,11 @@ fn transfer_inspector_drawer(
                                     ),
                                 ],
                             ),
-                            k::check("Auto Torrent Management (auto_tmm)", auto_tmm_in),
+                            k::check("Manage folders automatically", auto_tmm_in),
                             sk::el_s("subbox stack", "gap:6px;", swarm_kids),
                             k::btn(
                                 "btn sm primary",
-                                "Save Tuning",
+                                "Save settings",
                                 Box::new(move || {
                                     let mut patch = crate::json_lite::Map::new();
                                     if let Some(r) = parse_sig_f64(ratio_in) {
@@ -5236,8 +5350,8 @@ fn transfer_inspector_drawer(
                                         true,
                                         "/tune",
                                         Value::Object(patch),
-                                        "Transfer tuning updated",
-                                        "Tune failed",
+                                        "Transfer settings saved",
+                                        "Couldn’t save transfer settings",
                                         false,
                                         h_tune.clone(),
                                         inspected_hash,
@@ -5250,10 +5364,7 @@ fn transfer_inspector_drawer(
                     ),
                     crate::components::dom::el2(
                         "subbox stack",
-                        crate::components::dom::div_s(
-                            "field-label",
-                            "Relocate Save Path (Hardlink-Safe)",
-                        ),
+                        crate::components::dom::div_s("field-label", "Move downloaded files"),
                         crate::components::dom::el2(
                             "flex",
                             d::input_aria(
@@ -5286,12 +5397,10 @@ fn transfer_inspector_drawer(
                                             .unwrap_or_default()
                                     });
                                     app.danger_confirm.set(Some(crate::state::DangerConfirmReq {
-                                                    title: "Relocate Transfer Save Path?".to_string(),
+                                                    title: "Move this transfer’s files?".to_string(),
                                                     subtitle: format!("{old_sp} → {path}"),
-                                                    blast_summary: format!(
-                                                        "Moves live transfer {h_loc} to the target directory. Confirm same-filesystem hardlink safety before proceeding."
-                                                    ),
-                                                    confirm_label: "Relocate Transfer".to_string(),
+                                                    blast_summary: "The client will move the files to the new folder. Keep both folders on the same filesystem to preserve hard links.".to_string(),
+                                                    confirm_label: "Move files".to_string(),
                                                     ack_label: None,
                                                     endpoint: transfer_ep(&h_loc, "/location"),
                                                     method: "POST".to_string(),
@@ -5305,34 +5414,10 @@ fn transfer_inspector_drawer(
                 )
             }
             _ => {
-                // Tab 1: General & Diagnosis
-                let st = s_field(inf, &["state"]).to_string();
-                let cs = s_field(inf, &["client_state"]).to_string();
-                let (st_tone, st_icon, st_lbl) = transfer_status_visual(&st, &cs);
-                let save_path = s_field(inf, &["save_path"]).to_string();
-                let content_path = s_field(&d, &["content_path"]).to_string();
-                let tracker_dom = s_field(inf, &["tracker_domain", "tracker_host"]).to_string();
-                let tracker_st = s_field(inf, &["tracker_status"]).to_string();
-                let backend = s_field(inf, &["backend"]).to_string();
-                let inst_id = s_field(inf, &["instance_id"]).to_string();
-                let v2_hash = s_field(&d, &["info_hash_v2", "infohash_v2"]).to_string();
-                let piece_sz = i_field(&d, &["piece_size"]).max(0) as u64;
-                let pieces_have = i_field(&d, &["pieces_have"])
-                    .max(i_field(inf, &["pieces_have"]))
-                    .max(0) as u64;
-                let pieces_num = i_field(&d, &["pieces_num"])
-                    .max(i_field(inf, &["pieces_num"]))
-                    .max(0) as u64;
-                let wasted = i_field(&d, &["total_wasted"]).max(0) as u64;
-                let comment = s_field(&d, &["comment"]).to_string();
-                let created_by = s_field(&d, &["created_by"]).to_string();
-                let total = i_field(inf, &["total_bytes"]).max(0) as u64;
-                let dl_b = i_field(inf, &["downloaded_bytes"]).max(0) as u64;
-                let ul_b = i_field(inf, &["uploaded_bytes"]).max(0) as u64;
-                let ratio = f_field(inf, &["ratio"]);
-                let seed_s = i_field(inf, &["seed_time_secs", "seeding_time_secs"]);
-                let files_cnt = arr_field(inf, &["files"]).len();
-                let peers_cnt = arr_field(&d, &["peers"]).len();
+                let overview = d::dyn_v(move || inspect_data.with(inspection::overview));
+                if !qbit {
+                    return overview;
+                }
                 let h_ren = h_tab.clone();
                 let h_cmt = h_tab.clone();
                 let h_ws = h_tab.clone();
@@ -5395,7 +5480,7 @@ fn transfer_inspector_drawer(
                 })));
                 stack.push(inline_action_bar(
                     "subbox flex wrap g-6 ai-c",
-                    Some("Rename Torrent:"),
+                    Some("Display name"),
                     "Display name",
                     "input-sm sensitive-text f-1",
                     rename_torrent_in,
@@ -5422,131 +5507,14 @@ fn transfer_inspector_drawer(
                         );
                     }),
                 ));
-                let be_lbl = if inst_id.is_empty() {
-                    backend
-                } else {
-                    crate::api::sbuf!(backend, " (", inst_id, ")")
-                };
-                let kv_items = vec![
-                    crate::components::dom::el2(
-                        "kv-item",
-                        crate::components::dom::div_s("kv-key", "State"),
-                        hk::badge_icon(st_tone, st_lbl, st_icon),
-                    ),
-                    kv_item(
-                        "Instance / Privacy",
-                        "kv-val sensitive-text",
-                        crate::api::sbuf!(
-                            be_lbl,
-                            " · ",
-                            if is_private {
-                                "Private (BEP-27)"
-                            } else {
-                                "Public"
-                            }
-                        ),
-                    ),
-                    kv_item(
-                        "Size / Down / Up",
-                        "kv-val mono",
-                        crate::api::sbuf!(
-                            fmt_bytes(total),
-                            " · ↓",
-                            fmt_bytes(dl_b),
-                            " · ↑",
-                            fmt_bytes(ul_b)
-                        ),
-                    ),
-                    kv_item(
-                        "Ratio / Seed Time",
-                        "kv-val mono",
-                        crate::api::sbuf!(fmt_fixed2(ratio), " · ", fmt_duration(seed_s)),
-                    ),
-                    kv_item("Tracker", "kv-val sensitive-text", str_or_dash(tracker_dom)),
-                    kv_item(
-                        "Files / Peers",
-                        "kv-val mono",
-                        crate::api::sbuf!(files_cnt, " files · ", peers_cnt, " peers"),
-                    ),
-                ];
-                stack.push(k::div("kv-grid", kv_items));
-                let row = TransferRow::from_value(inf);
-                if !row.verification.description().is_empty() {
-                    stack.push(d::div_t(
-                        "field-hint",
-                        row.verification.description().into(),
-                    ));
-                }
-                let mut paths = vec![pk::kv_line(
-                    "Save Path: ",
-                    "mono sensitive-text",
-                    "word-break:break-all;",
-                    save_path,
-                )];
-                for (label, key) in [("Category · ", "category"), ("Tags · ", "tags")] {
-                    paths.push(pk::kv_line(
-                        label,
-                        "sensitive-text",
-                        "overflow-wrap:anywhere;",
-                        metrics::cell_text(&row, key),
-                    ));
-                }
-                for job in row.jobs() {
-                    paths.push(pk::kv_line(
-                        "Job ID · ",
-                        "mono sensitive-text",
-                        "overflow-wrap:anywhere;",
-                        job.into(),
-                    ));
-                }
-                push_kv_if(
-                    &mut paths,
-                    "Content Path: ",
-                    "mono sensitive-text",
-                    "word-break:break-all;",
-                    content_path,
-                );
-                push_kv_if(
-                    &mut paths,
-                    "InfoHash v2: ",
-                    "mono sensitive-text",
-                    "word-break:break-all;",
-                    v2_hash,
-                );
-                push_kv_if(
-                    &mut paths,
-                    "Tracker Status: ",
-                    "sensitive-text",
-                    "",
-                    tracker_st,
-                );
-                if piece_sz > 0 || wasted > 0 {
-                    paths.push(pk::kv_line(
-                        "Piece Size / Wasted: ",
-                        "mono",
-                        "",
-                        crate::api::sbuf!(fmt_bytes(piece_sz), " / ", fmt_bytes(wasted)),
-                    ));
-                }
-                if pieces_num > 0 {
-                    paths.push(pk::kv_line(
-                        "Pieces: ",
-                        "mono",
-                        "",
-                        crate::api::sbuf!(pieces_have, " / ", pieces_num),
-                    ));
-                }
-                push_kv_if(&mut paths, "Created By: ", "sensitive-text", "", created_by);
-                push_kv_if(&mut paths, "Comment: ", "sensitive-text", "", comment);
-                stack.push(sk::el_s("subbox stack", "gap:6px;", paths));
                 stack.push(inline_action_bar(
                     "subbox flex wrap g-6 ai-c",
-                    Some("Edit Comment:"),
+                    Some("Comment"),
                     "Torrent comment (qBit 5.x)",
                     "input-sm sensitive-text f-1",
                     comment_in,
                     "btn xs primary",
-                    "Save Comment",
+                    "Save comment",
                     Box::new(move || {
                         let txt = comment_in.get_untracked();
                         spawn_inspect_ep(
@@ -5689,7 +5657,16 @@ fn transfer_inspector_drawer(
                     }
                     d::el("subbox stack g-6", kids)
                 })));
-                k::div("stack", stack)
+                d::el2(
+                    "stack",
+                    overview,
+                    d::details_box(
+                        "inspect-technical",
+                        "",
+                        d::text("Advanced qBittorrent tools"),
+                        vec![d::el("stack g-8", stack)],
+                    ),
+                )
             }
         }
     }));
@@ -5707,6 +5684,7 @@ fn transfer_inspector_drawer(
                 "mono sensitive-text transfer-hash",
                 crate::api::fmt_pre("Info hash · ", &hash),
             ),
+            d::dyn_v(move || inspect_data.with(inspection::release_details)),
             d::dyn_v(move || {
                 inspect_diag.with(|v| d::div_t("sensitive-text", s_field(v, &["summary"]).into()))
             }),
@@ -5724,7 +5702,7 @@ fn transfer_inspector_drawer(
                     {transfers.map(|rows| usenet_retry::panel(inspected_hash, inspect_data, inspect_tab, rows))}
                     <div class="inspect-navigation">
                         {tab_bar}
-                        {d::details_box("inspect-actions", "", d::text("Transfer actions"), vec![action_row, priority_row, danger_row])}
+                        {d::details_box("inspect-actions", "", d::text("Transfer actions"), vec![action_row, client_actions, danger_row])}
                     </div>
                 </div>
             }.into_any(),
@@ -8235,6 +8213,14 @@ fn history_workspace(app: AppState) -> AnyView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn add_transfer_requires_a_magnet_query_or_a_file() {
+        for value in ["", "   ", "magnet:", "magnet:?", "https://example.test/"] {
+            assert!(!looks_like_magnet(value));
+        }
+        assert!(looks_like_magnet("  MAGNET:?xt=urn:btih:example  "));
+    }
 
     #[test]
     fn transfer_clients_distinguish_disabled_offline_and_writable_routes() {

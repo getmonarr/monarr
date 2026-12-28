@@ -8,7 +8,9 @@ use crate::state::{AppState, DangerConfirmReq};
 use leptos::prelude::*;
 use std::collections::BTreeMap;
 
+mod categories;
 mod logs;
+pub use categories::render_qbit_cats_drawer;
 
 #[derive(Clone, Copy)]
 enum PrefKind {
@@ -966,14 +968,10 @@ fn resolve_inst_id(app: AppState, inst_id: RwSignal<String>) -> String {
     d_id
 }
 
-fn instance_selector_bar(app: AppState, active: RwSignal<String>) -> AnyView {
-    instance_selector_bar_guarded(app, active, None)
-}
-
 fn instance_selector_bar_guarded(
     app: AppState,
     active: RwSignal<String>,
-    patch: Option<PrefPatchSigs>,
+    sigs: PrefPatchSigs,
 ) -> AnyView {
     d::dyn_v_boxed(Box::new(move || {
         let insts = app.qbit_instances.get();
@@ -1012,7 +1010,7 @@ fn instance_selector_bar_guarded(
                         if active.get_untracked() == id_clk {
                             return;
                         }
-                        if let Some(sigs) = patch {
+                        {
                             if sigs.busy.get_untracked() {
                                 return;
                             }
@@ -1197,594 +1195,33 @@ pub fn render_instance_diag(diag: &Value) -> AnyView {
     d::el("subbox stack g-8", kids)
 }
 
-#[derive(Clone, Copy)]
-struct CatFormSigs {
-    name: RwSignal<String>,
-    save: RwSignal<String>,
-    dl: RwSignal<String>,
-    ratio: RwSignal<String>,
-    seed_m: RwSignal<String>,
-    inact_m: RwSignal<String>,
-    mode: RwSignal<String>,
-    act: RwSignal<String>,
-    /// The action of the category being edited, when Monarr may not send it.
-    held_act: RwSignal<String>,
-}
-
-impl CatFormSigs {
-    #[inline(never)]
-    fn clear(self) {
-        for s in [
-            self.name,
-            self.save,
-            self.dl,
-            self.ratio,
-            self.seed_m,
-            self.inact_m,
-            self.mode,
-            self.act,
-            self.held_act,
-        ] {
-            let _ = s.try_set(String::new());
-        }
+pub(crate) fn client_write_block(app: AppState, id: &str) -> Option<&'static str> {
+    if !app.auth.get().is_admin
+        || app
+            .status
+            .with(crate::views::settings_setup::runtime_locked)
+    {
+        return Some(
+            "Changes are disabled. Check your account and the server’s write permissions in Setup.",
+        );
     }
-}
-
-#[derive(Clone, Copy)]
-struct CatsLoadState {
-    gen: RwSignal<u64>,
-    loading: RwSignal<bool>,
-    err: RwSignal<String>,
-    cats: RwSignal<Vec<Value>>,
-    tags: RwSignal<Vec<Value>>,
-}
-
-#[inline(never)]
-fn reload_cats_tags(id: &str, st: CatsLoadState) {
-    let my_gen = st.gen.get_untracked().wrapping_add(1);
-    st.gen.set(my_gen);
-    st.loading.set(true);
-    st.err.set(String::new());
-    let q = inst_query(id);
-    let cats_ep = crate::api::fmt_pre("/api/v1/transfers/categories", &q);
-    let tags_ep = crate::api::fmt_pre("/api/v1/transfers/tags", &q);
-    leptos::task::spawn_local(async move {
-        let mut errs = Vec::new();
-        match crate::api::api_get(&cats_ep).await {
-            Ok(v) => {
-                if st.gen.try_get_untracked() != Some(my_gen) {
-                    return;
-                }
-                let _ = st.cats.try_set(arr_field(&v, &["categories"]).to_vec());
-            }
-            Err(e) => errs.push(crate::api::fmt_pre("categories: ", &e)),
-        }
-        match crate::api::api_get(&tags_ep).await {
-            Ok(v) => {
-                if st.gen.try_get_untracked() != Some(my_gen) {
-                    return;
-                }
-                let _ = st.tags.try_set(arr_field(&v, &["tags"]).to_vec());
-            }
-            Err(e) => errs.push(crate::api::fmt_pre("tags: ", &e)),
-        }
-        if st.gen.try_get_untracked() == Some(my_gen) {
-            let _ = st.err.try_set(errs.join(" · "));
-            let _ = st.loading.try_set(false);
-        }
-    });
-}
-
-#[derive(Clone, Copy)]
-struct ArmedCatsCtx {
-    app: AppState,
-    busy: RwSignal<bool>,
-    load: CatsLoadState,
-}
-
-struct ArmedDelSpec<'a> {
-    prefix: &'static str,
-    name: &'a str,
-    err_ctx: &'static str,
-    ok_msg: &'static str,
-}
-
-#[inline(never)]
-fn armed_delete_item(
-    ctx: ArmedCatsCtx,
-    armed: RwSignal<Option<String>>,
-    cid: &str,
-    spec: ArmedDelSpec<'_>,
-) {
-    if armed.get_untracked().as_deref() != Some(spec.name) {
-        armed.set(Some(spec.name.to_string()));
-        return;
+    if !app.module_active("bt-external") || app.qbit_fleet_error.with(Option::is_some) {
+        return Some("Could not check qBittorrent. Refresh or check the connection in Setup.");
     }
-    armed.set(None);
-    let ep = crate::api::sbuf!(spec.prefix, url_encode(spec.name), inst_query(cid));
-    let id_r = cid.to_string();
-    let ok_msg = spec.ok_msg;
-    spawn_req_cb(
-        ctx.app,
-        "DELETE",
-        ep,
-        None,
-        Some(ctx.busy),
-        spec.err_ctx,
-        Box::new(move |_| {
-            ctx.app.toast("ok", ok_msg);
-            reload_cats_tags(&id_r, ctx.load);
-        }),
-    );
-}
-
-#[inline(never)]
-pub fn render_qbit_cats_drawer(app: AppState, cats_cache: RwSignal<Vec<Value>>) -> AnyView {
-    let inst_id = d::sig_str("");
-    let tags = d::sig_vals();
-    let cats_load = CatsLoadState {
-        gen: crate::components::dom::sig_u64(0),
-        loading: d::sig_bool(false),
-        err: d::sig_str(""),
-        cats: cats_cache,
-        tags,
-    };
-    let form = CatFormSigs {
-        name: d::sig_str(""),
-        save: d::sig_str(""),
-        dl: d::sig_str(""),
-        ratio: d::sig_str(""),
-        seed_m: d::sig_str(""),
-        inact_m: d::sig_str(""),
-        mode: d::sig_str(""),
-        act: d::sig_str(""),
-        held_act: d::sig_str(""),
-    };
-    let new_tags = d::sig_str("");
-    let armed_del_cat = d::sig_opt_str();
-    let armed_del_tag = d::sig_opt_str();
-    let busy = d::sig_bool(false);
-
-    Effect::new(move |_| {
-        if app.qbit_cats_open.get() {
-            let id = resolve_inst_id(app, inst_id);
-            armed_del_cat.set(None);
-            armed_del_tag.set(None);
-            reload_cats_tags(&id, cats_load);
+    app.qbit_instances.with(|rows| {
+        let Some(row) = rows.iter().find(|row| s_field(row, &["instance_id"]) == id) else {
+            return Some("This client is unavailable. Choose another client or check Setup.");
+        };
+        if b_field(row, &["read_only"]) {
+            Some("This qBittorrent client is read-only.")
+        } else if !b_field(row, &["reachable"]) {
+            Some("This client is offline. Check its connection before making changes.")
+        } else if s_field(&row["freshness"], &["state"]) != "fresh" {
+            Some("This client’s status is out of date. Refresh before making changes.")
         } else {
-            cats_load.gen.update(|g| *g = g.wrapping_add(1));
+            None
         }
-    });
-
-    d::modal_wide(
-        app.qbit_cats_open,
-        "qBittorrent Categories and Tags Manager",
-        Box::new(move || {
-            modal_hdr(
-                "Categories & Tags Manager",
-                "Manage qBittorrent categories (with save/download paths) & tags",
-            )
-        }),
-        Box::new(move || {
-            let status_banner = d::dyn_v(move || {
-                let err = cats_load.err.get();
-                if !err.is_empty() {
-                    crate::components::dom::el2(
-                        "banner warn",
-                        d::div_t(
-                            "f-1 sensitive-text",
-                            crate::api::fmt_pre("Load failed: ", &err),
-                        ),
-                        d::btn("btn sm", "Retry", move || {
-                            reload_cats_tags(&inst_id.get_untracked(), cats_load);
-                        }),
-                    )
-                } else if cats_load.loading.get() {
-                    crate::components::dom::div_s("field-hint", "Loading categories & tags…")
-                } else {
-                    d::empty()
-                }
-            });
-            let cats_form = d::el(
-                "two-col",
-                vec![
-                    d::field_input(
-                        "Category Name (use '/' for subcategory)",
-                        "e.g. tv/4k",
-                        form.name,
-                    ),
-                    view! {
-                        <div class="field">
-                            <label>"Save Path (optional)"</label>
-                            <input type="text" class="sensitive-text" aria-label="Save Path" placeholder="/downloads/tv" prop:value=move || form.save.get() on:input=move |ev| form.save.set(event_target_value(&ev)) />
-                        </div>
-                    }.into_any(),
-                    view! {
-                        <div class="field">
-                            <label>"Download / Temp Path (optional)"</label>
-                            <input type="text" class="sensitive-text" aria-label="Download / Temp Path" placeholder="/downloads/incomplete" prop:value=move || form.dl.get() on:input=move |ev| form.dl.set(event_target_value(&ev)) />
-                        </div>
-                    }.into_any(),
-                    d::num_field("Ratio Limit", "", "0.1", "Default", form.ratio),
-                    d::num_field(
-                        "Seeding Time Limit (mins)",
-                        "",
-                        "",
-                        "Default",
-                        form.seed_m,
-                    ),
-                    d::num_field(
-                        "Inactive Seed Limit (mins)",
-                        "",
-                        "",
-                        "Default",
-                        form.inact_m,
-                    ),
-                    d::field_select(
-                        "Share Limits Mode (qBit 5.3+)",
-                        form.mode,
-                        SHARE_LIMITS_MODE_OPTS,
-                    ),
-                    d::label_field(
-                        "",
-                        "Share Limit Action",
-                        d::select_ex(
-                            "",
-                            "",
-                            "Share Limit Action",
-                            Box::new(move || form.act.get()),
-                            Box::new(move |v| form.act.set(v)),
-                            Box::new(move || category_action_opts(&form.held_act.get())),
-                        ),
-                    ),
-                ],
-            );
-            let cat_actions = crate::components::dom::el2(
-                "flex g-6",
-                busy_btn(
-                    "btn sm primary",
-                    "Save Category",
-                    "Saving...",
-                    busy,
-                    Box::new(move || {
-                        let cid_save = inst_id.get_untracked();
-                        let nm = form.name.get_untracked().trim().to_string();
-                        if nm.is_empty() {
-                            app.toast("warn", "Enter a category name");
-                            return;
-                        }
-                        let sp = form.save.get_untracked().trim().to_string();
-                        let dp = form.dl.get_untracked().trim().to_string();
-                        let mut body = json!({ "name": nm, "save_path": sp });
-                        if !dp.is_empty() {
-                            body["download_path"] = json!(dp);
-                        }
-                        if let Ok(r) = form.ratio.get_untracked().trim().parse::<f64>() {
-                            body["ratio_limit"] = json!(r);
-                        }
-                        if let Ok(sm) = form.seed_m.get_untracked().trim().parse::<i64>() {
-                            body["seeding_time_limit"] = json!(sm);
-                        }
-                        if let Ok(im) = form.inact_m.get_untracked().trim().parse::<i64>() {
-                            body["inactive_seeding_time_limit"] = json!(im);
-                        }
-                        let md = form.mode.get_untracked();
-                        if !md.is_empty() {
-                            body["share_limits_mode"] = json!(md);
-                        }
-                        let ac = form.act.get_untracked();
-                        if !ac.is_empty() {
-                            body["share_limit_action"] = json!(ac);
-                        }
-                        if !cid_save.is_empty() {
-                            body["instance_id"] = json!(cid_save);
-                        }
-                        let id_r = cid_save;
-                        spawn_req_cb(
-                            app,
-                            "POST",
-                            "/api/v1/transfers/categories".to_string(),
-                            Some(body),
-                            Some(busy),
-                            "Save category failed",
-                            Box::new(move |_| {
-                                form.clear();
-                                app.toast("ok", "Category saved");
-                                reload_cats_tags(&id_r, cats_load);
-                            }),
-                        );
-                    }),
-                ),
-                d::btn("btn sm ghost", "Clear Form", move || {
-                    form.clear();
-                }),
-            );
-            let cat_table_dyn = d::dyn_v(move || {
-                let cur_id = inst_id.get();
-                let incog = app.incognito.get();
-                let mut sorted_cats = cats_cache.get();
-                crate::api::sort_slice_by(&mut sorted_cats, |a, b| {
-                    s_field(a, &["name"])
-                        .to_ascii_lowercase()
-                        .cmp(&s_field(b, &["name"]).to_ascii_lowercase())
-                });
-                if sorted_cats.is_empty() {
-                    return crate::components::dom::div_s(
-                        "field-hint",
-                        "No categories configured on this instance.",
-                    );
-                }
-                let cat_rows: Vec<AnyView> = sorted_cats
-                    .into_iter()
-                    .map(|c| {
-                        let nm = s_field(&c, &["name"]).to_string();
-                        let sp = s_field(&c, &["save_path"]).to_string();
-                        let dp = s_field(&c, &["download_path"]).to_string();
-                        let t_cnt = i_field(&c, &["torrent_count", "count", "torrents"]);
-                        let ratio_s = c
-                            .get("ratio_limit")
-                            .and_then(Value::as_f64)
-                            .map(fmt_fixed2)
-                            .unwrap_or_default();
-                        let seed_s = c
-                            .get("seeding_time_limit")
-                            .and_then(Value::as_i64)
-                            .map(|n| n.to_string())
-                            .unwrap_or_default();
-                        let inact_s = c
-                            .get("inactive_seeding_time_limit")
-                            .and_then(Value::as_i64)
-                            .map(|n| n.to_string())
-                            .unwrap_or_default();
-                        let mode_s = s_field(&c, &["share_limits_mode"]).to_string();
-                        let act_s = s_field(&c, &["share_limit_action"]).to_string();
-                        let depth = nm.matches('/').count();
-                        let tree_lbl = if depth == 0 {
-                            nm.clone()
-                        } else {
-                            let leaf = nm.rsplit('/').next().unwrap_or(&nm);
-                            let mut pfx = String::with_capacity(depth * 2 + leaf.len() + 3);
-                            for _ in 0..depth {
-                                pfx.push_str("  ");
-                            }
-                            pfx.push_str("↳ ");
-                            pfx.push_str(leaf);
-                            pfx
-                        };
-                        let mut lim_bits = Vec::new();
-                        if !ratio_s.is_empty() {
-                            lim_bits.push(crate::api::fmt_pre("R:", &ratio_s));
-                        }
-                        if !seed_s.is_empty() {
-                            lim_bits.push(crate::api::fmt_wrap("T:", &seed_s, "m"));
-                        }
-                        if !inact_s.is_empty() {
-                            lim_bits.push(crate::api::fmt_wrap("I:", &inact_s, "m"));
-                        }
-                        if !mode_s.is_empty() {
-                            lim_bits.push(mode_s.clone());
-                        }
-                        if !act_s.is_empty() {
-                            lim_bits.push(act_s.clone());
-                        }
-                        let lim_summary = if lim_bits.is_empty() {
-                            "—".to_string()
-                        } else {
-                            lim_bits.join(" · ")
-                        };
-                        let nm_e = nm.clone();
-                        let sp_e = sp.clone();
-                        let dp_e = dp.clone();
-                        let r_e = ratio_s;
-                        let s_e = seed_s;
-                        let i_e = inact_s;
-                        let m_e = mode_s;
-                        let a_e = act_s;
-                        let nm_d = nm.clone();
-                        let nm_c = nm.clone();
-                        let cid_d = cur_id.clone();
-                        let tip = if incog { String::new() } else { nm };
-                        d::tr_cells(vec![
-                            d::td_t_title("mono fw-600 nowrap sensitive-text", tip, tree_lbl),
-                            d::td_t("mono sensitive-text fs-12", sp),
-                            d::td_t("mono sensitive-text fs-12", or_dash(&dp)),
-                            d::td_t("mono fs-12 field-hint", lim_summary),
-                            d::td_v(
-                                "",
-                                crate::components::dom::el2(
-                                    "flex g-4",
-                                    d::btn("btn xs", "Edit", move || {
-                                        form.name.set(nm_e.clone());
-                                        form.save.set(sp_e.clone());
-                                        form.dl.set(dp_e.clone());
-                                        form.ratio.set(r_e.clone());
-                                        form.seed_m.set(s_e.clone());
-                                        form.inact_m.set(i_e.clone());
-                                        form.mode.set(m_e.clone());
-                                        let held = removal_label(&a_e).is_some();
-                                        let (act, held_act) = if held {
-                                            ("", a_e.as_str())
-                                        } else {
-                                            (a_e.as_str(), "")
-                                        };
-                                        form.held_act.set(held_act.to_string());
-                                        form.act.set(act.to_string());
-                                    }),
-                                    d::btn_dyn(
-                                        move || "btn xs danger",
-                                        move || busy.get(),
-                                        move || {
-                                            if armed_del_cat.get().as_deref() == Some(nm_c.as_str())
-                                            {
-                                                if t_cnt > 0 {
-                                                    crate::api::fmt_wrap("Confirm (", &t_cnt, ")")
-                                                } else {
-                                                    "Confirm Del".to_string()
-                                                }
-                                            } else {
-                                                "Delete".to_string()
-                                            }
-                                        },
-                                        move || {
-                                            armed_delete_item(
-                                                ArmedCatsCtx {
-                                                    app,
-                                                    busy,
-                                                    load: cats_load,
-                                                },
-                                                armed_del_cat,
-                                                &cid_d,
-                                                ArmedDelSpec {
-                                                    prefix: "/api/v1/transfers/categories/",
-                                                    name: &nm_d,
-                                                    err_ctx: "Delete category failed",
-                                                    ok_msg: "Category removed",
-                                                },
-                                            );
-                                        },
-                                    ),
-                                ),
-                            ),
-                        ])
-                    })
-                    .collect();
-                d::table_wrap(
-                    &[
-                        "Category",
-                        "Save Path",
-                        "Download Path",
-                        "Share Limits",
-                        "Action",
-                    ],
-                    "scroll-md",
-                    cat_rows,
-                )
-            });
-            let tag_chips_dyn = d::dyn_v(move || {
-                let cur_id = inst_id.get();
-                let tag_list = tags.get();
-                if tag_list.is_empty() {
-                    return crate::components::dom::div_s(
-                        "field-hint",
-                        "No tags on this instance yet.",
-                    );
-                }
-                let tag_chips: Vec<AnyView> = tag_list
-                    .into_iter()
-                    .filter_map(|t| t.as_str().map(ToString::to_string))
-                    .map(|tg| {
-                        let tg_c = tg.clone();
-                        let tg_d = tg.clone();
-                        let cid_d = cur_id.clone();
-                        d::btn_dyn(
-                            move || {
-                                if armed_del_tag.get().as_deref() == Some(tg_c.as_str()) {
-                                    "btn xs danger sensitive-text"
-                                } else {
-                                    "chip sensitive-text"
-                                }
-                            },
-                            move || busy.get(),
-                            move || {
-                                if armed_del_tag.get().as_deref() == Some(tg.as_str()) {
-                                    crate::api::fmt_wrap("Confirm delete '", &(tg), "' ×")
-                                } else {
-                                    crate::api::fmt_suf(&(tg), " ×")
-                                }
-                            },
-                            move || {
-                                armed_delete_item(
-                                    ArmedCatsCtx {
-                                        app,
-                                        busy,
-                                        load: cats_load,
-                                    },
-                                    armed_del_tag,
-                                    &cid_d,
-                                    ArmedDelSpec {
-                                        prefix: "/api/v1/transfers/tags/",
-                                        name: &tg_d,
-                                        err_ctx: "Delete tag failed",
-                                        ok_msg: "Tag deleted",
-                                    },
-                                );
-                            },
-                        )
-                    })
-                    .collect();
-                d::el("chip-bar", tag_chips)
-            });
-            vec![
-                instance_selector_bar(app, inst_id),
-                status_banner,
-                crate::components::dom::el4(
-                    "subbox stack g-8",
-                    crate::components::dom::strong_s("Categories"),
-                    cats_form,
-                    cat_actions,
-                    cat_table_dyn,
-                ),
-                crate::components::dom::el3(
-                    "subbox stack g-8",
-                    crate::components::dom::strong_s("Tags"),
-                    crate::components::dom::el2(
-                        "flex wrap g-6",
-                        d::input_aria(
-                            "text",
-                            "f-1 sensitive-text",
-                            "Comma-separated tags (e.g. cross-seed, permaseed)",
-                            "New tags",
-                            new_tags,
-                            None,
-                        ),
-                        busy_btn(
-                            "btn sm primary",
-                            "Create Tags",
-                            "Creating...",
-                            busy,
-                            Box::new(move || {
-                                let cid_tags = inst_id.get_untracked();
-                                let list: Vec<String> = new_tags
-                                    .get_untracked()
-                                    .split(',')
-                                    .map(|s| s.trim().to_string())
-                                    .filter(|s| !s.is_empty())
-                                    .collect();
-                                if list.is_empty() {
-                                    app.toast("warn", "Enter one or more tag names");
-                                    return;
-                                }
-                                let mut body = json!({ "tags": list });
-                                if !cid_tags.is_empty() {
-                                    body["instance_id"] = json!(cid_tags);
-                                }
-                                let id_r = cid_tags;
-                                spawn_req_cb(
-                                    app,
-                                    "POST",
-                                    "/api/v1/transfers/tags".to_string(),
-                                    Some(body),
-                                    Some(busy),
-                                    "Create tags failed",
-                                    Box::new(move |_| {
-                                        let _ = new_tags.try_set(String::new());
-                                        app.toast("ok", "Tags created");
-                                        reload_cats_tags(&id_r, cats_load);
-                                    }),
-                                );
-                            }),
-                        ),
-                    ),
-                    tag_chips_dyn,
-                ),
-            ]
-        }),
-        Box::new(move || {
-            vec![d::btn("btn sm", "Refresh", move || {
-                reload_cats_tags(&inst_id.get_untracked(), cats_load);
-            })]
-        }),
-    )
+    })
 }
 
 #[inline(never)]
@@ -3766,7 +3203,7 @@ pub fn render_qbit_fleet_drawer(app: AppState) -> AnyView {
             vec![
                 crate::components::dom::el3(
                     "qbit-tabs",
-                    instance_selector_bar_guarded(app, inst_id, Some(patch_sigs)),
+                    instance_selector_bar_guarded(app, inst_id, patch_sigs),
                     d::dyn_v(move || {
                         let Some(next_id) = pending_switch.get() else {
                             return d::empty();

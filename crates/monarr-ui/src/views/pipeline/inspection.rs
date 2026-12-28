@@ -115,6 +115,139 @@ pub(crate) fn valid_hash(hash: &str) -> bool {
     matches!(hash.len(), 40 | 64) && hash.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+pub(super) fn supports_tab(backend: &str, tab: &str) -> bool {
+    match tab {
+        "general" | "files" => true,
+        "limits" | "peers" => backend == "qbittorrent",
+        "trackers" => matches!(backend, "qbittorrent" | "transmission"),
+        _ => false,
+    }
+}
+
+/// The main panel refreshes independently of the editable client tools.
+pub(super) fn overview(data: &Value) -> AnyView {
+    let info = &data["info"];
+    let row = TransferRow::from_value(info);
+    let (tone, icon, label) = if row.state.eq_ignore_ascii_case("completed") {
+        ("ok", IconKind::Check, "complete".to_string())
+    } else {
+        transfer_status_visual(&row.state, &row.client_state)
+    };
+    let mut client = match row.backend.as_str() {
+        "qbittorrent" => "qBittorrent",
+        "transmission" => "Transmission",
+        "usenet" => "Usenet",
+        "monarr_swarm" => "Mycelium",
+        other => other,
+    }
+    .to_string();
+    if !row.instance_id.is_empty() && !client.eq_ignore_ascii_case(&row.instance_id) {
+        client = crate::api::sbuf!(client, " · ", row.instance_id);
+    }
+    let mut stats = vec![
+        d::el2(
+            "kv-item",
+            d::div_s("kv-key", "Status"),
+            hk::badge_icon(tone, label, icon),
+        ),
+        kv_item("Client", "kv-val sensitive-text brk-word", client),
+        kv_item("Downloaded", "kv-val mono", fmt_bytes(row.downloaded_bytes)),
+    ];
+    if row.backend != "usenet" {
+        stats.extend([
+            kv_item("Uploaded", "kv-val mono", fmt_bytes(row.uploaded_bytes)),
+            kv_item("Share ratio", "kv-val mono", fmt_fixed2(row.ratio)),
+            kv_item("Time seeding", "kv-val mono", fmt_duration(row.seed_secs)),
+        ]);
+    }
+    let mut body = vec![d::el("kv-grid", stats)];
+    let verification = row.verification.description();
+    if !verification.is_empty() {
+        body.push(d::div_s("field-hint", verification));
+    }
+    let mut paths = vec![pk::kv_line(
+        "Save folder · ",
+        "mono sensitive-text",
+        "overflow-wrap:anywhere;",
+        str_or_dash(row.save_path.clone()),
+    )];
+    for (label, key) in [("Category · ", "category"), ("Tags · ", "tags")] {
+        push_kv_if(
+            &mut paths,
+            label,
+            "sensitive-text",
+            "overflow-wrap:anywhere;",
+            metrics::cell_text(&row, key),
+        );
+    }
+    if matches!(row.backend.as_str(), "qbittorrent" | "transmission") {
+        paths.push(pk::kv_line(
+            if row.is_private {
+                "Private tracker · "
+            } else {
+                "Tracker · "
+            },
+            "sensitive-text",
+            "overflow-wrap:anywhere;",
+            str_or_dash(s_field(info, &["tracker_domain", "tracker_host"]).to_string()),
+        ));
+    }
+    body.push(d::el("subbox stack g-6", paths));
+    d::el("stack", body)
+}
+
+pub(super) fn release_details(data: &Value) -> AnyView {
+    let info = &data["info"];
+    let row = TransferRow::from_value(info);
+    let mut paths = Vec::new();
+    for job in row.jobs() {
+        paths.push(pk::kv_line(
+            "Job ID · ",
+            "mono sensitive-text",
+            "overflow-wrap:anywhere;",
+            job.into(),
+        ));
+    }
+    for (label, value) in [
+        ("Content path · ", s_field(data, &["content_path"])),
+        (
+            "Info hash v2 · ",
+            s_field(data, &["info_hash_v2", "infohash_v2"]),
+        ),
+        ("Tracker status · ", s_field(info, &["tracker_status"])),
+        ("Created by · ", s_field(data, &["created_by"])),
+        ("Comment · ", s_field(data, &["comment"])),
+    ] {
+        push_kv_if(
+            &mut paths,
+            label,
+            "sensitive-text",
+            "overflow-wrap:anywhere;",
+            value.to_owned(),
+        );
+    }
+    let piece_size = i_field(data, &["piece_size"]).max(0) as u64;
+    let wasted = i_field(data, &["total_wasted"]).max(0) as u64;
+    if piece_size > 0 || wasted > 0 {
+        paths.push(pk::kv_line(
+            "Piece size / wasted · ",
+            "mono",
+            "",
+            crate::api::sbuf!(fmt_bytes(piece_size), " / ", fmt_bytes(wasted)),
+        ));
+    }
+    let pieces = |key| i_field(data, &[key]).max(i_field(info, &[key])).max(0);
+    if pieces("pieces_num") > 0 {
+        paths.push(pk::kv_line(
+            "Pieces · ",
+            "mono",
+            "",
+            crate::api::sbuf!(pieces("pieces_have"), " / ", pieces("pieces_num")),
+        ));
+    }
+    d::el("stack g-6", paths)
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct Inspector {
     pub(super) hash: RwSignal<Option<String>>,
@@ -213,14 +346,14 @@ pub(super) fn checked_transfer(
             }) {
                 return v;
             }
-            "The returned transfer does not match this hash and client."
+            "The transfer changed. Check the client and reopen it from the queue."
         }
         Err(e) => match e.status {
             401 | 403 => "You do not have access to this transfer.",
             404 | 410 => {
-                "No current transfer found. This does not indicate whether import succeeded."
+                "This transfer is no longer in the queue. Check History for the import result."
             }
-            409 => "Transfer could not be uniquely identified across clients.",
+            409 => "Several clients match this transfer. Check their queues before trying again.",
             _ if e.message.to_ascii_lowercase().contains("multiple") => {
                 "Multiple clients match this hash. No transfer selected."
             }
@@ -325,6 +458,20 @@ pub(crate) fn transfer_preview(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inspector_only_offers_sections_reported_by_the_client() {
+        for backend in ["usenet", "monarr_swarm", "transmission", "qbittorrent"] {
+            assert!(supports_tab(backend, "general"));
+            assert!(supports_tab(backend, "files"));
+            assert_eq!(supports_tab(backend, "limits"), backend == "qbittorrent");
+            assert_eq!(supports_tab(backend, "peers"), backend == "qbittorrent");
+            assert_eq!(
+                supports_tab(backend, "trackers"),
+                matches!(backend, "qbittorrent" | "transmission")
+            );
+        }
+    }
 
     #[test]
     fn mismatched_transfer_cannot_open_actions() {
