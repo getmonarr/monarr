@@ -699,6 +699,15 @@ pub(super) fn native_node_add_disclosure(
     item_kind: String,
     nodes: Vec<Value>,
 ) -> AnyView {
+    let add_label = match item_kind.as_str() {
+        "tv" => "Add an episode or season",
+        "music" => "Add a track, album or edition",
+        "book" => "Add an edition or work",
+        "audiobook" => "Add a chapter or edition",
+        "comic" => "Add an issue or collection",
+        "manga" => "Add a chapter or collection",
+        _ => "Add to this title",
+    };
     let default_nk = default_child_node_kind(&item_kind, &nodes);
     let initial_parents = valid_parent_options(&item_kind, &default_nk, &nodes);
     let default_p = default_parent_id(&item_kind, &default_nk, &initial_parents);
@@ -808,7 +817,7 @@ pub(super) fn native_node_add_disclosure(
     dom::details_box(
         "subbox",
         "field-label",
-        dom::span_t("field-label", "Add to this title".to_string()),
+        dom::span_t("field-label", add_label.to_string()),
         body,
     )
 }

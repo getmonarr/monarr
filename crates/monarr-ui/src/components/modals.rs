@@ -1927,7 +1927,12 @@ fn detail_drawer(app: AppState) -> AnyView {
                         } else if show_status && !movie {
                             pane_kids.push(k::div_text(
                                 "field-hint",
-                                "No entries recorded for this title.".into(),
+                                if kind_sv.with_value(|kind| kind == "tv") {
+                                    "No episodes listed yet. Add an episode or season below."
+                                } else {
+                                    "No entries for this title yet."
+                                }
+                                .into(),
                             ));
                         }
                         if !has_source {
