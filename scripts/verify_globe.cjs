@@ -730,6 +730,17 @@ async function verifyGlobeSetup(page, fixture) {
   await open();
   assert.deepEqual(await fields(), city);
 
+  stage = 'online_city_confirmation';
+  const search = page.locator('#globe-home-search');
+  await search.fill('UnlistedPlaceQZ');
+  await search.press('Enter');
+  await page.locator('#globe-home-feedback').filter({ hasText: 'No local match' }).waitFor();
+  assert.equal(fixture.geocodes, 0, 'Enter must keep the search local');
+  await panel.getByRole('button', { name: 'Search online with OpenStreetMap' }).click();
+  await page.locator('#globe-home-search-results').getByText('No matching locations found.').waitFor();
+  assert.equal(fixture.geocodes, 1);
+  await search.fill('');
+
   // The first click explains the lookup. Only a second one within 4s sends it.
   const useWan = async accept => {
     const button = page.locator('#globe-reset-wan-btn');

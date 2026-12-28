@@ -1253,7 +1253,7 @@
       }
 
       this._resize();
-      this._privacyMask = document.documentElement?.dataset?.incognito === 'true';
+      this._privacyMask = this._localMask || document.documentElement?.dataset?.incognito === 'true';
       this.running = true;
       this._markDirty();
       this._startLoop();
@@ -1571,6 +1571,7 @@
         };
         stage.addEventListener('pointerup', (e) => endDrag(e, true), o);
         stage.addEventListener('pointercancel', (e) => endDrag(e, false), o);
+        $on(stage, 'pointerleave', () => this._clearHover(), o);
 
         stage.addEventListener('wheel', (e) => {
           if (e.target.closest('.globe-drawer, .globe-table-drawer, .globe-popover')) return;
@@ -1601,7 +1602,7 @@
             }
           }
         });
-        window.addEventListener('offline', () => { this._wsStopReason = 'offline'; this._disconnectWs(); });
+        window.addEventListener('offline', () => { this._disconnectWs(); this._liveState('offline'); });
         window.addEventListener('online', () => {
           if (this.running && this.mode === 'live' && this._wsStopReason !== 'auth' && !this.ws) {
             this._wsStopReason = null; this._wsAttempt = 0; this._wsDeferred = false; this._connectWs();
@@ -1738,9 +1739,11 @@
     setMode(mode) {
       this.mode = mode;
       this._selectedKey = null;
-      this._markDirty();
+      this._clearHover();
       this._renderInspector();
       if (mode === 'live') {
+        this._renderedItems = this._buildDisplayItems().items;
+        this._renderTable();
         this._connectWs();
       } else {
         this._disconnectWs();
@@ -1758,12 +1761,14 @@
 
     setPrivacyMask(enabled) {
       const locked = document.documentElement.dataset.incognito === 'true';
-      const next = locked || Boolean(enabled);
+      const next = locked || Boolean(enabled || this._localMask);
       if (this._privacyMask === next) {
         this._syncPrivacyBtn();
         return;
       }
       this._privacyMask = next;
+      this._clearHover();
+      this._announce('');
       this._homeDraft = this._dropPinMode = false;
       this._clearSearch();
       $txt('globe-home-feedback', '');
@@ -1778,13 +1783,16 @@
       if (!btn) return;
       btn.disabled = document.documentElement.dataset.incognito === 'true';
       btn.setAttribute('aria-pressed', String(this._privacyMask));
+      btn.title = 'Hides names and networks. Map pins stay visible.';
       $txt('globe-priv-btn', btn.disabled ? 'Private mode on' : this._privacyMask ? 'Show details' : 'Hide details');
       $tog('globe-priv-btn', 'active', this._privacyMask);
-      $txt('globe-privacy-note', btn.disabled ? 'Turn off Private mode to change your location.' : 'Choose Show details on the map before changing your location.');
+      $txt('globe-privacy-note', 'Map pins stay visible. ' + (btn.disabled ? 'Turn off Private mode' : 'Choose Show details') + ' to change your location.');
     }
 
     togglePrivacy() {
-      this.setPrivacyMask(!this._privacyMask);
+      if (document.documentElement.dataset.incognito === 'true') return;
+      this._localMask = !this._privacyMask;
+      this.setPrivacyMask(this._localMask);
     }
 
     toggleLivePause() {
@@ -1810,6 +1818,7 @@
     setDirFilter(dir) {
       this._dirFilter = dir;
       this._markDirty();
+      this._renderedItems = this._buildDisplayItems().items;
       this._syncControls();
       this._renderTable();
     }
@@ -1818,7 +1827,7 @@
       this._routeMode = mode === 'arc' ? 'arc' : 'fiber';
       this._markDirty();
       this._syncControls();
-      if (this._selectedKey) this._renderInspector(true);
+      if (this._selectedKey) this._renderInspector();
     }
 
     setHistoryRange(range) {
@@ -1831,8 +1840,9 @@
     setCumLens(lens) {
       this._cumLens = lens;
       this._markDirty();
+      this._renderedItems = this._buildDisplayItems().items;
       this._syncControls();
-      this._renderLeaderboard();
+      this._renderTable();
     }
 
     _toggleLayer(key) {
@@ -1913,8 +1923,10 @@
     }
 
     _clearSearch() {
+      this._armedWan = false;
       const inp = $id('globe-home-search');
       if (inp) inp.value = '';
+      $id('globe-home-search-results')?.replaceChildren();
       $tog('globe-home-search-results', 'hidden', true);
     }
 
@@ -1932,7 +1944,8 @@
 
     async searchHomeLocation(remote, worldwide = false) {
       const inp = $id('globe-home-search'), box = $id('globe-home-search-results');
-      if (!inp || !box) return;
+      if (!inp || !box || this._privacyMask) return;
+      this._armedWan = false;
       const q = inp.value.trim();
       $txt('globe-home-feedback', remote && q.length < 2 ? 'Enter at least two letters.' : '');
       if (q.length < 2) { box.classList.add('hidden'); return box.replaceChildren(); }
@@ -1946,7 +1959,7 @@
           return btn;
         });
         if (showMore) {
-          const more = $el('button', 'globe-search-item', `Search worldwide for "${q}"...`);
+          const more = $el('button', 'globe-search-item', 'Search online with OpenStreetMap');
           more.type = 'button'; more.style.color = 'var(--info-fg)';
           more.onclick = () => this.searchHomeLocation(true, true);
           nodes.push(more);
@@ -1961,7 +1974,10 @@
       };
       if (!remote) return renderList(offlineHits, true);
       if (offlineHits.length === 1 && !worldwide) return this._pickHome(offlineHits[0].lat, offlineHits[0].lon, offlineHits[0].label);
-      if (!worldwide && offlineHits.length) return renderList(offlineHits, true);
+      if (!worldwide) {
+        if (!offlineHits.length) $txt('globe-home-feedback', 'No local match. Online search sends your query to OpenStreetMap.');
+        return renderList(offlineHits, true);
+      }
       const btn = $id('globe-home-search-btn');
       if (btn.disabled) return;
       btn.disabled = true; btn.textContent = 'Searching…';
@@ -1995,8 +2011,6 @@
       this._dropPinMode = this._settingsOpen = false;
       this._initialHomeSnapped = true;
       this._homeSaveVersion = (this._homeSaveVersion || 0) + 1;
-      const box = $id('globe-home-search-results');
-      if (box) { box.classList.add('hidden'); box.replaceChildren(); }
       $tog('globe-settings-popover', 'hidden', true);
       this._toast(toastMsg, 'ok');
       $id('globe-settings-btn')?.focus();
@@ -2066,10 +2080,12 @@
     }
 
     async _banPeerToken(peerToken) {
+      const key = this._selectedKey;
       try {
         await this._post('/api/v1/globe/ban-peer', { peer_token: peerToken });
-        this._toast('Peer banned via opaque token (IP never exposed)', 'ok');
-        const it = this._renderedItems.find(x => x.key === this._selectedKey || (x.peers && x.peers.some(p => p.peer_token === peerToken)));
+        this._toast('Peer banned.', 'ok');
+        if (key !== this._selectedKey) return;
+        const it = this._renderedItems.find(x => x.key === key || x.peers?.some(p => p.peer_token === peerToken));
         if (it) this.ripples.push({ vec: GM._latLonToVec(it.lat, it.lon), colorRgb: themePalette().banRgb, startMs: performance.now(), durationMs: 2400 });
         this._selectItem(null);
         this._markDirty();
@@ -2091,26 +2107,37 @@
 
     async loadHistory(mode) {
       const m = mode === 'timelapse' ? 'timelapse' : 'cumulative';
+      // A slower earlier range or client must never replace the current one.
+      const request = this._historyRequest = {};
+      const version = this._homeSaveVersion;
+      const active = () => this._historyRequest === request && this.mode === m && this.running;
+      this._historyStatus = 'loading';
+      this[m] = this._selectedKey = null;
+      this._tlPlaying = false;
+      this._clearHover();
+      this._renderedItems = [];
+      this._renderInspector();
+      this._renderTable();
+      this._syncControls();
       let url = '/api/v1/globe/history?mode=' + m + '&range=' + encodeURIComponent(this._historyRange);
       if (this._hashFilter) url += '&hash=' + encodeURIComponent(this._hashFilter);
       if (this.backendFilter && this.backendFilter !== 'all') url += `&backend=${encodeURIComponent(this.backendFilter)}`;
       try {
         const data = await this._apiJson(url);
-        if (data.home) this.home = data.home;
-        if (m === 'timelapse') {
-          this.timelapse = data;
-          this._tlIndex = Math.max(0, (data.buckets?.length || 1) - 1);
-          this._tlPlaying = false;
-          this._drawSparkline();
-        } else {
-          this.cumulative = data;
-          this._renderLeaderboard();
-        }
+        if (!active()) return;
+        if (!Array.isArray(m === 'timelapse' ? data?.buckets : data?.flows)) throw new Error();
+        this._historyStatus = '';
+        if (data.home && version === this._homeSaveVersion) this.home = data.home;
+        this[m] = data;
+        if (m === 'timelapse') this._tlIndex = Math.max(0, data.buckets.length - 1);
+        this._renderedItems = this._buildDisplayItems().items;
         this._markDirty();
         this._syncControls();
         this._renderTable();
-      } catch (e) {
-        this._toast('History load failed: ' + e.message, 'bad');
+      } catch (_) {
+        if (!active()) return;
+        this._historyStatus = 'failed';
+        this._syncControls();
       }
     }
 
@@ -2135,6 +2162,7 @@
       this._tlIndex = GM.clamp(Number(idx), 0, Math.max(0, this.timelapse.buckets.length - 1));
       this._tlPlaying = false;
       this._markDirty();
+      this._renderedItems = this._buildDisplayItems().items;
       this._syncControls();
       this._renderTable();
     }
@@ -2198,8 +2226,7 @@
     _scheduleWsDelay(delayMs, myGen) {
       if (myGen !== this._wsGen || !this.running || this.mode !== 'live' || this._wsStopReason === 'auth') return;
       if (!navigator.onLine) {
-        this._wsStopReason = 'offline';
-        return;
+        return this._liveState('offline');
       }
       if (this._wsReconnectTimer) {
         clearTimeout(this._wsReconnectTimer);
@@ -2247,17 +2274,26 @@
       }
     }
 
+    _liveState(reason) {
+      this._wsStopReason = reason;
+      const stamp = $id('globe-replay-label');
+      if (!stamp || this.mode !== 'live') return;
+      const frame = this._replayRing[this._replayIdx];
+      const label = { offline: 'Offline', auth: 'Sign in', waiting: 'Connecting…', error: 'Not live', retry: 'Retrying…' }[reason];
+      stamp.textContent = label || (frame ? '-' + Math.round((Date.now() - frame.ts) / 1000) + 's' : this._livePaused ? 'PAUSED' : 'LIVE');
+      stamp.classList.toggle('is-paused', Boolean(label || this._livePaused));
+    }
+
     async _connectWs() {
       const myGen = ++this._wsGen;
       this._clearWsResources();
       this._wsOpened = false;
-      this._wsStopReason = null;
+      this._liveState('waiting');
       this._wsDeferred = false;
 
       if (!this.running || this.mode !== 'live') return;
       if (!navigator.onLine) {
-        this._wsStopReason = 'offline';
-        return;
+        return this._liveState('offline');
       }
       if (document.visibilityState === 'hidden') {
         this._wsDeferred = true;
@@ -2272,8 +2308,7 @@
         const minted = await this._mintWsTicket(tok);
         if (myGen !== this._wsGen || !this.running || this.mode !== 'live') return;
         if (minted.status === 'auth') {
-          this._wsStopReason = 'auth';
-          return;
+          return this._liveState('auth');
         }
         if (minted.status === 'rate') {
           this._scheduleWsDelay(minted.delayMs, myGen);
@@ -2311,6 +2346,8 @@
         if (myGen !== this._wsGen || this.ws !== ws) return;
         let msg;
         try { msg = JSON.parse(ev.data); } catch (_) { return; }
+        if (msg.type === 'error') return this._liveState('error');
+        if (this._wsStopReason && ((msg.type === 'snapshot' && msg.data) || msg.type === 'delta')) this._liveState(null);
         const upsertPeers = (arr) => { for (const p of arr || []) this._livePeers.set(`${p.torrent_hash}:${p.peer_token}`, p); };
         if (msg.type === 'snapshot' && msg.data) {
           const s = msg.data;
@@ -2349,20 +2386,18 @@
         }
         if (this.ws === ws) this.ws = null;
         if (!this.running || this.mode !== 'live') return;
+        this._liveState('retry');
         if (!navigator.onLine) {
-          this._wsStopReason = 'offline';
-          return;
+          return this._liveState('offline');
         }
         if (ev && (ev.code === 4401 || ev.code === 4403 || ev.code === 1008)) {
-          this._wsStopReason = 'auth';
-          return;
+          return this._liveState('auth');
         }
         if (!this._wsOpened && !tok) {
           const probe = await this._probeAuthMe();
           if (myGen !== this._wsGen || !this.running || this.mode !== 'live') return;
           if (probe.status === 'auth') {
-            this._wsStopReason = 'auth';
-            return;
+            return this._liveState('auth');
           }
           if (probe.status === 'rate') {
             this._scheduleWsDelay(probe.delayMs, myGen);
@@ -2381,9 +2416,7 @@
         const doFull = this._liveNeedsFullSync;
         this._liveNeedsFullSync = false;
         if (!this.running || (this._livePaused && !doFull)) return;
-        if (this._tableOpen || this._selectedKey) {
-          this._buildDisplayItems();
-        }
+        if (this._tableOpen || this._selectedKey) this._renderedItems = this._buildDisplayItems().items;
         if (doFull) {
           this._syncControls();
         } else {
@@ -2392,7 +2425,7 @@
           this._renderCallouts();
         }
         if (this._tableOpen) this._renderTable();
-        if (this._selectedKey) this._renderInspector(true);
+        if (this._selectedKey) this._renderInspector();
       }, 240);
     }
 
@@ -2679,6 +2712,10 @@
         }
       }
       this._renderedItems = items;
+      if (tlStepped) {
+        this._renderTable();
+        if (this._selectedKey) this._renderInspector();
+      }
 
       const scene = {
         quat: this.quat, dist: this.dist,
@@ -2965,6 +3002,13 @@
       return best;
     }
 
+    _clearHover() {
+      this._pendingHover = this._hoverKey = null;
+      $tog('globe-tooltip', 'hidden', true);
+      $txt('globe-tooltip', '');
+      this._markDirty();
+    }
+
     _handleHover(cssX, cssY, clientX, clientY) {
       const tip = $id('globe-tooltip');
       if (this._dropPinMode) return $tog('globe-tooltip', 'hidden', true);
@@ -2989,7 +3033,7 @@
         lines.push(`${p.client || 'Peer'} · ↓ ${fmtRate(p.dl_bps)} · ↑ ${fmtRate(p.ul_bps)}`);
         lines.push(`${Math.round((p.progress || 0) * 100)}% · ${p.rtt_ms != null ? p.rtt_ms + ' ms' : p.flags || 'Connected'}`);
       }
-      if (this._routeMode === 'fiber' && hit.route) {
+      if (!this._privacyMask && this._routeMode === 'fiber' && hit.route) {
         const cList = hit.route.cables || [];
         const satTag = (this.layers.satellites && (hit.isStarlink || this.layers.homeStarlink)) ? ' + Starlink LEO' : '';
         if (cList.length > 0) {
@@ -3043,26 +3087,31 @@
       this._restoreTrigger(trig, this._tableOpen ? '#globe-table-btn' : '#globe-exit-btn');
     }
 
-    _renderInspector(fromLiveSync = false) {
+    _renderInspector() {
       const box = $id('globe-inspector');
       if (!box) return;
       if (!this._selectedKey) return $tog('globe-inspector', 'hidden', true);
       let it = this._renderedItems.find((x) => x.key === this._selectedKey);
-      if (!it && this._livePeers.has(this._selectedKey)) {
+      if (!it && this.mode === 'live' && this._livePeers.has(this._selectedKey)) {
         const p = this._livePeers.get(this._selectedKey);
         it = { key: this._selectedKey, lat: p.lat, lon: p.lon, area_label: p.area_label || p.country_code || 'Peer', dl_bps: p.dl_bps || 0, ul_bps: p.ul_bps || 0, peer: p };
       }
-      if (!it) { if (!fromLiveSync) box.classList.add('hidden'); return; }
+      if (!it) {
+        this._selectedKey = this._armedBanToken = null;
+        box.classList.add('hidden');
+        return;
+      }
       const prevScrollTop = box.scrollTop;
       this._settingsOpen = false;
       $tog('globe-settings-popover', 'hidden', true);
       box.classList.remove('hidden');
       $txt('globe-insp-title', this._privacyMask ? (it.peer?.country_code || 'Masked Region') : it.area_label);
-      $txt('globe-insp-sub', it.isCluster ? `${it.count} colocated peers · Zero-IP privacy active`
-        : it.isHistory ? 'Historical Flow Bucket · ' + (this._privacyMask ? 'Masked' : (it.peer?.geo_key || ''))
+      $txt('globe-insp-sub', it.isCluster ? `${it.count} peers near this location`
+        : it.isHistory ? 'Transfer history · ' + this._historyRange
         : (this._privacyMask ? 'Masked Torrent' : (it.peer?.torrent_name || '')) + ' · ' + backendNiceName(it.peer?.backend));
       const body = $id('globe-insp-body');
       if (!body) return;
+      const focusKey = body.contains(document.activeElement) && document.activeElement.dataset.actionKey;
       body.replaceChildren();
       const addRow = (k, v) => { const r = $el('div', 'row small'); r.append($el('span', 'muted', k), $el('strong', 'mono', v)); body.appendChild(r); };
 
@@ -3074,37 +3123,38 @@
           const netVal = p.network_label ? (this._privacyMask ? 'Masked ASN' : p.network_label) : '';
           const btn = $el('button', 'btn sm', `${p.client || backendNiceName(p.backend)}${netVal ? ' · ' + netVal : ''} · ↓${fmtRate(p.dl_bps)} ↑${fmtRate(p.ul_bps)}`);
           btn.type = 'button';
+          btn.dataset.actionKey = `${p.torrent_hash}:${p.peer_token}`;
           btn.style.justifyContent = 'space-between';
-          btn.onclick = () => { this._flyToLatLon(it.lat, it.lon, 1.85); this._selectItem(`${p.torrent_hash}:${p.peer_token}`); };
+          btn.onclick = () => { this._flyToLatLon(it.lat, it.lon, 1.85); this._selectItem(btn.dataset.actionKey); };
           list.appendChild(btn);
         }
         body.appendChild(list);
       } else if (it.isHistory) {
-        for (const [k, v] of [['Data Received (In)', fmtBytes(it.downloaded_bytes)], ['Data Fed (Out)', fmtBytes(it.uploaded_bytes)], ['Swarm HAVE Pulses', String(it.peer?.have_rx_count || 0)]]) addRow(k, v);
+        for (const [k, v] of [['Received', fmtBytes(it.downloaded_bytes)], ['Sent', fmtBytes(it.uploaded_bytes)], ['Piece announcements', String(it.peer?.have_rx_count || 0)]]) addRow(k, v);
       } else if (it.peer) {
         const p = it.peer;
         for (const [k, v] of [
-          ['Privacy Mode', 'Zero-IP (No raw IP stored)'],
-          ['Backend', backendNiceName(p.backend)],
+          ['IP address', 'Hidden'],
+          ['Your client', backendNiceName(p.backend)],
           ...(p.network_label ? [['Network / ASN', this._privacyMask ? 'Masked ASN' : p.network_label]] : []),
-          ['Client', p.client || 'Unknown'],
+          ['Peer’s client', p.client || 'Unknown'],
           ['Progress', Math.round((p.progress || 0) * 100) + '%'],
           ['Download Rate', fmtRate(p.dl_bps)],
           ['Upload Rate', fmtRate(p.ul_bps)],
           ['Session Down / Up', `${fmtBytes(p.downloaded_bytes)} / ${fmtBytes(p.uploaded_bytes)}`],
           ['RTT / Flags', `${p.rtt_ms != null ? p.rtt_ms + ' ms' : '-'} · ${p.flags || '-'}`],
-          ['HAVE Ripples', String(p.have_rx_count || 0)],
+          ['Piece announcements', String(p.have_rx_count || 0)],
         ]) addRow(k, v);
       }
 
-      if (this._routeMode === 'fiber' && this._fiberRouter && this._fiberRouter.ready) {
+      if (!this._privacyMask && this._routeMode === 'fiber' && this._fiberRouter && this._fiberRouter.ready) {
         this._fiberRouter._setHome(this.home.lat, this.home.lon);
         const route = it.route || this._fiberRouter._routeTo(it.lat, it.lon, `${it.lat.toFixed(2)},${it.lon.toFixed(2)}`);
         if (route) {
           const capList = (arr, empty) => arr.length ? arr.slice(0, 4).join(' → ') + (arr.length > 4 ? ` (+${arr.length - 4})` : '') : empty;
           addRow('Est. Fiber Path', `${route.totalKm.toLocaleString()} km (${route.subseaKm.toLocaleString()} km subsea · ${route.overlandKm.toLocaleString()} km overland)`);
           addRow('Subsea Cables', capList(route.cables || [], 'Overland Backbone'));
-          if (!this._privacyMask && (route.landings || []).length > 0) addRow('Cable Landings', capList(route.landings, ''));
+          if ((route.landings || []).length > 0) addRow('Cable Landings', capList(route.landings, ''));
           if (this.layers.satellites && (it.isStarlink || (it.peer && StarlinkShell._isStarlinkNetwork(it.peer.network_label)) || this.layers.homeStarlink)) {
             addRow('Satellite Hop', 'Starlink LEO (53° shell · AS14593)');
           }
@@ -3118,7 +3168,8 @@
         actions.style.gap = '8px';
         actions.style.marginTop = '10px';
         const isArmed = this._armedBanToken === p.peer_token;
-        const banBtn = $el('button', 'btn sm danger', isArmed ? 'Click again to ban' : 'Ban Peer (Token)');
+        const banBtn = $el('button', 'btn sm danger', isArmed ? 'Confirm ban' : 'Ban peer');
+        banBtn.dataset.actionKey = 'ban';
         banBtn.type = 'button';
         banBtn.setAttribute('aria-pressed', isArmed ? 'true' : 'false');
         banBtn.onclick = () => {
@@ -3130,26 +3181,25 @@
           } else {
             clearTimeout(this._armedBanTimer);
             this._armedBanToken = p.peer_token;
-            banBtn.textContent = 'Click again to ban';
+            banBtn.textContent = 'Confirm ban';
             banBtn.setAttribute('aria-pressed', 'true');
             this._armedBanTimer = setTimeout(() => {
               if (this._armedBanToken === p.peer_token) {
                 this._armedBanToken = null;
                 this._armedBanTimer = 0;
-                if (banBtn.isConnected) {
-                  banBtn.textContent = 'Ban Peer (Token)';
-                  banBtn.setAttribute('aria-pressed', 'false');
-                }
+                this._renderInspector();
               }
             }, 4000);
           }
         };
-        const filtBtn = $el('button', 'btn sm', 'Isolate Torrent');
+        const filtBtn = $el('button', 'btn sm', 'Show only this torrent');
+        filtBtn.dataset.actionKey = 'filter';
         filtBtn.type = 'button';
         filtBtn.onclick = () => this.setFilterHash(p.torrent_hash);
         actions.append(banBtn, filtBtn);
         body.appendChild(actions);
       }
+      if (focusKey) Array.from(body.querySelectorAll('button')).find(b => b.dataset.actionKey === focusKey)?.focus({ preventScroll: true });
       box.scrollTop = prevScrollTop;
     }
 
@@ -3215,6 +3265,9 @@
       const tb = $id('globe-peer-tbody');
       if (!tb) return;
       const wrap = tb.closest('.table-wrap');
+      const heading = $id('globe-table-drawer')?.querySelector('strong');
+      if (heading) heading.textContent = this.mode === 'live' ? 'Connected peers' : 'Transfer history by location';
+      const focusKey = tb.contains(document.activeElement) && document.activeElement.dataset.peerKey;
       const prevScrollTop = wrap ? wrap.scrollTop : 0;
       const rows = this._renderedItems.slice(0, 120).map((it) => {
         const tr = $el('tr', this._selectedKey === it.key ? 'active-row' : '');
@@ -3234,7 +3287,7 @@
         };
         tr.append(
           $el('td', '', this._privacyMask ? (it.peer?.country_code || 'Masked') : it.area_label),
-          $el('td', 'small', it.isCluster ? `${it.count} peers` : `${it.peer?.client || 'Peer'} (${backendNiceName(it.peer?.backend)})`),
+          $el('td', 'small', it.isHistory ? '—' : it.isCluster ? `${it.count} peers` : `${it.peer?.client || 'Peer'} (${backendNiceName(it.peer?.backend)})`),
           $el('td', 'small muted', it.isCluster ? 'Cluster' : (it.peer?.network_label ? (this._privacyMask ? 'Masked ASN' : it.peer.network_label) : '-')),
           $el('td', 'mono small', it.isHistory ? fmtBytes(it.downloaded_bytes) : fmtRate(it.dl_bps)),
           $el('td', 'mono small', it.isHistory ? fmtBytes(it.uploaded_bytes) : fmtRate(it.ul_bps)),
@@ -3243,6 +3296,7 @@
         return tr;
       });
       tb.replaceChildren(...rows);
+      if (focusKey) (rows.find(r => r.dataset.peerKey === focusKey) || $id('globe-table-btn'))?.focus({ preventScroll: true });
       if (wrap) wrap.scrollTop = prevScrollTop;
     }
 
@@ -3268,7 +3322,13 @@
           }
         }
       }
-      document.querySelectorAll('[data-gbackend]').forEach((btn) => {
+      document.querySelectorAll('[data-gbackend]').forEach((btn, i) => {
+        const label = btn.querySelector('.sensitive-text');
+        if (label) {
+          label._originalLabel ??= label.textContent;
+          const text = this._privacyMask ? 'Client ' + i : label._originalLabel;
+          if (label.textContent !== text) label.textContent = text;
+        }
         const key = (btn.dataset.gbackend || '').toLowerCase(), isActive = key === this.backendFilter;
         btn.classList.toggle('active', isActive);
         btn.setAttribute('aria-selected', String(isActive));
@@ -3330,6 +3390,14 @@
             offerSetup = true;
             [title, desc] = ['No live connection', 'Explore the map or check your torrent client in Setup.'];
           }
+        }
+      } else if (this._historyStatus) {
+        showEmpty = true;
+        title = 'Loading history…';
+        if (this._historyStatus === 'failed') {
+          title = 'Couldn’t load history';
+          addAct('Try again', () => this.loadHistory(this.mode));
+          addAct('Back to Live', () => this.setMode('live'), false);
         }
       } else if (this.mode === 'timelapse' && !(this.timelapse?.buckets || []).length) {
         showEmpty = true;
@@ -3420,27 +3488,19 @@
       $tog('globe-tl-bar', 'hidden', this.mode !== 'timelapse');
       $tog('globe-cum-bar', 'hidden', this.mode !== 'cumulative');
       $txt('globe-live-pause-btn', this._livePaused ? 'Resume' : 'Pause');
-      const liveStamp = $id('globe-replay-label');
-      if (liveStamp) {
-        if (this._replayIdx >= 0 && this._replayRing[this._replayIdx]) {
-          liveStamp.textContent = '-' + Math.round((Date.now() - this._replayRing[this._replayIdx].ts) / 1000) + 's';
-          liveStamp.classList.add('is-paused');
-        } else {
-          liveStamp.textContent = this._livePaused ? 'PAUSED' : 'LIVE';
-          liveStamp.classList.toggle('is-paused', this._livePaused);
-        }
-      }
+      this._liveState(this._wsStopReason);
 
-      if (this.mode === 'timelapse' && this.timelapse?.buckets) {
-        const buckets = this.timelapse.buckets, sl = $id('globe-tl-slider'), b = buckets[this._tlIndex];
+      if (this.mode === 'timelapse') {
+        const buckets = this.timelapse?.buckets || [], sl = $id('globe-tl-slider'), b = buckets[this._tlIndex];
+        for (const el of [sl, $id('globe-tl-play-btn'), $id('globe-tl-speed-btn')]) if (el) el.disabled = !b;
         if (sl) { sl.max = String(Math.max(0, buckets.length - 1)); sl.value = String(this._tlIndex); }
-        $txt('globe-tl-ts', b ? `${b.bucket_ts} · ↓${fmtBytes(b.total_in)} ↑${fmtBytes(b.total_out)}` : 'No history yet (samples flush every 60s)');
+        $txt('globe-tl-ts', b ? `${b.bucket_ts} · ↓${fmtBytes(b.total_in)} ↑${fmtBytes(b.total_out)}` : '');
         $txt('globe-tl-play-btn', this._tlPlaying ? 'Pause' : 'Play');
         $txt('globe-tl-speed-btn', this._tlSpeed + 'x');
         this._drawSparkline();
       }
-      if (this.mode === 'cumulative' && this.cumulative) {
-        $txt('globe-cum-summary', `Sources ↓ ${fmtBytes(this.cumulative.total_bytes_in)} · Fed ↑ ${fmtBytes(this.cumulative.total_bytes_out)}`);
+      if (this.mode === 'cumulative') {
+        $txt('globe-cum-summary', this.cumulative ? `Received ↓ ${fmtBytes(this.cumulative.total_bytes_in)} · Sent ↑ ${fmtBytes(this.cumulative.total_bytes_out)}` : '');
       }
 
       const sel = $id('globe-torrent-select');
@@ -3485,7 +3545,7 @@
         const el = $id(id);
         if (!el) continue;
         el.style.filter = this._privacyMask ? 'blur(6px)' : '';
-        if (val !== undefined && !this._homeDraft && document.activeElement !== el) el.value = val;
+        if (val !== undefined && !this._homeDraft && (this._privacyMask || document.activeElement !== el)) el.value = val;
         if (ph) el.placeholder = ph;
       }
       const presetsEl = $id('globe-home-presets');
