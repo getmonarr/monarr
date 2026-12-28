@@ -526,6 +526,9 @@ assert.equal(dialog.findAll(e => e.tagName === 'BUTTON' && e.textContent === 'Ve
 selAll.checked = true;
 selAll.dispatch('change');
 dialog.findOne(e => e.name === 'file_release_group').value = 'FLUX';
+const getFiles = 'GET /api/v1/library/tv-1/files';
+const beforeReload = mockHandlers[getFiles];
+mockHandlers[getFiles] = () => { throw new Error('Connection interrupted'); };
 dialog.findOne(e => e.tagName === 'BUTTON' && e.textContent === 'Save file details').click();
 await flush();
 const bulkPatch = calls.find(c => c.method === 'PATCH' && c.url === '/api/v1/library/files');
@@ -536,6 +539,14 @@ assert.deepEqual(bulkPatch.body, {
     {id: 102, releaseGroup: 'FLUX'},
   ],
 });
+
+assert.ok(dialog.findOne(e => e.textContent.startsWith('Saved details for 2 files. Could not refresh')));
+assert.equal(dialog.findAll(e => e.name === 'select_all_files').length, 0);
+mockHandlers[getFiles] = beforeReload;
+dialog.findOne(e => e.tagName === 'BUTTON' && e.textContent === 'Reload files').click();
+await flush();
+assert.ok(dialog.findOne(e => e.name === 'select_all_files'));
+assert.equal(calls.filter(c => c.method === 'PATCH').length, 1, 'reloading must not resubmit edits');
 
 // 6. Offline Books Import (stage_shadow: true) + Variant Evaluator ({ mode: 'match', target, candidate }).
 calls.length = 0;

@@ -2135,7 +2135,8 @@ function renderMediaWorkflow(container, setStatus, dataset = {}) {
           setStatus('info', 'Loading files for ' + id + '…');
           const qs = domain.inp.value ? '?domain=' + enc(domain.inp.value) : '';
           const data = await api('/api/v1/library/' + enc(id) + '/files' + qs);
-          const files = Array.isArray(data.files) ? data.files : (Array.isArray(data.items) ? data.items : (Array.isArray(data) ? data : []));
+          const files = [data?.files, data?.items, data].find(Array.isArray);
+          if (!files) throw new Error('The server did not return a file list.');
           if (version !== filesVersion || !pane.isConnected) return;
           setStatus('info', files.length ? 'Select the files whose details you want to change.' : '');
           if (!files.length) {
@@ -2195,6 +2196,7 @@ function renderMediaWorkflow(container, setStatus, dataset = {}) {
           }
         } catch (err) {
           if (version === filesVersion) setStatus('danger', err.message);
+          return err;
         }
       }
 
@@ -2246,10 +2248,13 @@ function renderMediaWorkflow(container, setStatus, dataset = {}) {
           res = await api('/api/v1/library/files', {method: 'PATCH', body});
         }
         if (version !== filesVersion) return;
-        await fetchFiles();
+        const error = await fetchFiles();
         if (version + 1 !== filesVersion || !pane.isConnected) return;
         resultOut.replaceChildren(preJson(res));
-        setStatus('ok', 'Saved details for ' + updates.length + (updates.length === 1 ? ' file.' : ' files.'));
+        const saved = 'Saved details for ' + updates.length + (updates.length === 1 ? ' file.' : ' files.');
+        setStatus(error ? 'warn' : 'ok', error
+          ? saved + ' Could not refresh the list. Choose Reload files to try again. ' + error.message
+          : saved);
       }
 
       domain.inp.addEventListener('change', () => {
