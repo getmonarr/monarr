@@ -1,13 +1,13 @@
 # Codified Monarr Production Release Pipeline (`scripts/release/`)
 
-This directory codifies the verified four-stage production release pipeline for MediaCenter and self-hosted NAS deployments, replacing manual release scripts and ad-hoc container replacement.
+**Hold activation of the merged Swarm build.** A full build now has 27 compiled modules. Swarm stays disabled by default. The existing MediaCenter checks expect 26 compiled and running on both releases. Bundle activation rejects a known mismatch locally before starting a drain. Changing one expected count cannot describe this upgrade and rollback. See the [release plan](../../docs/MONARR_RELIABILITY_PLAN.md#release-and-rollout) before using these scripts.
 
 ---
 
 ## Pipeline Overview
 
 ```
-1. build.sh       -> Ancestor & clean-tree check, 26-module static musl build, UI gzipped SHA-256 manifest
+1. build.sh       -> Ancestor & clean-tree check, 27-module static musl build, UI gzipped SHA-256 manifest
 2. stage-image.sh -> 2-layer candidate image FROM flattened 1-layer monarr:runtime-*, airgapped sha256sum check
 3. verify-idle.sh -> Dynamic Plex container PID /proc/*/fd media scan + Monarr session/cleanup idle gate
 4. activate.sh    -> Docker socket container clone (100% Config/HostConfig/Mounts parity), .deploy.lock,
@@ -29,8 +29,8 @@ CARGO_TARGET_DIR=/path/to/shared-target \
 **Enforced invariants:**
 - Clean worktree before and after compilation (`git status --porcelain` empty).
 - `git merge-base --is-ancestor <ref> HEAD` prevents shipping branches lagging live production.
-- `RUSTUP_TOOLCHAIN=1.99.1`, `--no-default-features --features full` (all **26** compiled modules).
-- Verifies static musl ELF output, embedded `MONARR_GIT_SHA`, and byte-exact decompression of `monarr_ui_bg.wasm.gz`, `monarr_admin.wasm.gz`, `monarr_ui.css.gz`, and `monarr_ui.js.gz` against `crates/monarr-web/src/ui/dist/*`.
+- `RUSTUP_TOOLCHAIN=1.99.1`, `--no-default-features --features full` (all **27** compiled modules).
+- Verifies the static musl ELF and embedded `MONARR_GIT_SHA`. The builder checks all 20 compressed web assets against the staged binary and compares 17 directly packaged files to their sources. The dashboard, boot script and globe loader contain build-time substitutions.
 - Writes `<out-dir>/manifest.json` and `<out-dir>/SHA256SUMS` (including decompressed HTTP `/assets/*` digests).
 
 ---

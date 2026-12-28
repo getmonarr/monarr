@@ -1,6 +1,6 @@
 # Monarr Mycelium Cross-Machine Handoff
 
-> **Production release decision: HOLD.** Keep `[modules].swarm = false` in production. Neither feature branch has been merged into `main`, tagged, or deployed to production.
+> **Production release decision: HOLD.** Keep `[modules].swarm = false` in production. This handoff describes the pre-merge branches. The Monarr feature branch was subsequently merged into local `main` at `dbc4939`. The [remaining release gates](../MONARR_RELIABILITY_PLAN.md#release-and-rollout) still apply.
 
 ## 1. Repositories, Branches, and Commits
 

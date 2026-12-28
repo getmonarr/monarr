@@ -22,10 +22,10 @@ Safe, verifiable MediaCenter production deployment pipeline replacing ad-hoc con
 
 | Script | Purpose |
 | --- | --- |
-| `release/build.sh` | Clean-worktree & ancestor-gated static `x86_64-unknown-linux-musl` release build (`RUSTUP_TOOLCHAIN=1.99.1`, full 26-module closure) with embedded UI gzipped SHA-256 verification and `manifest.json` / `SHA256SUMS` output. |
+| `release/build.sh` | Clean-worktree & ancestor-gated static `x86_64-unknown-linux-musl` release build (`RUSTUP_TOOLCHAIN=1.99.1`, 27 modules in the full profile) with embedded UI gzipped SHA-256 verification and `manifest.json` / `SHA256SUMS` output. |
 | `release/stage-image.sh` | Builds/flattens single-layer `monarr:runtime-*` base (`docker/mediacenter/Dockerfile.runtime`, `docker export \| docker import` avoiding BuildKit `COPY --from` zeroing) and stages a 2-layer `monarr:prepared-<sha>` candidate verified under `--network none --read-only --cap-drop ALL`. |
 | `release/verify-idle.sh` | Read-only pre-cutover drain check: dynamic Plex container PID discovery (`docker inspect`, zero open media file descriptors) and Monarr active-session/HLS/LiveTV/YouTube/postprocess/cleanup drain verification. |
-| `release/activate.sh` | Atomic container-cloning cutover via Docker Engine API (`Config`/`HostConfig`/`Mounts` parity check), `.deploy.lock`, `/data/*` read-drain gate, `docker stop -t 1200`, `0` open DB FDs & `0` `-wal`/`-shm` check, `cp -p` backup + read-only `monarr db check` (`monarr.db` & `telemetry.db`) + `.vault.key` coupling, and automatic `trap rollback EXIT`. |
+| `release/activate.sh` | [Activation of the merged Swarm build remains on hold](release/README.md). Container cutover via Docker Engine API (`Config`/`HostConfig`/`Mounts` parity check), `.deploy.lock`, `/data/*` read-drain gate, `docker stop -t 1200`, `0` open DB FDs & `0` `-wal`/`-shm` check, `cp -p` backup + read-only `monarr db check` (`monarr.db` & `telemetry.db`) + `.vault.key` coupling, and automatic `trap rollback EXIT`. |
 
 ---
 

@@ -27,12 +27,12 @@ Self-hosted media automation typically spreads across a dozen `.NET`, Python, an
 - **Hardlink & HnR safety by construction:** Every import, deletion, prune, and transcode plan verifies POSIX `(dev, ino, nlink)` link counts, Copy-on-Write breaks, `O_NOFOLLOW` symlink-escape guards, and Guardian hit-and-run locks before modifying disk state.
 - **Agent-native & browser-native:** Operate headlessly via native **Model Context Protocol (MCP)** (`stdio` or Bearer HTTP `POST /mcp`) and authenticated `/api/v1/*`, or via the embedded **Leptos CSR WebAssembly UI** (`<= 2 MiB` gzipped).
 
-> **Looking for the standalone Rust BitTorrent engine (`monarr-bt`)?** It now lives in its own independent repository at [github.com/getmonarr/monarr-bt](https://github.com/getmonarr/monarr-bt).
+> **Mycelium (Swarm)** is an optional private transfer service. The full and NAS builds include the [local engine](./crates/monarr-bt) and leave Swarm disabled by default. Keep it disabled in production while the [release checks](./docs/design/monarr-swarm-handoff.md) remain open.
 
 ```mermaid
 flowchart LR
   Monarr["monarr (0.1.3)<br/>Unified *arr + Web UI + MCP"] --> Sub["Shared Rust Substrate<br/>SQLite WAL (EXCLUSIVE) · AES-256-GCM Vault<br/>EventBus · StorageEngine (dev, ino, nlink)"]
-  Sub --> Caps["26 Runtime Modules (6 Archetypes)<br/>indexers · bt-external (qBit 4.x/5.x, Transmission) · usenet<br/>media-tv / media-movies / media-music / media-books / media-illustrated<br/>media-feeds · crossseed · guardian · racer · horizon · web · mcp"]
+  Sub --> Caps["27 Runtime Modules (6 Archetypes)<br/>indexers · bt-external (qBit 4.x/5.x, Transmission) · usenet · swarm<br/>media-tv / media-movies / media-music / media-books / media-illustrated<br/>media-feeds · crossseed · guardian · racer · horizon · web · mcp"]
   Sub --> Qbit["Deep qBittorrent Fleet Engine<br/>sync/maindata (rid) · 4.x/5.x Capabilities<br/>VPN Watchdog & Submission Gate · RemotePathMapping · SafeHardlink"]
   Sub --> UI["Embedded Leptos/WASM UI<br/>(<= 2 MiB gz · WebGL2 Globe · /requests PWA)"]
 ```
@@ -106,13 +106,14 @@ Use `GET /livez` to check that the HTTP listener responds and `GET /readyz` for 
 
 ## Workspace Crates & Cargo Feature Matrix
 
-The Cargo workspace in [`Cargo.toml`](./Cargo.toml) organizes **27 workspace members** (25 library crates under `crates/`, plus `bin/monarr` and `bin/xtask`), with `crates/monarr-ui` built separately to WASM via [`scripts/build_ui_wasm.sh`](./scripts/build_ui_wasm.sh):
+The Cargo workspace in [`Cargo.toml`](./Cargo.toml) organizes **33 workspace members** (30 libraries plus `bin/monarr`, `bin/monarr-swarm-root` and `bin/xtask`), with `crates/monarr-ui` built separately to WASM via [`scripts/build_ui_wasm.sh`](./scripts/build_ui_wasm.sh):
 
 | Layer | Crates / Binaries | Responsibility |
 |---|---|---|
 | **Binary** | `monarr` (`0.1.3`, [`bin/monarr`](./bin/monarr/Cargo.toml)) | Unified `*arr` + deep qBittorrent control plane daemon & CLI |
 | **Core Substrate** | `monarr-core`, `monarr-db`, `monarr-storage`, `monarr-kernel` | Typed errors, config, AES-256-GCM `SecretVault`, URL redaction, SQLite WAL `EXCLUSIVE`, POSIX `(dev, ino, nlink)` engine, `EventBus` |
 | **BitTorrent & Transport** | `monarr-metainfo`, `monarr-clients`, `monarr-usenet` | v1/v2/hybrid `.torrent` parsing & Merkle verification, deep qBittorrent 4.x/5.x & Transmission adapters, Usenet clients |
+| **Mycelium** | `monarr-swarm`, `monarr-bt`, `monarr-capmail`, `monarr-swarm-crypto`, `monarr-swarm-econ`, `monarr-swarm-root` | Private transfers, peer identity, accounting and administrative tools |
 | **Discovery & Media** | `monarr-indexers`, `monarr-scoring`, `monarr-media`, `monarr-horizon`, `monarr-arr`, `monarr-postprocess` | Token-bucket/quota indexers, TRaSH custom-format scoring, TV/Movie catalogs, schedule radar, `*arr` bridges, subtitles/collections |
 | **Seed Ops & Serving** | `monarr-crossseed`, `monarr-guardian`, `monarr-racer`, `monarr-maker`, `monarr-mediaserver`, `monarr-livetv`, `monarr-plex`, `monarr-transition` | Cross-seeding, HnR/ratio guards, racing, BEP-27 `.torrent` creation, `/media`, Live TV, Plex drift audit, migration cutover |
 | **Interfaces & UI** | `monarr-web`, `monarr-mcp`, `monarr-ui` (WASM) | Axum REST/compat APIs, MCP toolsets/resources/prompts, Leptos CSR WebAssembly UI |
@@ -121,9 +122,9 @@ The Cargo workspace in [`Cargo.toml`](./Cargo.toml) organizes **27 workspace mem
 
 | Target / Profile | Manifest | Included Capabilities | Purpose |
 |---|---|---|---|
-| `monarr` (`default = ["full"]`, `0.1.3`) | [`bin/monarr/Cargo.toml`](./bin/monarr/Cargo.toml) | All 26 runtime modules + 3 build/CLI helpers (`maker`, `reader-check`, `media-library`) | Full unified control plane |
-| `monarr` (`--features nas-mediacenter`) | [`bin/monarr/Cargo.toml`](./bin/monarr/Cargo.toml) | `indexers`, `bt-external`, `media-tv`, `media-movies`, `media-subtitles`, `media-feeds`, `media-music`, `media-books`, `media-illustrated`, `crossseed`, `guardian`, `racer`, `collections`, `policy-sync`, `requests`, `retention`, `live-tv`, `plex`, `horizon`, `web`, `mcp`, `reader-check` | Lean NAS / Plex MediaCenter footprint |
-| `monarr` (`--features arr-ecosystem`) | [`bin/monarr/Cargo.toml`](./bin/monarr/Cargo.toml) | `media-feeds`, `transcode`, `integrity`, `collections`, `policy-sync`, `requests`, `retention`, `notifications`, `live-tv` | Extended `*arr` lifecycle bundle |
+| `monarr` (`default = ["full"]`, `0.1.3`) | [`bin/monarr/Cargo.toml`](./bin/monarr/Cargo.toml) | All 27 runtime modules + 3 build/CLI helpers (`maker`, `reader-check`, `media-library`) | Full unified control plane |
+| `monarr` (`--no-default-features --features nas-mediacenter`) | [`bin/monarr/Cargo.toml`](./bin/monarr/Cargo.toml) | `archive`, `indexers`, `bt-external`, `maker`, `swarm`, `media-tv`, `media-movies`, `media-subtitles`, `media-feeds`, `media-music`, `media-books`, `media-illustrated`, `crossseed`, `guardian`, `racer`, `collections`, `policy-sync`, `requests`, `retention`, `live-tv`, `plex`, `horizon`, `web`, `mcp`, `reader-check` | Lean NAS / Plex MediaCenter footprint |
+| `monarr` (`--no-default-features --features arr-ecosystem`) | [`bin/monarr/Cargo.toml`](./bin/monarr/Cargo.toml) | `media-feeds`, `transcode`, `integrity`, `collections`, `policy-sync`, `requests`, `retention`, `notifications`, `live-tv` | Extended `*arr` lifecycle bundle |
 
 ### Individual Cargo Features (`bin/monarr/Cargo.toml`)
 
@@ -136,6 +137,7 @@ Monarr separates compile-time Cargo features (`compiled`) from runtime activatio
 | | `horizon` | `monarr-horizon` | Multi-source TV & movie release schedule radar and bounded LLM curator (`qualified`) |
 | **Transport & Seeding** | `bt-external` | `monarr-clients` | Deep qBittorrent 4.x/5.x fleet engine (`sync/maindata`, VPN interface watchdog & submission gate, path mappings), Transmission adapter, per-tracker routing (`qualified`; required by `crossseed` and `guardian`), plus **Tier 3 `Preview / Read-Only`** `transfer-check` inspection for Deluge, rTorrent, aria2, and slskd |
 | | `usenet` | `monarr-archive`, `monarr-usenet`, `monarr-clients` | **Tier 4 `Experimental`** (`modules.usenet = false` default) — NNTP/yEnc with opt-in PAR2 repair and isolated `usenet-worker` archive extraction (`docker-compose.usenet.yml` required on Linux containers without unprivileged `CLONE_NEWUSER`); accepts SABnzbd and NZBGet API requests when enabled. See [setup, tested formats and limits](docs/USENET_AND_RUNTIME_PLAN.md#implementation-and-validation). |
+| | `swarm` | `monarr-swarm` | Optional private transfers in Mycelium. Keep `modules.swarm = false` in production. |
 | | `crossseed` | `monarr-crossseed`, `monarr-clients` | In-process cross-seed search and v1/v2 Merkle hash matching (`qualified`; depends on `bt-external`) |
 | | `guardian` | `monarr-guardian`, `monarr-clients` | HnR, share-limit, orphan staging, and Cleanuperr safety audits (`qualified`; depends on `bt-external`) |
 | | `maker` *(CLI helper)* | `monarr-maker` | Deterministic BEP-27 v1 & BEP-52 v2/hybrid `.torrent` creation (`make-torrent`, Cargo feature only) |
@@ -199,6 +201,8 @@ Monarr separates compile-time Cargo features (`compiled`) from runtime activatio
 | [`docs/QBITTORRENT_INTEGRATION.md`](./docs/QBITTORRENT_INTEGRATION.md) | Unmodified qBittorrent v5.3.1 Modes A/B/C, pinned release manifest, `MigrationVersion=12`, Bearer/Cookie sync split, BTN/PTP compliance, single-`SIGTERM` shutdown, and `torrents.db` backups |
 | [`docs/MCP_AND_API_AGENT_GUIDE.md`](./docs/MCP_AND_API_AGENT_GUIDE.md) | MCP toolsets, qBittorrent fleet tools, resources, prompts, REST security guards, and agent constitution |
 | [`docs/arr-ecosystem-architecture.md`](./docs/arr-ecosystem-architecture.md) | 6-archetype decomposition, SQLite schema graph, quota lanes, and inode safety |
+| [Monarr in plain English](./docs/MONARR_IN_PLAIN_ENGLISH.md) | What changes for someone setting up, finding, downloading and cleaning up media |
+| [Reliability and usability review](./docs/MONARR_RELIABILITY_PLAN.md) | Findings after the Swarm merge, fixes, remaining failure cases, priorities and measurable acceptance criteria |
 | [Architecture gap implementation plan](./docs/ARCHITECTURE_GAP_PLAN.md) | Risk priorities, dependencies, implementation steps, acceptance checks and rollback for the December 14 review |
 | [Monarr finish plan](./docs/ROADMAP.md) | [Current audit](./docs/arr-rebuild/evidence/status-2026-12-13.md), [next TV and movie checks](./docs/arr-rebuild/07-tv-and-movies.md#remaining-work) and [delivery order](./docs/ROADMAP.md#replacement-order) |
 | [Rust consolidation and compatibility](./docs/RUST_CONSOLIDATION.md) | Retained engines, native replacements, parity checks, performance targets and remaining work |
@@ -211,7 +215,7 @@ Monarr separates compile-time Cargo features (`compiled`) from runtime activatio
 | [`SECURITY.md`](./SECURITY.md) | Supported versions, private vulnerability reporting, and security boundaries |
 | [`THIRD_PARTY_NOTICES.md`](./THIRD_PARTY_NOTICES.md) | Provenance and licenses for embedded cartography/topology assets and optional container packages |
 | [`CODE_OF_CONDUCT.md`](./CODE_OF_CONDUCT.md) | Contributor Covenant v2.1 community standards |
-| [getmonarr/monarr-bt](https://github.com/getmonarr/monarr-bt) | Standalone Rust BitTorrent engine (`monarr-bt`, moved to its own repository) |
+| [getmonarr/monarr-bt](https://github.com/getmonarr/monarr-bt) | Standalone engine project. This workspace also includes a [local crate](./crates/monarr-bt) for Mycelium. |
 
 ---
 

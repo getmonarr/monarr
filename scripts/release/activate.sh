@@ -118,6 +118,14 @@ if [ -n "$BUNDLE_DIR" ]; then
     echo "ERROR: missing ${MANIFEST}" >&2
     exit 1
   fi
+  # The current health check applies one expected count to both releases.
+  # Reject a known mismatch locally, before any remote drain or stop.
+  CANDIDATE_MODULES="$(python3 -c 'import json,sys; n=json.load(open(sys.argv[1])).get("expected_compiled_modules"); print("" if n is None else n)' "$MANIFEST")"
+  if [ -n "$CANDIDATE_MODULES" ] && [ "$CANDIDATE_MODULES" != "$EXPECTED_MODULES" ]; then
+    echo "ERROR: bundle has $CANDIDATE_MODULES compiled modules. Activation expects $EXPECTED_MODULES compiled and running on both releases." >&2
+    echo "No changes made. Check the release plan for separate upgrade and rollback requirements." >&2
+    exit 1
+  fi
   if [ -z "$VERSION" ]; then
     VERSION="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["git_sha"])' "$MANIFEST")"
   fi
