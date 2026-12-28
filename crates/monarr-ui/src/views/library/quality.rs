@@ -9,7 +9,9 @@ pub(super) struct CatalogQuality {
     pub copies: RwSignal<String>,
     pub sort: RwSignal<String>,
     target: RwSignal<u64>,
-    failed: RwSignal<bool>,
+    pub failed: RwSignal<bool>,
+    pub ready: RwSignal<bool>,
+    requested: RwSignal<bool>,
 }
 
 impl CatalogQuality {
@@ -21,38 +23,61 @@ impl CatalogQuality {
             sort: sig_str(""),
             target: RwSignal::new(0),
             failed: sig_bool(false),
+            ready: sig_bool(false),
+            requested: sig_bool(false),
         }
     }
 
-    pub fn load(self, epoch: RwSignal<u64>, id: u64) {
+    pub fn reset(self) {
+        self.requested.set(false);
+        self.ready.set(false);
         self.failed.set(false);
         self.target.set(0);
         self.summaries.update(BTreeMap::clear);
+    }
+
+    pub fn required(self) -> bool {
+        self.active()
+            || matches!(
+                self.sort.get().as_str(),
+                "size_desc" | "duplicate_count" | "resolution"
+            )
+    }
+
+    pub fn blocked(self) -> bool {
+        self.required() && !self.ready.get()
+    }
+
+    pub fn load_once(self, epoch: RwSignal<u64>, revision: String) {
+        if self.requested.get_untracked() {
+            return;
+        }
+        let id = epoch.get_untracked();
+        self.requested.set(true);
+        let mut path = "/api/v1/library/quality".to_owned();
+        if !revision.is_empty() {
+            path.push_str("?revision=");
+            path.push_str(&url_encode(&revision));
+        }
         crate::api::spawn_req_res(
             "GET",
-            "/api/v1/library/quality".into(),
+            path,
             None,
             Box::new(move |result| {
                 if epoch.try_get_untracked() != Some(id) {
                     return;
                 }
-                match result {
-                    Ok(mut v) if v["items"].is_array() => {
-                        self.target
-                            .set(v["target_resolution"].as_u64().unwrap_or_default());
-                        let supported = v["duplicate_review"].as_bool() != Some(false);
-                        if let Value::Array(rows) = v["items"].take() {
-                            let mut map = BTreeMap::new();
-                            for mut r in rows {
-                                if !supported {
-                                    r["review_disabled"] = json!(true);
-                                }
-                                map.insert(s_field(&r, &["item_id"]).to_string(), r);
-                            }
-                            self.summaries.set(map);
-                        }
-                    }
-                    _ => self.failed.set(true),
+                let Ok(mut report) = result else {
+                    self.failed.set(true);
+                    return;
+                };
+                if let Some(map) = unpack(&mut report) {
+                    self.target
+                        .set(report["target_resolution"].as_u64().unwrap_or_default());
+                    self.summaries.set(map);
+                    self.ready.set(true);
+                } else {
+                    self.failed.set(true);
                 }
             }),
         );
@@ -69,7 +94,7 @@ impl CatalogQuality {
 
     pub fn notice(self, app: AppState) -> AnyView {
         dyn_v(move || {
-            if self.failed.get() {
+            if self.failed.get() && !self.blocked() {
                 crate::components::dom::div_s(
                     "banner warn",
                     "Resolution and duplicate details are unavailable. Refresh to retry.",
@@ -160,6 +185,24 @@ fn matched(app: AppState, hint: &'static str) -> AnyView {
     )
 }
 
+pub(super) fn unpack(report: &mut Value) -> Option<BTreeMap<String, Value>> {
+    let supported = report["duplicate_review"].as_bool() != Some(false);
+    if !report["items"].is_array() {
+        return None;
+    }
+    let Value::Array(rows) = report["items"].take() else {
+        return None;
+    };
+    let mut map = BTreeMap::new();
+    for mut row in rows {
+        if !supported {
+            row["review_disabled"] = json!(true);
+        }
+        map.insert(s_field(&row, &["item_id"]).to_string(), row);
+    }
+    Some(map)
+}
+
 fn is_video(item: &Value) -> bool {
     matches!(canonical_item_kind(item).as_str(), "movie" | "tv")
 }
@@ -189,7 +232,11 @@ pub(super) fn matches(
 }
 
 pub(super) fn item_bytes(item: &Value) -> u64 {
-    item["video_quality"]["total_bytes"]
+    bytes_from(item, &item["video_quality"])
+}
+
+fn bytes_from(item: &Value, summary: &Value) -> u64 {
+    summary["total_bytes"]
         .as_u64()
         .filter(|&b| b > 0)
         .or_else(|| {
@@ -213,23 +260,35 @@ fn missing_ep_count(item: &Value) -> i64 {
     }
 }
 
-pub(super) fn sort_items(list: &mut [Value], sort: &str) {
-    crate::api::sort_slice_by_key(list, |it| {
+pub(super) fn sort_positions(
+    positions: &mut [usize],
+    items: &[Value],
+    summaries: &BTreeMap<String, Value>,
+    sort: &str,
+) {
+    crate::api::sort_slice_by_key(positions, |&index| {
+        let it = &items[index];
         let title = s_field(it, &["title"]).trim();
-        (rank(it, sort), catalog_initial(title), title.to_lowercase())
+        let id = s_field(it, &["id"]);
+        let summary = summaries.get(id).unwrap_or(&it["video_quality"]);
+        (
+            rank(it, summary, sort),
+            catalog_initial(title),
+            title.to_lowercase(),
+            id,
+        )
     });
     if sort == "title_desc" {
-        list.reverse();
+        positions.reverse();
     }
 }
 
-pub(super) fn rank(item: &Value, sort: &str) -> i64 {
-    let q = &item["video_quality"];
+fn rank(item: &Value, q: &Value, sort: &str) -> i64 {
     match sort {
         "" | "title_desc" => 0,
         "missing" => missing_ep_count(item).saturating_neg(),
         "completion_asc" => (item_completion_pct(item) * 100.0).round() as i64,
-        "size_desc" => (item_bytes(item).min(i64::MAX as u64) as i64).saturating_neg(),
+        "size_desc" => (bytes_from(item, q).min(i64::MAX as u64) as i64).saturating_neg(),
         "year_desc" => i_field(item, &["year"]).saturating_neg(),
         "resolution" => -arr_field(q, &["resolutions"])
             .iter()
@@ -359,6 +418,7 @@ mod tests {
     use super::*;
     #[test]
     fn mixed_resolutions_do_not_imply_duplicates_or_savings() {
+        let rank = |it: &Value, sort: &str| super::rank(it, &it["video_quality"], sort);
         let summary = json!({"resolution": "mixed", "resolutions": ["720p", "1080p"], "off_target_count": 1, "duplicate_count": 0});
         let show = json!({"kind":"tv"});
         assert!(matches(&show, Some(&summary), "off_target", ""));
@@ -390,10 +450,14 @@ mod tests {
         assert!(rank(&s_a, "completion_asc") < rank(&s_b, "completion_asc"));
         assert!(rank(&s_b, "size_desc") < rank(&s_a, "size_desc"));
         assert!(rank(&s_b, "year_desc") < rank(&s_a, "year_desc"));
-        let mut items = vec![s_a, s_b];
-        sort_items(&mut items, "title_desc");
-        assert_eq!(s_field(&items[0], &["title"]), "Beta");
-        assert_eq!(item_bytes(&items[0]), 2000);
-        assert_eq!(item_bytes(&items[1]), 500);
+        let items = vec![s_a, s_b, json!({"title":"Alpha", "id":"zzz"})];
+        let mut positions = [2, 0, 1];
+        sort_positions(&mut positions, &items, &BTreeMap::new(), "title_desc");
+        assert_eq!(positions, [1, 2, 0]);
+        assert_eq!(item_bytes(&items[1]), 2000);
+        assert_eq!(item_bytes(&items[0]), 500);
+        let summaries = BTreeMap::from([("zzz".into(), json!({"total_bytes":3000}))]);
+        sort_positions(&mut positions, &items, &summaries, "size_desc");
+        assert_eq!(positions, [2, 1, 0]);
     }
 }

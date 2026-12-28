@@ -44,6 +44,8 @@ def parse_args(argv):
                       help="Run delayed responses, competing writes and compact layout checks.")
     mode.add_argument("--activity", action="store_true",
                       help="Check transfer queue interactions and removal previews with mocked clients.")
+    mode.add_argument("--library-pages", action="store_true",
+                      help="Measure first render, filtering and cross-page selection on disposable catalogs.")
     mode.add_argument("--screens", action="store_true",
                       help="Check the Library wall, the seeding rule and the Calendar with mocked data.")
     mode.add_argument("--automation", action="store_true",
@@ -171,7 +173,21 @@ def build_node_env(
     return node_env
 
 
-def run_catalog_ui_fixture(binary, assets_dir=None, *, race=None, screen=None):
+def seed_window_fixture(db_path, root, count):
+    """Only the private, stopped fixture is written. No client or media files are needed."""
+    stamp = "2026-10-01T00:00:00Z"
+    meta = json.dumps({"overview": "x" * 768, "network": "Guide"})
+    with sqlite3.connect(db_path) as db:
+        assert db.execute("SELECT COUNT(*) FROM catalog_items").fetchone()[0] == 0
+        db.executemany(
+            "INSERT INTO catalog_items(id, kind, title, root_path, monitored, metadata_json, created_at, updated_at) "
+            "VALUES (?, 'music', ?, ?, 0, ?, ?, ?)",
+            ((f"fixture-{i:05}", f"{'Amber' if i < count // 2 else 'Zephyr'} {i:05}",
+              str(root / "music" / str(i)), meta, stamp, stamp) for i in range(count))
+        )
+
+
+def run_catalog_ui_fixture(binary, assets_dir=None, *, race=None, screen=None, catalog_size=0):
     script = "verify_catalog_races.cjs" if race else "verify_catalog_ui.cjs"
     if screen:
         script = f"verify_{screen}_ui.cjs"
@@ -208,9 +224,17 @@ def run_catalog_ui_fixture(binary, assets_dir=None, *, race=None, screen=None):
         proc = vb.boot_monarr(binary, cfg_path, port, env, cwd, active_children)
         vmc.wait_for_music_running(proc, port, auth_token, secrets_and_paths, timeout=20.0)
 
+        if catalog_size:
+            vb.stop_monarr(proc, active_children)
+            seed_window_fixture(db_path, root, catalog_size)
+            proc = vb.boot_monarr(binary, cfg_path, port, env, cwd, active_children)
+            vmc.wait_for_music_running(proc, port, auth_token, secrets_and_paths, timeout=20.0)
+
         base_url = f"http://{vb.HOST}:{port}"
         node_env = build_node_env(env, base_url, auth_token, assets_dir=assets_dir)
         node_env["MONARR_DISPOSABLE_CATALOG"] = "1"
+        if catalog_size:
+            node_env["MONARR_CATALOG_SIZE"] = str(catalog_size)
         if race:
             node_env["MONARR_CATALOG_RACE"] = race
             if os.environ.get("MONARR_CATALOG_SHOTS"):
@@ -339,7 +363,10 @@ def main(argv=None):
         return 0
     binary = vb.validate_environment(args.binary)
     assets_dir = validate_assets_dir(args.assets)
-    if args.races:
+    if args.library_pages:
+        for count in (1000, 10000):
+            run_catalog_ui_fixture(binary, assets_dir=assets_dir, screen="library_pages", catalog_size=count)
+    elif args.races:
         for race in ("manual", "search"):
             run_catalog_ui_fixture(binary, assets_dir=assets_dir, race=race)
     else:

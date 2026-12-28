@@ -1341,6 +1341,13 @@ dialog.duplicate-review {
 .series-table-wrap .col-mon { text-align: center; width: 3rem; }
 .series-table-wrap .col-act { text-align: right; }
 .jc-end { justify-content: flex-end; }
+.catalog-pages { justify-content: center; flex-wrap: wrap; gap: 6px 12px; font-variant-numeric: tabular-nums; }
+.catalog-pages [role="status"] { scroll-margin-top: 108px; white-space: nowrap; }
+.library-catalog [data-title-initial] { scroll-margin-top: 140px; }
+@media (max-width: 450px) {
+  .catalog-pages [role="status"] { order: -1; flex-basis: 100%; text-align: center; }
+  .catalog-pages .btn { min-height: 44px; }
+}
 .mass-select-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; padding: 8px 12px; margin-bottom: 10px; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--bg-elevated); font-size: var(--text-sm); font-variant-numeric: tabular-nums; }
 .tray.mass-bar { gap: 8px 12px; padding-block: 10px; z-index: var(--z-topbar); }
 .mass-more > summary { cursor: pointer; list-style: none; display: inline-flex; align-items: center; }

@@ -20,6 +20,7 @@ use wasm_bindgen_futures::{spawn_local, JsFuture};
 
 mod duplicates;
 mod frames;
+mod paging;
 mod quality;
 mod series_views;
 
@@ -646,6 +647,7 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
     let mon_filter = sig_str("all");
     let kind_filter = sig_str("all");
     let quality = quality::CatalogQuality::new();
+    let pages = paging::Pages::new();
     let sheet = frames::Frames::new(app);
     let progress = sig_str("");
     let status_filter = sig_str("");
@@ -659,7 +661,6 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
             .filter(|v| matches!(v.as_str(), "overview" | "posters" | "table"))
             .unwrap_or_else(|| "wall".into()),
     );
-    let active_letter = sig_str("");
     let mass_edit = sig_bool(false);
     // Phones show the posters first. Wider screens have room for both.
     let filters_open = sig_bool(false);
@@ -703,7 +704,7 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
         epoch.set(id);
         loading.set(true);
         error.set(String::new());
-        quality.load(epoch, id);
+        quality.reset();
         if matches!(kind, "tv" | "all") && profiles.with_untracked(Vec::is_empty) {
             crate::api::spawn_req_res(
                 "GET",
@@ -718,21 +719,33 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
         }
         crate::api::spawn_req_res(
             "GET",
-            "/api/v1/library".into(),
+            "/api/v1/library?index=true".into(),
             None,
             Box::new(move |res| {
                 if epoch.try_get_untracked() != Some(id) {
                     return;
                 }
                 match res {
-                    Ok(v) => series_views::apply_library_payload(
-                        kind, tag_index, selected, total, items, &v,
-                    ),
+                    Ok(v) => {
+                        pages.begin(&v);
+                        series_views::apply_library_payload(
+                            kind, tag_index, selected, total, items, v,
+                        )
+                    }
                     Err(e) => error.set(e.to_string()),
                 }
                 loading.set(false);
             }),
         );
+    });
+
+    Effect::new(move |_| {
+        if !loading.get()
+            && error.with(String::is_empty)
+            && (pages.cursor.with(String::is_empty) || quality.required())
+        {
+            quality.load_once(epoch, pages.revision.get());
+        }
     });
 
     let filters_active = move || {
@@ -746,7 +759,6 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
             || !profile_filter.get().is_empty()
             || fault_only.get()
             || !app.active_bucket.get().is_empty()
-            || !active_letter.get().is_empty()
     };
     let clear_filters = move || {
         search.set(String::new());
@@ -759,7 +771,6 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
         profile_filter.set(String::new());
         fault_only.set(false);
         app.active_bucket.set(String::new());
-        active_letter.set(String::new());
     };
 
     // The catalog and Mass Edit must use exactly the same set of matching rows.
@@ -776,9 +787,10 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
         let copies = quality.copies.get();
         let here = progress.get();
         let summaries = quality.summaries.read();
-        let let_f = active_letter.get();
+        let sort = quality.sort.get();
         items.with(|list| {
-            list.iter()
+            let mut positions: Vec<usize> = list
+                .iter()
                 .enumerate()
                 .filter(|(_, it)| {
                     let title = s_field(it, &["title"]);
@@ -819,17 +831,16 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
                     if mf == "unmonitored" && mon {
                         return false;
                     }
-                    if !let_f.is_empty() && !let_f.starts_with(catalog_initial(title)) {
-                        return false;
-                    }
                     quality::matches(it, summaries.get(id), &resolution, &copies)
                 })
                 .map(|(index, _)| index)
-                .collect()
+                .collect();
+            quality::sort_positions(&mut positions, list, &summaries, &sort);
+            positions
         })
     });
     let targets = Memo::new(move |_| {
-        if !mass_edit.get() || loading.get() || !error.with(String::is_empty) {
+        if !mass_edit.get() || loading.get() || quality.blocked() || !error.with(String::is_empty) {
             return BTreeSet::new();
         }
         selected.with(|sel| {
@@ -1047,6 +1058,7 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
         review: RwSignal::new(None),
         scope: Memo::new(move |_| series_views::BulkScope {
             epoch: epoch.get(),
+            revision: pages.revision.get(),
             sort: quality.sort.get(),
             filters: vec![
                 search.get(),
@@ -1057,7 +1069,6 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
                 profile_filter.get(),
                 fault_only.get().to_string(),
                 tag_filter.get(),
-                active_letter.get(),
                 progress.get(),
                 quality.resolution.get(),
                 quality.copies.get(),
@@ -1071,6 +1082,7 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
         sheet,
         profiles,
     };
+    let current_page = pages.connect(actions_ctx, matching_rows, quality, loading, error);
     let mut more_filter_items = vec![select_static(
         "input-sm",
         "Monitoring",
@@ -1315,25 +1327,35 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
                     ],
                 );
             }
-            let mut list = matching_rows.with(|visible| {
-                let summaries = quality.summaries.read();
-                items.with(|rows| {
-                    visible
-                        .iter()
-                        .map(|&index| {
-                            let mut item = rows[index].clone();
-                            if let Some(summary) = summaries.get(s_field(&item, &["id"])) {
-                                item["video_quality"] = summary.clone();
-                            }
-                            item
-                        })
-                        .collect::<Vec<_>>()
-                })
-            });
+            if quality.blocked() {
+                if quality.failed.get() {
+                    return el_role(
+                        "card library-notice",
+                        "alert",
+                        String::new(),
+                        false,
+                        vec![
+                            strong_s("File details are unavailable for this filter or sort."),
+                            btn("btn", "Refresh library", move || app.trigger_refresh()),
+                            btn("btn ghost", "Show titles without file filters", move || {
+                                quality.clear();
+                                quality.sort.set(String::new());
+                            }),
+                        ],
+                    );
+                }
+                return el_role(
+                    "card",
+                    "status",
+                    String::new(),
+                    false,
+                    vec![text("Comparing file details across the library…")],
+                );
+            }
+            let count = matching_rows.with(Vec::len);
             let sort = quality.sort.get();
-            quality::sort_items(&mut list, &sort);
             let clear = move || btn("btn", "Clear filters", clear_filters);
-            if list.is_empty() {
+            if count == 0 {
                 if filters_active() {
                     return el_role(
                         "card library-notice",
@@ -1380,16 +1402,37 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
                     actions(),
                 );
             }
-            let count = list.len();
-            let letters = list
-                .iter()
-                .map(|it| catalog_initial(s_field(it, &["title"])))
-                .collect::<BTreeSet<_>>();
-            let vis = Rc::new(
-                list.iter()
-                    .map(|it| s_field(it, &["id"]).to_string())
-                    .collect::<Vec<_>>(),
-            );
+            let page = current_page.get();
+            let Some((list, quality_missing)) = pages.rows(&page, items, quality) else {
+                return el_role(
+                    "card",
+                    "status",
+                    String::new(),
+                    false,
+                    vec![text("Loading titles…")],
+                );
+            };
+            pages.restore_focus();
+            let selecting = mass_edit.get();
+            let (letters, vis) = matching_rows.with(|positions| {
+                items.with(|rows| {
+                    let mut letters = Vec::new();
+                    let mut ids = Vec::new();
+                    for (offset, &index) in positions.iter().enumerate() {
+                        let it = &rows[index];
+                        if sort.is_empty() || sort == "title_desc" {
+                            let initial = catalog_initial(s_field(it, &["title"]));
+                            if letters.last().is_none_or(|&(prev, _)| prev != initial) {
+                                letters.push((initial, offset));
+                            }
+                        }
+                        if selecting {
+                            ids.push(s_field(it, &["id"]).to_string());
+                        }
+                    }
+                    (letters, Rc::new(ids))
+                })
+            });
             let select_strip = if mass_edit.get() {
                 series_views::mass_select_bar(actions_ctx, Rc::clone(&vis))
             } else {
@@ -1409,18 +1452,17 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
 
             let mut alpha_btns=vec![view!{
                 <button type="button" class="alpha-btn active" data-jump="" aria-current="location" aria-label="All titles, return to start"
-                    on:click=move |_|if !active_letter.get_untracked().is_empty(){active_letter.set(String::new());}>"All"</button>
+                    on:click=move |_| pages.go(0,None)>"All"</button>
             }.into_any()];
-            for ch in letters {
+            for (ch, offset) in letters {
                 let label = ch.to_string();
                 alpha_btns.push(
                     view! {<button type="button" class="alpha-btn" data-jump=label.clone()
-                    aria-label=crate::api::fmt_pre("Jump to ", &label)>{label.clone()}</button>}
+                    aria-label=crate::api::fmt_pre("Jump to ", &label) on:click=move |_| pages.go(offset,Some(ch))>{label.clone()}</button>}
                     .into_any(),
                 );
             }
-            let index = (sort.is_empty() || sort == "title_desc")
-                && (alpha_btns.len() > 2 || !active_letter.get().is_empty());
+            let index = alpha_btns.len() > 2;
             let mut body = vec![el2("", select_strip, main_view)];
             if index {
                 body.push(el_role(
@@ -1431,7 +1473,16 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
                     alpha_btns,
                 ));
             }
-            let wall = el(if index { "alpha-wall" } else { "" }, body);
+            let mut content = vec![pages.nav(page.start, count, true)];
+            if quality_missing {
+                content.push(div_s(
+                    "field-hint",
+                    "File quality is unavailable for this page.",
+                ));
+            }
+            content.push(el(if index { "alpha-wall" } else { "" }, body));
+            content.push(pages.nav(page.start, count, false));
+            let wall = el("stack", content);
             if filters_active() {
                 crate::components::dom::el2(
                     "stack",

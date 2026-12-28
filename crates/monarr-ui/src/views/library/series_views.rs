@@ -34,10 +34,17 @@ pub(super) fn apply_library_payload(
     selected: RwSignal<BTreeSet<String>>,
     total: RwSignal<usize>,
     items: RwSignal<Vec<Value>>,
-    v: &Value,
+    mut v: Value,
 ) {
-    tag_index.load(v);
-    let list = arr_field(v, &["items", "series", "movies"]);
+    tag_index.load(&v);
+    let list = if v["items"].is_array() {
+        let Value::Array(list) = v["items"].take() else {
+            return;
+        };
+        list
+    } else {
+        arr_field(&v, &["series", "movies"]).to_vec()
+    };
     let present: BTreeSet<String> = list
         .iter()
         .map(|it| s_field(it, &["id"]).to_string())
@@ -49,7 +56,7 @@ pub(super) fn apply_library_payload(
             .filter(|it| item_matches_kind_filter(it, kind, "all"))
             .count(),
     );
-    items.set(list.to_vec());
+    items.set(list);
 }
 
 #[inline(never)]
@@ -356,6 +363,9 @@ impl CatalogActions {
                                 it["monitored"] = json!(next);
                             }
                         });
+                        if self.scope.try_with_untracked(|s| !s.revision.is_empty()) == Some(true) {
+                            self.app.trigger_refresh();
+                        }
                         self.app.toast(
                             "ok",
                             if next {
@@ -816,7 +826,11 @@ fn selected_summary(actions: CatalogActions, vis_count: Option<usize>) -> String
         actions.items.with(|all| {
             all.iter()
                 .filter(|it| sel.contains(s_field(it, &["id"])))
-                .fold(0u64, |acc, it| acc.saturating_add(quality::item_bytes(it)))
+                .try_fold(0u64, |acc, it| {
+                    let bytes = quality::item_bytes(it);
+                    (bytes > 0).then(|| acc.saturating_add(bytes))
+                })
+                .unwrap_or_default()
         })
     });
     let mut summary = match (vis_count, total_bytes > 0) {
@@ -1147,6 +1161,7 @@ pub(super) fn mass_select_bar(actions: CatalogActions, vis: Rc<Vec<String>>) -> 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct BulkScope {
     pub epoch: u64,
+    pub revision: String,
     pub sort: String,
     pub filters: Vec<String>,
 }
@@ -1298,16 +1313,18 @@ fn run_bulk_action(actions: CatalogActions, action: BulkAction) {
         return;
     }
     let selected = actions.selected.get_untracked();
-    if ids.len() > 1 || ids.len() != selected.len() {
-        actions.review.set(Some(BulkReview {
-            ids,
-            selected,
-            scope: actions.scope.get_untracked(),
-            action,
-        }));
+    let confirm = ids.len() > 1 || ids.len() != selected.len();
+    let review = BulkReview {
+        ids,
+        selected,
+        scope: actions.scope.get_untracked(),
+        action,
+    };
+    if confirm {
+        actions.review.set(Some(review));
         return;
     }
-    apply_bulk_action(actions, ids, action);
+    check_bulk_revision(actions, review);
 }
 
 fn confirm_bulk_action(actions: CatalogActions) {
@@ -1323,7 +1340,51 @@ fn confirm_bulk_action(actions: CatalogActions) {
             .toast("warn", "The list changed. Review the selection again.");
         return;
     }
-    apply_bulk_action(actions, review.ids, review.action);
+    check_bulk_revision(actions, review);
+}
+
+fn check_bulk_revision(actions: CatalogActions, review: BulkReview) {
+    if review.scope.revision.is_empty() {
+        apply_bulk_action(actions, review.ids, review.action);
+        return;
+    }
+    actions.batch_busy.set(true);
+    actions
+        .batch_message
+        .set("Checking the selected titles…".into());
+    let path = format!(
+        "/api/v1/library?check_revision={}",
+        url_encode(&review.scope.revision)
+    );
+    spawn_req_res(
+        "GET",
+        path,
+        None,
+        Box::new(move |result| {
+            if actions.batch_busy.try_get_untracked() != Some(true) {
+                return;
+            }
+            actions.batch_busy.set(false);
+            actions.batch_message.set(String::new());
+            if !matches!(result, Ok(ref v) if s_field(v, &["revision"]) == review.scope.revision) {
+                let message = if matches!(result, Err(ref e) if e.status != 409) {
+                    "Couldn’t check the library. Nothing changed. Try again."
+                } else {
+                    actions.app.trigger_refresh();
+                    "Library changed. Nothing was applied. Review your selection again."
+                };
+                actions.app.toast("warn", message);
+                return;
+            }
+            if !untrack(|| review.current(actions)) {
+                actions
+                    .app
+                    .toast("warn", "Selection changed. Nothing was applied.");
+                return;
+            }
+            apply_bulk_action(actions, review.ids, review.action);
+        }),
+    );
 }
 
 #[inline(never)]
@@ -1841,6 +1902,7 @@ mod tests {
         let ids = visible_selection(&rows, &(0..rows.len()).collect::<Vec<_>>(), &across_pages);
         let scope = BulkScope {
             epoch: 3,
+            revision: "rev-1".into(),
             sort: "title".into(),
             filters: vec!["monitored".into()],
         };
@@ -1857,6 +1919,10 @@ mod tests {
         assert_eq!(ids, across_pages);
         assert!(review.matches(&scope, &ids, &across_pages));
         for changed in [
+            BulkScope {
+                revision: "rev-2".into(),
+                ..scope.clone()
+            },
             BulkScope {
                 epoch: 4,
                 ..scope.clone()
