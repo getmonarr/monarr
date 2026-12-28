@@ -1166,9 +1166,10 @@ fn render_qbit_fleet_strip(
             let sess_dl = i_field(ss, &["dl_info_data"]).max(0) as u64;
             let sess_ul = i_field(ss, &["up_info_data"]).max(0) as u64;
             let g_ratio = s_field(ss, &["global_ratio"]);
-            let inst_paused = b_field(ss, &["session_paused", "session_state"]);
+            let inst_paused = crate::api::parse_session_paused(ss).unwrap_or_default();
             let id_open1 = id.clone();
             let id_open2 = id.clone();
+            let id_speed = id.clone();
             let id_sess = id;
 
             kids.push(d::btn_kids(
@@ -1238,24 +1239,35 @@ fn render_qbit_fleet_strip(
                     IconKind::Warn,
                 ));
             }
-            kids.push(d::btn_dis(
-                if inst_paused {
-                    "btn xs primary"
-                } else {
-                    "btn xs warning"
-                },
-                if inst_paused {
-                    "Resume Session"
-                } else {
-                    "Pause Session"
-                }
-                .to_string(),
-                sess_busy.get() || !reach || b_field(inst, &["read_only"]),
-                move || {
-                    spawn_qbit_session_toggle(app, id_sess.clone(), inst_paused, sess_busy);
-                },
-            ));
+            if inst
+                .get("capabilities")
+                .is_some_and(|caps| b_field(caps, &["supports_pause_session"]))
+            {
+                kids.push(d::btn_dis(
+                    if inst_paused {
+                        "btn xs primary"
+                    } else {
+                        "btn xs warning"
+                    },
+                    if inst_paused {
+                        "Resume Session"
+                    } else {
+                        "Pause Session"
+                    }
+                    .to_string(),
+                    sess_busy.get()
+                        || !reach
+                        || b_field(inst, &["read_only"])
+                        || app
+                            .status
+                            .with(crate::views::settings_setup::runtime_locked),
+                    move || {
+                        spawn_qbit_session_toggle(app, id_sess.clone(), inst_paused, sess_busy);
+                    },
+                ));
+            }
             kids.push(d::btn("btn xs", "Speed limits", move || {
+                app.qbit_active_instance.set(id_speed.clone());
                 app.modules_popover_open.set(false);
                 app.display_popover_open.set(false);
                 app.speed_popover_open.set(true);

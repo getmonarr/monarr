@@ -1408,12 +1408,23 @@ async fn api_qbit_speed_limits_get(
     json_control_result(st.control.qbit_speed_limits_v2(&id, None).await)
 }
 
+#[derive(Deserialize)]
+struct SpeedLimitsUpdate {
+    #[serde(flatten)]
+    limits: QbitSpeedLimitsV2,
+    #[serde(default)]
+    expected_current: Option<QbitSpeedLimitsV2>,
+}
+
 async fn api_qbit_speed_limits_put(
     State(st): State<WebAppState>,
     Extension(cache): Extension<Arc<WebReadCache>>,
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
-    Json(limits): Json<QbitSpeedLimitsV2>,
+    Json(SpeedLimitsUpdate {
+        limits,
+        expected_current,
+    }): Json<SpeedLimitsUpdate>,
 ) -> Response {
     if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
@@ -1428,10 +1439,15 @@ async fn api_qbit_speed_limits_put(
             "speed limits must be non-negative integers (use 0 for unlimited)",
         );
     }
-    let payload = match serde_json::to_value(limits) {
+    let mut payload = match serde_json::to_value(limits) {
         Ok(v) => v,
         Err(e) => return json_err(StatusCode::BAD_REQUEST, e.to_string()),
     };
+    // The runtime compares these values under its per-client preference lock.
+    // Existing clients may still submit the original four-field request.
+    if let Some(expected) = expected_current {
+        payload["expected_current"] = serde_json::json!(expected);
+    }
     match st.control.qbit_speed_limits_v2(&id, Some(payload)).await {
         Ok(v) => {
             cache.invalidate_transfers().await;
@@ -3746,14 +3762,19 @@ mod tests {
                     .header(header::AUTHORIZATION, auth)
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(
-                        r#"{"dl_limit":1024,"up_limit":2048,"alt_dl_limit":512,"alt_up_limit":256}"#,
+                        r#"{"dl_limit":1024,"up_limit":2048,"alt_dl_limit":512,"alt_up_limit":256,"expected_current":{"dl_limit":50000000,"up_limit":20000000,"alt_dl_limit":5000000,"alt_up_limit":2000000}}"#,
                     ))
                     .unwrap(),
             )
             .await
             .unwrap();
         assert_eq!(sl_put.status(), StatusCode::OK);
-        assert_eq!(read_json(sl_put).await["up_limit"], 2048);
+        let limits_sent_to_runtime = read_json(sl_put).await;
+        assert_eq!(limits_sent_to_runtime["up_limit"], 2048);
+        assert_eq!(
+            limits_sent_to_runtime["expected_current"]["alt_dl_limit"],
+            5_000_000
+        );
         expected_list_calls += 1;
         prime_transfers_cache(&app).await;
         assert_eq!(ctrl.list_calls.load(Ordering::SeqCst), expected_list_calls);

@@ -1041,21 +1041,14 @@ button.live-rate-pill.alt-on {
   border: 1px solid var(--border-subtle);
   min-width: 0;
 }
-.speed-clients {
-  width: 100%;
-}
-.speed-clients .seg-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  flex: 1 1 auto;
-  justify-content: center;
-}
-.speed-clients .seg-btn.active {
-  background: var(--bg-active);
-  border-color: var(--accent-border);
-  color: var(--accent-fg);
-}
+.speed-fields { border:0; margin:0; padding:0; min-width:0; }
+.speed-summary { cursor:pointer; padding-block:6px; }
+.speed-fields details[open] > summary { margin-bottom:6px; }
+.speed-popover > * { flex:none; }
+.speed-popover .row { flex-wrap:wrap; }
+.speed-popover .field-hint, .speed-popover strong { overflow-wrap:anywhere; }
+.speed-popover .btn, .service-row .btn { height:auto; white-space:normal; }
+.speed-popover .flex { flex-wrap:wrap; }
 .speed-live-readout {
   display: inline-flex;
   align-items: center;
@@ -1073,7 +1066,7 @@ button.live-rate-pill.alt-on {
 }
 .speed-cap-row {
   display: grid;
-  grid-template-columns: 104px minmax(0, 1fr) auto;
+  grid-template-columns: 132px minmax(0, 1fr) auto;
   align-items: center;
   gap: 8px;
   min-width: 0;
@@ -1086,7 +1079,8 @@ button.live-rate-pill.alt-on {
   white-space: nowrap;
 }
 @media (max-width: 900px), (pointer: coarse) {
-  .speed-clients .seg-btn,
+  .speed-popover :is(.btn, input, select, .speed-summary),
+  .modules-popover .btn,
   .speed-presets .chip,
   .picker-dropdown > button,
   .picker-option,

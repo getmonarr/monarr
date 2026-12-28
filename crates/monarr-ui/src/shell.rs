@@ -1,5 +1,6 @@
 pub(crate) mod nav;
 pub(crate) mod services;
+mod speed;
 
 use crate::api::{
     api_get, api_post, arr_field, b_field, clear_token, fetch_qbit_instances, fetch_qbit_ip_audit,
@@ -23,40 +24,23 @@ fn backend_display_name(kind: &str) -> &str {
         "qbittorrent" => "qBittorrent",
         "transmission" => "Transmission",
         "usenet" => "Usenet",
+        "monarr_swarm" => "Monarr Swarm",
         other if !other.is_empty() => other,
         _ => "Unknown",
-    }
-}
-
-fn backend_short_badge(kind: &str) -> &str {
-    match kind.trim() {
-        "qbittorrent" => "qBit",
-        "transmission" => "TR",
-        "usenet" => "NZB",
-        other if !other.is_empty() => other,
-        _ => "BT",
     }
 }
 
 fn parse_kib_limit(raw: &str, label: &str) -> Result<u64, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Ok(0);
+        return Err(format!("Enter a {label} limit. Use 0 for unlimited."));
     }
     let kib = trimmed.parse::<u64>().map_err(|_| {
-        crate::api::fmt_suf(
-            &label,
-            " must be a whole number >= 0 (or blank for Unlimited).",
-        )
+        crate::api::fmt_suf(&label, " must be a whole number. Use 0 for unlimited.")
     })?;
     kib.checked_mul(1024)
         .filter(|&bps| bps <= i64::MAX as u64)
         .ok_or_else(|| crate::api::fmt_suf(&label, " is out of range."))
-}
-
-fn use_qbit_v2_limits(default_backend: &str, has_qbit_inst: bool) -> bool {
-    let def = default_backend.trim();
-    has_qbit_inst && (def.is_empty() || def.eq_ignore_ascii_case("qbittorrent"))
 }
 
 fn format_staleness_age(last_live_ms: Option<f64>, now_ms: f64) -> String {
@@ -78,7 +62,7 @@ fn format_staleness_age(last_live_ms: Option<f64>, now_ms: f64) -> String {
 fn format_mib_preview(raw_kib: &str) -> String {
     let trimmed = raw_kib.trim();
     if trimmed.is_empty() {
-        return "Unlimited".to_string();
+        return "Enter a limit".to_string();
     }
     match trimmed.parse::<u64>() {
         Ok(0) => "Unlimited".to_string(),
@@ -143,25 +127,6 @@ fn format_tracker_pins_summary(routing: &Value) -> (String, String) {
     )
 }
 
-fn apply_limits_value(
-    v: &Value,
-    dl_lim_kib: RwSignal<String>,
-    ul_lim_kib: RwSignal<String>,
-    alt_speed: RwSignal<bool>,
-) {
-    if v.get("download_limit_bps").is_some() {
-        let dl = i_field(v, &["download_limit_bps"]).max(0) / 1024;
-        dl_lim_kib.set(dl.to_string());
-    }
-    if v.get("upload_limit_bps").is_some() {
-        let ul = i_field(v, &["upload_limit_bps"]).max(0) / 1024;
-        ul_lim_kib.set(ul.to_string());
-    }
-    if v.get("alt_speed_enabled").is_some() {
-        alt_speed.set(b_field(v, &["alt_speed_enabled"]));
-    }
-}
-
 fn limits_endpoint(inst: &str) -> String {
     if inst.trim().is_empty() {
         "/api/v1/transfers/limits".to_string()
@@ -170,45 +135,6 @@ fn limits_endpoint(inst: &str) -> String {
             "/api/v1/transfers/limits?instance_id=",
             &(url_encode(inst.trim())),
         )
-    }
-}
-
-#[inline(never)]
-fn resolve_qbit_target_id(app: AppState, raw: &str) -> String {
-    let t = raw.trim();
-    if !t.is_empty() {
-        return t.to_string();
-    }
-    let act = app.qbit_active_instance.get_untracked();
-    if !act.is_empty() {
-        return act;
-    }
-    app.qbit_instances.with_untracked(|list| {
-        list.first()
-            .map(|i| s_field(i, &["instance_id"]).to_string())
-            .unwrap_or_default()
-    })
-}
-
-#[inline(never)]
-fn apply_speed_limits_v2(
-    v: &Value,
-    dl_lim_kib: RwSignal<String>,
-    ul_lim_kib: RwSignal<String>,
-    alt_dl_kib: RwSignal<String>,
-    alt_up_kib: RwSignal<String>,
-) {
-    if v.get("dl_limit").is_some() {
-        let _ = dl_lim_kib.try_set((i_field(v, &["dl_limit"]).max(0) / 1024).to_string());
-    }
-    if v.get("up_limit").is_some() {
-        let _ = ul_lim_kib.try_set((i_field(v, &["up_limit"]).max(0) / 1024).to_string());
-    }
-    if v.get("alt_dl_limit").is_some() {
-        let _ = alt_dl_kib.try_set((i_field(v, &["alt_dl_limit"]).max(0) / 1024).to_string());
-    }
-    if v.get("alt_up_limit").is_some() {
-        let _ = alt_up_kib.try_set((i_field(v, &["alt_up_limit"]).max(0) / 1024).to_string());
     }
 }
 
@@ -249,158 +175,6 @@ pub fn spawn_qbit_session_toggle(
             fetch_qbit_instances(app);
         }),
     );
-}
-
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-fn spawn_routing_and_limits_refresh(
-    app: AppState,
-    refresh_seq: FetchSeq,
-    inst_id: String,
-    routing_info: RwSignal<Value>,
-    dl_lim_kib: RwSignal<String>,
-    ul_lim_kib: RwSignal<String>,
-    alt_dl_kib: RwSignal<String>,
-    alt_up_kib: RwSignal<String>,
-) {
-    let seq = refresh_seq.next();
-    spawn_req_cb(
-        app,
-        "GET",
-        "/api/v1/transfers/routing".to_string(),
-        None,
-        None,
-        "",
-        Box::new(move |r| {
-            if !refresh_seq.is_current(seq) {
-                return;
-            }
-            let def_be = s_field(&r, &["default_backend"]).to_string();
-            let _ = routing_info.try_set(r);
-            let qid = resolve_qbit_target_id(app, &inst_id);
-            if use_qbit_v2_limits(&def_be, !qid.is_empty()) {
-                spawn_req_cb(
-                    app,
-                    "GET",
-                    crate::api::fmt_wrap(
-                        "/api/v1/qbit/instances/",
-                        &url_encode(&qid),
-                        "/speed-limits",
-                    ),
-                    None,
-                    None,
-                    "",
-                    Box::new(move |v| {
-                        if refresh_seq.is_current(seq) {
-                            apply_speed_limits_v2(
-                                &v, dl_lim_kib, ul_lim_kib, alt_dl_kib, alt_up_kib,
-                            );
-                        }
-                    }),
-                );
-            } else {
-                let lim_inst = if def_be.is_empty() || def_be.eq_ignore_ascii_case("qbittorrent") {
-                    inst_id.as_str()
-                } else {
-                    ""
-                };
-                spawn_req_cb(
-                    app,
-                    "GET",
-                    limits_endpoint(lim_inst),
-                    None,
-                    None,
-                    "",
-                    Box::new(move |v| {
-                        if refresh_seq.is_current(seq) {
-                            apply_limits_value(&v, dl_lim_kib, ul_lim_kib, app.qbit_alt_speed);
-                        }
-                    }),
-                );
-            }
-        }),
-    );
-}
-
-#[inline(never)]
-fn spawn_toggle_alt_speed(
-    app: AppState,
-    inst: String,
-    dl_lim_kib: RwSignal<String>,
-    ul_lim_kib: RwSignal<String>,
-    lim_busy: RwSignal<bool>,
-) {
-    let next = !app.qbit_alt_speed.get_untracked();
-    spawn_req_cb(
-        app,
-        "PUT",
-        limits_endpoint(&inst),
-        Some(json!({ "alt_speed_enabled": next })),
-        Some(lim_busy),
-        "Couldn’t switch speed limits",
-        Box::new(move |v| {
-            apply_limits_value(&v, dl_lim_kib, ul_lim_kib, app.qbit_alt_speed);
-            if v.get("alt_speed_enabled").is_none() {
-                app.qbit_alt_speed.set(next);
-            }
-            app.toast(
-                "ok",
-                if app.qbit_alt_speed.get_untracked() {
-                    "Alternate speed limits enabled"
-                } else {
-                    "Regular speed limits restored"
-                },
-            );
-        }),
-    );
-}
-
-#[inline(never)]
-fn speed_limits_toggle(
-    app: AppState,
-    routing_info: RwSignal<Value>,
-    speed_inst: RwSignal<String>,
-    dl_lim_kib: RwSignal<String>,
-    ul_lim_kib: RwSignal<String>,
-    lim_busy: RwSignal<bool>,
-    desktop_only: bool,
-) -> AnyView {
-    let alt = app.qbit_alt_speed;
-    dom::show_if(
-        move || {
-            app.module_active("bt-external")
-                && routing_info.with(|routing| {
-                    routing
-                        .get("registered_backends")
-                        .and_then(Value::as_array)
-                        .is_none_or(|clients| {
-                            clients.iter().any(|c| c.as_str() == Some("qbittorrent"))
-                        })
-                })
-        },
-        move || {
-            view! {
-                <button
-                    type="button"
-                    class=if desktop_only { "btn sm ghost speed-limits-toggle desktop-only" } else { "btn sm speed-limits-toggle" }
-                    disabled=move || lim_busy.get()
-                    aria-label="Speed limits"
-                    aria-pressed=move || if alt.get() { "true" } else { "false" }
-                    title=move || if alt.get() {
-                        "Restore regular upload and download limits"
-                    } else {
-                        "Use alternate upload and download limits"
-                    }
-                    on:click=move |_| spawn_toggle_alt_speed(
-                        app, speed_inst.get_untracked(), dl_lim_kib, ul_lim_kib, lim_busy,
-                    )
-                >
-                    {move || if alt.get() { "Speed limits on" } else { "Speed limits off" }}
-                </button>
-            }
-            .into_any()
-        },
-    )
 }
 
 fn qbit_topbar_summary(insts: &[Value]) -> Option<(&'static str, IconKind, String, String)> {
@@ -712,145 +486,6 @@ fn modules_popover_view(app: AppState) -> AnyView {
 }
 
 #[inline(never)]
-fn target_instance_row(app: AppState, speed_inst: RwSignal<String>) -> AnyView {
-    dom::dyn_v_boxed(Box::new(move || {
-        let insts = app.qbit_instances.get();
-        if insts.len() <= 1 {
-            return dom::empty();
-        }
-        let mut opts = vec![(String::new(), "Default Instance".to_string())];
-        for i in &insts {
-            let id = s_field(i, &["instance_id"]).to_string();
-            let dn = s_field(i, &["display_name"]);
-            let lbl = if dn.is_empty() {
-                id.clone()
-            } else {
-                crate::api::sbuf!(dn, " (", id, ")")
-            };
-            if !id.is_empty() {
-                opts.push((id, lbl));
-            }
-        }
-        dom::el(
-            "row",
-            vec![
-                dom::span_t("field-label", "Target Instance".to_string()),
-                dom::select_sig("input-sm", opts, speed_inst),
-            ],
-        )
-    }))
-}
-
-#[derive(Clone, Copy)]
-struct SpeedPopoverCtx {
-    app: AppState,
-    routing_info: RwSignal<Value>,
-    speed_inst: RwSignal<String>,
-    dl_lim_kib: RwSignal<String>,
-    ul_lim_kib: RwSignal<String>,
-    alt_dl_kib: RwSignal<String>,
-    alt_up_kib: RwSignal<String>,
-    alt_speed: RwSignal<bool>,
-    lim_busy: RwSignal<bool>,
-    route_busy: RwSignal<bool>,
-    lim_err: RwSignal<String>,
-    refresh_seq: FetchSeq,
-}
-
-#[inline(never)]
-fn speed_client_btn(
-    ctx: SpeedPopoverCtx,
-    kind: String,
-    label: String,
-    is_active: bool,
-    ver_badge: Option<(&'static str, String, String)>,
-) -> AnyView {
-    let label_toast = label.clone();
-    view! {
-        <button
-            type="button"
-            class=if is_active { "seg-btn active" } else { "seg-btn" }
-            disabled=move || ctx.route_busy.get()
-            aria-pressed=is_active.to_string()
-            on:click=move |_| {
-                if is_active || ctx.route_busy.get_untracked() {
-                    return;
-                }
-                let next_kind = kind.clone();
-                let next_label = label_toast.clone();
-                ctx.route_busy.set(true);
-                spawn_local(async move {
-                    let res = api_post(
-                        "/api/v1/transfers/routing",
-                        json!({ "default_backend": next_kind }),
-                    )
-                    .await;
-                    match res {
-                        Ok(updated) => {
-                            let seq = ctx.refresh_seq.next();
-                            ctx.routing_info.set(updated);
-                            ctx.lim_err.set(String::new());
-                            let qid = resolve_qbit_target_id(
-                                ctx.app,
-                                &ctx.speed_inst.get_untracked(),
-                            );
-                            if use_qbit_v2_limits(&next_kind, !qid.is_empty()) {
-                                if let Ok(lim) = api_get(&crate::api::fmt_wrap(
-                                    "/api/v1/qbit/instances/",
-                                    &url_encode(&qid),
-                                    "/speed-limits",
-                                ))
-                                .await
-                                {
-                                    if ctx.refresh_seq.is_current(seq) {
-                                        apply_speed_limits_v2(
-                                            &lim,
-                                            ctx.dl_lim_kib,
-                                            ctx.ul_lim_kib,
-                                            ctx.alt_dl_kib,
-                                            ctx.alt_up_kib,
-                                        );
-                                    }
-                                }
-                            } else if let Ok(lim) = api_get("/api/v1/transfers/limits").await {
-                                if ctx.refresh_seq.is_current(seq) {
-                                    apply_limits_value(
-                                        &lim,
-                                        ctx.dl_lim_kib,
-                                        ctx.ul_lim_kib,
-                                        ctx.alt_speed,
-                                    );
-                                }
-                            }
-                            ctx.route_busy.set(false);
-                            ctx.app.toast("ok", crate::api::fmt_pre("Default BT client set to ", &(next_label)));
-                            ctx.app.trigger_refresh();
-                        }
-                        Err(e) => {
-                            ctx.route_busy.set(false);
-                            ctx.app.toast("danger", crate::api::fmt_pre("Default client switch failed: ", &(e)));
-                        }
-                    }
-                });
-            }
-        >
-            <span>{label}</span>
-            {ver_badge.map(|(tone, txt, tip)| {
-                dom::span_t_title(
-                    match tone {
-                        "danger" => "badge danger mono",
-                        _ => "badge ok mono",
-                    },
-                    tip,
-                    txt,
-                )
-            })}
-        </button>
-    }
-    .into_any()
-}
-
-#[inline(never)]
 fn speed_preset_chip(
     kib: &'static str,
     label: &'static str,
@@ -887,403 +522,6 @@ fn speed_cap_row(id: &'static str, label: &'static str, sig: RwSignal<String>) -
             dom::span_dyn(
                 "speed-mib-preview mono",
                 Box::new(move || format_mib_preview(&sig.get())),
-            ),
-        ],
-    )
-}
-
-#[inline(never)]
-fn apply_speed_limits(ctx: SpeedPopoverCtx) {
-    let dl = match parse_kib_limit(&ctx.dl_lim_kib.get_untracked(), "DL Cap") {
-        Ok(v) => v,
-        Err(msg) => {
-            ctx.lim_err.set(msg.clone());
-            ctx.app.toast("danger", msg);
-            return;
-        }
-    };
-    let ul = match parse_kib_limit(&ctx.ul_lim_kib.get_untracked(), "UL Cap") {
-        Ok(v) => v,
-        Err(msg) => {
-            ctx.lim_err.set(msg.clone());
-            ctx.app.toast("danger", msg);
-            return;
-        }
-    };
-    let alt = ctx.alt_speed.get_untracked();
-    let raw_inst = ctx.speed_inst.get_untracked();
-    let def_be = ctx
-        .routing_info
-        .with_untracked(|r| s_field(r, &["default_backend"]).to_string());
-    let qid = resolve_qbit_target_id(ctx.app, &raw_inst);
-    if use_qbit_v2_limits(&def_be, !qid.is_empty()) {
-        let alt_dl = match parse_kib_limit(&ctx.alt_dl_kib.get_untracked(), "Alt DL") {
-            Ok(v) => v,
-            Err(msg) => {
-                ctx.lim_err.set(msg.clone());
-                ctx.app.toast("danger", msg);
-                return;
-            }
-        };
-        let alt_ul = match parse_kib_limit(&ctx.alt_up_kib.get_untracked(), "Alt UL") {
-            Ok(v) => v,
-            Err(msg) => {
-                ctx.lim_err.set(msg.clone());
-                ctx.app.toast("danger", msg);
-                return;
-            }
-        };
-        ctx.lim_err.set(String::new());
-        spawn_req_cb(
-            ctx.app,
-            "PUT",
-            crate::api::fmt_wrap(
-                "/api/v1/qbit/instances/",
-                &url_encode(&qid),
-                "/speed-limits",
-            ),
-            Some(json!({
-                "dl_limit": dl as i64,
-                "up_limit": ul as i64,
-                "alt_dl_limit": alt_dl as i64,
-                "alt_up_limit": alt_ul as i64,
-            })),
-            Some(ctx.lim_busy),
-            "Save Speed Limits V2 failed",
-            Box::new(move |v| {
-                apply_speed_limits_v2(
-                    &v,
-                    ctx.dl_lim_kib,
-                    ctx.ul_lim_kib,
-                    ctx.alt_dl_kib,
-                    ctx.alt_up_kib,
-                );
-                ctx.app.toast("ok", "Global & Alt speed limits saved");
-                ctx.app.trigger_refresh();
-            }),
-        );
-    } else {
-        ctx.lim_err.set(String::new());
-        let lim_inst = if def_be.is_empty() || def_be.eq_ignore_ascii_case("qbittorrent") {
-            raw_inst.as_str()
-        } else {
-            ""
-        };
-        spawn_req_cb(
-            ctx.app,
-            "PUT",
-            limits_endpoint(lim_inst),
-            Some(json!({
-                "download_limit_bps": dl,
-                "upload_limit_bps": ul,
-                "alt_speed_enabled": alt,
-            })),
-            Some(ctx.lim_busy),
-            "Save limits failed",
-            Box::new(move |v| {
-                apply_limits_value(&v, ctx.dl_lim_kib, ctx.ul_lim_kib, ctx.alt_speed);
-                ctx.app.toast("ok", "Global speed limits saved");
-                ctx.app.trigger_refresh();
-            }),
-        );
-    }
-}
-
-#[inline(never)]
-fn speed_popover_view(ctx: SpeedPopoverCtx) -> AnyView {
-    let app = ctx.app;
-    let routing_info = ctx.routing_info;
-    let speed_inst = ctx.speed_inst;
-    let dl_lim_kib = ctx.dl_lim_kib;
-    let ul_lim_kib = ctx.ul_lim_kib;
-    let alt_dl_kib = ctx.alt_dl_kib;
-    let alt_up_kib = ctx.alt_up_kib;
-    let lim_busy = ctx.lim_busy;
-    let presets = [
-        ("0", "Unlimited"),
-        ("5120", "5 MiB/s"),
-        ("25600", "25 MiB/s"),
-        ("51200", "50 MiB/s"),
-    ]
-    .into_iter()
-    .map(|(kib, lbl)| speed_preset_chip(kib, lbl, dl_lim_kib, ul_lim_kib))
-    .collect();
-
-    popover_shell(
-        app.speed_popover_open,
-        "popover-card speed-popover",
-        "BT Client and Speed Control",
-        vec![
-            dom::el(
-                "row",
-                vec![
-                    dom::el(
-                        "stack g-2",
-                        vec![
-                            dom::strong_t("BT Client & Speed Control".to_string()),
-                            dom::span_t(
-                                "field-hint",
-                                "Default torrent routing & global bandwidth limits".to_string(),
-                            ),
-                        ],
-                    ),
-                    dom::btn("btn xs", "Close", move || {
-                        app.speed_popover_open.set(false);
-                    }),
-                ],
-            ),
-            dom::el(
-                "speed-section",
-                vec![
-                    dom::el(
-                        "row",
-                        vec![
-                            dom::span_t("field-label", "Default BT Client".to_string()),
-                            dom::dyn_v_boxed(Box::new(move || {
-                                let r = routing_info.get();
-                                let def = s_field(&r, &["default_backend"]);
-                                if def.is_empty() {
-                                    dom::span_t("field-hint", "Loading...".to_string())
-                                } else {
-                                    dom::span_t(
-                                        "badge accent",
-                                        backend_display_name(def).to_string(),
-                                    )
-                                }
-                            })),
-                        ],
-                    ),
-                    dom::dyn_v_boxed(Box::new(move || {
-                        let r = routing_info.get();
-                        let def = s_field(&r, &["default_backend"]).to_string();
-                        let reg: Vec<String> = arr_field(&r, &["registered_backends"])
-                            .iter()
-                            .filter_map(|v| v.as_str().map(ToString::to_string))
-                            .collect();
-                        let clients = arr_field(&r, &["clients"]).to_vec();
-                        if r.is_null() {
-                            return dom::div_t(
-                                "field-hint",
-                                "Fetching client routing...".to_string(),
-                            );
-                        }
-                        if reg.is_empty() {
-                            return dom::div_t(
-                                "field-hint",
-                                "No transfer backends registered.".to_string(),
-                            );
-                        }
-                        let btns: Vec<AnyView> = reg
-                            .into_iter()
-                            .map(|kind| {
-                                let label = backend_display_name(&kind).to_string();
-                                let is_active = kind == def;
-                                let client_info =
-                                    clients.iter().find(|c| s_field(c, &["backend"]) == kind);
-                                let ver_badge = client_info.and_then(|c| {
-                                    let ver = s_field(c, &["app_version"]).trim();
-                                    let reachable = b_field(c, &["reachable"]);
-                                    if !reachable {
-                                        let err = s_field(c, &["error"]);
-                                        let tip = if err.is_empty() {
-                                            "Client unreachable".to_string()
-                                        } else {
-                                            crate::api::fmt_pre("Client unreachable: ", &(err))
-                                        };
-                                        Some(("danger", "offline".to_string(), tip))
-                                    } else if !ver.is_empty() && ver != "unknown" {
-                                        Some((
-                                            "ok",
-                                            ver.to_string(),
-                                            crate::api::sbuf!(label, " ", ver),
-                                        ))
-                                    } else {
-                                        None
-                                    }
-                                });
-                                speed_client_btn(ctx, kind, label, is_active, ver_badge)
-                            })
-                            .collect();
-                        dom::el("segmented speed-clients", btns)
-                    })),
-                    dom::dyn_v_boxed(Box::new(move || {
-                        let r = routing_info.get();
-                        if r.is_null() {
-                            return dom::empty();
-                        }
-                        let (summary, full_tip) = format_tracker_pins_summary(&r);
-                        let tip = incognito_title(app, &full_tip);
-                        dom::div_t_title("field-hint sensitive-text", tip, summary)
-                    })),
-                ],
-            ),
-            dom::el(
-                "speed-section",
-                vec![
-                    target_instance_row(app, speed_inst),
-                    dom::el(
-                        "row",
-                        vec![
-                            dom::span_dyn(
-                                "field-label",
-                                Box::new(move || {
-                                    let r = routing_info.get();
-                                    let def = s_field(&r, &["default_backend"]);
-                                    if def.is_empty() {
-                                        "Speed Limits".to_string()
-                                    } else {
-                                        crate::api::fmt_pre(
-                                            "Speed Limits · Default: ",
-                                            &(backend_display_name(def)),
-                                        )
-                                    }
-                                }),
-                            ),
-                            dom::el("speed-live-readout", rate_spans(app)),
-                        ],
-                    ),
-                    dom::el(
-                        "row",
-                        vec![
-                            dom::span_t("field-hint", "Session & alternate limits".to_string()),
-                            dom::el(
-                                "flex g-6",
-                                vec![
-                                    dom::dyn_v_boxed(Box::new(move || {
-                                        if app.qbit_instances.with(Vec::is_empty) {
-                                            return dom::empty();
-                                        }
-                                        let paused = app.qbit_session_paused.get();
-                                        dom::btn_dis(
-                                            if paused {
-                                                "btn sm primary"
-                                            } else {
-                                                "btn sm warning"
-                                            },
-                                            if paused {
-                                                "Resume Session"
-                                            } else {
-                                                "Pause Session"
-                                            }
-                                            .to_string(),
-                                            lim_busy.get(),
-                                            move || {
-                                                let qid = resolve_qbit_target_id(
-                                                    app,
-                                                    &speed_inst.get_untracked(),
-                                                );
-                                                spawn_qbit_session_toggle(
-                                                    app, qid, paused, lim_busy,
-                                                );
-                                            },
-                                        )
-                                    })),
-                                    speed_limits_toggle(
-                                        app,
-                                        routing_info,
-                                        speed_inst,
-                                        dl_lim_kib,
-                                        ul_lim_kib,
-                                        lim_busy,
-                                        false,
-                                    ),
-                                ],
-                            ),
-                        ],
-                    ),
-                    dom::el_role(
-                        "chip-bar speed-presets",
-                        "group",
-                        "Speed Limit Presets".to_string(),
-                        false,
-                        presets,
-                    ),
-                    dom::el(
-                        "speed-cap-grid",
-                        vec![
-                            speed_cap_row("speed-dl-cap", "DL Cap (KiB/s)", dl_lim_kib),
-                            speed_cap_row("speed-ul-cap", "UL Cap (KiB/s)", ul_lim_kib),
-                            dom::show_if_boxed(
-                                Box::new(move || !app.qbit_instances.with(Vec::is_empty)),
-                                Box::new(move || {
-                                    dom::el(
-                                        "stack g-6",
-                                        vec![
-                                            dom::el(
-                                                "speed-cap-row",
-                                                vec![
-                                                    dom::span_t(
-                                                        "field-label",
-                                                        "Alt DL (KiB/s)".to_string(),
-                                                    ),
-                                                    dom::input_aria(
-                                                        "number",
-                                                        "input-sm mono",
-                                                        "0",
-                                                        "Alt download limit KiB/s",
-                                                        alt_dl_kib,
-                                                        None,
-                                                    ),
-                                                    dom::span_dyn(
-                                                        "speed-mib-preview mono",
-                                                        Box::new(move || {
-                                                            format_mib_preview(&alt_dl_kib.get())
-                                                        }),
-                                                    ),
-                                                ],
-                                            ),
-                                            dom::el(
-                                                "speed-cap-row",
-                                                vec![
-                                                    dom::span_t(
-                                                        "field-label",
-                                                        "Alt UL (KiB/s)".to_string(),
-                                                    ),
-                                                    dom::input_aria(
-                                                        "number",
-                                                        "input-sm mono",
-                                                        "0",
-                                                        "Alt upload limit KiB/s",
-                                                        alt_up_kib,
-                                                        None,
-                                                    ),
-                                                    dom::span_dyn(
-                                                        "speed-mib-preview mono",
-                                                        Box::new(move || {
-                                                            format_mib_preview(&alt_up_kib.get())
-                                                        }),
-                                                    ),
-                                                ],
-                                            ),
-                                        ],
-                                    )
-                                }),
-                            ),
-                        ],
-                    ),
-                    dom::dyn_v_boxed(Box::new(move || {
-                        let msg = ctx.lim_err.get();
-                        if msg.is_empty() {
-                            dom::empty()
-                        } else {
-                            dom::div_t("banner danger", msg)
-                        }
-                    })),
-                    dom::el(
-                        "row",
-                        vec![
-                            dom::span_t("field-hint", "0 KiB/s = Unlimited".to_string()),
-                            dom::btn_dyn_boxed(
-                                Box::new(|| "btn sm primary"),
-                                Box::new(move || lim_busy.get()),
-                                Box::new(|| "Apply Limits".to_string()),
-                                Box::new(move || {
-                                    apply_speed_limits(ctx);
-                                }),
-                            ),
-                        ],
-                    ),
-                ],
             ),
         ],
     )
@@ -1387,17 +625,6 @@ fn skip_navigation() -> AnyView {
 pub fn admin_shell(children: AnyView) -> AnyView {
     let app = expect_context::<AppState>();
 
-    let dl_lim_kib = RwSignal::new("0".to_string());
-    let ul_lim_kib = RwSignal::new("0".to_string());
-    let alt_dl_kib = RwSignal::new("0".to_string());
-    let alt_up_kib = RwSignal::new("0".to_string());
-    let alt_speed = app.qbit_alt_speed;
-    let speed_inst = RwSignal::new(String::new());
-    let lim_busy = RwSignal::new(false);
-    let route_busy = RwSignal::new(false);
-    let lim_err = RwSignal::new(String::new());
-    let refresh_seq = FetchSeq::new();
-    let routing_info = RwSignal::new(Value::Null);
     let last_esc = RwSignal::new(app.escape_tick.get_untracked());
 
     Effect::new(move |_| {
@@ -1416,32 +643,6 @@ pub fn admin_shell(children: AnyView) -> AnyView {
             return;
         }
         fetch_qbit_instances(app);
-        spawn_routing_and_limits_refresh(
-            app,
-            refresh_seq,
-            speed_inst.get_untracked(),
-            routing_info,
-            dl_lim_kib,
-            ul_lim_kib,
-            alt_dl_kib,
-            alt_up_kib,
-        );
-    });
-
-    Effect::new(move |_| {
-        if app.speed_popover_open.get() && app.module_active("bt-external") {
-            lim_err.set(String::new());
-            spawn_routing_and_limits_refresh(
-                app,
-                refresh_seq,
-                speed_inst.get(),
-                routing_info,
-                dl_lim_kib,
-                ul_lim_kib,
-                alt_dl_kib,
-                alt_up_kib,
-            );
-        }
     });
 
     view! {
@@ -1465,7 +666,7 @@ pub fn admin_shell(children: AnyView) -> AnyView {
                     <button
                         class="cmd-trigger"
                         type="button"
-                        aria-label="Search or jump to…"
+                        aria-label=move || if app.incognito.get() { "Browse pages" } else { "Search or jump to…" }
                         on:click=move |_| app.cmd_open.set(true)
                         title="Find a page, action or title (Ctrl+K or ⌘K)"
                     >
@@ -1498,13 +699,6 @@ pub fn admin_shell(children: AnyView) -> AnyView {
                         let read_only = app.status.with(|st| {
                             !st.is_null() && crate::views::settings_setup::runtime_locked(st)
                         });
-                        let routing_val = routing_info.get();
-                        let default_be = s_field(&routing_val, &["default_backend"]).to_string();
-                        let speed_title = if default_be.is_empty() {
-                            "BT Client & Speed Control — click to switch default client or adjust speed limits".to_string()
-                        } else {
-                            crate::api::fmt_wrap("BT Client & Speed Control · Default: ", &(backend_display_name(&default_be)), " — click to switch default client or adjust limits")
-                        };
                         view! {
                             {read_only.then(|| {
                                 dom::btn("btn xs warning", "Read-Only", move || {
@@ -1516,22 +710,20 @@ pub fn admin_shell(children: AnyView) -> AnyView {
                                     class="live-rate-pill"
                                     type="button"
                                     aria-expanded=move || app.speed_popover_open.get().to_string()
-                                    title=speed_title
+                                    title="Choose a torrent client or adjust qBittorrent speed limits"
                                     on:click=move |_| {
                                         app.modules_popover_open.set(false);
                                         app.display_popover_open.set(false);
                                         app.speed_popover_open.update(|v| *v = !*v);
                                     }
                                 >
-                                    {(!default_be.is_empty()).then(|| {
-                                        dom::strong_t(backend_short_badge(&default_be).to_string())
-                                    })}
-                                    {rate_spans(app)}
+                                    {move || if app.qbit_instances.with(Vec::is_empty) {
+                                        dom::span_t("", "Torrent clients".into())
+                                    } else {
+                                        dom::el("speed-live-readout",vec![dom::strong_t("Speed limits".into()),dom::el("flex g-6",rate_spans(app))])
+                                    }}
                                 </button>
                             })}
-                            {speed_limits_toggle(
-                                app, routing_info, speed_inst, dl_lim_kib, ul_lim_kib, lim_busy, true,
-                            )}
                             {dom::dyn_v_boxed(Box::new(move || {
                                 if !app.qbit_session_paused.get() || !app.module_active("bt-external") {
                                     return dom::empty();
@@ -1539,10 +731,15 @@ pub fn admin_shell(children: AnyView) -> AnyView {
                                 dom::btn_kids(
                                     "qbit-fleet-btn",
                                     "qBittorrent session is paused — click to resume or inspect speed control".to_string(),
-                                    "Session Paused".to_string(),
+                                    "Review paused clients".to_string(),
                                     Box::new(move || {
                                         app.modules_popover_open.set(false);
                                         app.display_popover_open.set(false);
+                                        if let Some(id) = app.qbit_instances.with_untracked(|rows| rows.iter()
+                                            .find(|row| row.get("server_state").and_then(crate::api::parse_session_paused)==Some(true))
+                                            .map(|row|s_field(row,&["instance_id"]).to_string())) {
+                                            app.qbit_active_instance.set(id);
+                                        }
                                         app.speed_popover_open.set(true);
                                     }),
                                     vec![dom::badge_icon("warn", "Session Paused".to_string(), IconKind::Warn)],
@@ -1709,22 +906,7 @@ pub fn admin_shell(children: AnyView) -> AnyView {
 
             {dom::show_if_boxed(
                 Box::new(move || app.speed_popover_open.get()),
-                Box::new(move || {
-                    speed_popover_view(SpeedPopoverCtx {
-                        app,
-                        routing_info,
-                        speed_inst,
-                        dl_lim_kib,
-                        ul_lim_kib,
-                        alt_dl_kib,
-                        alt_up_kib,
-                        alt_speed,
-                        lim_busy,
-                        route_busy,
-                        lim_err,
-                        refresh_seq,
-                    })
-                }),
+                Box::new(move || speed::popover(app)),
             )}
 
             {dom::show_if_boxed(
@@ -1996,7 +1178,7 @@ pub fn hydrate_shell(app: AppState) {
 mod shell_sync_tests {
     use super::{
         format_mib_preview, format_shell_sync_errors, format_staleness_age, parse_kib_limit,
-        route_matches_group, use_qbit_v2_limits,
+        route_matches_group,
     };
     use crate::state::{LibraryTab, OpsTab, PipelineTab, RequestsTab, Route, SettingsTab};
 
@@ -2069,25 +1251,20 @@ mod shell_sync_tests {
 
     #[test]
     fn formats_mib_preview_values() {
-        assert_eq!(format_mib_preview(""), "Unlimited");
+        assert_eq!(format_mib_preview(""), "Enter a limit");
         assert_eq!(format_mib_preview("0"), "Unlimited");
         assert_eq!(format_mib_preview("5120"), "5.00 MiB/s");
         assert_eq!(format_mib_preview("abc"), "Invalid");
     }
 
     #[test]
-    fn speed_limit_validation_and_backend_selection() {
-        assert_eq!(parse_kib_limit("", "DL Cap"), Ok(0));
+    fn speed_limit_validation_and_staleness() {
+        assert!(parse_kib_limit("", "Download").is_err());
         assert_eq!(parse_kib_limit("0", "DL Cap"), Ok(0));
         assert_eq!(parse_kib_limit("1024", "DL Cap"), Ok(1_048_576));
         assert!(parse_kib_limit("abc", "DL Cap").is_err());
         assert!(parse_kib_limit("-5", "DL Cap").is_err());
         assert!(parse_kib_limit("1.5", "DL Cap").is_err());
-
-        assert!(use_qbit_v2_limits("qbittorrent", true));
-        assert!(use_qbit_v2_limits("", true));
-        assert!(!use_qbit_v2_limits("transmission", true));
-        assert!(!use_qbit_v2_limits("qbittorrent", false));
 
         assert_eq!(
             format_staleness_age(None, 10_000.0),
