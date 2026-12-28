@@ -69,6 +69,7 @@ pub(crate) fn pin_action(app: AppState) -> AnyView {
 pub(super) struct Dashboard {
     saved: RwSignal<Layout>,
     editing: RwSignal<bool>,
+    trigger: NodeRef<leptos::html::Button>,
 }
 
 impl Dashboard {
@@ -76,54 +77,68 @@ impl Dashboard {
         Self {
             saved: RwSignal::new(read_layout()),
             editing: sig_bool(false),
+            trigger: NodeRef::new(),
         }
     }
 
     pub(super) fn customize(self) -> AnyView {
+        let trigger = self.trigger;
         view! {
-            <button class="btn ghost" type="button" aria-controls="home-editor" aria-label="Customize Home"
+            <button node_ref=trigger class="btn ghost" type="button" aria-controls="home-editor"
+                aria-label=move || if self.editing.get() { "Cancel changes" } else { "Customize Home" }
                 aria-expanded=move || self.editing.get().to_string()
                 on:click=move |_| self.editing.update(|open| *open = !*open)>
-                {icon(IconKind::Sliders, 16)} "Customize"
+                {icon(IconKind::Sliders, 16)}
+                {move || if self.editing.get() { "Cancel changes" } else { "Customize" }}
             </button>
         }
         .into_any()
     }
 
-    pub(super) fn editor(self, app: AppState) -> AnyView {
-        show_if(move || self.editing.get(), move || self.editor_content(app))
+    pub(super) fn editor(self, app: AppState, welcome: Memo<bool>) -> AnyView {
+        show_if(
+            move || self.editing.get(),
+            move || self.editor_content(app, welcome),
+        )
     }
 
-    fn editor_content(self, app: AppState) -> AnyView {
+    fn editor_content(self, app: AppState, welcome: Memo<bool>) -> AnyView {
         let draft = RwSignal::new(self.saved.get_untracked());
         let dragging = RwSignal::new(None::<Widget>);
         let target = RwSignal::new(None::<Widget>);
-        let close = move || self.editing.set(false);
+        let changed = Memo::new(move |_| draft.with(|l| self.saved.with(|s| s != l)));
+        let defaults = Memo::new(move |_| draft.with(|l| *l == Layout::default()));
+        let close = move || {
+            self.editing.set(false);
+            if let Some(trigger) = self.trigger.get_untracked() {
+                let _ = trigger.focus();
+            }
+        };
         let save = move || {
             let layout = draft.get_untracked();
             if save_layout(app, &layout) {
                 self.saved.set(layout);
                 close();
+                app.toast("ok", "Home layout saved in this browser.");
             }
         };
         let head = card_head(
             "Home widgets",
-            "Choose widths and drag or use the arrows to reorder. Saved in this browser.",
-            vec![
-                btn("btn sm ghost", "Reset layout", move || {
-                    draft.set(Layout::default());
-                }),
-                btn("btn sm", "Cancel", close),
-                btn("btn sm primary", "Save layout", save),
-            ],
+            "Drag or use the arrows to reorder. Alerts always stay on Home.",
+            vec![btn_dyn(
+                || "btn sm ghost",
+                move || defaults.get(),
+                || "Use defaults".into(),
+                move || draft.set(Layout::default()),
+            )],
         );
         let previews = widget_list(
             move || draft.with(Layout::widgets),
-            Arc::new(move |w| preview(w, draft, dragging, target)),
+            Arc::new(move |w| preview(w, draft, dragging, target, app, welcome)),
         );
         let available = dyn_v(move || {
             let layout = draft.get();
-            let mut buttons = vec![strong_t("Pin to Home".into())];
+            let mut buttons = vec![strong_t("Add widgets".into())];
             for &w in WIDGETS {
                 if !layout.contains(w) {
                     buttons.push(btn_icon(
@@ -145,6 +160,23 @@ impl Dashboard {
                 {head}
                 <div class="home-grid">{previews}</div>
                 {available}
+                <div class="home-editor-footer">
+                    <span class="field-hint" role="status">
+                        {move || {
+                            if !changed.get() {
+                                "Layout for this browser"
+                            } else if defaults.get() {
+                                "Save to restore the default layout."
+                            } else if draft.with(|layout| layout.widgets().is_empty()) {
+                                "Save to hide all optional widgets."
+                            } else {
+                                "Unsaved changes"
+                            }
+                        }}
+                    </span>
+                    {btn("btn sm", "Cancel", close)}
+                    {btn_dyn(|| "btn sm primary", move || !changed.get(), || "Save layout".into(), save)}
+                </div>
             </section>
         }
         .into_any()
@@ -198,20 +230,25 @@ fn preview(
     draft: RwSignal<Layout>,
     dragging: RwSignal<Option<Widget>>,
     target: RwSignal<Option<Widget>>,
+    app: AppState,
+    welcome: Memo<bool>,
 ) -> AnyView {
     let label = widget.label();
-    let hint = match widget {
-        Widget::Resume => "When there’s something to resume",
-        Widget::Transfers => "When a download client is active",
-        Widget::Playing => "When Plex is active",
-        Widget::Calendar => "Beside what needs you",
+    let hint = move || match widget {
+        Widget::Resume if app.incognito.get() => "Hidden in Private mode",
+        Widget::Resume if !app.module_active("media-server") => "Needs the media server",
+        Widget::Resume => "Appears when you have a video to resume",
+        Widget::Transfers if !app.has_transfer_client() => "Needs a download client",
+        Widget::Playing if !app.module_active("plex") => "Needs Plex",
+        Widget::Calendar | Widget::Playing if welcome.get() => "Appears after setup",
+        Widget::Calendar => "Fixed near the top of Home",
         _ => "",
     };
     let width = move || draft.with(|layout| layout.width(widget));
     let arrow = move |delta, kind, direction: &str| {
         let title = format!("Move {label} {direction}");
         view! {
-            <button type="button" class="btn sm icon-btn" aria-label=title.clone() title=title
+            <button type="button" class="btn sm icon-btn home-reorder" aria-label=title.clone() title=title
                 disabled=move || draft.with(|l| l.neighbor(widget, delta).is_none())
                 on:click=move |_| draft.update(|l| {
                     if let Some(other) = l.neighbor(widget, delta) {
@@ -231,15 +268,21 @@ fn preview(
         <div class="home-preview" class:drop-target=move || target.get() == Some(widget)
             data-width=width draggable=tile.to_string()
             on:dragstart=move |ev: web_sys::DragEvent| {
+                if !tile {
+                    ev.prevent_default();
+                    return;
+                }
                 dragging.set(Some(widget));
                 if let Some(data) = ev.data_transfer() {
                     let _ = data.set_data("text/plain", label);
                 }
             }
             on:dragover=move |ev: web_sys::DragEvent| {
-                if dragging.get_untracked().is_some_and(|w| w != widget) {
+                if tile && dragging.get_untracked().is_some_and(|w| w != widget) {
                     ev.prevent_default();
                     target.set(Some(widget));
+                } else {
+                    target.set(None);
                 }
             }
             on:drop=move |ev: web_sys::DragEvent| {
@@ -251,15 +294,15 @@ fn preview(
             }
             on:dragend=move |_| clear_drag()>
             <div>
-                <strong>{icon(IconKind::Menu, 15)}{label}</strong>
+                <strong>{tile.then(|| icon(IconKind::Menu, 15))}{label}</strong>
                 <span class="field-hint">{hint}</span>
             </div>
             <div class="flex g-4">
                 {tile.then(|| view! { <select aria-label=format!("{label} width") prop:value=width
                     on:change=move |ev| draft.update(|l| l.resize(widget, &event_target_value(&ev)))>
-                    <option value="third">"Third"</option>
+                    <option value="third">"One third"</option>
                     <option value="half">"Half"</option>
-                    <option value="full">"Full"</option>
+                    <option value="full">"Full width"</option>
                 </select>
                 {arrow(-1, IconKind::ChevronLeft, "earlier")}
                 {arrow(1, IconKind::ChevronRight, "later")} })}

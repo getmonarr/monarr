@@ -85,8 +85,8 @@ fn guidance(row: &Value) -> Guidance {
     if b_field(row, &["missing_files"]) {
         return Guidance {
             hint: "Files are missing. Restore them to the save folder, then recheck.",
-            label: "Check save path",
-            tab: "limits",
+            label: "Show save folder",
+            tab: "general",
             ask_tracker: false,
         };
     }
@@ -117,6 +117,11 @@ fn guidance(row: &Value) -> Guidance {
             "peers",
         ),
         _ => ("No data is arriving.", "View peers", "peers"),
+    };
+    let (label, tab) = if backend == "transmission" {
+        ("View trackers", "trackers")
+    } else {
+        (label, tab)
     };
     Guidance {
         hint,
@@ -225,7 +230,15 @@ pub(super) fn card(
             }),
         )
     } else if can_request && guide.ask_tracker && valid_hash(&hash) {
-        peer_actions(app, requests, hash, guide, search_target, remove_target)
+        peer_actions(
+            app,
+            requests,
+            hash,
+            guide,
+            search_target,
+            remove_target,
+            s_field(row, &["backend"]) == "qbittorrent",
+        )
     } else {
         let mut buttons = Vec::new();
         let primary = if hash.is_empty() {
@@ -405,6 +418,7 @@ fn peer_actions(
     guide: Guidance,
     search_target: Option<ISearchTarget>,
     remove_target: Option<TransferRemoveTarget>,
+    has_peers_tab: bool,
 ) -> (AnyView, AnyView) {
     let request = requests.status(hash.clone());
     let hint = el_role(
@@ -415,15 +429,16 @@ fn peer_actions(
         vec![dyn_v(move || {
             if request.get().is_none() {
                 return text_s(format!(
-                    "{} Request peers asks the tracker for more connections.",
+                    "{} Ask the tracker for more connections.",
                     guide.hint
                 ));
             }
             text(match request.get() {
                 Some(Request::Sending) => "Contacting the tracker…",
-                Some(Request::Sent) => {
-                    "Peer request sent. Check for new connections in View peers."
+                Some(Request::Sent) if has_peers_tab => {
+                    "Request sent. Check for new connections in View peers."
                 }
+                Some(Request::Sent) => "Request sent. Check the tracker response.",
                 Some(Request::Unconfirmed) => {
                     "Request unconfirmed. Check the tracker before retrying."
                 }
@@ -470,8 +485,12 @@ fn peer_actions(
                 buttons.push(trackers());
             }
             Some(Request::Sent) => {
-                buttons.push(inspect(app, &hash, "View peers", "peers"));
-                more.push(trackers());
+                if has_peers_tab {
+                    buttons.push(inspect(app, &hash, "View peers", "peers"));
+                    more.push(trackers());
+                } else {
+                    buttons.push(trackers());
+                }
             }
             Some(Request::Unconfirmed) => {
                 buttons.push(trackers());
@@ -665,13 +684,21 @@ mod tests {
         assert!(!guidance(&row).ask_tracker);
         row["state"] = "Error".into();
         row["missing_files"] = json!(true);
-        assert_eq!(guidance(&row).tab, "limits");
+        assert_eq!(guidance(&row).tab, "general");
         assert!(!guidance(&row).ask_tracker);
         row["backend"] = "usenet".into();
         assert_eq!(guidance(&row).tab, "general");
         assert!(!guidance(&row).ask_tracker);
         assert!(!guidance(&json!({"state":"Stalled"})).ask_tracker);
         assert!(!guidance(&json!({"state":"Error","backend":"qbittorrent"})).ask_tracker);
+    }
+
+    #[test]
+    fn transmission_alerts_use_tracker_reports_instead_of_an_empty_peer_tab() {
+        let row = json!({"backend":"transmission", "state":"Stalled", "num_seeds":1});
+        let action = guidance(&row);
+        assert!(action.ask_tracker);
+        assert_eq!((action.label, action.tab), ("View trackers", "trackers"));
     }
 
     #[test]

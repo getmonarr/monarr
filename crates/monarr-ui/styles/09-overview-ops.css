@@ -465,6 +465,15 @@
 .home-widget :is(.chip-bar, .service-row) { flex-wrap: wrap; }
 .home-widget :is(.card-head > .flex, .event-feed, .stack) { min-width: 0; }
 .home-editor { border-color: var(--accent-border); gap: 16px; }
+.home-editor .card-head { flex-wrap: wrap; gap: 8px; }
+.home-editor-footer {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+}
+.home-editor-footer .field-hint { margin-inline-end: auto; }
 .home-editor .home-grid { gap: 10px; }
 .home-editor .home-grid:empty { display: none; }
 .home-preview {
@@ -478,8 +487,9 @@
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
   background: var(--bg-inset);
-  cursor: grab;
 }
+.home-preview[draggable="true"] { cursor: grab; }
+.home-preview[draggable="false"] { grid-column: 1 / -1; }
 .home-preview.drop-target { background: var(--accent-bg); border-color: var(--accent); }
 .home-preview strong { display: flex; align-items: center; gap: 10px; font-size: var(--text-sm); }
 .home-preview strong svg { color: var(--ink-3); }
@@ -498,8 +508,10 @@
   .home-grid > [data-width] { grid-column: 1/-1; }
   .home-widgets { gap: 12px; }
   .overview-cal-body:has(.cal-week-grid) { max-height: none; }
-  .home-preview > .flex { width: 100%; }
-  .home-preview select { flex: 1; }
+  .home-preview select { display: none; }
+  .home-reorder svg { transform: rotate(90deg); }
+  .home-editor-footer .field-hint { flex-basis: 100%; }
+  .home-editor-footer .btn { flex: 1 1 auto; }
 }
 @media (max-width: 700px), (pointer: coarse) {
   .home-editor .btn, .home-preview select { min-height: 44px; }

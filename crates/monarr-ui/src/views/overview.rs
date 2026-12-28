@@ -482,6 +482,21 @@ pub fn overview_view() -> AnyView {
                 ],
             ));
         }
+        // Offline clients can account for the entire preview while more
+        // blocked transfers are still available in the filtered queue.
+        if rows.is_empty() && blocked > 0 && !unread {
+            list.push(el(
+                "banner warn",
+                vec![
+                    strong_t(if blocked == 1 {
+                        "One transfer needs attention.".into()
+                    } else {
+                        format!("{blocked} transfers need attention.")
+                    }),
+                    btn("btn sm", "Review queue", move || attention::open_queue(app)),
+                ],
+            ));
+        }
         if list.is_empty() && matches!(current, None | Some(Ok(_))) {
             return empty();
         }
@@ -673,6 +688,7 @@ pub fn overview_view() -> AnyView {
                     ),
                 ],
             ),
+            dashboard.editor(app, welcome),
             el(
                 "home-now",
                 vec![
@@ -691,7 +707,6 @@ pub fn overview_view() -> AnyView {
                 ],
             ),
             inspector.on_home(app),
-            dashboard.editor(app),
             dashboard.grid(move |widget| match widget {
                 Widget::Resume => continue_watching(app),
                 Widget::Library => library_card(app),
