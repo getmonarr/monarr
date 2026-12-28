@@ -8,10 +8,10 @@
 
 use super::v1_routes::{project_seerr_user, seerr_err_response};
 use super::{
-    effective_web_config, load_validated_seerr_request_entries, parse_canonical_numeric_request_id,
-    parse_positive_u64, reject_unexpected_query_params, require_seerr_decision_admin,
-    resolve_global_target_entry, run_discover_list, validate_request_id, DiscoverPageQuery,
-    RequestTargetId, SeerrRequestReadScope,
+    effective_web_config, load_validated_seerr_request_entries, normalize_discover_page,
+    parse_canonical_numeric_request_id, parse_positive_u64, reject_unexpected_query_params,
+    require_seerr_decision_admin, resolve_global_target_entry, run_discover_list,
+    validate_request_id, DiscoverPageQuery, RequestTargetId, SeerrRequestReadScope,
 };
 use crate::auth::{
     build_clear_session_cookie_header, build_session_cookie_header, check_auth_ip_rate_limit,
@@ -3443,83 +3443,93 @@ pub(super) async fn seerr_blocklist_collection_add(
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    let mut part_ids: Vec<(u64, String)> = Vec::new();
-    if let Some(parts) = parsed_body
-        .get("parts")
-        .or_else(|| parsed_body.get("movieIds"))
-        .and_then(Value::as_array)
+    if !parsed_body.is_object()
+        || (parsed_body.get("parts").is_some() && parsed_body.get("movieIds").is_some())
     {
-        for p in parts {
-            if let Some(id) = p.as_u64().filter(|&n| n > 0) {
-                part_ids.push((id, format!("collection:{collection_id}:tmdb:{id}")));
-            } else if let Some(id) = p
-                .get("id")
-                .or_else(|| p.get("tmdbId"))
-                .and_then(Value::as_u64)
-                .filter(|&n| n > 0)
-            {
-                let t = p
-                    .get("title")
-                    .and_then(Value::as_str)
-                    .map(|s| format!("collection:{collection_id}:{s}"))
-                    .unwrap_or_else(|| format!("collection:{collection_id}:tmdb:{id}"));
-                part_ids.push((id, t));
-            }
-        }
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "Provide one list of movies or leave the body empty to look up the collection.",
+        );
     }
-    if part_ids.is_empty() {
-        if let Ok(col) = st
-            .control
-            .submit_request(json!({
-                "__discover": {
-                    "mode": "collection",
-                    "tmdb_id": collection_id,
-                }
-            }))
-            .await
-        {
-            if let Some(parts) = col.get("parts").and_then(Value::as_array) {
-                for p in parts {
-                    if let Some(id) = p.get("id").and_then(Value::as_u64).filter(|&n| n > 0) {
-                        let t = p
-                            .get("title")
-                            .and_then(Value::as_str)
-                            .map(|s| format!("collection:{collection_id}:{s}"))
-                            .unwrap_or_else(|| format!("collection:{collection_id}:tmdb:{id}"));
-                        part_ids.push((id, t));
-                    }
-                }
-            }
-        }
+    let supplied = parsed_body
+        .get("parts")
+        .or_else(|| parsed_body.get("movieIds"));
+    let collection;
+    let (parts, title, invalid_status) = if let Some(parts) = supplied {
+        (parts, None, StatusCode::BAD_REQUEST)
+    } else {
+        collection = match load_collection(&st, collection_id).await {
+            Ok(value) => value,
+            Err(resp) => return resp,
+        };
+        (
+            &collection["parts"],
+            collection["name"].as_str().map(str::to_owned),
+            StatusCode::BAD_GATEWAY,
+        )
+    };
+    let Some(movies) = collection_movies(parts) else {
+        return json_err(
+            invalid_status,
+            "Could not verify every movie in this collection. The blocklist is unchanged.",
+        );
+    };
+    let user_id = principal.and_then(|p| p.user_id.clone());
+    match st
+        .control
+        .seerr_blocklist_collection_add(collection_id, movies, title, user_id)
+        .await
+    {
+        Ok(added) => (StatusCode::CREATED, Json(added)).into_response(),
+        Err(e) => seerr_err_response(&e),
     }
-    if part_ids.is_empty() {
-        part_ids.push((collection_id, format!("collection:{collection_id}")));
-    }
+}
 
-    let mut added: Vec<Value> = Vec::with_capacity(part_ids.len());
-    let uid = principal.and_then(|p| p.user_id.clone());
-    for (tid, title) in part_ids {
-        let mut entry = json!({
-            "tmdbId": tid,
-            "mediaType": "movie",
-            "title": title,
-        });
-        if let Some(ref u) = uid {
-            entry["userId"] = json!(u);
-        }
-        match st.control.seerr_blocklist_add(entry).await {
-            Ok(v) => added.push(v),
-            Err(e) => return seerr_err_response(&e),
-        }
+// A collection ID and a movie ID belong to separate namespaces. Never substitute
+// one for the other or apply only the valid prefix of an incomplete response.
+fn collection_movies(parts: &Value) -> Option<Vec<(u64, Option<String>)>> {
+    let rows = parts.as_array().filter(|parts| !parts.is_empty())?;
+    rows.iter()
+        .map(|part| {
+            if ["media_type", "mediaType"]
+                .iter()
+                .any(|key| part.get(*key).is_some_and(|kind| kind != "movie"))
+            {
+                return None;
+            }
+            let id = part
+                .as_u64()
+                .or_else(|| part.get("id").or_else(|| part.get("tmdbId"))?.as_u64())
+                .filter(|id| *id > 0)?;
+            if part
+                .get("tmdbId")
+                .is_some_and(|other| other.as_u64() != Some(id))
+            {
+                return None;
+            }
+            Some((
+                id,
+                part.get("title").and_then(Value::as_str).map(str::to_owned),
+            ))
+        })
+        .collect()
+}
+
+async fn load_collection(st: &WebAppState, id: u64) -> std::result::Result<Value, Response> {
+    let raw = st
+        .control
+        .submit_request(json!({
+            "__discover": {"mode":"collection", "tmdb_id":id}
+        }))
+        .await
+        .map_err(|e| seerr_err_response(&e))?;
+    if raw["id"].as_u64() != Some(id) || !raw["parts"].is_array() {
+        return Err(json_err(
+            StatusCode::BAD_GATEWAY,
+            "The provider did not return the requested collection.",
+        ));
     }
-    (
-        StatusCode::CREATED,
-        Json(json!({
-            "collectionId": collection_id,
-            "added": added,
-        })),
-    )
-        .into_response()
+    Ok(raw)
 }
 
 pub(super) async fn seerr_blocklist_collection_delete(
@@ -3541,46 +3551,18 @@ pub(super) async fn seerr_blocklist_collection_delete(
         Ok(id) => id,
         Err(resp) => return resp,
     };
-    let raw = match st.control.seerr_blocklist_list().await {
-        Ok(v) => v,
-        Err(e) => return seerr_err_response(&e),
-    };
-    let tag_exact = format!("collection:{collection_id}");
-    let tag_prefix = format!("collection:{collection_id}:");
-    let matching_ids: Vec<u64> = raw
-        .as_array()
-        .cloned()
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|e| {
-            let tid = e
-                .get("tmdbId")
-                .or_else(|| e.get("tmdb_id"))
-                .and_then(Value::as_u64)?;
-            let title = e.get("title").and_then(Value::as_str).unwrap_or("");
-            if title == tag_exact || title.starts_with(&tag_prefix) {
-                Some(tid)
-            } else {
-                None
-            }
-        })
-        .collect();
-    if matching_ids.is_empty() {
-        return json_err(
+    match st
+        .control
+        .seerr_blocklist_collection_remove(collection_id)
+        .await
+    {
+        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(false) => json_err(
             StatusCode::NOT_FOUND,
-            "collection blocklist entry not found",
-        );
+            "No saved collection block found. Older entries may need to be unblocked individually.",
+        ),
+        Err(e) => seerr_err_response(&e),
     }
-    for tid in matching_ids {
-        if let Err(e) = st
-            .control
-            .seerr_blocklist_remove(tid, Some(MediaKind::Movie))
-            .await
-        {
-            return seerr_err_response(&e);
-        }
-    }
-    StatusCode::NO_CONTENT.into_response()
 }
 
 pub(super) async fn seerr_override_rule_advanced_request(
@@ -3794,31 +3776,13 @@ pub(super) async fn seerr_collection_detail(
         Ok(id) => id,
         Err(resp) => return resp,
     };
-    let raw = match st
-        .control
-        .submit_request(json!({
-            "__discover": {
-                "mode": "collection",
-                "tmdb_id": collection_id,
-            }
-        }))
-        .await
-    {
+    let raw = match load_collection(&st, collection_id).await {
         Ok(v) => v,
-        Err(e) => return seerr_err_response(&e),
+        Err(resp) => return resp,
     };
-    let mut parts = raw
-        .get("parts")
-        .or_else(|| raw.get("results"))
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let mut page_wrapper = json!({ "results": parts });
-    enrich_discover_media_info(&st, &mut page_wrapper).await;
-    parts = page_wrapper["results"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
+    let mut page = normalize_discover_page(json!({"results":raw["parts"]}), Some("movie"), 1);
+    enrich_discover_media_info(&st, &mut page).await;
+    let parts = page["results"].take();
     Json(json!({
         "id": raw.get("id").and_then(Value::as_u64).unwrap_or(collection_id),
         "name": raw.get("name").or_else(|| raw.get("title")).cloned().unwrap_or_else(|| json!(format!("Collection {collection_id}"))),

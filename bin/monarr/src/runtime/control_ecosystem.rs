@@ -3039,6 +3039,14 @@ pub(super) fn build_discover_tmdb_endpoint(
             vec![("language".to_string(), "en-US".to_string())],
             Some(kind),
         )),
+        "collection" => {
+            let id = params
+                .get("tmdb_id")
+                .and_then(Value::as_u64)
+                .filter(|&id| id > 0)
+                .ok_or_else(|| MonarrError::Parse("missing collection ID".into()))?;
+            Ok((format!("collection/{id}"), Vec::new(), None))
+        }
         "detail" => {
             let tid = params
                 .get("tmdb_id")
@@ -3147,6 +3155,20 @@ pub(super) fn build_discover_tmdb_endpoint(
             Ok((format!("discover/{mt}"), q_pairs, Some(kind)))
         }
     }
+}
+
+#[cfg(all(test, feature = "requests"))]
+#[test]
+fn collection_uses_the_exact_metadata_endpoint_and_never_a_discovery_page() {
+    let plan = |params: &Value| {
+        build_discover_tmdb_endpoint(params, "collection", MediaKind::Movie, "movie", 2)
+    };
+    let (path, query, scope) = plan(&json!({"tmdb_id":10})).unwrap();
+    assert_eq!(path, "collection/10");
+    assert!(query.is_empty());
+    assert_eq!(scope, None);
+    assert!(plan(&json!({"tmdb_id":0})).is_err());
+    assert!(plan(&json!({})).is_err());
 }
 
 #[cfg(all(test, feature = "requests"))]

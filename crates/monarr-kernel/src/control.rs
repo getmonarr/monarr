@@ -2215,6 +2215,19 @@ pub trait ControlPlane: Send + Sync {
     async fn seerr_blocklist_add(&self, _entry: Value) -> Result<Value> {
         Err(MonarrError::ModuleNotCompiled(ModuleId::Requests))
     }
+    /// Record the collection and its individual movie blocks in the same transaction.
+    async fn seerr_blocklist_collection_add(
+        &self,
+        _collection_id: u64,
+        _movies: Vec<(u64, Option<String>)>,
+        _title: Option<String>,
+        _user_id: Option<String>,
+    ) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Requests))
+    }
+    async fn seerr_blocklist_collection_remove(&self, _collection_id: u64) -> Result<bool> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Requests))
+    }
     async fn seerr_blocklist_remove(
         &self,
         _tmdb_id: u64,

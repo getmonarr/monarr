@@ -2875,6 +2875,13 @@ mod tests {
                 }
                 "collection" => {
                     let cid = d.get("tmdb_id").and_then(Value::as_u64).unwrap_or(10);
+                    match cid {
+                        701 => return Err(MonarrError::NotFound("Collection missing".into())),
+                        702 => return Ok(json!({"id":702,"parts":[]})),
+                        703 => return Ok(json!({"id":700,"parts":[{"id":5}]})),
+                        704 => return Ok(json!({"id":704,"parts":[{"id":5},{"id":0}]})),
+                        _ => {}
+                    }
                     Ok(json!({
                         "id": cid,
                         "name": "Star Wars Collection",
@@ -3872,6 +3879,27 @@ mod tests {
             entry["id"] = json!(id);
             guard.1.push(entry.clone());
             Ok(entry)
+        }
+
+        async fn seerr_blocklist_collection_add(
+            &self,
+            collection_id: u64,
+            movies: Vec<(u64, Option<String>)>,
+            _title: Option<String>,
+            _user_id: Option<String>,
+        ) -> Result<Value> {
+            let added: Vec<_> = movies.into_iter().map(|(tmdb_id, title)| json!({
+                "tmdbId":tmdb_id, "title":title, "mediaType":"movie", "collectionId":collection_id
+            })).collect();
+            self.blocklist_db.lock().unwrap().1.extend(added.clone());
+            Ok(json!({"collectionId": collection_id, "added": added}))
+        }
+
+        async fn seerr_blocklist_collection_remove(&self, collection_id: u64) -> Result<bool> {
+            let mut rows = self.blocklist_db.lock().unwrap();
+            let before = rows.1.len();
+            rows.1.retain(|row| row["collectionId"] != collection_id);
+            Ok(rows.1.len() != before)
         }
 
         async fn seerr_blocklist_remove(
@@ -8916,6 +8944,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn collection_blocklist_refuses_unverified_movie_ids_and_mixed_lists() {
+        let ctrl = Arc::new(SeerrCompatTestControl::new());
+        let admin = direct_seerr_app(ctrl.clone(), Some(AuthPrincipal::admin_token()));
+        let headers = [(header::AUTHORIZATION.as_str(), "Bearer admin-tok")];
+        for (id, expected) in [
+            (701, StatusCode::NOT_FOUND),
+            (702, StatusCode::BAD_GATEWAY),
+            (703, StatusCode::BAD_GATEWAY),
+            (704, StatusCode::BAD_GATEWAY),
+        ] {
+            let path = format!("/api/v1/blocklist/collection/{id}");
+            let (status, body) = send_seerr_raw(&admin, "POST", &path, &headers, None).await;
+            assert_eq!(status, expected, "{body}");
+        }
+        let path = "/api/v1/blocklist/collection/10";
+        for body in [
+            r#"{"movieIds":[1,0]}"#,
+            r#"{"parts":[{"id":1,"mediaType":"tv"}]}"#,
+            r#"{"parts":[]}"#,
+            r#"{"parts":[1],"movieIds":[2]}"#,
+        ] {
+            let (status, _) = send_seerr_raw(&admin, "POST", path, &headers, Some(body)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+        }
+        let user = direct_seerr_app(
+            ctrl.clone(),
+            Some(session_principal("uid-alice", "alice", 1)),
+        );
+        let (status, _) = send_seerr_raw(&user, "POST", path, &[], None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(ctrl.blocklist_db.lock().unwrap().1.is_empty());
+    }
+
+    #[tokio::test]
     async fn p08_track4b1_seerr_21_required_routes_work_and_enforce_admin_and_mutation_lock() {
         let ctrl = Arc::new(SeerrCompatTestControl::new());
         let now = chrono::Utc::now();
@@ -9098,6 +9160,8 @@ mod tests {
         .await;
         assert_eq!(s, StatusCode::CREATED, "{col_add}");
         assert_eq!(col_add["added"].as_array().unwrap().len(), 2);
+        assert_eq!(col_add["added"][0]["tmdbId"], 11);
+        assert_eq!(col_add["added"][0]["title"], "Star Wars");
 
         let (s, _) = send_seerr_raw(
             &admin_app,

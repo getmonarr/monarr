@@ -7065,6 +7065,34 @@ impl ControlPlane for MonarrRuntime {
     }
 
     #[cfg(feature = "requests")]
+    async fn seerr_blocklist_collection_add(
+        &self,
+        collection_id: u64,
+        movies: Vec<(u64, Option<String>)>,
+        title: Option<String>,
+        user_id: Option<String>,
+    ) -> Result<Value> {
+        self.gate(ModuleId::Requests)?;
+        self.ensure_mutations_allowed("seerr_blocklist_collection_add")
+            .await?;
+        let (_, added) = self
+            .seerr
+            .block_collection_movies(collection_id, movies, title, user_id)
+            .await?;
+        Ok(json!({"collectionId": collection_id, "added": added}))
+    }
+
+    #[cfg(feature = "requests")]
+    async fn seerr_blocklist_collection_remove(&self, collection_id: u64) -> Result<bool> {
+        self.gate(ModuleId::Requests)?;
+        self.ensure_mutations_allowed("seerr_blocklist_collection_remove")
+            .await?;
+        self.seerr
+            .remove_collection_blocklist_entry(collection_id)
+            .await
+    }
+
+    #[cfg(feature = "requests")]
     async fn seerr_blocklist_remove(&self, tmdb_id: u64, kind: Option<MediaKind>) -> Result<bool> {
         self.cp_seerr_blocklist_remove(tmdb_id, kind).await
     }

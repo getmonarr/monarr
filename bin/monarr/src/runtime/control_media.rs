@@ -3289,7 +3289,7 @@ impl MonarrRuntime {
 
         // Return company records unchanged. Native studio search applies the
         // shared queue once, after combining studio movies and title matches.
-        if mode == "genres" || studio_search {
+        if matches!(mode.as_str(), "genres" | "collection") || studio_search {
             return Ok(raw);
         }
 

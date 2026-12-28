@@ -695,10 +695,12 @@ pub(super) async fn fetch_tmdb_json_with_config(
     if is_bearer {
         req = req.bearer_auth(secret);
     }
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| MonarrError::Network(format!("TMDB GET '{path_clean}' failed: {e}")))?;
+    let resp = req.send().await.map_err(|e| {
+        MonarrError::Network(format!(
+            "TMDB GET '{path_clean}' failed: {}",
+            e.without_url()
+        ))
+    })?;
     if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
         return Err(MonarrError::Policy(
             "TMDB rejected API key (401 Unauthorized)".into(),
@@ -720,9 +722,13 @@ pub(super) async fn fetch_tmdb_json_with_config(
             resp.status().as_u16()
         )));
     }
-    resp.json::<Value>()
+    // Collection and credit lists can be large. Never include the search
+    // terms or query key from the provider URL in a read/decode failure.
+    monarr_kernel::read_bounded_json(resp, 8 * 1024 * 1024)
         .await
-        .map_err(|e| MonarrError::Parse(format!("TMDB JSON decode error: {e}")))
+        .map_err(|_| {
+            MonarrError::Network("TMDB returned an unreadable or oversized response".into())
+        })
 }
 
 #[cfg(all(
