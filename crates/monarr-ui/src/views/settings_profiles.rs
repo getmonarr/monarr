@@ -2706,11 +2706,12 @@ fn field_label(label: &'static str) -> AnyView {
 
 #[inline(never)]
 fn ctrl_field(label: &'static str, hint: &'static str, ctrl: AnyView) -> AnyView {
-    let mut kids = vec![field_label(label), ctrl];
-    if !hint.is_empty() {
-        kids.push(sk::div_t("field-hint", hint.to_string()));
+    let field = sk::labelled_control(label, ctrl);
+    if hint.is_empty() {
+        field
+    } else {
+        sk::el2("stack g-4", field, sk::div_s("field-hint", hint))
     }
-    sk::el("field", kids)
 }
 
 #[inline(never)]
@@ -2916,9 +2917,12 @@ pub fn profiles_workspace() -> AnyView {
             }
         }
     });
+    let kind = sig_str(untrack(|| preferences::first_kind(app)));
+    let initial_kind = sig_bool(false);
+    let showing_subtitles = Memo::new(move |_| sub_tab.get() == "subtitles");
     let ctx = ProfilesCtx {
         app,
-        kind: sig_str("tv"),
+        kind,
         sub_tab,
         local_tick: crate::components::dom::sig_u64(0),
         qp: RwSignal::new(Vec::new()),
@@ -2979,26 +2983,30 @@ pub fn profiles_workspace() -> AnyView {
     crate::components::modals::ui_kit::effect(Box::new(move || {
         let _tick = app.refresh_tick.get();
         let _lt = ctx.local_tick.get();
-        let k = ctx.kind.get();
-        let mod_id = if k == "movie" {
-            "media-movies"
-        } else {
-            "media-tv"
-        };
-        if !app.module_active(mod_id) {
+        let mut k = ctx.kind.get();
+        if !initial_kind.get_untracked() && app.modules.with(|v| !v.is_empty()) {
+            initial_kind.set(true);
+            let initial = preferences::first_kind(app);
+            if k != initial {
+                k = initial.into();
+                ctx.kind.set(k.clone());
+                return;
+            }
+        }
+        let mod_id = preferences::module_for(&k);
+        let version = ctx.quality.begin(&k);
+        let video = matches!(k.as_str(), "tv" | "movie");
+        if showing_subtitles.get() || !app.module_active(mod_id) {
             ctx.qp.set(Vec::new());
             ctx.cfs.set(Vec::new());
             ctx.release_profiles.set(Vec::new());
             ctx.delay_profiles.set(Vec::new());
             ctx.import_lists.set(Vec::new());
-            ctx.qdefs_loaded.set(true);
-            ctx.naming_loaded.set(true);
-            ctx.aux_err.set(Some(format!(
-                "Enable [{mod_id}] in Setup & Modules to load {k} profile settings."
-            )));
+            ctx.qdefs_loaded.set(false);
+            ctx.naming_loaded.set(false);
+            ctx.aux_err.set(None);
             return;
         }
-        let version = ctx.quality.begin(&k);
         let current = move || ctx.quality.request.try_get_untracked() == Some(version);
         ctx.active_naming_field.set(if k == "movie" {
             "standard_movie"
@@ -3060,6 +3068,13 @@ pub fn profiles_workspace() -> AnyView {
             ),
         ];
         for (idx, (lbl, prefix, keys, dst)) in endpoints.into_iter().enumerate() {
+            if !video && idx > 0 {
+                dst.set(Vec::new());
+                if idx == 1 {
+                    ctx.quality.skip_formats();
+                }
+                continue;
+            }
             spawn_req_res(
                 "GET",
                 crate::api::sbuf!(prefix, k),
@@ -3081,30 +3096,34 @@ pub fn profiles_workspace() -> AnyView {
                 }),
             );
         }
-        spawn_req_res(
-            "GET",
-            crate::api::fmt_pre("/api/v1/profiles/quality-definitions?kind=", &(k)),
-            None,
-            Box::new(move |res| {
-                if !current() {
-                    return;
-                }
-                match res {
-                    Ok(v) => {
-                        let rows: Vec<QdRowData> = arr_field(&v, &["definitions", "items"])
-                            .iter()
-                            .map(QdRowData::from_value)
-                            .collect();
-                        let _ = ctx.qdefs.try_set(rows);
-                        let _ = ctx.qdefs_loaded.try_set(true);
+        if video {
+            spawn_req_res(
+                "GET",
+                crate::api::fmt_pre("/api/v1/profiles/quality-definitions?kind=", &(k)),
+                None,
+                Box::new(move |res| {
+                    if !current() {
+                        return;
                     }
-                    Err(e) => {
-                        let _ = ctx.qdefs_loaded.try_set(false);
-                        record_aux_err("quality definitions", e.to_string());
+                    match res {
+                        Ok(v) => {
+                            let rows: Vec<QdRowData> = arr_field(&v, &["definitions", "items"])
+                                .iter()
+                                .map(QdRowData::from_value)
+                                .collect();
+                            let _ = ctx.qdefs.try_set(rows);
+                            let _ = ctx.qdefs_loaded.try_set(true);
+                        }
+                        Err(e) => {
+                            let _ = ctx.qdefs_loaded.try_set(false);
+                            record_aux_err("quality definitions", e.to_string());
+                        }
                     }
-                }
-            }),
-        );
+                }),
+            );
+        } else {
+            ctx.qdefs.set(Vec::new());
+        }
         let k_name = k.clone();
         spawn_req_res(
             "GET",
@@ -3151,6 +3170,19 @@ pub fn profiles_workspace() -> AnyView {
             }),
             sk::dyn_v(move || match ctx.sub_tab.get().as_str() {
                 "subtitles" => subtitles_tab::render_subtitles_tab(ctx),
+                _ if app.modules.with(Vec::is_empty) => {
+                    sk::div_s("field-hint", "Loading media types…")
+                }
+                _ if !app.module_active(preferences::module_for(&ctx.kind.get())) => {
+                    let module = preferences::module_for(&ctx.kind.get());
+                    sk::empty_state_actions(
+                        "This media type is off",
+                        "Choose another media type or enable this one to change its preferences.",
+                        vec![sk::btn("btn primary", "Open module settings", move || {
+                            app.open_modules(module)
+                        })],
+                    )
+                }
                 "cf" => naming_tab::video_only_tab_notice(&ctx.kind.get(), "Custom formats")
                     .unwrap_or_else(|| cf_tab::render_custom_formats_tab(ctx)),
                 "rules" => {
@@ -3487,6 +3519,9 @@ fn render_quality_profiles_tab(ctx: ProfilesCtx) -> AnyView {
         }
         let profiles = ctx.qp.get();
         let kind = ctx.kind.get();
+        if !matches!(kind.as_str(), "tv" | "movie") {
+            return preferences::format_summary(ctx, &kind, profiles);
+        }
         let cfs = ctx.cfs.get();
         if profiles.is_empty() || ctx.quality.creating.get() {
             return preferences::starter(ctx, !profiles.is_empty());

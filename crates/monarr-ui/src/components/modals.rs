@@ -1334,9 +1334,17 @@ fn detail_drawer(app: AppState) -> AnyView {
                             if let Some(item) = v.get("item") {
                                 let _ = mon_edit.try_set(b_field(item, &["monitored"]));
                                 let qp = s_field(item, &["quality_profile"]);
-                                if !qp.is_empty() {
-                                    let _ = prof_edit.try_set(qp.to_string());
-                                }
+                                let _ = prof_edit.try_set(
+                                    if qp.is_empty() {
+                                        catalog_entry::default_catalog_profile(s_field(
+                                            item,
+                                            &["kind"],
+                                        ))
+                                    } else {
+                                        qp
+                                    }
+                                    .to_string(),
+                                );
                                 let _ =
                                     bucket_edit.try_set(s_field(item, &["bucket_id"]).to_string());
                                 let meta = &item["metadata_json"];
@@ -2331,59 +2339,69 @@ fn detail_drawer(app: AppState) -> AnyView {
                                 ),
                                 folder_view,
                                 k::check("Allow automatic downloads and upgrades", mon_edit),
-                                dom::el(
-                                    "field",
-                                    vec![
-                                        dom::label_for(
-                                            "detail-quality-profile",
-                                            "Quality Profile".to_string(),
-                                        ),
-                                        dom::select_ex(
-                                            "detail-quality-profile",
-                                            "input-sm",
-                                            "Quality Profile",
-                                            Box::new(move || prof_edit.get()),
-                                            Box::new(move |v| prof_edit.set(v)),
-                                            Box::new(move || {
-                                                let cur = prof_edit.get();
-                                                let mut opts: Vec<(String, String)> = Vec::new();
-                                                for p in quality_profiles.get() {
-                                                    let name = s_field(&p, &["name"]);
-                                                    let id = s_field(&p, &["id"]);
-                                                    let val =
-                                                        if !name.is_empty() { name } else { id };
-                                                    if !val.is_empty()
-                                                        && !opts.iter().any(|(v, _)| v == val)
-                                                    {
-                                                        opts.push((
-                                                            val.to_string(),
-                                                            val.to_string(),
-                                                        ));
+                                catalog_entry::format_control(&kind, prof_edit).unwrap_or_else(
+                                    || {
+                                        dom::el(
+                                            "field",
+                                            vec![
+                                                dom::label_for(
+                                                    "detail-quality-profile",
+                                                    "Quality Profile".to_string(),
+                                                ),
+                                                dom::select_ex(
+                                                    "detail-quality-profile",
+                                                    "input-sm",
+                                                    "Quality Profile",
+                                                    Box::new(move || prof_edit.get()),
+                                                    Box::new(move |v| prof_edit.set(v)),
+                                                    Box::new(move || {
+                                                        let cur = prof_edit.get();
+                                                        let mut opts: Vec<(String, String)> =
+                                                            Vec::new();
+                                                        for p in quality_profiles.get() {
+                                                            let name = s_field(&p, &["name"]);
+                                                            let id = s_field(&p, &["id"]);
+                                                            let val = if !name.is_empty() {
+                                                                name
+                                                            } else {
+                                                                id
+                                                            };
+                                                            if !val.is_empty()
+                                                                && !opts
+                                                                    .iter()
+                                                                    .any(|(v, _)| v == val)
+                                                            {
+                                                                opts.push((
+                                                                    val.to_string(),
+                                                                    val.to_string(),
+                                                                ));
+                                                            }
+                                                        }
+                                                        if !cur.is_empty()
+                                                            && !opts.iter().any(|(v, _)| v == &cur)
+                                                        {
+                                                            opts.insert(0, (cur.clone(), cur));
+                                                        }
+                                                        opts
+                                                    }),
+                                                ),
+                                                k::dyn_v(Box::new(move || {
+                                                    let err = qp_err.get();
+                                                    if err.is_empty() {
+                                                        sk::empty()
+                                                    } else {
+                                                        k::div_text(
+                                                            "field-hint fg-warn",
+                                                            crate::api::fmt_pre(
+                                                                "Profile list unavailable: ",
+                                                                &err,
+                                                            ),
+                                                        )
                                                     }
-                                                }
-                                                if !cur.is_empty()
-                                                    && !opts.iter().any(|(v, _)| v == &cur)
-                                                {
-                                                    opts.insert(0, (cur.clone(), cur));
-                                                }
-                                                opts
-                                            }),
-                                        ),
-                                        k::dyn_v(Box::new(move || {
-                                            let err = qp_err.get();
-                                            if err.is_empty() {
-                                                sk::empty()
-                                            } else {
-                                                k::div_text(
-                                                    "field-hint fg-warn",
-                                                    crate::api::fmt_pre(
-                                                        "Profile list unavailable: ",
-                                                        &err,
-                                                    ),
-                                                )
-                                            }
-                                        })),
-                                    ],
+                                                })),
+                                            ],
+                                        )
+                                    },
                                 ),
                                 tv_fields,
                                 bucket_sel,
@@ -3739,8 +3757,18 @@ fn find_add_modal(app: AppState) -> AnyView {
             app.refresh_buckets();
             let cur_b = app.active_bucket.get_untracked();
             sel_bucket.set(cur_b);
-            mode.set("search".to_string());
-            src_filter.set(target.source.into());
+            // Unified search covers video and feeds. Other types start in
+            // manual entry, without sending unsupported sources to search.
+            let manual = matches!(
+                target.source,
+                "music" | "book" | "audiobook" | "comic" | "manga"
+            ) && untrack(|| {
+                catalog_entry::active_native_kinds(app)
+                    .iter()
+                    .any(|(k, _)| *k == target.source)
+            });
+            mode.set(if manual { "manual" } else { "search" }.into());
+            src_filter.set(if manual { "all" } else { target.source }.into());
             channel_scope.set("official".into());
             channel_order.set("best".into());
             added_keys.set(Vec::new());
@@ -4393,7 +4421,14 @@ fn find_add_modal(app: AppState) -> AnyView {
                             sel_bucket,
                             monitored,
                             open_tick,
-                            src_filter.get_untracked(),
+                            app.find_add_open.with_untracked(|target| {
+                                match target.as_ref().map(|t| t.source) {
+                                    Some(
+                                        kind @ ("music" | "book" | "audiobook" | "comic" | "manga"),
+                                    ) => kind.into(),
+                                    _ => src_filter.get_untracked(),
+                                }
+                            }),
                             bucket_bar(),
                         )],
                     )

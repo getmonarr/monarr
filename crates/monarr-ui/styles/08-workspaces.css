@@ -40,7 +40,9 @@
 .profile-import summary::after {content: '▾';}
 .profile-import[open] summary::after {transform: rotate(180deg);}
 .profile-kind:empty { display: none; }
-.profile-kind .seg-btn { min-height: 34px; padding-inline: 18px; font-size: var(--text-sm); }
+.profile-picker { display: flex; align-items: center; gap: 12px; }
+.profile-picker fieldset { padding: 0; margin: 0; min-width: 0; border: 0; flex: 1 1 auto; max-width: 18rem; }
+.profile-picker select { width: 100%; min-height: 40px; }
 .quality-builder.card { display: grid; grid-template-columns: 1.35fr 1fr; padding: 0; gap: 0; overflow: hidden; }
 .quality-builder fieldset, #globe-location { border: none; min-width: 0; margin: 0; }
 .quality-builder h3 { font-size: 1.25rem; line-height: 1.35; margin: 0; }

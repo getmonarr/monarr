@@ -801,6 +801,7 @@ pub struct AppState {
     pub vault_search: RwSignal<String>,
     pub setup_target: RwSignal<Option<SetupTarget>>,
     pub profile_target: RwSignal<Option<&'static str>>,
+    pub library_kind_target: RwSignal<Option<String>>,
     pub duplicates_search: RwSignal<String>,
     pub refresh_tick: RwSignal<u64>,
 }
@@ -897,6 +898,7 @@ impl AppState {
             vault_search: RwSignal::new(String::new()),
             setup_target: RwSignal::new(None),
             profile_target: RwSignal::new(None),
+            library_kind_target: RwSignal::new(None),
             duplicates_search: RwSignal::new(String::new()),
             refresh_tick: RwSignal::new(0),
         }
@@ -928,6 +930,9 @@ impl AppState {
     }
 
     pub fn navigate(&self, target: Route) {
+        if target != Route::Library(LibraryTab::All) {
+            self.library_kind_target.set(None);
+        }
         if target != Route::Settings(SettingsTab::Profiles) {
             self.profile_target.set(None);
         }

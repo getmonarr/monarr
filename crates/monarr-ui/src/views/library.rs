@@ -697,6 +697,12 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
     let search = sig_str("");
     let mon_filter = sig_str("all");
     let kind_filter = sig_str("all");
+    if kind == "all" {
+        if let Some(target) = app.library_kind_target.get_untracked() {
+            kind_filter.set(target);
+            app.library_kind_target.set(None);
+        }
+    }
     let quality = quality::CatalogQuality::new();
     let pages = paging::Pages::new();
     let sheet = frames::Frames::new(app);
@@ -977,15 +983,34 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
         });
     };
 
+    let find_add = move || {
+        btn_icon("btn primary", IconKind::Plus, 16, "Find & Add", move || {
+            let source = if kind == "all" {
+                match kind_filter.get_untracked().as_str() {
+                    "music" => "music",
+                    "book" => "book",
+                    "audiobook" => "audiobook",
+                    "comic" => "comic",
+                    "manga" => "manga",
+                    "tv" => "tv",
+                    "movie" => "movie",
+                    "youtube" => "youtube",
+                    "podcast" => "podcast",
+                    _ => "all",
+                }
+            } else {
+                kind
+            };
+            app.find_add_open.set(Some(crate::state::FindAddTarget {
+                query: String::new(),
+                source,
+            }));
+        })
+    };
     let actions = move || {
         el2(
             "toolbar library-actions",
-            btn_icon("btn primary", IconKind::Plus, 16, "Find & Add", move || {
-                app.find_add_open.set(Some(crate::state::FindAddTarget {
-                    query: String::new(),
-                    source: kind,
-                }));
-            }),
+            find_add(),
             show_if(can_scan, move || folders.trigger(false)),
         )
     };
@@ -1374,6 +1399,28 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
             let clear = move || btn("btn", "Clear filters", clear_filters);
             if count == 0 {
                 if filters_active() {
+                    if total.get() == 0
+                        && !disabled()
+                        && !folders.visible()
+                        && kind_filter.get() != "all"
+                    {
+                        return el4(
+                            "card library-notice library-welcome",
+                            h3_t(
+                                "",
+                                crate::api::fmt_pre(
+                                    "Nothing here yet · ",
+                                    &filter_kind_label(&kind_filter.get()),
+                                ),
+                            ),
+                            p_t(
+                                "workspace-description",
+                                "Add a title to this section or view your entire library.".into(),
+                            ),
+                            find_add(),
+                            btn("btn ghost", "Show all media", clear_filters),
+                        );
+                    }
                     return el_role(
                         "card library-notice",
                         "status",

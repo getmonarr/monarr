@@ -90,6 +90,51 @@ pub(super) fn active_native_kinds(app: AppState) -> Vec<(&'static str, &'static 
     )
 }
 
+// Catalog matching uses format names for audio and reading material.
+// Keep choices aligned with assess_format in monarr-scoring/src/catalog.rs.
+pub(crate) fn catalog_formats(kind: &str) -> &'static [(&'static str, &'static str)] {
+    match kind {
+        "music" => &[
+            ("lossless-flac", "FLAC"),
+            ("lossless-flac-24bit", "24-bit FLAC only"),
+            ("music-mp3", "MP3"),
+        ],
+        "audiobook" => &[
+            ("default", "M4B or MP3"),
+            ("audiobook-m4b", "M4B only"),
+            ("audiobook-mp3", "MP3 only"),
+        ],
+        "book" => &[("default", "EPUB")],
+        "comic" | "manga" => &[("default", "CBZ")],
+        _ => &[],
+    }
+}
+
+pub(super) fn format_control(kind: &str, profile: RwSignal<String>) -> Option<AnyView> {
+    let choices = catalog_formats(kind);
+    let (_, first) = choices.first()?;
+    let current = profile.get_untracked();
+    let saved = !current.is_empty() && !choices.iter().any(|(val, _)| *val == current);
+    if choices.len() == 1 && !saved {
+        return Some(dom::div_t(
+            "field-hint",
+            crate::api::fmt_pre("Automatic searches look for ", first),
+        ));
+    }
+    let mut options: Vec<_> = choices
+        .iter()
+        .map(|(value, label)| (value.to_string(), label.to_string()))
+        .collect();
+    if saved {
+        let label = crate::api::fmt_pre("Current profile · ", &current);
+        options.insert(0, (current, label));
+    }
+    Some(dom::labelled_control(
+        "Format for automatic searches",
+        dom::select_sig("", options, profile),
+    ))
+}
+
 pub(super) fn default_catalog_profile(kind: &str) -> &'static str {
     if kind.trim().eq_ignore_ascii_case("music") {
         "lossless-flac"
@@ -419,6 +464,7 @@ struct NativeItemForm {
     root_path: RwSignal<String>,
     sel_bucket: RwSignal<String>,
     monitored: RwSignal<bool>,
+    profile: RwSignal<String>,
     busy: RwSignal<bool>,
     err_msg: RwSignal<Option<String>>,
 }
@@ -436,7 +482,8 @@ fn submit_native_item(app: AppState, f: NativeItemForm) {
     let root = f.root_path.get_untracked();
     let bucket = f.sel_bucket.get_untracked();
     let monitor = f.monitored.get_untracked();
-    let payload =
+    let profile = f.profile.get_untracked();
+    let mut payload =
         match build_native_item_payload(&selected, &t_raw, &y, &root, &bucket, monitor, &allowed) {
             Ok(p) => p,
             Err(msg) => {
@@ -444,6 +491,12 @@ fn submit_native_item(app: AppState, f: NativeItemForm) {
                 return;
             }
         };
+    if catalog_formats(&selected)
+        .iter()
+        .any(|(value, _)| *value == profile)
+    {
+        payload["quality_profile"] = json!(profile.clone());
+    }
     f.err_msg.set(None);
     f.busy.set(true);
     let t_toast = t_raw.trim().to_string();
@@ -465,7 +518,8 @@ fn submit_native_item(app: AppState, f: NativeItemForm) {
                 && f.year.get_untracked() == y
                 && f.root_path.get_untracked() == root
                 && f.sel_bucket.get_untracked() == bucket
-                && f.monitored.get_untracked() == monitor;
+                && f.monitored.get_untracked() == monitor
+                && f.profile.get_untracked() == profile;
             match res {
                 Ok(v) => {
                     let created_id = s_field(&v, &["id"]).trim().to_string();
@@ -513,6 +567,7 @@ pub(super) fn native_manual_add_panel(
         .unwrap_or(&kinds[0])
         .0;
     let kind = dom::sig_str(default_kind);
+    let profile = dom::sig_str(default_catalog_profile(default_kind));
     let title = dom::sig_str("");
     let year = dom::sig_str("");
     let root_path = dom::sig_str("");
@@ -530,6 +585,7 @@ pub(super) fn native_manual_add_panel(
     });
 
     let form = NativeItemForm {
+        profile,
         open_tick,
         kind,
         title,
@@ -592,6 +648,12 @@ pub(super) fn native_manual_add_panel(
                     ),
                 ],
             ),
+            dom::dyn_v(move || {
+                let media = kind.get();
+                let _ = open_tick.get();
+                profile.set(default_catalog_profile(&media).into());
+                format_control(&media, profile).unwrap_or_else(dom::empty)
+            }),
             options,
             err_banner(err_msg),
             dom::el1(
