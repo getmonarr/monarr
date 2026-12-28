@@ -4,6 +4,7 @@ use crate::api::{
 };
 use crate::components::dom as d;
 use crate::json_lite::{json, Value};
+use crate::state::requests_browse_only as browse_only;
 use crate::state::{
     module_active_in, AppState, AuthSession, DetailTarget, FindAddTarget, ModuleStatus,
     RequestsTab, Route,
@@ -282,6 +283,23 @@ fn requests_list_endpoint(auth: &AuthSession) -> &'static str {
     } else {
         "/api/v1/requests/mine"
     }
+}
+
+// Managers see everyone's requests. Only the owner's choices can train their suggestions.
+fn owns_request(auth: &AuthSession, row: &Value) -> bool {
+    if !auth.session_user || auth.user_id.is_empty() {
+        return false;
+    }
+    let mut found = false;
+    for key in ["user_id", "requested_by_user_id"] {
+        if let Some(value) = row.get(key).filter(|v| !v.is_null()) {
+            if value.as_str() != Some(auth.user_id.as_str()) {
+                return false;
+            }
+            found = true;
+        }
+    }
+    found
 }
 
 fn is_requests_portal_available(
@@ -850,7 +868,15 @@ fn unavailable(app: AppState, tab: RequestsTab) -> AnyView {
     d::el("request-note", body)
 }
 
+fn standard_requests_disabled(q: &Value) -> bool {
+    // The admin-token quota can omit permission flags entirely.
+    q.get("can_request").and_then(Value::as_bool) == Some(false)
+}
+
 fn quota_text(q: &Value) -> String {
+    if browse_only(q) {
+        return "Browse only. Ask the server owner for permission to request titles.".into();
+    }
     let remaining = |keys: &[&str], limit: &str, used: &str| {
         if let Some(n) = keys
             .iter()
@@ -873,10 +899,11 @@ fn quota_text(q: &Value) -> String {
         "movie_used",
     );
     let series = remaining(&["tv_remaining"], "tv_limit", "tv_used");
-    if b_field(q, &["unlimited"]) || (movies == "unlimited" && series == "unlimited") {
-        "Unlimited requests".into()
-    } else {
-        crate::api::sbuf!("Movies ", movies, " · TV series ", series)
+    let unlimited = b_field(q, &["unlimited"]) || (movies == "unlimited" && series == "unlimited");
+    match (standard_requests_disabled(q), unlimited) {
+        (true, true) => "4K requests only · No limit".into(),
+        (false, true) => "Unlimited requests".into(),
+        (_, false) => crate::api::sbuf!("Movies ", movies, " · TV series ", series),
     }
 }
 
@@ -888,10 +915,21 @@ fn discover_workspace(app: AppState, st: ReqState, sug: suggestions::Suggestions
                 "workspace-title headline",
                 vec![d::text("Discover movies and series")],
             ),
-            d::p_t(
-                "workspace-description",
-                "Open a title to choose seasons or 4K. Approved requests may download automatically.".into(),
-            ),
+            d::dyn_v(move || {
+                let description = st.quota.data.with(|q| {
+                    let admin = is_admin(app);
+                    match (
+                        admin || b_field(q, &["can_request"]),
+                        admin || b_field(q, &["can_request_4k"]),
+                    ) {
+                        (true, true) => "Open a title to choose seasons or 4K. Approved requests may download automatically.",
+                        (true, false) => "Open a series to choose seasons. Approved requests may download automatically.",
+                        (false, true) => "Open a title and select 4K to request it. Approved requests may download automatically.",
+                        (false, false) => "Open a title to see its details and availability.",
+                    }
+                });
+                d::p_s("workspace-description", description)
+            }),
         ],
     )];
     if is_admin(app) {
@@ -1262,14 +1300,17 @@ fn discover_card(app: AppState, st: ReqState, mut it: Value, source: &'static st
         } else {
             "Request"
         };
-        let blocked = Memo::new(move |_| match st.quick_status(key) {
-            Some(QuickRequest::Submitting) => Some("Requesting…"),
-            Some(QuickRequest::Submitted) => Some("Requested"),
-            None => request_limit(app, st, kind, false),
+        // The quota above the grid explains unavailable actions once for all posters.
+        let action = Memo::new(move |_| match st.quick_status(key) {
+            Some(QuickRequest::Submitting) => Some(("Requesting…", true)),
+            Some(QuickRequest::Submitted) => Some(("Requested", true)),
+            None if request_limit(app, st, kind, false).is_none() => Some((idle, false)),
+            None => None,
         });
         children.push(d::dyn_v(move || {
-            let state = blocked.get();
-            let text = state.unwrap_or(idle);
+            let Some((text, disabled)) = action.get() else {
+                return d::empty();
+            };
             let incog = app.incognito.get();
             d::btn_aria(
                 "btn poster-request",
@@ -1280,9 +1321,9 @@ fn discover_card(app: AppState, st: ReqState, mut it: Value, source: &'static st
                     crate::api::sbuf!(text, " · ", name)
                 },
                 String::new(),
-                state.is_some(),
+                disabled,
                 move || {
-                    if blocked.get_untracked().is_none()
+                    if matches!(action.get_untracked(), Some((_, false)))
                         && st.selected_item.with_untracked(Value::is_null)
                     {
                         row.with_value(|it| submit_quick_request(app, st, key, it));
@@ -1604,12 +1645,27 @@ fn render_requests_tab(app: AppState, st: ReqState, sug: suggestions::Suggestion
                 };
                 let list = arr_field(&response, &["requests", "results", "items"]).to_vec();
                 if list.is_empty() {
+                    let viewer = st.quota.data.with(|quota| {
+                        if quota.is_null() {
+                            app.auth.with(|auth| auth.requests_browse_only)
+                        } else {
+                            browse_only(quota)
+                        }
+                    });
+                    let (hint, action) = if viewer {
+                        ("You can browse titles. Ask the server owner for permission to request them.", "Browse titles")
+                    } else {
+                        (
+                            "Search for a movie or series. Its request status will appear here.",
+                            "Find a title",
+                        )
+                    };
                     return d::el(
                         "request-note",
                         vec![
                             d::strong_t("No requests yet".into()),
-                                d::div_s("field-hint","Search for a movie or series. Its request status will appear here."),
-                            d::btn("btn primary", "Find a title", move || {
+                            d::div_s("field-hint", hint),
+                            d::btn("btn primary", action, move || {
                                 app.navigate(Route::Requests(RequestsTab::Discover))
                             }),
                         ],
@@ -1636,9 +1692,16 @@ fn render_requests_tab(app: AppState, st: ReqState, sug: suggestions::Suggestion
                         let user = s_field(&r, &["requested_by", "username"]).to_string();
                         let status = s_field(&r, &["status"]).to_string();
                         let reason = s_field(&r, &["declined_reason"]).to_string();
+                        let owned = app.auth.with(|auth| owns_request(auth, &r));
                         let updated_at = s_field(&r, &["updated_at"]).to_string();
                         let st_lc = status.to_ascii_lowercase();
-                        let tone = request_status_tone(&status);
+                        let (decision, availability) =
+                            request_progress(&status, s_field(&r, &["media_status"]));
+                        let mut progress =
+                            vec![d::status_badge(request_status_tone(&status), decision)];
+                        if let Some(label) = availability {
+                            progress.push(d::div_t("field-hint", label));
+                        }
                         let id_sv = StoredValue::new(id);
                         let title_sv = StoredValue::new(title.clone());
                         let updated_at_sv = StoredValue::new(updated_at);
@@ -1695,16 +1758,18 @@ fn render_requests_tab(app: AppState, st: ReqState, sug: suggestions::Suggestion
                                     }),
                                 ));
                             }
-                            btns.push(suggestions::render_watched_action(
-                                app,
-                                sug,
-                                id_sv,
-                                title_sv,
-                                st_lc.clone(),
-                            ));
+                            if owned {
+                                btns.push(suggestions::render_watched_action(
+                                    app,
+                                    sug,
+                                    id_sv,
+                                    title_sv,
+                                    st_lc.clone(),
+                                ));
+                            }
                             if can_manage(app) || st_lc == "pending" {
                                 btns.push(id_busy_btn(
-                                    "btn xs danger",
+                                    "btn xs",
                                     "Remove request",
                                     "Remove",
                                     st.req_busy_id,
@@ -1723,8 +1788,7 @@ fn render_requests_tab(app: AppState, st: ReqState, sug: suggestions::Suggestion
                             d::td_ex("", String::new(), title_cell),
                             d::td_v("", d::span_t("badge", kind)),
                             d::td_t("sensitive-text", user),
-                            d::td_v("", d::status_badge(tone, status)),
-                            d::td_t("", s_field(&r, &["media_status"]).replace('_', " ")),
+                            d::td_ex("request-progress", String::new(), progress),
                             d::td_v("", actions),
                         ])
                     })
@@ -1734,7 +1798,7 @@ fn render_requests_tab(app: AppState, st: ReqState, sug: suggestions::Suggestion
                     vec![
                         controls,
                         d::table_wrap(
-                            &["Title", "Kind", "Requester", "Decision", "Media", "Actions"],
+                            &["Title", "Kind", "Requester", "Progress", "Actions"],
                             "formal-table",
                             rows,
                         ),
@@ -1770,7 +1834,7 @@ fn render_requests_tab(app: AppState, st: ReqState, sug: suggestions::Suggestion
                 d::h3_t("sensitive-text", title),
                 d::p_t(
                     "field-hint",
-                    "Optionally share a brief reason with the requester.".into(),
+                    "The reason may appear in notifications. Leave out private details.".into(),
                 ),
                 d::field_input_ty(
                     "Reason (optional)",
@@ -3306,6 +3370,29 @@ fn tmdb_img(raw: &str, size: &str) -> String {
     }
 }
 
+/// Approval and availability can differ. Keep both facts when they do,
+/// and use just one label when the request and its media are at the same step.
+fn request_progress(decision: &str, media: &str) -> (String, Option<String>) {
+    fn label(raw: &str) -> String {
+        match raw {
+            "pending" => "Pending approval",
+            "approved" => "Approved",
+            "processing" => "In queue",
+            "available" => "Available",
+            "partially_available" => "Partly available",
+            "declined" => "Declined",
+            "failed" => "Failed",
+            "" | "unknown" => "Status unknown",
+            other => return other.replace('_', " "),
+        }
+        .into()
+    }
+    let decision = decision.trim().to_ascii_lowercase();
+    let media = media.trim().to_ascii_lowercase();
+    let extra = (!media.is_empty() && media != decision).then(|| label(&media));
+    (label(&decision), extra)
+}
+
 fn request_status_tone(status: &str) -> &'static str {
     match status.trim().to_ascii_lowercase().as_str() {
         "available" => "ok",
@@ -3477,7 +3564,11 @@ fn request_blocked(q: &Value, kind: &str, is_4k: bool) -> Option<&'static str> {
             "can_request"
         }],
     ) {
-        return Some("Requests disabled for this account");
+        return Some(if !is_4k && b_field(q, &["can_request_4k"]) {
+            "Select 4K to request this title"
+        } else {
+            "Requests disabled for this account"
+        });
     }
     let left = if kind == "tv" {
         "tv_remaining"
@@ -3826,7 +3917,14 @@ fn render_discover_detail_modal(app: AppState, st: ReqState) -> AnyView {
                     }));
 
                     let seasons_field = d::show_if_boxed(
-                        Box::new(move || st.selected_item.with(|it| norm_kind(it) == "tv")),
+                        Box::new(move || {
+                            st.selected_item.with(|it| norm_kind(it) == "tv")
+                                && (is_admin(app)
+                                    || st.quota.data.with(|q| {
+                                        b_field(q, &["can_request"])
+                                            || b_field(q, &["can_request_4k"])
+                                    }))
+                        }),
                         Box::new(move || {
                             let additional_now = move || {
                                 let it = st.selected_item.get();
@@ -3945,8 +4043,13 @@ fn render_discover_detail_modal(app: AppState, st: ReqState) -> AnyView {
                             d::empty()
                         } else if monarr_status == "unknown" || is_requested {
                             track_title(app, st, title_req)
+                        } else if st.quota.data.with(browse_only) {
+                            d::div_s(
+                                "field-hint",
+                                "Browse only. Ask the server owner for request access.",
+                            )
                         } else if let Some(reason) = blocked {
-                            d::btn_dis("btn", reason.into(), true, || {})
+                            d::div_s("field-hint", reason)
                         } else {
                             let selection = st.detail_epoch.get_untracked();
                             d::btn_busy_dis(
@@ -5612,7 +5715,44 @@ mod tests {
     }
 
     #[test]
+    fn request_progress_shows_availability_only_when_it_adds_information() {
+        assert_eq!(
+            super::request_progress("available", "Available"),
+            ("Available".into(), None)
+        );
+        assert_eq!(
+            super::request_progress("pending", ""),
+            ("Pending approval".into(), None)
+        );
+        assert_eq!(
+            super::request_progress("approved", "processing"),
+            ("Approved".into(), Some("In queue".into()))
+        );
+        assert_eq!(
+            super::request_progress("approved", "available"),
+            ("Approved".into(), Some("Available".into()))
+        );
+    }
+
+    #[test]
     fn quota_distinguishes_explicit_zero_unlimited_and_missing_data() {
+        let viewer =
+            json!({"can_request":false,"can_request_4k":false,"movie_limit":null,"tv_limit":null});
+        assert!(super::browse_only(&viewer));
+        let auth = AuthSession::verified(
+            &json!({"kind":"session","user_id":"viewer","quota":viewer.clone()}),
+        );
+        assert!(auth.requests_browse_only);
+        assert!(quota_text(&viewer).starts_with("Browse only"));
+        let four_k =
+            json!({"can_request":false,"can_request_4k":true,"movie_limit":null,"tv_limit":null});
+        assert!(!super::browse_only(&four_k));
+        assert!(quota_text(&four_k).starts_with("4K requests only"));
+        assert_eq!(
+            super::request_blocked(&four_k, "tv", false),
+            Some("Select 4K to request this title")
+        );
+        assert!(super::request_blocked(&four_k, "tv", true).is_none());
         assert_eq!(
             quota_text(
                 &json!({"movie_remaining":0, "movie_limit":5,"movie_used":1, "tv_limit":null})
@@ -5716,6 +5856,25 @@ mod tests {
             ..requester.clone()
         };
         assert_eq!(requests_list_endpoint(&manager), "/api/v1/request");
+        let account = AuthSession {
+            user_id: "u-alice".into(),
+            ..manager.clone()
+        };
+        let own = json!({"user_id": "u-alice"});
+        assert!(super::owns_request(&account, &own));
+        assert!(super::owns_request(
+            &account,
+            &json!({"user_id": null, "requested_by_user_id":"u-alice"})
+        ));
+        assert!(!super::owns_request(&manager, &own));
+        for other in [
+            json!({"requested_by":"alice"}),
+            json!({"user_id":"u-bob", "requested_by":"alice"}),
+            json!({"user_id":"u-alice", "requested_by_user_id":"u-bob"}),
+            json!({"user_id":false}),
+        ] {
+            assert!(!super::owns_request(&account, &other));
+        }
 
         let admin = AuthSession {
             is_admin: true,

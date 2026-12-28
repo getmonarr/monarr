@@ -8,6 +8,9 @@ use wasm_bindgen_futures::spawn_local;
 
 const SUGGESTIONS_ENDPOINT: &str = "/api/v1/requests/suggestions";
 const MAX_SUGGESTIONS: usize = 12;
+const CONSENT_NOTICE: &str = "suggestion-consent";
+const CONSENT_UNCONFIRMED: &str =
+    "Monarr couldn’t confirm the change. Refresh and check your suggestion settings.";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SuggestionItem {
@@ -127,6 +130,13 @@ pub fn parse_suggestions_response(v: &Value) -> Option<SuggestionsPayload> {
     Some(SuggestionsPayload { enabled, results })
 }
 
+fn confirms_consent(v: &Value, parsed: &SuggestionsPayload, expected: bool) -> bool {
+    parsed.enabled == expected
+        && v.get("results")
+            .and_then(Value::as_array)
+            .is_some_and(|items| expected || items.is_empty())
+}
+
 pub fn should_show_watched_action(
     supported: bool,
     enabled: bool,
@@ -151,6 +161,7 @@ pub struct SuggestionsState {
     pub epoch: RwSignal<u64>,
     pub get_seq: RwSignal<u64>,
     pub hidden_for_session: RwSignal<bool>,
+    unconfirmed_consent: RwSignal<Option<bool>>,
 }
 
 enum PutOp {
@@ -170,6 +181,7 @@ impl SuggestionsState {
             epoch: RwSignal::new(0),
             get_seq: RwSignal::new(0),
             hidden_for_session: d::sig_bool(false),
+            unconfirmed_consent: RwSignal::new(None),
         }
     }
 
@@ -185,12 +197,15 @@ impl SuggestionsState {
         let _ = self.epoch.try_update(|e| *e = e.wrapping_add(1));
         let _ = self.get_seq.try_update(|s| *s = s.wrapping_add(1));
         let _ = self.hidden_for_session.try_set(false);
+        let _ = self.unconfirmed_consent.try_set(None);
         self.clear_all();
     }
 
     fn is_live_epoch(&self, app: AppState, req_epoch: u64) -> bool {
         let auth = app.auth.get_untracked();
-        self.epoch.try_get_untracked() == Some(req_epoch) && can_use_suggestions_session(&auth)
+        self.epoch.try_get_untracked() == Some(req_epoch)
+            && can_use_suggestions_session(&auth)
+            && auth.requests_available != Some(false)
     }
 
     fn apply_payload(&self, parsed: SuggestionsPayload) {
@@ -203,7 +218,15 @@ impl SuggestionsState {
         self.clear_all();
     }
 
+    fn consent_unconfirmed(&self, app: AppState, expected: bool) {
+        self.unconfirmed_consent.set(Some(expected));
+        app.toast_for(Some(CONSENT_NOTICE), "warn", CONSENT_UNCONFIRMED.into());
+    }
+
     pub fn fetch(&self, app: AppState) {
+        if self.busy.get_untracked() {
+            return;
+        }
         let req_epoch = self.epoch.get_untracked();
         let seq = self.get_seq.get_untracked().wrapping_add(1);
         self.get_seq.set(seq);
@@ -216,6 +239,18 @@ impl SuggestionsState {
             match res {
                 Ok(v) => {
                     if let Some(parsed) = parse_suggestions_response(&v) {
+                        // A fresh read can settle the warning without claiming that
+                        // this client performed the change.
+                        if st
+                            .unconfirmed_consent
+                            .get_untracked()
+                            .is_some_and(|expected| confirms_consent(&v, &parsed, expected))
+                        {
+                            st.unconfirmed_consent.set(None);
+                            app.toasts.update(|list| {
+                                list.retain(|t| t.topic != Some(CONSENT_NOTICE) || t.kind != "warn")
+                            });
+                        }
                         let _ = st.supported.try_set(true);
                         let _ = st.horizon_off.try_set(false);
                         st.apply_payload(parsed);
@@ -238,6 +273,8 @@ impl SuggestionsState {
             return;
         }
         let req_epoch = self.epoch.get_untracked();
+        // An older background refresh must not restore choices after a write.
+        self.get_seq.update(|seq| *seq = seq.wrapping_add(1));
         self.busy.set(true);
         let st = *self;
         spawn_local(async move {
@@ -251,23 +288,23 @@ impl SuggestionsState {
                     let parsed = parse_suggestions_response(&v);
                     match op {
                         PutOp::Consent(next_enabled) => {
-                            if let Some(p) = parsed {
-                                let _ = st.supported.try_set(true);
-                                st.apply_payload(p);
-                            } else {
-                                let _ = st.enabled.try_set(next_enabled);
-                                if !next_enabled {
-                                    let _ = st.results.try_set(Vec::new());
-                                }
-                            }
-                            if next_enabled {
-                                app.toast("ok", "Suggestions enabled");
+                            let Some(p) = parsed.filter(|p| confirms_consent(&v, p, next_enabled))
+                            else {
+                                st.consent_unconfirmed(app, next_enabled);
+                                return;
+                            };
+                            st.unconfirmed_consent.set(None);
+                            let _ = st.supported.try_set(true);
+                            st.apply_payload(p);
+                            let message = if next_enabled {
+                                "Suggestions enabled"
                             } else {
                                 if st.horizon_off.get_untracked() {
                                     st.clear_all();
                                 }
-                                app.toast("ok", "Suggestions disabled and local data cleared");
-                            }
+                                "Suggestions off. Watched and dismissed choices cleared. Your requests are unchanged."
+                            };
+                            app.toast_for(Some(CONSENT_NOTICE), "ok", message.into());
                         }
                         PutOp::Dismiss(kind, provider_id) => {
                             if let Some(p) = parsed {
@@ -291,7 +328,11 @@ impl SuggestionsState {
                     }
                 }
                 Err(e) => {
-                    if is_hide_status(e.status) {
+                    if let PutOp::Consent(next_enabled) = op {
+                        st.consent_unconfirmed(app, next_enabled);
+                    } else if matches!(op, PutOp::Watched) && matches!(e.status, 403 | 404) {
+                        app.toast("warn", "Only your own available requests can be marked as watched. Refresh to check this request.");
+                    } else if is_hide_status(e.status) {
                         st.hide_session();
                     } else {
                         app.toast("danger", e.to_string());
@@ -329,17 +370,25 @@ pub fn bind_suggestions_effects(app: AppState, sug: SuggestionsState) {
         let auth = app.auth.get();
         let _tick = app.refresh_tick.get();
         let mods_loaded = !app.modules.get().is_empty();
-        let req_active = if mods_loaded {
-            app.module_active("requests")
-        } else {
-            auth.requests_available != Some(false)
-        };
+        let req_active = auth.requests_available != Some(false)
+            && (!mods_loaded || app.module_active("requests"));
         let horizon_active =
             auth.suggestions_available && (!mods_loaded || app.module_active("horizon"));
 
-        let flags =
-            (auth.checked as u8) | ((auth.unlocked as u8) << 1) | ((auth.auth_required as u8) << 2);
-        let auth_key = crate::api::sbuf!(flags, "\0", auth.role, "\0", auth.username);
+        let flags = (auth.checked as u8)
+            | ((auth.unlocked as u8) << 1)
+            | ((auth.auth_required as u8) << 2)
+            | ((auth.session_user as u8) << 3)
+            | ((req_active as u8) << 4);
+        let auth_key = crate::api::sbuf!(
+            flags,
+            "\0",
+            auth.role,
+            "\0",
+            auth.username,
+            "\0",
+            auth.user_id
+        );
         if last_auth_key.get_untracked().as_deref() != Some(auth_key.as_str()) {
             last_auth_key.set(Some(auth_key));
             sug.reset_for_auth_change();
@@ -352,7 +401,7 @@ pub fn bind_suggestions_effects(app: AppState, sug: SuggestionsState) {
 
         if !horizon_active {
             // A user can still withdraw consent when recommendations are offline.
-            sug.get_seq.update(|id| *id += 1);
+            sug.get_seq.update(|id| *id = id.wrapping_add(1));
             sug.horizon_off.set(true);
             sug.supported.set(true);
             sug.results.set(Vec::new());
@@ -431,78 +480,102 @@ fn render_suggestion_row(
     )
 }
 
+fn consent_button(app: AppState, sug: SuggestionsState, enable: bool) -> AnyView {
+    d::dyn_v_boxed(Box::new(move || {
+        let busy = sug.busy.get();
+        let (class, label, aria) = if enable {
+            (
+                "btn sm primary",
+                "Enable Suggestions",
+                "Enable local suggestions",
+            )
+        } else {
+            (
+                "btn sm danger",
+                "Disable & Clear Data",
+                "Disable local suggestions and clear data",
+            )
+        };
+        d::btn_aria_boxed(
+            class,
+            if busy { "Updating…" } else { label }.into(),
+            aria.into(),
+            String::new(),
+            busy,
+            Box::new(move || sug.set_consent(app, enable)),
+        )
+    }))
+}
+
+fn suggestion_privacy(app: AppState, sug: SuggestionsState, offline: bool) -> AnyView {
+    let (label, explanation) = if offline {
+        (
+            "Personal suggestions & privacy",
+            "Suggestions are unavailable. If you used them, you can still turn them off and clear your saved choices. Your requests stay in place.",
+        )
+    } else {
+        (
+            "Turn off suggestions",
+            "Turning off suggestions clears the list of titles you marked as watched or dismissed for suggestions. Your requests stay in place.",
+        )
+    };
+    d::details_box(
+        "work-disclosure",
+        "",
+        d::text(label),
+        vec![d::el(
+            "stack g-8",
+            vec![
+                d::div_s("field-hint", explanation),
+                d::el("flex wrap", vec![consent_button(app, sug, false)]),
+            ],
+        )],
+    )
+}
+
 pub fn render_suggestions_panel(
     app: AppState,
     sug: SuggestionsState,
     on_open: Arc<dyn Fn(Value) + Send + Sync>,
 ) -> AnyView {
+    // Background refreshes should leave a review open until the state changes.
+    let offline = Memo::new(move |_| sug.horizon_off.get());
+    let enabled = Memo::new(move |_| sug.enabled.get());
     d::show_if_boxed(
         Box::new(move || {
             let auth = app.auth.get();
             can_use_suggestions_session(&auth) && sug.supported.get()
         }),
         Box::new(move || {
+            let _ = sug.epoch.get();
+            if offline.get() {
+                return suggestion_privacy(app, sug, true);
+            }
+            let on = enabled.get();
             let on_open_outer = Arc::clone(&on_open);
             d::section(
                 "card",
                 vec![
                     d::el(
-                        "card-head",
+                        "flex wrap",
                         vec![
-                            d::el(
-                                "",
-                                vec![
-                                    d::el(
-                                        "flex wrap",
-                                        vec![
-                                            d::div_t(
-                                                "card-title",
-                                                "Personal Suggestions".to_string(),
-                                            ),
-                                            d::dyn_v_boxed(Box::new(move || {
-                                                if sug.horizon_off.get() {
-                                                    d::span_t("badge", "Unavailable".into())
-                                                } else if sug.enabled.get() {
-                                                    d::span_t("badge ok", "Opt-in · Local".to_string())
-                                                } else {
-                                                    d::span_t("badge info", "Off".to_string())
-                                                }
-                                            })),
-                                        ],
-                                    ),
-                                    d::div_t(
-                                        "field-hint",
-                                        "Local-only genre suggestions from requests you mark watched. Turning off deletes all suggestion data immediately.".to_string(),
-                                    ),
-                                ],
-                            ),
-                            d::dyn_v_boxed(Box::new(move || {
-                                let is_on = sug.horizon_off.get() || sug.enabled.get();
-                                let busy = sug.busy.get();
-                                let cls = if is_on { "btn sm" } else { "btn sm primary" };
-                                let aria = if is_on {
-                                    "Disable local suggestions and clear data"
-                                } else {
-                                    "Enable local suggestions"
-                                };
-                                let lbl = if busy {
-                                    "Updating..."
-                                } else if is_on {
-                                    "Disable & Clear Data"
-                                } else {
-                                    "Enable Suggestions"
-                                };
-                                d::btn_aria_boxed(
-                                    cls,
-                                    lbl.to_string(),
-                                    aria.to_string(),
-                                    String::new(),
-                                    busy,
-                                    Box::new(move || sug.set_consent(app, !is_on)),
-                                )
-                            })),
+                            d::div_s("card-title", "Personal Suggestions"),
+                            if on {
+                                d::span_t("badge ok", "Opt-in · Local".into())
+                            } else {
+                                d::span_t("badge info", "Off".into())
+                            },
                         ],
                     ),
+                    d::div_s(
+                        "field-hint",
+                        "Monarr suggests similar genres based on requests you mark as watched. Your choices stay on this server.",
+                    ),
+                    if on {
+                        suggestion_privacy(app, sug, false)
+                    } else {
+                        d::el("flex wrap", vec![consent_button(app, sug, true)])
+                    },
                     d::dyn_v_boxed(Box::new(move || {
                         if !sug.enabled.get() || sug.horizon_off.get() {
                             return d::empty();
@@ -511,7 +584,7 @@ pub fn render_suggestions_panel(
                         if list.is_empty() {
                             return d::div_t(
                                 "field-hint",
-                                "No suggestions yet. Mark an available request as watched in the Requests tab to build local genre matches.".to_string(),
+                                "No suggestions yet. Mark an available request as watched to get suggestions.".to_string(),
                             );
                         }
                         let busy = sug.busy.get();

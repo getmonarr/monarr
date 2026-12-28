@@ -413,7 +413,7 @@ runWithBrowserSession(async ({ page, base, errors }) => {
 
   // Header actions need visible names on touch screens too.
   assert.deepEqual(await page.locator('.topbar-right .tool-word:visible').allInnerTexts(),
-    ['Find', 'Private', 'Controls']);
+    ['Find', 'Hide info', 'Controls']);
   await page.keyboard.press('?');
   const shortcutList = page.getByRole('dialog', { name: 'Keyboard shortcuts', exact: true });
   await shortcutList.waitFor();

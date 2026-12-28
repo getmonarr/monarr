@@ -437,11 +437,20 @@ pub struct AuthSession {
     pub kind: String,
     pub role: String,
     pub username: String,
+    pub user_id: String,
     pub portal_preview: bool,
     pub session_user: bool,
     pub requests_available: Option<bool>,
+    pub requests_browse_only: bool,
     pub suggestions_available: bool,
     pub logout_pending: bool,
+}
+
+/// Session data supplies access on a direct visit to My Requests.
+/// Discover can also recheck it from the latest quota response.
+pub fn requests_browse_only(quota: &Value) -> bool {
+    quota.get("can_request").and_then(Value::as_bool) == Some(false)
+        && quota.get("can_request_4k").and_then(Value::as_bool) != Some(true)
 }
 
 impl AuthSession {
@@ -452,7 +461,12 @@ impl AuthSession {
             .and_then(Value::as_bool)
             .unwrap_or(true);
         let kind: String = s_field(me, &["kind"]).into();
-        let session_user = kind == "session" && !s_field(me, &["user_id"]).is_empty();
+        let user_id = if kind == "session" {
+            s_field(me, &["user_id"])
+        } else {
+            ""
+        };
+        let session_user = !user_id.is_empty();
         Self {
             checked: true,
             unlocked: !required || b_field(me, &["authenticated"]),
@@ -461,8 +475,10 @@ impl AuthSession {
             kind,
             role: s_field(me, &["role"]).into(),
             username: s_field(me, &["username"]).into(),
+            user_id: user_id.into(),
             session_user,
             requests_available: me.get("requests_available").and_then(Value::as_bool),
+            requests_browse_only: me.get("quota").is_some_and(requests_browse_only),
             suggestions_available: session_user
                 && me
                     .get("quota")
@@ -486,9 +502,11 @@ impl Default for AuthSession {
             kind: String::new(),
             role: "admin".to_string(),
             username: "admin".to_string(),
+            user_id: String::new(),
             portal_preview: false,
             session_user: false,
             requests_available: None,
+            requests_browse_only: false,
             suggestions_available: false,
             logout_pending: false,
         }
@@ -539,6 +557,7 @@ impl FetchSeq {
 #[derive(Clone, Debug)]
 pub struct ToastItem {
     pub id: u64,
+    pub(crate) topic: Option<&'static str>,
     pub kind: String, // ok | warn | danger | info
     pub message: String,
 }
@@ -991,6 +1010,12 @@ impl AppState {
     }
 
     pub fn toast(&self, kind: &str, msg: impl Into<String>) {
+        self.toast_for(None, kind, msg.into());
+    }
+
+    /// A later result for one action supersedes its earlier notice, even when
+    /// Private mode hides the text. Other notices still deduplicate by message.
+    pub(crate) fn toast_for(&self, topic: Option<&'static str>, kind: &str, message: String) {
         // An old callback can complete after a different account has signed in.
         if self.session_generation.try_get_untracked() != Some(self.view_generation)
             || !self.auth.with_untracked(|auth| auth.unlocked)
@@ -999,7 +1024,6 @@ impl AppState {
         }
         let id = self.next_toast_id.get_untracked();
         self.next_toast_id.set(id + 1);
-        let message = msg.into();
         let message = if self.incognito.get_untracked() {
             match message.as_str() {
                 "Copying is off in Private mode." => message,
@@ -1016,11 +1040,15 @@ impl AppState {
         };
         let item = ToastItem {
             id,
+            topic,
             kind: kind.to_string(),
             message,
         };
         self.toasts.update(|list| {
-            list.retain(|old| old.kind != item.kind || old.message != item.message);
+            list.retain(|old| {
+                old.topic != topic
+                    || (topic.is_none() && (old.kind != item.kind || old.message != item.message))
+            });
             list.push(item);
             if list.len() > 5 {
                 list.remove(0);
@@ -1330,5 +1358,7 @@ mod route_tests {
             "user_id": "u1",
         }));
         assert!(sess.can_lock_session(false));
+        assert_eq!(sess.user_id, "u1");
+        assert!(open.user_id.is_empty());
     }
 }

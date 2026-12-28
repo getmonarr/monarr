@@ -249,6 +249,9 @@ async function installSuggestionsIsolation(page, base, assets, errors, debugStat
       errors.push(`unexpected_write:${sanitizeHttpMethod(method)}@${classifySuggestionsPath(decision.pathname)}`);
       return route.abort();
     }
+    if (method === 'PUT' && decision.pathname === '/api/v1/requests/suggestions') {
+      debugState.suggestionWrites++;
+    }
     const reqHeaders = typeof req.headers === 'function' ? req.headers() : {};
     const mutCheck = evaluateMutationRequestHeaders(method, req.url(), base, reqHeaders);
     if (mutCheck.errors.length > 0) {
@@ -349,6 +352,7 @@ async function runSuggestionsVerification() {
     externalRoutes: Object.create(null),
     currentPhase: 'launch_browser',
     uiStatus: 'none',
+    suggestionWrites: 0,
   };
   let stage = 'launch_browser';
   const setStage = nextStage => {
@@ -398,12 +402,24 @@ async function runSuggestionsVerification() {
     assert.equal((await optInPut).status(), 200, 'opt-in PUT failed');
     setStage('alice_opt_in_render');
     await sugCard.getByText('Opt-in · Local', { exact: true }).waitFor({ state: 'visible' });
-    const optInDisableBtn = sugCard.getByRole('button', {
+    const turnOff = sugCard.locator('details > summary').filter({ hasText: /^Turn off suggestions$/ });
+    const disableBtn = sugCard.getByRole('button', {
       name: 'Disable local suggestions and clear data',
       exact: true,
     });
-    await optInDisableBtn.waitFor({ state: 'visible' });
-    assert.equal((await optInDisableBtn.textContent()).trim(), 'Disable & Clear Data');
+    const reviewOptOut = async () => {
+      await turnOff.waitFor({ state: 'visible' });
+      assert.equal(await turnOff.evaluate(el => el.parentElement.open), false);
+      assert.ok(await disableBtn.isHidden(), 'Clearing data must require opening the review');
+      const before = debugState.suggestionWrites;
+      await turnOff.click();
+      await disableBtn.waitFor({ state: 'visible' });
+      assert.equal((await disableBtn.textContent()).trim(), 'Disable & Clear Data');
+      assert.equal(debugState.suggestionWrites, before, 'Opening the review must not change consent');
+    };
+    await reviewOptOut();
+    await turnOff.click();
+    await disableBtn.waitFor({ state: 'hidden' });
 
     setStage('alice_watched_render');
     const requestsTabBtn = page
@@ -472,14 +488,12 @@ async function runSuggestionsVerification() {
     await tvCandRow.waitFor({ state: 'visible' });
 
     setStage('alice_opt_out_render');
-    const disableBtn = sugCard.getByRole('button', {
-      name: 'Disable local suggestions and clear data',
-      exact: true,
-    });
+    await reviewOptOut();
     const optOutPut = waitForApiResponse(page, base, '/api/v1/requests/suggestions', 'PUT');
     await disableBtn.click();
     setStage('alice_opt_out_request');
     assert.equal((await optOutPut).status(), 200, 'opt-out PUT failed');
+    assert.equal(debugState.suggestionWrites, 4, 'Only opt-in, watched, dismiss and opt-out may write');
     setStage('alice_opt_out_render');
     await sugCard.getByText('Off', { exact: true }).waitFor({ state: 'visible' });
     await sugCard
@@ -491,7 +505,7 @@ async function runSuggestionsVerification() {
       return button.contains(document.elementFromPoint(left + width / 2, top + height / 2));
     }), 'Concurrent notifications must leave the consent button reachable');
     const clearedNotice = page.locator('.toast-stack .toast', {
-      hasText: 'Suggestions disabled and local data cleared',
+      hasText: 'Suggestions off. Watched and dismissed choices cleared. Your requests are unchanged.',
     });
     // A toast can have a layout box while clipped by its scrollable container.
     assert.ok(await clearedNotice.evaluate(toast => {

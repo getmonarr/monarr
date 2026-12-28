@@ -1458,7 +1458,8 @@ body:has(.qbit-tabs) { overflow:hidden; }
     & .btn { white-space:normal; height:auto; }
     &.tracking-table td:nth-child(5) { flex-basis:100%; color:var(--ink-2); }
     &.formal-table td:nth-child(3)::before { content:"By "; color:var(--ink-2); }
-    &.formal-table td:nth-child(5)::before { content:"Media · "; color:var(--ink-2); }
+    &.formal-table .request-progress { max-width:9rem; }
+    &.formal-table .request-progress .badge { white-space:normal; height:auto; }
     &.activity-table td:first-child .btn { padding-inline:0; }
     &.prefs-table input:not([type="checkbox"]), &.prefs-table select { width:100%; }
   }

@@ -595,13 +595,38 @@ fn connection(app: AppState) -> AnyView {
 }
 
 #[inline(never)]
+fn privacy_toggle(app: AppState, admin: bool) -> AnyView {
+    view! {
+        <button
+            type="button"
+            class=if admin { "privacy-pill" } else { "btn sm" }
+            aria-pressed=move || app.incognito.get().to_string()
+            aria-keyshortcuts=admin.then_some("Shift+I")
+            title=move || {
+                let tip = if app.incognito.get() {
+                    "Private mode is on. Show names and media titles again and restore copying in Monarr."
+                } else {
+                    "Private mode is off. Hide names and media titles on screen and turn off copying in Monarr."
+                };
+                if admin { format!("{tip} (Shift+I)") } else { tip.to_string() }
+            }
+            on:click=move |_| app.toggle_incognito()
+        >
+            {move || admin.then(|| dom::icon(if app.incognito.get() { IconKind::EyeOff } else { IconKind::Eye }, 18))}
+            <span class="tool-word">{move || if app.incognito.get() { "Show info" } else { "Hide info" }}</span>
+        </button>
+    }
+    .into_any()
+}
+
+#[inline(never)]
 fn private_notice(app: AppState) -> AnyView {
     dom::show_if(
         move || app.incognito.get(),
         move || {
             dom::el_role(
         "banner info private-notice","status",String::new(),false,vec![
-            dom::text("Private mode hides sensitive details and turns off copying. Turn it off before editing."),
+            dom::text("Private mode is on. Names and media titles are hidden. Turn it off to copy or edit."),
             dom::btn("btn sm","Turn off Private mode",move||app.set_incognito(false)),
         ]
     )
@@ -677,17 +702,7 @@ pub fn admin_shell(children: AnyView) -> AnyView {
                         <span class="tool-word">"Find"</span>
                         <kbd>{if js_sys::Reflect::get(&crate::api::window().navigator(), &"platform".into()).ok().and_then(|p|p.as_string()).is_some_and(|p|p.starts_with("Mac")) {"⌘K"} else {"Ctrl K"}}</kbd>
                     </button>
-                    <button
-                        class="privacy-pill"
-                        type="button"
-                        aria-label="Private"
-                        aria-pressed=move || app.incognito.get().to_string()
-                        title="Hide sensitive details and turn off copying. Shift+I toggles Private mode."
-                        on:click=move |_| app.toggle_incognito()
-                    >
-                        {move || dom::icon(if app.incognito.get() { IconKind::EyeOff } else { IconKind::Eye }, 18)}
-                        <span class="tool-word">"Private"</span>
-                    </button>
+                    {privacy_toggle(app, true)}
                     <button class="status-toggle" type="button" aria-expanded="false" aria-controls="runtime-tools"
                         aria-label="Controls" title="Speed limits, services, tools, display and help">
                         {dom::icon(IconKind::Sliders, 18)}
@@ -903,7 +918,7 @@ pub fn portal_shell(children: AnyView) -> AnyView {
                     {portal_seg_tab(app, RequestsTab::Requests, requests_label)}
                     {portal_seg_tab(app, RequestsTab::Issues, "Issues")}
                 </div> })}
-                <div class="flex">
+                <div class="flex wrap">
                     {dom::btn_kids(
                         "btn sm ghost",
                         "Toggle theme".to_string(),
@@ -911,8 +926,8 @@ pub fn portal_shell(children: AnyView) -> AnyView {
                         Box::new(move || app.toggle_theme()),
                         vec![dom::icon(IconKind::Theme, 15), dom::text("Theme")],
                     )}
-                    <button type="button" class="btn sm" aria-pressed=move||app.incognito.get().to_string() on:click=move |_|app.toggle_incognito()>"Private"</button>
-                {dom::btn("btn sm", "Sign Out", move || lock_or_logout(app))}
+                    {privacy_toggle(app, false)}
+                    {dom::btn("btn sm", "Sign Out", move || lock_or_logout(app))}
                 </div>
             </header>
 

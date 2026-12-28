@@ -104,6 +104,11 @@ fn App() -> impl IntoView {
             app.route.get().title()
         } else {
             match app.route.get() {
+                Route::Requests(RequestsTab::Requests)
+                    if auth.role.eq_ignore_ascii_case("manager") =>
+                {
+                    "All requests"
+                }
                 Route::Requests(RequestsTab::Requests) => "My requests",
                 Route::Requests(RequestsTab::Issues) => "Issues",
                 _ => "Discover",
