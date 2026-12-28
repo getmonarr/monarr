@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 
 mod interrupted;
 mod subtitles;
+pub(super) use interrupted::pending as pending_review;
 use subtitles::Subtitles;
 
 const DELETED: &str = "library.storage.reviewed.v1.";

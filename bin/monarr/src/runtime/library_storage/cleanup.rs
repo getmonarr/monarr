@@ -870,6 +870,9 @@ impl MonarrRuntime {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner) = report.clone();
         }
+        if let Some(fields) = report.as_object_mut() {
+            fields.remove("checks");
+        }
         report["job"] = job.snapshot();
         Ok(report)
     }
@@ -917,15 +920,35 @@ impl MonarrRuntime {
         let mut rows = self
             .cleanup_rows(policy, &videos, &seeds, hold, None)
             .await?;
-        let interrupted = if self.library_cleanup.update(|p| p.active()) {
+        let mut interrupted = if self.library_cleanup.update(|p| p.active()) {
             Vec::new()
         } else {
             self.guardian.interrupted_cleanup_files().await?
         };
-        // An unconfirmed outcome belongs in its own section, never in "Kept".
+        // Bind advice to the exact attempt. Reusing a file ID after another
+        // review must never bring back an earlier playback or storage warning.
+        let mut last_check = self
+            .library_cleanup
+            .last_check
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let checks = last_check.as_object_mut().and_then(|v| v.remove("checks"));
+        for row in &mut interrupted {
+            let operation = row.as_object_mut().and_then(|r| r.remove("operation"));
+            if let Some(reason) = operation
+                .as_ref()
+                .and_then(Value::as_str)
+                .and_then(|id| checks.as_ref()?.get(id))
+            {
+                row["check"] = reason.clone();
+            }
+        }
+        // Neither side of an unconfirmed pair belongs in the ordinary list.
         let pending: HashSet<_> = interrupted
             .iter()
-            .filter_map(|r| r["id"].as_str())
+            .flat_map(|r| [r["id"].as_str(), r["keep_id"].as_str()])
+            .flatten()
             .collect();
         rows.retain(|r| {
             !pending.contains(r.file.id.as_str()) && !pending.contains(r.keep.id.as_str())
@@ -943,7 +966,7 @@ impl MonarrRuntime {
         Ok(
             json!({"target_resolution":policy.target_resolution,"hold":hold,"available_bytes":free,
                 "interrupted":interrupted,
-                "last_check":self.library_cleanup.last_check.lock().unwrap_or_else(PoisonError::into_inner).clone(),
+                "last_check":last_check,
                 "fleet_blocker":fleet_blocker,
                 "files":rows.iter().map(Row::describe).collect::<Vec<_>>(),
                 "torrents":torrents,"job":self.cleanup_snapshot()}),

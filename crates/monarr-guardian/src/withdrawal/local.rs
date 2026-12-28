@@ -220,6 +220,13 @@ fn lookup_bound(
     new: &str,
     original: Original,
 ) -> Result<Option<LocalPair>> {
+    // A later upgrade can turn the only surviving copy into the next
+    // cleanup target. Archive and recycling must honor both sides of a hold.
+    // Reviewed operations check at preview and intent creation, then need
+    // this lookup to validate and reconcile their own pending receipt.
+    if original != Original::Reviewed && reviewed::pending_review(c, old, new)? {
+        return Ok(None);
+    }
     let owner = monarr_core::movie_owner::current()?;
     if original == Original::Reviewed && !unmatched_videos(c, old, new)?.is_empty() {
         return Ok(None);

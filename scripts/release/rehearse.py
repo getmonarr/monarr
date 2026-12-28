@@ -224,7 +224,7 @@ def rehearse(root, previous, candidate, plan, manifest):
         raise RuntimeError("Candidate served different asset bytes from its manifest")
 
     # Change the disposable key after candidate shutdown so restoring just
-    # monarr.db would fail authentication. Never start the old build on schema 78.
+    # monarr.db would fail authentication. Never start the old build on the migrated schema.
     subprocess.run([candidate, "-c", str(config), "secrets", "rotate-key"],
                    env=env, cwd=root, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                    check=True, timeout=30)

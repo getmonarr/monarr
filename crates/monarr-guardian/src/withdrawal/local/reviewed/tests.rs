@@ -1732,7 +1732,16 @@ async fn interrupted_delete_repairs_only_proven_absences_after_two_reopens() -> 
     let root = lib.base.join("library");
     let detached = lib.base.join("offline");
     fs::rename(&root, &detached)?;
-    assert_eq!(g.reconcile_reviewed_cleanup().await?["uncertain"], 1);
+    let offline = g.reconcile_reviewed_cleanup().await?;
+    assert_eq!(offline["uncertain"], 1);
+    assert!(offline["checks"]
+        .as_object()
+        .unwrap()
+        .values()
+        .any(|stage| stage == "paths"));
+    assert!(!offline
+        .to_string()
+        .contains(&lib.base.to_string_lossy().to_string()));
     std::os::unix::fs::symlink(&detached, &root)?;
     assert_eq!(g.reconcile_reviewed_cleanup().await?["uncertain"], 1);
     fs::remove_file(&root)?;
@@ -1783,6 +1792,54 @@ async fn interrupted_delete_repairs_only_proven_absences_after_two_reopens() -> 
 }
 
 #[tokio::test]
+async fn interrupted_delete_protects_the_survivor_from_a_later_cleanup() -> Result<()> {
+    let f = Fixture::new().await?;
+    let archive = || archive_pair(&f.db, "sonarr:ef:4", "new4", false);
+    let earlier = format!("{DELETED}previous-four");
+    assert!(f.review(4).await?.is_ok());
+    assert!(archive().await?.is_some());
+    for protected in ["sonarr:ef:4", "new4"] {
+        // Simulate a previous cleanup that kept one of the files under review.
+        f.db.set_kv(
+            &earlier,
+            &json!({
+                "state":"pending","old":"previous-four","replacement":protected
+            }),
+        )
+        .await?;
+        assert!(f.review(4).await?.unwrap_err().contains("interrupted"));
+        assert!(archive().await?.is_none());
+        assert!(interrupted::begin(
+            &f.db,
+            json!({
+                "state":"pending", "old":"sonarr:ef:4","replacement":"new4"
+            })
+        )
+        .await
+        .is_err());
+        assert!(f.review(1).await?.is_ok(), "other episodes stay available");
+        assert!(f
+            .db
+            .get_kv(&format!("{DELETED}sonarr:ef:4"))
+            .await?
+            .is_none());
+        f.db.set_kv(
+            &earlier,
+            &json!({
+                "state":"retained","old":"previous-four","replacement":protected
+            }),
+        )
+        .await?;
+        assert!(archive().await?.is_some());
+        assert!(f.review(4).await?.is_ok());
+    }
+    assert!(f.client.deletes.lock().unwrap().is_empty());
+    assert_eq!(fs::read(f.lib.old(4))?, b"original 4");
+    f.server.abort();
+    Ok(())
+}
+
+#[tokio::test]
 async fn interrupted_delete_before_unlink_keeps_file_and_requires_new_review() -> Result<()> {
     let f = Fixture::new().await?;
     let review = f.review(4).await?.unwrap();
@@ -1798,7 +1855,14 @@ async fn interrupted_delete_before_unlink_keeps_file_and_requires_new_review() -
     assert!(f.delete(4, &review.fingerprint).await.is_err());
     assert!(f.review(4).await?.unwrap_err().contains("interrupted"));
     f.playing.store(true, Ordering::SeqCst);
-    assert_eq!(f.g.reconcile_reviewed_cleanup().await?["uncertain"], 1);
+    let held = f.g.reconcile_reviewed_cleanup().await?;
+    assert_eq!(held["uncertain"], 1);
+    let files = f.g.interrupted_cleanup_files().await?;
+    assert_eq!(files[0]["keep_id"], "new4");
+    assert_eq!(
+        held["checks"][files[0]["operation"].as_str().unwrap()],
+        "playback"
+    );
     f.playing.store(false, Ordering::SeqCst);
     assert_eq!(f.g.reconcile_reviewed_cleanup().await?["retained"], 1);
     assert_eq!(f.g.reconcile_reviewed_cleanup().await?["retained"], 0);
@@ -1840,7 +1904,10 @@ async fn interrupted_delete_between_hardlinks_does_not_replay_detach_or_unlink()
     assert!(f.delete(1, &one.fingerprint).await.is_err());
     // Recreate the state after the first unlink of the reviewed pair.
     fs::remove_file(f.lib.download(1))?;
-    assert_eq!(f.g.reconcile_reviewed_cleanup().await?["retained"], 1);
+    let recovered = f.g.reconcile_reviewed_cleanup().await?;
+    assert_eq!(recovered["retained"], 1);
+    assert_eq!(recovered["detached_transfers"], 1);
+    assert_eq!(recovered["remaining_download_files"], 0);
     assert_eq!(f.g.reconcile_reviewed_cleanup().await?["retained"], 0);
     assert!(f
         .db

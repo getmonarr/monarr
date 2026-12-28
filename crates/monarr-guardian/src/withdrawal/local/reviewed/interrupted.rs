@@ -34,6 +34,22 @@ struct Observation {
     subtitles: Vec<bool>,
 }
 
+/// Only report the check that stopped. Raw I/O and database errors may
+/// contain private paths or credentials, and clients need a stable next step.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Check {
+    Receipt,
+    Catalog,
+    Download,
+    Permission,
+    Playback,
+    Paths,
+    Replacement,
+    Original,
+    Commit,
+}
+
 impl Evidence {
     pub(super) fn capture(
         pair: &LocalPair,
@@ -121,14 +137,31 @@ impl Evidence {
     }
 }
 
-pub(super) fn pending(c: &Connection, old: &str, new: &str) -> Result<bool> {
-    c.prepare_cached(
-        "SELECT EXISTS(SELECT 1 FROM kv_settings WHERE key IN (?1,?2)
-            AND json_extract(value_json,'$.state')='pending')",
-    )
+// Match migration 79. Pin this lookup to the small set of unresolved
+// operations. A full history scan per candidate would make bulk review quadratic.
+macro_rules! unresolved {
+    () => {
+        " FROM kv_settings INDEXED BY idx_pending_reviewed_cleanup
+          WHERE key GLOB 'library.storage.reviewed.v1.*'
+            AND CASE WHEN json_valid(value_json) THEN json_extract(value_json,'$.state')
+                     ELSE 'pending' END = 'pending' "
+    };
+}
+
+pub(in crate::withdrawal::local) fn pending(c: &Connection, old: &str, new: &str) -> Result<bool> {
+    c.prepare_cached(concat!(
+        "SELECT EXISTS(SELECT 1",
+        unresolved!(),
+        "AND (key IN (?1,?2) OR json_extract(value_json,'$.replacement') IN (?3,?4)))"
+    ))
     .and_then(|mut q| {
         q.query_row(
-            params![format!("{DELETED}{old}"), format!("{DELETED}{new}")],
+            params![
+                format!("{DELETED}{old}"),
+                format!("{DELETED}{new}"),
+                old,
+                new
+            ],
             |r| r.get(0),
         )
     })
@@ -182,12 +215,11 @@ impl GuardianEngine {
         self.db
             .with_conn_background(|c| {
                 let mut q = c
-                    .prepare_cached(
-                        "SELECT key,value_json FROM kv_settings
-                 WHERE key GLOB 'library.storage.reviewed.v1.*'
-                   AND json_extract(value_json,'$.state')='pending'
-                 ORDER BY updated_at,key",
-                    )
+                    .prepare_cached(concat!(
+                        "SELECT key,value_json",
+                        unresolved!(),
+                        "ORDER BY updated_at,key"
+                    ))
                     .map_err(db_error)?;
                 let rows = q
                     .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
@@ -206,7 +238,10 @@ impl GuardianEngine {
     pub async fn interrupted_cleanup_files(&self) -> Result<Vec<Value>> {
         let mut files = Vec::new();
         for (_, receipt) in self.interrupted_reviews().await? {
-            let mut entry = json!({"id":receipt["old"],"at":receipt["at"], "legacy":receipt["evidence"].is_null()});
+            let mut entry = json!({
+                "id":receipt["old"], "keep_id":receipt["replacement"], "at":receipt["at"],
+                "operation":receipt["operation"], "legacy":receipt["evidence"].is_null()
+            });
             let paths = [
                 &receipt["original"],
                 &receipt["evidence"]["kept_path"],
@@ -237,23 +272,47 @@ impl GuardianEngine {
         let mut retained = 0;
         let mut uncertain = 0;
         let mut leftovers = 0;
+        let mut checks = std::collections::BTreeMap::new();
+        let mut detached = std::collections::HashSet::new();
+        let mut download_files = 0;
         for (key, receipt) in self.interrupted_reviews().await? {
-            match self.reconcile_one_review(key, receipt).await {
-                Ok(obs) if obs.original => retained += 1,
+            let operation = receipt["operation"].as_str().map(str::to_owned);
+            let hash = receipt["hash"].as_str().map(str::to_owned);
+            let mut stage = Check::Receipt;
+            match self.reconcile_one_review(key, receipt, &mut stage).await {
                 Ok(obs) => {
-                    repaired += 1;
-                    leftovers += obs.subtitles.iter().filter(|present| **present).count();
+                    if let Some(hash) = hash {
+                        detached.insert(hash);
+                        download_files += usize::from(obs.download);
+                    }
+                    if obs.original {
+                        retained += 1;
+                    } else {
+                        repaired += 1;
+                        leftovers += obs.subtitles.iter().filter(|present| **present).count();
+                    }
                 }
-                Err(_) => uncertain += 1,
+                Err(_) => {
+                    uncertain += 1;
+                    if let Some(operation) = operation {
+                        checks.insert(operation, stage);
+                    }
+                }
             }
         }
-        Ok(
-            json!({"repaired":repaired,"retained":retained,"uncertain":uncertain,
-            "remaining_subtitles":leftovers}),
-        )
+        Ok(json!({
+            "repaired":repaired, "retained":retained, "uncertain":uncertain,
+            "remaining_subtitles":leftovers, "detached_transfers":detached.len(),
+            "remaining_download_files":download_files, "checks":checks
+        }))
     }
 
-    async fn reconcile_one_review(&self, key: String, receipt: Value) -> Result<Observation> {
+    async fn reconcile_one_review(
+        &self,
+        key: String,
+        receipt: Value,
+        stage: &mut Check,
+    ) -> Result<Observation> {
         let old = receipt["old"].as_str().ok_or_else(held)?.to_owned();
         let new = receipt["replacement"].as_str().ok_or_else(held)?.to_owned();
         if key != format!("{DELETED}{old}")
@@ -266,6 +325,7 @@ impl GuardianEngine {
             serde_json::from_value(receipt["evidence"].clone()).map_err(|_| held())?;
         let identity: FileIdentity =
             serde_json::from_value(receipt["identity"].clone()).map_err(|_| held())?;
+        *stage = Check::Catalog;
         let (a, b) = (old.clone(), new.clone());
         let (p, subs, released) = self
             .db
@@ -281,6 +341,7 @@ impl GuardianEngine {
                 Ok((p, subtitles::load(c, &a, &b)?, release))
             })
             .await?;
+        *stage = Check::Download;
         let link: Option<Released> = if evidence.download_parent.is_some() {
             let r: Released =
                 serde_json::from_value(released.clone().ok_or_else(held)?).map_err(|_| held())?;
@@ -299,12 +360,20 @@ impl GuardianEngine {
         } else {
             return Err(held());
         };
+        *stage = Check::Catalog;
         if json!(p.original) != receipt["original"] || json!(subs.own) != receipt["subtitles"] {
             return Err(held());
         }
+        *stage = Check::Permission;
         let gate = self.scheduled_write_gate().ok_or_else(held)?;
         let policy = StoragePolicy::load(&self.db).await?;
+        *stage = Check::Playback;
+        if self.playback_hold().is_none_or(|check| check()) {
+            return Err(held());
+        }
+        *stage = Check::Permission;
         self.check_recycle_authority(&gate, p.kind, &policy).await?;
+        *stage = Check::Paths;
         let paths = [p.original.as_path(), &p.kept]
             .into_iter()
             .chain(link.iter().map(|r| r.download.as_path()))
@@ -314,6 +383,7 @@ impl GuardianEngine {
             .ensure_public_paths(&paths)
             .await?;
         let observed = evidence.observe(&p, &identity, link.as_ref(), &subs)?;
+        *stage = Check::Replacement;
         let keeper = self.db.get_media_file(&new).await?.ok_or_else(held)?;
         if keeper.path != p.kept {
             return Err(held());
@@ -323,6 +393,7 @@ impl GuardianEngine {
             .verify_kept_file_revision(&keeper, &p.kept_sha256)
             .await?;
         let saved = if observed.original {
+            *stage = Check::Original;
             let source = self.db.get_media_file(&old).await?.ok_or_else(held)?;
             if source.path != p.original {
                 return Err(held());
@@ -338,12 +409,19 @@ impl GuardianEngine {
 
         // Keep the hash reads outside the lock. Locks, latest permissions,
         // receipt equality and the final descriptor checks fence the commit.
+        *stage = Check::Permission;
         let _audit = self.audit_lock.lock().await;
         let _permit =
             ScheduledWritePermit::acquire(Some(gate.as_ref()), "library_storage", Some(p.kind))
                 .await?;
         let _policy = self.lock_storage_policy().await;
+        *stage = Check::Playback;
+        if self.playback_hold().is_none_or(|check| check()) {
+            return Err(held());
+        }
+        *stage = Check::Permission;
         self.check_recycle_authority(&gate, p.kind, &policy).await?;
+        *stage = Check::Commit;
         self.db
             .with_conn(move |c| {
                 let tx = c
