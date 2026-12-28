@@ -274,8 +274,9 @@ fn rank(item: &Value, q: &Value, sort: &str) -> i64 {
     match sort {
         "" | "title_desc" => 0,
         // The catalog includes future episodes. Rank only known file counts.
-        "missing" => series_views::episode_counts(item)
-            .map_or(i64::MAX, |(have, total)| have - total),
+        "missing" => {
+            series_views::episode_counts(item).map_or(i64::MAX, |(have, total)| have - total)
+        }
         "completion_asc" => match frames::here(item) {
             frames::Here::Nothing => 0,
             frames::Here::All => 10_000,
@@ -423,17 +424,24 @@ mod tests {
     use super::*;
     #[test]
     fn coverage_sort_matches_the_series_counts_and_availability_labels() {
-        let show = |have: i64| json!({
-            "status":"available",
-            "metadata_json":{"episode_count":1000,"episode_file_count":have,"percent_of_episodes":0}
-        });
+        let show = |have: i64| {
+            json!({
+                "status":"available",
+                "metadata_json":{"episode_count":1000,"episode_file_count":have,"percent_of_episodes":0}
+            })
+        };
         let by_coverage = |it: &Value| rank(it, &Value::Null, "completion_asc");
         assert_eq!(by_coverage(&show(0)), 0);
         assert!(by_coverage(&show(1)) < by_coverage(&show(2)));
         assert!(by_coverage(&show(999)) < by_coverage(&show(1000)));
-        assert_eq!(by_coverage(&show(1000)), by_coverage(&json!({"status":"available"})));
+        assert_eq!(
+            by_coverage(&show(1000)),
+            by_coverage(&json!({"status":"available"}))
+        );
         assert_eq!(rank(&show(1), &Value::Null, "missing"), -999);
-        assert!(rank(&show(1000), &Value::Null, "missing") < rank(&show(1001), &Value::Null, "missing"));
+        assert!(
+            rank(&show(1000), &Value::Null, "missing") < rank(&show(1001), &Value::Null, "missing")
+        );
     }
 
     #[test]

@@ -8,6 +8,8 @@ struct Search {
     item: StoredValue<String>,
     node: StoredValue<Option<String>>,
     query: RwSignal<String>,
+    submitted: RwSignal<Option<String>>,
+    changed: Memo<bool>,
     source: RwSignal<String>,
     loading: RwSignal<bool>,
     report: RwSignal<Arc<Value>>,
@@ -38,6 +40,9 @@ impl Search {
         let uses_youtube = matches!(source.as_str(), "youtube" | "both");
         payload["source"] = json!(source);
         let token = self.requests.next();
+        // A standalone lookup uses the special's title, independent of the optional terms.
+        self.submitted
+            .set((!standalone).then(|| query.trim().to_owned()));
         self.loading.set(true);
         self.report.set(Arc::new(Value::Null));
         spawn_req_res(
@@ -57,7 +62,10 @@ impl Search {
                     {
                         self.app.detail_target.notify();
                     }
-                    let mut data = response.unwrap_or_else(|e| json!({"failure":e.to_string()}));
+                    let mut data = response.unwrap_or_else(|e| {
+                        let retryable = matches!(e.status, 0 | 408 | 500..=599);
+                        json!({"failure":e.to_string(), "retryable":retryable, "standalone":standalone})
+                    });
                     if let Some(obj) = data.as_object_mut() {
                         obj.insert("checked_local".into(), json!(super::search_time()));
                     }
@@ -70,10 +78,21 @@ impl Search {
 
     fn change_source(self, source: String) {
         self.requests.invalidate();
+        self.submitted.set(None);
         self.source.set(source);
         self.loading.set(false);
         self.report.set(Arc::new(Value::Null));
     }
+}
+
+fn terms_changed(submitted: RwSignal<Option<String>>, query: RwSignal<String>) -> Memo<bool> {
+    Memo::new(move |_| {
+        submitted.with(|terms| {
+            terms
+                .as_deref()
+                .is_some_and(|old| query.with(|now| now.trim() != old))
+        })
+    })
 }
 
 pub(super) fn modal(app: AppState) -> AnyView {
@@ -83,17 +102,21 @@ pub(super) fn modal(app: AppState) -> AnyView {
             return dom::empty();
         };
         let prefer_youtube = target.prefer_youtube;
+        let submitted = RwSignal::new(None);
+        let query = dom::sig_str(
+            if target.node_id.is_none() && target.title != target.query {
+                &target.query
+            } else {
+                ""
+            },
+        );
         let search = Search {
             app,
             item: StoredValue::new(target.item_id),
             node: StoredValue::new(target.node_id.clone()),
-            query: dom::sig_str(
-                if target.node_id.is_none() && target.title != target.query {
-                    &target.query
-                } else {
-                    ""
-                },
-            ),
+            query,
+            submitted,
+            changed: terms_changed(submitted, query),
             source: dom::sig_str(if prefer_youtube {
                 "youtube"
             } else {
@@ -154,7 +177,7 @@ pub(super) fn modal(app: AppState) -> AnyView {
                 move || k::btn_dis(
                     "btn sm", "Check standalone listings",
                     Box::new(move || search.loading.get()),
-                    "Search movie indexers once for this special. Review matches before taking any action.",
+                    "Search movie indexers by the special’s title, ignoring extra terms. Review only.",
                     Box::new(move || search.run(true)),
                 )
             ));
@@ -178,11 +201,28 @@ pub(super) fn modal(app: AppState) -> AnyView {
         modal_shell(
             "backdrop search-backdrop",
             "modal-card isearch",
-            "",
+            "Interactive Search",
             Box::new(move || app.isearch_target.set(None)),
             vec![heading, close],
             vec![
                 k::div("isearch-form", controls),
+                dom::show_if(
+                    move || !search.loading.get() && search.changed.get(),
+                    move || {
+                        div_role(
+                            "isearch-note flex wrap",
+                            "status",
+                            vec![
+                                dom::text("Terms changed. Search again to update results."),
+                                dom::btn("btn sm", "Restore terms", move || {
+                                    if let Some(terms) = search.submitted.get_untracked() {
+                                        search.query.set(terms);
+                                    }
+                                }),
+                            ],
+                        )
+                    },
+                ),
                 div_role(
                     "sr-only",
                     "status",
@@ -190,7 +230,7 @@ pub(super) fn modal(app: AppState) -> AnyView {
                         "",
                         Box::new(move || {
                             let rep = search.report.get();
-                            if rep.is_null() || rep["failure"].is_string() {
+                            if rep.is_null() || rep["failure"].is_string() || search.changed.get() {
                                 return String::new();
                             }
                             if rep["source"].as_str() == Some("special_title") {
@@ -222,14 +262,35 @@ pub(super) fn modal(app: AppState) -> AnyView {
                     let rep = search.report.get();
                     if rep.is_null() {
                         let hint = match search.source.get().as_str() {
-                            "youtube" => "Search official YouTube channels. For TV shows, Monarr looks up the channel automatically unless you’ve linked one.",
-                            "both" => "Search indexers and official YouTube channels. Indexer searches use your search allowance.",
-                            _ => "Search eligible indexers using your quality and download rules. This uses your search allowance.",
+                            "youtube" if search.youtube_target == YouTubeTarget::Series => "Browse official YouTube videos. To download an episode, search from its row.",
+                            "youtube" => "Search official channels. Choose a video to download it.",
+                            "both" => "Search indexers and official YouTube channels. Indexer searches use your allowance.",
+                            _ => "Search uses your indexer allowance. Nothing downloads until you choose a release.",
                         };
                         return dom::div_t("isearch-note", hint.into());
                     }
                     if let Some(message) = rep["failure"].as_str() {
-                        return k::div("isearch-scroll", vec![warning(message.to_owned())]);
+                        let standalone = b_field(&rep, &["standalone"]);
+                        let retry_after = parse_retry_after_secs(message);
+                        let mut notices = if let Some(seconds) = retry_after {
+                            vec![rate_limit_warning(
+                                search,
+                                "Search delayed".into(),
+                                seconds,
+                                standalone,
+                            )]
+                        } else {
+                            vec![warning(format!("Search failed. {message}"))]
+                        };
+                        if b_field(&rep, &["retryable"]) && retry_after.is_none() {
+                            notices.push(dom::el(
+                                "isearch-note",
+                                vec![dom::btn("btn sm", "Retry search", move || {
+                                    search.run(standalone)
+                                })],
+                            ));
+                        }
+                        return search_scroll(search, notices);
                     }
                     results(search, rep)
                 }),
@@ -237,6 +298,13 @@ pub(super) fn modal(app: AppState) -> AnyView {
             None,
         )
     })
+}
+
+// Hide old actions together, including channel and override actions. Keeping the
+// mounted rows preserves their queued state when the original terms are restored.
+fn search_scroll(search: Search, body: Vec<AnyView>) -> AnyView {
+    view! { <div class="isearch-scroll" hidden=move || search.changed.get()>{body}</div> }
+        .into_any()
 }
 
 fn warning(text: String) -> AnyView {
@@ -281,8 +349,8 @@ fn parse_retry_after_secs(msg: &str) -> Option<u64> {
 
 fn format_provider_error_message(msg: &str, remaining_secs: Option<u64>) -> String {
     match remaining_secs {
-        Some(0) => "Rate limit cleared — ready to retry.".to_string(),
-        Some(s) => crate::api::fmt_wrap("Rate limit active — ready in ", &s, "s."),
+        Some(0) => "You can retry now.".to_string(),
+        Some(s) => crate::api::fmt_wrap("Try again in ", &s, "s."),
         None => msg.to_string(),
     }
 }
@@ -297,11 +365,9 @@ fn rate_limit_warning(
     if initial_secs > 0 {
         if let Ok(timer) = set_interval_with_handle(
             move || {
-                let _ = secs.try_update(|s| {
-                    if *s > 0 {
-                        *s -= 1;
-                    }
-                });
+                if let Some(remaining) = secs.try_get_untracked().filter(|&s| s > 0) {
+                    secs.set(remaining - 1);
+                }
             },
             std::time::Duration::from_secs(1),
         ) {
@@ -325,11 +391,46 @@ fn rate_limit_warning(
         "Retry this search once the rate limit clears.",
         Box::new(move || search.run(standalone)),
     );
-    div_role("banner warn sensitive-text", "alert", vec![text, retry_btn])
+    // Do not announce a new alert on every tick.
+    dom::el(
+        "banner warn sensitive-text flex wrap",
+        vec![text, retry_btn],
+    )
 }
 
 fn release_rows(report: &Value) -> &[Value] {
     arr_field(report, &["results", "candidates", "releases"])
+}
+
+fn initial_filter(youtube: bool, total: usize, approved: usize, videos: usize) -> &'static str {
+    if youtube || (total == 0 && videos > 0) {
+        "youtube"
+    } else if approved > 0 && approved < total {
+        "approved"
+    } else {
+        "all"
+    }
+}
+
+fn no_indexers(app: AppState) -> AnyView {
+    if !app.auth.with_untracked(|user| user.is_admin) {
+        return warning(
+            "No indexers are enabled. Ask an administrator to enable a search source.".into(),
+        );
+    }
+    div_role(
+        "banner warn flex wrap",
+        "status",
+        vec![
+            dom::text("No indexers are enabled."),
+            // Preserve the search and any unsaved edits in the title drawer.
+            dom::ext_link(
+                "btn sm",
+                crate::state::Route::Settings(crate::state::SettingsTab::Indexers).to_path(),
+                "Open search sources in a new tab",
+            ),
+        ],
+    )
 }
 
 fn results(search: Search, report: Arc<Value>) -> AnyView {
@@ -348,15 +449,19 @@ fn results(search: Search, report: Arc<Value>) -> AnyView {
         .map(|id| format_indexer_badge(id, "", "").0)
         .collect::<Vec<_>>();
     let names = indexers.join(", ");
+    let disabled = !youtube
+        && indexers.is_empty()
+        && rows.is_empty()
+        && report["active_indexer_count"].as_u64() == Some(0);
+    if disabled {
+        notices.push(no_indexers(search.app));
+    }
     if names.len() > 36 {
         stats.push(format!("{} indexers", indexers.len()));
     } else if !indexers.is_empty() {
         stats.push(names.clone());
     } else if !youtube {
         match report["active_indexer_count"].as_u64() {
-            Some(0) if rows.is_empty() => notices.push(warning(
-                "No eligible indexers responded. Check Manage → Indexers & Scorer.".into(),
-            )),
             Some(n) if n > 0 => stats.push(format!(
                 "{n} active indexer{}",
                 if n == 1 { "" } else { "s" }
@@ -383,11 +488,12 @@ fn results(search: Search, report: Arc<Value>) -> AnyView {
         }
     }
     let incomplete = !notices.is_empty();
-    if notices.len() > 1 {
+    if notices.len() > 1 && !disabled {
         let n = notices.len();
-        notices = vec![dom::details_box(
+        notices = vec![dom::details_box_open(
             "isearch-note",
             "",
+            rows.is_empty() && videos == 0 && arr_field(&report, &["possible"]).is_empty(),
             dom::text_s(format!(
                 "{n} source issues · Check details and retry options"
             )),
@@ -403,17 +509,13 @@ fn results(search: Search, report: Arc<Value>) -> AnyView {
         ));
     }
     let mut tools = Vec::new();
-    let mode = dom::sig_str(if youtube || (rows.is_empty() && videos > 0) {
-        "youtube"
-    } else {
-        "all"
-    });
+    let approved = rows
+        .iter()
+        .filter(|r| decision(r) == Decision::Approved)
+        .count();
+    let mode = dom::sig_str(initial_filter(youtube, rows.len(), approved, videos));
     let sort = dom::sig_str("rank");
     if !rows.is_empty() {
-        let approved = rows
-            .iter()
-            .filter(|r| decision(r) == Decision::Approved)
-            .count();
         let mut filters = vec![
             filter(mode, "all", "All releases", rows.len()),
             filter(mode, "approved", "Approved", approved),
@@ -454,22 +556,38 @@ fn results(search: Search, report: Arc<Value>) -> AnyView {
     }
     let mut body = Vec::new();
     if !tools.is_empty() {
-        body.push(k::div("isearch-tools", tools));
+        body.push(
+            view! {
+                <div class="isearch-tools" hidden=move || search.changed.get()>{tools}</div>
+            }
+            .into_any(),
+        );
     }
     if standalone {
-        notices.extend(standalone_listings(&report));
+        if !incomplete || !arr_field(&report, &["possible"]).is_empty() {
+            notices.extend(standalone_listings(&report));
+        }
     } else {
-        if rows.is_empty() && !youtube {
-            let hint = if incomplete {
-                "Search incomplete. Check the provider messages above."
-            } else if videos > 0 {
+        if rows.is_empty() && !youtube && !incomplete {
+            let hint = if videos > 0 {
                 "No releases matched. Showing YouTube matches."
             } else if both {
                 "No releases or YouTube videos matched. Try different search terms."
             } else {
-                "No releases matched. Try different terms or check Manage → Indexers & Scorer."
+                "No releases matched. Try different search terms."
             };
             notices.push(dom::div_t("isearch-note", hint.to_owned()));
+        }
+        if !rows.is_empty() && approved == 0 {
+            notices.push(dom::show_if(
+                move || mode.with(|m| m == "all" || m == "skipped"),
+                move || {
+                    dom::div_s(
+                        "isearch-note",
+                        "No release met your rules. Open a release to see why.",
+                    )
+                },
+            ));
         }
         // Queue state belongs to the response, so changing sort or filter cannot enable a second grab.
         let jobs = StoredValue::new(
@@ -531,7 +649,7 @@ fn results(search: Search, report: Arc<Value>) -> AnyView {
             })
         }));
     }
-    body.push(k::div("isearch-scroll", notices));
+    body.push(search_scroll(search, notices));
     body.into_any()
 }
 
@@ -547,10 +665,16 @@ fn filter(mode: RwSignal<String>, key: &'static str, label: &'static str, count:
 
 fn standalone_listings(rep: &Value) -> Vec<AnyView> {
     let possible = arr_field(rep, &["possible"]);
+    if possible.is_empty() {
+        return vec![dom::div_s(
+            "isearch-note",
+            "No standalone listings matched. Use Search to check TV releases for this special.",
+        )];
+    }
     let mut lines = vec![dom::div_t(
         "isearch-note sensitive-text",
         format!(
-            "{} possible standalone listings for “{}” {}{}. Review only. Nothing was queued.",
+            "{} standalone matches for “{}” {}{}. Review only. Nothing was queued.",
             possible.len(),
             s_field(rep, &["query"]),
             rep["year"]
@@ -787,6 +911,10 @@ fn release_row(search: Search, row: &Value, tv: bool, job: Job) -> AnyView {
             let mut summary =
                 "This sends the release to your download client now and bypasses the listed rules."
                     .to_owned();
+            let covered = arr_field(row, &["target_node_ids"]).len();
+            if tv && covered > 1 {
+                summary.push_str(&format!(" This release targets {covered} episodes."));
+            }
             if !reasons.is_empty() {
                 summary.push(' ');
                 summary.push_str(&reasons.join(" · "));
@@ -795,6 +923,9 @@ fn release_row(search: Search, row: &Value, tv: bool, job: Job) -> AnyView {
                 "btn sm warning",
                 "Override…",
                 Box::new(move || {
+                    if search.changed.get_untracked() {
+                        return;
+                    }
                     search.app.danger_confirm.set(Some(DangerConfirmReq {
                         title: "Override release rules?".into(),
                         subtitle: title.clone(),
@@ -869,7 +1000,7 @@ impl Job {
                 .into()
             },
             move || {
-                if untrack(disabled) {
+                if search.changed.get_untracked() || untrack(disabled) {
                     return;
                 }
                 if youtube {
@@ -924,6 +1055,9 @@ impl Job {
 
 fn youtube_results(search: Search, rep: &Value, jobs: &[Job]) -> AnyView {
     let videos = arr_field(rep, &["youtube_candidates"]);
+    if videos.is_empty() && rep["errors"]["YouTube"].is_string() {
+        return dom::empty();
+    }
     let query = s_field(rep, &["query"]);
     let mut items = vec![dom::div_t(
         "isearch-note sensitive-text",
@@ -997,6 +1131,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn changed_terms_hide_old_results_until_restored() {
+        Owner::new().with(|| {
+            let submitted = RwSignal::new(None);
+            let query = RwSignal::new("  pilot  ".to_owned());
+            let changed = terms_changed(submitted, query);
+            assert!(!changed.get_untracked());
+            submitted.set(Some("pilot".to_owned()));
+            assert!(!changed.get_untracked());
+            query.set("finale".to_owned());
+            assert!(changed.get_untracked());
+            query.set("pilot".to_owned());
+            assert!(!changed.get_untracked());
+            submitted.set(Some(String::new()));
+            assert!(changed.get_untracked());
+            submitted.set(None);
+            assert!(!changed.get_untracked());
+        });
+    }
+
+    #[test]
+    fn mixed_search_prioritizes_approved_without_hiding_skipped_only_results() {
+        assert_eq!(initial_filter(false, 30, 2, 0), "approved");
+        assert_eq!(initial_filter(false, 30, 0, 1), "all");
+        assert_eq!(initial_filter(false, 0, 0, 2), "youtube");
+        assert_eq!(initial_filter(true, 0, 0, 0), "youtube");
+    }
+
+    #[test]
     fn rule_conflicts_never_expose_an_ordinary_grab() {
         assert_eq!(
             decision(&json!({"approved":true, "rejections":[]})),
@@ -1050,11 +1212,11 @@ mod tests {
         assert_eq!(parse_retry_after_secs("upstream timeout"), None);
         assert_eq!(
             format_provider_error_message("raw", Some(24)),
-            "Rate limit active — ready in 24s."
+            "Try again in 24s."
         );
         assert_eq!(
             format_provider_error_message("raw", Some(0)),
-            "Rate limit cleared — ready to retry."
+            "You can retry now."
         );
         assert_eq!(
             format_provider_error_message("upstream timeout", None),

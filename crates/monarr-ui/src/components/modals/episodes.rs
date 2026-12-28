@@ -267,6 +267,7 @@ pub(super) struct PanelState {
     folded_matches: RwSignal<BTreeSet<i64>>,
     expanded: RwSignal<Option<String>>,
     busy: RwSignal<Option<String>>,
+    applying: RwSignal<bool>,
 }
 
 pub(crate) const MONITOR_STRATEGIES: &[(&str, &str)] = &[
@@ -309,7 +310,12 @@ impl PanelState {
         self.expanded.set(None);
     }
 
-    fn controls(self, seasons: &BTreeMap<i64, Season>, has_missing: bool) -> AnyView {
+    fn controls(
+        self,
+        seasons: &BTreeMap<i64, Season>,
+        has_missing: bool,
+        visible: Memo<Option<Matches>>,
+    ) -> AnyView {
         let mut controls = Vec::new();
         if seasons.len() > 1 {
             let mut choices = vec![(String::new(), "All seasons".to_owned())];
@@ -340,90 +346,170 @@ impl PanelState {
         if has_missing || self.missing.get_untracked() {
             controls.push(dom::checkbox_row("check-row", "Missing only", self.missing));
         }
+        let all = seasons.keys().copied().collect::<BTreeSet<_>>();
+        if !all.is_empty() {
+            let scope =
+                Memo::new(move |_| visible.with(|hits| SeasonScope::new(&all, hits.as_ref())));
+            controls.push(
+                view! {
+                    <button type="button" class="btn sm ghost"
+                        hidden=move || scope.with(|s| s.numbers.is_empty())
+                        on:click=move |_| scope.with_untracked(|s| s.toggle(self))>
+                        {move || scope.with(|s| match (s.filtered, s.all_open(self)) {
+                            (true, true) => "Collapse matches",
+                            (true, false) => "Expand matches",
+                            (false, true) => "Collapse all",
+                            (false, false) => "Expand all",
+                        })}
+                    </button>
+                }
+                .into_any(),
+            );
+        }
+        controls.push(dom::show_if(
+            move || visible.with(Option::is_some),
+            move || {
+                let status = dom::span_dyn(
+                    "field-hint",
+                    Box::new(move || {
+                        visible.with(|hits| match hits.as_ref().map(|m| m.rows.len()) {
+                            None => String::new(),
+                            Some(0) => "No episodes match these filters.".into(),
+                            Some(1) => "1 episode matches".into(),
+                            Some(n) => crate::api::sbuf!(n, " episodes match"),
+                        })
+                    }),
+                );
+                dom::el(
+                    "flex wrap",
+                    vec![
+                        div_role("", "status", vec![status]),
+                        dom::btn("btn sm", "Clear filters", move || self.reset_filters()),
+                    ],
+                )
+            },
+        ));
         dom::el("episode-filters", controls)
     }
 
-    fn season_pass_bar(self, app: AppState, item_id: String, season_nums: Vec<i64>) -> AnyView {
-        let strategy = dom::sig_str("future");
-        let pass_busy = dom::sig_bool(false);
-        let nums_chk = season_nums.clone();
-        let all_open = move || {
-            !nums_chk.is_empty()
-                && self
-                    .open_seasons
-                    .with(|open| nums_chk.iter().all(|n| open.contains(n)))
-        };
+    fn season_pass_bar(self, app: AppState, item_id: String) -> AnyView {
+        let strategy = dom::sig_str("");
         let ep = crate::api::fmt_wrap("/api/v1/tv/", &url_encode(&item_id), "/monitor");
-        dom::el3(
-            "season-pass-bar",
-            dom::select_static(
-                "input-sm",
-                "Season Pass strategy",
-                strategy,
-                MONITOR_STRATEGIES,
-            ),
-            dom::btn_busy_lbl(
-                "btn sm",
-                "Apply Season Pass",
-                "Applying…",
-                Box::new(move || pass_busy.get()),
-                Box::new(move || {
-                    if pass_busy.get_untracked() {
-                        return;
-                    }
-                    spawn_req_cb(
-                        app,
-                        "POST",
-                        ep.clone(),
-                        Some(json!({ "monitor_type": strategy.get_untracked() })),
-                        Some(pass_busy),
-                        "Season Pass failed",
-                        Box::new(move |v| {
-                            let updated = i_field(&v, &["nodes_updated"]);
-                            let mon = i_field(&v, &["monitored_episodes"]);
-                            app.toast(
-                                "ok",
-                                crate::api::sbuf!(
-                                    "Updated ",
-                                    updated,
-                                    " entries · ",
-                                    mon,
-                                    " episodes monitored"
-                                ),
-                            );
-                            app.trigger_refresh();
-                        }),
-                    );
-                }),
-            ),
-            dom::btn_dyn(
-                || "btn sm ghost",
-                || false,
-                move || {
-                    if all_open() {
-                        "Collapse all"
-                    } else {
-                        "Expand all"
-                    }
-                    .into()
-                },
-                move || {
-                    let close = !season_nums.is_empty()
-                        && self
-                            .open_seasons
-                            .with_untracked(|open| season_nums.iter().all(|n| open.contains(n)));
-                    self.open_seasons.update(|open| {
-                        if close {
-                            open.clear();
-                        } else {
-                            for &n in &season_nums {
-                                open.insert(n);
-                            }
-                        }
-                    });
-                },
-            ),
+        let select = view! {
+            <select class="input-sm" aria-label="Episodes to monitor across this series"
+                disabled=move || self.applying.get()
+                on:change=move |ev| strategy.set(event_target_value(&ev))>
+                <option value="">"Choose episodes…"</option>
+                {MONITOR_STRATEGIES.iter().map(|&(value, label)| view! {
+                    <option value=value>{label}</option>
+                }).collect_view()}
+            </select>
+        }
+        .into_any();
+        let apply = dom::btn_dyn(
+            || "btn sm",
+            move || {
+                self.applying.get() || self.busy.get().is_some() || strategy.with(String::is_empty)
+            },
+            move || {
+                if self.applying.get() {
+                    "Applying…"
+                } else {
+                    "Apply to series"
+                }
+                .into()
+            },
+            move || {
+                let selected = strategy.get_untracked();
+                if selected.is_empty()
+                    || self.applying.get_untracked()
+                    || self.busy.get_untracked().is_some()
+                {
+                    return;
+                }
+                spawn_req_cb(
+                    app,
+                    "POST",
+                    ep.clone(),
+                    Some(json!({ "monitor_type": selected })),
+                    Some(self.applying),
+                    "Could not update series monitoring",
+                    Box::new(move |v| {
+                        let mon = i_field(&v, &["monitored_episodes"]);
+                        app.toast(
+                            "ok",
+                            crate::api::sbuf!("Episodes monitored across this series · ", mon),
+                        );
+                        app.trigger_refresh();
+                    }),
+                );
+            },
+        );
+        let note = dom::dyn_v(move || {
+            let hint = match strategy.get().as_str() {
+                "" => "Applies to the whole series, even when the list is filtered.",
+                "monitor_specials" | "unmonitor_specials" => "Changes all specials. Regular episode settings stay the same.",
+                "none" => "Stops monitoring every episode in this series. Files stay in place.",
+                "all" => "Monitors every episode in this series, including specials.",
+                "missing" => "Monitors episodes that aren’t marked available, including upcoming ones. Stops monitoring the rest.",
+                "recent" => "Monitors the last 90 days, upcoming episodes and undated episodes. Stops monitoring older episodes and specials.",
+                "future" => "Monitors upcoming episodes and undated regular episodes. Stops monitoring the rest.",
+                _ => "Episodes outside this selection stop being monitored across the series. List filters do not apply.",
+            };
+            dom::div_s("field-hint", hint)
+        });
+        dom::details_box(
+            "subbox",
+            "",
+            dom::text("Change monitoring for this series"),
+            vec![dom::el("season-pass-bar", vec![select, apply]), note],
         )
+    }
+}
+
+// Filters reveal matches by default. They have their own collapsed state so clearing
+// the filters restores exactly the seasons the user opened while browsing.
+#[derive(PartialEq)]
+struct SeasonScope {
+    filtered: bool,
+    numbers: BTreeSet<i64>,
+}
+impl SeasonScope {
+    fn new(all: &BTreeSet<i64>, matches: Option<&Matches>) -> Self {
+        Self {
+            filtered: matches.is_some(),
+            numbers: matches.map_or_else(
+                || all.clone(),
+                |m| m.seasons.iter().flatten().copied().collect(),
+            ),
+        }
+    }
+
+    fn all_open(&self, panel: PanelState) -> bool {
+        if self.filtered {
+            panel
+                .folded_matches
+                .with(|folded| folded.is_disjoint(&self.numbers))
+        } else {
+            panel.open_seasons.with(|open| self.numbers.is_subset(open))
+        }
+    }
+
+    fn toggle(&self, panel: PanelState) {
+        let collapse = untrack(|| self.all_open(panel));
+        if self.filtered {
+            panel.folded_matches.set(if collapse {
+                self.numbers.clone()
+            } else {
+                BTreeSet::new()
+            });
+        } else {
+            panel.open_seasons.set(if collapse {
+                BTreeSet::new()
+            } else {
+                self.numbers.clone()
+            });
+        }
     }
 }
 
@@ -478,9 +564,10 @@ fn monitor_button(
     app: AppState,
     item: &Value,
     n: &Value,
-    busy: RwSignal<Option<String>>,
+    panel: PanelState,
     label: &str,
 ) -> Option<AnyView> {
+    let busy = panel.busy;
     let kind = s_field(n, &["node_kind"]);
     let node = s_field(n, &["id"]);
     if !is_node_monitor_eligible(kind, node) {
@@ -517,7 +604,7 @@ fn monitor_button(
     );
     let node = node.to_owned();
     let toggle = move |_| {
-        if busy.get_untracked().is_some() {
+        if panel.applying.get_untracked() || busy.get_untracked().is_some() {
             return;
         }
         busy.set(Some(node.clone()));
@@ -534,10 +621,11 @@ fn monitor_button(
                     Ok(_) => {
                         app.toast(
                             "ok",
-                            if monitored {
-                                "Monitoring off"
-                            } else {
-                                "Monitoring on"
+                            match (group, monitored) {
+                                (true, true) => "Season monitoring off. Existing episode settings are unchanged.",
+                                (true, false) => "Season monitoring on. Existing episode settings are unchanged.",
+                                (false, true) => "Monitoring off",
+                                (false, false) => "Monitoring on",
                             },
                         );
                         app.trigger_refresh();
@@ -550,7 +638,8 @@ fn monitor_button(
     Some(
         view! {
             <button type="button" class="btn xs" aria-label=aria aria-pressed=pressed
-                disabled=move || busy.get().is_some() on:click=toggle>{caption}</button>
+                title=group.then_some("Changes the season setting only. Existing episode settings are unchanged.")
+                disabled=move || panel.applying.get() || busy.get().is_some() on:click=toggle>{caption}</button>
         }
         .into_any(),
     )
@@ -624,7 +713,7 @@ impl List {
         let nid = s_field(n, &["id"]);
         let mut actions: Vec<_> = self
             .item
-            .with_value(|item| monitor_button(app, item, n, panel.busy, label))
+            .with_value(|item| monitor_button(app, item, n, panel, label))
             .into_iter()
             .collect();
         let mut quick = sk::empty();
@@ -920,24 +1009,8 @@ pub(super) fn entries(list: List, covered: &[String]) -> AnyView {
         }
         stats
     });
-    if !index.is_empty() {
-        if panel.season.with_untracked(|s| {
-            !s.is_empty()
-                && !s
-                    .parse::<i64>()
-                    .is_ok_and(|num| stats.len() > 1 && stats.contains_key(&num))
-        }) {
-            panel.season.set(String::new());
-        }
-        if tv {
-            let iid = item_sv.with_value(|v| s_field(v, &["id"]).to_owned());
-            if !iid.is_empty() {
-                let snums: Vec<i64> = stats.keys().copied().collect();
-                controls.push(panel.season_pass_bar(list.app, iid, snums));
-            }
-        }
-        controls.push(panel.controls(&stats, index.iter().any(|ep| ep.missing)));
-    }
+    let has_rows = !index.is_empty();
+    let has_missing = index.iter().any(|ep| ep.missing);
     let visible = Memo::new(move |_| {
         matching_rows(
             &index,
@@ -946,6 +1019,23 @@ pub(super) fn entries(list: List, covered: &[String]) -> AnyView {
             panel.missing.get(),
         )
     });
+    if has_rows {
+        if panel.season.with_untracked(|s| {
+            !s.is_empty()
+                && !s
+                    .parse::<i64>()
+                    .is_ok_and(|num| stats.len() > 1 && stats.contains_key(&num))
+        }) {
+            panel.season.set(String::new());
+        }
+        controls.push(panel.controls(&stats, has_missing, visible));
+        if tv {
+            let iid = item_sv.with_value(|v| s_field(v, &["id"]).to_owned());
+            if !iid.is_empty() {
+                controls.push(panel.season_pass_bar(list.app, iid));
+            }
+        }
+    }
     let mut rows: Vec<_> = ungrouped
         .iter()
         .map(|entry| list.entry(entry, visible))
@@ -964,26 +1054,10 @@ pub(super) fn entries(list: List, covered: &[String]) -> AnyView {
         }),
         LinkState::Ready(_) => sk::empty(),
     })));
-    let empty = dom::show_if(
-        move || visible.with(|set| set.as_ref().is_some_and(|m| m.rows.is_empty())),
-        move || {
-            dom::el(
-                "flex wrap",
-                vec![
-                    div_role(
-                        "field-hint",
-                        "status",
-                        vec![dom::text("No episodes match these filters.")],
-                    ),
-                    dom::btn("btn sm", "Clear filters", move || panel.reset_filters()),
-                ],
-            )
-        },
-    );
     if !rows.is_empty() {
         controls.push(div_role("item-entries", "list", rows));
     }
-    view! {{status}{controls}{empty}}.into_any()
+    view! {{status}{controls}}.into_any()
 }
 
 #[cfg(test)]
@@ -1046,6 +1120,34 @@ mod tests {
             matching_rows(&index, "EXTRA", "0", false).unwrap().rows,
             BTreeSet::from([4])
         );
+    }
+
+    #[test]
+    fn collapsing_filtered_seasons_preserves_unfiltered_disclosures() {
+        Owner::new().with(|| {
+            let panel = PanelState::default();
+            let all = BTreeSet::from([0, 1, 2]);
+            panel.open_seasons.set(BTreeSet::from([1]));
+            let hits = Matches {
+                seasons: BTreeSet::from([None, Some(0), Some(2)]),
+                ..Matches::default()
+            };
+            let filtered = SeasonScope::new(&all, Some(&hits));
+            filtered.toggle(panel);
+            assert_eq!(panel.folded_matches.get_untracked(), BTreeSet::from([0, 2]));
+            assert_eq!(panel.open_seasons.get_untracked(), BTreeSet::from([1]));
+            panel.folded_matches.update(|set| {
+                set.remove(&0);
+            });
+            filtered.toggle(panel);
+            assert!(panel.folded_matches.get_untracked().is_empty());
+            assert_eq!(panel.open_seasons.get_untracked(), BTreeSet::from([1]));
+            let unfiltered = SeasonScope::new(&all, None);
+            unfiltered.toggle(panel);
+            assert_eq!(panel.open_seasons.get_untracked(), all);
+            unfiltered.toggle(panel);
+            assert!(panel.open_seasons.get_untracked().is_empty());
+        });
     }
 
     #[test]
