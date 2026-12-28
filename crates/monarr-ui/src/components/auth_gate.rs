@@ -41,32 +41,90 @@ fn credential(
     .into_any()
 }
 
-fn parse_invite_query() -> Option<String> {
-    let search = crate::api::window().location().search().ok()?;
-    for pair in search.trim_start_matches('?').split('&') {
-        if let Some((k, v)) = pair.split_once('=') {
-            if k.eq_ignore_ascii_case("invite") {
-                let decoded = js_sys::decode_uri_component(v)
-                    .ok()
-                    .and_then(|j| j.as_string())
-                    .unwrap_or_else(|| v.to_string());
-                let code = decoded.trim().to_string();
-                if !code.is_empty() {
-                    let window = crate::api::window();
-                    if let Ok(history) = window.history() {
-                        let path = window.location().pathname().unwrap_or_default();
-                        let _ = history.replace_state_with_url(
-                            &wasm_bindgen::JsValue::NULL,
-                            "",
-                            Some(&path),
-                        );
-                    }
-                    return Some(code);
+/// Keep unrelated route parameters byte-for-byte. The fragment wins over a
+/// legacy query code, but all copies must disappear from the history entry.
+fn split_invite_url(path: &str, query: &str, hash: &str) -> Option<(String, String)> {
+    let mut clean = path.to_owned();
+    let mut invite = None;
+    for (prefix, part) in [('?', query), ('#', hash)] {
+        let Some(params) = part.strip_prefix(prefix) else {
+            continue;
+        };
+        let mut kept = Vec::new();
+        let mut first = None;
+        for pair in params.split('&') {
+            if let Some((key, raw)) = pair.split_once('=') {
+                if key.eq_ignore_ascii_case("invite") {
+                    first.get_or_insert(raw);
+                    continue;
                 }
             }
+            kept.push(pair);
+        }
+        if !kept.is_empty() {
+            clean.push(prefix);
+            clean.push_str(&kept.join("&"));
+        }
+        if let Some(code) = first {
+            invite = Some(code);
         }
     }
-    None
+    invite.map(|code| (clean, code.to_owned()))
+}
+
+pub(crate) fn take_invite_from_url() -> Option<String> {
+    let window = crate::api::window();
+    let loc = window.location();
+    let (clean, raw) = split_invite_url(
+        &loc.pathname().ok()?,
+        &loc.search().ok()?,
+        &loc.hash().ok()?,
+    )?;
+    if let Ok(history) = window.history() {
+        let state = history.state().unwrap_or(wasm_bindgen::JsValue::NULL);
+        let _ = history.replace_state_with_url(&state, "", Some(&clean));
+    }
+    let decoded = js_sys::decode_uri_component(&raw)
+        .ok()
+        .and_then(|j| j.as_string())
+        .unwrap_or(raw);
+    let code = decoded.trim();
+    (!code.is_empty()).then(|| code.to_owned())
+}
+
+// A link belongs to the gate or to the already-open session, never both.
+// Listen for the next link without rerendering this one as we consume it.
+fn take_pending_invite(pending: RwSignal<Option<String>>) -> Option<String> {
+    pending.track();
+    pending.update_untracked(Option::take)
+}
+
+pub(crate) fn with_invite_notice(
+    pending: RwSignal<Option<String>>,
+    auth: &AuthSession,
+    body: AnyView,
+) -> AnyView {
+    let message = if auth.kind == "lan_bypass" || !auth.auth_required {
+        "This connection signs in automatically. To use the invitation, open the original link where Monarr asks you to sign in."
+    } else {
+        "You’re already signed in. To create another account, open the original invitation in a private browser window."
+    };
+    let notice = dom::dyn_v(move || {
+        if take_pending_invite(pending).is_none() {
+            return dom::empty();
+        }
+        dom::el_role(
+            "banner info private-notice",
+            "status",
+            String::new(),
+            false,
+            vec![
+                dom::text(message),
+                dom::btn("btn sm", "Dismiss", move || pending.set(None)),
+            ],
+        )
+    });
+    view! { {notice} {body} }.into_any()
 }
 
 // Match Seerr’s new-password rules. Login still accepts legacy passwords.
@@ -215,12 +273,15 @@ fn sign_out_gate(app: AppState, on_unlocked: std::sync::Arc<dyn Fn() + Send + Sy
 }
 
 #[inline(never)]
-pub fn auth_gate(on_unlocked: std::sync::Arc<dyn Fn() + Send + Sync>) -> AnyView {
+pub fn auth_gate(
+    on_unlocked: std::sync::Arc<dyn Fn() + Send + Sync>,
+    pending: RwSignal<Option<String>>,
+) -> AnyView {
     let app = expect_context::<AppState>();
     if app.auth.get_untracked().logout_pending {
         return sign_out_gate(app, on_unlocked);
     }
-    let initial_invite = parse_invite_query();
+    let initial_invite = take_pending_invite(pending);
     let invite_prefilled = RwSignal::new(initial_invite.is_some());
     let mode = RwSignal::new(
         if initial_invite.is_some() {
@@ -462,6 +523,12 @@ pub fn auth_gate(on_unlocked: std::sync::Arc<dyn Fn() + Send + Sync>) -> AnyView
             error_msg.set("Complete invite code, username, and password.".to_string());
             return;
         }
+        if u.starts_with("__") {
+            error_msg.set(
+                "Choose a username that doesn’t start with __ so you can sign in again.".into(),
+            );
+            return;
+        }
         if let Some(error) = new_password_error(&p) {
             error_msg.set(error.into());
             return;
@@ -567,7 +634,7 @@ pub fn auth_gate(on_unlocked: std::sync::Arc<dyn Fn() + Send + Sync>) -> AnyView
         }
         "invite" => dom::el("stack",vec![
             dom::dyn_v(move || dom::p_s("field-hint", if invite_prefilled.get() {
-                "Your invite code is filled in. Create your account below."
+                "Your invite code is filled in. If you refresh, reopen the original link."
             } else { "Use the code from the server owner to create an account." })),
             credential("Invite code","Paste your code","off",invite_code,None,None),
             credential("Choose a username","Username","username",invite_user,None,None),
@@ -622,6 +689,33 @@ async fn gloo_wait_ms(ms: i32) {
 mod tests {
     use super::{classify_logout_me, is_safe_plex_auth_url, plex_poll_delay_ms, LogoutOutcome};
     use crate::json_lite::json;
+
+    #[test]
+    fn invitation_codes_leave_the_url_without_rewriting_other_navigation() {
+        use super::split_invite_url;
+        for (search, hash, path, selected) in [
+            ("", "#invite=new", "/requests", "new"),
+            ("?invite=old", "", "/requests", "old"),
+            ("?invite=old", "#invite=new", "/requests", "new"),
+            (
+                "?x=a%26b&Invite=one&invite=two",
+                "#main-content",
+                "/requests?x=a%26b#main-content",
+                "one",
+            ),
+            (
+                "?tab=tv",
+                "#invite=a%2Bb&invite=two&more",
+                "/requests?tab=tv#more",
+                "a%2Bb",
+            ),
+        ] {
+            let (clean, code) = split_invite_url("/requests", search, hash).unwrap();
+            assert_eq!(clean, path);
+            assert_eq!(code, selected);
+        }
+        assert!(split_invite_url("/", "?label=invite=here", "#requests").is_none());
+    }
 
     #[test]
     fn new_password_bounds_count_characters_and_cap_bytes() {

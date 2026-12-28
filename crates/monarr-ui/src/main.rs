@@ -11,7 +11,7 @@ use api::{
     api_get, b_field, fetch_qbit_instances, globe_disconnect, i_field, register_leave_globe,
     s_field, start_events_ws, stop_events_ws, window,
 };
-use components::auth_gate::auth_gate;
+use components::auth_gate::{auth_gate, take_invite_from_url, with_invite_notice};
 use leptos::prelude::*;
 use state::{
     resolve_route_and_canonicalize, AppState, AuthSession, LibraryTab, LiveTvSubTab, OpsTab,
@@ -70,6 +70,8 @@ impl AdminViews {
 
 #[component]
 fn App() -> impl IntoView {
+    // Remove invitation credentials before routing or making the session check.
+    let pending_invite = RwSignal::new(take_invite_from_url());
     let initial = resolve_route_and_canonicalize();
     let app = AppState::new(initial);
     provide_context(app);
@@ -112,13 +114,33 @@ fn App() -> impl IntoView {
 
     // Browser back / forward (popstate)
     {
+        let read_invite = move || {
+            let Some(code) = take_invite_from_url() else {
+                return false;
+            };
+            pending_invite.set(Some(code));
+            true
+        };
         let on_pop = Closure::<dyn FnMut()>::new(move || {
+            let received = read_invite();
+            let route = resolve_route_and_canonicalize();
+            if received && route == app.route.get_untracked() {
+                return;
+            }
             app.remember_home();
-            app.route.set(resolve_route_and_canonicalize());
+            app.route.set(route);
         });
         let _ =
             window().add_event_listener_with_callback("popstate", on_pop.as_ref().unchecked_ref());
         on_pop.forget();
+
+        // A fragment-only invitation may open on the current page without a reload.
+        let on_hash = Closure::<dyn FnMut()>::new(move || {
+            read_invite();
+        });
+        let _ = window()
+            .add_event_listener_with_callback("hashchange", on_hash.as_ref().unchecked_ref());
+        on_hash.forget();
     }
 
     // Global Keyboard Shortcuts (Cmd/Ctrl+K, Shift+I, ?, Escape, g <chord>)
@@ -403,7 +425,7 @@ fn App() -> impl IntoView {
                 }.into_any();
             }
             if !auth.unlocked {
-                return auth_gate(std::sync::Arc::new(start_runtime));
+                return auth_gate(std::sync::Arc::new(start_runtime), pending_invite);
             }
             provide_context(app.for_session());
             if !auth.is_admin {
@@ -412,12 +434,14 @@ fn App() -> impl IntoView {
                     _ => RequestsTab::Discover,
                 });
                 return shell::portal_shell(
-                    views::requests::requests_view(req_sig),
+                    with_invite_notice(pending_invite, &auth, views::requests::requests_view(req_sig)),
                 );
             }
             shell::services::provide(app);
             shell::nav::Queue::provide(app);
-            shell::admin_shell(components::dom::dyn_v(route_body))
+            shell::admin_shell(with_invite_notice(
+                pending_invite, &auth, components::dom::dyn_v(route_body),
+            ))
         }}
     }
 }
