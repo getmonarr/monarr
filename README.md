@@ -73,6 +73,8 @@ Open [Monarr on this computer](http://127.0.0.1:8787). If you set an administrat
 | Connect qBittorrent | [Check one series](./docs/TV_WITH_QBITTORRENT.md) or [try a separate movie profile](./docs/TV_WITH_QBITTORRENT.md#check-an-independent-movie-profile). [Check the category and providers](./docs/TV_WITH_QBITTORRENT.md#check-the-category-and-provider) before downloading. |
 | Free space or check interrupted cleanup | In **Library → All Media**, choose **Review duplicates** on a title to move copies to recovery. **Library → Duplicates** handles [permanent deletion](./docs/DUPLICATE_REVIEW.md#delete-replaced-files-across-the-library) and [checks after an interruption](./docs/DUPLICATE_REVIEW.md#if-cleanup-was-interrupted). |
 
+[Find a task by screen](./docs/MONARR_FIRST_USE_REVIEW.md#walk-through-the-screens) or [check what a confirmation will change](./docs/MONARR_FIRST_USE_REVIEW.md#before-you-confirm).
+
 > **Mycelium (Swarm)** is an optional private transfer service. The full and NAS builds include its [local engine](./crates/monarr-bt). Monarr reads `swarm` under `[modules]` in `monarr.toml` at startup. Changes require a restart. Keep `swarm = false` in production while the [release checks](./docs/design/monarr-swarm-handoff.md) remain open.
 
 <details>
@@ -226,6 +228,7 @@ Monarr separates compile-time Cargo features (`compiled`) from runtime activatio
 | [`docs/MCP_AND_API_AGENT_GUIDE.md`](./docs/MCP_AND_API_AGENT_GUIDE.md) | MCP toolsets, qBittorrent fleet tools, resources, prompts, REST security guards, and agent constitution |
 | [`docs/arr-ecosystem-architecture.md`](./docs/arr-ecosystem-architecture.md) | 6-archetype decomposition, SQLite schema graph, quota lanes, and inode safety |
 | [Monarr in plain English](./docs/MONARR_IN_PLAIN_ENGLISH.md) | What changes for someone setting up, finding, downloading and cleaning up media |
+| [Monarr on the first visit](./docs/MONARR_FIRST_USE_REVIEW.md) | Where to start on each screen, which actions affect files and what changed on phones |
 | [Reliability and usability review](./docs/MONARR_RELIABILITY_PLAN.md) | Findings after the Swarm merge, fixes, remaining failure cases, priorities and measurable acceptance criteria |
 | [Architecture gap implementation plan](./docs/ARCHITECTURE_GAP_PLAN.md) | Risk priorities, dependencies, implementation steps, acceptance checks and rollback for the December 14 review |
 | [Monarr finish plan](./docs/ROADMAP.md) | [Current audit](./docs/arr-rebuild/evidence/status-2026-12-13.md), [next TV and movie checks](./docs/arr-rebuild/07-tv-and-movies.md#remaining-work) and [delivery order](./docs/ROADMAP.md#replacement-order) |

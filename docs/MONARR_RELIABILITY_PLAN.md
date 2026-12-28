@@ -82,6 +82,8 @@ The file-backed restart check recorded no second request before the deadline, on
 
 ### 6. Make the interface understandable under load · implemented locally
 
+[The first-visit review](MONARR_FIRST_USE_REVIEW.md) maps all 35 destinations, sign-in and six preference sections. It includes a repeatable comparison at phone and desktop widths. The older checks below cover specific workflows at the revisions indicated.
+
 A person's first question is usually “What do I do next?” Give each task one primary action. Put evidence beside that action when it changes the decision. Put optional settings, raw reports and technical detail behind a named disclosure. Keep unresolved risks visible even when details are collapsed.
 
 | Surface | What changed | What to check in use |
