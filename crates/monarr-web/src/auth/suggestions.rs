@@ -269,7 +269,23 @@ pub(crate) async fn api_requests_suggestions_put(
         Ok(action) => action,
         Err(resp) => return resp,
     };
+    // Only consent actions carry an enabled flag. Check the original reply
+    // before sanitization can turn a missing or invalid flag into false.
+    let consent = action.get("enabled").and_then(Value::as_bool);
     match st.control.requester_suggestions(&uid, Some(action)).await {
+        Ok(v)
+            if consent.is_some_and(|requested| {
+                v["enabled"].as_bool() != Some(requested)
+                    || !v["results"]
+                        .as_array()
+                        .is_some_and(|items| requested || items.is_empty())
+            }) =>
+        {
+            with_no_store_private(json_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not confirm the change to personal suggestions.",
+            ))
+        }
         Ok(v) => with_no_store_private(Json(sanitize_suggestions_response(v)).into_response()),
         Err(e) => with_no_store_private(monarr_err_response(&e)),
     }
@@ -592,6 +608,19 @@ mod p16_suggestions_router_tests {
             assert!(ctrl.take_calls().is_empty());
         }
 
+        let put = |body: &'static str| {
+            app.clone().oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri("/api/v1/requests/suggestions")
+                    .header(header::HOST, "localhost:8989")
+                    .header(header::ORIGIN, "http://localhost:8989")
+                    .header(header::COOKIE, "monarr_session=valid-requester")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+        };
         // Valid strict PUT actions succeed and bind only to session user_id.
         for (body, expected) in [
             (
@@ -607,24 +636,29 @@ mod p16_suggestions_router_tests {
                 json!({"op": "dismiss", "kind": "tv", "provider_id": 98765}),
             ),
         ] {
-            let resp = app
-                .clone()
-                .oneshot(
-                    Request::builder()
-                        .method(Method::PUT)
-                        .uri("/api/v1/requests/suggestions")
-                        .header(header::HOST, "localhost:8989")
-                        .header(header::ORIGIN, "http://localhost:8989")
-                        .header(header::COOKIE, "monarr_session=valid-requester")
-                        .header(header::CONTENT_TYPE, "application/json")
-                        .body(Body::from(body))
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
+            *ctrl.response_override.lock().unwrap() = expected
+                .get("enabled")
+                .map(|enabled| json!({"enabled":enabled,"results":[]}));
+            let resp = put(body).await.unwrap();
             assert_eq!(resp.status(), StatusCode::OK, "body={body}");
             let calls = ctrl.take_calls();
             assert_eq!(calls, vec![("u-alice".to_string(), Some(expected))]);
+        }
+
+        let opt_out = r#"{"op":"consent","enabled":false}"#;
+        let opt_in = r#"{"op":"consent","enabled":true}"#;
+        for (body, reply) in [
+            (opt_out, json!({"results":[]})),
+            (opt_out, json!({"enabled":"false","results":[]})),
+            (opt_out, json!({"enabled":true,"results":[]})),
+            (opt_out, json!({"enabled":false,"results":[{}]})),
+            (opt_in, json!({"enabled":true})),
+            (opt_in, json!({"enabled":false,"results":[]})),
+        ] {
+            *ctrl.response_override.lock().unwrap() = Some(reply);
+            let resp = put(body).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+            assert_eq!(resp.headers()[header::CACHE_CONTROL], "private, no-store");
         }
     }
 
