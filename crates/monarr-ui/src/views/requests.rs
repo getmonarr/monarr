@@ -4,7 +4,10 @@ use crate::api::{
 };
 use crate::components::dom as d;
 use crate::json_lite::{json, Value};
-use crate::state::{AppState, AuthSession, DetailTarget, RequestsTab, Route};
+use crate::state::{
+    module_active_in, AppState, AuthSession, DetailTarget, FindAddTarget, ModuleStatus,
+    RequestsTab, Route,
+};
 use leptos::prelude::*;
 
 mod channels;
@@ -73,6 +76,7 @@ struct PortalRead {
     data: RwSignal<Value>,
     error: RwSignal<Option<String>>,
     loading: RwSignal<bool>,
+    requests_offline: RwSignal<bool>,
 }
 
 impl PortalRead {
@@ -82,12 +86,14 @@ impl PortalRead {
             data: d::sig_null(),
             error: d::sig_opt_str(),
             loading: d::sig_bool(true),
+            requests_offline: d::sig_bool(false),
         }
     }
 
     #[inline(never)]
     fn reset(self) {
         self.loading.set(true);
+        self.requests_offline.set(false);
         self.error.set(None);
         self.data.set(Value::Null);
     }
@@ -104,6 +110,13 @@ fn read_portal(url: String, result: PortalRead, epoch: RwSignal<u64>) {
         None,
         Box::new(move |response| {
             if epoch.try_get_untracked() == Some(id) {
+                // Member sessions cannot read the admin module list. Keep the notice
+                // visible through retries until the server answers again.
+                result
+                    .requests_offline
+                    .set(response.as_ref().is_err_and(|e| {
+                        e.status == 503 && e.message.starts_with("module 'requests' is ")
+                    }));
                 match response {
                     Ok(value) => result.data.set(value),
                     Err(err) => result.error.set(Some(err.to_string())),
@@ -281,13 +294,13 @@ fn is_requests_portal_available(
     if modules_loaded {
         requests_module_active
     } else {
-        suggestions::can_use_suggestions_session(auth)
+        !auth.is_admin && suggestions::can_use_suggestions_session(auth)
     }
 }
 
 fn requests_portal_available(app: AppState) -> bool {
     let auth = app.auth.get();
-    let mods_loaded = !app.modules.get().is_empty();
+    let mods_loaded = !app.modules.with(Vec::is_empty);
     let active = mods_loaded && app.module_active("requests");
     is_requests_portal_available(&auth, mods_loaded, active)
 }
@@ -579,10 +592,13 @@ pub fn requests_view(tab: Signal<RequestsTab>) -> AnyView {
         let _tick = app.refresh_tick.get();
         let auth = app.auth.get();
         list_epoch.update(|e| *e = e.wrapping_add(1));
-        if tab.get() != RequestsTab::Discover {
-            st.close_detail();
-        }
-        if !requests_portal_available(app) {
+        // The native auth endpoints remain available when title requests are off.
+        let accounts = tab.get() == RequestsTab::Users
+            && auth.checked
+            && auth.unlocked
+            && auth.is_admin
+            && app.is_module_compiled("requests");
+        if !accounts && !requests_portal_available(app) {
             st.req_items.reset();
             st.tracking.reset();
             st.issues.reset();
@@ -611,7 +627,7 @@ pub fn requests_view(tab: Signal<RequestsTab>) -> AnyView {
                 });
                 read_portal(url, st.issues, list_epoch);
             }
-            RequestsTab::Users if auth.is_admin && app.is_module_compiled("requests") => {
+            RequestsTab::Users if accounts => {
                 read_portal("/api/v1/auth/users".into(), st.users, list_epoch);
                 read_portal("/api/v1/auth/invites".into(), st.invites, list_epoch);
             }
@@ -660,26 +676,49 @@ pub fn requests_view(tab: Signal<RequestsTab>) -> AnyView {
         d::empty()
     };
 
-    let page_wrap = d::el(
+    let page = Memo::new(move |_| {
+        let current = tab.get();
+        let available = match current {
+            RequestsTab::Users => is_admin(app) && app.is_module_compiled("requests"),
+            RequestsTab::Discover => {
+                requests_portal_available(app) && !st.quota.requests_offline.get()
+            }
+            RequestsTab::Requests => {
+                requests_portal_available(app) && !st.req_items.requests_offline.get()
+            }
+            RequestsTab::Issues => {
+                requests_portal_available(app) && !st.issues.requests_offline.get()
+            }
+        };
+        (current, available)
+    });
+    Effect::new(move |_| {
+        if page.get() != (RequestsTab::Discover, true) {
+            st.close_detail();
+        }
+    });
+    let page_wrap = d::el1(
         "page-wrap",
-        vec![
-            d::show_if_boxed(
-                Box::new(move || tab.get() == RequestsTab::Discover),
-                Box::new(move || render_discover_tab(app, st, sug)),
-            ),
-            d::show_if_boxed(
-                Box::new(move || tab.get() == RequestsTab::Requests),
-                Box::new(move || render_requests_tab(app, st, sug)),
-            ),
-            d::show_if_boxed(
-                Box::new(move || tab.get() == RequestsTab::Issues),
-                Box::new(move || render_issues_tab(app, st)),
-            ),
-            d::show_if_boxed(
-                Box::new(move || tab.get() == RequestsTab::Users && is_admin(app)),
-                Box::new(move || render_users_invites_tab(app, st)),
-            ),
-        ],
+        d::dyn_v(move || {
+            let (current, available) = page.get();
+            if !available {
+                let mut body = Vec::new();
+                if current == RequestsTab::Requests {
+                    body.push(d::div_s("card-title", "Media Requests"));
+                }
+                body.push(unavailable(app, current));
+                return d::el("card", body);
+            }
+            match current {
+                RequestsTab::Discover => d::el1(
+                    "stack discovery-workspace",
+                    discover_workspace(app, st, sug),
+                ),
+                RequestsTab::Requests => render_requests_tab(app, st, sug),
+                RequestsTab::Issues => render_issues_tab(app, st),
+                RequestsTab::Users => render_users_invites_tab(app, st),
+            }
+        }),
     );
 
     d::el(
@@ -688,30 +727,113 @@ pub fn requests_view(tab: Signal<RequestsTab>) -> AnyView {
     )
 }
 
-fn unavailable(app: AppState) -> AnyView {
-    if is_admin(app) && app.modules.with(Vec::is_empty) {
-        return d::el(
+fn direct_add_source(modules: &[Value]) -> Option<&'static str> {
+    if ["media-tv", "media-movies", "media-feeds"]
+        .iter()
+        .any(|id| module_active_in(modules, id))
+    {
+        return Some("all");
+    }
+    [
+        ("media-music", "music"),
+        ("media-books", "book"),
+        ("media-illustrated", "comic"),
+    ]
+    .into_iter()
+    .find_map(|(id, kind)| module_active_in(modules, id).then_some(kind))
+}
+
+fn unavailable(app: AppState, tab: RequestsTab) -> AnyView {
+    if !is_admin(app) {
+        let mut body = vec![
+            d::h3_t("", "Requests are unavailable".into()),
+            d::p_s(
+                "workspace-description",
+                "Ask your server administrator to check Requests.",
+            ),
+        ];
+        if app.modules.with(Vec::is_empty) {
+            body.push(d::btn("btn", "Retry", move || app.trigger_refresh()));
+        }
+        return d::el("request-note", body);
+    }
+
+    let status = app.module_status("requests");
+    if app.modules.with(Vec::is_empty)
+        || matches!(status, ModuleStatus::Starting | ModuleStatus::Stopping)
+    {
+        let title = match status {
+            ModuleStatus::Starting => "Starting Requests…",
+            ModuleStatus::Stopping => "Stopping Requests…",
+            _ => "Checking Requests status…",
+        };
+        return d::el2(
             "request-note",
-            vec![
-                d::text("Waiting for module status…"),
-                d::btn("btn", "Refresh", move || crate::shell::hydrate_shell(app)),
-            ],
+            d::text(title),
+            d::btn("btn", "Refresh", move || {
+                super::settings_setup::refresh_modules(app)
+            }),
         );
     }
-    let mut body = vec![d::h3_t("", "Requests module is disabled".into())];
-    if is_admin(app) {
-        body.push(d::p_t(
-            "workspace-description",
-            "Enable Requests to let people find and request titles and report issues.".into(),
-        ));
-        body.push(d::btn("btn primary", "Setup & modules", move || {
+    let blocked = app.modules.with(|modules| {
+        modules.iter().any(|m| {
+            s_field(m, &["id", "name"]).eq_ignore_ascii_case("requests")
+                && m.get("dependency_satisfied").and_then(Value::as_bool) == Some(false)
+        })
+    });
+    let (title, detail) = match status {
+        ModuleStatus::NotCompiled => (
+            "This build doesn’t include Requests",
+            if tab == RequestsTab::Users {
+                "Install a Monarr build with Requests to manage accounts and invitations."
+            } else {
+                "Install a Monarr build with Requests to request titles and report issues."
+            },
+        ),
+        _ if blocked => (
+            "Requests setup is blocked",
+            "Open setup to see which modules to enable first.",
+        ),
+        ModuleStatus::Disabled => (
+            "Requests module is disabled",
+            "Enable Requests to let people find and request titles and report issues.",
+        ),
+        ModuleStatus::Failed => (
+            "Requests couldn’t start",
+            "Check the error in setup before trying again.",
+        ),
+        _ => (
+            "Requests are unavailable",
+            "Check the module status in setup.",
+        ),
+    };
+    let mut body = vec![
+        d::h3_t("", title.into()),
+        d::p_s("workspace-description", detail),
+    ];
+    let mut actions = Vec::new();
+    if status != ModuleStatus::NotCompiled {
+        actions.push(d::btn("btn primary", "Open Requests setup", move || {
             app.open_modules("requests")
         }));
-    } else {
-        body.push(d::p_t(
-            "workspace-description",
-            "Ask your server administrator to enable Requests.".into(),
-        ));
+    }
+    if tab == RequestsTab::Discover && !app.status.with(super::settings_setup::runtime_locked) {
+        if let Some(source) = app.modules.with(|modules| direct_add_source(modules)) {
+            let label = if source == "all" {
+                "Find & Add"
+            } else {
+                "Add to library manually"
+            };
+            actions.push(d::btn("btn", label, move || {
+                app.find_add_open.set(Some(FindAddTarget {
+                    query: String::new(),
+                    source,
+                }));
+            }));
+        }
+    }
+    if !actions.is_empty() {
+        body.push(d::el("flex wrap g-6", actions));
     }
     d::el("request-note", body)
 }
@@ -744,28 +866,6 @@ fn quota_text(q: &Value) -> String {
     } else {
         crate::api::sbuf!("Movies ", movies, " · TV series ", series)
     }
-}
-
-fn render_discover_tab(app: AppState, st: ReqState, sug: suggestions::SuggestionsState) -> AnyView {
-    let available = Memo::new(move |_| requests_portal_available(app));
-    d::dyn_v(move || {
-        let mut content = Vec::new();
-        if is_admin(app) && !available.get() {
-            content.push(d::el("card discovery-add", vec![
-                d::el("", vec![
-                    d::h2_cls("workspace-title", vec![d::text("Add to library")]),
-                    d::p_t("workspace-description", "Find a series, movie, channel or podcast, or enter a title manually.".into()),
-                ]),
-                d::btn("btn primary", "Find & Add", move || app.open_find_add("")),
-            ]));
-        }
-        if available.get() {
-            content.push(discover_workspace(app, st, sug));
-        } else {
-            content.push(d::el("card", vec![unavailable(app)]));
-        }
-        d::el("stack discovery-workspace", content)
-    })
 }
 
 fn discover_workspace(app: AppState, st: ReqState, sug: suggestions::SuggestionsState) -> AnyView {
@@ -1486,9 +1586,6 @@ fn render_requests_tab(app: AppState, st: ReqState, sug: suggestions::Suggestion
                 d::div_s("field-hint","Approved titles may still be downloading. Look for Available to start watching.")
             }),
             d::dyn_v_boxed(Box::new(move || {
-                if !requests_portal_available(app) {
-                    return unavailable(app);
-                }
                 let response = match portal_response(app, st.req_items, "Loading requests…") {
                     Ok(value) => value,
                     Err(view) => return view,
@@ -1795,9 +1892,6 @@ fn render_issues_tab(app: AppState, st: ReqState) -> AnyView {
         vec![
             d::div_t("card-title", "Reported issues".to_string()),
             d::dyn_v_boxed(Box::new(move || {
-                if !requests_portal_available(app) {
-                    return unavailable(app);
-                }
                 let response = match portal_response(app, st.issues, "Loading issues…") {
                     Ok(value) => value,
                     Err(view) => return view,
@@ -2875,9 +2969,6 @@ fn render_users_invites_tab(app: AppState, st: ReqState) -> AnyView {
             ),
             defaults_strip,
             d::dyn_v_boxed(Box::new(move || {
-                if !requests_portal_available(app) {
-                    return unavailable(app);
-                }
                 let list = match admin_read(app, st.users, &["users", "items"]) {
                     Ok(rows) => rows,
                     Err(view) => return view,
@@ -3057,15 +3148,9 @@ fn render_users_invites_tab(app: AppState, st: ReqState) -> AnyView {
                             d::btn_dyn_title(
                                 "btn sm primary",
                                 Box::new(move || {
-                                    !requests_portal_available(app) || st.inv_creating.get() || invite_uses(&st.inv_max_uses.get()).is_none()
+                                    st.inv_creating.get() || invite_uses(&st.inv_max_uses.get()).is_none()
                                 }),
-                                Box::new(move || {
-                                    if app.is_module_compiled("requests") {
-                                        "Create invite link"
-                                    } else {
-                                        "Disabled: requests/auth invites not compiled in this build"
-                                    }
-                                }),
+                                Box::new(|| "Create invite link"),
                                 Box::new(move || {
                                     if st.inv_creating.get() {
                                         "Creating..."
@@ -3099,12 +3184,6 @@ fn render_users_invites_tab(app: AppState, st: ReqState) -> AnyView {
             ),
             role_guide(st.inv_role),
             d::dyn_v_boxed(Box::new(move || {
-                if !app.is_module_compiled("requests") {
-                    return d::empty_state("Invites not compiled in this build", "");
-                }
-                if !requests_portal_available(app) {
-                    return unavailable(app);
-                }
                 let mut list = match admin_read(app, st.invites, &["invites", "items"]) {
                     Ok(rows) => rows,
                     Err(view) => return view,
@@ -3201,6 +3280,16 @@ fn render_users_invites_tab(app: AppState, st: ReqState) -> AnyView {
     d::el(
         "",
         vec![
+            d::show_if(
+                move || !requests_portal_available(app),
+                move || {
+                    d::el2(
+                        "flex wrap g-6",
+                        d::div_s("field-hint", "Accounts and invitations still work. Title requests and issue reports are unavailable."),
+                        d::btn("btn sm", "Open Requests setup", move || app.open_modules("requests")),
+                    )
+                },
+            ),
             d::el("two-col", vec![invites_card, users_card]),
             render_user_modal(app, ui),
         ],
@@ -5539,6 +5628,21 @@ mod tests {
     }
 
     #[test]
+    fn disabled_requests_only_offers_working_library_entry_points() {
+        use super::direct_add_source;
+        let modules = [
+            json!({"id":"media-tv","state":"disabled"}),
+            json!({"id":"media-movies","state":"running","compiled":false}),
+            json!({"id":"media-feeds","state":"running","dependency_satisfied":false}),
+            json!({"id":"media-books","state":"running"}),
+            json!({"id":"media-tv","state":"running"}),
+        ];
+        assert_eq!(direct_add_source(&modules[..3]), None);
+        assert_eq!(direct_add_source(&modules[..4]), Some("book"));
+        assert_eq!(direct_add_source(&modules[3..]), Some("all"));
+    }
+
+    #[test]
     fn requests_portal_availability_handles_unknown_modules_only_for_verified_session() {
         let default_auth = AuthSession::default();
         assert!(!is_requests_portal_available(&default_auth, false, false));
@@ -5556,6 +5660,11 @@ mod tests {
         };
         // Portal shell leaves modules empty; verified signed-in requester should be allowed.
         assert!(is_requests_portal_available(&requester, false, false));
+        let admin = AuthSession {
+            is_admin: true,
+            ..requester.clone()
+        };
+        assert!(!is_requests_portal_available(&admin, false, false));
         // When modules are explicitly loaded, never infer over a disabled module.
         assert!(!is_requests_portal_available(&requester, true, false));
         assert!(is_requests_portal_available(&requester, true, true));

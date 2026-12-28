@@ -7,9 +7,9 @@ use crate::state::{
 
 fn guide(page: &Route) -> (&'static str, &'static str) {
     match page {
-        Route::Overview => ("Where to start","Choose Set up Monarr to connect a folder or download client. Use Find & Add for a title. Admins can open Controls → More tools or search by tool name in Find outside Private mode."),
+        Route::Overview => ("Where to start","Open Manage → Setup & modules to connect a folder or download client. On phones, Manage is under More. Use Find & Add for a title or Controls → More tools for other tasks."),
         Route::Library(section)=>match section {
-            LibraryTab::All=>("Add your first titles","Use Find & Add for one title or Import folders to preview matches for existing files. Open Library tools for Library file tools or, with music enabled, Albums and tags."),
+            LibraryTab::All=>("Add your first titles","Use Find & Add for one title. With TV or movies enabled, Import folders previews matches for existing files. Open Library tools for file details and saved filters."),
             LibraryTab::Tv=>("Manage a series","Open a series to see seasons and episodes. Monitoring tells Monarr which episodes to look for. A missing episode has no matching library file yet."),
             LibraryTab::Movies=>("Manage a movie","Open a movie to see its files, available releases and transfers. A movie can be in your library before you have a playable file."),
             LibraryTab::Duplicates=>("Decide which copy to keep","Choose Review duplicates to compare copies. You can restore a file moved to recovery. To reclaim space, delete it from recovery. That step is permanent."),
@@ -22,10 +22,10 @@ fn guide(page: &Route) -> (&'static str, &'static str) {
             RequestsTab::Discover=>("Request something to watch","Open a title to check availability or request it. Follow its progress in Activity → Requests. Admins can save it for later in Watchlist and requests. Requesting it there is optional."),
             RequestsTab::Requests=>("Track a request","Approval may start a download. Admins can open Watchlist and requests from Discover, then choose Requests to edit pending requests or retry failed ones."),
             RequestsTab::Issues=>("Follow up on a problem","Enter the movie or episode and describe what happens and when. Choose Send report, then track its status under Reported issues."),
-            RequestsTab::Users=>("Share access","Choose Requester or Manager and set Max accounts. Create the invite, then open Show link and code. Share it privately because anyone with the link can claim an account."),
+            RequestsTab::Users=>("Share access","Requesters track their own requests. Managers can review everyone’s requests. Choose a role and Max accounts, then Create invite link. Use Copy Invite Link and share it privately."),
         },
         Route::Pipeline(section)=>match section {
-            PipelineTab::Transfers=>("Follow a download","Open a transfer to check progress, files and warnings. Check which files you’ll keep before removing it. For Usenet, open Usenet limits and schedules to preview feed rules and sorting."),
+            PipelineTab::Transfers=>("Follow a download","Open a transfer to check progress, files and warnings. Check which files you’ll keep before removing it. With Usenet enabled, open Client tools → Usenet limits and schedules."),
             PipelineTab::Wanted=>("Find missing files or subtitles","Missing lists monitored items without files. Upgrades lists existing files below your chosen quality. Use Subtitles to check language and provider settings."),
             PipelineTab::CrossSeed=>("Reuse an existing download","Cross-seeding finds another tracker where you can share files you already have. Preview matches and check the file paths before adding a match to your client."),
             PipelineTab::History=>("Trace an action","Use History to see what Monarr tried and why. The blocklist keeps unwanted releases out of future searches. Remove an entry only if you want to allow it again."),
@@ -34,26 +34,101 @@ fn guide(page: &Route) -> (&'static str, &'static str) {
         Route::Globe=>("Read the map","Pins show approximate peer locations. Hide details and Private mode both hide names and networks. Map pins stay visible, including your own location."),
         Route::Ops(section)=>match section {
             OpsTab::Guardian=>("Protect files you still need","Set the sharing time or ratio your tracker requires. Review protected transfers and the cleanup preview before allowing removal."),
-            OpsTab::Automation=>("Review automatic work","Choose the task you want to manage. Check what a rule will affect before enabling it. Use IRC to listen for new releases announced by trackers."),
+            OpsTab::Automation=>("Review automatic work","Check what a rule will affect before enabling it. Open IRC Announcer to check whether Monarr can listen for new releases announced by trackers."),
             OpsTab::Plex=>("Connect Plex","Link your Plex account and choose a server. Check that Plex and Monarr can both see your media folders before syncing the library."),
             OpsTab::LiveTv(section)=>match section{
                 LiveTvSubTab::Dashboard=>("Check live TV","Connect a provider in Sources & Clients. Check active streams here or open Guide to see what’s on."),
                 LiveTvSubTab::Studio=>("Set up channels","Open a channel and use Save Channel for names, numbers and groups. Changes to backup streams need a separate Save Order. Manage providers in Sources & Clients."),
                 LiveTvSubTab::Guide=>("Watch or record","Play channel live shows what’s on now. Select a future show to schedule a recording or a live show to record the rest. For missing listings, sync guide data in Sources & Clients."),
                 LiveTvSubTab::Dvr=>("Manage recordings","Quick Record starts now. New Rule schedules matching shows. Keep latest deletes older files from that rule as recordings finish. Use 0 to keep them all."),
-                LiveTvSubTab::Vod=>("Find on-demand programs","For an empty catalog, turn on Sync Movies & Series in Sources & Clients. Open a title to watch it, save it to the server library or download it in your browser."),
+                LiveTvSubTab::Vod=>("Find on-demand programs","In Sources & Clients, choose Xtream Codes to see Sync Movies & Series. Your provider must offer on-demand titles. Open a title to watch or download it."),
                 LiveTvSubTab::Endpoints=>("Connect a TV player","Open Client links → Issue Token. Choose how your player connects and save the private links or Xtream login when they appear. Later, link templates need your full token."),
             },
         },
         Route::Settings(section)=>match section {
             SettingsTab::Setup=>("Choose what you want to do","Set a folder for existing files or connect a client for new downloads. Modules are features you can turn on or off. Check which other features need a module before disabling it."),
-            SettingsTab::Indexers=>("Add a search source","Choose a preset or enter the service address and key. To contact every enabled service and test its connection, choose Check search sources → Check enabled sources."),
+            SettingsTab::Indexers=>("Add a search source","Choose Add Search Source, then select a preset or enter the service details. Once a source is saved, choose Check search sources → Check enabled sources to test every enabled connection."),
             SettingsTab::Profiles=>("Set preferences by media type","Choose a media type before editing its quality or naming rules. A quality profile tells Monarr which releases to accept and when to stop upgrading."),
             SettingsTab::Vault=>("Store a password or API key","Search for the service even if you haven’t added it yet. Choose Add or Replace, then test the connection if available. Keep your own copy because saved values cannot be shown again."),
-            SettingsTab::Notifications=>("Choose where alerts go","Add a channel or open Set up email. A new channel starts paused so you can send a test first. Enable it when you’re ready to receive automatic updates."),
-            SettingsTab::Transition=>("Move from another app","Scan for apps, then choose Preview import. Switching live services is separate. Open Book and comic backups to preview and save records for review without moving files."),
+            SettingsTab::Notifications=>("Choose where alerts go","Choose Add channel for chat or webhook alerts. New channels start paused so you can test them first. For email, open the email settings and save your mailbox before testing."),
+            SettingsTab::Transition=>("Move from another app","Choose Review scan. Scan and save can replace Vault credentials. Check the results before choosing Preview import. For offline files, open Book and comic backups."),
             SettingsTab::System=>("Check the server","Status shows current issues. Server settings controls storage and safety. Use MCP access to connect a compatible assistant, or Diagnostics to inspect events and slow requests."),
         }
+    }
+}
+
+// Only offer actions available in this installation. The public requests
+// portal has its own navigation and does not mount this admin help dialog.
+fn page_guide(app: AppState, page: &Route) -> (&'static str, &'static str) {
+    if app.modules.with(Vec::is_empty) {
+        return guide(page);
+    }
+    match page {
+        Route::Library(LibraryTab::All) if !["media-tv", "media-movies", "media-music", "media-books", "media-illustrated", "media-feeds"].iter().any(|id| app.module_active(id)) =>
+            ("Media management unavailable", "Open Setup & modules and choose which kinds of media to manage before adding titles."),
+        Route::Library(LibraryTab::Tv) if !app.module_active("media-tv") =>
+            ("Series management unavailable", "Open Setup & modules to check TV series support before monitoring episodes."),
+        Route::Library(LibraryTab::Movies) if !app.module_active("media-movies") =>
+            ("Movie management unavailable", "Open Setup & modules to check movie support before adding titles."),
+        Route::Library(LibraryTab::Youtube) if !app.module_active("media-feeds") =>
+            ("YouTube & Feeds unavailable", "Open module settings to check whether this server can follow channels, podcasts and feeds."),
+        Route::Library(LibraryTab::Collections) if !app.module_active("collections") =>
+            ("Collections unavailable", "Choose Open module settings to check whether Collections is installed and running."),
+        Route::Requests(_) if !app.module_active("requests") => {
+            if !app.is_module_compiled("requests") {
+                ("Requests unavailable", "This server needs a version of Monarr that includes Requests to accept title requests and issue reports.")
+            } else if matches!(page, Route::Requests(RequestsTab::Users)) {
+                ("Share access", "You can manage sign-ins and invites here. To let people request titles or report issues, check Requests in Setup.")
+            } else {
+                ("Requests unavailable", "Open Requests setup to see what the server needs before people can request titles or report issues.")
+            }
+        }
+        Route::Settings(SettingsTab::Indexers) if !app.module_active("indexers") => {
+            if app.is_module_compiled("indexers") {
+                ("Search sources unavailable", "Open indexer setup to check the search service before connecting sites.")
+            } else {
+                ("Search sources unavailable", "You need a version of Monarr that includes Indexers to connect search sources.")
+            }
+        }
+        Route::Settings(SettingsTab::Notifications) if !app.module_active("notifications") => {
+            if app.is_module_compiled("notifications") {
+                ("Choose where alerts go", "Email works independently. For chat alerts or webhooks, choose Open notification module.")
+            } else {
+                ("Set up email", "This installation supports email only. Open the email settings and save your mailbox before testing it.")
+            }
+        }
+        Route::Pipeline(PipelineTab::Transfers) if !app.has_transfer_client() =>
+            ("Connect a download client", "Choose Open setup to check which clients are available and enable one for downloads."),
+        Route::Pipeline(PipelineTab::Wanted) if !app.is_module_compiled("media-subtitles") =>
+            ("Find missing files", "Missing lists monitored items without files. Upgrades lists files below your chosen quality. Unreleased shows titles still to come."),
+        Route::Pipeline(PipelineTab::CrossSeed) if !app.module_active("cross-seed") => {
+            if app.is_module_compiled("cross-seed") {
+                ("Cross-Seed is off", "Choose Open Cross-Seed setup to check what you need before sharing existing files on another tracker.")
+            } else {
+                ("Cross-Seed unavailable", "This installation does not include Cross-Seed.")
+            }
+        }
+        Route::Pipeline(PipelineTab::Swarm) if app.incognito.get() =>
+            ("Private mode is on", "Turn off Private mode to review Mycelium transfers and manage invites."),
+        Route::Pipeline(PipelineTab::Swarm) if !app.module_active("swarm") => {
+            if app.is_module_compiled("swarm") {
+                ("Mycelium is off", "Choose Open Mycelium setup to enable private transfers before inviting anyone.")
+            } else {
+                ("Mycelium unavailable", "This installation does not include Mycelium.")
+            }
+        }
+        Route::Ops(OpsTab::Guardian) if !app.module_active("guardian") =>
+            ("Seeding protection unavailable", "Do not assume it’s safe to remove a transfer. Guardian must be installed and running to review seeding rules and shared files."),
+        Route::Ops(OpsTab::Plex) if !app.module_active("plex") =>
+            ("Plex unavailable", "Check whether your installation includes Plex. Once it’s running, link your account and choose a server."),
+        Route::Ops(OpsTab::LiveTv(_)) if !app.module_active("live-tv") => {
+            if app.is_module_compiled("live-tv") {
+                ("Live TV unavailable", "Check Live TV in Setup before adding a provider. The service needs to be running to watch or record channels.")
+            } else {
+                ("Live TV unavailable", "This installation does not include Live TV.")
+            }
+        }
+        _ => guide(page),
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,8 +154,7 @@ impl Services {
     }
 }
 
-fn help_payload(page: &Route, note: &str, repair: bool) -> Value {
-    let (heading, summary) = guide(page);
+fn help_payload(page: &Route, (heading, summary): (&str, &str), note: &str, repair: bool) -> Value {
     let mut data =
         json!({"page":page.to_path(),"label":page.title(),"what":summary,"element_id":heading});
     if repair {
@@ -164,10 +238,12 @@ fn connected(app: AppState, route: Route, services: Services) -> AnyView {
             } else {
                 "/api/v1/assistant/diagnose"
             };
+            let page = page.get_value();
+            let intro = untrack(|| page_guide(app, &page));
             spawn_req_res(
                 "POST",
                 endpoint.to_string(),
-                Some(help_payload(&page.get_value(), &note, repair)),
+                Some(help_payload(&page, intro, &note, repair)),
                 Box::new(move |res| {
                     let _ = pending.try_set(false);
                     let _ = reply
@@ -369,7 +445,15 @@ pub(super) fn dialog(app: AppState) -> AnyView {
         let Some(page) = app.help_ctx.get() else {
             return sk::empty();
         };
-        let (heading, guide) = guide(&page);
+        let current = page.clone();
+        let intro = sk::dyn_v(move || {
+            let (heading, guide) = page_guide(app, &current);
+            sk::el2(
+                "stack g-6",
+                sk::strong_s(heading),
+                sk::div_s("help-answer", guide),
+            )
+        });
         let find_label = if app.incognito.get() {
             "Go to a page"
         } else {
@@ -386,11 +470,7 @@ pub(super) fn dialog(app: AppState) -> AnyView {
                 sk::btn("btn sm", "Close", close),
             ],
             vec![
-                sk::el2(
-                    "stack g-6",
-                    sk::strong_s(heading),
-                    sk::div_s("help-answer", guide),
-                ),
+                intro,
                 sk::el2(
                     "flex wrap",
                     sk::btn("btn sm", find_label, move || {
@@ -414,13 +494,12 @@ mod tests {
     use super::*;
     #[test]
     fn diagnosis_uses_the_service_question_field_and_repair_uses_a_note() {
-        let request = help_payload(&Route::Overview, "  Why is history empty?  ", false);
+        let intro = guide(&Route::Overview);
+        let request = help_payload(&Route::Overview, intro, "  Why is history empty?  ", false);
         assert_eq!(s_field(&request, &["error_text"]), "Why is history empty?");
         assert_eq!(s_field(&request, &["page"]), "/overview");
-        assert_eq!(
-            s_field(&help_payload(&Route::Overview, "explain", true), &["note"]),
-            "explain"
-        );
+        let repair = help_payload(&Route::Overview, intro, "explain", true);
+        assert_eq!(s_field(&repair, &["note"]), "explain");
     }
     #[test]
     fn assistant_readiness_and_tv_connectivity_are_independent() {

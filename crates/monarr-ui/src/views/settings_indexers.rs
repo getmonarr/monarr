@@ -2745,38 +2745,63 @@ pub fn indexers_workspace() -> AnyView {
 
     let grid = d::dyn_v(move || {
         if !active.get() {
-            let (title, detail) = if app.modules.get().is_empty() {
-                ("Checking indexer status", "Waiting for module information.")
-            } else {
-                match app.module_status("indexers") {
-                    ModuleStatus::Disabled => (
-                        "Indexer searches are disabled",
-                        "Enable the Indexers module to connect or manage search sources.",
-                    ),
-                    ModuleStatus::NotCompiled => (
-                        "Indexers unavailable",
-                        "This installation does not report a compiled Indexers module.",
-                    ),
-                    _ => (
-                        "Indexer service offline",
-                        "Check the module and its dependencies before managing sources.",
-                    ),
-                }
-            };
-            return d::section(
-                "card",
-                vec![
-                    d::h3_t("card-title", title.into()),
-                    d::p_t("workspace-description", detail.into()),
-                    crate::components::dom::el2(
-                        "flex wrap",
-                        d::btn("btn primary", "Open module settings", move || {
-                            app.open_modules("indexers")
+            let status = app.module_status("indexers");
+            if app.modules.with(Vec::is_empty)
+                || matches!(status, ModuleStatus::Starting | ModuleStatus::Stopping)
+            {
+                let title = match status {
+                    ModuleStatus::Starting => "Starting Indexers…",
+                    ModuleStatus::Stopping => "Stopping Indexers…",
+                    _ => "Checking indexer status…",
+                };
+                return d::section(
+                    "card",
+                    vec![
+                        d::h3_t("card-title", title.into()),
+                        d::btn("btn", "Refresh", move || {
+                            super::settings_setup::refresh_modules(app)
                         }),
-                        d::btn("btn", "Refresh", move || app.trigger_refresh()),
-                    ),
-                ],
-            );
+                    ],
+                );
+            }
+            let blocked = app.modules.with(|modules| {
+                modules.iter().any(|m| {
+                    s_field(m, &["id", "name"]).eq_ignore_ascii_case("indexers")
+                        && m.get("dependency_satisfied").and_then(Value::as_bool) == Some(false)
+                })
+            });
+            let (title, detail) = match status {
+                ModuleStatus::NotCompiled => (
+                    "This build doesn’t include Indexers",
+                    "Install a Monarr build with Indexers to connect and manage search sources.",
+                ),
+                _ if blocked => (
+                    "Indexer setup is blocked",
+                    "Open setup to see which modules to enable first.",
+                ),
+                ModuleStatus::Disabled => (
+                    "Indexer searches are disabled",
+                    "Enable Indexers to connect and manage search sources.",
+                ),
+                ModuleStatus::Failed => (
+                    "Indexers couldn’t start",
+                    "Check the error in setup before trying again.",
+                ),
+                _ => (
+                    "Indexer searches are unavailable",
+                    "Check the module status in setup.",
+                ),
+            };
+            let mut body = vec![
+                d::h3_t("card-title", title.into()),
+                d::p_s("workspace-description", detail),
+            ];
+            if status != ModuleStatus::NotCompiled {
+                body.push(d::btn("btn primary", "Open indexer setup", move || {
+                    app.open_modules("indexers")
+                }));
+            }
+            return d::section("card", body);
         }
         let Some(list) = indexers.get() else {
             if failed.get() {
