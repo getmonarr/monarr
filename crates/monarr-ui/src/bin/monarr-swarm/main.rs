@@ -4,6 +4,8 @@
 //! gzipped bundle stays well below the 128 KiB lazy-module budget.
 
 #[cfg(target_arch = "wasm32")]
+mod bindings;
+#[cfg(target_arch = "wasm32")]
 mod bounties;
 #[cfg(target_arch = "wasm32")]
 mod confirm;
@@ -152,6 +154,8 @@ pub(crate) struct PendingConfirm {
     pub action: &'static str,
     pub confirm_token: String,
     pub expires_in_secs: i64,
+    expires_ms: f64,
+    _expiry: Option<bindings::Expiry>,
     pub payload_obj: js_sys::Object,
     pub preview_text: String,
     pub can_apply: bool,
@@ -170,6 +174,7 @@ pub(crate) struct SwarmState {
     pub epoch: u64,
     action: ActionState,
     pub confirm: Option<PendingConfirm>,
+    previewing: bool,
     pub hash_cb: Option<Closure<dyn FnMut()>>,
 }
 
@@ -251,26 +256,46 @@ pub fn mount_swarm(root_selector: &str) -> Result<(), JsValue> {
         epoch: 0,
         action: ActionState::default(),
         confirm: None,
+        previewing: false,
         hash_cb: None,
     }));
 
     for (panel, btn) in st.borrow().tab_btns.clone() {
         let st_c = Rc::clone(&st);
-        let cb = Closure::<dyn FnMut()>::new(move || {
-            let _ = st_c.borrow().win.location().set_hash(panel.key());
-            switch_panel(&st_c, panel);
-        });
-        btn.add_event_listener_with_callback("click", cb.as_ref().unchecked_ref())?;
-        cb.forget();
+        bindings::listen(&btn, "click", move || {
+            // A second click on the open section must not wipe its inputs.
+            if st_c.borrow().active != panel {
+                let _ = st_c.borrow().win.location().set_hash(panel.key());
+                switch_panel(&st_c, panel);
+            }
+        })?;
     }
     {
         let st_c = Rc::clone(&st);
-        let cb = Closure::<dyn FnMut()>::new(move || {
+        bindings::listen(&refresh_btn, "click", move || {
             let panel = st_c.borrow().active;
             switch_panel(&st_c, panel);
-        });
-        refresh_btn.add_event_listener_with_callback("click", cb.as_ref().unchecked_ref())?;
-        cb.forget();
+        })?;
+    }
+    {
+        let st_c = Rc::clone(&st);
+        let body = st.borrow().body.clone();
+        bindings::listen(&body, "input", move || {
+            let mut s = st_c.borrow_mut();
+            if s.action.applying || (!s.previewing && s.confirm.is_none()) {
+                return;
+            }
+            s.action.finish();
+            s.previewing = false;
+            s.confirm = None;
+            drop(s);
+            set_status(&st_c, "Details changed");
+            show_confirm_msg(
+                &st_c,
+                "banner info",
+                "Details changed. Review the updated values before confirming.",
+            );
+        })?;
     }
     {
         let st_c = Rc::clone(&st);
@@ -293,6 +318,7 @@ pub fn mount_swarm(root_selector: &str) -> Result<(), JsValue> {
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen]
 pub fn unmount_swarm() {
+    bindings::unmount();
     STATE.with(|slot| {
         if let Some(st) = slot.borrow_mut().take() {
             let mut s = st.borrow_mut();
@@ -316,6 +342,7 @@ pub(crate) fn switch_panel(st: &Rc<RefCell<SwarmState>>, panel: Panel) {
         s.active = panel;
         s.epoch = s.epoch.wrapping_add(1);
         s.action.panel_changed();
+        s.previewing = false;
         if !s.action.applying {
             s.confirm = None;
             s.confirm_el.set_text_content(Some(""));
@@ -336,6 +363,7 @@ pub(crate) fn switch_panel(st: &Rc<RefCell<SwarmState>>, panel: Panel) {
         }
         s.epoch
     };
+    bindings::release_detached();
     match panel {
         Panel::Standing => standing::load(Rc::clone(st), epoch),
         Panel::Tree => tree::load(Rc::clone(st), epoch),
@@ -365,20 +393,17 @@ pub(crate) fn set_error(st: &Rc<RefCell<SwarmState>>, msg: &str) {
     body.set_text_content(Some(""));
     if let Ok(box_el) = el(&doc, "div", "banner danger") {
         let _ = box_el.set_attribute("role", "alert");
-        if let Ok(span) = el_text(&doc, "span", "f-1", msg) {
+        if let Ok(span) = el_text(&doc, "span", "f-1 sensitive-text", msg) {
             let _ = box_el.append_child(&span);
         }
-        if let Ok(retry) = el_text(&doc, "button", "btn sm", "Retry") {
-            let _ = retry.set_attribute("type", "button");
-            let st_c = Rc::clone(st);
-            let cb = Closure::<dyn FnMut()>::new(move || {
-                let p = st_c.borrow().active;
-                switch_panel(&st_c, p);
-            });
-            let _ = retry.add_event_listener_with_callback("click", cb.as_ref().unchecked_ref());
-            cb.forget();
+        let st_c = Rc::clone(st);
+        if let Ok(retry) = btn_click(&doc, "btn sm", "Retry", move || {
+            let panel = st_c.borrow().active;
+            switch_panel(&st_c, panel);
+        }) {
             let _ = box_el.append_child(&retry);
         }
+        bindings::release_detached();
         let _ = body.append_child(&box_el);
     }
 }
@@ -468,9 +493,7 @@ pub(crate) fn btn_click(
 ) -> Result<Element, JsValue> {
     let b = el_text(doc, "button", cls, label)?;
     b.set_attribute("type", "button")?;
-    let cb = Closure::<dyn FnMut()>::new(on_click);
-    b.add_event_listener_with_callback("click", cb.as_ref().unchecked_ref())?;
-    cb.forget();
+    bindings::listen(&b, "click", on_click)?;
     Ok(b)
 }
 
@@ -630,6 +653,28 @@ pub(crate) async fn api_json(
     js_sys::JSON::parse(&txt).map_err(|_| "Invalid JSON response".to_string())
 }
 
+// Some server errors include the submitted voucher, signed order or payload.
+// Never repeat those values to the screen or hand them to an aria-live region.
+#[cfg(target_arch = "wasm32")]
+fn review_failure(error: &str) -> String {
+    let reason = error.to_ascii_lowercase();
+    let message = if reason.contains("network") {
+        "Couldn’t reach Monarr. Check the connection and review again."
+    } else if reason.contains("denied")
+        || reason.contains("permission")
+        || reason.contains("unauthorized")
+    {
+        "You do not have permission to make this change. Check your account and membership."
+    } else if reason.contains("expired") {
+        "These details have expired. Refresh this section before trying again."
+    } else if reason.contains("balance") || reason.contains("insufficient") {
+        "Check your available points and the amount required before trying again."
+    } else {
+        "Couldn’t prepare the change. Check the details and try again. Nothing was applied."
+    };
+    message.to_string()
+}
+
 /// Executes Phase 1 (dry-run preview) and shows a 2-phase confirmation bar before Phase 2.
 #[cfg(target_arch = "wasm32")]
 pub(crate) fn request_two_phase(
@@ -643,7 +688,9 @@ pub(crate) fn request_two_phase(
             return;
         };
         s.confirm = None;
+        s.previewing = true;
         s.confirm_el.set_text_content(Some(""));
+        bindings::release_detached();
         intent
     };
     obj_set(&payload, "dry_run", JsValue::from_bool(true));
@@ -653,14 +700,24 @@ pub(crate) fn request_two_phase(
         if !st.borrow().action.current(intent) {
             return;
         }
+        st.borrow_mut().previewing = false;
         match res {
             Ok(v) => {
                 let tok = get_str(&v, "confirm_token");
                 if tok.is_empty() {
-                    set_status(&st, "Preview returned no confirm token");
+                    set_status(&st, "Review unavailable");
+                    show_confirm_msg(
+                        &st,
+                        "banner warn",
+                        "Couldn’t prepare this change. Review it again. Nothing was applied.",
+                    );
                     return;
                 }
                 let expires = get_num(&v, "expires_in_secs") as i64;
+                if expires <= 0 {
+                    set_status(&st, "Review expired. Review the action again.");
+                    return;
+                }
                 let preview = get_val(&v, "preview");
                 let repair = endpoint == repairs::ENDPOINT;
                 if repair && get_bool(&preview, "existing") {
@@ -679,11 +736,14 @@ pub(crate) fn request_two_phase(
                     set_status(&st, "Review unavailable");
                     return;
                 };
+                let timer = bindings::Expiry::new(&st, intent, expires);
                 st.borrow_mut().confirm = Some(PendingConfirm {
                     endpoint: endpoint.to_string(),
                     action,
                     confirm_token: tok,
                     expires_in_secs: expires,
+                    expires_ms: js_sys::Date::now() + expires as f64 * 1000.0,
+                    _expiry: timer,
                     payload_obj: payload,
                     preview_text,
                     can_apply,
@@ -702,7 +762,7 @@ pub(crate) fn request_two_phase(
                 let message = if endpoint.ends_with("/redeem") {
                     "Check the voucher and membership status before trying again.".to_string()
                 } else {
-                    format!("Review failed. {e}")
+                    review_failure(&e)
                 };
                 show_confirm_msg(&st, "banner danger", &message);
                 set_status(&st, "Preview failed");
@@ -716,10 +776,27 @@ fn show_confirm_msg(st: &Rc<RefCell<SwarmState>>, cls: &str, msg: &str) {
     let doc = st.borrow().doc.clone();
     let box_el = st.borrow().confirm_el.clone();
     box_el.set_text_content(Some(""));
-    if let Ok(b) = el_text(&doc, "div", cls, msg) {
+    bindings::release_detached();
+    if let Ok(b) = el_text(&doc, "div", &format!("{cls} sensitive-text"), msg) {
         let _ = b.set_attribute("role", "status");
         let _ = box_el.append_child(&b);
     }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn expire(st: &Rc<RefCell<SwarmState>>, intent: u64) {
+    let mut s = st.borrow_mut();
+    if !s.action.current(intent) || s.confirm.take().is_none() {
+        return;
+    }
+    s.action.finish();
+    drop(s);
+    show_confirm_msg(
+        st,
+        "banner warn",
+        "This review expired. Review the action again to continue.",
+    );
+    set_status(st, "Review expired");
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -752,7 +829,11 @@ fn render_confirm(st: &Rc<RefCell<SwarmState>>, intent: u64) {
             "More space may be needed".into()
         }
     } else {
-        format!("{action}? · Review valid for {ttl}s")
+        if ttl >= 60 && ttl % 60 == 0 {
+            format!("{action}? · Review expires in {} min", ttl / 60)
+        } else {
+            format!("{action}? · Review expires in {ttl} seconds")
+        }
     };
     if let Ok(h) = el_text(&doc, "strong", "", &title) {
         let _ = panel.append_child(&h);
@@ -773,6 +854,16 @@ fn render_confirm(st: &Rc<RefCell<SwarmState>>, intent: u64) {
                     == Some("true")
                 {
                     set_status(&st_ok, "Turn off Private mode to review the details first.");
+                    return;
+                }
+                // A background tab may delay the expiry timer.
+                if st_ok
+                    .borrow()
+                    .confirm
+                    .as_ref()
+                    .is_some_and(|c| js_sys::Date::now() >= c.expires_ms)
+                {
+                    expire(&st_ok, intent);
                     return;
                 }
                 let (c, epoch) = {
@@ -845,11 +936,11 @@ fn render_confirm(st: &Rc<RefCell<SwarmState>>, intent: u64) {
                                 );
                             }
                         }
-                        Err(e) => {
+                        Err(_) => {
                             let e = if c.endpoint.contains("/vouchers/") {
                                 "Check pending vouchers.".to_string()
                             } else {
-                                e
+                                String::new()
                             };
                             if c.endpoint == repairs::ENDPOINT
                                 && st_r.borrow().active == Panel::Standing
@@ -878,6 +969,7 @@ fn render_confirm(st: &Rc<RefCell<SwarmState>>, intent: u64) {
                 s.action.finish();
                 s.confirm_el.set_text_content(Some(""));
                 s.status_el.set_text_content(Some("Cancelled"));
+                bindings::release_detached();
             },
         ) {
             let _ = row.append_child(&cancel_btn);

@@ -36,3 +36,13 @@
   .swarm-depth-3 { margin-left: 1.75rem; }
   .swarm-depth-4 { margin-left: 2.25rem; }
 }
+
+.swarm-shell :is(.swarm-field,.swarm-clock,.swarm-tree-row > div) { min-width: 0; overflow-wrap: anywhere; }
+.swarm-shell button { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+.swarm-confirm { scroll-margin-top: calc(var(--topbar-h) + .75rem); }
+@media (max-width: 640px) {
+  .swarm-tabs { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); }
+  .swarm-tree-row { grid-template-columns: minmax(0,1fr); }
+  .swarm-form-grid { grid-template-columns: minmax(0,1fr); }
+  .swarm-shell .swarm-badge { white-space: normal; }
+}

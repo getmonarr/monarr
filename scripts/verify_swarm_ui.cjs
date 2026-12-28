@@ -430,7 +430,7 @@ function startServer(assets, state) {
           preview: p === '/api/v1/swarm/file-repairs' ? {
             file_count: 2, name: 'Local repair fixture', destination: '/fixture/private/seed',
             required_bytes: 1048576, free_bytes: 8388608, can_rebuild: true,
-          } : { path: p, fields: body },
+          } : p === '/api/v1/swarm/flags' ? { bond_mbp: 100_000 } : { path: p, fields: body },
         });
       }
       assert.ok(body.confirm_token && state.confirmTokens.has(body.confirm_token), 'valid confirm_token required');
@@ -591,6 +591,12 @@ async function main() {
     );
     await setPrefs(page, 'dark', 'comfortable', false);
     await page.screenshot({ path: path.join(SHOT_DIR, 'swarm_desktop_dark_standing.png'), fullPage: true });
+    const estimateChecks = () => state.swarmApiRequests.filter(p => p === '/api/v1/swarm/ignition').length;
+    await page.getByText('Connection details and activity checks', { exact: true }).click();
+    assert.equal(estimateChecks(), 0, 'loading status and opening details must not query hosted billing');
+    await page.getByRole('button', { name: 'Check member estimate' }).click();
+    await page.getByText(/Activated members · 450-454/).waitFor();
+    assert.equal(estimateChecks(), 1, 'only an explicit estimate check may query hosted billing');
     assert.equal(await page.getByRole('button', { name: 'Review voucher check' }).count(), 0);
     await page.getByText('Redeem a voucher', { exact: true }).click();
     await page.locator('input[type="password"]').fill('svch1.test-voucher-value');
@@ -602,6 +608,7 @@ async function main() {
     state.voucherPending = true;
     await page.locator('.swarm-shell').getByRole('button', { name: 'Refresh', exact: true }).click();
     await page.getByText('Voucher awaiting confirmation').waitFor();
+    assert.equal(estimateChecks(), 1, 'refresh must not repeat the billing check');
     assert.equal(await page.locator('.swarm-shell input[type=password]').count(), 0);
     await page.getByRole('button', { name: 'Review voucher check' }).click();
     await page.waitForSelector('.swarm-confirm');
@@ -642,12 +649,24 @@ async function main() {
     assert.equal(await page.getByRole('button', { name: 'Review withdrawal' }).count(), 0);
     await page.getByText('Request a title with points', { exact: true }).click();
     assert.equal(await page.getByRole('combobox', { name: 'Media type' }).locator('option').count(), 5);
+    await page.getByText('Report a release problem', { exact: true }).click();
+    await page.getByLabel('Release ID (info hash)').fill('b'.repeat(40));
+    await page.getByRole('combobox', { name: 'What went wrong?' }).selectOption({ label: 'Poor audio quality' });
+    await page.getByRole('button', { name: 'Review report' }).click();
+    const report = await page.locator('.swarm-confirm').innerText();
+    assert.ok(report.includes('Poor audio quality') && report.includes('100 BP'), 'confirm the chosen problem and bond');
+    // A change after review must withdraw the old confirmation without a POST.
+    const appliedBeforeEdit = state.appliedActions.filter(c => c.path === '/api/v1/swarm/flags').length;
+    await page.getByLabel('Release ID (info hash)').fill('c'.repeat(40));
+    await page.getByText('Details changed. Review the updated values before confirming.').waitFor();
+    assert.equal(await page.locator('.swarm-confirm').count(), 0);
+    assert.equal(state.appliedActions.filter(c => c.path === '/api/v1/swarm/flags').length, appliedBeforeEdit);
     // Sharing rules panel + dry-run batch preview
     await page.getByRole('tab', { name: 'Sharing rules' }).click();
     await page.getByText('How private sources stay separate', { exact: true }).click();
     await page.getByText('Exclusive Source Gate', { exact: true }).waitFor();
     await page.getByRole('button', { name: 'Check imported files' }).click();
-    await page.getByText('2 checked · 1 would publish · 0 would cross-seed · 1 excluded').waitFor();
+    await page.getByText('2 checked · 1 potentially eligible · 1 skipped in this check').waitFor();
     await page.getByText('File decisions and reasons').click();
     await page.getByText(/test-2 · Exclusive source/).waitFor();
     await page.screenshot({ path: path.join(SHOT_DIR, 'swarm_desktop_dark_ingest.png'), fullPage: true });

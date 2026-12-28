@@ -2,9 +2,9 @@
 //! Ignition bucket, obligations, Cryo-Freeze, and voucher redemption.
 
 use crate::{
-    add, api_json, badge, btn_click, el, el_text, fmt_mbp, fmt_ttl, get_arr, get_bool, get_num,
-    get_str, get_val, is_live, labeled_input, metric, now_hhmm, obj_set, request_two_phase,
-    set_error, set_status, SwarmState,
+    add, api_json, badge, btn_click, el, el_text, fmt_mbp, fmt_ttl, get_arr, get_bool, get_str,
+    get_val, is_live, labeled_input, metric, now_hhmm, obj_set, request_two_phase, set_error,
+    set_status, SwarmState,
 };
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -14,17 +14,23 @@ use wasm_bindgen_futures::spawn_local;
 pub(crate) fn load(st: Rc<RefCell<SwarmState>>, epoch: u64) {
     spawn_local(async move {
         let standing = api_json("GET", "/api/v1/swarm/standing", None).await;
-        let ignition = api_json("GET", "/api/v1/swarm/ignition", None).await;
-        let status = api_json("GET", "/api/v1/swarm/status", None).await;
         if !is_live(&st, epoch) {
             return;
         }
         match standing {
             Ok(data) => {
-                let _ = render(&st, &data, ignition.ok().as_ref(), status.ok().as_ref());
+                let status = if get_val(&data, "peer_transport_available").as_bool().is_none() {
+                    api_json("GET", "/api/v1/swarm/status", None).await.ok()
+                } else {
+                    None
+                };
+                if !is_live(&st, epoch) {
+                    return;
+                }
+                let _ = render(&st, &data, status.as_ref());
                 set_status(&st, &now_hhmm());
             }
-            Err(e) => set_error(&st, &format!("Could not load standing: {e}")),
+            Err(_) => set_error(&st, "Could not load membership status. Check the server connection and administrator access."),
         }
         crate::repairs::load(st, epoch);
     });
@@ -43,58 +49,101 @@ fn clock_card(
     Ok(c)
 }
 
+// This optional read can contact a hosted service. Keep it separate from
+// loading membership, local transfers and repairs.
+fn member_estimate(doc: &web_sys::Document) -> Result<web_sys::Element, JsValue> {
+    let group = el(doc, "div", "stack")?;
+    add(&group, &el_text(doc, "p", "field-hint",
+        "This optional check contacts the configured billing service for a network-wide estimate.")?)?;
+    let result = el(doc, "div", "field-hint")?;
+    result.set_attribute("role", "status")?;
+    let output = result.clone();
+    add(
+        &group,
+        &btn_click(doc, "btn sm", "Check member estimate", move || {
+            if result.has_attribute("aria-busy") {
+                return;
+            }
+            let _ = result.set_attribute("aria-busy", "true");
+            result.set_text_content(Some("Checking member estimate…"));
+            let result = result.clone();
+            spawn_local(async move {
+                let reply = api_json("GET", "/api/v1/swarm/ignition", None).await;
+                let message = match reply {
+                    Ok(data) => {
+                        let bucket = get_str(&data, "ignition_bucket");
+                        let estimate = match bucket.as_str() {
+                            "Ignited" => "Member threshold reached".into(),
+                            "" => "Member estimate unavailable".into(),
+                            _ => format!("Activated members · {bucket}"),
+                        };
+                        match get_val(&data, "strikes_paused").as_bool() {
+                            Some(true) => format!("{estimate} · Penalties paused"),
+                            Some(false) => format!("{estimate} · Penalties active"),
+                            None => estimate,
+                        }
+                    }
+                    Err(_) => "The billing service could not provide an estimate.".into(),
+                };
+                result.set_text_content(Some(&message));
+                let _ = result.remove_attribute("aria-busy");
+            });
+        })?,
+    )?;
+    add(&group, &output)?;
+    Ok(group)
+}
+
 fn render(
     st: &Rc<RefCell<SwarmState>>,
     data: &JsValue,
-    ignition: Option<&JsValue>,
     status: Option<&JsValue>,
 ) -> Result<(), JsValue> {
     let doc = st.borrow().doc.clone();
     let body = st.borrow().body.clone();
     body.set_text_content(Some(""));
 
-    let state_code = get_num(data, "standing_state") as u8;
+    let state_code = get_val(data, "standing_state").as_f64().map(|n| n as u8);
     let standing_lbl = {
         let s = get_str(data, "standing_label");
         if s.is_empty() {
             match state_code {
-                0 => "Good Standing".to_string(),
-                1 => "Caution".to_string(),
-                _ => "Urgent".to_string(),
+                Some(0) => "Good standing".to_string(),
+                Some(1) => "Check membership".to_string(),
+                Some(2) => "Needs attention".to_string(),
+                _ => "Membership status unavailable".to_string(),
             }
         } else {
             s
         }
     };
     let (tone, sym) = match state_code {
-        0 => ("is-ok", "✓"),
-        1 => ("is-warn", "▲"),
-        _ => ("is-danger", "✕"),
+        Some(0) => ("is-ok", "✓"),
+        Some(2) => ("is-danger", "✕"),
+        _ => ("is-warn", "▲"),
     };
 
     let head = el(&doc, "div", "flex wrap ai-c")?;
-    add(&head, &badge(&doc, tone, sym, &standing_lbl)?)?;
+    let label = match standing_lbl.as_str() {
+        "Epoch key unavailable" => "Connection key unavailable",
+        "No active lease" if get_str(data, "lease_standing") == "SEED_ONLY" => "Sharing only",
+        "No active lease" => "Membership inactive",
+        "Paused" if !get_bool(data, "cryo_active") => "Automatic sharing paused",
+        "Paused" => "Downloads and automatic sharing paused",
+        _ => &standing_lbl,
+    };
+    add(&head, &badge(&doc, tone, sym, label)?)?;
     let p2p_online = status
         .and_then(|v| get_val(v, "peer_transport_available").as_bool())
-        .or_else(|| get_val(data, "peer_transport_available").as_bool())
-        .unwrap_or(false);
-    if p2p_online {
-        add(
-            &head,
-            &badge(&doc, "is-ok", "●", "Peer connections available")?,
-        )?;
-    } else {
-        add(
-            &head,
-            &badge(
-                &doc,
-                "is-warn",
-                "▲",
-                "Peers offline · New transfers wait here",
-            )?,
-        )?;
-    }
-    if get_bool(data, "cryo_active") {
+        .or_else(|| get_val(data, "peer_transport_available").as_bool());
+    let (tone, symbol, peer_label) = match p2p_online {
+        Some(true) => ("is-ok", "●", "Peer connections available"),
+        Some(false) => ("is-warn", "▲", "Peers offline · New transfers wait here"),
+        None => ("is-info", "●", "Peer status unavailable"),
+    };
+    add(&head, &badge(&doc, tone, symbol, peer_label)?)?;
+    let paused = get_bool(data, "cryo_active");
+    if paused && standing_lbl != "Paused" {
         add(
             &head,
             &badge(
@@ -105,10 +154,18 @@ fn render(
             )?,
         )?;
     }
-    if get_bool(data, "activation_proof_claimed") {
-        add(&head, &badge(&doc, "is-ok", "●", "Activation verified")?)?;
-    }
     add(&body, &head)?;
+    let guidance = match standing_lbl.as_str() {
+        "Not enrolled" => "Ask your sponsor for an invitation. Enroll this device from the server’s Mycelium command line, then refresh. Keep the invitation private.",
+        "No active lease" => "Renew this device’s membership with your sponsor before starting new transfers.",
+        "Epoch key unavailable" => "Ask your network administrator for a current connection key, then refresh.",
+        "Debt outstanding" => "Check the points owed below and review your sharing deadlines.",
+        "Paused" if !paused => "Check Sharing rules to see why automatic sharing is paused.",
+        _ => "",
+    };
+    if !guidance.is_empty() {
+        add(&body, &el_text(&doc, "p", "field-hint", guidance)?)?;
+    }
 
     let clocks = el(&doc, "div", "swarm-clocks")?;
     let primary = el(&doc, "div", "swarm-clocks")?;
@@ -151,36 +208,9 @@ fn render(
         &clocks,
         &clock_card(
             &doc,
-            "Last sharing check",
+            "Response margin",
             &metric(data, "pos_wake_margin_ms", |n| format!("{n} ms")),
-            "Time left before the response deadline",
-        )?,
-    )?;
-    let bucket = ignition
-        .map(|v| get_str(v, "ignition_bucket"))
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| get_str(data, "ignition_bucket"));
-    let strikes_note = ignition
-        .and_then(|v| get_val(v, "strikes_paused").as_bool())
-        .map(|paused| {
-            if paused {
-                "Penalties are currently paused"
-            } else {
-                "Penalties are active"
-            }
-        })
-        .unwrap_or("Estimated range");
-    add(
-        &clocks,
-        &clock_card(
-            &doc,
-            "Activated members",
-            if bucket.is_empty() {
-                "Unavailable"
-            } else {
-                &bucket
-            },
-            strikes_note,
+            "Time to spare at the last sharing check",
         )?,
     )?;
     add(
@@ -188,18 +218,26 @@ fn render(
         &clock_card(
             &doc,
             "Available points",
-            &fmt_mbp(get_num(data, "balance_mbp")),
+            &metric(data, "balance_mbp", fmt_mbp),
             &format!(
                 "Owed {} · {} withdrawals in 90 days",
-                fmt_mbp(get_num(data, "unpaid_clawback_debt_mbp")),
-                get_num(data, "self_retract_count_90d") as i64
+                metric(data, "unpaid_clawback_debt_mbp", fmt_mbp),
+                metric(data, "self_retract_count_90d", |n| n.to_string())
             ),
         )?,
     )?;
-    add(&body, &primary)?;
+    if standing_lbl != "Not enrolled" {
+        add(&body, &primary)?;
+    }
     let diagnostics = crate::disclosure(&doc, "Connection details and activity checks")?;
+    if get_bool(data, "activation_proof_claimed") {
+        add(
+            &diagnostics,
+            &badge(&doc, "is-ok", "●", "Activation verified")?,
+        )?;
+    }
     add(&diagnostics, &clocks)?;
-    add(&body, &diagnostics)?;
+    add(&diagnostics, &member_estimate(&doc)?)?;
 
     // Obligations table
     let obs = get_arr(data, "obligations");
@@ -208,7 +246,17 @@ fn render(
         &ob_card,
         &el_text(&doc, "h3", "card-title", "Files you agreed to share")?,
     )?;
-    if obs.length() == 0 {
+    if !js_sys::Array::is_array(&get_val(data, "obligations")) {
+        add(
+            &ob_card,
+            &el_text(
+                &doc,
+                "p",
+                "field-hint",
+                "Sharing requirements unavailable. Refresh before removing files.",
+            )?,
+        )?;
+    } else if obs.length() == 0 {
         add(
             &ob_card,
             &el_text(
@@ -220,7 +268,7 @@ fn render(
         )?;
     } else {
         add(&ob_card, &el_text(&doc, "p", "field-hint",
-            "Keep unfinished files available until the required sharing time is verified. Deadlines are shown in UTC.")?)?;
+            "Keep each file available until its required sharing time is verified. Deadlines use UTC.")?)?;
         let wrap = el(&doc, "div", "swarm-table-wrap")?;
         let table = el(&doc, "table", "swarm-table")?;
         let thead = el(&doc, "thead", "")?;
@@ -244,10 +292,11 @@ fn render(
             add(&tr, &t_cell)?;
             let status = get_str(&item, "status");
             let (bt, bs, label) = match status.as_str() {
-                "cleared" => ("is-ok", "✓", "Complete"),
+                "cleared" | "completed" => ("is-ok", "✓", "Complete"),
                 "waived_tombstone" => ("is-ok", "✓", "No longer required"),
                 "seeding" | "active" => ("is-info", "●", "Keep available"),
-                _ => ("is-warn", "▲", status.as_str()),
+                "expired" | "overdue" => ("is-warn", "▲", "Deadline passed"),
+                _ => ("is-warn", "▲", "Check sharing status"),
             };
             let s_td = el(&doc, "td", "")?;
             add(&s_td, &badge(&doc, bt, bs, label)?)?;
@@ -295,26 +344,38 @@ fn render(
         add(&wrap, &table)?;
         add(&ob_card, &wrap)?;
     }
-    add(&body, &ob_card)?;
+    if standing_lbl != "Not enrolled" || obs.length() > 0 {
+        add(&body, &ob_card)?;
+    }
 
     // Cryo-Freeze + Voucher Redemption (2-phase)
     let actions = el(&doc, "div", "swarm-form-grid")?;
 
-    let cryo_card = el(&doc, "div", "card stack")?;
-    add(
-        &cryo_card,
-        &el_text(&doc, "h3", "card-title", "Pause new activity")?,
+    let cryo_card = crate::disclosure(
+        &doc,
+        if paused {
+            "Resume new activity"
+        } else {
+            "Pause new activity"
+        },
     )?;
+    if paused {
+        cryo_card.set_attribute("open", "")?;
+    }
     add(
         &cryo_card,
         &el_text(
             &doc,
             "p",
             "field-hint",
-            "Pause downloads, checks and automatic sharing. Existing seeding obligations continue. Resume paused transfers individually after lifting the hold.",
+            if paused {
+                "Resuming allows new downloads, checks and automatic sharing. Resume each paused transfer separately."
+            } else {
+                "Pause downloads, checks and automatic sharing. You still need to share files you agreed to keep available."
+            },
         )?,
     )?;
-    let enable = !get_bool(data, "cryo_active");
+    let enable = !paused;
     let label = if enable {
         "Review pause"
     } else {
@@ -329,9 +390,11 @@ fn render(
             request_two_phase(Rc::clone(&st_cryo), "/api/v1/swarm/cryo-freeze", p);
         })?,
     )?;
-    add(&actions, &cryo_card)?;
+    if standing_lbl != "Not enrolled" || paused {
+        add(&actions, &cryo_card)?;
+    }
 
-    let v_card = el(&doc, "div", "card stack")?;
+    let v_card = el(&doc, "div", "stack")?;
     let pending = get_bool(data, "has_pending_voucher")
         || status.is_some_and(|s| get_bool(s, "has_pending_voucher"));
     if pending {
@@ -349,11 +412,12 @@ fn render(
                 request_two_phase(Rc::clone(&st_rec), "/api/v1/swarm/vouchers/reconcile", p);
             })?,
         )?;
-    } else {
+    } else if standing_lbl != "Not enrolled" {
         let voucher = crate::disclosure(&doc, "Redeem a voucher")?;
         add(&voucher, &el_text(&doc, "p", "field-hint",
-            "Paste your code to review it. The field clears when you request a preview. Confirm separately to redeem.")?)?;
-        let (vw, vi) = labeled_input(&doc, "Voucher token", "svch1.…", "password")?;
+            "Keep your code private. Preview clears this field. Confirm separately to send it to the billing service.")?)?;
+        let (vw, vi) = labeled_input(&doc, "Voucher code", "svch1.…", "password")?;
+        vi.set_attribute("autocomplete", "off")?;
         add(&voucher, &vw)?;
         let st_v = Rc::clone(st);
         add(
@@ -363,7 +427,8 @@ fn render(
                 vi.set_value("");
                 let trimmed = tok.trim();
                 if trimmed.is_empty() {
-                    set_status(&st_v, "Enter a voucher token first");
+                    set_status(&st_v, "Enter a voucher code first.");
+                    let _ = vi.focus();
                     return;
                 }
                 let p = js_sys::Object::new();
@@ -373,8 +438,13 @@ fn render(
         )?;
         add(&v_card, &voucher)?;
     }
-    add(&actions, &v_card)?;
-    add(&body, &actions)?;
+    if pending || standing_lbl != "Not enrolled" {
+        add(&actions, &v_card)?;
+    }
+    if pending || paused || standing_lbl != "Not enrolled" {
+        add(&body, &actions)?;
+    }
+    add(&body, &diagnostics)?;
 
     Ok(())
 }
