@@ -16,6 +16,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+mod interrupted;
 mod subtitles;
 use subtitles::Subtitles;
 
@@ -62,6 +63,9 @@ impl CleanupSession {
 pub enum ReviewedDeleteError {
     FleetBlocker(Box<FleetPayloadBlocker>),
     Held(MonarrError),
+    /// The operation reached the commit phase. Only reconciliation can say
+    /// whether a failed purge actually removed the file.
+    OutcomeUnknown,
 }
 
 impl ReviewedDeleteError {
@@ -69,6 +73,7 @@ impl ReviewedDeleteError {
         match self {
             Self::FleetBlocker(b) => MonarrError::Policy(b.message),
             Self::Held(err) => err,
+            Self::OutcomeUnknown => MonarrError::Policy(interrupted::UNKNOWN.into()),
         }
     }
 }
@@ -537,6 +542,80 @@ impl PackGuard {
     }
 }
 
+/// Both the original commit and a later catalog-only repair must prove the
+/// same ownership, pairing, subtitle rows and current episode pointer.
+fn record_retirement(
+    tx: &monarr_db::rusqlite::Transaction<'_>,
+    old: &str,
+    new: &str,
+    p: &LocalPair,
+    subtitles: &Subtitles,
+    verified_same_res: bool,
+) -> Result<()> {
+    let pair_ok = if verified_same_res {
+        lookup_same_resolution_bound(tx, old, new)?.as_ref() == Some(p)
+    } else {
+        lookup_bound(tx, old, new, Original::Reviewed)?.as_ref() == Some(p)
+    };
+    if !pair_ok
+        || &subtitles::load(tx, old, new)? != subtitles
+        || tx
+            .execute(
+                "UPDATE media_files SET superseded=1 WHERE id=?1 AND superseded=0",
+                [old],
+            )
+            .map_err(db_error)?
+            != 1
+    {
+        return Err(held());
+    }
+    if verified_same_res {
+        if let Some(node_id) = &p.node_id {
+            let now = Utc::now().to_rfc3339();
+            let updated = tx
+            .execute(
+                "UPDATE catalog_nodes
+                 SET domain_meta_json = json_set(
+                         json_remove(
+                             CASE WHEN json_valid(domain_meta_json) AND json_type(domain_meta_json)='object'
+                                  THEN domain_meta_json ELSE '{}' END,
+                             '$.dated_tv_file_id', '$.dated_tv_observation'
+                         ),
+                         '$.episode_file_id', ?2
+                     ),
+                     updated_at = ?3
+                 WHERE id = ?1 AND catalog_item_id = ?4
+                   AND (domain_meta_json IS NULL OR (
+                       json_valid(domain_meta_json) AND json_type(domain_meta_json)='object'
+                       AND (json_extract(domain_meta_json,'$.episode_file_id') IS NULL
+                            OR json_extract(domain_meta_json,'$.episode_file_id') IN (?5,?2))
+                       AND (json_extract(domain_meta_json,'$.dated_tv_file_id') IS NULL
+                            OR json_extract(domain_meta_json,'$.dated_tv_file_id') IN (?5,?2))))",
+                params![node_id, new, &now, &p.item, old],
+            )
+            .map_err(db_error)?;
+            let pointed: Option<String> = tx
+            .query_row(
+                "SELECT json_extract(domain_meta_json,'$.episode_file_id') FROM catalog_nodes WHERE id=?1",
+                [node_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(db_error)?
+            .flatten();
+            if updated != 1 || pointed.as_deref() != Some(new) {
+                return Err(held());
+            }
+        }
+    }
+    tx.execute(
+        "DELETE FROM kv_settings WHERE key=?1",
+        [format!("{RELEASED}{old}")],
+    )
+    .map_err(db_error)?;
+    Ok(())
+}
+
 impl GuardianEngine {
     async fn verified_originals(
         &self,
@@ -569,6 +648,9 @@ impl GuardianEngine {
                     .iter()
                     .map(|req| {
                         let (old, new) = (req.old.as_str(), req.keep.as_str());
+                        if interrupted::pending(c, old, new)? {
+                            return Ok(Err(interrupted::UNKNOWN.into()));
+                        }
                         let pair = if req.same_resolution {
                             let Some(pair) = lookup_same_resolution_bound(c, old, new)? else {
                                 return Ok(Err(hold_reason_same_resolution(c, old, new)?));
@@ -1079,95 +1161,46 @@ impl GuardianEngine {
         {
             return Err(held().into());
         }
-        let key = format!("{DELETED}{old}");
-        let mut receipt = accounting::annotate(json!({
-            "state":"pending","old":old,"replacement":new,"original":a.path,"identity":identity,
-            "download":released.as_ref().map(|r| &r.download),
-            "hash":released.as_ref().map(|r| &r.info_hash),"subtitles":subtitles.own,
-            "target_resolution":policy.target_resolution,"review":expected,"at":Utc::now()}));
-        if verified_same_res {
-            receipt["same_resolution"] = json!(true);
-        }
-        // The intent is on disk before the first unlink. An interrupted attempt
-        // stays pending and is never counted as freed space.
-        self.db.set_kv(&key, &receipt).await?;
         self.transfers
             .verify_batch_payloads_with_snapshot(&session.fleet, released_hash, &targets)
             .await
             .map_err(map_payload_err)?;
+        let playing = self.playback_hold().ok_or_else(held)?;
+        let key = format!("{DELETED}{old}");
+        let evidence = interrupted::Evidence::capture(
+            &p,
+            &files,
+            released.as_ref(),
+            &subtitles,
+            &subtitle_files,
+        )?;
+        let mut receipt = accounting::annotate(json!({
+            "state":"pending","old":old,"replacement":new,"original":a.path,"identity":identity,
+            "download":released.as_ref().map(|r| &r.download),
+            "hash":released.as_ref().map(|r| &r.info_hash),"subtitles":subtitles.own,
+            "target_resolution":policy.target_resolution,"review":expected,"at":Utc::now(),
+            "evidence": evidence,
+        }));
+        if verified_same_res {
+            receipt["same_resolution"] = json!(true);
+        }
+        // Publish before unlink, without ever overwriting a previous uncertain outcome.
+        let pending = interrupted::begin(&self.db, receipt).await?;
+        let mut receipt = pending.clone();
         receipt["state"] = json!("deleted");
         receipt["freed_bytes"] = json!(identity.size_bytes);
         let receipt = accounting::annotate(receipt);
-        let playing = self.playback_hold().ok_or_else(held)?;
         let (old, new, identity) = (old.to_owned(), new.to_owned(), identity.clone());
         let bytes = identity.size_bytes;
-        self.db
+        let outcome = self
+            .db
             .with_conn(move |conn| {
                 let tx = conn
                     .transaction_with_behavior(TransactionBehavior::Immediate)
                     .map_err(db_error)?;
-                let pair_ok = if verified_same_res {
-                    lookup_same_resolution_bound(&tx, &old, &new)?.as_ref() == Some(&p)
-                } else {
-                    lookup_bound(&tx, &old, &new, Original::Reviewed)?.as_ref() == Some(&p)
-                };
-                if !pair_ok
-                    || subtitles::load(&tx, &old, &new)? != subtitles
-                    || tx
-                        .execute(
-                            "UPDATE media_files SET superseded=1 WHERE id=?1 AND superseded=0",
-                            [&old],
-                        )
-                        .map_err(db_error)?
-                        != 1
-                {
-                    return Err(held());
-                }
-                if verified_same_res {
-                    if let Some(node_id) = &p.node_id {
-                        let now = Utc::now().to_rfc3339();
-                        let updated = tx
-                            .execute(
-                                "UPDATE catalog_nodes
-                                 SET domain_meta_json = json_set(
-                                         json_remove(
-                                             CASE WHEN json_valid(domain_meta_json) AND json_type(domain_meta_json)='object'
-                                                  THEN domain_meta_json ELSE '{}' END,
-                                             '$.dated_tv_file_id', '$.dated_tv_observation'
-                                         ),
-                                         '$.episode_file_id', ?2
-                                     ),
-                                     updated_at = ?3
-                                 WHERE id = ?1 AND catalog_item_id = ?4
-                                   AND (domain_meta_json IS NULL OR (
-                                       json_valid(domain_meta_json) AND json_type(domain_meta_json)='object'
-                                       AND (json_extract(domain_meta_json,'$.episode_file_id') IS NULL
-                                            OR json_extract(domain_meta_json,'$.episode_file_id') IN (?5,?2))
-                                       AND (json_extract(domain_meta_json,'$.dated_tv_file_id') IS NULL
-                                            OR json_extract(domain_meta_json,'$.dated_tv_file_id') IN (?5,?2))))",
-                                params![node_id, &new, &now, &p.item, &old],
-                            )
-                            .map_err(db_error)?;
-                        let pointed: Option<String> = tx
-                            .query_row(
-                                "SELECT json_extract(domain_meta_json,'$.episode_file_id') FROM catalog_nodes WHERE id=?1",
-                                [node_id],
-                                |r| r.get(0),
-                            )
-                            .optional()
-                            .map_err(db_error)?
-                            .flatten();
-                        if updated != 1 || pointed.as_deref() != Some(new.as_str()) {
-                            return Err(held());
-                        }
-                    }
-                }
+                interrupted::require_current(&tx, &key, &pending)?;
+                record_retirement(&tx, &old, &new, &p, &subtitles, verified_same_res)?;
                 Database::set_kv_tx(&tx, &key, &receipt)?;
-                tx.execute(
-                    "DELETE FROM kv_settings WHERE key=?1",
-                    [format!("{RELEASED}{old}")],
-                )
-                .map_err(db_error)?;
                 let last = || {
                     if playing()
                         || p.inspect_videos(&a.path).as_ref() != Some(&files)
@@ -1190,29 +1223,31 @@ impl GuardianEngine {
                         &a.path, &recovery, &identity, &file_lock, last,
                     )?,
                 }
-                // The video is gone, so its removal must be saved whatever
-                // happens here. A subtitle left behind harms nothing.
+                // Keep the pending evidence on any sidecar failure too. Recovery
+                // retires only names proven absent, without retrying a purge.
                 for ((s, id), lock) in subtitles
                     .own
                     .iter()
                     .zip(&subtitle_files)
                     .zip(&subtitle_locks)
                 {
-                    let gone = StorageEngine::purge_archived_original(
+                    StorageEngine::purge_archived_original(
                         &s.path,
                         &recovery,
                         id,
                         lock,
                         || Ok(()),
-                    );
-                    if let Err(e) = gone.and_then(|()| subtitles::forget(&tx, &old, s)) {
-                        tracing::warn!(error = %e, "a deleted video left a subtitle behind");
-                    }
+                    )?;
+                    subtitles::forget(&tx, &old, s)?;
                 }
                 tx.commit().map_err(db_error)
             })
-            .await?;
+            .await;
         session.invalidate_protected().await;
+        if outcome.is_err() {
+            tracing::warn!("reviewed deletion interrupted, awaiting file check");
+            return Err(ReviewedDeleteError::OutcomeUnknown);
+        }
         Ok(bytes)
     }
 }

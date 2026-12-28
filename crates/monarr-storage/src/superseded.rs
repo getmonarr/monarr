@@ -30,6 +30,36 @@ fn parent(path: &Path) -> Result<&Path> {
 }
 
 impl StorageEngine {
+    /// Identify a directory by device and inode without following any symlinks.
+    /// A reviewed unlink records both its root and the direct parent of each name.
+    pub fn reviewed_directory(path: &Path) -> Result<(u64, u64)> {
+        #[cfg(any(target_os = "linux", target_vendor = "apple", target_os = "android"))]
+        {
+            parent(path)?;
+            exclusive::directory_identity(path)
+        }
+        #[cfg(not(any(target_os = "linux", target_vendor = "apple", target_os = "android")))]
+        {
+            let _ = path;
+            Err(hold("descriptor-based recovery unsupported"))
+        }
+    }
+
+    /// Only a missing leaf in this exact, still-mounted directory means absence.
+    /// A missing ancestor, another mount, a link or an I/O error means unknown.
+    /// This helper cannot unlink or create anything.
+    pub fn reviewed_name(path: &Path, expected_parent: (u64, u64)) -> Result<Option<FileIdentity>> {
+        #[cfg(any(target_os = "linux", target_vendor = "apple", target_os = "android"))]
+        {
+            exclusive::inspect_name(path, expected_parent)
+        }
+        #[cfg(not(any(target_os = "linux", target_vendor = "apple", target_os = "android")))]
+        {
+            let _ = (path, expected_parent);
+            Err(hold("descriptor-based recovery unsupported"))
+        }
+    }
+
     /// Commit a permanent archive retirement while the already reviewed inode
     /// is pinned. No rename, staging emulation, transfer mutation or path-only
     /// fallback. Ordinary recycling still requires exclusive rename support.
@@ -258,6 +288,44 @@ mod exclusive {
             ));
         }
         Ok(st.st_ino as u64)
+    }
+
+    #[allow(clippy::unnecessary_cast)]
+    pub(super) fn directory_identity(path: &Path) -> Result<(u64, u64)> {
+        let fd = open_parent(path)?;
+        let dev = fstat(&fd).map_err(IoError::from)?.st_dev as u64;
+        if dev == 0 {
+            return Err(hold("directory device unavailable"));
+        }
+        Ok((dev, directory(&fd, dev, false)?))
+    }
+
+    pub(super) fn inspect_name(
+        path: &Path,
+        expected_parent: (u64, u64),
+    ) -> Result<Option<FileIdentity>> {
+        let dir = parent(path)?;
+        let fd = open_parent(dir)?;
+        if directory(&fd, expected_parent.0, false)? != expected_parent.1 {
+            return Err(hold("reviewed parent changed"));
+        }
+        let name = path.file_name().ok_or_else(|| hold("missing name"))?;
+        let identity = match statat(&fd, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(st) if FileType::from_raw_mode(st.st_mode as RawMode) == FileType::RegularFile => {
+                Some(StorageEngine::identity_from_stat(&st))
+            }
+            Ok(_) => return Err(hold("unexpected entry at reviewed name")),
+            Err(Errno::NOENT) => {
+                // A previous unlink may have failed its parent sync.
+                fsync(&fd).map_err(IoError::from)?;
+                None
+            }
+            Err(e) => return Err(IoError::from(e).into()),
+        };
+        if directory_identity(dir)? != expected_parent {
+            return Err(hold("reviewed parent moved during inspection"));
+        }
+        Ok(identity)
     }
 
     fn bin(fd: &OwnedFd) -> Result<Option<OwnedFd>> {

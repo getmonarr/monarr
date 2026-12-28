@@ -140,6 +140,7 @@ struct Fake {
     playing: Arc<AtomicBool>,
     changed: Arc<AtomicBool>,
     refuse: Vec<&'static str>,
+    interrupted_at: Option<usize>,
     calls: Arc<Mutex<Vec<String>>>,
     // Request a stop from inside this many deletions.
     stop_at: Option<(usize, Job)>,
@@ -171,6 +172,9 @@ impl Effects for Fake {
         if let Some((_, job)) = self.stop_at.as_ref().filter(|(at, _)| *at == n) {
             job.request_stop(None);
         }
+        if Some(n) == self.interrupted_at {
+            return Err(StepError::OutcomeUnknown);
+        }
         self.call("delete", &step.id)
             .map(|_| step.bytes)
             .map_err(|e| StepError::FileKept(explain(&e)))
@@ -183,6 +187,28 @@ fn plan() -> Plan {
         (Some("one".into()), vec![step("c")]),
         (Some("two".into()), vec![step("d"), step("e")]),
     ])
+}
+
+#[tokio::test]
+async fn interrupted_cleanup_neither_reports_kept_nor_admits_more_work() {
+    let job = Job::default();
+    let parent = CancellationToken::new();
+    let checking = job.reconciling.try_lock().unwrap();
+    assert!(job.begin(&plan(), &parent).is_none());
+    drop(checking);
+    let fx = Fake {
+        interrupted_at: Some(1),
+        ..Default::default()
+    };
+    let seen = fx.seen.clone();
+    let slot = job.begin(&plan(), &parent).unwrap();
+    run(fx, plan(), slot, FAST).await;
+    let report = job.snapshot();
+    assert_eq!(seen.load(Ordering::SeqCst), 1);
+    assert_eq!(report["uncertain"], 1);
+    assert_eq!(report["kept"], 0);
+    assert_eq!(report["deleted"], 0);
+    assert_eq!(report["state"], "stopped");
 }
 
 #[tokio::test]

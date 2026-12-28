@@ -194,7 +194,12 @@ fn active(job: &Value) -> bool {
 
 fn reason_guidance(reason: &str) -> (&'static str, Option<(&'static str, ReasonNav)>) {
     let low = reason.to_lowercase();
-    if low.contains("missing file")
+    if low.contains("interrupted") {
+        (
+            "Check the original and the copy in Duplicate cleanup. Monarr will not retry deletion.",
+            None,
+        )
+    } else if low.contains("missing file")
         || low.contains("no file list")
         || low.contains("symlink")
         || low.contains("torrent")
@@ -511,6 +516,9 @@ fn job_line(job: &Value) -> String {
         " deleted · ",
         size(job, "freed_bytes")
     );
+    if number(job, "uncertain") > 0 {
+        return crate::api::fmt_pre("Interrupted · ", &done);
+    }
     match s_field(job, &["state"]) {
         "waiting" => crate::api::fmt_pre("Paused for playback · ", &done),
         "stopping" => crate::api::fmt_pre("Stopping · ", &done),
@@ -774,6 +782,10 @@ impl Cleanup {
                 self.job_request.set((id.wrapping_add(1), ""));
                 let Ok(v) = result else {
                     match action {
+                        "reconcile" => self.app.toast(
+                            "danger",
+                            "Couldn’t confirm the file check. Refresh the list before trying again.",
+                        ),
                         "stop" => self.app.toast(
                             "danger",
                             "Stop wasn’t confirmed. Try again if cleanup is still running.",
@@ -787,7 +799,20 @@ impl Cleanup {
                 };
                 let was_active = self.job.with_untracked(active);
                 self.set_job(v["job"].clone());
-                if action == "dismiss" {
+                if action == "reconcile" {
+                    if number(&v, "uncertain") > 0 {
+                        self.app.toast(
+                            "warn",
+                            "Some files still need review. Check the listed folders.",
+                        );
+                    } else {
+                        self.app.toast(
+                            "ok",
+                            "File check finished. No files were deleted by this check.",
+                        );
+                    }
+                    self.app.trigger_refresh();
+                } else if action == "dismiss" {
                     self.reset_disclosure();
                 } else if was_active && !active(&v["job"]) {
                     self.app.trigger_refresh();
@@ -1267,6 +1292,99 @@ impl Cleanup {
         )
     }
 
+    fn recovery_notice(self, pending: &[Value], last: &Value) -> AnyView {
+        let mut content = Vec::new();
+        if !pending.is_empty() {
+            content.push(strong_t(crate::api::fmt_pre(
+                "File check needed · ",
+                &videos(pending.len()),
+            )));
+            content.push(text("Cleanup was interrupted. Check that the original folders are connected. Monarr can update the library without deleting any files."));
+            if pending.iter().any(|r| b_field(r, &["legacy"])) {
+                content.push(text("An older cleanup record lacks folder information. Compare those files with your backup manually."));
+            }
+            if !self.app.incognito.get() {
+                let mut entries = Vec::new();
+                for row in pending {
+                    for (key, label) in [
+                        ("original", "Original · "),
+                        ("keep_path", "Replacement · "),
+                        ("download", "Download · "),
+                    ] {
+                        let path = s_field(row, &[key]);
+                        if !path.is_empty() {
+                            entries.push(div_t("field-hint", crate::api::fmt_pre(label, path)));
+                        }
+                    }
+                }
+                if !entries.is_empty() {
+                    content.push(details_box(
+                        "cleanup-details sensitive-text",
+                        "",
+                        text("Show affected paths"),
+                        entries,
+                    ));
+                }
+            }
+            if !self.app.auth.with(|a| a.is_admin) {
+                content.push(text("Ask an administrator to check the files."));
+            } else if self
+                .app
+                .status
+                .with(crate::views::settings_setup::runtime_locked)
+            {
+                content.push(text(
+                    "Library changes are locked. Check the files once changes are allowed.",
+                ));
+            } else if pending.iter().any(|r| !b_field(r, &["legacy"])) {
+                content.push(btn_dyn(
+                    || "btn sm",
+                    move || !self.job_request.get().1.is_empty() || self.job.with(active),
+                    move || {
+                        if self.job_request.get().1 == "reconcile" {
+                            "Checking files…".into()
+                        } else {
+                            "Check files again".into()
+                        }
+                    },
+                    move || self.post_job("reconcile"),
+                ));
+            }
+        }
+        let repaired = number(last, "repaired");
+        let retained = number(last, "retained");
+        let remaining = number(last, "remaining_subtitles");
+        if repaired + retained > 0 {
+            content.push(div_t(
+                "field-hint",
+                crate::api::sbuf!(
+                    "Last recovery check · ",
+                    repaired,
+                    " library records repaired · ",
+                    retained,
+                    " original videos still present"
+                ),
+            ));
+        }
+        if remaining > 0 {
+            content.push(div_t(
+                "field-hint",
+                crate::api::fmt_suf(&subtitles(remaining), " left in the original folders."),
+            ));
+        }
+        el_role(
+            if pending.is_empty() {
+                "field-hint"
+            } else {
+                "banner warn stack"
+            },
+            "status",
+            String::new(),
+            false,
+            content,
+        )
+    }
+
     fn finder(self, data: &Value) -> AnyView {
         let px = data["target_resolution"].as_u64().unwrap_or(720);
         let all = arr_field(data, &["files"]);
@@ -1279,7 +1397,11 @@ impl Cleanup {
             p_t(
                 "field-hint",
                 if all.is_empty() {
-                    "No matching duplicates found.".into()
+                    if arr_field(data, &["interrupted"]).is_empty() {
+                        "No matching duplicates found.".into()
+                    } else {
+                        "Cleanup is on hold for the files below.".into()
+                    }
                 } else {
                     crate::api::fmt_wrap(
                         "Select copies to delete. Monarr keeps the ",
@@ -1289,6 +1411,10 @@ impl Cleanup {
                 },
             ),
         ];
+        let pending = arr_field(data, &["interrupted"]);
+        if !pending.is_empty() || data["last_check"].is_object() {
+            head.push(self.recovery_notice(pending, &data["last_check"]));
+        }
         if !hold.is_empty() {
             head.push(div_t("banner warn", hold));
         }

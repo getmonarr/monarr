@@ -2,7 +2,7 @@
 
 This review covers the combined tree after local merge `dbc4939` of `0c9114b` and `b968556`, including the follow-up fixes described below. [Read the plain English version](MONARR_IN_PLAIN_ENGLISH.md). Production Swarm remains on hold.
 
-**First priority** is knowing what actually happened to a file. The next change should reconcile interrupted cleanup before allowing another deletion of the same item. A stale report about disk space is inconvenient. A confident but wrong answer about which copy survived can prompt another irreversible action.
+**First priority** is knowing what actually happened to a file. Interrupted cleanup now blocks another deletion of the affected pair until the outcome is known. A stale report about disk space is inconvenient. A confident but wrong answer about which copy survived can prompt another irreversible action.
 
 **How to read the evidence.** “Changed” describes code on local main. Open findings describe possible outcomes traced through source, unless a specific check is named. They are not reports of production incidents. Timing and usability targets below are proposed acceptance criteria. There has been no production traffic study or user study.
 
@@ -36,10 +36,11 @@ Use one disposable episode and an isolated, writable client for the first end-to
 
 **Evidence.** [Reviewed removal](../crates/monarr-guardian/src/withdrawal/local/reviewed.rs) records a pending receipt before the final inventory check. The code then mutates the catalog, calls [physical removal](../crates/monarr-storage/src/superseded.rs) and commits SQLite. A pending receipt could mean the check failed before unlink, the process stopped after unlink, or only some sidecars disappeared. [Totals](../crates/monarr-guardian/src/withdrawal/accounting.rs) correctly skip uncommitted receipts but cannot resolve the outcome.
 
-1. Extend the durable intent with an operation ID, reviewed revisions, root and mount identity, the original and replacement identities, download name, and a per-sidecar list. Preserve existing pending receipts as incomplete evidence.
-2. On startup and before re-review, inspect only the affected paths under the existing storage protections. If the original is still the same file, close the attempt as unchanged after checking the transfer separately. If mount identity, ownership or replacement is uncertain, mark **Needs review**, display the paths and block further deletion for the pair.
-3. Only repair catalog references automatically when the correct mount is present, the original is verifiably absent and the kept copy still matches its reviewed revision. Commit catalog repair and the terminal receipt together. Report detached seeding and any remaining sidecars separately. Never replay an unlink from a pending receipt.
-4. First ship observation and blocking. Enable automatic catalog repair only after interruptions before unlink, after unlink and before commit converge to the same result across two reopens. Require zero duplicate removals, zero incorrect “kept” reports and zero credit for unknown results. Disable automatic repair independently if needed.
+**Implemented.** [Reconciliation](../crates/monarr-guardian/src/withdrawal/local/reviewed/interrupted.rs) records a unique operation, the reviewed catalog revision and both file identities, the library root and direct directory identities, the download name and individual subtitle identities. [Descriptor-based name checks](../crates/monarr-storage/src/superseded.rs) distinguish a missing leaf from a changed, unmounted or symlinked parent. A pending attempt blocks a new review.
+
+The server checks at startup and on explicit **Check files again**. Both paths obey write and playback gates. A matching surviving original closes as retained. A missing original requires the matching catalog revision, a verified replacement and absence of the download name. Recovery changes catalog rows and the receipt together, forgets only confirmed missing subtitle tracks and leaves every file untouched. Changed evidence and older pending rows stay on hold. [Operator steps](DUPLICATE_REVIEW.md#if-cleanup-was-interrupted) explain what to check.
+
+An injected interruption after unlinking a video and one subtitle left another subtitle in place. Two real database reopens produced one retirement and one subtitle history row. Missing folders, symlink substitution, a reused name, playback and changed replacement contents all prevented repair. An interruption before unlink kept the original and recorded zero removed bytes.
 
 ### 2. Give each settings change one recoverable result
 

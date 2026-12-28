@@ -210,7 +210,10 @@ struct Fixture {
 
 impl Fixture {
     async fn new() -> Result<Self> {
-        let db = Database::open_in_memory()?;
+        Self::with_db(Database::open_in_memory()?).await
+    }
+
+    async fn with_db(db: Database) -> Result<Self> {
         let lib = Library::build(&db).await?;
         let hash = "a".repeat(40);
         let size = |n| fs::metadata(lib.old(n)).unwrap().len();
@@ -1671,6 +1674,183 @@ async fn cleanup_session_deletes_concurrently_propagates_fleet_blocker_and_expla
         matches!(err, ReviewedDeleteError::FleetBlocker(ref b) if b.torrent_name == "Pack"),
         "expected FleetBlocker, got {err:?}"
     );
+    f.server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn interrupted_delete_repairs_only_proven_absences_after_two_reopens() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let db_path = tmp.path().join("catalog.db");
+    let f = Fixture::with_db(Database::open(&db_path)?).await?;
+    let old = "sonarr:ef:4";
+    let key = format!("{DELETED}{old}");
+    let removed = f.subtitle(old, &f.lib.old(4), "es", "hola").await;
+    let still_here = f.subtitle(old, &f.lib.old(4), "fr", "salut").await;
+    f.subtitle("new4", &f.lib.kept(4), "es", "hola").await;
+    f.subtitle("new4", &f.lib.kept(4), "fr", "salut").await;
+    let review = f.review(4).await?.unwrap();
+    // Abort after the video and first sidecar have been unlinked, before
+    // SQLite can commit the receipt or forget that sidecar.
+    f.db.with_conn(|c| {
+        c.execute_batch(
+            "CREATE TEMP TRIGGER stop_after_unlink BEFORE INSERT ON subtitle_history
+           BEGIN SELECT RAISE(ABORT,'simulated interruption'); END;",
+        )
+        .unwrap();
+        Ok(())
+    })
+    .await?;
+    let err = f.delete(4, &review.fingerprint).await.unwrap_err();
+    assert!(err.to_string().contains("interrupted"), "{err}");
+    assert!(!f.lib.old(4).exists() && !removed.exists() && still_here.exists());
+    assert_eq!(f.db.get_kv(&key).await?.unwrap()["state"], "pending");
+    assert_eq!(f.g.replacement_removal_totals().await?["files"], 0);
+    assert!(f.review(4).await?.unwrap_err().contains("interrupted"));
+    f.server.abort();
+    // Keep only the library and the database file across a real actor shutdown.
+    let lib = f.lib;
+    drop(f.g);
+    drop(f.db);
+    let reopen = || -> Result<GuardianEngine> {
+        Ok(GuardianEngine::new(
+            GuardianConfig {
+                dry_run: false,
+                auto_replace_unregistered: true,
+                exhaustive_client_audit: true,
+                ..Default::default()
+            },
+            vec![lib.base.join("downloads")],
+            Database::open(&db_path)?,
+            TransferRouter::new(ExternalClientsConfig::default()),
+            EventBus::default(),
+        )
+        .with_scheduled_write_gate(Some(Arc::new(Permit)))
+        .with_playback_hold(Arc::new(|| false)))
+    };
+    let g = reopen()?;
+    let root = lib.base.join("library");
+    let detached = lib.base.join("offline");
+    fs::rename(&root, &detached)?;
+    assert_eq!(g.reconcile_reviewed_cleanup().await?["uncertain"], 1);
+    std::os::unix::fs::symlink(&detached, &root)?;
+    assert_eq!(g.reconcile_reviewed_cleanup().await?["uncertain"], 1);
+    fs::remove_file(&root)?;
+    fs::rename(&detached, &root)?;
+
+    // No catalog repair for a reused name or a damaged replacement.
+    fs::write(lib.old(4), "another file")?;
+    assert_eq!(g.reconcile_reviewed_cleanup().await?["uncertain"], 1);
+    assert_eq!(fs::read(lib.old(4))?, b"another file");
+    fs::remove_file(lib.old(4))?;
+    let time = fs::metadata(lib.kept(4))?.modified()?;
+    for text in ["oops 4", "copy 4"] {
+        fs::write(lib.kept(4), text)?;
+        fs::File::options()
+            .write(true)
+            .open(lib.kept(4))?
+            .set_modified(time)?;
+        if text == "oops 4" {
+            assert_eq!(g.reconcile_reviewed_cleanup().await?["uncertain"], 1);
+        }
+    }
+    assert_eq!(g.db.get_kv(&key).await?.unwrap()["state"], "pending");
+    let out = g.reconcile_reviewed_cleanup().await?;
+    assert_eq!(out["repaired"], 1, "{out}");
+    assert_eq!(out["remaining_subtitles"], 1);
+    assert_eq!(g.db.get_kv(&key).await?.unwrap()["state"], "deleted");
+    drop(g);
+    let g = reopen()?;
+    assert_eq!(g.reconcile_reviewed_cleanup().await?["repaired"], 0);
+    assert!(g.interrupted_cleanup_files().await?.is_empty());
+    assert_eq!(g.replacement_removal_totals().await?["files"], 1);
+    assert_eq!(fs::read(&still_here)?, b"salut");
+    assert_eq!(fs::read(lib.kept(4))?, b"copy 4");
+    let rows: [i64; 3] =
+        g.db.with_conn(|c| {
+            Ok(c.query_row(
+                "SELECT (SELECT superseded FROM media_files WHERE id='sonarr:ef:4'),
+             (SELECT count(*) FROM subtitle_tracks WHERE media_file_id='sonarr:ef:4'),
+             (SELECT count(*) FROM subtitle_history WHERE action='deleted')",
+                [],
+                |r| Ok([r.get(0)?, r.get(1)?, r.get(2)?]),
+            )
+            .unwrap())
+        })
+        .await?;
+    assert_eq!(rows, [1, 1, 1]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn interrupted_delete_before_unlink_keeps_file_and_requires_new_review() -> Result<()> {
+    let f = Fixture::new().await?;
+    let review = f.review(4).await?.unwrap();
+    f.db.with_conn(|c| {
+        c.execute_batch(
+            "CREATE TEMP TRIGGER stop_before_unlink BEFORE UPDATE OF superseded ON media_files
+           BEGIN SELECT RAISE(ABORT,'simulated interruption'); END;",
+        )
+        .unwrap();
+        Ok(())
+    })
+    .await?;
+    assert!(f.delete(4, &review.fingerprint).await.is_err());
+    assert!(f.review(4).await?.unwrap_err().contains("interrupted"));
+    f.playing.store(true, Ordering::SeqCst);
+    assert_eq!(f.g.reconcile_reviewed_cleanup().await?["uncertain"], 1);
+    f.playing.store(false, Ordering::SeqCst);
+    assert_eq!(f.g.reconcile_reviewed_cleanup().await?["retained"], 1);
+    assert_eq!(f.g.reconcile_reviewed_cleanup().await?["retained"], 0);
+    assert_eq!(f.g.replacement_removal_totals().await?["files"], 0);
+    assert_eq!(fs::read(f.lib.old(4))?, b"original 4");
+    assert!(f.review(4).await?.is_ok());
+    // Old-format intents cannot prove absence or mount identity.
+    f.db.set_kv(
+        &format!("{DELETED}sonarr:ef:4"),
+        &json!({
+            "state":"pending", "old":"sonarr:ef:4", "replacement":"new4", "original":f.lib.old(4)
+        }),
+    )
+    .await?;
+    assert_eq!(f.g.reconcile_reviewed_cleanup().await?["uncertain"], 1);
+    assert!(f.review(4).await?.is_err());
+    assert!(f.client.deletes.lock().unwrap().is_empty());
+    f.server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn interrupted_delete_between_hardlinks_does_not_replay_detach_or_unlink() -> Result<()> {
+    let f = Fixture::new().await?;
+    f.client.seeders.store(7, Ordering::SeqCst);
+    let one = f.review(1).await?.unwrap();
+    let files = [("sonarr:ef:1".into(), "new1".into(), one.fingerprint.clone())];
+    f.g.release_reviewed(&f.policy, &"a".repeat(40), &files)
+        .await?;
+    f.db.with_conn(|c| {
+        c.execute_batch(
+            "CREATE TEMP TRIGGER stop_before_unlink BEFORE UPDATE OF superseded ON media_files
+           BEGIN SELECT RAISE(ABORT,'simulated interruption'); END;",
+        )
+        .unwrap();
+        Ok(())
+    })
+    .await?;
+    assert!(f.delete(1, &one.fingerprint).await.is_err());
+    // Recreate the state after the first unlink of the reviewed pair.
+    fs::remove_file(f.lib.download(1))?;
+    assert_eq!(f.g.reconcile_reviewed_cleanup().await?["retained"], 1);
+    assert_eq!(f.g.reconcile_reviewed_cleanup().await?["retained"], 0);
+    assert!(f
+        .db
+        .get_kv(&format!("{RELEASED}sonarr:ef:1"))
+        .await?
+        .is_none());
+    assert_eq!(fs::read(f.lib.old(1))?, b"original 1");
+    assert!(f.lib.download(2).exists());
+    assert!(!f.review(1).await?.unwrap().linked);
+    assert_eq!(f.client.deletes.lock().unwrap().len(), 1);
     f.server.abort();
     Ok(())
 }

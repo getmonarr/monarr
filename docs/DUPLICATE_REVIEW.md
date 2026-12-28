@@ -49,6 +49,14 @@ A file is ready when all of these are true:
 
 Before each deletion Monarr reads both files and the subtitles in full and compares them with the recorded checksums, compares their tracks, and confirms that qBittorrent no longer has the torrent. A failed check before deletion keeps that file. Some problems, such as losing contact with a download client, stop the run. If the process was interrupted, check the files on disk before retrying. A review expires after 15 minutes, works once, and covers one exact list. If anything changes, you get a new review and nothing is deleted. A restart ends the run. Files that were not reached are listed again.
 
+## If cleanup was interrupted
+
+Open **Library → Duplicates**. A video under **File check needed** has an unknown outcome. It does not count as kept or deleted. Expand **Show affected paths** to see the original, the intended replacement and, if applicable, the download name. Check that the correct storage is mounted. Choose **Check files again** when the folders are available and playback has stopped.
+
+Monarr checks automatically when the server starts with TV and Guardian enabled and writes allowed. It can correct the library record after confirming the replacement and the absence of the original in the same folder. It leaves any remaining subtitles alone. If the original survived, deleting it still requires a new review. A torrent stopped before the interruption stays stopped. The file check makes no changes to download clients.
+
+If the warning remains, compare both copies with your backup before making any changes. A changed file, a replaced folder or an older record without enough information stays on hold. Keep both copies until you have confirmed the correct one. Never delete a file to clear a warning.
+
 ## Why a copy can be protected
 
 | What Monarr finds | What happens |

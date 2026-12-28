@@ -2085,6 +2085,26 @@ async fn async_main(cli: Cli) -> Result<()> {
 
             let rt = MonarrRuntime::build_for_serve_with_bind(cfg, bind_override).await?;
             rt.registry.start_enabled().await;
+            #[cfg(all(feature = "guardian", feature = "media-tv"))]
+            if rt.registry.is_enabled_sync(monarr_core::ModuleId::Guardian)
+                && rt.registry.is_enabled_sync(monarr_core::ModuleId::MediaTv)
+            {
+                let runner = std::sync::Arc::clone(&rt);
+                let task = tokio::spawn(async move {
+                    tokio::select! {
+                        _ = runner.core_cancel.cancelled() => {}
+                        result = runner.reconcile_interrupted_cleanup() => match result {
+                            Ok(summary) if summary["uncertain"] != 0 => tracing::warn!(
+                                unresolved = summary["uncertain"].as_u64(),
+                                "interrupted cleanup needs review in Library > Duplicates"
+                            ),
+                            Ok(_) => {}
+                            Err(_) => tracing::debug!("cleanup recovery deferred until a user can check files"),
+                        }
+                    }
+                });
+                rt.register_core_task("interrupted_cleanup", task).await;
+            }
             #[cfg(unix)]
             if let Err(error) = local_status::start(&rt).await {
                 tracing::warn!(%error, "concurrent CLI queries unavailable");

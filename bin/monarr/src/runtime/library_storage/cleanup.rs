@@ -34,6 +34,7 @@ enum Request {
         confirm_permanent: bool,
     },
     Status,
+    Reconcile,
     Stop,
     Dismiss,
 }
@@ -199,6 +200,7 @@ struct Progress {
     deleted: usize,
     freed_bytes: u64,
     kept: usize,
+    uncertain: usize,
     torrents_stopped: usize,
     current: String,
     current_files: Vec<String>,
@@ -258,6 +260,8 @@ impl Progress {
 #[derive(Clone, Default)]
 pub(in crate::runtime) struct Job {
     progress: Arc<Mutex<Progress>>,
+    reconciling: Arc<tokio::sync::Mutex<()>>,
+    last_check: Arc<Mutex<Value>>,
 }
 
 impl Job {
@@ -307,6 +311,7 @@ impl Job {
 
     // Claim the single slot before anything is stopped or deleted.
     fn begin(&self, plan: &Plan, parent: &CancellationToken) -> Option<Slot> {
+        let _admission = self.reconciling.try_lock().ok()?;
         self.update(|p| {
             if p.active() {
                 return None;
@@ -328,6 +333,17 @@ impl Job {
                 finished: false,
             })
         })
+    }
+
+    fn interrupted(&self) {
+        self.update(|p| {
+            p.uncertain += 1;
+            if let Some(stop) = &p.stop {
+                p.state = "stopping";
+                p.stage = "stopping";
+                stop.cancel();
+            }
+        });
     }
 
     fn request_stop(&self, blocker: Option<FleetPayloadBlocker>) {
@@ -422,6 +438,7 @@ impl Drop for ActiveFileGuard {
 enum StepError {
     FleetBlocker(Box<FleetPayloadBlocker>),
     FileKept(String),
+    OutcomeUnknown,
 }
 
 /// The two destructive effects, and the reasons to pause or end a run.
@@ -495,6 +512,7 @@ impl Effects for Live {
             .map_err(|err| match err {
                 ReviewedDeleteError::FleetBlocker(b) => StepError::FleetBlocker(b),
                 ReviewedDeleteError::Held(e) => StepError::FileKept(explain(&e)),
+                ReviewedDeleteError::OutcomeUnknown => StepError::OutcomeUnknown,
             })
     }
 }
@@ -598,6 +616,10 @@ async fn run_with_concurrency(
                             p.verified_bytes = p.verified_bytes.saturating_add(step.bytes);
                             p.problem(&step.name, 1, &reason);
                         }),
+                        Err(StepError::OutcomeUnknown) => {
+                            job.interrupted();
+                            break 'all false;
+                        }
                         Err(StepError::FleetBlocker(blocker)) => {
                             job.request_stop(Some(*blocker));
                             break 'all false;
@@ -638,6 +660,10 @@ async fn run_with_concurrency(
                                     p.verified_bytes = p.verified_bytes.saturating_add(step.bytes);
                                     p.problem(&step.name, 1, &reason);
                                 }),
+                                Err(StepError::OutcomeUnknown) => {
+                                    job.interrupted();
+                                    aborted.store(true, std::sync::atomic::Ordering::Release);
+                                }
                                 Err(StepError::FleetBlocker(blocker)) => {
                                     job.request_stop(Some(*blocker));
                                     aborted.store(true, std::sync::atomic::Ordering::Release);
@@ -816,15 +842,57 @@ impl MonarrRuntime {
         self.guardian.preflight_cleanup_fleet().await.ok().flatten()
     }
 
+    /// A read-only list never mutates the catalog. Recovery holds admission
+    /// separately so ordinary in-flight intents cannot be classified as crashes.
+    pub(crate) async fn reconcile_interrupted_cleanup(&self) -> Result<Value> {
+        self.gate(ModuleId::Guardian)?;
+        self.gate_media_kind(Some(MediaKind::Tv))?;
+        self.ensure_mutations_allowed_for_kind(MediaKind::Tv, "library_storage")
+            .await?;
+        let job = &self.library_cleanup;
+        let _admission = job.reconciling.try_lock().map_err(|_| {
+            MonarrError::Policy(
+                "A file check is already running. Refresh the list in a moment.".into(),
+            )
+        })?;
+        if job.update(|p| p.active()) {
+            return Err(MonarrError::Policy(
+                "Wait for cleanup to finish before checking files.".into(),
+            ));
+        }
+        let mut report = self.guardian.reconcile_reviewed_cleanup().await?;
+        if report["repaired"] != 0 || report["retained"] != 0 || report["uncertain"] != 0 {
+            report["checked_at"] = json!(Utc::now());
+            *job.last_check
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = report.clone();
+        }
+        report["job"] = job.snapshot();
+        Ok(report)
+    }
+
     async fn cleanup_report(&self, policy: &StoragePolicy) -> Result<Value> {
         let videos = self
             .video_inventory(Inventory::Full, policy.target_resolution)
             .await?;
         let (seeds, hold) = self.cleanup_seeds(policy).await;
         let fleet_blocker = self.preflight_blocker(hold).await;
-        let rows = self
+        let mut rows = self
             .cleanup_rows(policy, &videos, &seeds, hold, None)
             .await?;
+        let interrupted = if self.library_cleanup.update(|p| p.active()) {
+            Vec::new()
+        } else {
+            self.guardian.interrupted_cleanup_files().await?
+        };
+        // An unconfirmed outcome belongs in its own section, never in "Kept".
+        let pending: HashSet<_> = interrupted
+            .iter()
+            .filter_map(|r| r["id"].as_str())
+            .collect();
+        rows.retain(|r| {
+            !pending.contains(r.file.id.as_str()) && !pending.contains(r.keep.id.as_str())
+        });
         let used: HashSet<_> = rows
             .iter()
             .flat_map(|r| r.seeds.iter().map(|s| s.transfer_id))
@@ -836,6 +904,8 @@ impl MonarrRuntime {
             .collect();
         Ok(
             json!({"target_resolution":policy.target_resolution,"hold":hold,
+                "interrupted":interrupted,
+                "last_check":self.library_cleanup.last_check.lock().unwrap_or_else(PoisonError::into_inner).clone(),
                 "fleet_blocker":fleet_blocker,
                 "files":rows.iter().map(Row::describe).collect::<Vec<_>>(),
                 "torrents":torrents,"job":self.library_cleanup.snapshot()}),
@@ -943,7 +1013,7 @@ impl MonarrRuntime {
             .transpose()
             .map_err(|_| {
                 MonarrError::Parse(
-                    "Expected a review, a confirmed deletion, a status check, a stop or a dismiss."
+                    "Expected a review, confirmed deletion, file check, status check, stop or dismiss."
                         .into(),
                 )
             })?;
@@ -951,6 +1021,7 @@ impl MonarrRuntime {
         let store = &self.transfers.review_store;
         match request {
             None => self.cleanup_report(&policy).await,
+            Some(Request::Reconcile) => self.reconcile_interrupted_cleanup().await,
             Some(Request::Status) => Ok(json!({"job":self.library_cleanup.snapshot()})),
             Some(Request::Stop) => {
                 self.library_cleanup.request_stop(None);
