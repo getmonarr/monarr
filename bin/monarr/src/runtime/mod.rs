@@ -609,6 +609,7 @@ pub struct MonarrRuntime {
     pub vault: SecretVault,
     vault_checks: tokio::sync::Mutex<Option<Value>>,
     pub vault_persistent: bool,
+    web_token_startup_override: bool,
     pub vault_key_source: &'static str,
     pub storage: StorageEngine,
     pub artwork_store: Arc<monarr_storage::ArtworkStore>,

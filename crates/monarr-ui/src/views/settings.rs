@@ -245,6 +245,10 @@ impl VaultItem {
         entry_check_kind(&self.primary)
     }
 
+    fn temporary_sign_in_change(&self) -> bool {
+        self.key() == "web.auth_token" && b_field(&self.primary, &["startup_override"])
+    }
+
     fn primary_configured(&self) -> bool {
         b_field(&self.primary, &["configured"])
     }
@@ -1292,10 +1296,16 @@ impl Vault {
             detail_kids.push(sk::el("vault-detail vault-access", items));
         } else {
             let short = match k.as_str() {
-                "web.auth_token" => "Used to sign in and connect API clients. Replacing it immediately invalidates the old token.",
+                "web.auth_token" => "Used to sign in to Monarr and connect API clients.",
                 "mcp.auth_token" => "Used by MCP clients to connect to Monarr.",
                 "media.tmdb_api_key" => "Find movie and series details, artwork and release dates.",
-                _ if !message.is_empty() && (item.is_partial() || !item.both_configured() || item.evidence().is_some()) => &message,
+                _ if !message.is_empty()
+                    && (item.is_partial()
+                        || !item.both_configured()
+                        || item.evidence().is_some()) =>
+                {
+                    &message
+                }
                 _ if !desc.is_empty() => desc,
                 _ => setup_hint,
             };
@@ -1628,6 +1638,27 @@ fn service_group(heading: AnyView, rows: Vec<AnyView>) -> AnyView {
     sk::el2("vault-group", heading, sk::el("vault-fields", rows))
 }
 
+fn sign_in_token_issue(value: &str) -> Option<&'static str> {
+    let token = value.trim();
+    if token == "[REDACTED]" || token.starts_with("${secret:") {
+        return Some("Enter the sign-in token itself. Configuration references and hidden values won’t work.");
+    }
+    const DASHBOARD_PREFIX: &str = "monarr_dash_";
+    if token
+        .get(..DASHBOARD_PREFIX.len())
+        .is_some_and(|p| p.eq_ignore_ascii_case(DASHBOARD_PREFIX))
+    {
+        return Some(
+            "Choose a different token. The monarr_dash_ prefix is reserved for dashboards.",
+        );
+    }
+    // Match HTTP HeaderValue::to_str, including spaces and horizontal tabs.
+    if !token.bytes().all(|b| matches!(b, b' '..=b'~' | b'\t')) {
+        return Some("Use English letters, numbers and standard punctuation on one line.");
+    }
+    None
+}
+
 #[inline(never)]
 fn save_item_button(
     v: Vault,
@@ -1640,6 +1671,7 @@ fn save_item_button(
     let primary_key = item.key().to_owned();
     let archive = !item.is_paired() && archive_password_slot(&primary_key);
     let sign_in = primary_key == "web.auth_token";
+    let temporary = item.temporary_sign_in_change();
     let skip_test = sign_in || item.check_kind() == "announce_key";
     let os_key_present = !item.is_os_login()
         || v.entries.with_untracked(|list| {
@@ -1661,6 +1693,8 @@ fn save_item_button(
         .unwrap_or_default();
     let label = if run_test {
         save_test_label(&item)
+    } else if temporary {
+        "Replace until restart"
     } else if sign_in && p_cfg {
         "Replace sign-in token"
     } else {
@@ -1686,7 +1720,7 @@ fn save_item_button(
                 }
             });
             let has2 = is_paired && val2.with(|s| !s.trim().is_empty());
-            if !has1 && !has2 {
+            if (!has1 && !has2) || (sign_in && val1.with(|s| sign_in_token_issue(s).is_some())) {
                 return true;
             }
             if run_test && is_paired {
@@ -1714,7 +1748,7 @@ fn save_item_button(
             } else {
                 String::new()
             };
-            if v1.is_empty() && v2.is_empty() {
+            if (v1.is_empty() && v2.is_empty()) || (sign_in && sign_in_token_issue(&v1).is_some()) {
                 return;
             }
             let k1 = primary_key.clone();
@@ -1727,9 +1761,18 @@ fn save_item_button(
             spawn_local(async move {
                 let mut saved_first = false;
                 if !v1.is_empty() {
+                    let previous = if sign_in
+                        && p_cfg
+                        && v.app.current_session()
+                        && v.app.auth.get_untracked().kind == "admin_token"
+                    {
+                        crate::api::get_token()
+                    } else {
+                        None
+                    };
                     let res1 = api_post(
                         &crate::api::fmt_pre("/api/v1/secrets/", &url_encode(&k1)),
-                        json!({"value": v1}),
+                        json!({"value": v1.as_str()}),
                     )
                     .await;
                     if res1.is_err() {
@@ -1742,6 +1785,9 @@ fn save_item_button(
                             "Save could not be confirmed. Check the vault before retrying.",
                         );
                         return;
+                    }
+                    if let Some(old) = previous.filter(|_| v.app.current_session()) {
+                        crate::api::replace_current_token(&old, &v1);
                     }
                     saved_first = true;
                 }
@@ -1791,7 +1837,9 @@ fn save_item_button(
                 } else {
                     v.app.toast(
                         "ok",
-                        if k2.is_some() {
+                        if temporary {
+                            "Token saved. Restarting will restore the configured token."
+                        } else if k2.is_some() {
                             "Credentials saved."
                         } else {
                             "Credential saved."
@@ -1986,7 +2034,7 @@ fn render_vault_workspace(app: AppState) -> AnyView {
         };
         let mut kids = vec![sk::strong_t(heading)];
         match key.as_str() {
-            "web.auth_token" => kids.push(sk::div_s("field-hint","Use a long, random token for signing in and connecting apps to Monarr.")),
+            "web.auth_token" => kids.push(sk::div_s("field-hint","Use a long random token made of English letters, numbers and standard punctuation.")),
             "media.tmdb_api_key" => kids.push(sk::div_s("field-hint","Get a v3 API key in your TMDB account under Settings → API. Monarr uses it for movie and series details and artwork.")),
             _ => {
                 if !desc.is_empty() { kids.push(sk::div_t("", desc.to_owned())); }
@@ -2020,8 +2068,16 @@ fn render_vault_workspace(app: AppState) -> AnyView {
             }
             _ => {}
         }
-        if item.key() == "web.auth_token" && item.primary_configured() {
+        if item.temporary_sign_in_change() {
+            kids.push(sk::div_s("banner warn", "The new token works immediately. Restarting Monarr will bring back the token from your startup configuration. Save the new token somewhere safe before continuing."));
+            kids.push(sk::div_s("field-hint", r#"To keep the new token, save it here, then change auth_token under [web] in monarr.toml to "${secret:web.auth_token}" before restarting. Update any connected apps."#));
+        } else if item.key() == "web.auth_token" && item.primary_configured() {
             kids.push(sk::div_s("banner warn", "Keep the new token somewhere safe. The old token stops working immediately. You may need to sign in again and update any connected apps."));
+        } else if item.key() == "web.auth_token" {
+            kids.push(sk::div_s(
+                "field-hint",
+                "Keep a copy in a safe place. You won’t be able to view this token after saving.",
+            ));
         }
         kids.push(sk::labelled_control(
             "New credential value",
@@ -2035,19 +2091,25 @@ fn render_vault_workspace(app: AppState) -> AnyView {
                 true,
             ),
         ));
-        kids.push(sk::div_t(
-            "field-hint",
-            if archive {
-                "Spaces are preserved. Resume the transfer after saving."
-            } else if item.key() == "web.auth_token" {
-                "You won’t be able to view the token here after saving."
-            } else if item.primary_configured() {
-                "Saving replaces the current value and clears its test result."
-            } else {
-                "Monarr encrypts this value. You can replace it later."
-            }
-            .to_string(),
-        ));
+        if item.key() == "web.auth_token" {
+            kids.push(sk::dyn_v(move || {
+                match edit_val.with(|s| sign_in_token_issue(s)) {
+                    Some(msg) => sk::div_s("banner danger", msg),
+                    None => sk::empty(),
+                }
+            }));
+        } else {
+            kids.push(sk::div_s(
+                "field-hint",
+                if archive {
+                    "Spaces are preserved. Resume the transfer after saving."
+                } else if item.primary_configured() {
+                    "Saving replaces the current value and clears its test result."
+                } else {
+                    "Monarr encrypts this value. You can replace it later."
+                },
+            ));
+        }
         kids.push(sk::el2(
             "flex wrap",
             save_item_button(v, item.clone(), edit_val, edit_val2, saving, true),
@@ -2279,6 +2341,24 @@ fn render_vault_workspace(app: AppState) -> AnyView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vault_web_token_hints_match_http_and_dashboard_rules() {
+        for invalid in [
+            " Monarr_Dash_demo",
+            "a\nb",
+            "a\u{7f}b",
+            "café",
+            "[REDACTED]",
+            "${secret:web.auth_token}",
+            "${secret:custom.inbound}",
+        ] {
+            assert!(sign_in_token_issue(invalid).is_some());
+        }
+        for valid in ["service token\t+/@=", "x_monarr_dash_", "monarr_dash"] {
+            assert!(sign_in_token_issue(valid).is_none());
+        }
+    }
 
     fn os_pair(
         user_cfg: bool,

@@ -100,6 +100,26 @@ pub fn set_token(token: &str, persist: bool) {
     remove_stored("monarr_bearer");
 }
 
+/// Rotate only the sign-in that authorized this request. Keep its original
+/// storage lifetime and never replace a different login in another tab.
+pub fn replace_current_token(previous: &str, next: &str) {
+    if get_token().as_deref() != Some(previous) {
+        return;
+    }
+    let w = window();
+    for store in [w.local_storage(), w.session_storage()]
+        .into_iter()
+        .filter_map(|s| s.ok().flatten())
+    {
+        for key in ["monarr_token", "monarr_bearer"] {
+            if store.get_item(key).ok().flatten().as_deref() == Some(previous) {
+                let _ = store.set_item(key, next);
+                return;
+            }
+        }
+    }
+}
+
 pub fn clear_token() {
     remove_stored("monarr_token");
     remove_stored("monarr_bearer");

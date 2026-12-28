@@ -2897,6 +2897,29 @@ impl MonarrRuntime {
             .ok_or_else(|| {
                 MonarrError::Parse("missing or empty `value` field in secret request".into())
             })?;
+        if key == "web.auth_token" {
+            // Match extract_bearer_token and has_reserved_dashboard_credential
+            // before replacing either the stored token or the live sign-in.
+            if raw_value == "[REDACTED]" || raw_value.starts_with("${secret:") {
+                return Err(MonarrError::Parse("Enter the sign-in token itself. Configuration references and hidden values won’t work.".into()));
+            }
+            const DASHBOARD_PREFIX: &str = "monarr_dash_";
+            if raw_value
+                .get(..DASHBOARD_PREFIX.len())
+                .is_some_and(|p| p.eq_ignore_ascii_case(DASHBOARD_PREFIX))
+            {
+                return Err(MonarrError::Parse(
+                    "Choose a sign-in token without the reserved monarr_dash_ prefix.".into(),
+                ));
+            }
+            if !reqwest::header::HeaderValue::from_bytes(raw_value.as_bytes())
+                .is_ok_and(|header| header.to_str().is_ok())
+            {
+                return Err(MonarrError::Parse(
+                    "Use a sign-in token with ASCII characters that fit in one HTTP header.".into(),
+                ));
+            }
+        }
         let label = req
             .get("label")
             .and_then(Value::as_str)
@@ -6182,6 +6205,76 @@ mod config_patch_tests {
     async fn stop(rt: Arc<MonarrRuntime>) {
         rt.shutdown(std::time::Duration::from_secs(5)).await;
         drop(rt);
+    }
+
+    #[tokio::test]
+    async fn vault_web_token_rejects_unusable_replacements_before_writing() {
+        let tmp = TempDirGuard::new("monarr-web-token");
+        let rt = MonarrRuntime::build_for_inspection(test_cfg(&tmp))
+            .await
+            .unwrap();
+        let key = "web.auth_token";
+        let valid = "service token\t+/@=";
+        rt.cp_secrets_set(key, json!({"value": valid}))
+            .await
+            .unwrap();
+        let saved = rt.db.get_vault_secret_blob(key).await.unwrap().unwrap();
+        for invalid in [
+            "Monarr_Dash_demo",
+            "a\nb",
+            "a\u{7f}b",
+            "café",
+            "[REDACTED]",
+            "${secret:web.auth_token}",
+            "${secret:custom.inbound}",
+        ] {
+            assert!(matches!(
+                rt.cp_secrets_set(key, json!({"value": invalid})).await,
+                Err(MonarrError::Parse(_))
+            ));
+        }
+        let after = rt.db.get_vault_secret_blob(key).await.unwrap().unwrap();
+        assert!(saved.ciphertext == after.ciphertext);
+        assert!(rt
+            .live_web_cfg
+            .read()
+            .await
+            .auth_token
+            .as_ref()
+            .is_some_and(|t| t.expose_secret() == valid));
+        stop(rt).await;
+    }
+
+    #[cfg(feature = "requests")]
+    #[tokio::test]
+    async fn vault_web_token_is_optional_after_admin_handoff() {
+        let tmp = TempDirGuard::new("monarr-vault-handoff");
+        let mut cfg = test_cfg(&tmp);
+        cfg.modules.web = true;
+        cfg.web.bind_addr = "0.0.0.0:0".into();
+        let rt = MonarrRuntime::build_for_inspection(cfg).await.unwrap();
+        let status = |catalog: Value| {
+            catalog["secrets"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["key"] == "web.auth_token")
+                .unwrap()["status"]
+                .clone()
+        };
+        assert_eq!(status(rt.cp_secrets_list().await.unwrap()), "attention");
+        rt.db
+            .with_conn(|conn| {
+                conn.execute_batch(
+                    "INSERT INTO users (id, username, role, enabled, password_hash, created_at, updated_at)
+                 VALUES ('a', 'owner', 'admin', 1, 'example-hash', datetime('now'), datetime('now'))",
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))
+            })
+            .await
+            .unwrap();
+        assert_eq!(status(rt.cp_secrets_list().await.unwrap()), "optional");
+        stop(rt).await;
     }
 
     #[tokio::test]

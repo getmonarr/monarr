@@ -1946,12 +1946,14 @@ impl MonarrRuntime {
             required.insert("web.usenet_compat.api_key".into());
         }
         if cfg.modules.web
+            && !configured.contains("web.auth_token")
             && !cfg.web.allow_unauthenticated_non_loopback
             && cfg
                 .web
                 .bind_addr
                 .parse::<std::net::SocketAddr>()
                 .is_ok_and(|a| !a.ip().is_loopback())
+            && !super::bootstrap::admin_sign_in_available(&self.db, cfg).await?
         {
             required.insert("web.auth_token".into());
         }
@@ -1973,6 +1975,14 @@ impl MonarrRuntime {
             let desc = vault_descriptor(key, &e.label);
             let mut row =
                 serde_json::to_value(&e).map_err(|e| MonarrError::Internal(e.to_string()))?;
+            if key == "web.auth_token" {
+                row["startup_override"] = self.web_token_startup_override.into();
+                // A stored replacement may be shadowed on restart. Only show the
+                // masked hint for the token that the server currently accepts.
+                if let Some(active) = runtime_secret_fallback(cfg, key) {
+                    row["hint"] = mask_secret_hint(&active).into();
+                }
+            }
             row["service"] = desc.service.into();
             row["category"] = desc.category.into();
             row["credential"] = desc.label.into();

@@ -301,6 +301,8 @@ impl MonarrRuntime {
             key_env.as_deref(),
         )?;
         let original_usenet_servers = cfg.usenet.servers.clone();
+        let mut web_token_startup_override =
+            crate::transition::web_token_has_startup_override(&cfg.web.auth_token);
         if serving {
             validate_inbound_auth_vault_placeholders(&db, &vault, &cfg).await?;
         }
@@ -362,6 +364,13 @@ impl MonarrRuntime {
             if serving {
                 validate_inbound_auth_vault_placeholders(&db, &vault, &cfg).await?;
             }
+            if prepared
+                .pointer("/web/auth_token")
+                .is_some_and(|value| value.as_str() != Some("[REDACTED]"))
+            {
+                web_token_startup_override =
+                    crate::transition::web_token_has_startup_override(&cfg.web.auth_token);
+            }
             resolve_config_vault_placeholders(&db, &vault, &mut cfg).await;
         }
         if !local_secrets && cfg.modules.is_enabled(ModuleId::Usenet) {
@@ -401,11 +410,7 @@ impl MonarrRuntime {
         let web_listener = if serving && cfg.modules.is_enabled(ModuleId::Web) {
             let boot_data_dir = cfg.general.data_dir.clone();
             ensure_first_boot_auth_token(&db, &boot_data_dir, &mut cfg).await?;
-            let has_enabled_admin = if cfg!(feature = "requests") {
-                db.has_enabled_admin_user().await?
-            } else {
-                false
-            };
+            let has_enabled_admin = admin_sign_in_available(&db, &cfg).await?;
             monarr_web::validate_web_bind_security_with_users(&cfg.web, has_enabled_admin)?;
             let addr = &cfg.web.bind_addr;
             let listener = tokio::net::TcpListener::bind(addr).await.map_err(|err| {
@@ -1792,6 +1797,7 @@ impl MonarrRuntime {
             vault,
             vault_checks: Default::default(),
             vault_persistent: true,
+            web_token_startup_override,
             vault_key_source,
             storage,
             artwork_store,
@@ -2938,32 +2944,53 @@ pub(super) async fn validate_inbound_auth_vault_placeholders(
     Ok(())
 }
 
-/// Ensure first-boot native `monarr serve` generates or loads `<data_dir>/bootstrap.token` (`0600`)
-/// when `web.auth_token` is unset, `users_total == 0`, and LAN/unauthenticated bypasses are off.
+/// Only hand off setup when an admin has a sign-in method on this server.
+/// Password login is independent of the portal. A Plex PIN needs both gates.
+pub(super) async fn admin_sign_in_available(db: &Database, cfg: &MonarrConfig) -> Result<bool> {
+    if !cfg!(feature = "requests") {
+        return Ok(false);
+    }
+    let plex = cfg!(feature = "plex")
+        && cfg.web.enable_requests_portal
+        && cfg.modules.is_enabled(ModuleId::Plex);
+    db.has_sign_in_capable_admin(plex).await
+}
+
+/// Start native setup on an empty install. Until an admin takes over, only
+/// resume a bootstrap file that this database previously used for setup.
 #[cfg_attr(any(test, not(feature = "web")), allow(dead_code))]
 pub(super) async fn ensure_first_boot_auth_token(
     db: &Database,
     data_dir: &std::path::Path,
     cfg: &mut MonarrConfig,
 ) -> Result<Option<std::path::PathBuf>> {
-    if cfg.web.auth_token.as_ref().is_some_and(|t| !t.is_empty())
+    // A fingerprint binds ongoing setup to this file without saving a second
+    // bearer credential. A false marker keeps a retired file retired, even
+    // if all accounts are later removed. No marker means a legacy install.
+    const MARKER: &str = "runtime:native_bootstrap_token";
+    let token_path = data_dir.join("bootstrap.token");
+    let state = db.get_kv(MARKER).await?;
+    let previous = state.as_ref().and_then(Value::as_str);
+    let managed = cfg.web.auth_token.as_ref().is_some_and(|t| !t.is_empty())
         || cfg.web.auth_bypass_local_lan
-        || cfg.web.allow_unauthenticated_non_loopback
-    {
-        return Ok(None);
-    }
-    let users_total: i64 = db
-        .with_conn(|conn| {
-            conn.query_row("SELECT COUNT(*) FROM users", [], |row| row.get(0))
+        || cfg.web.allow_unauthenticated_non_loopback;
+    let has_users = !managed
+        && db
+            .with_conn(|conn| {
+                conn.query_row("SELECT EXISTS(SELECT 1 FROM users)", [], |row| {
+                    row.get::<_, bool>(0)
+                })
                 .map_err(|e| MonarrError::Database(e.to_string()))
-        })
-        .await?;
-    if users_total > 0 {
+            })
+            .await?;
+    if managed || (has_users && (previous.is_none() || admin_sign_in_available(db, cfg).await?)) {
+        if previous.is_some() || (state.is_none() && token_path.is_file()) {
+            db.set_kv(MARKER, &Value::Bool(false)).await?;
+        }
         return Ok(None);
     }
 
     std::fs::create_dir_all(data_dir)?;
-    let token_path = data_dir.join("bootstrap.token");
     if let Ok(meta) = std::fs::symlink_metadata(&token_path) {
         if meta.file_type().is_symlink() {
             return Err(MonarrError::Config(format!(
@@ -3004,12 +3031,30 @@ pub(super) async fn ensure_first_boot_auth_token(
         None
     };
 
+    let fingerprint = |token: &str| {
+        hex::encode(ring::digest::digest(
+            &ring::digest::SHA256,
+            token.as_bytes(),
+        ))
+    };
     let token = if let Some(tok) = existing {
+        if state.is_some() && previous != Some(fingerprint(&tok).as_str()) {
+            if previous.is_some() {
+                db.set_kv(MARKER, &Value::Bool(false)).await?;
+            }
+            return Err(MonarrError::Config(
+                "bootstrap.token was retired or changed. Set web.auth_token explicitly, or remove the old file on an empty installation to start fresh.".into(),
+            ));
+        }
         tracing::info!(
             token_file = %token_path.display(),
             "loaded first-boot web auth token from bootstrap.token"
         );
         tok
+    } else if has_users {
+        // Removing the file ends bootstrap. Never mint a new token over existing users.
+        db.set_kv(MARKER, &Value::Bool(false)).await?;
+        return Ok(None);
     } else {
         let mut raw_bytes = [0u8; 32];
         let u1 = uuid::Uuid::new_v4();
@@ -3040,6 +3085,10 @@ pub(super) async fn ensure_first_boot_auth_token(
         );
         generated
     };
+    let active = fingerprint(&token);
+    if previous != Some(active.as_str()) {
+        db.set_kv(MARKER, &Value::String(active)).await?;
+    }
     cfg.web.auth_token = Some(SecretString::new(token));
     Ok(Some(token_path))
 }
@@ -4054,6 +4103,146 @@ mod tests {
         cfg.general.db_path = Some(dir.join("monarr.db"));
         cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
         cfg
+    }
+
+    async fn bootstrap_users(db: &Database, sql: &'static str) {
+        db.with_conn(move |conn| {
+            conn.execute_batch(sql)
+                .map_err(|e| MonarrError::Database(e.to_string()))
+        })
+        .await
+        .unwrap();
+    }
+
+    const INCOMPLETE_SETUP_USERS: &str =
+        "INSERT INTO users (id, username, role, enabled, created_at, updated_at)
+ VALUES ('r', 'reader', 'requester', 1, datetime('now'), datetime('now')),
+        ('a', 'owner', 'admin', 0, datetime('now'), datetime('now'))";
+
+    #[cfg(feature = "requests")]
+    #[tokio::test]
+    async fn native_bootstrap_survives_requesters_and_disabled_admins_until_handoff() {
+        let tmp = BootstrapTempDir::new("monarr-native-setup");
+        let db = Database::open_in_memory().unwrap();
+        let mut cfg = bootstrap_test_config(&tmp.0);
+        let file = ensure_first_boot_auth_token(&db, &tmp.0, &mut cfg)
+            .await
+            .unwrap()
+            .unwrap();
+        let token = cfg.web.auth_token.take().unwrap();
+        bootstrap_users(&db, INCOMPLETE_SETUP_USERS).await;
+        assert_eq!(
+            ensure_first_boot_auth_token(&db, &tmp.0, &mut cfg)
+                .await
+                .unwrap()
+                .as_ref(),
+            Some(&file)
+        );
+        assert!(cfg
+            .web
+            .auth_token
+            .take()
+            .is_some_and(|t| t.expose_secret() == token.expose_secret()));
+
+        // A role alone provides no credentials. A linked account is unusable
+        // while the request portal cannot issue a Plex PIN.
+        cfg.web.enable_requests_portal = false;
+        for change in [
+            "UPDATE users SET enabled=1 WHERE role='admin'",
+            "UPDATE users SET plex_user_id=1234 WHERE role='admin'",
+        ] {
+            bootstrap_users(&db, change).await;
+            assert_eq!(
+                ensure_first_boot_auth_token(&db, &tmp.0, &mut cfg)
+                    .await
+                    .unwrap()
+                    .as_ref(),
+                Some(&file)
+            );
+            assert_eq!(
+                cfg.web.auth_token.take().unwrap().expose_secret(),
+                token.expose_secret()
+            );
+        }
+        bootstrap_users(
+            &db,
+            "UPDATE users SET password_hash='example-hash', plex_user_id=NULL WHERE role='admin'",
+        )
+        .await;
+        assert!(ensure_first_boot_auth_token(&db, &tmp.0, &mut cfg)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(cfg.web.auth_token.is_none());
+
+        bootstrap_users(&db, "DELETE FROM users").await;
+        assert!(matches!(
+            ensure_first_boot_auth_token(&db, &tmp.0, &mut cfg).await,
+            Err(MonarrError::Config(_))
+        ));
+        assert!(cfg.web.auth_token.is_none());
+
+        std::fs::remove_file(file).unwrap();
+        assert!(ensure_first_boot_auth_token(&db, &tmp.0, &mut cfg)
+            .await
+            .unwrap()
+            .is_some());
+        assert!(cfg
+            .web
+            .auth_token
+            .is_some_and(|t| t.expose_secret() != token.expose_secret()));
+    }
+
+    #[tokio::test]
+    async fn native_bootstrap_with_users_requires_the_original_active_file() {
+        for removed in [true, false] {
+            let tmp = BootstrapTempDir::new("monarr-native-setup");
+            let db = Database::open_in_memory().unwrap();
+            let mut cfg = bootstrap_test_config(&tmp.0);
+            let file = ensure_first_boot_auth_token(&db, &tmp.0, &mut cfg)
+                .await
+                .unwrap()
+                .unwrap();
+            let token = cfg.web.auth_token.take().unwrap();
+            bootstrap_users(&db, INCOMPLETE_SETUP_USERS).await;
+
+            if removed {
+                std::fs::remove_file(&file).unwrap();
+                assert!(ensure_first_boot_auth_token(&db, &tmp.0, &mut cfg)
+                    .await
+                    .unwrap()
+                    .is_none());
+                assert!(!file.exists());
+            } else {
+                std::fs::write(&file, "replacement").unwrap();
+                assert!(matches!(
+                    ensure_first_boot_auth_token(&db, &tmp.0, &mut cfg).await,
+                    Err(MonarrError::Config(_))
+                ));
+            }
+            assert!(cfg.web.auth_token.is_none());
+
+            std::fs::write(&file, token.expose_secret()).unwrap();
+            assert!(ensure_first_boot_auth_token(&db, &tmp.0, &mut cfg)
+                .await
+                .unwrap()
+                .is_none());
+            assert!(cfg.web.auth_token.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn native_bootstrap_never_adopts_leftover_files_with_legacy_users() {
+        let tmp = BootstrapTempDir::new("monarr-native-setup");
+        let db = Database::open_in_memory().unwrap();
+        let mut cfg = bootstrap_test_config(&tmp.0);
+        bootstrap_users(&db, INCOMPLETE_SETUP_USERS).await;
+        std::fs::write(tmp.0.join("bootstrap.token"), "legacy").unwrap();
+        assert!(ensure_first_boot_auth_token(&db, &tmp.0, &mut cfg)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(cfg.web.auth_token.is_none());
     }
 
     #[cfg(feature = "indexers")]

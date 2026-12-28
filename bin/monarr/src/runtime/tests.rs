@@ -1776,6 +1776,32 @@ async fn secrets_list_falls_back_to_runtime_config_without_exposing_plaintext() 
 }
 
 #[tokio::test]
+async fn sign_in_token_restart_warning_reports_active_hint_after_a_restart() {
+    let tmp = TempDirGuard::new("monarr-web-token-source");
+    let mut cfg = test_monarr_config(&tmp.0);
+    cfg.web.auth_token = Some(SecretString::new("configured-start-value-abcd"));
+    let rt = MonarrRuntime::build(cfg).await.unwrap();
+    // Simulate a Vault row from an earlier run shadowed by a configured token.
+    let key = "web.auth_token";
+    let (ciphertext, nonce) = rt.vault.seal(key, "stored-replacement-efgh").unwrap();
+    rt.db
+        .upsert_vault_secret(key, &ciphertext, &nonce, "Web token", "••••efgh")
+        .await
+        .unwrap();
+    let result = rt.cp_secrets_list().await.unwrap();
+    let row = result["secrets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["key"] == key)
+        .unwrap();
+    assert_eq!(row["startup_override"], true);
+    assert_eq!(row["hint"], "••••abcd");
+    let text = row.to_string();
+    assert!(!text.contains("configured-start-value") && !text.contains("stored-replacement"));
+}
+
+#[tokio::test]
 async fn globe_snapshot_cold_start_does_not_block_on_wan_detection() {
     let tmp = TempDirGuard::new("monarr-globe-cold");
     let rt = build_test_runtime(&tmp.0).await;

@@ -507,6 +507,20 @@ fn is_empty_opt_secret(opt: &Option<SecretString>) -> bool {
     opt.as_ref().is_none_or(is_empty_secret)
 }
 
+/// Read before resolving placeholders. A literal or a different Vault slot will
+/// take precedence over a change to the default web.auth_token slot on startup.
+pub(crate) fn web_token_has_startup_override(token: &Option<SecretString>) -> bool {
+    if let Some(key) = token.as_ref().and_then(|s| {
+        s.expose_secret()
+            .trim()
+            .strip_prefix("${secret:")
+            .and_then(|s| s.strip_suffix('}'))
+    }) {
+        return key.trim() != "web.auth_token";
+    }
+    !is_empty_opt_secret(token)
+}
+
 /// Hydrate empty / `"[REDACTED]"` secret fields in `MonarrConfig` from `SecretVault`
 /// so secret-free `monarr.toml` and `runtime:config_overlay` stay functional across restarts.
 pub(crate) async fn hydrate_vault_secrets_into_config(
@@ -5733,6 +5747,21 @@ impl MonarrRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sign_in_token_restart_warning_distinguishes_startup_sources() {
+        assert!(!web_token_has_startup_override(&None));
+        for (raw, expected) in [
+            ("", false),
+            ("[REDACTED]", false),
+            ("${secret:web.auth_token}", false),
+            ("${secret:custom.inbound}", true),
+            ("startup-value", true),
+        ] {
+            let token = Some(SecretString::new(raw));
+            assert_eq!(web_token_has_startup_override(&token), expected);
+        }
+    }
 
     #[test]
     fn offline_preview_is_bound_to_the_selected_backup_and_its_records() {
