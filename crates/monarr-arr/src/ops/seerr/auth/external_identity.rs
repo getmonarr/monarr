@@ -735,14 +735,7 @@ impl AuthService {
                     let mut username = base_name.clone();
                     let mut suffix = 1u32;
                     loop {
-                        let taken: bool = tx
-                            .query_row(
-                                "SELECT EXISTS(SELECT 1 FROM users WHERE username = ?1)",
-                                params![username],
-                                |r| r.get(0),
-                            )
-                            .map_err(|e| MonarrError::Database(e.to_string()))?;
-                        if !taken {
+                        if !super::login_identifier_taken_tx(&tx, &username, None)? {
                             break;
                         }
                         let tag = format!("_{suffix}");
@@ -754,14 +747,7 @@ impl AuthService {
 
                     let email = match candidate_email {
                         Some(ref em) => {
-                            let taken: bool = tx
-                                .query_row(
-                                    "SELECT EXISTS(SELECT 1 FROM users WHERE email = ?1)",
-                                    params![em],
-                                    |r| r.get(0),
-                                )
-                                .map_err(|e| MonarrError::Database(e.to_string()))?;
-                            if taken {
+                            if super::login_identifier_taken_tx(&tx, em, None)? {
                                 None
                             } else {
                                 candidate_email

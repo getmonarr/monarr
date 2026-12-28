@@ -13,6 +13,7 @@ use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use std::num::NonZeroU32;
 use std::sync::{Arc, RwLock};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -983,6 +984,7 @@ impl AuthService {
 
         let password_hash = match input.password.as_ref() {
             Some(pw) if !pw.expose_secret().is_empty() => {
+                validate_new_local_login(&username, email.as_deref())?;
                 Some(self.hasher.hash_password(pw.expose_secret()).await?)
             }
             _ => None,
@@ -1025,11 +1027,18 @@ impl AuthService {
             last_login_at: None,
         };
 
-        let r_clone = rec.clone();
         self.db
-            .with_conn(move |conn| insert_user_row(conn, &r_clone, password_hash.as_deref()))
-            .await?;
-        Ok(rec)
+            .with_conn(move |conn| {
+                let tx = conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                check_new_identifiers_tx(&tx, Some(&rec.username), rec.email.as_deref(), None)?;
+                insert_user_row(&tx, &rec, password_hash.as_deref())?;
+                tx.commit()
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                Ok(rec)
+            })
+            .await
     }
 
     pub async fn get_user_by_id(&self, user_id: &str) -> Result<Option<SeerrUserRecord>> {
@@ -1112,6 +1121,7 @@ impl AuthService {
             _ => None,
         };
 
+        let email_supplied = patch.email.is_some();
         if let Some(em) = patch.email {
             user.email = normalize_optional_email(em.as_deref())?;
         }
@@ -1215,21 +1225,58 @@ impl AuthService {
         }
         user.updated_at = Utc::now();
 
-        let u_clone = user.clone();
         self.db
             .with_conn(move |conn| {
                 let tx = conn
                     .transaction_with_behavior(TransactionBehavior::Immediate)
                     .map_err(|e| MonarrError::Database(e.to_string()))?;
-                if (u_clone.role != UserRole::Admin || !u_clone.enabled)
-                    && is_enabled_admin_tx(&tx, &u_clone.id)?
-                    && count_other_enabled_admins_tx(&tx, &u_clone.id)? == 0
+                if (user.role != UserRole::Admin || !user.enabled)
+                    && is_enabled_admin_tx(&tx, &user.id)?
+                    && count_other_enabled_admins_tx(&tx, &user.id)? == 0
                 {
                     return Err(MonarrError::Policy(
                         "cannot demote or disable the last enabled admin".into(),
                     ));
                 }
-                let notify_s = serde_json::to_string(&u_clone.notify_prefs_json)
+                // Another edit may have committed while a password was being hashed.
+                // Compare with the stored email under this write lock. Existing legacy
+                // overlaps must not stop unrelated edits or case-only corrections.
+                let (username, stored_email, same_email, has_password): (String, Option<String>, bool, bool) = tx
+                    .query_row(
+                        "SELECT username, email, email IS ?2, coalesce(trim(password_hash), '') != ''
+                         FROM users WHERE id = ?1",
+                        params![user.id, user.email],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                    )
+                    .optional()
+                    .map_err(|e| MonarrError::Database(e.to_string()))?
+                    .ok_or_else(|| MonarrError::NotFound("user not found".into()))?;
+                user.username = username;
+                // Password login checks both columns regardless of auth_provider.
+                let usable = |candidate: Option<&str>| -> Result<bool> {
+                    let Some(value) = candidate.filter(|v| valid_login_identifier(v)) else {
+                        return Ok(false);
+                    };
+                    Ok(!login_identifier_taken_tx(&tx, value, Some(&user.id))?)
+                };
+                let replacing_login = email_supplied
+                    && !same_email
+                    && has_password
+                    && usable(stored_email.as_deref())?;
+                if !email_supplied {
+                    user.email = stored_email;
+                } else if !same_email {
+                    check_new_identifiers_tx(&tx, None, user.email.as_deref(), Some(&user.id))?;
+                }
+                if (new_pw_hash.is_some() || replacing_login)
+                    && !usable(Some(&user.username))?
+                    && !usable(user.email.as_deref())?
+                {
+                    return Err(MonarrError::Policy(
+                        "Keep or add a unique email address that doesn’t start with __ so this account can sign in with a password.".into(),
+                    ));
+                }
+                let notify_s = serde_json::to_string(&user.notify_prefs_json)
                     .unwrap_or_else(|_| "{}".to_string());
                 tx.execute(
                     "UPDATE users SET
@@ -1249,21 +1296,21 @@ impl AuthService {
                         updated_at = ?15
                      WHERE id = ?1",
                     params![
-                        u_clone.id,
-                        u_clone.email,
-                        u_clone.display_name,
-                        u_clone.role.as_str(),
-                        u_clone.movie_quota_limit.map(i64::from),
-                        i64::from(u_clone.movie_quota_days),
-                        u_clone.tv_quota_limit.map(i64::from),
-                        i64::from(u_clone.tv_quota_days),
-                        i64::from(u_clone.auto_approve_movies),
-                        i64::from(u_clone.auto_approve_tv),
-                        i64::from(u_clone.auto_approve_4k),
-                        i64::from(u_clone.allow_4k_requests),
+                        user.id,
+                        user.email,
+                        user.display_name,
+                        user.role.as_str(),
+                        user.movie_quota_limit.map(i64::from),
+                        i64::from(user.movie_quota_days),
+                        user.tv_quota_limit.map(i64::from),
+                        i64::from(user.tv_quota_days),
+                        i64::from(user.auto_approve_movies),
+                        i64::from(user.auto_approve_tv),
+                        i64::from(user.auto_approve_4k),
+                        i64::from(user.allow_4k_requests),
                         notify_s,
-                        i64::from(u_clone.enabled),
-                        u_clone.updated_at.to_rfc3339(),
+                        i64::from(user.enabled),
+                        user.updated_at.to_rfc3339(),
                     ],
                 )
                 .map_err(map_user_write_error)?;
@@ -1276,24 +1323,22 @@ impl AuthService {
                                 ELSE 'local'
                             END
                          WHERE id = ?1",
-                        params![u_clone.id, pw_hash],
+                        params![user.id, pw_hash],
                     )
                     .map_err(|e| MonarrError::Database(e.to_string()))?;
                 }
                 if revoke_sessions {
                     tx.execute(
                         "UPDATE user_sessions SET revoked_at = ?2 WHERE user_id = ?1 AND revoked_at IS NULL",
-                        params![u_clone.id, u_clone.updated_at.to_rfc3339()],
+                        params![user.id, user.updated_at.to_rfc3339()],
                     )
                     .map_err(|e| MonarrError::Database(e.to_string()))?;
                 }
                 tx.commit()
                     .map_err(|e| MonarrError::Database(e.to_string()))?;
-                Ok(())
+                Ok(user)
             })
-            .await?;
-
-        Ok(user)
+            .await
     }
 
     /// Self-service password change requiring verification of `current_password`, updating
@@ -1534,6 +1579,121 @@ impl AuthService {
             .await
     }
 
+    /// Preview only. Snapshot the four identity columns once; the actual import
+    /// rechecks each selected friend under the write lock.
+    pub async fn eligible_plex_friends(
+        &self,
+        candidates: Vec<PlexUserLinkInput>,
+    ) -> Result<Vec<PlexUserLinkInput>> {
+        let friends: Vec<_> = candidates
+            .into_iter()
+            .filter_map(|input| normalize_plex_friend(input).ok())
+            .collect();
+        if friends.is_empty() {
+            return Ok(friends);
+        }
+        let (mut ids, names, mut logins) = self
+            .db
+            .with_conn(|conn| {
+                let mut ids = HashSet::new();
+                let mut names = HashSet::new();
+                let mut logins = HashSet::new();
+                let mut stmt = conn
+                    .prepare("SELECT plex_user_id, plex_username, username, email FROM users")
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let rows = stmt
+                    .query_map([], |row| {
+                        Ok((
+                            row.get::<_, Option<String>>(0)?,
+                            row.get::<_, Option<String>>(1)?,
+                            row.get::<_, String>(2)?,
+                            row.get::<_, Option<String>>(3)?,
+                        ))
+                    })
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                for row in rows {
+                    let (id, name, username, email) =
+                        row.map_err(|e| MonarrError::Database(e.to_string()))?;
+                    // SQLite NOCASE folds ASCII only. Provider IDs remain case-sensitive.
+                    ids.extend(id);
+                    names.extend(name.map(|v| v.to_ascii_lowercase()));
+                    logins.insert(username.to_ascii_lowercase());
+                    logins.extend(email.map(|v| v.to_ascii_lowercase()));
+                }
+                Ok((ids, names, logins))
+            })
+            .await?;
+
+        let mut eligible = Vec::new();
+        for friend in friends {
+            let name = friend.plex_username.to_ascii_lowercase();
+            let known = ids.contains(&friend.plex_user_id) || names.contains(&name);
+            if can_import_plex_friend(&friend, known, |value| {
+                Ok(logins.contains(&value.to_ascii_lowercase()))
+            })? {
+                // Earlier eligible friends also claim their login identifiers.
+                ids.insert(friend.plex_user_id.clone());
+                logins.insert(name);
+                logins.extend(friend.email.as_ref().map(|v| v.to_ascii_lowercase()));
+                eligible.push(friend);
+            }
+        }
+        Ok(eligible)
+    }
+
+    /// Import only new friends. Never sign in, store a token or link an existing account.
+    pub async fn import_plex_friend(
+        &self,
+        input: PlexUserLinkInput,
+    ) -> Result<Option<SeerrUserRecord>> {
+        let friend = normalize_plex_friend(input)?;
+        self.db
+            .with_conn(move |conn| {
+                let tx = conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let imported = insert_plex_friend_tx(&tx, &friend)?;
+                tx.commit()
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                Ok(imported)
+            })
+            .await
+    }
+
+    /// A reviewed selection is all-or-nothing. If any identity was claimed
+    /// after preview, dropping the transaction also undoes earlier inserts.
+    pub async fn import_selected_plex_friends(
+        &self,
+        friends: Vec<PlexUserLinkInput>,
+    ) -> Result<usize> {
+        if !(1..=500).contains(&friends.len()) {
+            return Err(MonarrError::Parse(
+                "Choose 1 to 500 different Plex friends.".into(),
+            ));
+        }
+        let friends = friends
+            .into_iter()
+            .map(normalize_plex_friend)
+            .collect::<Result<Vec<_>>>()?;
+        self.db
+            .with_conn(move |conn| {
+                let tx = conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                for friend in &friends {
+                    if insert_plex_friend_tx(&tx, friend)?.is_none() {
+                        return Err(MonarrError::Policy(
+                            "Plex friends changed. Review the list again.".into(),
+                        ));
+                    }
+                }
+                tx.commit()
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                Ok(friends.len())
+            })
+            .await
+    }
+
     /// Sign in (or optionally auto-provision) a Plex user and seal their Plex OAuth token in Vault.
     pub async fn authenticate_plex(
         &self,
@@ -1559,39 +1719,28 @@ impl AuthService {
                     "invite required before Plex account can sign in".into(),
                 ));
             }
-            let base_name = normalize_username(&plex.plex_username)?;
-            let username = self.allocate_unique_username(&base_name).await?;
-            let email = normalize_optional_email(plex.email.as_deref())?;
-            let perms = PermissionFlags::default_for_role(default_role);
-            let now = Utc::now();
-            let rec = SeerrUserRecord {
-                id: Uuid::new_v4().to_string(),
-                username,
-                email,
-                display_name: Some(plex.plex_username.trim().to_string()),
-                role: default_role,
-                permissions: perms,
-                auth_provider: "plex".to_string(),
-                plex_user_id: Some(pid),
-                plex_username: Some(plex.plex_username.trim().to_string()),
-                plex_thumb_url: plex.thumb_url.clone(),
-                movie_quota_limit: None,
-                movie_quota_days: 7,
-                tv_quota_limit: None,
-                tv_quota_days: 7,
-                auto_approve_movies: perms.contains(Permission::AutoApprove),
-                auto_approve_tv: perms.contains(Permission::AutoApprove),
-                auto_approve_4k: perms.contains(Permission::AutoApprove4k),
-                allow_4k_requests: perms.contains(Permission::Request4k),
-                notify_prefs_json: json!({ "permissions": perms.bits() }),
-                enabled: true,
-                created_at: now,
-                updated_at: now,
-                last_login_at: Some(now),
-            };
-            let r_clone = rec.clone();
-            self.db
-                .with_conn(move |conn| insert_user_row(conn, &r_clone, None))
+            let mut rec = new_plex_account(&plex, default_role)?;
+            rec.last_login_at = Some(rec.created_at);
+            let rec = self
+                .db
+                .with_conn(move |conn| {
+                    let tx = conn
+                        .transaction_with_behavior(TransactionBehavior::Immediate)
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    // The provider ID is authoritative. Allocate a distinct local
+                    // name and omit a conflicting optional email, as for other providers.
+                    let mut rec = rec;
+                    rec.username = allocate_unique_username_tx(&tx, &rec.username)?;
+                    if let Some(email) = rec.email.as_deref() {
+                        if login_identifier_taken_tx(&tx, email, None)? {
+                            rec.email = None;
+                        }
+                    }
+                    insert_user_row(&tx, &rec, None)?;
+                    tx.commit()
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    Ok(rec)
+                })
                 .await?;
             if let Some(ref token) = plex.plex_token {
                 if !token.expose_secret().trim().is_empty() {
@@ -2230,6 +2379,9 @@ impl AuthService {
         let has_external_identity = input.plex.is_some()
             || (provider.is_some() && req_server.is_some() && req_remote_uid.is_some());
         let pw_hash = if let Some(ref pw) = input.password {
+            if !has_external_identity {
+                validate_new_local_login(&username, email.as_deref())?;
+            }
             Some(self.hasher.hash_password(pw.expose_secret()).await?)
         } else if !has_external_identity {
             return Err(MonarrError::Parse(
@@ -2337,6 +2489,7 @@ impl AuthService {
                     }
                 }
 
+                check_new_identifiers_tx(&tx, Some(&username), email.as_deref(), None)?;
                 let changed = tx
                     .execute(
                         "UPDATE user_invites
@@ -2501,22 +2654,141 @@ impl AuthService {
             .await?
             .ok_or_else(|| MonarrError::NotFound(format!("user '{user_id}' not found")))
     }
+}
 
-    async fn allocate_unique_username(&self, base: &str) -> Result<String> {
-        if self.get_user_by_username(base).await?.is_none() {
-            return Ok(base.to_string());
-        }
-        for i in 1..=999u32 {
-            let candidate = format!("{base}_{i}");
-            if self.get_user_by_username(&candidate).await?.is_none() {
-                return Ok(candidate);
+// Local sign-in checks both columns, even for disabled or external accounts.
+// Use SQLite's column collations here too, inside the transaction that writes.
+pub(super) fn login_identifier_taken_tx(
+    tx: &monarr_db::rusqlite::Connection,
+    value: &str,
+    except: Option<&str>,
+) -> Result<bool> {
+    tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM users
+         WHERE (username = ?1 OR email = ?1) AND (?2 IS NULL OR id != ?2))",
+        params![value, except],
+        |row| row.get(0),
+    )
+    .map_err(|e| MonarrError::Database(e.to_string()))
+}
+
+fn check_new_identifiers_tx(
+    tx: &monarr_db::rusqlite::Connection,
+    username: Option<&str>,
+    email: Option<&str>,
+    except: Option<&str>,
+) -> Result<()> {
+    for (candidate, field) in [(username, "username"), (email, "email address")] {
+        if let Some(value) = candidate {
+            if login_identifier_taken_tx(tx, value, except)? {
+                return Err(MonarrError::Policy(format!(
+                    "That {field} is already in use. Choose another {field}."
+                )));
             }
         }
-        Ok(format!(
-            "{base}_{}",
-            &Uuid::new_v4().simple().to_string()[..6]
-        ))
     }
+    Ok(())
+}
+
+pub(super) fn allocate_unique_username_tx(
+    tx: &monarr_db::rusqlite::Connection,
+    base: &str,
+) -> Result<String> {
+    if !login_identifier_taken_tx(tx, base, None)? {
+        return Ok(base.to_owned());
+    }
+    for i in 1..=999u32 {
+        let candidate = format!("{base}_{i}");
+        if !login_identifier_taken_tx(tx, &candidate, None)? {
+            return Ok(candidate);
+        }
+    }
+    let candidate = format!("{base}_{}", &Uuid::new_v4().simple().to_string()[..6]);
+    check_new_identifiers_tx(tx, Some(&candidate), None, None)?;
+    Ok(candidate)
+}
+
+fn normalize_plex_friend(mut input: PlexUserLinkInput) -> Result<PlexUserLinkInput> {
+    input.plex_token = None;
+    input.plex_user_id = input.plex_user_id.trim().to_owned();
+    if input.plex_user_id.is_empty() || input.plex_user_id.chars().any(char::is_control) {
+        return Err(MonarrError::Parse("Invalid Plex friend ID".into()));
+    }
+    input.plex_username = normalize_username(&input.plex_username)?;
+    input.email = normalize_optional_email(input.email.as_deref())?;
+    Ok(input)
+}
+
+fn can_import_plex_friend(
+    friend: &PlexUserLinkInput,
+    known: bool,
+    login_taken: impl Fn(&str) -> Result<bool>,
+) -> Result<bool> {
+    if known || login_taken(&friend.plex_username)? {
+        return Ok(false);
+    }
+    if let Some(email) = friend.email.as_deref() {
+        return Ok(!login_taken(email)?);
+    }
+    Ok(true)
+}
+
+fn insert_plex_friend_tx(
+    tx: &monarr_db::rusqlite::Transaction<'_>,
+    friend: &PlexUserLinkInput,
+) -> Result<Option<SeerrUserRecord>> {
+    let known: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM users WHERE plex_user_id = ?1
+                OR plex_username = ?2 COLLATE NOCASE)",
+            params![friend.plex_user_id, friend.plex_username],
+            |row| row.get(0),
+        )
+        .map_err(|e| MonarrError::Database(e.to_string()))?;
+    if !can_import_plex_friend(friend, known, |value| {
+        login_identifier_taken_tx(tx, value, None)
+    })? {
+        return Ok(None);
+    }
+    let rec = new_plex_account(friend, UserRole::Requester)?;
+    insert_user_row(tx, &rec, None)?;
+    Ok(Some(rec))
+}
+
+fn new_plex_account(plex: &PlexUserLinkInput, default_role: UserRole) -> Result<SeerrUserRecord> {
+    let pid = plex.plex_user_id.trim().to_string();
+    if pid.is_empty() {
+        return Err(MonarrError::Parse("plex_user_id cannot be empty".into()));
+    }
+    let username = normalize_username(&plex.plex_username)?;
+    let email = normalize_optional_email(plex.email.as_deref())?;
+    let perms = PermissionFlags::default_for_role(default_role);
+    let now = Utc::now();
+    Ok(SeerrUserRecord {
+        id: Uuid::new_v4().to_string(),
+        username,
+        email,
+        display_name: Some(plex.plex_username.trim().to_string()),
+        role: default_role,
+        permissions: perms,
+        auth_provider: "plex".to_string(),
+        plex_user_id: Some(pid),
+        plex_username: Some(plex.plex_username.trim().to_string()),
+        plex_thumb_url: plex.thumb_url.clone(),
+        movie_quota_limit: None,
+        movie_quota_days: 7,
+        tv_quota_limit: None,
+        tv_quota_days: 7,
+        auto_approve_movies: perms.contains(Permission::AutoApprove),
+        auto_approve_tv: perms.contains(Permission::AutoApprove),
+        auto_approve_4k: perms.contains(Permission::AutoApprove4k),
+        allow_4k_requests: perms.contains(Permission::Request4k),
+        notify_prefs_json: json!({ "permissions": perms.bits() }),
+        enabled: true,
+        created_at: now,
+        updated_at: now,
+        last_login_at: None,
+    })
 }
 
 fn plex_token_vault_key(user_id: &str) -> String {
@@ -2542,6 +2814,21 @@ fn generate_invite_code() -> String {
     (0..8)
         .map(|_| ALPHABET[rng.random_range(0..ALPHABET.len())] as char)
         .collect()
+}
+
+fn valid_login_identifier(value: &str) -> bool {
+    !value.is_empty() && value.trim() == value && !value.starts_with("__")
+}
+
+// Browser password login reserves "__" for internal identities. Check only new
+// local credentials or changes to a usable alias, after normalization.
+fn validate_new_local_login(username: &str, email: Option<&str>) -> Result<()> {
+    if !valid_login_identifier(username) && !email.is_some_and(valid_login_identifier) {
+        return Err(MonarrError::Parse(
+            "Choose a username without the reserved __ prefix or add a sign-in email.".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn normalize_username(raw: &str) -> Result<String> {
@@ -2906,6 +3193,101 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn importing_plex_friends_never_signs_in_or_changes_existing_accounts() {
+        let db = Database::open_in_memory().unwrap();
+        let auth = test_auth(&db);
+        let input = |id: &str, name: &str, email: &str| PlexUserLinkInput {
+            plex_user_id: id.into(),
+            plex_username: name.into(),
+            email: Some(email.into()),
+            thumb_url: None,
+            plex_token: Some(SecretString::new("ignored-import-token")),
+        };
+        let friend = auth
+            .import_plex_friend(input(" 42 ", "friend@example.org", "alias@example.org"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(friend.role, UserRole::Requester);
+        assert!(friend.enabled);
+        assert!(friend.last_login_at.is_none());
+        let duplicates = [
+            input("42", "renamed", "other@example.org"),
+            input("43", "FRIEND@example.org", "other@example.org"),
+            input("44", "ALIAS@example.org", "other@example.org"),
+            input("45", "reader", "FRIEND@example.org"),
+            input("46", "reader", "ALIAS@example.org"),
+        ];
+        let mut candidates = duplicates.to_vec();
+        candidates.extend([
+            input("", "no-id", "skip@example.org"),
+            input("47", " ", "skip@example.org"),
+            input("48", "invalid", "invalid"),
+            input(" 51 ", " Third ", "next@example.org"),
+            input("49", "NEXT@example.org", "blocked@example.org"),
+            input("50", "Second", "last@example.org"),
+        ]);
+        let eligible = auth.eligible_plex_friends(candidates).await.unwrap();
+        assert_eq!(
+            eligible
+                .iter()
+                .map(|f| f.plex_username.as_str())
+                .collect::<Vec<_>>(),
+            ["Third", "Second"]
+        );
+        assert_eq!(eligible[0].plex_user_id, "51");
+        assert!(eligible.iter().all(|f| f.plex_token.is_none()));
+        for duplicate in duplicates {
+            assert!(auth.import_plex_friend(duplicate).await.unwrap().is_none());
+        }
+        let stored = auth.get_user_by_plex_id("42").await.unwrap().unwrap();
+        assert_eq!(stored.username, friend.username);
+        assert_eq!(stored.updated_at, friend.updated_at);
+        assert!(stored.last_login_at.is_none());
+        assert_eq!(auth.count_users().await.unwrap(), 1);
+        assert!(auth
+            .list_user_sessions(&stored.id)
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(auth
+            .get_user_plex_token(&stored.id)
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn selected_plex_friends_roll_back_when_the_last_account_is_taken() {
+        let db = Database::open_in_memory().unwrap();
+        let auth = test_auth(&db);
+        let friend = |name: &str| PlexUserLinkInput {
+            plex_user_id: format!("plex-{name}"),
+            plex_username: name.into(),
+            email: None,
+            thumb_url: None,
+            plex_token: None,
+        };
+        let selection = auth
+            .eligible_plex_friends(vec![friend("first"), friend("last")])
+            .await
+            .unwrap();
+        assert_eq!(selection.len(), 2);
+        // A separate import committed after the administrator reviewed the list.
+        let prior = auth
+            .import_plex_friend(friend("last"))
+            .await
+            .unwrap()
+            .unwrap();
+        let result = auth.import_selected_plex_friends(selection).await;
+        assert!(matches!(result, Err(MonarrError::Policy(msg))
+            if msg == "Plex friends changed. Review the list again."));
+        let users = auth.list_users().await.unwrap();
+        assert_eq!(users.len(), 1);
+        assert_eq!(users[0].id, prior.id);
+    }
+
+    #[tokio::test]
     async fn equal_display_names_and_plex_usernames_remain_isolated() {
         let db = Database::open_in_memory().unwrap();
         let auth = test_auth(&db);
@@ -3165,6 +3547,21 @@ mod tests {
             .await
             .unwrap();
 
+        // A rejected sign-in name must leave this single-use invite available.
+        let reserved = auth
+            .redeem_invite(RedeemInviteInput {
+                code: inv.code.clone(),
+                username: "  __reserved".into(),
+                email: None,
+                display_name: None,
+                password: Some(SecretString::new("ValidPassword!99")),
+                plex: None,
+                user_agent: None,
+                ip_hint: None,
+            })
+            .await;
+        assert!(matches!(reserved, Err(MonarrError::Parse(msg)) if msg.contains("reserved")));
+
         // Unresolved/empty Plex identity must be refused without consuming the invite.
         let bad_redeem = auth
             .redeem_invite(RedeemInviteInput {
@@ -3237,6 +3634,161 @@ mod tests {
         assert!(!legacy.is_admin());
     }
 
+    // Before cross-column checks, two different accounts could share a login.
+    async fn seed_legacy_email(db: &Database, username: &'static str, email: &'static str) {
+        let changed = db
+            .with_conn(move |conn| {
+                conn.execute(
+                    "UPDATE users SET email = ?1 WHERE username = ?2",
+                    params![email, username],
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))
+            })
+            .await
+            .unwrap();
+        assert_eq!(changed, 1);
+    }
+
+    #[tokio::test]
+    async fn reserved_login_requires_an_alias_only_when_setting_or_losing_local_credentials() {
+        let db = Database::open_in_memory().unwrap();
+        let auth = test_auth(&db);
+        let account = auth
+            .create_user(serde_json::from_value(json!({"username":"__local"})).unwrap())
+            .await
+            .unwrap();
+        let edit = |value| auth.update_user(&account.id, serde_json::from_value(value).unwrap());
+        edit(json!({"display_name":"Local"})).await.unwrap();
+        assert!(edit(json!({"password":"ValidPassword!99"})).await.is_err());
+        edit(json!({"email":"login@example.org","password":"ValidPassword!99"}))
+            .await
+            .unwrap();
+        assert!(edit(json!({"email":null})).await.is_err());
+        assert!(edit(json!({"email":"__no@example.org"})).await.is_err());
+        let saved = edit(json!({"display_name":"Renamed"})).await.unwrap();
+        assert_eq!(saved.email.as_deref(), Some("login@example.org"));
+    }
+
+    #[tokio::test]
+    async fn login_identifier_conflicts_are_rejected_before_consuming_an_invite() {
+        let db = Database::open_in_memory().unwrap();
+        let auth = test_auth(&db);
+        let create = |value| auth.create_user(serde_json::from_value(value).unwrap());
+        create(json!({"username":"name@example.org","email":"alias@example.org","enabled":false}))
+            .await
+            .unwrap();
+        for input in [
+            json!({"username":" ALIAS@example.org "}),
+            json!({"username":"reader","email":"Name@example.org"}),
+        ] {
+            assert!(matches!(create(input).await, Err(MonarrError::Policy(_))));
+        }
+        let own = create(json!({"username":"owner@example.org"}))
+            .await
+            .unwrap();
+        let edit = |email: &str| {
+            auth.update_user(
+                &own.id,
+                UpdateUserInput {
+                    email: Some(Some(email.to_owned())),
+                    ..Default::default()
+                },
+            )
+        };
+        edit("OWNER@example.org").await.unwrap();
+        assert!(matches!(
+            edit("name@example.org").await,
+            Err(MonarrError::Policy(_))
+        ));
+
+        let invite = auth
+            .create_invite(
+                serde_json::from_value(json!({"created_by_label":"admin","max_uses":1})).unwrap(),
+            )
+            .await
+            .unwrap();
+        let mut signup = RedeemInviteInput {
+            code: invite.code.clone(),
+            username: "ALIAS@example.org".into(),
+            email: None,
+            display_name: None,
+            password: Some(SecretString::new("ValidPassword!99")),
+            plex: None,
+            user_agent: None,
+            ip_hint: None,
+        };
+        assert!(matches!(
+            auth.redeem_invite(signup.clone()).await,
+            Err(MonarrError::Policy(_))
+        ));
+        assert_eq!(
+            auth.get_invite_by_code(&invite.code)
+                .await
+                .unwrap()
+                .unwrap()
+                .uses,
+            0
+        );
+        signup.username = "reader".into();
+        auth.redeem_invite(signup).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn new_external_accounts_cannot_claim_an_existing_local_login() {
+        let db = Database::open_in_memory().unwrap();
+        let auth = test_auth(&db);
+        let owner = auth
+            .create_user(
+                serde_json::from_value(json!({
+                    "username":"name@example.org","email":"alias@example.org"
+                }))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        let (plex, _) = auth
+            .authenticate_plex(
+                PlexUserLinkInput {
+                    plex_user_id: "plex-user".into(),
+                    plex_username: "alias@example.org".into(),
+                    email: Some("name@example.org".into()),
+                    thumb_url: None,
+                    plex_token: None,
+                },
+                true,
+                UserRole::Requester,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let (jellyfin, _) = auth
+            .authenticate_external(
+                ExternalIdentityInput {
+                    provider: ExternalAuthProvider::Jellyfin,
+                    server_instance: "home".into(),
+                    remote_user_id: "viewer".into(),
+                    remote_username: "ALIAS@example.org".into(),
+                    email: Some("NAME@example.org".into()),
+                    display_name: None,
+                    thumb_url: None,
+                    access_token: None,
+                },
+                true,
+                UserRole::Requester,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_ne!(plex.id, jellyfin.id);
+        for external in [plex, jellyfin] {
+            assert_ne!(external.id, owner.id);
+            assert!(!external.username.eq_ignore_ascii_case("alias@example.org"));
+            assert!(external.email.is_none());
+        }
+    }
+
     #[tokio::test]
     async fn sign_in_capable_admin_needs_an_unambiguous_login() {
         let db = Database::open_in_memory().unwrap();
@@ -3249,32 +3801,34 @@ mod tests {
             .await
             .unwrap();
         assert!(!db.has_sign_in_capable_admin(false).await.unwrap());
-        auth.create_user(
-            serde_json::from_value(json!({"username":"reader", "email":"alex@example.org"}))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-        auth.update_user(
-            &admin.id,
-            UpdateUserInput {
-                password: Some(SecretString::new("test-password")),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
+        auth.create_user(serde_json::from_value(json!({"username":"reader"})).unwrap())
+            .await
+            .unwrap();
+        let edit = |value| auth.update_user(&admin.id, serde_json::from_value(value).unwrap());
+        edit(json!({"password":"test-password"})).await.unwrap();
+        seed_legacy_email(&db, "reader", "alex@example.org").await;
         assert!(!db.has_sign_in_capable_admin(false).await.unwrap());
-        auth.update_user(
-            &admin.id,
-            UpdateUserInput {
-                email: Some(Some("owner@example.org".into())),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
+        assert!(edit(json!({"password":"replacement-password"}))
+            .await
+            .is_err());
+        edit(json!({"email":"owner@example.org"})).await.unwrap();
         assert!(db.has_sign_in_capable_admin(false).await.unwrap());
+        assert!(edit(json!({"email":null})).await.is_err());
+        let linked = auth
+            .link_plex_account(
+                &admin.id,
+                PlexUserLinkInput {
+                    plex_user_id: "owner".into(),
+                    plex_username: "Owner".into(),
+                    email: None,
+                    thumb_url: None,
+                    plex_token: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(linked.auth_provider, "both");
+        assert!(edit(json!({"email":null})).await.is_err());
         let (owner, _) = auth
             .authenticate_local("owner@example.org", "test-password", None, None)
             .await
@@ -3309,7 +3863,7 @@ mod tests {
 
         auth.create_user(CreateUserInput {
             username: "other_user".into(),
-            email: Some("shared@example.com".into()),
+            email: None,
             display_name: None,
             password: Some(SecretString::new("SecondUserPass1!")),
             role: UserRole::Requester,
@@ -3324,6 +3878,23 @@ mod tests {
             allow_4k_requests: false,
             enabled: true,
         })
+        .await
+        .unwrap();
+
+        seed_legacy_email(&db, "other_user", "shared@example.com").await;
+        let other = auth
+            .get_user_by_username("other_user")
+            .await
+            .unwrap()
+            .unwrap();
+        auth.update_user(
+            &other.id,
+            UpdateUserInput {
+                email: Some(Some("SHARED@example.com".into())),
+                display_name: Some(Some("Updated".into())),
+                ..Default::default()
+            },
+        )
         .await
         .unwrap();
 

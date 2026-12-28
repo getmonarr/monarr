@@ -1,6 +1,6 @@
 use super::auth::{
-    ExternalAuthProvider, ExternalIdentityBinding, Permission, PermissionFlags, SeerrUserRecord,
-    UserRole,
+    allocate_unique_username_tx, login_identifier_taken_tx, ExternalAuthProvider,
+    ExternalIdentityBinding, Permission, PermissionFlags, SeerrUserRecord, UserRole,
 };
 use super::{
     normalize_requested_seasons, upsert_full_media_request_tx, RequestStatus, RequestsEngine,
@@ -189,30 +189,6 @@ fn upsert_kv(conn: &Connection, key: &str, val: &Value, now_s: &str) -> Result<(
     )
     .map_err(|e| MonarrError::Database(e.to_string()))?;
     Ok(())
-}
-
-fn allocate_unique_username_tx(conn: &Connection, base: &str) -> Result<String> {
-    let exists = |name: &str| -> Result<bool> {
-        conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM users WHERE username = ?1)",
-            params![name],
-            |r| r.get(0),
-        )
-        .map_err(|e| MonarrError::Database(e.to_string()))
-    };
-    if !exists(base)? {
-        return Ok(base.to_string());
-    }
-    for i in 1..=999u32 {
-        let candidate = format!("{base}_{i}");
-        if !exists(&candidate)? {
-            return Ok(candidate);
-        }
-    }
-    Ok(format!(
-        "{base}_{}",
-        &Uuid::new_v4().simple().to_string()[..6]
-    ))
 }
 
 fn is_valid_legacy_user(u: &LegacySeerrUser) -> bool {
@@ -424,14 +400,7 @@ fn run_legacy_import_tx(
         } else {
             match email {
                 Some(ref em) => {
-                    let taken: bool = conn
-                        .query_row(
-                            "SELECT EXISTS(SELECT 1 FROM users WHERE email = ?1)",
-                            params![em],
-                            |r| r.get(0),
-                        )
-                        .map_err(|e| MonarrError::Database(e.to_string()))?;
-                    if taken {
+                    if login_identifier_taken_tx(conn, em, None)? {
                         None
                     } else {
                         email
@@ -1235,6 +1204,42 @@ mod tests {
                 },
             ],
         }
+    }
+
+    #[tokio::test]
+    async fn legacy_import_keeps_overlapping_login_names_separate_on_replay() {
+        let db = Database::open_in_memory().unwrap();
+        let engine = RequestsEngine::new(Default::default(), db.clone(), EventBus::default());
+        let auth = AuthService::new(db, SecretVault::ephemeral());
+        let owner = auth
+            .create_user(
+                serde_json::from_value(json!({
+                    "username":"name@example.test","email":"alias@example.test"
+                }))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let mut batch = sample_batch(LegacySeerrSource::Overseerr, "legacy");
+        batch.requests.clear();
+        batch.users[0].username = "ALIAS@example.test".into();
+        batch.users[0].email = Some("NAME@example.test".into());
+        let preview = engine.preview_legacy_seerr_import(&batch).await.unwrap();
+        assert_eq!(preview.users_created, 1);
+        assert_eq!(auth.count_users().await.unwrap(), 1);
+        let first = engine.apply_legacy_seerr_import(&batch).await.unwrap();
+        assert_eq!(first.users_created, 1);
+        let replay = engine.apply_legacy_seerr_import(&batch).await.unwrap();
+        assert_eq!(replay.users_skipped_existing, 1);
+        assert_eq!(auth.count_users().await.unwrap(), 2);
+        let imported = auth
+            .get_user_by_username("alias@example.test_1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(imported.id, owner.id);
+        assert!(imported.email.is_none());
     }
 
     #[tokio::test]
