@@ -1865,6 +1865,10 @@ async fn seerr_request_decision(
     (StatusCode::OK, Json(projected)).into_response()
 }
 
+fn request_season_number(value: &Value) -> Option<i32> {
+    value.as_u64().and_then(|n| i32::try_from(n).ok())
+}
+
 async fn seerr_request_submit(
     State(st): State<WebAppState>,
     eff_cfg_ext: Option<Extension<EffectiveWebConfig>>,
@@ -1911,16 +1915,19 @@ async fn seerr_request_submit(
                 let t = s.trim();
                 t.is_empty()
                     || t.eq_ignore_ascii_case("all")
-                    || t.split(',')
-                        .all(|p| p.trim().parse::<u64>().is_ok_and(|n| n > 0))
+                    || t.split(',').all(|p| {
+                        p.trim()
+                            .parse::<u64>()
+                            .is_ok_and(|n| i32::try_from(n).is_ok())
+                    })
             }
-            Value::Array(arr) => arr.iter().all(|v| v.as_u64().is_some_and(|n| n > 0)),
+            Value::Array(arr) => arr.iter().all(|v| request_season_number(v).is_some()),
             _ => false,
         };
         if !valid_seasons {
             return json_err(
                 StatusCode::BAD_REQUEST,
-                "invalid 'seasons' field; expected 'all' or array of positive integers",
+                "Use 'all' or whole season numbers starting at 0 for specials.",
             );
         }
     }
@@ -4398,15 +4405,19 @@ mod tests {
         assert_eq!(gmov["results"][0]["mediaType"], "movie");
         assert_eq!(gmov["results"][0]["title"], "New Arrival");
 
-        let (s, _) = call_seerr(
-            &app,
-            "POST",
-            "/seerr/api/v1/request",
-            Some("seerr-key-123"),
-            Some(json!({ "mediaType": "tv", "mediaId": 203857, "seasons": [-1] })),
-        )
-        .await;
-        assert_eq!(s, StatusCode::BAD_REQUEST);
+        for invalid in [
+            json!([0, -1]),
+            json!([0.5]),
+            json!([2147483648_i64]),
+            json!("0,2147483648"),
+        ] {
+            let (s, _) = post_compat_request(
+                &app,
+                json!({ "mediaType": "tv", "mediaId": 203857, "seasons": invalid }),
+            )
+            .await;
+            assert_eq!(s, StatusCode::BAD_REQUEST);
+        }
 
         // Native /api/v1/discover/trending delegates to __discover when non-empty results exist.
         let req = Request::builder()
@@ -4683,13 +4694,13 @@ mod tests {
             "tmdb_id": null,
             "status": "pending",
             "media_status": "pending",
-            "season_numbers": [1, 3],
+            "season_numbers": [0, 3],
             "is_4k": false,
             "created_at": "2026-12-07T09:00:00Z"
         }));
         let (s, pending) = post_compat_request(
             &app,
-            json!({ "mediaType": "tv", "mediaId": 203857, "seasons": [1, 3] }),
+            json!({ "mediaType": "tv", "mediaId": 203857, "seasons": [0, 3] }),
         )
         .await;
         assert_eq!(s, StatusCode::CREATED);
@@ -4702,8 +4713,9 @@ mod tests {
         assert_eq!(pending["media"]["tmdbId"], 203857);
         assert_eq!(
             pending["seasons"],
-            json!([{ "seasonNumber": 1 }, { "seasonNumber": 3 }])
+            json!([{ "seasonNumber": 0 }, { "seasonNumber": 3 }])
         );
+        assert_eq!(ctrl.submitted.lock().unwrap()[0]["seasons"], json!([0, 3]));
         assert_eq!(pending["createdAt"], "2026-12-07T09:00:00Z");
 
         *ctrl.create_reply.lock().unwrap() = Some(json!({
@@ -7827,20 +7839,31 @@ mod tests {
         .await;
         assert_eq!(s, StatusCode::FORBIDDEN);
 
-        // Owner Alice CAN edit seasons on her own pending TV request.
+        // Owner Alice can include specials on her own pending TV request.
         let (s, edited_self) = send_seerr_raw(
             &alice_app,
             "PUT",
             "/api/v1/request/req-edit-tv",
             &[],
-            Some(&json!({ "seasons": [1, 2] }).to_string()),
+            Some(&json!({ "seasons": [2, 0, 0] }).to_string()),
         )
         .await;
         assert_eq!(s, StatusCode::OK, "{edited_self}");
         assert_eq!(
             edited_self["seasons"],
-            json!([{ "seasonNumber": 1 }, { "seasonNumber": 2 }])
+            json!([{ "seasonNumber": 0 }, { "seasonNumber": 2 }])
         );
+        for invalid in [json!([0, -1]), json!([0.5]), json!([2147483648_i64])] {
+            let (s, _) = send_seerr_raw(
+                &alice_app,
+                "PUT",
+                "/api/v1/request/req-edit-tv",
+                &[],
+                Some(&json!({ "seasons": invalid }).to_string()),
+            )
+            .await;
+            assert_eq!(s, StatusCode::BAD_REQUEST);
+        }
 
         // Admin can edit profileId, rootFolder, serverId, tags, and is4k; path traversal rejected with 400.
         let (s, _) = send_seerr_raw(
@@ -7874,7 +7897,7 @@ mod tests {
         // Partial PUT preserves earlier seasons edit.
         assert_eq!(
             edited_admin["seasons"],
-            json!([{ "seasonNumber": 1 }, { "seasonNumber": 2 }])
+            json!([{ "seasonNumber": 0 }, { "seasonNumber": 2 }])
         );
         assert_eq!(edited_admin["profileId"], json!(4));
         assert_eq!(edited_admin["rootFolder"], json!("/media/tv-4k"));

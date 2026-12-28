@@ -2981,30 +2981,35 @@ impl MonarrRuntime {
 }
 
 #[cfg(feature = "requests")]
-pub(super) fn parse_compat_seasons(raw: Option<&Value>) -> Option<Vec<i32>> {
-    let v = raw?;
-    if let Some(arr) = v.as_array() {
-        let list: Vec<i32> = arr
+pub(super) fn parse_compat_seasons(raw: Option<&Value>) -> Result<Option<Vec<i32>>> {
+    // None expands to every ordinary season. Never drop a malformed entry or
+    // turn an explicit request for specials (season 0) into that fallback.
+    let list = match raw {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::Array(arr)) => arr
             .iter()
-            .filter_map(Value::as_i64)
-            .filter_map(|n| i32::try_from(n).ok())
-            .filter(|&n| n > 0)
-            .collect();
-        return if list.is_empty() { None } else { Some(list) };
-    }
-    if let Some(s) = v.as_str() {
-        let t = s.trim();
-        if t.is_empty() || t.eq_ignore_ascii_case("all") {
-            return None;
+            .map(|v| v.as_u64().and_then(|n| i32::try_from(n).ok()))
+            .collect::<Option<Vec<_>>>(),
+        Some(Value::String(s)) => {
+            let t = s.trim();
+            if t.is_empty() || t.eq_ignore_ascii_case("all") {
+                return Ok(None);
+            }
+            t.split(',')
+                .map(|p| {
+                    p.trim()
+                        .parse::<u64>()
+                        .ok()
+                        .and_then(|n| i32::try_from(n).ok())
+                })
+                .collect::<Option<Vec<_>>>()
         }
-        let list: Vec<i32> = t
-            .split(',')
-            .filter_map(|p| p.trim().parse::<i32>().ok())
-            .filter(|&n| n > 0)
-            .collect();
-        return if list.is_empty() { None } else { Some(list) };
+        _ => None,
     }
-    None
+    .ok_or_else(|| {
+        MonarrError::Parse("Use 'all' or whole season numbers starting at 0 for specials.".into())
+    })?;
+    Ok((!list.is_empty()).then_some(list))
 }
 
 #[cfg(feature = "requests")]
@@ -3249,7 +3254,7 @@ pub(super) fn attach_tv_season_media_info(detail: &mut Value, nodes: &[monarr_co
         if n.node_kind != monarr_core::CatalogNodeKind::Episode {
             continue;
         }
-        let Some(sn) = n.index_number.filter(|&s| s > 0) else {
+        let Some(sn) = n.index_number.filter(|&s| s >= 0) else {
             continue;
         };
         let entry = by_season.entry(sn).or_insert((0, 0, 0));

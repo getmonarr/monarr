@@ -523,12 +523,15 @@ impl MonarrRuntime {
             Some(Value::Array(arr)) => {
                 let mut parsed = Vec::with_capacity(arr.len());
                 for item in arr {
+                    // Discover and the request engine use season 0 for TV specials.
                     let sn = item
                         .as_i64()
                         .and_then(|n| i32::try_from(n).ok())
-                        .filter(|&n| n > 0)
+                        .filter(|&n| n >= 0)
                         .ok_or_else(|| {
-                            MonarrError::Parse("seasons must contain positive integers".into())
+                            MonarrError::Parse(
+                                "Use whole season numbers starting at 0 for specials.".into(),
+                            )
                         })?;
                     parsed.push(sn);
                 }
@@ -536,7 +539,7 @@ impl MonarrRuntime {
             }
             Some(_) => {
                 return Err(MonarrError::Parse(
-                    "invalid 'seasons' field; expected array of positive integers".into(),
+                    "Expected a list of season numbers. Use 0 for specials.".into(),
                 ));
             }
         };
@@ -1541,9 +1544,12 @@ impl MonarrRuntime {
                     .or_else(|| obj.get("password"))
                     .and_then(Value::as_str)
                     .unwrap_or("");
-                if new_pw.len() < 8 || new_pw.len() > 1024 || new_pw.chars().any(char::is_control) {
+                if new_pw.len() > 1024
+                    || new_pw.chars().count() < 8
+                    || new_pw.chars().any(char::is_control)
+                {
                     return Err(MonarrError::Parse(
-                        "newPassword must be 8..=1024 printable characters".into(),
+                        "newPassword must contain at least 8 printable characters and use at most 1024 bytes".into(),
                     ));
                 }
                 let current_pw = obj
@@ -3405,6 +3411,44 @@ mod tests {
         cfg.modules.media_tv = true;
         cfg.modules.media_movies = true;
         cfg
+    }
+
+    #[tokio::test]
+    async fn request_edit_keeps_season_zero_and_rejects_malformed_lists() {
+        let tmp = TestTempDir::new("monarr-request-seasons");
+        let mut cfg = detach_test_config(&tmp.0);
+        cfg.arr.requests.auto_approve_default = false;
+        cfg.arr.requests.auto_approve_tv = false;
+        let rt = MonarrRuntime::build(cfg).await.unwrap();
+        let pending = rt
+            .seerr
+            .submit_request(SubmitRequestInput {
+                kind: MediaKind::Tv,
+                title: "Specials".into(),
+                external_id: None,
+                requested_by: "alice".into(),
+            })
+            .await
+            .unwrap();
+        let edit = |seasons: Value| {
+            rt.cp_seerr_edit_request(
+                &pending.id,
+                json!({"is_privileged_editor": true, "seasons": seasons}),
+            )
+        };
+        let updated = edit(json!([1, 0, 0])).await.unwrap();
+        assert_eq!(updated["season_numbers"], json!([0, 1]));
+        for invalid in [
+            json!([0, -1]),
+            json!([0.5]),
+            json!([2147483648_i64]),
+            json!("0"),
+        ] {
+            assert!(matches!(edit(invalid).await, Err(MonarrError::Parse(_))));
+        }
+        let stored = rt.seerr.get_request(&pending.id).await.unwrap().unwrap();
+        assert_eq!(stored.season_numbers, Some(vec![0, 1]));
+        assert!(edit(json!([])).await.unwrap()["season_numbers"].is_null());
     }
 
     #[tokio::test]

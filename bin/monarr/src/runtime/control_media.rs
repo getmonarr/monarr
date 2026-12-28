@@ -2872,7 +2872,7 @@ impl MonarrRuntime {
                         monarr_core::CatalogNodeKind::Season
                             | monarr_core::CatalogNodeKind::Episode
                     ) {
-                        if let Some(sn) = n.index_number.filter(|&s| s > 0) {
+                        if let Some(sn) = n.index_number.filter(|&s| s >= 0) {
                             seasons.insert(sn);
                         }
                     }
@@ -3442,7 +3442,7 @@ impl MonarrRuntime {
             });
 
         let season_numbers = if kind == MediaKind::Tv {
-            let parsed = parse_compat_seasons(req.get("seasons"));
+            let parsed = parse_compat_seasons(req.get("seasons"))?;
             if let Some(list) = parsed {
                 Some(list)
             } else {
@@ -3823,6 +3823,26 @@ mod tests {
         rt.shutdown(std::time::Duration::from_secs(3)).await;
     }
 
+    #[test]
+    fn seerr_compat_seasons_reject_invalid_entries_without_expanding_the_request() {
+        let parse = |value: Value| parse_compat_seasons(Some(&value));
+        assert_eq!(parse(json!(" 0, 2 ")).unwrap(), Some(vec![0, 2]));
+        assert_eq!(parse(json!([0])).unwrap(), Some(vec![0]));
+        for all in [Value::Null, json!([]), json!(""), json!(" ALL ")] {
+            assert_eq!(parse(all).unwrap(), None);
+        }
+        for invalid in [
+            json!([0, -1]),
+            json!([0.5]),
+            json!([2147483648_i64]),
+            json!("0,broken"),
+            json!("2147483648"),
+            json!(0),
+        ] {
+            assert!(matches!(parse(invalid), Err(MonarrError::Parse(_))));
+        }
+    }
+
     #[tokio::test]
     async fn seerr_compat_request_no_tmdb_key_native_catalog_fallback_and_guards() {
         let tmp = TempDirGuard::new("monarr-seerr-compat-no-key");
@@ -4042,6 +4062,15 @@ mod tests {
             matches!(err_cross, MonarrError::Config(_)),
             "expected Config for cross-kind mismatch, got {err_cross:?}"
         );
+        let specials = rt
+            .seerr_compat_request_impl(&json!({
+                "mediaType": "tv",
+                "mediaId": 900,
+                "seasons": [0],
+            }))
+            .await
+            .expect("request only TV specials");
+        assert_eq!(specials["season_numbers"], json!([0]));
 
         // 6. Successful movie submission via no TMDB key (and no private path leakage).
         rt.db
@@ -4105,16 +4134,16 @@ mod tests {
         rt.db
             .upsert_catalog_nodes_batch(&[
                 monarr_core::CatalogNode {
-                    id: "bb-s0".to_string(),
+                    id: "bb-s0e1".to_string(),
                     catalog_item_id: "tv-1396".to_string(),
                     parent_node_id: None,
-                    node_kind: monarr_core::CatalogNodeKind::Season,
+                    node_kind: monarr_core::CatalogNodeKind::Episode,
                     index_number: Some(0),
-                    secondary_index: None,
-                    title: "Specials".to_string(),
+                    secondary_index: Some(1),
+                    title: "Special".to_string(),
                     monitored: false,
                     air_or_release_at: None,
-                    status: monarr_core::NodeStatus::Wanted,
+                    status: monarr_core::NodeStatus::Available,
                     cutoff_met: false,
                     domain_meta: json!({}),
                     created_at: now,
@@ -4156,6 +4185,16 @@ mod tests {
             .await
             .unwrap();
 
+        // Show specials and their availability, but leave them out of "all".
+        let detail = rt
+            .seerr_discover_impl(&json!({"mode": "detail", "kind": "tv", "tmdb_id": 1396}))
+            .await
+            .unwrap();
+        assert_eq!(detail["seasons"][0]["season_number"], 0);
+        assert_eq!(
+            detail["mediaInfo"]["seasons"][0],
+            json!({"seasonNumber": 0, "status": 5})
+        );
         let tv_rec = rt
             .seerr_compat_request_impl(&json!({
                 "mediaType": "tv",

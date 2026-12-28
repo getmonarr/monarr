@@ -459,7 +459,7 @@ fn validate_optional_tags(val: Option<&Value>) -> std::result::Result<Option<Vec
 
 fn validate_optional_seasons(
     val: Option<&Value>,
-) -> std::result::Result<Option<Vec<i64>>, Response> {
+) -> std::result::Result<Option<Vec<i32>>, Response> {
     let Some(v) = val else {
         return Ok(None);
     };
@@ -469,7 +469,7 @@ fn validate_optional_seasons(
     let Some(arr) = v.as_array() else {
         return Err(json_err(
             StatusCode::BAD_REQUEST,
-            "invalid 'seasons' field; expected array of positive integers",
+            "Expected a list of season numbers. Use 0 for specials.",
         ));
     };
     if arr.len() > 100 {
@@ -480,10 +480,10 @@ fn validate_optional_seasons(
     }
     let mut out = Vec::with_capacity(arr.len());
     for item in arr {
-        let Some(sn) = item.as_i64().filter(|&n| n > 0) else {
+        let Some(sn) = super::request_season_number(item) else {
             return Err(json_err(
                 StatusCode::BAD_REQUEST,
-                "seasons must contain positive integers",
+                "Use whole season numbers starting at 0 for specials.",
             ));
         };
         out.push(sn);
@@ -1174,10 +1174,13 @@ pub(super) async fn seerr_auth_reset_password_confirm(
         );
     }
     let password = body.get("password").and_then(Value::as_str).unwrap_or("");
-    if password.len() < 8 || password.len() > 1024 || password.chars().any(char::is_control) {
+    if password.len() > 1024
+        || password.chars().count() < 8
+        || password.chars().any(char::is_control)
+    {
         return json_err(
             StatusCode::BAD_REQUEST,
-            "password must be 8..=1024 printable characters",
+            "password must contain at least 8 printable characters and use at most 1024 bytes",
         );
     }
     let trimmed_guid = guid.trim();
@@ -1457,10 +1460,10 @@ pub(super) async fn seerr_user_settings_password_post(
         .or_else(|| body.get("password"))
         .and_then(Value::as_str)
         .unwrap_or("");
-    if new_pw.len() < 8 || new_pw.len() > 1024 || new_pw.chars().any(char::is_control) {
+    if new_pw.len() > 1024 || new_pw.chars().count() < 8 || new_pw.chars().any(char::is_control) {
         return json_err(
             StatusCode::BAD_REQUEST,
-            "newPassword must be 8..=1024 printable characters",
+            "newPassword must contain at least 8 printable characters and use at most 1024 bytes",
         );
     }
     // Changing your own password takes the current one, whatever your role is.
