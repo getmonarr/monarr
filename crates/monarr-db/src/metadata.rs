@@ -390,6 +390,24 @@ impl Database {
         .await
     }
 
+    /// Page artwork only, without enumerating seasons or unrelated titles.
+    pub async fn catalog_window_artwork(&self, ids: &[&str]) -> Result<Vec<CatalogArtworkRow>> {
+        let ids = serde_json::json!(ids).to_string();
+        self.with_conn_map(move |conn| {
+            let mut stmt = conn.prepare_cached(
+                "SELECT catalog_item_id, kind, season_number, source, source_ref, cache_key, pinned, width, height, etag, updated_at
+                 FROM catalog_artwork
+                 WHERE catalog_item_id IN (SELECT value FROM json_each(?1))
+                   AND season_number < 0
+                   AND EXISTS (SELECT 1 FROM catalog_items c WHERE c.id = catalog_item_id AND NOT monarr_restricted_kind(c.kind))
+                 ORDER BY catalog_item_id, kind, season_number"
+            ).map_err(|e| MonarrError::Database(e.to_string()))?;
+            let rows = stmt.query_map(params![ids], map_raw_artwork)
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|e| MonarrError::Database(e.to_string()))
+        }, |raw| Ok(raw.into_iter().map(build_artwork_row).collect())).await
+    }
+
     pub async fn list_all_catalog_artwork(&self) -> Result<Vec<CatalogArtworkRow>> {
         const ARTWORK_CHUNK: i64 = 1_000;
         let mut all = Vec::new();

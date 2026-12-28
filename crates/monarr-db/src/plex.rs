@@ -464,6 +464,25 @@ impl Database {
         .await
     }
 
+    /// Retain the same tie order and visibility rules as the full Plex library.
+    pub async fn plex_window_items(&self, ids: &[&str]) -> Result<Vec<PlexItemRow>> {
+        let ids = serde_json::json!(ids).to_string();
+        self.with_conn_map(
+            move |conn| {
+                let mut stmt = conn
+                    .prepare_cached(&format!(
+                        "SELECT {PLEX_ITEM_COLUMNS} FROM plex_items
+                 WHERE catalog_item_id IN (SELECT value FROM json_each(?1))
+                 AND {PLEX_ITEM_VISIBLE_PREDICATE} ORDER BY title, rating_key"
+                    ))
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                collect_rows(&mut stmt, params![ids], map_raw_plex_item)
+            },
+            |raw| Ok(raw.into_iter().map(build_plex_item).collect()),
+        )
+        .await
+    }
+
     pub async fn list_plex_items(&self, section_key: Option<&str>) -> Result<Vec<PlexItemRow>> {
         const PLEX_CHUNK: i64 = 1_000;
         let sec_opt = section_key.map(ToOwned::to_owned);

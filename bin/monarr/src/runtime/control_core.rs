@@ -4744,12 +4744,6 @@ impl MonarrRuntime {
     }
 
     pub(super) async fn build_library_artwork_enrichment(&self) -> Result<Value> {
-        let plex_cfg = self.config.read().await.effective_plex_config();
-        let plex_mode = if self.registry.is_enabled_sync(ModuleId::Plex) {
-            plex_cfg.artwork_mode.to_ascii_lowercase()
-        } else {
-            "off".to_string()
-        };
         let catalog_items = {
             #[cfg(feature = "media-library")]
             {
@@ -4760,8 +4754,35 @@ impl MonarrRuntime {
                 self.db.list_catalog_items(None).await.unwrap_or_default()
             }
         };
-        let artwork_rows = self.db.list_all_catalog_artwork().await.unwrap_or_default();
-        let plex_items = self.db.list_plex_items(None).await.unwrap_or_default();
+        let catalog_items: Vec<_> = catalog_items.iter().collect();
+        self.catalog_artwork_for(&catalog_items, false).await
+    }
+
+    pub(super) async fn catalog_artwork_for(
+        &self,
+        catalog_items: &[&monarr_core::CatalogItem],
+        window: bool,
+    ) -> Result<Value> {
+        let plex_cfg = self.config.read().await.effective_plex_config();
+        let plex_mode = if self.registry.is_enabled_sync(ModuleId::Plex) {
+            plex_cfg.artwork_mode.to_ascii_lowercase()
+        } else {
+            "off".to_string()
+        };
+        let (artwork_rows, plex_items) = if window {
+            let ids: Vec<_> = catalog_items.iter().map(|it| it.id.as_str()).collect();
+            tokio::join!(
+                self.db.catalog_window_artwork(&ids),
+                self.db.plex_window_items(&ids)
+            )
+        } else {
+            tokio::join!(
+                self.db.list_all_catalog_artwork(),
+                self.db.list_plex_items(None)
+            )
+        };
+        let artwork_rows = artwork_rows.unwrap_or_default();
+        let plex_items = plex_items.unwrap_or_default();
 
         let mut art_map: std::collections::HashMap<(String, String), monarr_db::CatalogArtworkRow> =
             std::collections::HashMap::new();
@@ -4782,7 +4803,7 @@ impl MonarrRuntime {
 
         let mut items_out = serde_json::Map::new();
         for it in catalog_items {
-            let cid = it.id;
+            let cid = it.id.clone();
             let px_opt = plex_map.get(&cid);
 
             let resolve_slot = |kind: &str, meta_key: &str| {

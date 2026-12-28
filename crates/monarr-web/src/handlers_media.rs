@@ -154,8 +154,15 @@ pub(crate) fn apply_plex_enrichment_to_value(val: &mut Value, item_id: &str, art
     sanitize_unsigned_artwork_urls(val);
 }
 
-#[derive(Debug, Deserialize)]
+mod window;
+
+#[derive(Debug, Default, Deserialize)]
 pub(crate) struct LibraryParams {
+    #[serde(default)]
+    index: bool,
+    cursor: Option<String>,
+    positions: Option<String>,
+    check_revision: Option<String>,
     #[serde(default)]
     summary: bool,
     kind: Option<String>,
@@ -251,14 +258,30 @@ fn classify_movie_availability(
     monarr_core::classify_movie_availability_state(item, now)
 }
 
+#[derive(Deserialize)]
+pub(crate) struct QualityQuery {
+    revision: Option<String>,
+}
+
 pub(crate) async fn api_library_quality(
     State(st): State<WebAppState>,
     headers: HeaderMap,
+    Query(p): Query<QualityQuery>,
 ) -> Response {
     if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    json_control_result(st.control.library_quality().await)
+    let Some(revision) = p.revision else {
+        return json_control_result(st.control.library_quality().await);
+    };
+    if let Err(resp) = window::verify(&st, &revision).await {
+        return resp;
+    }
+    let result = st.control.library_quality().await;
+    if let Err(resp) = window::verify(&st, &revision).await {
+        return resp;
+    }
+    json_control_result(result)
 }
 
 pub(crate) async fn api_library_duplicates(
@@ -389,6 +412,53 @@ pub(crate) async fn api_library_list(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned);
+    if let Some(revision) = &p.check_revision {
+        return match window::verify(&st, revision).await {
+            Ok(()) => Json(json!({"revision": revision})).into_response(),
+            Err(resp) => resp,
+        };
+    }
+    let now = chrono::Utc::now();
+    let matches_row = |item: &CatalogItem, bucket: Option<&String>| {
+        kind.is_none_or(|k| item.kind == k)
+            && bucket_filter.as_ref().is_none_or(|bf| bucket == Some(bf))
+            && q_needle.as_ref().is_none_or(|q| {
+                let title_match = item.title.to_ascii_lowercase().contains(q);
+                let ext_match = item
+                    .external_id
+                    .as_deref()
+                    .is_some_and(|e| e.to_ascii_lowercase().contains(q));
+                let path_match = item
+                    .root_path
+                    .to_string_lossy()
+                    .to_ascii_lowercase()
+                    .contains(q);
+                title_match || ext_match || path_match
+            })
+            && avail_filter.as_ref().is_none_or(|af| {
+                let (avail_state, _) = classify_movie_availability(item, now);
+                match af.as_str() {
+                    "on_disk" | "available" => avail_state == "on_disk",
+                    "missing_released" | "wanted" => avail_state == "missing_released",
+                    "unreleased" => matches!(avail_state, "in_cinemas" | "upcoming" | "tba"),
+                    "in_cinemas" => avail_state == "in_cinemas",
+                    "upcoming" => avail_state == "upcoming",
+                    "tba" => avail_state == "tba",
+                    "unmonitored" => avail_state == "unmonitored",
+                    other => item.status.eq_ignore_ascii_case(other),
+                }
+            })
+    };
+    if p.index || p.cursor.is_some() || p.positions.is_some() {
+        match cache.sync_catalog(&st).await {
+            Ok(Some(revision)) => {
+                return window::read(&st, &cache, &p, revision, matches_row).await;
+            }
+            Ok(None) if p.cursor.is_none() && p.positions.is_none() => {} // legacy backend
+            Ok(None) => return window::stale(),
+            Err(e) => return monarr_err_response(&e),
+        }
+    }
     let has_paging = p.offset.is_some() || p.limit.is_some();
 
     if !p.summary
@@ -413,46 +483,9 @@ pub(crate) async fn api_library_list(
     } else {
         st.control.catalog_item_buckets().await.unwrap_or_default()
     };
-    let now = chrono::Utc::now();
     let matched = items
         .iter()
-        .filter(|item| kind.is_none_or(|k| item.kind == k))
-        .filter(|item| match bucket_filter.as_deref() {
-            Some(bf) => item_buckets.get(&item.id).map(String::as_str) == Some(bf),
-            None => true,
-        })
-        .filter(|item| {
-            let Some(ref q) = q_needle else {
-                return true;
-            };
-            let title_match = item.title.to_ascii_lowercase().contains(q);
-            let ext_match = item
-                .external_id
-                .as_deref()
-                .is_some_and(|e| e.to_ascii_lowercase().contains(q));
-            let path_match = item
-                .root_path
-                .to_string_lossy()
-                .to_ascii_lowercase()
-                .contains(q);
-            title_match || ext_match || path_match
-        })
-        .filter(|item| {
-            let Some(ref af) = avail_filter else {
-                return true;
-            };
-            let (avail_state, _) = classify_movie_availability(item, now);
-            match af.as_str() {
-                "on_disk" | "available" => avail_state == "on_disk",
-                "missing_released" | "wanted" => avail_state == "missing_released",
-                "unreleased" => matches!(avail_state, "in_cinemas" | "upcoming" | "tba"),
-                "in_cinemas" => avail_state == "in_cinemas",
-                "upcoming" => avail_state == "upcoming",
-                "tba" => avail_state == "tba",
-                "unmonitored" => avail_state == "unmonitored",
-                other => item.status.eq_ignore_ascii_case(other),
-            }
-        });
+        .filter(|item| matches_row(item, item_buckets.get(&item.id)));
 
     // Summaries cover the entire visible, filtered result before pagination.
     if p.summary {
@@ -3330,6 +3363,8 @@ mod tests {
     struct MusicGateMockControl {
         stamp: Option<Arc<AtomicUsize>>,
         reads: Arc<AtomicUsize>,
+        quality_count: Arc<AtomicUsize>,
+        art_count: Arc<AtomicUsize>,
         items: Vec<CatalogItem>,
         tv_enabled: bool,
         music_enabled: bool,
@@ -3374,6 +3409,17 @@ mod tests {
             Ok(json!({}))
         }
 
+        async fn library_window_artwork(&self, items: &[&CatalogItem]) -> Result<Value> {
+            self.art_count.fetch_add(items.len(), TestOrdering::SeqCst);
+            Ok(json!({}))
+        }
+        async fn library_window_quality(&self, ids: Vec<String>) -> Result<Value> {
+            self.quality_count
+                .fetch_add(ids.len(), TestOrdering::SeqCst);
+            Ok(
+                json!({"items": ids.iter().map(|id| json!({"item_id":id,"resolution":"720p","file_count":1})).collect::<Vec<_>>()}),
+            )
+        }
         async fn catalog_revision(&self) -> Result<Option<String>> {
             Ok(self
                 .stamp
@@ -3427,6 +3473,177 @@ mod tests {
         assert_eq!(reads.load(TestOrdering::SeqCst), 2);
     }
 
+    #[tokio::test]
+    async fn library_window_bounds_details_matches_old_ids_and_rejects_stale_selections() {
+        use std::time::Instant;
+        async fn payload(resp: Response) -> (Value, usize) {
+            assert_eq!(resp.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024 * 1024)
+                .await
+                .unwrap();
+            (serde_json::from_slice(&bytes).unwrap(), bytes.len())
+        }
+        for n in [1_000, 10_000] {
+            let now = chrono::Utc::now();
+            let items = (0..=n)
+                .rev()
+                .map(|i| CatalogItem {
+                    id: format!("id-{i:05}"),
+                    kind: if i == n {
+                        MediaKind::Adult
+                    } else if i % 3 == 0 {
+                        MediaKind::Tv
+                    } else {
+                        MediaKind::Movie
+                    },
+                    title: format!("Title {:05}", i / 2),
+                    external_id: None,
+                    year: Some(2022),
+                    monitored: i % 4 == 0,
+                    quality_profile: "HD".into(),
+                    root_path: format!("/video/{i}").into(),
+                    status: "available".into(),
+                    metadata_json: json!({"network":"Guide", "episode_count":30,
+                    "episode_file_count":15,"overview":"x".repeat(768), "poster_url":"poster"}),
+                    created_at: now,
+                    updated_at: now,
+                })
+                .collect();
+            let control = Arc::new(MusicGateMockControl {
+                tv_enabled: true,
+                stamp: Some(Arc::default()),
+                items,
+                ..Default::default()
+            });
+            let mut st = test_state(true, true);
+            st.control = control.clone();
+            let cache = Arc::new(WebReadCache::new());
+            let read = |p| {
+                api_library_list(
+                    State(st.clone()),
+                    Extension(cache.clone()),
+                    HeaderMap::new(),
+                    Query(p),
+                )
+            };
+            let old_start = Instant::now();
+            let (old, full_bytes) = payload(
+                api_library_list(
+                    State(st.clone()),
+                    Extension(Arc::new(WebReadCache::new())),
+                    HeaderMap::new(),
+                    Query(LibraryParams::default()),
+                )
+                .await,
+            )
+            .await;
+            let old_time = old_start.elapsed();
+            let start = Instant::now();
+            let (index, lean_bytes) = payload(
+                read(LibraryParams {
+                    index: true,
+                    ..Default::default()
+                })
+                .await,
+            )
+            .await;
+            let cursor = index["cursor"].as_str().unwrap().to_owned();
+            let positions = |s: String| LibraryParams {
+                cursor: Some(cursor.clone()),
+                positions: Some(s),
+                ..Default::default()
+            };
+            let first = (0..60).map(|i| i.to_string()).collect::<Vec<_>>().join(",");
+            let (page, page_bytes) = payload(read(positions(first)).await).await;
+            let page_time = start.elapsed();
+            assert_eq!(index["total"], n);
+            assert_eq!(index["items"][0]["id"], "id-00000");
+            assert_eq!(index["items"][1]["id"], "id-00001");
+            assert_eq!(page["items"][59]["id"], "id-00059");
+            assert!(index["items"][0].get("root_path").is_none());
+            assert!(index["items"][0]["metadata_json"].get("overview").is_none());
+            assert_eq!(index["items"][0]["metadata_json"]["network"], "Guide");
+            assert_eq!(control.reads.load(TestOrdering::SeqCst), 2);
+            assert_eq!(control.quality_count.load(TestOrdering::SeqCst), 60);
+            assert_eq!(control.art_count.load(TestOrdering::SeqCst), 60);
+            assert!(lean_bytes + page_bytes < full_bytes / 2);
+            let ids = |v: &Value| {
+                v["items"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|it| it["id"].as_str().unwrap().to_owned())
+                    .collect::<std::collections::BTreeSet<_>>()
+            };
+            assert_eq!(ids(&old), ids(&index));
+            let filtered = || LibraryParams {
+                kind: Some("tv".into()),
+                q: Some("Title 000".into()),
+                ..Default::default()
+            };
+            let t = Instant::now();
+            let (legacy, _) = payload(read(filtered()).await).await;
+            let (chunk, _) = payload(
+                read(LibraryParams {
+                    cursor: Some("first".into()),
+                    ..filtered()
+                })
+                .await,
+            )
+            .await;
+            let second = chunk["next_cursor"].as_str().unwrap().to_string();
+            let (last, _) = payload(
+                read(LibraryParams {
+                    cursor: Some(second.clone()),
+                    ..filtered()
+                })
+                .await,
+            )
+            .await;
+            let mut both = ids(&chunk);
+            assert!(both.is_disjoint(&ids(&last)));
+            both.extend(ids(&last));
+            assert_eq!(both, ids(&legacy));
+            eprintln!("library n={n} full={full_bytes}B {old_time:?} index={lean_bytes}B page={page_bytes}B {page_time:?} filtered legacy+cursor pair={:?}",t.elapsed());
+            assert_eq!(
+                read(LibraryParams {
+                    cursor: Some(second),
+                    ..Default::default()
+                })
+                .await
+                .status(),
+                StatusCode::CONFLICT
+            );
+            let (reverse, _) = payload(read(positions("82,14".into())).await).await;
+            assert_eq!(reverse["items"][0]["id"], "id-00082");
+            for bad in [
+                "0,0".to_string(),
+                n.to_string(),
+                (0..61).map(|i| i.to_string()).collect::<Vec<_>>().join(","),
+            ] {
+                assert_eq!(read(positions(bad)).await.status(), StatusCode::BAD_REQUEST);
+            }
+            control
+                .stamp
+                .as_ref()
+                .unwrap()
+                .fetch_add(1, TestOrdering::SeqCst);
+            assert_eq!(
+                read(positions("0".into())).await.status(),
+                StatusCode::CONFLICT
+            );
+            assert_eq!(
+                read(LibraryParams {
+                    check_revision: Some("0".into()),
+                    ..Default::default()
+                })
+                .await
+                .status(),
+                StatusCode::CONFLICT
+            );
+        }
+    }
+
     fn test_state_with_modules(
         tv_enabled: bool,
         music_enabled: bool,
@@ -3465,6 +3682,7 @@ mod tests {
             bucket_id: None,
             offset: None,
             limit: None,
+            ..Default::default()
         }
     }
 

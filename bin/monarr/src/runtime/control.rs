@@ -1322,8 +1322,18 @@ impl ControlPlane for MonarrRuntime {
     }
 
     #[cfg(feature = "media-library")]
+    async fn library_window_artwork(&self, items: &[&CatalogItem]) -> Result<Value> {
+        self.catalog_artwork_for(items, true).await
+    }
+
+    #[cfg(feature = "media-library")]
+    async fn library_window_quality(&self, ids: Vec<String>) -> Result<Value> {
+        self.video_quality_summary(Some(ids)).await
+    }
+
+    #[cfg(feature = "media-library")]
     async fn library_quality(&self) -> Result<Value> {
-        self.video_quality_summary().await
+        self.video_quality_summary(None).await
     }
 
     #[cfg(all(feature = "media-library", feature = "guardian"))]

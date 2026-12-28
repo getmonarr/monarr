@@ -67,6 +67,14 @@ impl LibraryTags {
     }
 }
 
+/// One ordering per revision. Positions refer only to this public, de-duplicated list.
+pub(crate) struct CatalogWindow {
+    pub items: Arc<Vec<CatalogItem>>,
+    pub order: Vec<usize>,
+    pub tags: LibraryTags,
+    pub buckets: HashMap<String, String>,
+}
+
 /// Coalesces concurrent misses on expensive read endpoints and serves lock-free `watch` snapshots.
 pub(crate) struct SingleFlightCache<T> {
     ttl: Duration,
@@ -314,6 +322,7 @@ pub(crate) struct WebReadCache {
     // must never install a previous revision after a new one.
     catalog_stamp: tokio::sync::Mutex<Option<String>>,
     library_all: SingleFlightCache<Vec<CatalogItem>>,
+    catalog_window: SingleFlightCache<CatalogWindow>,
     library_full_json: SingleFlightCache<Bytes>,
     sonarr_series_all: SingleFlightCache<Bytes>,
     radarr_movies_all: SingleFlightCache<Bytes>,
@@ -341,6 +350,7 @@ impl WebReadCache {
             library_badges: SingleFlightCache::new(Duration::from_secs(4)),
             catalog_stamp: tokio::sync::Mutex::new(None),
             library_all: SingleFlightCache::new(Duration::from_secs(5)),
+            catalog_window: SingleFlightCache::new(Duration::from_secs(30)),
             library_full_json: SingleFlightCache::new(Duration::from_secs(5)),
             sonarr_series_all: SingleFlightCache::new(Duration::from_secs(8)),
             radarr_movies_all: SingleFlightCache::new(Duration::from_secs(8)),
@@ -532,6 +542,30 @@ impl WebReadCache {
                 let mut items = st.control.list_library(None).await?;
                 items.retain(|item| !item.kind.is_restricted());
                 Ok(items)
+            })
+            .await
+    }
+
+    /// The caller checks the revision again after composing the response.
+    pub(crate) async fn catalog_window(&self, st: &WebAppState) -> Result<Arc<CatalogWindow>> {
+        self.catalog_window
+            .get_or_fetch(|| async {
+                let items = self.load_library_all(st).await?;
+                let mut order = (0..items.len()).collect::<Vec<_>>();
+                order.sort_by_cached_key(|&pos| {
+                    let item = &items[pos];
+                    (item.title.trim().to_lowercase(), item.id.as_str())
+                });
+                let (tags, buckets) = tokio::join!(
+                    LibraryTags::load(st, None),
+                    st.control.catalog_item_buckets()
+                );
+                Ok(CatalogWindow {
+                    items,
+                    order,
+                    tags,
+                    buckets: buckets?,
+                })
             })
             .await
     }
@@ -893,6 +927,7 @@ impl WebReadCache {
         self.onboarding_status_json.prune_if_expired(short).await;
         self.transfers_unified.prune_if_expired(short).await;
         self.library_all.prune_if_expired(short).await;
+        self.catalog_window.prune_if_expired(short).await;
         self.library_full_json.prune_if_expired(short).await;
         self.sonarr_series_all.prune_if_expired(compat).await;
         self.radarr_movies_all.prune_if_expired(compat).await;
@@ -965,6 +1000,7 @@ impl WebReadCache {
 
     async fn invalidate_catalog_entries(&self) {
         self.library_all.invalidate().await;
+        self.catalog_window.invalidate().await;
         self.library_full_json.invalidate().await;
         self.plex_drift_json.invalidate().await;
         self.invalidate_arr_compat().await;

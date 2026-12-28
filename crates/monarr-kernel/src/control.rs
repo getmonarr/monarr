@@ -312,6 +312,13 @@ pub trait ControlPlane: Send + Sync {
     async fn catalog_revision(&self) -> Result<Option<String>> {
         Ok(None)
     }
+    /// Only called with already-authorized catalog rows from a versioned reader.
+    async fn library_window_artwork(&self, _items: &[&CatalogItem]) -> Result<Value> {
+        self.library_artwork_enrichment().await
+    }
+    async fn library_window_quality(&self, _ids: Vec<String>) -> Result<Value> {
+        Ok(Value::Null)
+    }
     async fn library_quality(&self) -> Result<Value> {
         Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
     }

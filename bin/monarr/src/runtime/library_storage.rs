@@ -192,13 +192,20 @@ enum Inventory {
     Replaced,
 }
 
+enum InventorySelection {
+    All,
+    #[cfg(feature = "guardian")]
+    Title(String),
+    Window(Vec<String>),
+}
+
 async fn inventory(
     db: &Database,
     tv: bool,
     movies: bool,
     scope: Inventory,
     target: StorageResolution,
-    item: Option<String>,
+    selection: InventorySelection,
 ) -> Result<Vec<Video>> {
     let include_retired = scope != Inventory::Summary;
     // Select whole titles so that competing local versions remain visible.
@@ -209,7 +216,19 @@ async fn inventory(
     #[cfg(not(feature = "guardian"))]
     let local_only = false;
     let mut files = db.with_conn_background(move |conn| {
-        let mut stmt = conn.prepare_cached(
+        // Keep the window predicate indexable. A nullable OR here makes SQLite
+        // walk the whole media_files table for each page.
+        let (predicate, bind, read_digest) = match selection {
+            InventorySelection::All => ("", None, false),
+            #[cfg(feature = "guardian")]
+            InventorySelection::Title(id) => ("AND c.id=?5", Some(id), true),
+            InventorySelection::Window(ids) => (
+                "AND c.id IN (SELECT value FROM json_each(?5))",
+                Some(json!(ids).to_string()),
+                false,
+            ),
+        };
+        let mut stmt = conn.prepare_cached(&format!(
             "SELECT f.id,c.id,c.title,f.path,c.kind,
              CASE WHEN json_valid(d.mediainfo_json) THEN json_object(
                 'video_width',json_extract(d.mediainfo_json,'$.video_width'),
@@ -224,7 +243,7 @@ async fn inventory(
                OR coalesce(json_extract(n.domain_meta_json,'$.dated_tv_file_id')=f.id,0)
              ELSE 0 END,
              CASE WHEN recovery.key IS NOT NULL THEN coalesce(json_extract(recovery.value_json,'$.at'),'') END,
-             CASE WHEN ?5 IS NOT NULL THEN (SELECT sha256 FROM media_file_revisions WHERE media_file_id=f.id) END,
+             CASE WHEN ?6 THEN (SELECT sha256 FROM media_file_revisions WHERE media_file_id=f.id) END,
              coalesce(d.languages_json,'[]') <> '[]',json_extract(recovery.value_json,'$.state'),
              json_type(recovery.value_json,'$.keeper') IS 'object'
              FROM catalog_items c JOIN media_files f ON c.id=f.catalog_item_id
@@ -237,7 +256,7 @@ async fn inventory(
                   THEN CASE WHEN json_type(d.node_ids_json)='array' AND json_array_length(d.node_ids_json)=1
                     AND json_type(d.node_ids_json,'$[0]')='text' THEN json_extract(d.node_ids_json,'$[0]') END END
              WHERE ((?1 AND c.kind='tv') OR (?2 AND c.kind='movie')) AND NOT monarr_restricted_kind(c.kind)
-               AND (?5 IS NULL OR c.id=?5)
+               {predicate}
                AND (NOT ?3 OR recovery.key IS NULL)
                AND (NOT ?4 OR c.id IN (
                     SELECT o.catalog_item_id FROM media_files o
@@ -246,8 +265,8 @@ async fn inventory(
                AND (?3 OR recovery.key IS NOT NULL OR f.superseded=0 OR (f.superseded=1 AND f.source_info_hash IS NOT NULL
                     AND EXISTS (SELECT 1 FROM transfer_bindings b WHERE b.info_hash=f.source_info_hash
                                  AND b.catalog_item_id=c.id AND b.state='seeding')))
-             ORDER BY c.id,f.superseded,f.id").map_err(db_err)?;
-        let rows = stmt.query_map(params![tv,movies,include_retired,local_only,item], Video::from_row).map_err(db_err)?;
+             ORDER BY c.id,f.superseded,f.id")).map_err(db_err)?;
+        let rows = stmt.query_map(params![tv,movies,include_retired,local_only,bind,read_digest], Video::from_row).map_err(db_err)?;
         rows.filter_map(|row| match row {
             Ok(f) if monarr_core::is_restricted_catalog_path(Path::new(&f.path)) => None,
             other => Some(other.map_err(db_err))
@@ -354,7 +373,7 @@ impl MonarrRuntime {
             self.registry.is_enabled_sync(ModuleId::MediaMovies),
             scope,
             target,
-            None,
+            InventorySelection::All,
         )
         .await
     }
@@ -372,22 +391,34 @@ impl MonarrRuntime {
             self.registry.is_enabled_sync(ModuleId::MediaMovies),
             Inventory::Summary,
             target,
-            item,
+            item.map_or(InventorySelection::All, InventorySelection::Title),
         )
         .await
     }
 
-    pub(super) async fn video_quality_summary(&self) -> Result<Value> {
+    pub(super) async fn video_quality_summary(&self, window: Option<Vec<String>>) -> Result<Value> {
         #[cfg(feature = "guardian")]
         let target = monarr_guardian::StoragePolicy::load(&self.db)
             .await?
             .target_resolution;
         #[cfg(not(feature = "guardian"))]
         let target = StorageResolution::default();
-        let mut report = summary(
-            &self.video_inventory(Inventory::Summary, target).await?,
-            target,
-        );
+        let files = match window {
+            None => self.video_inventory(Inventory::Summary, target).await?,
+            Some(ids) => {
+                self.gate_media_kind(None)?;
+                inventory(
+                    &self.db,
+                    self.registry.is_enabled_sync(ModuleId::MediaTv),
+                    self.registry.is_enabled_sync(ModuleId::MediaMovies),
+                    Inventory::Summary,
+                    target,
+                    InventorySelection::Window(ids),
+                )
+                .await?
+            }
+        };
+        let mut report = summary(&files, target);
         report["duplicate_review"] = json!(cfg!(feature = "guardian"));
         Ok(report)
     }
@@ -441,6 +472,12 @@ mod tests {
         assert_eq!(first["items"][1]["duplicate_count"], 0);
         assert_eq!(first["items"][1]["total_bytes"], 60);
         assert_eq!(first["items"][1]["file_count"], 3);
+        let tv_only = rt.library_window_quality(vec!["tv1".into()]).await?;
+        assert_eq!(tv_only["items"], json!([first["items"][1]]));
+        let absent = rt.library_window_quality(vec!["missing".into()]).await?;
+        assert_eq!(absent["items"], json!([]));
+        assert!(rt.db.catalog_window_artwork(&["tv1"]).await?.is_empty());
+        assert!(rt.db.plex_window_items(&["tv1"]).await?.is_empty());
         rt.db.with_conn(|c| c.execute("UPDATE media_file_details SET node_ids_json='[\"ep1\"]' WHERE media_file_id='c'",[]).map_err(db_err)).await?;
         rt.db.with_conn(|c| c.execute(r#"UPDATE catalog_nodes SET domain_meta_json='{"episode_file_id":"c"}' WHERE id='ep1'"#,[]).map_err(db_err)).await?;
         // The new receipt arrives after the catalog snapshot. Only the
