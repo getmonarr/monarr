@@ -57,26 +57,57 @@ runWithBrowserSession(async ({page, base, token, errors, setStage}) => {
   await button('Select all ' + count + ' matches').click();
   await search.fill('Amber 00000');
   await page.getByText('1 of 1 selected · ' + (count - 1) + ' hidden (excluded)').waitFor();
-  await button('Monitor').click();
+  assert.equal(await page.getByText('Edit tags', {exact:true}).count(), 0);
+  await button('Start monitoring').click();
   await button('Apply to 1 title').waitFor();
-  // Another reader changes the catalog after the review. The browser must stop
-  // before submitting any part of the stale selection.
+  // A second writer changes one hidden title. The server must reject the
+  // stale review without changing the selected title or any hidden title.
   const write = await page.request.patch(base + '/api/v1/library/fixture-00002', {
     headers: {Authorization:'Bearer ' + token,Origin:base}, data: {monitored:true},
   });
   assert.equal(write.status(), 200);
-  const conflict = page.waitForResponse(r => new URL(r.url()).searchParams.has('check_revision'));
+  const monitor = base + '/api/v1/library/bulk/monitor';
+  const monitored = async () => {
+    const res = await page.request.get(base + '/api/v1/library?index=true', {
+      headers: {Authorization:'Bearer ' + token},
+    });
+    assert.equal(res.status(), 200);
+    const rows = (await res.json()).items;
+    assert.equal(rows.length, count);
+    return rows.filter(r => r.monitored).map(r => r.id);
+  };
+  const conflict = page.waitForResponse(monitor);
   await button('Apply to 1 title').click();
-  assert.equal((await conflict).status(), 409);
+  const rejected = await conflict;
+  assert.equal(rejected.status(), 409);
+  assert.deepEqual(rejected.request().postDataJSON().item_ids, ['fixture-00000']);
+  assert.deepEqual(await monitored(), ['fixture-00002']);
   await page.getByText('Library changed. Nothing was applied. Review your selection again.').first().waitFor();
-  assert.equal(calls.filter(c => c.method !== 'GET').length, 0);
-  assert.ok(pages().every(c => c.query.get('positions').split(',').length <= 60));
+  assert.equal(calls.filter(c => c.method !== 'GET').length, 1);
   await button('Done editing').click();
   await button('Clear filters').click();
+  await waitForTitles(60);
+  await button('Mass Edit').click();
+  await button('Select all ' + count + ' matches').click();
+  await button('Start monitoring').click();
+  const apply = button('Apply to ' + count + ' titles');
+  await apply.waitFor();
+  const submitted = page.waitForResponse(monitor);
+  const writeStart = performance.now();
+  await apply.click();
+  const accepted = await submitted;
+  const elapsed = Math.round(performance.now() - writeStart);
+  assert.equal(accepted.status(), 200);
+  assert.deepEqual(await accepted.json(), {requested:count, updated:count - 1, monitored:true});
+  assert.equal((await monitored()).length, count);
+  assert.equal(calls.filter(c => c.method !== 'GET').length, 2);
+  console.log('PASS One request for all selected titles', {count, updated:count - 1, submitMs:elapsed});
+  assert.ok(pages().every(c => c.query.get('positions').split(',').length <= 60));
+  await button('Done editing').click();
   await waitForTitles(60);
   await page.setViewportSize({width:390,height:844});
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
   assert.ok(await frames.first().evaluate(e => e.getBoundingClientRect().top < innerHeight));
   assert.deepEqual(errors, []);
-  console.log('PASS Library initial jump, page selection, stale review, zero writes and narrow viewport');
+  console.log('PASS Library initial jump, page selection, rejected stale review and narrow viewport');
 }, { timeoutMs: 90000 });

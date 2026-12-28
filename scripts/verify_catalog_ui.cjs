@@ -1182,7 +1182,7 @@ async function runVerification() {
       for (const title of [artistTitle, other]) {
         await page.locator('.poster-card', { hasText: title }).getByRole('checkbox').click();
       }
-      const select = page.getByRole('button', { name: 'Delete Selected' });
+      const select = page.getByRole('button', { name: 'Review removal' });
       const dialog = page.getByRole('dialog', { name: 'Remove from library' });
       const again = dialog.getByRole('button', { name: 'Check again' });
       const ack = dialog.getByRole('checkbox', { name: /files will stay on disk/ });

@@ -1352,6 +1352,12 @@ dialog.duplicate-review {
 .tray.mass-bar { gap: 8px 12px; padding-block: 10px; z-index: var(--z-topbar); }
 .mass-more > summary { cursor: pointer; list-style: none; display: inline-flex; align-items: center; }
 .mass-more[open] { flex-basis: 100%; }
+.mass-actions, .mass-actions .mass-more, .mass-actions select { min-width: 0; max-width: 100%; }
+.mass-tv-options { display: grid; gap: 8px; }
+.mass-tv-options > div { flex-wrap: wrap; }
+.mass-actions > details > summary::after { content: '▾'; margin-inline-start: .4em; }
+.mass-actions > details[open] > summary::after { transform: rotate(180deg); }
+.tray.mass-bar:has(.mass-more[open]) { max-height: 55dvh; overflow-y: auto; }
 .mass-more-row { padding-top: 6px; border-top: 1px solid var(--border-subtle); }
 .season-pass-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 8px 0 4px; border-top: 1px solid var(--border-subtle); margin-top: 10px; }
 .season-pass-bar .btn.ghost { margin-inline-start: auto; }

@@ -1,7 +1,7 @@
 //! Rich catalog views (`Overview`, `Details`, sortable `Table`), triage pills,
 //! inline series actions, and in-place bulk workbench kept inside `monarr_admin.wasm`.
 use super::*;
-use crate::api::{api_patch, fmt_bytes, item_completion_pct, spawn_req_res, url_encode};
+use crate::api::{fmt_bytes, item_completion_pct, spawn_req_res, url_encode};
 use crate::components::modals::MONITOR_STRATEGIES;
 use crate::components::show_tags;
 use crate::state::ISearchTarget;
@@ -342,46 +342,7 @@ impl CatalogActions {
         if self.saving_mon.with_untracked(|s| s.contains(&id)) {
             return;
         }
-        let next = !current;
-        self.saving_mon.update(|s| {
-            s.insert(id.clone());
-        });
-        let ep = crate::api::fmt_pre("/api/v1/library/", &url_encode(&id));
-        spawn_req_res(
-            "PATCH",
-            ep,
-            Some(json!({ "monitored": next })),
-            Box::new(move |res| {
-                let _ = self.saving_mon.try_update(|s| {
-                    s.remove(&id);
-                });
-                match res {
-                    Ok(_) => {
-                        let _ = self.items.try_update(|list| {
-                            if let Some(it) = list.iter_mut().find(|it| s_field(it, &["id"]) == id)
-                            {
-                                it["monitored"] = json!(next);
-                            }
-                        });
-                        if self.scope.try_with_untracked(|s| !s.revision.is_empty()) == Some(true) {
-                            self.app.trigger_refresh();
-                        }
-                        self.app.toast(
-                            "ok",
-                            if next {
-                                "Monitoring enabled"
-                            } else {
-                                "Monitoring paused"
-                            },
-                        );
-                    }
-                    Err(e) => self.app.toast(
-                        "danger",
-                        crate::api::fmt_pre("Could not update monitoring: ", &e),
-                    ),
-                }
-            }),
-        );
+        save_monitoring(self, BTreeSet::from([id]), !current, false);
     }
 
     pub(super) fn toggle_select(self, visible_ids: &[String], id: &str, shift: bool) {
@@ -429,7 +390,11 @@ impl CatalogActions {
                 "btn xs ghost mon-toggle"
             },
             if mon { IconKind::Eye } else { IconKind::EyeOff },
-            if mon { "Monitored" } else { "Off" },
+            if mon {
+                "Stop monitoring"
+            } else {
+                "Start monitoring"
+            },
             compact,
             aria,
             Box::new(move || self.toggle_monitored(id.clone(), mon)),
@@ -1193,15 +1158,9 @@ impl BulkReview {
 }
 
 enum BulkAction {
-    Patch {
-        body: Value,
-        label: &'static str,
-        mon_only: Option<bool>,
-    },
-    Tags {
-        tag: String,
-        add: bool,
-    },
+    Monitoring(bool),
+    Patch { body: Value, label: &'static str },
+    Tags { tag: String, add: bool },
 }
 
 impl BulkAction {
@@ -1216,19 +1175,13 @@ impl BulkAction {
                     format!("{verb} “{tag}”")
                 }
             }
-            Self::Patch {
-                body,
-                label,
-                mon_only,
-            } => {
-                if let Some(yes) = mon_only {
-                    return if *yes {
-                        "Start monitoring"
-                    } else {
-                        "Stop monitoring"
-                    }
-                    .into();
-                }
+            Self::Monitoring(true) => {
+                "Start automatic checks where enabled. Episode choices stay as they are.".into()
+            }
+            Self::Monitoring(false) => {
+                "Stop monitoring titles. Keep existing files and episode choices.".into()
+            }
+            Self::Patch { body, label } => {
                 if let Some(yes) = body["season_folder"].as_bool() {
                     return if yes {
                         "Use season folders"
@@ -1243,7 +1196,7 @@ impl BulkAction {
                         .find(|(k, _)| *k == key)
                         .map(|(_, name)| *name)
                         .unwrap_or(key);
-                    return format!("Season Pass · {strategy}");
+                    return format!("Change which episodes are monitored to “{strategy}”");
                 }
                 if let Some(id) = body["bucket_id"].as_str() {
                     if id.is_empty() {
@@ -1295,14 +1248,97 @@ fn bulk_btn_dis(
     btn_dis_fn(cls, label, disabled, "", cb)
 }
 
-fn bulk_patch(actions: CatalogActions, body: Value, label: &'static str, mon_only: Option<bool>) {
-    run_bulk_action(
-        actions,
-        BulkAction::Patch {
-            body,
-            label,
-            mon_only,
-        },
+fn bulk_patch(actions: CatalogActions, body: Value, label: &'static str) {
+    run_bulk_action(actions, BulkAction::Patch { body, label });
+}
+
+fn monitoring_ack(reply: &Value, total: usize, monitored: bool) -> Option<usize> {
+    if reply["requested"].as_u64()? != total as u64 || reply["monitored"].as_bool()? != monitored {
+        return None;
+    }
+    let changed = reply["updated"].as_u64()?;
+    (changed <= total as u64).then_some(changed as usize)
+}
+
+#[inline(never)]
+fn save_monitoring(actions: CatalogActions, ids: BTreeSet<String>, monitored: bool, bulk: bool) {
+    let revision = actions.scope.with_untracked(|s| s.revision.clone());
+    if ids.is_empty() || actions.batch_busy.get_untracked() {
+        return;
+    }
+    if revision.is_empty() {
+        actions
+            .app
+            .toast("warn", "Refresh the library before editing monitoring.");
+        return;
+    }
+    if bulk {
+        actions.batch_busy.set(true);
+        actions
+            .batch_message
+            .set("Saving monitoring changes…".into());
+    } else {
+        actions.saving_mon.update(|s| s.extend(ids.iter().cloned()));
+    }
+    let item_ids: Vec<_> = ids.iter().cloned().collect();
+    let body = json!({"item_ids":item_ids, "revision":revision, "monitored":monitored});
+    spawn_req_res(
+        "POST",
+        "/api/v1/library/bulk/monitor".into(),
+        Some(body),
+        Box::new(move |result| {
+            let changed = result
+                .as_ref()
+                .ok()
+                .and_then(|v| monitoring_ack(v, ids.len(), monitored));
+            // A dropped reply can follow a successful commit. Read the current
+            // state before another attempt and never replay the write.
+            actions.app.trigger_refresh();
+            if actions.batch_busy.try_get_untracked().is_none() {
+                return;
+            }
+            if bulk {
+                actions.batch_busy.set(false);
+                actions.batch_message.set(String::new());
+            } else {
+                actions
+                    .saving_mon
+                    .update(|s| s.retain(|id| !ids.contains(id)));
+            }
+            if let Some(changed) = changed {
+                if bulk {
+                    actions
+                        .selected
+                        .update(|s| s.retain(|id| !ids.contains(id)));
+                }
+                let state = if monitored { "on" } else { "off" };
+                let summary = if ids.len() == 1 {
+                    format!("Monitoring is {state}.")
+                } else if changed == ids.len() {
+                    format!("Monitoring turned {state} for {changed} titles.")
+                } else {
+                    format!(
+                        "Monitoring is {state} for all {} selected titles. {changed} changed.",
+                        ids.len()
+                    )
+                };
+                actions.app.toast("ok", summary);
+                return;
+            }
+            let message = match result {
+                Err(e) if e.status == 409 => {
+                    "Library changed. Nothing was applied. Review your selection again."
+                }
+                Err(e) if e.status == 413 => {
+                    "Too many titles at once. Filter the list and try again."
+                }
+                Err(e) if matches!(e.status, 401 | 403) => {
+                    "Monitoring changes are locked. Check your access and library settings."
+                }
+                _ => "Couldn’t confirm the change. Check monitoring after the library refreshes.",
+            };
+            actions.app.toast("warn", message);
+        }),
     );
 }
 
@@ -1344,6 +1380,11 @@ fn confirm_bulk_action(actions: CatalogActions) {
 }
 
 fn check_bulk_revision(actions: CatalogActions, review: BulkReview) {
+    if let BulkAction::Monitoring(value) = review.action {
+        // The server checks the revision in the same transaction as the write.
+        save_monitoring(actions, review.ids, value, true);
+        return;
+    }
     if review.scope.revision.is_empty() {
         apply_bulk_action(actions, review.ids, review.action);
         return;
@@ -1439,24 +1480,19 @@ fn apply_bulk_action(actions: CatalogActions, ids: BTreeSet<String>, action: Bul
         }
     }
     let mut reqs: Vec<(&'static str, Vec<String>, Value)> = Vec::new();
-    let mut mon_other: Option<(bool, Vec<String>)> = None;
     let (done_label, check_tag): (&'static str, Option<(String, bool)>) = match action {
+        BulkAction::Monitoring(_) => return,
         BulkAction::Patch {
             body: patch_body,
             label,
-            mon_only,
         } => {
             for chunk in tv_ids.chunks(show_tags::BULK_LIMIT) {
                 let mut body = patch_body.clone();
                 body["item_ids"] = json!(chunk.to_vec());
                 reqs.push((show_tags::TV_EDIT, chunk.to_vec(), body));
             }
-            if let Some(m) = mon_only {
-                mon_other = Some((m, other_ids));
-            } else {
-                for id in other_ids {
-                    errors.insert(id, "Applies to TV series only".into());
-                }
+            for id in other_ids {
+                errors.insert(id, "Applies to TV series only".into());
             }
             (label, None)
         }
@@ -1516,18 +1552,6 @@ fn apply_bulk_action(actions: CatalogActions, ids: BTreeSet<String>, action: Bul
                     for id in chunk {
                         errors.insert(id, e.clone());
                     }
-                }
-            }
-        }
-        if let Some((mon_val, others)) = mon_other {
-            for id in others {
-                if let Err(e) = api_patch(
-                    &crate::api::fmt_pre("/api/v1/library/", &url_encode(&id)),
-                    json!({ "monitored": mon_val }),
-                )
-                .await
-                {
-                    errors.insert(id, e.to_string());
                 }
             }
         }
@@ -1603,7 +1627,7 @@ pub(super) fn mass_tray(actions: CatalogActions, kind: &'static str) -> AnyView 
                 heading.push(bulk_btn(
                     actions,
                     "btn sm ghost",
-                    "Clear hidden",
+                    "Deselect hidden",
                     Box::new(move || {
                         actions.selected.set(actions.targets.get_untracked());
                         actions.last_selected.set(None);
@@ -1639,36 +1663,23 @@ pub(super) fn mass_tray(actions: CatalogActions, kind: &'static str) -> AnyView 
                 );
             }
             let is_tv = kind == "tv";
+            let mut tv_options = Vec::new();
             let mut controls = vec![
                 bulk_btn(
                     actions,
                     "btn sm",
-                    "Monitor",
-                    Box::new(move || {
-                        bulk_patch(
-                            actions,
-                            json!({ "monitored": true }),
-                            "Monitoring",
-                            Some(true),
-                        )
-                    }),
+                    "Start monitoring",
+                    Box::new(move || run_bulk_action(actions, BulkAction::Monitoring(true))),
                 ),
                 bulk_btn(
                     actions,
                     "btn sm",
-                    "Unmonitor",
-                    Box::new(move || {
-                        bulk_patch(
-                            actions,
-                            json!({ "monitored": false }),
-                            "Monitoring",
-                            Some(false),
-                        )
-                    }),
+                    "Stop monitoring",
+                    Box::new(move || run_bulk_action(actions, BulkAction::Monitoring(false))),
                 ),
             ];
             if is_tv {
-                controls.push(el2(
+                tv_options.push(el2(
                     "flex g-4 ai-c",
                     select_ex(
                         "",
@@ -1687,7 +1698,7 @@ pub(super) fn mass_tray(actions: CatalogActions, kind: &'static str) -> AnyView 
                     ),
                     bulk_btn_dis(
                         "btn sm",
-                        "Set Profile",
+                        "Set quality profile",
                         Box::new(move || {
                             actions.batch_busy.get() || profile_pick.get().trim().is_empty()
                         }),
@@ -1696,34 +1707,32 @@ pub(super) fn mass_tray(actions: CatalogActions, kind: &'static str) -> AnyView 
                                 actions,
                                 json!({ "quality_profile": profile_pick.get_untracked() }),
                                 "Profile",
-                                None,
                             );
                         }),
                     ),
                 ));
-                controls.push(el2(
+                tv_options.push(el2(
                     "flex g-4 ai-c",
                     select_static(
                         "input-sm",
-                        "Season Pass monitoring strategy",
+                        "Episodes to monitor",
                         strategy_pick,
                         MONITOR_STRATEGIES,
                     ),
                     bulk_btn(
                         actions,
                         "btn sm",
-                        "Apply Season Pass",
+                        "Set episode monitoring",
                         Box::new(move || {
                             bulk_patch(
                                 actions,
                                 json!({ "monitor_type": strategy_pick.get_untracked() }),
                                 "Season Pass",
-                                None,
                             );
                         }),
                     ),
                 ));
-                controls.push(el2(
+                tv_options.push(el2(
                     "flex g-4 ai-c",
                     select_ex(
                         "",
@@ -1736,13 +1745,12 @@ pub(super) fn mass_tray(actions: CatalogActions, kind: &'static str) -> AnyView 
                     bulk_btn(
                         actions,
                         "btn sm",
-                        "Set Bucket",
+                        "Assign to bucket",
                         Box::new(move || {
                             bulk_patch(
                                 actions,
                                 json!({ "bucket_id": bucket_pick.get_untracked() }),
                                 "Bucket",
-                                None,
                             );
                         }),
                     ),
@@ -1766,31 +1774,24 @@ pub(super) fn mass_tray(actions: CatalogActions, kind: &'static str) -> AnyView 
                 tag_btn("Add tag", true),
                 tag_btn("Remove tag", false),
             ];
-            controls.push(if kind == "all" {
-                el_cls_dyn(
-                    move || {
-                        let all_v = actions.targets.with(|ids| {
-                            actions.items.with(|rows| {
-                                rows.iter()
-                                    .filter(|it| {
-                                        ids.contains(s_field(it, &["id"]))
-                                            && show_tags::is_movie(it).is_some()
-                                    })
-                                    .count()
-                                    == ids.len()
-                            })
-                        });
-                        if all_v {
-                            "bulk-tags"
-                        } else {
-                            "hidden"
-                        }
-                    },
-                    tag_row,
-                )
-            } else {
-                el("bulk-tags", tag_row)
+            let video_only = actions.targets.with(|ids| {
+                actions.items.with(|rows| {
+                    rows.iter()
+                        .filter(|it| {
+                            ids.contains(s_field(it, &["id"])) && show_tags::is_movie(it).is_some()
+                        })
+                        .count()
+                        == ids.len()
+                })
             });
+            if video_only {
+                controls.push(details_box(
+                    "mass-more",
+                    "btn sm ghost",
+                    text("Edit tags"),
+                    vec![el("bulk-tags mass-more-row", tag_row)],
+                ));
+            }
             controls.push(el_role(
                 "bulk-errors sensitive-text",
                 "status",
@@ -1800,8 +1801,8 @@ pub(super) fn mass_tray(actions: CatalogActions, kind: &'static str) -> AnyView 
             ));
             controls.push(bulk_btn(
                 actions,
-                "btn sm danger",
-                "Delete Selected",
+                "btn sm ghost",
+                "Review removal",
                 Box::new(move || {
                     let ids: Vec<String> = actions.targets.get_untracked().into_iter().collect();
                     if ids.is_empty() || actions.batch_busy.get_untracked() {
@@ -1818,74 +1819,72 @@ pub(super) fn mass_tray(actions: CatalogActions, kind: &'static str) -> AnyView 
                     }));
                 }),
             ));
-            let more_panel = if is_tv {
-                details_box(
-                    "mass-more",
-                    "btn sm ghost",
-                    text("More"),
-                    vec![el(
-                        "flex wrap g-8 ai-c mass-more-row",
-                        vec![
-                            select_static(
-                                "input-sm",
-                                "Series type",
-                                series_type_pick,
-                                &[
-                                    ("standard", "Standard"),
-                                    ("daily", "Daily"),
-                                    ("anime", "Anime"),
-                                ],
-                            ),
-                            bulk_btn(
-                                actions,
-                                "btn sm",
-                                "Set Type",
-                                Box::new(move || {
-                                    bulk_patch(
-                                        actions,
-                                        json!({ "series_type": series_type_pick.get_untracked() }),
-                                        "Series type",
-                                        None,
-                                    );
-                                }),
-                            ),
-                            bulk_btn(
-                                actions,
-                                "btn sm",
-                                "Season Folders: On",
-                                Box::new(move || {
-                                    bulk_patch(
-                                        actions,
-                                        json!({ "season_folder": true }),
-                                        "Season folders",
-                                        None,
-                                    );
-                                }),
-                            ),
-                            bulk_btn(
-                                actions,
-                                "btn sm",
-                                "Season Folders: Off",
-                                Box::new(move || {
-                                    bulk_patch(
-                                        actions,
-                                        json!({ "season_folder": false }),
-                                        "Season folders",
-                                        None,
-                                    );
-                                }),
-                            ),
-                        ],
-                    )],
-                )
-            } else {
-                empty()
-            };
-            el3(
+            if is_tv {
+                tv_options.push(el(
+                    "flex wrap g-8 ai-c",
+                    vec![
+                        select_static(
+                            "input-sm",
+                            "Series type",
+                            series_type_pick,
+                            &[
+                                ("standard", "Standard"),
+                                ("daily", "Daily"),
+                                ("anime", "Anime"),
+                            ],
+                        ),
+                        bulk_btn(
+                            actions,
+                            "btn sm",
+                            "Set series type",
+                            Box::new(move || {
+                                bulk_patch(
+                                    actions,
+                                    json!({ "series_type": series_type_pick.get_untracked() }),
+                                    "Series type",
+                                );
+                            }),
+                        ),
+                        bulk_btn(
+                            actions,
+                            "btn sm",
+                            "Use season folders",
+                            Box::new(move || {
+                                bulk_patch(
+                                    actions,
+                                    json!({ "season_folder": true }),
+                                    "Season folders",
+                                );
+                            }),
+                        ),
+                        bulk_btn(
+                            actions,
+                            "btn sm",
+                            "Stop using season folders",
+                            Box::new(move || {
+                                bulk_patch(
+                                    actions,
+                                    json!({ "season_folder": false }),
+                                    "Season folders",
+                                );
+                            }),
+                        ),
+                    ],
+                ));
+                controls.insert(
+                    2,
+                    details_box(
+                        "mass-more",
+                        "btn sm ghost",
+                        text("TV settings"),
+                        vec![el("mass-more-row mass-tv-options", tv_options)],
+                    ),
+                );
+            }
+            el2(
                 "tray mass-bar",
-                el("flex g-4 ai-c", heading),
-                el("flex wrap g-8 ai-c", controls),
-                more_panel,
+                el("flex wrap g-4 ai-c", heading),
+                el("flex wrap g-8 ai-c mass-actions", controls),
             )
         },
     )
@@ -1894,6 +1893,26 @@ pub(super) fn mass_tray(actions: CatalogActions, kind: &'static str) -> AnyView 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn monitoring_ack_requires_matching_count_and_intent() {
+        let reply = json!({"requested":10, "updated":4, "monitored":false});
+        assert_eq!(monitoring_ack(&reply, 10, false), Some(4));
+        assert_eq!(monitoring_ack(&reply, 10, true), None);
+        assert_eq!(monitoring_ack(&reply, 4, false), None);
+        assert_eq!(
+            monitoring_ack(
+                &json!({"requested":1,"updated":2,"monitored":true}),
+                1,
+                true
+            ),
+            None
+        );
+        assert_eq!(
+            monitoring_ack(&json!({"requested":1,"monitored":false}), 1, false),
+            None
+        );
+    }
 
     #[test]
     fn mass_edit_review_tracks_all_pages_and_invalidates_on_scope_change() {
@@ -1910,7 +1929,6 @@ mod tests {
             action: BulkAction::Patch {
                 body: json!({"monitor_type":"future"}),
                 label: "Season Pass",
-                mon_only: None,
             },
             scope: scope.clone(),
             ids: ids.clone(),
