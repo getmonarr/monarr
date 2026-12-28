@@ -1735,6 +1735,49 @@ impl MonarrRuntime {
             }
             Ok(map)
         }).await?;
+        // Match the provider result in the displayed snapshot. A track could
+        // have been replaced between reading the files and looking up blocks.
+        let has_provider_tracks = files.iter().flat_map(|file| &file.tracks).any(|track| {
+            track
+                .provider
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+                && track
+                    .provider_sub_id
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty())
+        });
+        let block_rows = if has_provider_tracks {
+            let item = item_id.to_owned();
+            self.db
+                .with_conn(move |conn| {
+                    let mut stmt = conn
+                        .prepare_cached(
+                            "SELECT b.media_file_id, b.provider, b.provider_sub_id, b.id
+                             FROM subtitle_blacklist b
+                             JOIN media_files f ON f.id = b.media_file_id AND f.catalog_item_id = b.catalog_item_id
+                             JOIN catalog_items c ON c.id = b.catalog_item_id
+                             WHERE f.catalog_item_id = ?1 AND f.superseded = 0
+                               AND NOT monarr_restricted_kind(c.kind)",
+                        )
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    let rows = stmt
+                        .query_map([item], |row| {
+                            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?,
+                                row.get::<_, String>(2)?, row.get::<_, String>(3)?))
+                        })
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    rows.collect::<monarr_db::rusqlite::Result<Vec<_>>>()
+                        .map_err(|e| MonarrError::Database(e.to_string()))
+                })
+                .await?
+        } else {
+            Vec::new()
+        };
+        let blocks: std::collections::HashMap<_, _> = block_rows
+            .iter()
+            .map(|(file, provider, release, id)| ((file, provider, release), id))
+            .collect();
         let mut file_views = Vec::with_capacity(files.len());
         for monarr_postprocess::subtitle_module::FileTrackListing {
             file: mf,
@@ -1789,6 +1832,14 @@ impl MonarrRuntime {
                 &merged,
                 &missing_slots,
             );
+            let download_blocks: std::collections::BTreeMap<_, _> = db_tracks
+                .iter()
+                .filter(|t| t.media_file_id == mf.id && t.catalog_item_id == mf.catalog_item_id)
+                .filter_map(|t| {
+                    let key = (&mf.id, t.provider.as_ref()?, t.provider_sub_id.as_ref()?);
+                    blocks.get(&key).map(|&id| (&t.id, id))
+                })
+                .collect();
             file_views.push(json!({
                 "caption_job":captions.remove(&mf.id),
                 "youtube_ids":links.remove(&mf.id).unwrap_or_default(),
@@ -1799,6 +1850,7 @@ impl MonarrRuntime {
                 "path": mf.path,
                 "tracks": db_tracks.clone(),
                 "sidecar_tracks": db_tracks,
+                "download_blocks": download_blocks,
                 "embedded_known": embedded_known,
                 "embedded_tracks": embedded_tracks,
                 "sidecars": sidecars,
@@ -2041,7 +2093,9 @@ impl MonarrRuntime {
         match action.as_deref() {
             Some("delete_track") => return self.cp_subtitles_delete_track(&req).await,
             Some("manual_upload") => return self.subtitles_handle_manual_upload(&req).await,
-            Some("blacklist_track") => return self.subtitles_handle_blacklist_track(&req).await,
+            Some("blacklist_track" | "unblock_track") => {
+                return self.subtitles_handle_blacklist_track(&req).await
+            }
             Some("upsert_provider") => return self.subtitles_handle_upsert_provider(&req).await,
             Some("test_provider") => return self.subtitles_handle_test_provider(&req).await,
             _ => {}
@@ -2135,8 +2189,12 @@ impl MonarrRuntime {
                 track_id,
                 audio_stream_index,
             } => {
-                self.cp_subtitles_sync_by_track_id(&track_id, audio_stream_index)
-                    .await
+                self.cp_subtitles_sync_by_track_id(
+                    &track_id,
+                    audio_stream_index,
+                    req.get("expected"),
+                )
+                .await
             }
             subtitle_track_sync::SubtitlesSyncTarget::Paths {
                 video_path,
@@ -2169,67 +2227,67 @@ impl MonarrRuntime {
     #[cfg(feature = "media-subtitles")]
     pub(super) async fn cp_subtitles_blacklist(&self, item_id: Option<&str>) -> Result<Value> {
         self.gate(ModuleId::MediaSubtitles)?;
-        let rows = if let Some(cid) = item_id {
-            let files = self.db.list_media_files(Some(cid.to_string())).await?;
-            let mut all = Vec::new();
-            for mf in files {
-                let mut part = monarr_postprocess::providers::list_subtitle_blacklist_for_file(
-                    &self.db, &mf.id,
-                )
-                .await
-                .unwrap_or_default();
-                all.append(&mut part);
-            }
-            all
-        } else {
-            self.db
-                .with_conn(|conn| {
-                    let mut stmt = conn
-                        .prepare(
-                            "SELECT b.id, b.media_file_id, b.catalog_item_id, b.provider, b.provider_sub_id,
-                                    b.language, b.release_name, b.reason, b.created_at
-                             FROM subtitle_blacklist b
-                             WHERE NOT EXISTS (
-                                 SELECT 1 FROM catalog_items c
-                                 WHERE monarr_restricted_kind(c.kind)
-                                   AND (
-                                       c.id = b.catalog_item_id
-                                       OR c.id = (
-                                           SELECT mf.catalog_item_id
-                                           FROM media_files mf
-                                           WHERE mf.id = b.media_file_id
-                                       )
-                                   )
-                             )
-                             ORDER BY b.created_at DESC LIMIT 200",
-                        )
-                        .map_err(|e| MonarrError::Database(e.to_string()))?;
-                    let mut out = Vec::new();
-                    let iter = stmt
-                        .query_map([], |r| {
-                            let cr: String = r.get(8)?;
-                            Ok(monarr_postprocess::SubtitleBlacklistRow {
-                                id: r.get(0)?,
-                                media_file_id: r.get(1)?,
-                                catalog_item_id: r.get(2)?,
-                                provider: r.get(3)?,
-                                provider_sub_id: r.get(4)?,
-                                language: r.get(5)?,
-                                release_name: r.get(6)?,
-                                reason: r.get(7)?,
-                                created_at: chrono::DateTime::parse_from_rfc3339(&cr)
-                                    .map(|d| d.with_timezone(&chrono::Utc))
-                                    .unwrap_or_else(|_| chrono::Utc::now()),
-                            })
-                        })
-                        .map_err(|e| MonarrError::Database(e.to_string()))?;
-                    for r in iter {
-                        out.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
-                    }
-                    Ok(out)
+        #[derive(serde::Serialize)]
+        struct Block {
+            #[serde(flatten)]
+            entry: monarr_postprocess::SubtitleBlacklistRow,
+            title: String,
+        }
+
+        let item = item_id.map(str::to_owned);
+        let rows = self.db.with_conn(move |conn| {
+            // Keep the item view in active file order and the global history
+            // limited to the last 200 blocks, including superseded files.
+            let scope = if item.is_some() {
+                "AND f.catalog_item_id = ?1 AND f.superseded = 0
+                 ORDER BY f.path, b.created_at DESC, b.id"
+            } else {
+                "ORDER BY b.created_at DESC, b.id LIMIT 200"
+            };
+            let mut stmt = conn
+                .prepare_cached(&format!(
+                    "SELECT b.id, b.media_file_id, b.catalog_item_id, b.provider, b.provider_sub_id,
+                            b.language, b.release_name, b.reason, b.created_at, c.title,
+                            CASE WHEN c.kind = 'tv' OR TRIM(c.title) = '' THEN f.path ELSE '' END
+                     FROM subtitle_blacklist b
+                     JOIN media_files f ON f.id = b.media_file_id AND f.catalog_item_id = b.catalog_item_id
+                     JOIN catalog_items c ON c.id = b.catalog_item_id
+                     WHERE NOT monarr_restricted_kind(c.kind) {scope}"
+                ))
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let rows = stmt
+                .query_map(monarr_db::rusqlite::params_from_iter(item.iter()), |r| {
+                    let cr: String = r.get(8)?;
+                    let title: String = r.get(9)?;
+                    let path: String = r.get(10)?;
+                    let name = path.rsplit(['/', '\\']).next().unwrap_or_default().trim();
+                    let title = match (title.trim(), name) {
+                        ("", name) => name.to_owned(),
+                        (title, "") => title.to_owned(),
+                        (title, name) if title != name => format!("{title} · {name}"),
+                        (title, _) => title.to_owned(),
+                    };
+                    Ok(Block {
+                        title,
+                        entry: monarr_postprocess::SubtitleBlacklistRow {
+                            id: r.get(0)?,
+                            media_file_id: r.get(1)?,
+                            catalog_item_id: r.get(2)?,
+                            provider: r.get(3)?,
+                            provider_sub_id: r.get(4)?,
+                            language: r.get(5)?,
+                            release_name: r.get(6)?,
+                            reason: r.get(7)?,
+                            created_at: chrono::DateTime::parse_from_rfc3339(&cr)
+                                .map(|d| d.with_timezone(&chrono::Utc))
+                                .unwrap_or_else(|_| chrono::Utc::now()),
+                        },
+                    })
                 })
-                .await?
-        };
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            rows.collect::<monarr_db::rusqlite::Result<Vec<_>>>()
+                .map_err(|e| MonarrError::Database(e.to_string()))
+        }).await?;
         Ok(json!({ "count": rows.len(), "items": rows }))
     }
 

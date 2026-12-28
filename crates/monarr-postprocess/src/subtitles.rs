@@ -2016,6 +2016,54 @@ pub fn write_sidecar_atomic(
     write_sidecar_checked(video_path, sidecar_path, utf8_content.as_bytes(), None)
 }
 
+fn sidecar_write_target(video_path: &Path, sidecar_path: &Path, size: usize) -> Result<PathBuf> {
+    if size > MAX_SUBTITLE_BYTES {
+        return Err(MonarrError::Policy(format!(
+            "subtitle content exceeds {MAX_SUBTITLE_BYTES} byte limit"
+        )));
+    }
+    validate_sidecar_target_path(video_path, sidecar_path)
+}
+
+/// Publish a manual upload only if the destination is still free at commit time.
+#[cfg(feature = "subtitles")]
+pub fn create_sidecar_atomic(
+    video_path: &Path,
+    sidecar_path: &Path,
+    utf8_content: &str,
+) -> Result<PathBuf> {
+    let target = sidecar_write_target(video_path, sidecar_path, utf8_content.len())?;
+    let parent = target
+        .parent()
+        .ok_or_else(|| MonarrError::Internal("validated sidecar missing parent".into()))?;
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".monarr-subtitle-").suffix(".tmp");
+    #[cfg(unix)]
+    {
+        // Match OpenOptions for ordinary sidecars, including the server's umask.
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o666));
+    }
+    let mut staged = builder.tempfile_in(parent)?;
+    staged.write_all(utf8_content.as_bytes())?;
+    staged.flush()?;
+    staged.as_file().sync_all()?;
+
+    // Let the filesystem arbitrate writers outside our process too.
+    let _guard = sidecar_commit_lock();
+    staged.persist_noclobber(&target).map_err(|err| {
+        if err.error.kind() == std::io::ErrorKind::AlreadyExists {
+            MonarrError::Policy(
+                "conflict: This subtitle file already exists. The existing file was kept. Refresh the subtitle list to review it.".into(),
+            )
+        } else {
+            MonarrError::Io(err.error)
+        }
+    })?;
+    sync_sidecar_parent_dir(parent)?;
+    Ok(target)
+}
+
 pub(crate) fn check_sidecar_snapshot(path: &Path, original: &[u8]) -> Result<()> {
     if !path.symlink_metadata()?.is_file() || read_subtitle_bytes_bounded(path)? != original {
         return Err(MonarrError::Policy("subtitle changed during sync".into()));
@@ -2036,12 +2084,7 @@ pub(crate) fn write_sidecar_checked(
     content: &[u8],
     expected: Option<&[u8]>,
 ) -> Result<PathBuf> {
-    if content.len() > MAX_SUBTITLE_BYTES {
-        return Err(MonarrError::Policy(format!(
-            "subtitle content exceeds {MAX_SUBTITLE_BYTES} byte limit"
-        )));
-    }
-    let safe_target = validate_sidecar_target_path(video_path, sidecar_path)?;
+    let safe_target = sidecar_write_target(video_path, sidecar_path, content.len())?;
     let parent = safe_target
         .parent()
         .ok_or_else(|| MonarrError::Internal("validated sidecar missing parent".into()))?;
@@ -2458,6 +2501,41 @@ JOHN: (SIGHS) l'm here , l think | know .
         assert_eq!(mp4_tracks.len(), 1);
         assert_eq!(mp4_tracks[0].language.as_deref(), Some("es"));
         assert!(mp4_tracks[0].forced);
+    }
+
+    #[cfg(feature = "subtitles")]
+    #[test]
+    fn manual_upload_preserves_existing_and_concurrent_same_language_subtitles() {
+        let dir = tempdir().unwrap();
+        let video = dir.path().join("Film.mkv");
+        std::fs::write(&video, b"video").unwrap();
+        let dest = dir.path().join("Film.en.srt");
+        let upload = dir.path().join(canonical_sidecar_filename(
+            "Film", "eng", false, false, "srt",
+        ));
+        std::fs::write(&dest, b"Original").unwrap();
+        let conflict = create_sidecar_atomic(&video, &upload, "Incoming").unwrap_err();
+        assert!(matches!(conflict, MonarrError::Policy(msg) if msg.contains("already exists")));
+        assert_eq!(std::fs::read(&dest).unwrap(), b"Original");
+
+        std::fs::remove_file(&dest).unwrap();
+        let start = std::sync::Barrier::new(2);
+        let write = |content| {
+            start.wait();
+            create_sidecar_atomic(&video, &upload, content)
+        };
+        let (first, second) = std::thread::scope(|scope| {
+            let first = scope.spawn(|| write("First"));
+            let second = write("Second");
+            (first.join().unwrap(), second)
+        });
+        let winner = match (first, second) {
+            (Ok(_), Err(MonarrError::Policy(_))) => "First",
+            (Err(MonarrError::Policy(_)), Ok(_)) => "Second",
+            results => panic!("exactly one upload should succeed: {results:?}"),
+        };
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), winner);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
     }
 
     #[test]

@@ -2154,18 +2154,32 @@ async fn parity_fixes_bazarr_seerr_and_kometa_originals() {
     assert_eq!(wanted["wanted"], json!(true));
     assert!(wanted["count"].as_u64().unwrap_or(0) >= 1);
 
-    // Manual upload -> blacklist -> delete lifecycle.
+    // A block controls provider selection, while deletion requires its own action.
     let uploaded = rt
         .subtitles_download(json!({
             "action": "manual_upload",
             "media_file_id": mf_id,
             "language": "en",
+            "hi": true,
             "content": "1\n00:00:01,000 --> 00:00:03,000\nHello world\n"
         }))
         .await
         .expect("manual subtitle upload");
     let track_id = uploaded["id"].as_str().unwrap().to_string();
-    assert!(std::path::Path::new(uploaded["path"].as_str().unwrap()).exists());
+    let saved = std::path::Path::new(uploaded["path"].as_str().unwrap());
+    assert!(saved.to_string_lossy().ends_with(".en.sdh.srt"));
+    assert_eq!(uploaded["hearing_impaired"], true);
+    let original = std::fs::read(saved).unwrap();
+    let conflict = rt
+        .subtitles_download(json!({
+            "action": "manual_upload", "media_file_id": mf_id,
+            "language": "en", "hearing_impaired": true,
+            "content": "1\n00:00:01,000 --> 00:00:03,000\nChanged\n"
+        }))
+        .await
+        .unwrap_err();
+    assert!(matches!(conflict, MonarrError::Policy(msg) if msg.starts_with("conflict: ")));
+    assert_eq!(std::fs::read(saved).unwrap(), original);
 
     let tracks_view = rt
         .subtitles_item_tracks(&item.id)
@@ -2179,15 +2193,104 @@ async fn parity_fixes_bazarr_seerr_and_kometa_originals() {
             == 1
     );
 
-    let bl = rt
-        .subtitles_download(json!({
-            "action": "blacklist_track",
-            "track_id": track_id,
-            "reason": "out of sync"
-        }))
+    let mut track = monarr_postprocess::providers::get_subtitle_track(&rt.db, &track_id)
         .await
-        .expect("blacklist track");
+        .unwrap()
+        .unwrap();
+    track.provider = Some("opensubtitles".into());
+    track.provider_sub_id = Some("sub-44".into());
+    monarr_postprocess::providers::upsert_subtitle_track(&rt.db, &track)
+        .await
+        .unwrap();
+    let block = |tid: &str, sub_id: &str| {
+        json!({
+            "action": "blacklist_track", "track_id": tid,
+            "options": {
+                "reason": "out of sync",
+                "expected": {
+                    "media_file_id": mf_id, "provider": "opensubtitles", "provider_sub_id": sub_id
+                }
+            },
+            "media_file_id": mf_id, "provider_sub_id": "unexpected fallback"
+        })
+    };
+    assert!(matches!(
+        rt.subtitles_download(block("gone", "sub-44")).await,
+        Err(MonarrError::NotFound(_))
+    ));
+    assert!(matches!(
+        rt.subtitles_download(block(&track_id, "sub-43")).await,
+        Err(MonarrError::Policy(msg)) if msg.starts_with("conflict: ")
+    ));
+    assert!(
+        monarr_postprocess::providers::list_subtitle_blacklist_for_file(&rt.db, &mf_id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let bl = rt
+        .subtitles_download(block(&track_id, "sub-44"))
+        .await
+        .expect("block one automatic subtitle result");
+    assert_eq!(bl["provider_sub_id"], "sub-44");
+    assert_eq!(std::fs::read(saved).unwrap(), original);
+    assert!(
+        monarr_postprocess::providers::get_subtitle_track(&rt.db, &track_id)
+            .await
+            .unwrap()
+            .is_some()
+    );
     assert_eq!(bl["reason"], json!("out of sync"));
+    let stale = json!({
+        "media_file_id": mf_id, "provider":"opensubtitles", "provider_sub_id":"sub-44",
+        "updated_at": "2000-01-01T00:00:00Z"
+    });
+    let delete = json!({"action":"delete_track", "track_id": track_id, "expected":stale});
+    assert!(matches!(rt.subtitles_download(delete).await,
+        Err(MonarrError::Policy(msg)) if msg.starts_with("conflict: ")));
+    assert!(
+        matches!(rt.subtitles_sync(json!({"track_id":track_id,"expected":stale})).await,
+        Err(MonarrError::Policy(msg)) if msg.starts_with("conflict: "))
+    );
+    assert_eq!(std::fs::read(saved).unwrap(), original);
+    let list = rt.subtitles_blacklist(None).await.unwrap();
+    assert!(list["items"][0]["title"]
+        .as_str()
+        .unwrap()
+        .contains("Test Movie"));
+    let blocked = rt.subtitles_item_tracks(&item.id).await.unwrap();
+    assert_eq!(blocked["files"][0]["download_blocks"][&track_id], bl["id"]);
+    let old = json!({"action":"unblock_track", "block_id":bl["id"]});
+    let again = rt
+        .subtitles_download(block(&track_id, "sub-44"))
+        .await
+        .unwrap();
+    assert_ne!(again["id"], bl["id"]);
+    assert!(matches!(
+        rt.subtitles_download(old).await,
+        Err(MonarrError::NotFound(_))
+    ));
+    let undo = json!({"action":"unblock_track", "block_id":again["id"]});
+    assert_eq!(
+        rt.subtitles_download(undo.clone()).await.unwrap()["unblocked"],
+        true
+    );
+    assert_eq!(std::fs::read(saved).unwrap(), original);
+    let allowed = rt.subtitles_item_tracks(&item.id).await.unwrap();
+    assert_eq!(allowed["files"][0]["download_blocks"], json!({}));
+    let later = rt
+        .subtitles_download(block(&track_id, "sub-44"))
+        .await
+        .unwrap();
+    assert_ne!(later["id"], bl["id"]);
+    assert!(matches!(
+        rt.subtitles_download(undo).await,
+        Err(MonarrError::NotFound(_))
+    ));
+    assert_eq!(
+        rt.subtitles_item_tracks(&item.id).await.unwrap()["files"][0]["download_blocks"][&track_id],
+        later["id"]
+    );
 
     // C#10: Seerr decline with reason + delete_as RBAC + Plex PIN mock.
     let req_row = rt

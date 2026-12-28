@@ -489,16 +489,41 @@ impl MonarrRuntime {
         eng
     }
 
-    pub(super) async fn cp_subtitles_sync_by_track_id(
+    // A replacement can reuse the same filename and track ID. Check the
+    // displayed row before deriving the worker's revision and file guards.
+    async fn reviewed_subtitle_track(
         &self,
         track_id: &str,
-        audio_stream_index: Option<u32>,
-    ) -> Result<Value> {
+        expected: Option<&Value>,
+    ) -> Result<monarr_postprocess::SubtitleTrackRow> {
         let track = monarr_postprocess::providers::get_subtitle_track(&self.db, track_id)
             .await?
             .ok_or_else(|| {
                 MonarrError::NotFound(format!("subtitle track '{track_id}' not found"))
             })?;
+        if let Some(expected) = expected {
+            let current = json!({
+                "media_file_id": track.media_file_id,
+                "provider": track.provider,
+                "provider_sub_id": track.provider_sub_id,
+                "updated_at": track.updated_at,
+            });
+            if expected != &current {
+                return Err(MonarrError::Policy(
+                    "conflict: This subtitle changed. Refresh the list and review it again.".into(),
+                ));
+            }
+        }
+        Ok(track)
+    }
+
+    pub(super) async fn cp_subtitles_sync_by_track_id(
+        &self,
+        track_id: &str,
+        audio_stream_index: Option<u32>,
+        expected: Option<&Value>,
+    ) -> Result<Value> {
+        let track = self.reviewed_subtitle_track(track_id, expected).await?;
         self.ensure_item_mutations_allowed(&track.catalog_item_id, "subtitles_sync")
             .await?;
 
@@ -757,11 +782,9 @@ impl MonarrRuntime {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| MonarrError::Parse("missing 'track_id'".into()))?;
-        let track = monarr_postprocess::providers::get_subtitle_track(&self.db, track_id)
-            .await?
-            .ok_or_else(|| {
-                MonarrError::NotFound(format!("subtitle track '{track_id}' not found"))
-            })?;
+        let track = self
+            .reviewed_subtitle_track(track_id, req.get("expected"))
+            .await?;
         self.ensure_item_mutations_allowed(&track.catalog_item_id, "subtitles_delete_track")
             .await?;
 

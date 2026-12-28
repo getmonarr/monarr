@@ -3534,11 +3534,33 @@ async fn fix01_web_api_parity_fixes_verified() {
     assert_eq!(s, StatusCode::OK);
     assert_eq!(v["req"]["action"], "delete_track");
     assert_eq!(v["req"]["track_id"], "trk-9");
+    let (s, v) = send(
+        &app,
+        "DELETE",
+        "/api/v1/subtitles/tracks/trk-9",
+        Some("adm-tok"),
+        None,
+        Some(json!({"expected":{"updated_at":"reviewed"}})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["req"]["expected"]["updated_at"], "reviewed");
+    let (s, _) = send(
+        &app,
+        "POST",
+        "/api/v1/subtitles/tracks/trk-9/sync",
+        Some("adm-tok"),
+        None,
+        Some(json!({"track_id":"different"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
 
     let boundary = "----monarrsub";
     let mp_body = format!(
         "--{boundary}\r\nContent-Disposition: form-data; name=\"lang\"\r\n\r\nfr\r\n\
          --{boundary}\r\nContent-Disposition: form-data; name=\"forced\"\r\n\r\ntrue\r\n\
+         --{boundary}\r\nContent-Disposition: form-data; name=\"hi\"\r\n\r\ntrue\r\n\
          --{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"movie.fr.srt\"\r\nContent-Type: text/plain\r\n\r\n1\n00:00:01,000 --> 00:00:02,000\nBonjour\n\r\n--{boundary}--\r\n"
     );
     let upload_resp = app
@@ -3563,6 +3585,7 @@ async fn fix01_web_api_parity_fixes_verified() {
     assert_eq!(upload_v["req"]["action"], "manual_upload");
     assert_eq!(upload_v["req"]["lang"], "fr");
     assert_eq!(upload_v["req"]["forced"], true);
+    assert_eq!(upload_v["req"]["hi"], true);
     assert_eq!(upload_v["req"]["filename"], "movie.fr.srt");
     assert!(!upload_v["req"]["content_base64"]
         .as_str()
@@ -3581,6 +3604,19 @@ async fn fix01_web_api_parity_fixes_verified() {
     assert_eq!(s, StatusCode::OK);
     assert_eq!(v["req"]["action"], "blacklist_track");
     assert_eq!(v["req"]["track_id"], "trk-2");
+
+    let (s, v) = send(
+        &app,
+        "DELETE",
+        "/api/v1/subtitles/blacklist/bl-1",
+        Some("adm-tok"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["req"]["action"], "unblock_track");
+    assert_eq!(v["req"]["block_id"], "bl-1");
 
     let (s, v) = send(
         &app,

@@ -6158,6 +6158,7 @@ impl MonarrRuntime {
         let forced = req.get("forced").and_then(Value::as_bool).unwrap_or(false);
         let hi = req
             .get("hearing_impaired")
+            .or_else(|| req.get("hi"))
             .and_then(Value::as_bool)
             .unwrap_or(false);
         let (content, fmt, _) = monarr_postprocess::providers::extract_subtitle_payload(
@@ -6184,7 +6185,8 @@ impl MonarrRuntime {
         let fname =
             monarr_postprocess::canonical_sidecar_filename(video_stem, lang, forced, hi, ext);
         let dest = parent.join(&fname);
-        let written_path = monarr_postprocess::write_sidecar_atomic(&mf.path, &dest, &content)?;
+        let written_path =
+            monarr_postprocess::subtitles::create_sidecar_atomic(&mf.path, &dest, &content)?;
         let now = chrono::Utc::now();
         let track_id = format!("{mf_id}:{fname}");
         let row = monarr_postprocess::SubtitleTrackRow {
@@ -6237,82 +6239,176 @@ impl MonarrRuntime {
         serde_json::to_value(row).map_err(|e| MonarrError::Internal(e.to_string()))
     }
 
-    pub(super) async fn subtitles_handle_blacklist_track(&self, req: &Value) -> Result<Value> {
-        let track_opt = if let Some(tid) = req
-            .get("track_id")
-            .or_else(|| req.get("id"))
+    async fn subtitles_unblock_download(&self, req: &Value) -> Result<Value> {
+        use monarr_db::rusqlite::OptionalExtension;
+        let id = req
+            .get("block_id")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
+            .ok_or_else(|| MonarrError::Parse("missing subtitle block id".into()))?
+            .to_owned();
+        let key = id.clone();
+        let (file_id, item_id, provider, sub_id, language) = self.db.with_conn(move |conn| {
+            conn.query_row(
+                "SELECT b.media_file_id, b.catalog_item_id, b.provider, b.provider_sub_id, b.language
+                 FROM subtitle_blacklist b JOIN media_files f
+                   ON f.id = b.media_file_id AND f.catalog_item_id = b.catalog_item_id
+                 WHERE b.id = ?1",
+                [key],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?,
+                         r.get::<_, String>(3)?, r.get::<_, String>(4)?))
+            ).optional().map_err(|e| MonarrError::Database(e.to_string()))
+        }).await?.ok_or_else(|| MonarrError::NotFound("This download block no longer exists. Refresh the list.".into()))?;
+        self.ensure_item_mutations_allowed(&item_id, "subtitles_unblock_track")
+            .await?;
+        // A later block of the same provider result has a new ID. An old
+        // confirmation must never remove it, even when the file is unchanged.
+        let keys = [
+            id.clone(),
+            file_id.clone(),
+            item_id.clone(),
+            provider.clone(),
+            sub_id.clone(),
+        ];
+        let removed = self
+            .db
+            .with_conn(move |conn| {
+                conn.execute(
+                    "DELETE FROM subtitle_blacklist
+                 WHERE id = ?1 AND media_file_id = ?2 AND catalog_item_id = ?3
+                   AND provider = ?4 AND provider_sub_id = ?5
+                   AND EXISTS (SELECT 1 FROM media_files WHERE id = ?2 AND catalog_item_id = ?3)",
+                    keys,
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))
+            })
+            .await?;
+        if removed != 1 {
+            return Err(MonarrError::Policy(
+                "conflict: The subtitle block changed. Refresh the list.".into(),
+            ));
+        }
+        let _ = monarr_postprocess::providers::record_subtitle_history(
+            &self.db,
+            &monarr_postprocess::SubtitleHistoryRow {
+                id: format!("sh-unblock-{id}"),
+                catalog_item_id: Some(item_id),
+                media_file_id: Some(file_id),
+                action: "unblocked".into(),
+                language,
+                forced: false,
+                hearing_impaired: false,
+                provider: Some(provider),
+                provider_sub_id: Some(sub_id),
+                score: None,
+                sync_engine: None,
+                detail_json: json!({"block_id":id}),
+                created_at: chrono::Utc::now(),
+            },
+        )
+        .await;
+        self.wanted_subtitles_cache.invalidate();
+        Ok(json!({"unblocked":true, "block_id":id}))
+    }
+
+    pub(super) async fn subtitles_handle_blacklist_track(&self, req: &Value) -> Result<Value> {
+        if req
+            .get("action")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case("unblock_track"))
         {
-            monarr_postprocess::providers::get_subtitle_track(&self.db, tid).await?
+            return self.subtitles_unblock_download(req).await;
+        }
+        // This action filters future automatic downloads. File deletion has
+        // a separate endpoint, confirmation and guarded job.
+        let options = &req["options"];
+        let expected = options.get("expected").or_else(|| req.get("expected"));
+        let track_opt = if let Some(id) = req.get("track_id").or_else(|| req.get("id")) {
+            let tid = id
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| MonarrError::Parse("invalid subtitle track id".into()))?;
+            let track = monarr_postprocess::providers::get_subtitle_track(&self.db, tid)
+                .await?
+                .ok_or_else(|| {
+                    MonarrError::NotFound(
+                        "Subtitle track no longer exists. Refresh the list.".into(),
+                    )
+                })?;
+            if let Some(expected) = expected {
+                if expected["media_file_id"].as_str() != Some(track.media_file_id.as_str())
+                    || expected["provider"].as_str().is_none()
+                    || expected["provider"].as_str() != track.provider.as_deref()
+                    || expected["provider_sub_id"].as_str().is_none()
+                    || expected["provider_sub_id"].as_str() != track.provider_sub_id.as_deref()
+                {
+                    return Err(MonarrError::Policy(
+                        "conflict: This subtitle changed. Refresh the list before blocking a download.".into(),
+                    ));
+                }
+            }
+            Some(track)
         } else {
             None
         };
-        let (
-            mf_id,
-            cat_id,
-            provider,
-            provider_sub_id,
-            language,
-            release_name,
-            sidecar_path,
-            track_id,
-        ) = if let Some(t) = track_opt {
-            (
-                t.media_file_id,
-                t.catalog_item_id,
-                t.provider.unwrap_or_else(|| "manual".to_string()),
-                t.provider_sub_id.unwrap_or_else(|| t.id.clone()),
-                t.language,
-                t.release_name,
-                Some(t.path),
-                Some(t.id),
-            )
-        } else {
-            let mf_id = req
-                .get("media_file_id")
-                .and_then(Value::as_str)
-                .ok_or_else(|| MonarrError::Parse("missing 'track_id' or 'media_file_id'".into()))?
-                .to_string();
-            let mf =
-                self.db.get_media_file(&mf_id).await?.ok_or_else(|| {
+        let (mf_id, cat_id, provider, provider_sub_id, language, release_name, track_id) =
+            if let Some(t) = track_opt {
+                (
+                    t.media_file_id,
+                    t.catalog_item_id,
+                    t.provider.unwrap_or_else(|| "manual".to_string()),
+                    t.provider_sub_id.unwrap_or_else(|| t.id.clone()),
+                    t.language,
+                    t.release_name,
+                    Some(t.id),
+                )
+            } else {
+                let mf_id = req
+                    .get("media_file_id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        MonarrError::Parse("missing 'track_id' or 'media_file_id'".into())
+                    })?
+                    .to_string();
+                let mf = self.db.get_media_file(&mf_id).await?.ok_or_else(|| {
                     MonarrError::NotFound(format!("media file '{mf_id}' not found"))
                 })?;
-            let prov = req
-                .get("provider")
-                .and_then(Value::as_str)
-                .unwrap_or("manual")
-                .to_string();
-            let sub_id = req
-                .get("provider_sub_id")
-                .and_then(Value::as_str)
-                .ok_or_else(|| MonarrError::Parse("missing 'provider_sub_id'".into()))?
-                .to_string();
-            let lang = req
-                .get("language")
-                .and_then(Value::as_str)
-                .unwrap_or("en")
-                .to_string();
-            (
-                mf_id,
-                mf.catalog_item_id,
-                prov,
-                sub_id,
-                lang,
-                req.get("release_name")
+                let prov = req
+                    .get("provider")
                     .and_then(Value::as_str)
-                    .map(ToOwned::to_owned),
-                None,
-                None,
-            )
-        };
+                    .unwrap_or("manual")
+                    .to_string();
+                let sub_id = req
+                    .get("provider_sub_id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| MonarrError::Parse("missing 'provider_sub_id'".into()))?
+                    .to_string();
+                let lang = req
+                    .get("language")
+                    .and_then(Value::as_str)
+                    .unwrap_or("en")
+                    .to_string();
+                (
+                    mf_id,
+                    mf.catalog_item_id,
+                    prov,
+                    sub_id,
+                    lang,
+                    req.get("release_name")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned),
+                    None,
+                )
+            };
         self.ensure_item_mutations_allowed(&cat_id, "subtitles_blacklist_track")
             .await?;
         let reason = req
             .get("reason")
+            .or_else(|| options.get("reason"))
             .and_then(Value::as_str)
-            .unwrap_or("blacklisted by user")
+            .unwrap_or("blocked by user")
             .to_string();
         let entry = monarr_postprocess::SubtitleBlacklistRow {
             id: uuid::Uuid::new_v4().to_string(),
@@ -6325,61 +6421,21 @@ impl MonarrRuntime {
             reason: reason.clone(),
             created_at: chrono::Utc::now(),
         };
-        monarr_postprocess::providers::add_to_subtitle_blacklist(&self.db, &entry).await?;
-        if let Some(ref tid) = track_id {
-            let _ = monarr_postprocess::providers::delete_subtitle_track(&self.db, tid).await;
-        }
-        if let Some(ref path_s) = sidecar_path {
-            let p = std::path::Path::new(path_s);
-            let is_sub_ext = p.extension().and_then(|e| e.to_str()).is_some_and(|ext| {
-                matches!(
-                    ext.to_ascii_lowercase().as_str(),
-                    "srt" | "ass" | "ssa" | "vtt" | "sub"
-                )
-            });
-            if !is_sub_ext {
-                return Err(MonarrError::Policy(
-                    "refusing to delete non-subtitle file on blacklist".into(),
-                ));
-            }
-            let mf =
-                self.db.get_media_file(&mf_id).await?.ok_or_else(|| {
-                    MonarrError::NotFound(format!("media file '{mf_id}' not found"))
-                })?;
-            monarr_postprocess::validate_sidecar_target_path(&mf.path, p)?;
-            let media_roots = self.config.read().await.storage.media_roots.clone();
-            if !media_roots.is_empty() {
-                let canon_target = std::fs::canonicalize(p).map_err(|_| {
-                    MonarrError::Policy("subtitle sidecar path could not be canonicalized".into())
-                })?;
-                let inside = media_roots.iter().any(|root| {
-                    std::fs::canonicalize(root)
-                        .ok()
-                        .is_some_and(|cr| canon_target.starts_with(&cr))
-                });
-                if !inside {
-                    return Err(MonarrError::Policy(
-                        "subtitle sidecar path escapes configured media roots".into(),
-                    ));
-                }
-            }
-            match std::fs::symlink_metadata(p) {
-                Ok(meta) => {
-                    if meta.file_type().is_symlink() || !meta.is_file() {
-                        return Err(MonarrError::Policy(
-                            "refusing to delete symlink or non-regular subtitle sidecar".into(),
-                        ));
-                    }
-                    let _ = tokio::fs::remove_file(p).await;
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => {
-                    return Err(MonarrError::Storage(format!(
-                        "failed inspecting subtitle sidecar before delete: {e}"
-                    )));
-                }
-            }
-        }
+        let reviewed_track_id = if expected.is_some() {
+            Some(
+                track_id
+                    .as_deref()
+                    .ok_or_else(|| MonarrError::Parse("missing reviewed subtitle track".into()))?,
+            )
+        } else {
+            None
+        };
+        monarr_postprocess::providers::add_reviewed_subtitle_block(
+            &self.db,
+            &entry,
+            reviewed_track_id,
+        )
+        .await?;
         let _ = monarr_postprocess::providers::record_subtitle_history(
             &self.db,
             &monarr_postprocess::SubtitleHistoryRow {

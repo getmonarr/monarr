@@ -504,6 +504,10 @@ pub fn router() -> Router<WebAppState> {
             get(api_subtitles_blacklist_list),
         )
         .route(
+            "/api/v1/subtitles/blacklist/{id}",
+            delete(api_subtitles_unblock_download),
+        )
+        .route(
             "/api/v1/subtitles/tracks/{id}/blacklist",
             post(api_subtitles_track_blacklist),
         )
@@ -5963,6 +5967,15 @@ async fn api_subtitles_file_search(
     )
 }
 
+fn subtitle_action_result(result: monarr_core::Result<Value>) -> Response {
+    if let Err(MonarrError::Policy(message)) = &result {
+        if let Some(message) = message.strip_prefix("conflict: ") {
+            return json_err_no_store(StatusCode::CONFLICT, message.to_owned());
+        }
+    }
+    control_result_sanitized(result)
+}
+
 async fn api_subtitles_download(
     State(st): State<WebAppState>,
     eff_cfg_ext: Option<Extension<crate::EffectiveWebConfig>>,
@@ -5982,7 +5995,7 @@ async fn api_subtitles_download(
     if let Err(resp) = validate_feed_or_preset_object(&body) {
         return resp;
     }
-    control_result_sanitized(st.control.subtitles_download(body).await)
+    subtitle_action_result(st.control.subtitles_download(body).await)
 }
 
 async fn api_subtitles_file_download(
@@ -6013,7 +6026,7 @@ async fn api_subtitles_file_download(
         obj.entry("media_file_id".to_string())
             .or_insert_with(|| json!(file_id));
     }
-    control_result_sanitized(st.control.subtitles_download(body).await)
+    subtitle_action_result(st.control.subtitles_download(body).await)
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -6164,7 +6177,7 @@ async fn api_subtitles_file_upload(
         "content_base64": content_base64,
         "upload_size_bytes": raw_bytes.len(),
     });
-    control_result_sanitized(st.control.subtitles_download(req).await)
+    subtitle_action_result(st.control.subtitles_download(req).await)
 }
 
 async fn api_subtitles_sync(
@@ -6184,6 +6197,34 @@ async fn api_subtitles_sync(
         return resp;
     }
     control_result_sanitized(st.control.subtitles_sync(body).await)
+}
+
+fn subtitle_track_request(id: String, body: &Bytes) -> std::result::Result<Value, Response> {
+    let mut payload = parse_optional_json_body(body).map_err(with_no_store)?;
+    let fields = payload.as_object_mut().ok_or_else(|| {
+        json_err_no_store(
+            StatusCode::BAD_REQUEST,
+            "Expected a subtitle action object.",
+        )
+    })?;
+    if ["track_id", "id"].iter().any(|key| {
+        fields
+            .get(*key)
+            .is_some_and(|v| v.as_str() != Some(id.as_str()))
+    }) {
+        return Err(json_err_no_store(
+            StatusCode::BAD_REQUEST,
+            "The subtitle track does not match the URL.",
+        ));
+    }
+    if fields.get("dry_run").is_some_and(|v| v.as_bool().is_none()) {
+        return Err(json_err_no_store(
+            StatusCode::BAD_REQUEST,
+            "dry_run must be true or false.",
+        ));
+    }
+    fields.insert("track_id".to_string(), json!(id));
+    Ok(payload)
 }
 
 async fn api_subtitles_track_sync(
@@ -6207,15 +6248,11 @@ async fn api_subtitles_track_sync(
         Ok(id) => id,
         Err(resp) => return resp,
     };
-    let mut payload = match parse_optional_json_body(&body) {
+    let payload = match subtitle_track_request(id, &body) {
         Ok(v) => v,
-        Err(resp) => return with_no_store(resp),
+        Err(resp) => return resp,
     };
-    if let Some(obj) = payload.as_object_mut() {
-        obj.entry("track_id".to_string())
-            .or_insert_with(|| json!(id));
-    }
-    control_result_sanitized(st.control.subtitles_sync(payload).await)
+    subtitle_action_result(st.control.subtitles_sync(payload).await)
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -6240,6 +6277,36 @@ async fn api_subtitles_blacklist_list(
         return resp;
     }
     control_result_sanitized(st.control.subtitles_blacklist(q.item_id.as_deref()).await)
+}
+
+async fn api_subtitles_unblock_download(
+    State(st): State<WebAppState>,
+    eff_cfg_ext: Option<Extension<crate::EffectiveWebConfig>>,
+    maybe_principal: Option<Extension<Option<crate::auth::AuthPrincipal>>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    if let Err(resp) = require_parity_admin(
+        &st,
+        eff_cfg_ext.as_ref(),
+        maybe_principal.as_ref(),
+        &headers,
+        None,
+    ) {
+        return resp;
+    }
+    let id = match validate_safe_id(&id, "subtitle block id") {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+    subtitle_action_result(
+        st.control
+            .subtitles_download(json!({
+                "action": "unblock_track",
+                "block_id": id,
+            }))
+            .await,
+    )
 }
 
 async fn api_subtitles_track_blacklist(
@@ -6267,7 +6334,7 @@ async fn api_subtitles_track_blacklist(
         Ok(v) => v,
         Err(resp) => return with_no_store(resp),
     };
-    control_result_sanitized(
+    subtitle_action_result(
         st.control
             .subtitles_download(json!({
                 "action": "blacklist_track",
@@ -6284,6 +6351,7 @@ async fn api_subtitles_track_delete(
     maybe_principal: Option<Extension<Option<crate::auth::AuthPrincipal>>>,
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
+    body: Bytes,
 ) -> Response {
     if let Err(resp) = require_parity_admin(
         &st,
@@ -6298,14 +6366,12 @@ async fn api_subtitles_track_delete(
         Ok(id) => id,
         Err(resp) => return resp,
     };
-    control_result_sanitized(
-        st.control
-            .subtitles_download(json!({
-                "action": "delete_track",
-                "track_id": id,
-            }))
-            .await,
-    )
+    let mut payload = match subtitle_track_request(id, &body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    payload["action"] = json!("delete_track");
+    subtitle_action_result(st.control.subtitles_download(payload).await)
 }
 
 #[derive(Debug, Default, Deserialize)]

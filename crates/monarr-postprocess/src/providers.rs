@@ -854,29 +854,59 @@ pub async fn update_subtitle_track_sync_state(
 }
 
 pub async fn add_to_subtitle_blacklist(db: &Database, entry: &SubtitleBlacklistRow) -> Result<()> {
+    add_reviewed_subtitle_block(db, entry, None).await
+}
+
+/// Bind an interactive block to the reviewed provider result in the write
+/// itself. Refreshing a block also retires any older unblock confirmations.
+pub async fn add_reviewed_subtitle_block(
+    db: &Database,
+    entry: &SubtitleBlacklistRow,
+    expected_track_id: Option<&str>,
+) -> Result<()> {
+    let reviewed = expected_track_id.map(str::to_owned);
     let e = entry.clone();
     db.with_conn(move |conn| {
-        conn.execute(
-            "INSERT INTO subtitle_blacklist (
+        let changed = conn
+            .execute(
+                "INSERT INTO subtitle_blacklist (
                 id, media_file_id, catalog_item_id, provider, provider_sub_id,
                 language, release_name, reason, created_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             )
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9
+             WHERE ?10 IS NULL OR EXISTS (
+                 SELECT 1 FROM subtitle_tracks t JOIN media_files f
+                   ON f.id = t.media_file_id AND f.catalog_item_id = t.catalog_item_id
+                 WHERE t.id = ?10 AND t.media_file_id = ?2 AND t.catalog_item_id = ?3
+                   AND t.provider = ?4 AND t.provider_sub_id = ?5
+             )
              ON CONFLICT(media_file_id, provider, provider_sub_id) DO UPDATE SET
+                id = excluded.id,
+                created_at = excluded.created_at,
+                catalog_item_id = excluded.catalog_item_id,
+                language = excluded.language,
                 reason = excluded.reason,
                 release_name = COALESCE(excluded.release_name, subtitle_blacklist.release_name)",
-            params![
-                e.id,
-                e.media_file_id,
-                e.catalog_item_id,
-                e.provider,
-                e.provider_sub_id,
-                e.language,
-                e.release_name,
-                e.reason,
-                fmt_utc(e.created_at),
-            ],
-        )
-        .map_err(|err| MonarrError::Database(err.to_string()))?;
+                params![
+                    e.id,
+                    e.media_file_id,
+                    e.catalog_item_id,
+                    e.provider,
+                    e.provider_sub_id,
+                    e.language,
+                    e.release_name,
+                    e.reason,
+                    fmt_utc(e.created_at),
+                    reviewed,
+                ],
+            )
+            .map_err(|err| MonarrError::Database(err.to_string()))?;
+        if changed != 1 {
+            return Err(MonarrError::Policy(
+                "conflict: This subtitle changed. Refresh the list before blocking a download."
+                    .into(),
+            ));
+        }
         Ok(())
     })
     .await
@@ -4789,10 +4819,16 @@ pub async fn search_providers_parallel_with_status(
         }
     }
 
-    let blacklist = list_subtitle_blacklist_for_file(db, &query.media_file_id)
-        .await
-        .unwrap_or_default();
-    let scored = rank_candidates(query, all_candidates, profile, &blacklist);
+    let scored = match list_subtitle_blacklist_for_file(db, &query.media_file_id).await {
+        Ok(blocks) => rank_candidates(query, all_candidates, profile, &blocks),
+        Err(_) => {
+            diagnostics.push((
+                "subtitles".into(),
+                "Could not check blocked downloads. Try the search again.".into(),
+            ));
+            Vec::new()
+        }
+    };
     ProviderSearchSummary {
         candidates: scored,
         diagnostics,
