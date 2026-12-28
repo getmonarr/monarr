@@ -202,18 +202,18 @@ mod sv {
                     class="drawer-panel wide"
                     role="dialog"
                     aria-modal="true"
-                    aria-label="Horizon Radar Ops"
+                    aria-label="Review discoveries"
                     on:click=move |ev| ev.stop_propagation()
                 >
                     <div class="drawer-head">
                         <div>
-                            <h3>"Horizon Radar Ops"</h3>
-                            <div class="card-sub">"Recent discoveries, source conflicts & curation"</div>
+                            <h3>"Review discoveries"</h3>
+                            <div class="card-sub">"Review new releases and resolve differences between sources."</div>
                         </div>
                         <div class="flex wrap g-6">{head_right}</div>
                     </div>
                     <div class="subnav-bar p-8-20">
-                        <div class="subnav-tabs" role="tablist" aria-label="Radar Ops tabs">{tabs}</div>
+                        <div class="subnav-tabs" role="tablist" aria-label="Discovery views">{tabs}</div>
                     </div>
                     <div class="drawer-body">{body}</div>
                 </aside>
@@ -353,6 +353,7 @@ fn spawn_curate(
     } else {
         "curate:apply"
     };
+    curate_preview.set(None);
     drawer_busy.set(Some(key.to_string()));
     spawn_local(async move {
         let res = api_post("/api/v1/horizon/curate", json!({ "dry_run": dry_run })).await;
@@ -361,9 +362,9 @@ fn spawn_curate(
             Ok(val) => {
                 let _ = curate_preview.try_set(Some(val));
                 if dry_run {
-                    app.toast("ok", "Curate dry-run complete");
+                    app.toast("ok", "Conflict preview ready");
                 } else {
-                    app.toast("ok", "Curate applied");
+                    app.toast("ok", "Automatic conflict check finished");
                     app.trigger_refresh();
                 }
             }
@@ -1067,7 +1068,7 @@ pub fn render_agenda_view(
     if by_day.is_empty() && undated.is_empty() {
         return empty_state(
             "No scheduled releases in range",
-            "Adjust filters, switch periods, or sync Horizon sources.",
+            "Choose a different date or check the calendar filters. Releases from titles you follow appear here.",
         );
     }
 
@@ -2494,7 +2495,7 @@ fn render_curate_preview_banner(curate_preview: RwSignal<Option<Value>>) -> AnyV
     let applied = i_field(&report, &["applied"]);
     let deferred = i_field(&report, &["deferred"]);
     let rejected = i_field(&report, &["rejected"]);
-    let mode_lbl = if is_dry { "Dry Run" } else { "Applied" };
+    let mode_lbl = if is_dry { "Preview" } else { "Applied" };
     let header_line = if backend.is_empty() {
         crate::api::sbuf!(
             "Curator ",
@@ -2527,7 +2528,6 @@ fn render_curate_preview_banner(curate_preview: RwSignal<Option<Value>>) -> AnyV
 
     let item_rows: Vec<AnyView> = arr_field(&report, &["items"])
         .iter()
-        .take(10)
         .map(|it| {
             let cid = s_field(it, &["conflict_id"]);
             let outcome = s_field(it, &["outcome"]);
@@ -2556,7 +2556,7 @@ fn render_curate_preview_banner(curate_preview: RwSignal<Option<Value>>) -> AnyV
                 span_t("badge info", outcome.to_string()),
             ];
             if !detail.is_empty() {
-                row_kids.push(span_t("field-hint trunc sensitive-text", detail));
+                row_kids.push(span_t("field-hint brk-word sensitive-text", detail));
             }
             el("row fs-12 g-8", row_kids)
         })
@@ -2564,9 +2564,15 @@ fn render_curate_preview_banner(curate_preview: RwSignal<Option<Value>>) -> AnyV
 
     let mut stack = vec![sk::strong_t(header_line)];
     if !item_rows.is_empty() {
-        stack.push(el("stack g-4", item_rows));
+        stack.push(crate::components::dom::details_box_open(
+            "stack g-4",
+            "",
+            item_rows.len() <= 4,
+            crate::components::dom::text_s(format!("Decisions ({})", item_rows.len())),
+            item_rows,
+        ));
     }
-    stack.push(sk::raw_json(report, "Inspect curate report JSON"));
+    stack.push(sk::raw_json(report, "View technical report (JSON)"));
 
     sk::el_role(
         "banner info",
@@ -2711,8 +2717,8 @@ pub fn render_radar_drawer(
 
             let curate_dry_btn = sk::btn_busy_dis(
                 "btn sm",
-                "Curate Dry",
-                "Running Dry...",
+                "Preview conflict fixes",
+                "Previewing…",
                 Box::new(move || drawer_busy.get().as_deref() == Some("curate:dry")),
                 Box::new(move || drawer_busy.get().is_some()),
                 Box::new(move || spawn_curate(app, true, drawer_busy, curate_preview)),
@@ -2720,7 +2726,7 @@ pub fn render_radar_drawer(
 
             let curate_apply_btn = sk::btn_busy_dis(
                 "btn sm primary",
-                "Curate Apply",
+                "Run automatic fixes",
                 "Applying...",
                 Box::new(move || drawer_busy.get().as_deref() == Some("curate:apply")),
                 Box::new(move || {
@@ -2731,24 +2737,24 @@ pub fn render_radar_drawer(
                 }),
                 Box::new(move || {
                     let Some(prev) = curate_preview.get_untracked() else {
-                        app.toast("warn", "Run Curate Dry before applying.");
+                        app.toast("warn", "Preview the proposed conflict fixes first.");
                         return;
                     };
                     if !b_field(&prev, &["dry_run"]) {
-                        app.toast("warn", "Run Curate Dry before applying.");
+                        app.toast("warn", "Preview the proposed conflict fixes first.");
                         return;
                     }
                     let count = arr_field(&prev, &["items", "decisions", "actions"]).len();
                     app.danger_confirm.set(Some(crate::state::DangerConfirmReq {
-                        title: "Apply Horizon curation?".to_string(),
-                        subtitle: "POST /api/v1/horizon/curate (dry_run: false)".to_string(),
-                        blast_summary: format!("Applies the previewed curation plan ({count} item(s) in report) to live Horizon state."),
-                        confirm_label: "Apply Curation".to_string(),
-                        ack_label: Some("I have reviewed the dry-run curation preview above.".to_string()),
+                        title: "Resolve open conflicts automatically?".to_string(),
+                        subtitle: "This starts a fresh check of open conflicts.".to_string(),
+                        blast_summary: format!("Conflicts in the preview · {count}. Monarr will check the current list again and save qualifying decisions. The results can differ from the preview."),
+                        confirm_label: "Run automatic fixes".to_string(),
+                        ack_label: Some("I understand the results can change when the check runs again.".to_string()),
                         endpoint: "/api/v1/horizon/curate".to_string(),
                         method: "POST".to_string(),
                         payload: json!({ "dry_run": false }),
-                        on_done_msg: "Curate applied".to_string(),
+                        on_done_msg: "Automatic conflict check finished".to_string(),
                     }));
                 }),
             );
@@ -2789,10 +2795,7 @@ pub fn render_radar_drawer(
                         return crate::components::dom::el2(
                             "stack",
                             preview_banner,
-                            empty_state(
-                                "No open conflicts",
-                                "Horizon reconciliation has no pending conflicts.",
-                            ),
+                            empty_state("No open conflicts", "No source conflicts to resolve."),
                         );
                     }
                     let mut stack = vec![preview_banner];
@@ -2917,7 +2920,7 @@ pub fn render_radar_drawer(
                     let body = if cards.is_empty() {
                         empty_state(
                             "Nothing matching filter",
-                            "Try another filter or sync Horizon sources to discover upcoming titles.",
+                            "Try another filter or choose Refresh discoveries to check for upcoming titles.",
                         )
                     } else {
                         el("stack", cards)
@@ -2933,7 +2936,7 @@ pub fn render_radar_drawer(
 
             sv::radar_drawer(
                 open,
-                vec![curate_dry_btn, curate_apply_btn, close_btn],
+                vec![view!{<div class="flex wrap" hidden=move ||tab.get()!="conflicts"||conflicts.with(Vec::is_empty)>{curate_dry_btn}{curate_apply_btn}</div>}.into_any(), close_btn],
                 vec![recent_tab_btn, conflicts_tab_btn],
                 body_content,
             )

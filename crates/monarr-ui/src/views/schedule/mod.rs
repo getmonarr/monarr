@@ -20,8 +20,8 @@ use crate::api::{
     api_get, api_post, arr_field, download_text_file, get_stored, set_stored, window,
 };
 use crate::components::dom::{
-    btn_dyn, checkbox_row, chip_bar_static, el, empty, empty_state, input_sig, segmented_cb,
-    span_t, IconKind,
+    btn_dyn, checkbox_row, chip_bar_static, el, empty, empty_state_actions, input_aria,
+    segmented_cb, span_t, IconKind,
 };
 use crate::json_lite::{json, Value};
 use crate::state::AppState;
@@ -310,7 +310,7 @@ fn render_legend_groups(
             legend_filter_item(
                 EventStatus::Radar,
                 "Radar",
-                "Radar — Horizon discovery, not in library",
+                "Radar · releases discovered outside your library",
                 status_filter,
                 include_unmonitored,
             ),
@@ -344,7 +344,12 @@ fn tally<'a>(
         .collect();
     if parts.is_empty() {
         // An empty month and one that has not arrived yet look the same.
-        return if loaded { " Nothing due." } else { "" }.into();
+        return if loaded {
+            " No scheduled releases."
+        } else {
+            ""
+        }
+        .into();
     }
     crate::api::fmt_wrap(" ", &parts.join(", "), ".")
 }
@@ -403,9 +408,9 @@ fn render_horizon_actions(
                     if sync_busy.get() {
                         "Syncing...".to_string()
                     } else if app.module_active("horizon") {
-                        "Sync Horizon".to_string()
+                        "Refresh discoveries".to_string()
                     } else {
-                        "Horizon Disabled".to_string()
+                        "Discovery off".to_string()
                     }
                 },
                 move || sync_cb(),
@@ -413,10 +418,14 @@ fn render_horizon_actions(
             btn_dyn(
                 || "btn sm",
                 move || !app.module_active("horizon"),
-                move || crate::api::fmt_wrap("Radar Ops (", &(conflict_count.get()), ")"),
+                move || match conflict_count.get() {
+                    0 => "Review discoveries".into(),
+                    1 => "Review discoveries · 1 conflict".into(),
+                    n => format!("Review discoveries · {n} conflicts"),
+                },
                 move || radar_drawer_open.set(true),
             ),
-            crate::components::dom::btn("btn sm", "Export .ics", move || exp_cb()),
+            crate::components::dom::btn("btn sm", "Export calendar (.ics)", move || exp_cb()),
         ],
     )
 }
@@ -820,7 +829,7 @@ pub fn schedule_view() -> AnyView {
             let _ = sync_busy.try_set(false);
             match res {
                 Ok(_) => {
-                    app.toast("ok", "Horizon sources synced");
+                    app.toast("ok", "Discovery sources refreshed");
                     app.trigger_refresh();
                 }
                 Err(e) => app.toast("danger", e.to_string()),
@@ -858,6 +867,21 @@ pub fn schedule_view() -> AnyView {
         }));
     });
 
+    let filters_active = move || {
+        kind_filter.get() != "all"
+            || status_filter.get() != "All"
+            || premiere_filter.get() != "all"
+            || lang_filter.get() != "all"
+            || !search.with(|s| s.trim().is_empty())
+    };
+    // Muted sources and discovery preferences are separate, persistent choices.
+    let clear_filters = move || {
+        kind_filter.set("all".into());
+        status_filter.set("All".into());
+        premiere_filter.set("all".into());
+        lang_filter.set("all".into());
+        search.set(String::new());
+    };
     let period_title = move || period().title();
     let summary = Memo::new(move |_| {
         let (start, end) = period().dates();
@@ -883,7 +907,12 @@ pub fn schedule_view() -> AnyView {
                     None => d >= start && d <= end,
                 })
             });
-            tally(shown, local_today(), loaded)
+            let mut shown = shown.peekable();
+            if loaded && filters_active() && shown.peek().is_none() {
+                " No releases match your filters.".into()
+            } else {
+                tally(shown, local_today(), loaded)
+            }
         })
     });
 
@@ -979,9 +1008,9 @@ pub fn schedule_view() -> AnyView {
             <details class="work-disclosure" hidden=move || view_mode.get() == "premieres">
                 <summary>{move || {
                     let mut parts=vec!["Filters and actions".to_owned()];
-                    if kind_filter.get()!="all" {parts.push(kind_filter.get());}
+                    if kind_filter.get()!="all" {parts.push(if kind_filter.get()=="tv" {"Series"}else{"Movies"}.into());}
                     if status_filter.get()!="All" {parts.push(status_filter.get());}
-                    if premiere_filter.get()!="all" {parts.push(premiere_filter.get());}
+                    if premiere_filter.get()!="all" {parts.push(if premiere_filter.get()=="series_premiere" {"Series premieres"}else{"Returning series"}.into());}
                     if include_unmonitored.get() {parts.push("Including unmonitored".into());}
                     if horizon_mode.get()!="off" {parts.push(crate::api::fmt_pre("Discovery · ",&horizon_mode.get()));}
                     if lang_filter.get()!="all" {parts.push(LanguageFilter::from_str(&lang_filter.get()).label());}
@@ -1000,7 +1029,7 @@ pub fn schedule_view() -> AnyView {
                     &["All", "Missing", "Upcoming", "Downloaded", "Radar"],
                     status_filter,
                 )}
-                {checkbox_row("check-row", "Unmonitored", include_unmonitored)}
+                {checkbox_row("check-row", "Include unmonitored titles", include_unmonitored)}
                 <div class="flex g-6">
                     <span class="field-hint fw-600">"Premieres"</span>
                     {segmented_cb(
@@ -1014,18 +1043,19 @@ pub fn schedule_view() -> AnyView {
                     )}
                 </div>
                 <div class="flex g-6">
-                    <span class="field-hint fw-600">"Horizon"</span>
+                    <span class="field-hint fw-600">"Discoveries outside your library"</span>
                     {segmented_cb(
                         vec![("off", "Off"), ("premieres", "Premieres"), ("all", "All")],
                         horizon_mode,
                         move |s| horizon_mode.set(s.to_string()),
                     )}
                 </div>
-                {input_sig(
+                {input_aria(
                     "search",
                     "input-sm cal-search",
-                    "Filter title, episode, network...",
-                    search,
+                    "Title, episode or network",
+                    "Filter calendar by title, episode or network",
+                    search, None,
                 )}
                 {render_horizon_actions(
                     app,
@@ -1047,7 +1077,7 @@ pub fn schedule_view() -> AnyView {
                                 "cal-weekstart-toggle"
                             }
                         }
-                        aria-label="Toggle week start day"
+                        aria-label=move || if week_start.get() == WeekStart::Monday { "Week starts on Monday. Switch to Sunday" } else { "Week starts on Sunday. Switch to Monday" }
                         title="Toggle week start day (Sun / Mon)"
                         on:click=move |_| {
                             let next = week_start.get_untracked().toggle();
@@ -1055,7 +1085,7 @@ pub fn schedule_view() -> AnyView {
                             set_stored("monarr_cal_week_start", next.as_str(), true);
                         }
                     >
-                        {move || if week_start.get() == WeekStart::Monday { "Week: Mon" } else { "Week: Sun" }}
+                        {move || if week_start.get() == WeekStart::Monday { "Week starts Monday" } else { "Week starts Sunday" }}
                     </button>
             <div class="cal-legend-bar" aria-label="Color Key and release status legend">
                 <div class="cal-legend-head">
@@ -1220,9 +1250,14 @@ pub fn schedule_view() -> AnyView {
             }
             CalViewMode::Premieres => {
                 if !app.module_active("horizon") {
-                    return empty_state(
-                        "Horizon Radar module is disabled",
-                        "Enable [modules] horizon in Settings → Setup & Modules to track upcoming premieres.",
+                    return empty_state_actions(
+                        "Premiere discovery is off",
+                        "Turn on Horizon to see upcoming premieres beyond your library.",
+                        vec![crate::components::dom::btn(
+                            "btn primary",
+                            "Open module settings",
+                            move || app.open_modules("horizon"),
+                        )],
                     );
                 }
                 if is_loading && !loaded {
@@ -1264,7 +1299,23 @@ pub fn schedule_view() -> AnyView {
 
     crate::components::dom::el4(
         "page-wrap calendar-page",
-        toolbar.into_any(),
+        crate::components::dom::el2(
+            "stack g-8",
+            toolbar.into_any(),
+            crate::components::dom::show_if(
+                move || view_mode.get() != "premieres" && filters_active(),
+                move || {
+                    crate::components::dom::el1(
+                        "flex",
+                        crate::components::dom::btn(
+                            "btn sm",
+                            "Clear calendar filters",
+                            clear_filters,
+                        ),
+                    )
+                },
+            ),
+        ),
         crate::components::dom::dyn_v(error_banner),
         crate::components::dom::dyn_v(main_body),
         radar_drawer,
@@ -1302,7 +1353,10 @@ mod tests {
             tally(events.iter(), today, true),
             " 1 to come, 1 here, 2 out but not here."
         );
-        assert_eq!(tally(events[..0].iter(), today, true), " Nothing due.");
+        assert_eq!(
+            tally(events[..0].iter(), today, true),
+            " No scheduled releases."
+        );
         assert_eq!(tally(events[..0].iter(), today, false), "");
     }
 }
