@@ -2435,3 +2435,8 @@
   .system-workspace .kpi-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); }
   .system-workspace .kpi-grid > * { min-width:0; overflow-wrap:anywhere; }
 }
+
+.help-fields { border:none; min-width:0; margin:0; padding:0; }
+.help-tools summary { cursor:pointer; font-weight:600; }
+.help-tools textarea { width:100%; resize:vertical; }
+.help-answer { line-height:1.6; white-space:pre-wrap; overflow-wrap:anywhere; }

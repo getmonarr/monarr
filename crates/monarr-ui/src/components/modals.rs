@@ -19,6 +19,7 @@ mod captions;
 mod catalog_entry;
 mod channels;
 mod episodes;
+mod help;
 mod interactive_search;
 mod removal;
 mod search_reasons;
@@ -71,7 +72,7 @@ pub fn global_modals() -> AnyView {
         detail_drawer(app),
         interactive_search::modal(app),
         find_add_modal(app),
-        help_assistant_modal(app),
+        help::dialog(app),
         pr_merge_modal(app),
         removal::dialog(app),
         transfer_removal::dialog(app),
@@ -4461,185 +4462,6 @@ fn find_add_modal(app: AppState) -> AnyView {
                 vec![mode_tabs, search_flow, manual_flow],
                 None,
             )
-        }),
-    )
-}
-
-fn help_assistant_modal(app: AppState) -> AnyView {
-    let status = dom::sig_null();
-    let note = dom::sig_str("");
-    let output = dom::sig_str("");
-    let busy = dom::sig_bool(false);
-
-    k::effect(Box::new(move || {
-        if app.help_ctx.get().is_some() {
-            output.set(String::new());
-            spawn_req_res(
-                "GET",
-                "/api/v1/assistant/status".to_string(),
-                None,
-                Box::new(move |res| {
-                    if let Ok(v) = res {
-                        let _ = status.try_set(v);
-                    }
-                }),
-            );
-        }
-    }));
-
-    let run_assistant = move |ep: &'static str, topic: String| {
-        busy.set(true);
-        let n = note.get_untracked();
-        spawn_req_res(
-            "POST",
-            ep.to_string(),
-            Some(json!({ "topic": topic, "note": n })),
-            Box::new(move |res| {
-                let _ = busy.try_set(false);
-                match res {
-                    Ok(v) => {
-                        let _ = output
-                            .try_set(crate::json_lite::to_string_pretty(&v).unwrap_or_default());
-                    }
-                    Err(e) => {
-                        let _ = output.try_set(crate::api::fmt_pre("Error: ", &(e)));
-                    }
-                }
-            }),
-        );
-    };
-
-    k::show_if(
-        Box::new(move || app.help_ctx.get().is_some()),
-        Box::new(move || {
-            k::dyn_v(Box::new(move || {
-                let Some(ctx) = app.help_ctx.get() else {
-                    return sk::empty();
-                };
-                let topic = ctx.topic.clone();
-                let summary = ctx.summary.clone();
-                let topic_d = topic.clone();
-                let topic_r = topic.clone();
-                let topic_tv = topic.clone();
-
-                let body = vec![
-                    k::div_text("subbox", summary),
-                    k::div_text(
-                        "field-hint",
-                        "States: compiled, enabled, healthy, operationally_qualified, restart_required. Deps gate dispatch; web stop & static route/token edits need restart."
-                            .to_string(),
-                    ),
-                    k::dyn_v(Box::new(move || {
-                        let st = status.get();
-                        let ready = b_field(&st, &["ready", "active_ready"]);
-                        let backend = s_field(&st, &["active_backend", "backend"]);
-                        let txt = if st.is_null() {
-                            "Checking assistant status...".to_string()
-                        } else {
-                            crate::api::sbuf!("Sidecar: ", backend, " · ready=", ready)
-                        };
-                        k::div_text("field-hint", txt)
-                    })),
-                    sk::input_sig("text", "", "Optional question or diagnostic note...", note),
-                    k::div(
-                        "flex wrap",
-                        vec![
-                            k::btn_dis(
-                                "btn primary",
-                                "Diagnose with AI",
-                                Box::new(move || busy.get()),
-                                "",
-                                Box::new(move || {
-                                    run_assistant("/api/v1/assistant/diagnose", topic_d.clone())
-                                }),
-                            ),
-                            k::btn_dis(
-                                "btn",
-                                "Propose Fix + TV Alert",
-                                Box::new(move || busy.get()),
-                                "",
-                                Box::new(move || {
-                                    run_assistant("/api/v1/assistant/repair", topic_r.clone())
-                                }),
-                            ),
-                            k::btn_dis(
-                                "btn",
-                                "Send TV Alert",
-                                Box::new(move || busy.get()),
-                                "",
-                                Box::new(move || {
-                                    if busy.get_untracked() {
-                                        return;
-                                    }
-                                    let msg = note.get_untracked().trim().to_string();
-                                    if msg.is_empty() {
-                                        app.toast(
-                                            "warn",
-                                            "Enter a note before sending a TV Alert.",
-                                        );
-                                        return;
-                                    }
-                                    busy.set(true);
-                                    spawn_req_res(
-                                        "POST",
-                                        "/api/v1/tv-alerts".to_string(),
-                                        Some(json!({ "title": topic_tv, "message": msg })),
-                                        Box::new(move |res| {
-                                            let _ = busy.try_set(false);
-                                            match res {
-                                                Ok(_) => {
-                                                    let _ = note.try_set(String::new());
-                                                    app.toast("ok", "TV Alert sent");
-                                                    app.trigger_refresh();
-                                                }
-                                                Err(e) => {
-                                                    app.toast(
-                                                        "danger",
-                                                        crate::api::fmt_pre(
-                                                            "TV Alert failed: ",
-                                                            &e,
-                                                        ),
-                                                    );
-                                                }
-                                            }
-                                        }),
-                                    );
-                                }),
-                            ),
-                        ],
-                    ),
-                    k::dyn_v(Box::new(move || {
-                        let out = output.get();
-                        if out.is_empty() {
-                            sk::empty()
-                        } else {
-                            sk::pre_code(out)
-                        }
-                    })),
-                ];
-
-                modal_shell(
-                    "backdrop",
-                    "modal-card narrow",
-                    "",
-                    Box::new(move || app.help_ctx.set(None)),
-                    vec![
-                        k::div(
-                            "",
-                            vec![
-                                h3_el("", crate::api::fmt_pre("Help & AI Assistant — ", &(topic))),
-                                k::div_text(
-                                    "card-sub",
-                                    "Contextual diagnostics & remediation".to_string(),
-                                ),
-                            ],
-                        ),
-                        k::btn("btn sm", "Close", Box::new(move || app.help_ctx.set(None))),
-                    ],
-                    body,
-                    None,
-                )
-            }))
         }),
     )
 }

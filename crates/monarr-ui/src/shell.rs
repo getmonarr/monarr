@@ -12,8 +12,8 @@ use crate::components::modals::global_modals;
 use crate::components::overlays::{danger_confirm_modal, toast_stack, tv_nag_banner};
 use crate::json_lite::{json, Value};
 use crate::state::{
-    incognito_title, parse_module_status, AppState, FetchSeq, HelpContext, LibraryTab, PipelineTab,
-    RequestsTab, Route, SettingsTab, WsConnState,
+    incognito_title, parse_module_status, AppState, FetchSeq, LibraryTab, PipelineTab, RequestsTab,
+    Route, SettingsTab, WsConnState,
 };
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
@@ -1677,14 +1677,10 @@ pub fn admin_shell(children: AnyView) -> AnyView {
                     <button
                         class="btn sm ghost"
                         type="button"
-                        title="Help & AI Assistant — diagnose warnings, inspect logs, or propose fixes"
+                        title="Help for this page, keyboard shortcuts and optional tools"
                         aria-label="Help"
                         on:click=move |_| {
-                            let topic = app.route.get_untracked().title().to_string();
-                            app.help_ctx.set(Some(HelpContext {
-                                topic,
-                                summary: "Ask Monarr's built-in assistant to diagnose warnings, inspect logs, or propose fixes.".to_string(),
-                            }));
+                            app.help_ctx.set(Some(app.route.get_untracked()));
                         }
                     >
                         {dom::icon(IconKind::Help, 14)}

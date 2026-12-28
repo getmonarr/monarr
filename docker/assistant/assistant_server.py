@@ -1366,9 +1366,9 @@ def handle_repair(req):
             "source": "monarr-assistant",
             "title": f"Monarr Repair Ready: {(req.get('label') or slug)[:48]}",
             "message": (
-                f"Tell Dad to review {pr_url}"
+                f"Review the proposed fix at {pr_url}"
                 if pr_url
-                else f"Tell Dad to check branch {branch} in Monarr!"
+                else f"Review the proposed fix on local branch {branch} in Monarr."
             ),
             "action_url": pr_url,
             "severity": "action_required",

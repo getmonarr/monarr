@@ -629,12 +629,6 @@ pub enum TransferFocus {
     Attention,
 }
 
-#[derive(Clone, Debug)]
-pub struct HelpContext {
-    pub topic: String,
-    pub summary: String,
-}
-
 pub fn normalize_ui_scale(raw: &str) -> &'static str {
     match raw.trim() {
         "90" => "90",
@@ -789,7 +783,7 @@ pub struct AppState {
     pub transfer_delta_tick: RwSignal<u64>,
     pub last_transfer_delta: RwSignal<Value>,
     pub escape_tick: RwSignal<u64>,
-    pub help_ctx: RwSignal<Option<HelpContext>>,
+    pub help_ctx: RwSignal<Option<Route>>,
     pub pr_merge_target: RwSignal<Option<Value>>,
     pub globe_hash_filter: RwSignal<Option<String>>,
     pub globe_backend_filter: RwSignal<Option<String>>,
