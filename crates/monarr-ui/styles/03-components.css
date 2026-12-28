@@ -1482,3 +1482,5 @@ body:has(.qbit-tabs) { overflow:hidden; }
   .cmd-palette .cmd-item .badge { max-width:none; }
   .cmd-palette .modal-head .btn { min-height:44px; }
 }
+
+dialog.workflow-modal [hidden] { display: none !important; }

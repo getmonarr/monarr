@@ -15,7 +15,7 @@ function token() {
 
 function safeErrorMessage(status) {
   if (status === 409) {
-    return 'The wanted list changed since this preview was created. Refresh preview before running a live search.';
+    return 'The wanted list changed. Refresh the preview to review the new list.';
   }
   if (status === 401 || status === 403) {
     return 'Administrator sign-in is required to run backlog search.';
@@ -117,21 +117,21 @@ function matchWantedLabel(listingItems, item, kind, index) {
 
 function outcomeMeta(outcome) {
   switch (outcome) {
-    case 'preview':
-      return {label: 'Ready', cls: 'badge info'};
     case 'grabbed':
-      return {label: 'Grabbed', cls: 'badge ok'};
+      return {label: 'Added to downloads', cls: 'badge ok'};
     case 'held':
-      return {label: 'Held', cls: 'badge warn'};
+      return {label: 'On hold', cls: 'badge warn'};
+    case 'deferred':
+      return {label: 'Deferred', cls: 'badge'};
     case 'no_match':
-      return {label: 'Unmatched', cls: 'badge danger'};
+      return {label: 'No match', cls: 'badge'};
     default:
-      return {label: 'Pending', cls: 'badge'};
+      return {label: 'Result unknown', cls: 'badge warn'};
   }
 }
 
 function summarizeOutcomes(items) {
-  const counts = {preview: 0, grabbed: 0, held: 0, no_match: 0, other: 0};
+  const counts = {grabbed: 0, held: 0, no_match: 0, deferred: 0, other: 0};
   for (const item of items) {
     if (item && Object.prototype.hasOwnProperty.call(counts, item.outcome)) {
       counts[item.outcome] += 1;
@@ -153,20 +153,17 @@ export async function openBacklog({backlog, kind} = {}) {
   let activeKind = normalizeKind(kind);
   const returnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
 
-  const dialog = el('dialog', 'modal-card fg-1');
+  const dialog = el('dialog', 'modal-card workflow-modal fg-1');
   const titleId = 'monarr-backlog-title';
   dialog.setAttribute('aria-labelledby', titleId);
 
   const head = el('div', 'modal-head');
-  const titleWrap = el('div', 'stack g-2');
-  const titleEl = el('h2', 'card-title', mode === 'cutoff' ? 'Cutoff backlog search' : 'Missing backlog search');
+  const titleEl = el('h2', 'card-title', mode === 'cutoff' ? 'Find upgrades' : 'Find missing titles');
   titleEl.id = titleId;
-  const subEl = el('p', 'card-sub', 'Preview matching items first, then confirm to run live automation.');
-  titleWrap.append(titleEl, subEl);
   const closeTopBtn = el('button', 'btn sm', 'Close');
   closeTopBtn.type = 'button';
   closeTopBtn.setAttribute('aria-label', 'Close backlog search dialog');
-  head.append(titleWrap, closeTopBtn);
+  head.append(titleEl, closeTopBtn);
 
   const body = el('div', 'modal-body');
 
@@ -188,17 +185,18 @@ export async function openBacklog({backlog, kind} = {}) {
   statusBanner.setAttribute('role', 'status');
   statusBanner.setAttribute('aria-live', 'polite');
 
-  const countsRow = el('div', 'flex wrap g-8');
   const listEl = el('div', 'ops-scroll-list');
 
   const confirmBox = el('div', 'banner warn');
   const confirmText = el('span', 'fs-sm');
-  const confirmBtn = el('button', 'btn warning');
+  confirmText.id = 'monarr-backlog-effect';
+  const confirmBtn = el('button', 'btn warning', 'Run search');
+  confirmBtn.setAttribute('aria-describedby', confirmText.id);
   confirmBtn.type = 'button';
   confirmBox.append(confirmText, confirmBtn);
   confirmBox.hidden = true;
 
-  body.append(controlsRow, statusBanner, countsRow, listEl, confirmBox);
+  body.append(controlsRow, statusBanner, listEl, confirmBox);
 
   const foot = el('div', 'modal-foot');
   const pageHint = el('span', 'field-hint');
@@ -219,6 +217,7 @@ export async function openBacklog({backlog, kind} = {}) {
   let seq = 0;
   let controller = null;
   let preview = null;
+  let expiryTimer;
   let lastResult = null;
   let currentAfter = null;
   const listings = {tv: null, movie: null};
@@ -233,6 +232,7 @@ export async function openBacklog({backlog, kind} = {}) {
   function closeDialog() {
     if (closed) return;
     closed = true;
+    clearTimeout(expiryTimer);
     if (currentClose === closeDialog) currentClose = null;
     abortPending();
     if (dialog.open) dialog.close();
@@ -262,7 +262,7 @@ export async function openBacklog({backlog, kind} = {}) {
       REV_RE.test(p.selectionRevision) &&
       Array.isArray(p.items) &&
       p.items.length > 0 &&
-      Date.now() - p.fetchedAt <= PREVIEW_TTL_MS
+      Date.now() - p.fetchedAt < PREVIEW_TTL_MS
     );
   }
 
@@ -273,33 +273,26 @@ export async function openBacklog({backlog, kind} = {}) {
     movieBtn.setAttribute('aria-pressed', String(activeKind === 'movie'));
   }
 
-  function renderCounts(items) {
-    countsRow.replaceChildren();
-    if (!items.length) return;
-    const c = summarizeOutcomes(items);
-    countsRow.append(el('span', 'badge', 'Batch: ' + items.length));
-    if (c.preview) countsRow.append(el('span', 'badge info', 'Ready: ' + c.preview));
-    if (c.grabbed) countsRow.append(el('span', 'badge ok', 'Grabbed: ' + c.grabbed));
-    if (c.held) countsRow.append(el('span', 'badge warn', 'Held: ' + c.held));
-    if (c.no_match) countsRow.append(el('span', 'badge danger', 'Unmatched: ' + c.no_match));
+  function expirePreview() {
+    if (closed || !preview || preview.consumed) return;
+    preview = null;
+    statusBanner.className = 'banner warn';
+    statusBanner.textContent = 'This preview expired. Refresh the preview before searching.';
+    syncControls();
   }
 
   function renderItems(items, renderKind) {
     listEl.replaceChildren();
-    if (!items.length) {
-      const empty = el('div', 'empty-state');
-      empty.append(el('span', 'fs-sm fg-2', 'No ' + (renderKind === 'tv' ? 'TV' : 'movie') + ' items in this ' + mode + ' page.'));
-      listEl.append(empty);
-      return;
-    }
+    listEl.hidden = !items.length;
     const listingItems = listings[renderKind];
     items.forEach((item, index) => {
       const row = el('div', 'ops-job-row');
       const top = el('div', 'row');
-      const label = el('span', 'fw-600 fs-sm sensitive-text trunc', matchWantedLabel(listingItems, item, renderKind, index));
-      const meta = outcomeMeta(item?.outcome);
-      const badge = el('span', meta.cls, meta.label);
-      top.append(label, badge);
+      top.append(el('span', 'fw-600 fs-sm sensitive-text brk-word', matchWantedLabel(listingItems, item, renderKind, index)));
+      if (!preview) {
+        const meta = outcomeMeta(item?.outcome);
+        top.append(el('span', meta.cls, meta.label));
+      }
       row.append(top);
       listEl.append(row);
     });
@@ -318,15 +311,14 @@ export async function openBacklog({backlog, kind} = {}) {
     if (canLive) {
       const n = preview.items.length;
       const dlWord = n === 1 ? 'download' : 'downloads';
-      confirmText.textContent = 'Confirmation required before live search:';
-      confirmBtn.textContent = 'Run live search (enabled automation can search and add up to ' + n + ' ' + dlWord + ')';
+      confirmText.textContent = 'If automation is enabled, this search can add up to ' + n + ' ' + dlWord + '.';
     }
 
     const activeState = preview || lastResult;
     const hasMore = Boolean(!busy && activeState && activeState.hasMore && activeState.nextAfter);
     nextPageBtn.disabled = !hasMore;
     firstPageBtn.disabled = busy || !currentAfter;
-    pageHint.textContent = currentAfter ? 'Showing next page' : 'First page';
+    pageHint.textContent = currentAfter ? 'More results' : '';
   }
 
   async function loadListing(targetKind, mySeq, signal) {
@@ -336,8 +328,6 @@ export async function openBacklog({backlog, kind} = {}) {
       if (closed || mySeq !== seq) return;
       if (Array.isArray(data?.items)) {
         listings[targetKind] = data.items;
-        const shown = preview || lastResult;
-        if (shown && shown.kind === targetKind) renderItems(shown.items, targetKind);
       }
     } catch (_) {
       // Friendly numbered entries remain if listing is unavailable.
@@ -347,6 +337,7 @@ export async function openBacklog({backlog, kind} = {}) {
   async function runPreview(afterCursor = null) {
     if (closed) return;
     abortPending();
+    clearTimeout(expiryTimer);
     const mySeq = ++seq;
     const ctrl = new AbortController();
     controller = ctrl;
@@ -356,11 +347,10 @@ export async function openBacklog({backlog, kind} = {}) {
 
     statusBanner.className = 'banner info';
     statusBanner.textContent = 'Loading ' + (activeKind === 'tv' ? 'TV' : 'movie') + ' preview…';
-    countsRow.replaceChildren();
     listEl.replaceChildren();
     syncControls();
 
-    loadListing(activeKind, mySeq, ctrl.signal);
+    const listing = loadListing(activeKind, mySeq, ctrl.signal);
 
     try {
       const body = {
@@ -375,13 +365,15 @@ export async function openBacklog({backlog, kind} = {}) {
         body: JSON.stringify(body),
         signal: ctrl.signal,
       });
+      // Keep the title lookup and the results together through confirmation.
+      await listing;
       if (closed || mySeq !== seq) return;
       controller = null;
 
       const items = Array.isArray(data?.items) ? data.items : null;
       const rev = typeof data?.selection_revision === 'string' ? data.selection_revision : '';
       if (
-        !items ||
+        !items || items.length > LIMIT || items.some(item => item?.outcome !== 'preview' || !item.catalog_item_id) ||
         data.kind !== activeKind ||
         data.cutoff !== (mode === 'cutoff') ||
         data.preview_only !== true ||
@@ -408,34 +400,37 @@ export async function openBacklog({backlog, kind} = {}) {
 
       if (items.length === 0) {
         statusBanner.className = 'banner info';
-        statusBanner.textContent = 'No matching items found on this page.';
+        statusBanner.textContent = afterCursor ? 'No more items. Return to the first page.' :
+          mode === 'cutoff' ? 'No upgrades needed for this list.' : 'No missing titles on this list.';
       } else {
         statusBanner.className = 'banner info';
-        statusBanner.textContent = 'Preview ready (' + items.length + (items.length === 1 ? ' item' : ' items') + '). Review before confirming live search.';
+        statusBanner.textContent = 'Preview ready (' + items.length + (items.length === 1 ? ' item' : ' items') + '). No downloads started.';
+        expiryTimer = setTimeout(expirePreview, PREVIEW_TTL_MS);
       }
-      renderCounts(items);
       renderItems(items, activeKind);
       syncControls();
     } catch (err) {
       if (closed || mySeq !== seq || err?.name === 'AbortError') return;
       controller = null;
       statusBanner.className = err?.status === 409 ? 'banner warn' : 'banner danger';
-      statusBanner.textContent = err?.message || 'Could not load preview.';
+      statusBanner.textContent = err?.status ? err.message : 'Couldn’t load the list. Refresh the preview to try again.';
       syncControls();
     }
   }
 
   async function runLive() {
-    if (!isValidPreview(preview) || controller !== null) return;
+    if (controller !== null) return;
+    if (!isValidPreview(preview)) return expirePreview();
 
     const snap = preview;
+    clearTimeout(expiryTimer);
     snap.consumed = true;
     const mySeq = ++seq;
     const ctrl = new AbortController();
     controller = ctrl;
 
     statusBanner.className = 'banner info';
-    statusBanner.textContent = 'Running live backlog search…';
+    statusBanner.textContent = 'Searching… Closing this window won’t stop the search.';
     syncControls();
 
     try {
@@ -454,9 +449,14 @@ export async function openBacklog({backlog, kind} = {}) {
       });
       if (closed || mySeq !== seq) return;
       controller = null;
-      listings[snap.kind] = null;
-
-      const items = Array.isArray(data?.items) ? data.items : [];
+      const items = data?.items;
+      if (!Array.isArray(items) || data.preview_only !== false || data.kind !== snap.kind ||
+          data.cutoff !== snap.cutoff || data.selection_revision !== snap.selectionRevision ||
+          items.length !== snap.items.length || items.some((item, index) =>
+            item?.catalog_item_id !== snap.items[index].catalog_item_id ||
+            item.node_id !== snap.items[index].node_id)) {
+        throw new Error('Incomplete search results');
+      }
       lastResult = {
         kind: snap.kind,
         items,
@@ -466,17 +466,25 @@ export async function openBacklog({backlog, kind} = {}) {
       preview = null;
 
       const c = summarizeOutcomes(items);
-      statusBanner.className = c.grabbed > 0 ? 'banner ok' : 'banner info';
-      statusBanner.textContent = 'Live search finished: ' + c.grabbed + ' grabbed, ' + c.held + ' held, ' + c.no_match + ' unmatched. Refresh preview before running another batch.';
-      renderCounts(items);
+      statusBanner.className = c.other ? 'banner warn' : c.grabbed > 0 ? 'banner ok' : 'banner info';
+      statusBanner.textContent = [
+        c.grabbed && c.grabbed + ' added to downloads',
+        c.held && c.held + ' on hold',
+        c.no_match && c.no_match + ' without a match',
+        c.deferred && c.deferred + ' deferred',
+        c.other && 'Some results are unknown. Check Transfers before trying again.',
+      ].filter(Boolean).join(' · ');
       renderItems(items, snap.kind);
+      listings[snap.kind] = null;
       syncControls();
     } catch (err) {
       if (closed || mySeq !== seq || err?.name === 'AbortError') return;
       controller = null;
       preview = null;
+      listings[snap.kind] = null;
       statusBanner.className = err?.status === 409 ? 'banner warn' : 'banner danger';
-      statusBanner.textContent = err?.message || 'Live backlog search failed.';
+      statusBanner.textContent = err?.status && err.status < 500 ? err.message :
+        'Couldn’t confirm the results. Check Transfers before trying again.';
       syncControls();
     }
   }
@@ -493,6 +501,7 @@ export async function openBacklog({backlog, kind} = {}) {
   };
   refreshBtn.onclick = () => {
     if (controller !== null) return;
+    listings[activeKind] = null;
     runPreview(currentAfter);
   };
   firstPageBtn.onclick = () => {

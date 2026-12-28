@@ -331,7 +331,7 @@ async function runBacklogVerification() {
 
       const dialog = page.locator('dialog[open].modal-card');
       await dialog.waitFor({ state: 'visible' });
-      await dialog.getByRole('heading', { name: 'Missing backlog search' }).waitFor({ state: 'visible' });
+      await dialog.getByRole('heading', { name: 'Find missing titles' }).waitFor({ state: 'visible' });
 
       setStage('verify_tv_preview');
       const kindGroup = dialog.getByRole('group', { name: 'Media kind' });
@@ -343,9 +343,7 @@ async function runBacklogVerification() {
       const tvStatusText = await waitForCompletedPreviewStatus(dialog, /Preview ready/);
       assert.match(tvStatusText, /Preview ready \(2 items\)/);
 
-      const countsText = await dialog.locator('.flex.wrap.g-8').textContent();
-      assert.ok((countsText || '').includes('Batch: 2'), 'missing Batch: 2 badge');
-      assert.ok((countsText || '').includes('Ready: 2'), 'missing Ready: 2 badge');
+      assert.match(tvStatusText, /No downloads started/);
 
       const tvRows = dialog.locator('.ops-scroll-list .ops-job-row');
       await tvRows.first().waitFor({ state: 'visible' });
@@ -357,12 +355,12 @@ async function runBacklogVerification() {
       assert.ok(tvListText.includes('S01E01'), 'expected S01E01 in TV preview');
       assert.equal(tvListText.includes('TV episode #'), false, 'unexpected fallback label for TV');
 
-      const confirmBtn = dialog.locator('.banner.warn button.btn.warning');
+      const confirmBtn = dialog.getByRole('button', { name: 'Run search', exact: true });
       await confirmBtn.waitFor({ state: 'visible' });
       assert.equal(await confirmBtn.isEnabled(), true, 'confirmation button must be enabled');
       assert.match(
-        (await confirmBtn.textContent()) || '',
-        /enabled automation can search and add up to 2 downloads/i
+        (await dialog.locator('#monarr-backlog-effect').textContent()) || '',
+        /If automation is enabled, this search can add up to 2 downloads/i
       );
       assert.equal(
         await dialog.getByRole('button', { name: 'Next page' }).isDisabled(),
@@ -394,8 +392,8 @@ async function runBacklogVerification() {
       assert.equal(movieListText.includes('Movie #'), false, 'unexpected fallback label for movie');
       await confirmBtn.waitFor({ state: 'visible' });
       assert.match(
-        (await confirmBtn.textContent()) || '',
-        /enabled automation can search and add up to 1 download\b/i
+        (await dialog.locator('#monarr-backlog-effect').textContent()) || '',
+        /If automation is enabled, this search can add up to 1 download\b/i
       );
 
       setStage('close_missing_dialog');
@@ -415,8 +413,8 @@ async function runBacklogVerification() {
       await cutoffPreviewBtn.click();
       assert.equal((await cutoffPreviewResp).status(), 200, 'POST /api/v1/wanted/cutoff/search failed');
       await dialog.waitFor({ state: 'visible' });
-      await dialog.getByRole('heading', { name: 'Cutoff backlog search' }).waitFor({ state: 'visible' });
-      await waitForCompletedPreviewStatus(dialog, /Preview ready \(\d+ items?\)/);
+      await dialog.getByRole('heading', { name: 'Find upgrades' }).waitFor({ state: 'visible' });
+      await waitForCompletedPreviewStatus(dialog, /Preview ready \(\d+ items?\)|No upgrades needed/);
       if ((await dialog.locator('.ops-scroll-list .ops-job-row').count()) === 0) {
         assert.equal(
           await confirmBtn.isVisible(),

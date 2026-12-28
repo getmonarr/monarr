@@ -126,11 +126,9 @@ function measureClientCapabilities(probeEl, audioIndex) {
 
 function deliveryLabel(negotiated) {
   const mode = negotiated?.mode;
-  if (mode === 'direct_play') return 'Direct Play';
-  if (mode === 'direct_stream') return 'Direct Stream';
-  if (mode === 'hls_fmp4') return 'HLS fMP4';
-  if (mode === 'hls_ts') return 'HLS TS';
-  if (mode === 'progressive_mp4_transcode') return 'Progressive MP4';
+  if (mode === 'direct_play') return 'Original file';
+  if (mode === 'direct_stream' || mode === 'hls_fmp4' || mode === 'hls_ts') return 'Server stream';
+  if (mode === 'progressive_mp4_transcode') return 'Converted stream';
   return 'Playback';
 }
 
@@ -247,7 +245,7 @@ export async function openPlayer({play, file, start}) {
   if (!state) throw new Error('Playback is unavailable. Reload the dashboard.');
   if (current) current();
   const prevFocus = document.activeElement;
-  const dialog = element('dialog', 'player-dialog');
+  const dialog = element('dialog', 'player-dialog workflow-modal');
   dialog.style.border = '0';
   dialog.style.padding = '0';
   dialog.style.background = 'transparent';
@@ -255,11 +253,12 @@ export async function openPlayer({play, file, start}) {
   dialog.style.width = 'min(920px, 95vw)';
   dialog.style.margin = 'auto';
   dialog.setAttribute('aria-label', 'Media player');
-  const card = element('div', 'modal-card wide');
+  const card = element('div', 'modal-card wide ofy-auto');
   const head = element('div', 'modal-head');
-  const titleWrap = element('div', 'flex g-8');
-  const title = element('strong', 'sensitive-text', 'Media player');
-  const modeBadge = element('span', 'badge', 'Probing');
+  const titleWrap = element('div', 'flex wrap g-8 mw-0');
+  const title = element('strong', 'sensitive-text brk-word', 'Media player');
+  const modeBadge = element('span', 'badge');
+  modeBadge.hidden = true;
   titleWrap.append(title, modeBadge);
   const close = element('button', 'btn sm', 'Close');
   close.type = 'button';
@@ -268,11 +267,14 @@ export async function openPlayer({play, file, start}) {
   const body = element('div', 'modal-body');
   const status = element('div', 'field-hint', 'Loading media…');
   status.setAttribute('role', 'status');
-  const picker = element('select', 'sensitive-text');
+  const retry = element('button', 'btn sm', 'Try again');
+  retry.type = 'button';
+  retry.hidden = true;
+  const picker = element('select', 'sensitive-text mw-0 maxw-full');
   picker.setAttribute('aria-label', 'Media file');
   picker.hidden = true;
   const slot = element('div');
-  body.append(picker, slot, status);
+  body.append(picker, slot, status, retry);
   card.append(head, body);
   dialog.append(card);
   document.body.append(dialog);
@@ -308,6 +310,20 @@ export async function openPlayer({play, file, start}) {
   function error(e) {
     if (dialog.open) status.textContent = e?.message || 'Could not play this file.';
   }
+  function loadError(e, tryAgain) {
+    if (!dialog.open) return;
+    modeBadge.hidden = true;
+    status.className = 'banner danger brk-word';
+    if (e?.status === 401 || e?.status === 403) {
+      status.textContent = 'Sign in with an account that can play this title.';
+      return;
+    }
+    status.textContent = e instanceof TypeError || e?.status >= 500
+      ? 'Couldn’t load this media. Check the connection and try again.'
+      : e?.message || 'Could not open this file.';
+    retry.hidden = !tryAgain;
+    retry.onclick = tryAgain || null;
+  }
   const stop = sid => api('/media/hls/sessions/' + encodeURIComponent(sid) + '/stop',
     {method: 'POST', keepalive: true}).catch(() => {});
 
@@ -323,6 +339,10 @@ export async function openPlayer({play, file, start}) {
       if (owned) remember(pendingStops, id, stop(owned));
     };
     slot.replaceChildren();
+    retry.hidden = true;
+    modeBadge.hidden = true;
+    status.className = 'field-hint';
+    status.dataset.failureKind = '';
     status.textContent = 'Loading media…';
     const probeEl = document.createElement('video');
     const measuredCaps = measureClientCapabilities(probeEl, audioIndex);
@@ -352,23 +372,28 @@ export async function openPlayer({play, file, start}) {
       if (!active()) return;
       const media = await info();
       if (!active()) return;
-      if (!media.web_player_enabled) throw new Error('Web playback is disabled in Media Server settings.');
-      if (!media.direct_play_url) throw new Error('This file has no playback URL.');
+      if (media?.web_player_enabled === false) {
+        return loadError(new Error('Web playback is disabled in Media Server settings.'));
+      }
+      if (!media?.direct_play_url || !media.web_player_enabled || typeof media.mime_type !== 'string') {
+        throw new Error('The server didn’t send the playback details for this file.');
+      }
       if (file) title.textContent = media.name || 'Media player';
+      modeBadge.hidden = false;
       const rev = typeof media.revision === 'string' ? media.revision : '';
       state.sync_policy(turn, '', '', 3, lastGrantMs, rev);
       const negotiation = media.negotiation && typeof media.negotiation === 'object' ? media.negotiation : null;
       const audioOnly = media.mime_type.startsWith('audio/');
       if (!audioOnly && negotiation?.supported === false) {
-        const [, , msg] = state.classify_api_failure(
+        state.classify_api_failure(
           turn,
           422,
           'unsupported_combination',
           negotiation.reason || 'incompatible',
-        ).split('|');
+        );
         modeBadge.textContent = 'Unsupported';
         status.dataset.failureKind = 'unsupported';
-        status.textContent = msg;
+        status.textContent = 'This browser can’t play this file. Try another browser or choose a different file.';
         return;
       }
       status.dataset.failureKind = '';
@@ -424,7 +449,7 @@ export async function openPlayer({play, file, start}) {
       const audioTracks = Array.isArray(media.audio_tracks) ? media.audio_tracks : [];
       let audioSelect = null;
       if (!audioOnly && audioTracks.length > 1) {
-        audioSelect = element('select', 'sensitive-text');
+        audioSelect = element('select', 'sensitive-text mw-0 maxw-full');
         audioSelect.setAttribute('aria-label', 'Audio track');
         for (const tr of audioTracks) {
           const lang = tr.language || 'und';
@@ -458,7 +483,7 @@ export async function openPlayer({play, file, start}) {
       video.onratechange = () => syncSpeed(video.playbackRate);
 
       const tracks = [];
-      const captions = element('select');
+      const captions = element('select', 'mw-0 maxw-full');
       captions.setAttribute('aria-label', 'Subtitles');
       captions.append(element('option', '', 'Subtitles off'));
       captions.disabled = true;
@@ -552,7 +577,10 @@ export async function openPlayer({play, file, start}) {
         };
       }
       const hint = 'K play or pause · J/L skip 10s · 0–9 seek · M mute';
-      slot.append(element('div', 'field-hint', hint + (!audioOnly && tracks.length ? ' · C subtitles' : '')));
+      const shortcuts = element('details', 'field-hint');
+      shortcuts.append(element('summary', '', 'Keyboard shortcuts'),
+        element('p', '', hint + (!audioOnly && tracks.length ? ' · C subtitles' : '')));
+      slot.append(shortcuts);
 
       const candidate = resumeSecs ?? media.progress?.position_secs;
       const completed = resumeSecs === null && !!media.progress?.completed;
@@ -748,10 +776,13 @@ export async function openPlayer({play, file, start}) {
       const playVideo = () => video.play().catch(() => {
         if (active() && !revoked) status.textContent = 'Press Play to start.';
       });
+      video.onplaying = () => {
+        if (active() && status.textContent === 'Press Play to start.') status.textContent = '';
+      };
       dialog.onkeydown = event => {
         if (event.defaultPrevented || event.isComposing || event.altKey || event.metaKey || event.ctrlKey ||
             event.shiftKey || event.target === video || event.target instanceof HTMLSelectElement ||
-            (event.key === ' ' && event.target.closest('button, a')) ||
+            (event.key === ' ' && event.target.closest('button, a, summary')) ||
             (event.key === 'c' && audioOnly)) return;
         const at = state.seek(turn, video.currentTime, video.duration, event.key);
         const action = at < 0 ? state.shortcut(turn, event.key, event.repeat) : null;
@@ -789,7 +820,7 @@ export async function openPlayer({play, file, start}) {
         video.onratechange = speed.onchange = null;
         for (const track of tracks) track.onerror = track.onload = null;
         save();
-        video.onpause = video.onended = video.ontimeupdate = video.onseeking =
+        video.onpause = video.onended = video.ontimeupdate = video.onseeking = video.onplaying =
           video.onerror = video.onloadedmetadata = null;
         video.pause();
         video.removeAttribute('src');
@@ -826,7 +857,7 @@ export async function openPlayer({play, file, start}) {
         pendingHlsFallback = null;
         retryingPlayback = true;
         status.dataset.failureKind = '';
-        status.textContent = 'Switching HLS player…';
+        status.textContent = 'Trying another playback method…';
         retry();
         return true;
       };
@@ -973,8 +1004,8 @@ export async function openPlayer({play, file, start}) {
                 // a single-slot FFmpeg admission controller does not self-deadlock with 503.
                 pendingHlsFallback = null;
                 retryingPlayback = video.currentTime === 0;
-                modeBadge.textContent = 'Progressive MP4';
-                status.textContent = 'Switching to progressive stream fallback…';
+                modeBadge.textContent = 'Converted stream';
+                status.textContent = 'Trying another playback method…';
                 const from = Math.max(startOffsetSecs, state.playback_time(video.currentTime));
                 await stopActiveHls();
                 if (!active() || revoked || !state.switch_source(turn, from, true)) return;
@@ -1023,7 +1054,7 @@ export async function openPlayer({play, file, start}) {
           if (!active() || revoked || !state.switch_source(turn, from, false)) return;
           syncCaptionsOffset();
           replacingCaptions = tracks.length > 0;
-          modeBadge.textContent = 'Direct Play';
+          modeBadge.textContent = 'Original file';
           status.dataset.failureKind = '';
           status.textContent = 'Loading media…';
           video.src = directRevUrl;
@@ -1049,6 +1080,7 @@ export async function openPlayer({play, file, start}) {
 
       if (canPlayHlsNative || canPlayHlsMse) {
         const transcode = element('button', 'btn sm', 'Play with HLS');
+        transcode.title = 'Stream from the server if the original file won’t play.';
         controls.prepend(transcode);
         const startHls = async () => {
           if (revoked || !active() || !state.start_hls(turn)) return;
@@ -1058,7 +1090,7 @@ export async function openPlayer({play, file, start}) {
             Number.isFinite(video.duration) ? video.duration : (media.progress?.duration_secs ?? NaN),
           );
           transcode.disabled = true;
-          status.textContent = 'Starting HLS…';
+          status.textContent = 'Starting stream…';
           try {
             const reqCaps = {
               containers: measuredCaps.containers,
@@ -1118,13 +1150,13 @@ export async function openPlayer({play, file, start}) {
             const masterRevUrl = appendQueryParams(stream.master_url, {rev});
             const playMse = () => {
               activeHlsIsMse = true;
-              modeBadge.textContent = 'HLS fMP4 (MSE)';
+              modeBadge.textContent = 'Server stream';
               startMseFmp4(masterRevUrl, offset);
             };
             const playNative = () => {
               activeHlsIsMse = false;
               mseCleanup();
-              modeBadge.textContent = stream.container === 'fmp4' ? 'HLS fMP4' : 'HLS TS';
+              modeBadge.textContent = 'Server stream';
               video.src = masterRevUrl;
             };
             const mseAvailable = stream.container === 'fmp4' && canPlayHlsMse;
@@ -1150,7 +1182,7 @@ export async function openPlayer({play, file, start}) {
       if (autoProgressive) {
         if (!state.switch_source(turn, initialPos, true)) return;
         syncCaptionsOffset();
-        status.textContent = 'Starting progressive transcode…';
+        status.textContent = 'Preparing this file for playback…';
         video.src = appendQueryParams(progressiveRevUrl, {
           start: initialPos > 0 ? initialPos : undefined,
         });
@@ -1158,17 +1190,21 @@ export async function openPlayer({play, file, start}) {
         video.src = directRevUrl;
       }
     } catch (e) {
-      if (active()) error(e);
+      if (active()) loadError(e, () => select(id, resumeSecs, audioIndex));
     }
   }
 
   try {
-    if (file) return await select(file, start === 'beginning' ? 0 : null);
+    const startAt = start === 'beginning' ? 0 : null;
+    if (file) return await select(file, startAt);
+    if (!play) return loadError(new Error('Choose a title from your library to play.'));
     const details = await api('/api/v1/library/' + encodeURIComponent(play) + '/provenance');
     if (!dialog.open) return;
     title.textContent = details.item?.title || 'Media player';
-    const files = (details.files || []).filter(f => f.media_file_id);
-    if (!files.length) throw new Error('No local files are linked yet. Run library discovery to index existing files.');
+    const files = (details.files || []).filter(f => f?.media_file_id && typeof f.path === 'string');
+    if (!files.length) {
+      return loadError(new Error('No files are linked to this title. If you already have a copy, use Import folders in Library.'));
+    }
     files.sort((a, b) => a.path.localeCompare(b.path, undefined, {numeric: true}));
     for (const f of files) {
       const option = element('option', '', f.path.split(/[\\/]/).pop());
@@ -1176,20 +1212,20 @@ export async function openPlayer({play, file, start}) {
       picker.append(option);
     }
     picker.hidden = files.length < 2;
-    picker.onchange = () => { if (picker.value) select(picker.value); };
+    picker.onchange = () => { if (picker.value) select(picker.value, startAt); };
     if (files.length === 1) {
-      await select(picker.value);
+      await select(picker.value, startAt);
     } else {
       const prompt = element('option', '', 'Choose an episode or file');
       prompt.value = '';
       prompt.disabled = true;
       picker.prepend(prompt);
       picker.value = '';
-      modeBadge.textContent = 'Choose file';
-      status.textContent = 'Choose a file to play from its saved position.';
+      status.textContent = startAt === 0 ? 'Choose a file to play from the beginning.' :
+        'Choose a file to play from its saved position.';
       picker.focus();
     }
   } catch (e) {
-    error(e);
+    loadError(e, () => openPlayer({play, file, start}));
   }
 }
