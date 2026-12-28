@@ -637,13 +637,9 @@ pub fn library_view(tab: Signal<LibraryTab>) -> AnyView {
             )
         },
     );
-    crate::components::dom::el3(
+    el2(
         "",
         nav,
-        show_if(
-            move || tab.get() == LibraryTab::Youtube && app.module_active("media-feeds"),
-            move || bucket_bar(app),
-        ),
         dyn_v(move || match tab.get() {
             t @ (LibraryTab::Tv | LibraryTab::Movies | LibraryTab::All) => {
                 let kind = match t {
@@ -1832,7 +1828,8 @@ fn active_youtube_workspace(app: AppState) -> AnyView {
     let grab_url = crate::components::dom::sig_str("");
     let grab_quality = crate::components::dom::sig_str("");
     let grab_busy = crate::components::dom::sig_bool(false);
-    let add_ch_in = crate::components::dom::sig_str("");
+    let channel_input = sig_str("");
+    let playlist_input = sig_str("");
     let add_ch_busy = crate::components::dom::sig_bool(false);
     let poll_busy = crate::components::dom::sig_bool(false);
     let queue_busy = crate::components::dom::sig_bool(false);
@@ -2016,328 +2013,297 @@ fn active_youtube_workspace(app: AppState) -> AnyView {
         });
     });
 
-    let toolbar = crate::components::dom::el2(
-        "toolbar",
-        el(
-            "toolbar-group",
-            vec![
-                input_aria(
-                    "text",
-                    "input-sm w-270",
-                    "Quick Grab URL (YouTube / feed)...",
-                    "Quick Grab URL",
-                    grab_url,
-                    None,
-                ),
-                view! {
-                    <select
-                        class="input-sm"
-                        aria-label="Quick Grab quality"
-                        prop:value=move || grab_quality.get()
-                        on:change=move |ev| grab_quality.set(event_target_value(&ev))
-                    >
-                        <option value="">"Default Quality"</option>
-                        <option value="2160p">"2160p (4K)"</option>
-                        <option value="1080p">"1080p"</option>
-                        <option value="best">"Best Available"</option>
-                        <option value="audio">"Audio Only (M4A/MP3)"</option>
-                    </select>
-                }
-                .into_any(),
-                btn_dyn(
-                    || "btn sm primary",
-                    move || grab_busy.get(),
-                    move || {
-                        if grab_busy.get() {
-                            "Grabbing...".to_string()
-                        } else {
-                            "Quick Grab".to_string()
-                        }
-                    },
-                    move || {
-                        if grab_busy.get_untracked() {
-                            return;
-                        }
-                        let u = grab_url.get_untracked().trim().to_string();
-                        let q = grab_quality.get_untracked();
-                        if u.is_empty() {
-                            app.toast("warn", "Enter a YouTube or media URL to grab.");
-                            return;
-                        }
-                        grab_busy.set(true);
-                        spawn_local(async move {
-                            let res =
-                                api_post("/api/v1/youtube/grab", json!({ "url": u, "quality": q }))
-                                    .await;
-                            let _ = grab_busy.try_set(false);
-                            match res {
-                                Ok(_) => {
-                                    let _ = grab_url.try_set(String::new());
-                                    app.toast("ok", "Queued Quick Grab");
-                                    app.trigger_refresh();
-                                }
-                                Err(e) => app.toast("danger", e.to_string()),
-                            }
-                        });
-                    },
-                ),
-                btn_dyn(
-                    || "btn sm",
-                    move || poll_busy.get(),
-                    move || {
-                        if poll_busy.get() {
-                            "Polling...".to_string()
-                        } else {
-                            "Poll Enabled".to_string()
-                        }
-                    },
-                    move || {
-                        if poll_busy.get_untracked() {
-                            return;
-                        }
-                        poll_busy.set(true);
-                        spawn_local(async move {
-                            let res = api_post("/api/v1/youtube/poll", json!({})).await;
-                            let _ = poll_busy.try_set(false);
-                            match res {
-                                Ok(v) => {
-                                    let polled = i_field(&v, &["channels_polled"]);
-                                    let queued = i_field(&v, &["videos_queued"]);
-                                    let errs = arr_field(&v, &["errors"]);
-                                    if polled == 0 && errs.is_empty() {
-                                        let msg = "No enabled channels to poll — add or enable a channel first".to_string();
-                                        app.toast("warn", msg.clone());
-                                        let _ = yt_banner.try_set(Some(("warn".to_string(), msg)));
-                                    } else if errs.is_empty() {
-                                        let msg = crate::api::sbuf!(
-                                            "Polled ",
-                                            polled,
-                                            " channel(s) · ",
-                                            queued,
-                                            " new video(s) queued"
-                                        );
-                                        app.toast("ok", msg.clone());
-                                        let _ = yt_banner.try_set(Some(("ok".to_string(), msg)));
-                                    } else {
-                                        let msg = crate::api::sbuf!(
-                                            "Polled ",
-                                            polled,
-                                            " channel(s) · ",
-                                            queued,
-                                            " queued · ",
-                                            errs.len(),
-                                            " error(s)"
-                                        );
-                                        app.toast("warn", msg.clone());
-                                        let _ = yt_banner.try_set(Some(("warn".to_string(), msg)));
-                                    }
-                                    app.trigger_refresh();
-                                }
-                                Err(e) => {
-                                    let msg = e.to_string();
-                                    app.toast("danger", msg.clone());
-                                    let _ = yt_banner.try_set(Some(("danger".to_string(), msg)));
-                                }
-                            }
-                        });
-                    },
-                ),
-                btn_dyn(
-                    || "btn sm",
-                    move || queue_busy.get(),
-                    move || {
-                        if queue_busy.get() {
-                            "Running Queue...".to_string()
-                        } else {
-                            "Run Queue".to_string()
-                        }
-                    },
-                    move || {
-                        if queue_busy.get_untracked() {
-                            return;
-                        }
-                        queue_busy.set(true);
-                        spawn_local(async move {
-                            let res = api_post("/api/v1/youtube/queue/run", json!({})).await;
-                            let _ = queue_busy.try_set(false);
-                            match res {
-                                Ok(v) => {
-                                    let processed = i_field(&v, &["processed"]);
-                                    let succeeded = i_field(&v, &["succeeded"]);
-                                    let skipped = i_field(&v, &["skipped"]);
-                                    let failed = i_field(&v, &["failed"]);
-                                    let (tone, msg) = if processed == 0 {
-                                        (
-                                                "info",
-                                                "Download queue is empty — no queued videos to process.".to_string(),
-                                            )
-                                    } else if failed > 0 {
-                                        (
-                                            "warn",
-                                            crate::api::sbuf!(
-                                                "Queue run: ",
-                                                processed,
-                                                " processed (",
-                                                succeeded,
-                                                " downloaded, ",
-                                                skipped,
-                                                " skipped, ",
-                                                failed,
-                                                " failed)"
-                                            ),
-                                        )
-                                    } else {
-                                        (
-                                            "ok",
-                                            crate::api::sbuf!(
-                                                "Queue run complete: ",
-                                                succeeded,
-                                                " downloaded, ",
-                                                skipped,
-                                                " skipped"
-                                            ),
-                                        )
-                                    };
-                                    app.toast(tone, msg.clone());
-                                    let _ = yt_banner.try_set(Some((tone.to_string(), msg)));
-                                    app.trigger_refresh();
-                                }
-                                Err(e) => {
-                                    let msg = e.to_string();
-                                    app.toast("danger", msg.clone());
-                                    let _ = yt_banner.try_set(Some(("danger".to_string(), msg)));
-                                }
-                            }
-                        });
-                    },
-                ),
-                btn_dyn(
-                    move || {
-                        if show_connect.get() {
-                            "btn sm primary"
-                        } else {
-                            "btn sm"
-                        }
-                    },
-                    || false,
-                    move || {
-                        if show_connect.get() {
-                            "Hide Options".to_string()
-                        } else {
-                            "More Options".to_string()
-                        }
-                    },
-                    move || show_connect.update(|v| *v = !*v),
-                ),
-                btn("btn sm", "Import ytdl-sub YAML", move || {
-                    ytdl_err.set(None);
-                    ytdl_preview.set(Value::Null);
-                    ytdl_yaml_open.set(true);
-                }),
-            ],
-        ),
-        crate::components::dom::el1(
-            "toolbar-group",
-            dyn_v(move || {
-                let st = yt_status.get();
-                let eng = st.get("engine").cloned().unwrap_or(Value::Null);
-                let dl_ready = b_field(
-                    &eng.get("downloader").cloned().unwrap_or(Value::Null),
-                    &["ready"],
-                ) || b_field(&st, &["ready"]);
-                let mx_ready = b_field(
-                    &eng.get("muxer").cloned().unwrap_or(Value::Null),
-                    &["ready"],
-                ) || b_field(&st, &["ready"]);
-                let has_err =
-                    !s_field(&st, &["error"]).is_empty() || !s_field(&eng, &["error"]).is_empty();
-                let fallback_tone = if has_err { "warn" } else { "info" };
+    let channel_auto = sig_bool(false);
+    let playlist_auto = sig_bool(false);
+    let grab_video = show_if(
+        move || subtab.get() == "videos",
+        move || {
+            el(
+                "card stack g-8",
                 vec![
-                    crate::components::dom::badge_s(
-                        if dl_ready { "ok" } else { fallback_tone },
-                        "Stream Engine: Built-in",
+                    strong_s("Download one video"),
+                    el(
+                        "feed-fields",
+                        vec![
+                            labelled_control(
+                                "Video URL",
+                                input_aria(
+                                    "url",
+                                    "sensitive-text",
+                                    "Paste a video link",
+                                    "Video URL",
+                                    grab_url,
+                                    None,
+                                ),
+                            ),
+                            field_select(
+                                "Quality",
+                                grab_quality,
+                                &[
+                                    ("", "Default quality"),
+                                    ("2160p", "2160p (4K)"),
+                                    ("1080p", "1080p"),
+                                    ("best", "Best available"),
+                                    ("audio", "Audio only"),
+                                ],
+                            ),
+                            btn_dyn(
+                                || "btn sm primary",
+                                move || grab_busy.get() || grab_url.with(|s| s.trim().is_empty()),
+                                move || {
+                                    if grab_busy.get() {
+                                        "Adding…".to_string()
+                                    } else {
+                                        "Queue video".to_string()
+                                    }
+                                },
+                                move || {
+                                    if grab_busy.get_untracked() {
+                                        return;
+                                    }
+                                    let u = grab_url.get_untracked().trim().to_string();
+                                    let q = grab_quality.get_untracked();
+                                    if u.is_empty() {
+                                        app.toast("warn", "Enter a video URL.");
+                                        return;
+                                    }
+                                    grab_busy.set(true);
+                                    spawn_local(async move {
+                                        let res = api_post(
+                                            "/api/v1/youtube/grab",
+                                            json!({ "url": u, "quality": q }),
+                                        )
+                                        .await;
+                                        let _ = grab_busy.try_set(false);
+                                        match res {
+                                            Ok(_) => {
+                                                let _ = grab_url.try_set(String::new());
+                                                app.toast(
+                                                    "ok",
+                                                    "Video added to the download queue",
+                                                );
+                                                app.trigger_refresh();
+                                            }
+                                            Err(e) => app.toast("danger", e.to_string()),
+                                        }
+                                    });
+                                },
+                            ),
+                        ],
                     ),
-                    crate::components::dom::badge_s(
-                        if mx_ready { "ok" } else { fallback_tone },
-                        "MP4 Remuxer: Built-in",
-                    ),
-                ]
-                .into_any()
-            }),
-        ),
+                ],
+            )
+        },
     );
-
-    let kpis = dyn_v(move || {
-        let st = yt_status.get();
-        let summary = st
-            .get("engine")
-            .and_then(|e| e.get("summary"))
-            .and_then(|x| x.as_str())
-            .unwrap_or("Built-in stream downloader & MP4/M4A remuxer ready.")
-            .to_string();
-        let ch_list = channels.get();
-        let ch_list_total = ch_list.len() as i64;
-        let ch_list_enabled = ch_list
-            .iter()
-            .filter(|ch| b_field(ch, &["download_enabled", "enabled", "auto_download"]))
-            .count() as i64;
-        let stats_obj = st.get("stats");
-        let ch_total = stats_obj
-            .and_then(|s| s.get("channels_total").and_then(Value::as_i64))
-            .unwrap_or(ch_list_total)
-            .max(ch_list_total);
-        let ch_enabled = stats_obj
-            .and_then(|s| s.get("channels_enabled").and_then(Value::as_i64))
-            .unwrap_or(ch_list_enabled);
-        let vid_total = stats_obj
-            .map(|s| i_field(s, &["videos_total"]))
-            .unwrap_or(0)
-            .max(videos.get().len() as i64);
-        let queued = stats_obj
-            .map(|s| i_field(s, &["videos_queued"]) + i_field(s, &["videos_downloading"]))
-            .unwrap_or(0)
-            .max(
-                videos
-                    .get()
-                    .iter()
-                    .filter(|v| s_field(v, &["status"]) == "queued")
-                    .count() as i64,
-            );
-        let failed = stats_obj
-            .map(|s| i_field(s, &["videos_failed"]))
-            .unwrap_or(0)
-            .max(
-                videos
-                    .get()
-                    .iter()
-                    .filter(|v| s_field(v, &["status"]) == "failed")
-                    .count() as i64,
-            );
-        crate::components::dom::el4(
-            "kpi-grid",
-            kpi_card("Download & Remux Engine", "Built-in".to_string(), summary),
-            kpi_card(
-                "Subscribed Channels",
-                crate::api::sbuf!(ch_enabled, " active / ", ch_total, " total"),
-                if ch_enabled == 0 && ch_total > 0 {
-                    "Enable channels below to auto-poll".to_string()
-                } else {
-                    "Auto-mirror enabled channels".to_string()
+    let poll_channels = show_if(
+        move || {
+            matches!(subtab.get().as_str(), "channels" | "playlists")
+                && (channels.with(|list| {
+                    list.iter()
+                        .any(|c| b_field(c, &["download_enabled", "enabled", "auto_download"]))
+                }) || playlists.with(|list| {
+                    list.iter()
+                        .any(|c| b_field(c, &["download_enabled", "enabled", "auto_download"]))
+                }))
+        },
+        move || {
+            btn_dyn(
+                || "btn sm",
+                move || poll_busy.get(),
+                move || {
+                    if poll_busy.get() {
+                        "Checking…".to_string()
+                    } else {
+                        "Check for new uploads".to_string()
+                    }
                 },
-            ),
-            kpi_card(
-                "Queued & Active Downloads",
-                queued.to_string(),
-                crate::api::fmt_suf(&(vid_total), " total tracked videos"),
-            ),
-            kpi_card(
-                "Failed Downloads",
-                failed.to_string(),
-                "Retry or inspect cookies".to_string(),
-            ),
+                move || {
+                    if poll_busy.get_untracked() {
+                        return;
+                    }
+                    poll_busy.set(true);
+                    spawn_local(async move {
+                        let res = api_post("/api/v1/youtube/poll", json!({})).await;
+                        let _ = poll_busy.try_set(false);
+                        match res {
+                            Ok(v) => {
+                                let polled = i_field(&v, &["channels_polled"]);
+                                let queued = i_field(&v, &["videos_queued"]);
+                                let errs = arr_field(&v, &["errors"]);
+                                if polled == 0 && errs.is_empty() {
+                                    let msg = "Turn on downloads for a channel first.".to_string();
+                                    let _ = yt_banner.try_set(Some(("warn".to_string(), msg)));
+                                } else if errs.is_empty() {
+                                    let msg = crate::api::sbuf!(
+                                        "Channels checked · ",
+                                        polled,
+                                        " · Videos queued · ",
+                                        queued,
+                                        ""
+                                    );
+                                    let _ = yt_banner.try_set(Some(("ok".to_string(), msg)));
+                                } else {
+                                    let msg = crate::api::sbuf!(
+                                        "Channels checked · ",
+                                        polled,
+                                        " · Videos queued · ",
+                                        queued,
+                                        " · Errors · ",
+                                        errs.len(),
+                                        ""
+                                    );
+                                    let _ = yt_banner.try_set(Some(("warn".to_string(), msg)));
+                                }
+                                app.trigger_refresh();
+                            }
+                            Err(e) => {
+                                let msg = e.to_string();
+                                let _ = yt_banner.try_set(Some(("danger".to_string(), msg)));
+                            }
+                        }
+                    });
+                },
+            )
+        },
+    );
+    let process_queue = show_if(
+        move || {
+            subtab.get() == "videos"
+                && (videos.with(|list| list.iter().any(|v| s_field(v, &["status"]) == "queued"))
+                    || yt_status.with(|v| i_field(&v["stats"], &["videos_queued"]) > 0))
+        },
+        move || {
+            btn_dyn(
+                || "btn sm",
+                move || queue_busy.get(),
+                move || {
+                    if queue_busy.get() {
+                        "Starting…".to_string()
+                    } else {
+                        "Start queued downloads".to_string()
+                    }
+                },
+                move || {
+                    if queue_busy.get_untracked() {
+                        return;
+                    }
+                    queue_busy.set(true);
+                    spawn_local(async move {
+                        let res = api_post("/api/v1/youtube/queue/run", json!({})).await;
+                        let _ = queue_busy.try_set(false);
+                        match res {
+                            Ok(v) => {
+                                let processed = i_field(&v, &["processed"]);
+                                let succeeded = i_field(&v, &["succeeded"]);
+                                let skipped = i_field(&v, &["skipped"]);
+                                let failed = i_field(&v, &["failed"]);
+                                let (tone, msg) = if processed == 0 {
+                                    ("info", "The queue is empty.".to_string())
+                                } else if failed > 0 {
+                                    (
+                                        "warn",
+                                        crate::api::sbuf!(
+                                            "Queue run: ",
+                                            processed,
+                                            " processed (",
+                                            succeeded,
+                                            " downloaded, ",
+                                            skipped,
+                                            " skipped, ",
+                                            failed,
+                                            " failed)"
+                                        ),
+                                    )
+                                } else {
+                                    (
+                                        "ok",
+                                        crate::api::sbuf!(
+                                            "Queue run complete: ",
+                                            succeeded,
+                                            " downloaded, ",
+                                            skipped,
+                                            " skipped"
+                                        ),
+                                    )
+                                };
+                                let _ = yt_banner.try_set(Some((tone.to_string(), msg)));
+                                app.trigger_refresh();
+                            }
+                            Err(e) => {
+                                let msg = e.to_string();
+                                let _ = yt_banner.try_set(Some(("danger".to_string(), msg)));
+                            }
+                        }
+                    });
+                },
+            )
+        },
+    );
+    let import_rules = show_if(
+        move || matches!(subtab.get().as_str(), "presets" | "channels" | "playlists"),
+        move || {
+            details_box(
+                "work-disclosure",
+                "",
+                text("Import ytdl-sub rules"),
+                vec![
+                    div_s(
+                        "field-hint",
+                        "Preview a subscription file before adding its rules.",
+                    ),
+                    btn("btn sm", "Import ytdl-sub YAML", move || {
+                        ytdl_err.set(None);
+                        ytdl_preview.set(Value::Null);
+                        ytdl_yaml_open.set(true);
+                    }),
+                ],
+            )
+        },
+    );
+    let status_summary = dyn_v(move || {
+        let st = yt_status.get();
+        let error = s_field(&st, &["error"]);
+        let engine_error = s_field(&st["engine"], &["error"]);
+        if !error.is_empty() || !engine_error.is_empty() {
+            return div_t(
+                "banner warn sensitive-text",
+                format!(
+                    "Video downloads need attention. {}",
+                    if error.is_empty() {
+                        engine_error
+                    } else {
+                        error
+                    }
+                ),
+            );
+        }
+        let queued = i_field(&st["stats"], &["videos_queued"])
+            + i_field(&st["stats"], &["videos_downloading"]);
+        let failed = i_field(&st["stats"], &["videos_failed"]).max(videos.with(|list| {
+            list.iter()
+                .filter(|v| s_field(v, &["status"]) == "failed")
+                .count()
+        }) as i64);
+        if (queued == 0 && failed == 0) || subtab.get() == "rss" {
+            return empty();
+        }
+        let note = match (queued, failed) {
+            (0, n) => format!("Failed downloads · {n}"),
+            (n, 0) => format!("Queued or downloading · {n}"),
+            (n, f) => format!("Queued or downloading · {n} · Failed · {f}"),
+        };
+        el2(
+            "flex wrap ai-c g-8",
+            div_t("field-hint", note),
+            if subtab.get() != "videos" {
+                btn("btn sm", "View downloads", move || {
+                    subtab.set("videos".into())
+                })
+            } else {
+                empty()
+            },
         )
     });
-
     let action_banner = dyn_v(move || {
         let Some((tone, msg)) = yt_banner.get() else {
             return empty();
@@ -2816,7 +2782,7 @@ fn active_youtube_workspace(app: AppState) -> AnyView {
                                         move || {
                                             sync_youtube_oauth_subs(app, oauth_sync_busy, yt_banner)
                                         },
-                                    ), btn("btn sm", "More options", move || {
+                                    ), btn("btn sm", "Import or sign-in options", move || {
                                         show_connect.update(|v| *v = !*v);
                                     }), btn("btn sm danger", "Disconnect", move || {
                                         let sub = if handle_del.is_empty() {
@@ -2847,7 +2813,7 @@ fn active_youtube_workspace(app: AppState) -> AnyView {
 
         let busy_now = move || device_start_busy.get() || web_oauth_busy.get();
 
-        crate::components::dom::el2("card yt-hero", crate::components::dom::el2("yt-hero-copy", crate::components::dom::div_s("card-title", "Connect YouTube Account"), crate::components::dom::div_s("field-hint", "1-click Google sign-in — opens Google's approval screen with your code pre-filled and auto-syncs your subscriptions.")), crate::components::dom::el2("flex wrap ai-c g-8", btn_icon_dis(
+        crate::components::dom::el2("card yt-hero", crate::components::dom::el2("yt-hero-copy", crate::components::dom::div_s("card-title", "Sync subscriptions from YouTube"), crate::components::dom::div_s("field-hint", "Optional. Approve access through Google to sync your subscriptions. Public channels work without signing in.")), crate::components::dom::el2("flex wrap ai-c g-8", btn_icon_dis(
                             "btn primary yt-hero-cta",
                             IconKind::Youtube,
                             16,
@@ -2855,12 +2821,12 @@ fn active_youtube_workspace(app: AppState) -> AnyView {
                                 if device_start_busy.get() || web_oauth_busy.get() {
                                     "Opening Google Sign-In...".to_string()
                                 } else {
-                                    "Sign in with Google / YouTube".to_string()
+                                    "Sign in with Google".to_string()
                                 }
                             }),
                             Box::new(busy_now),
                             Box::new(trigger_one_click_signin),
-                        ), btn("btn sm ghost", "More options", move || {
+                        ), btn("btn sm ghost", "Import or sign-in options", move || {
                             show_connect.update(|v| *v = !*v);
                         })))
     });
@@ -3370,117 +3336,202 @@ fn active_youtube_workspace(app: AppState) -> AnyView {
                 );
 
                 crate::components::dom::el4("card stack", card_head(
-                            "More Options / Advanced",
-                            "Alternative import via Google Takeout, optional Cookies.txt for members-only videos, or custom OAuth credentials.",
+                            "Import and sign-in options",
+                            "Import a Google Takeout file, manage cookies for members-only videos or use your own sign-in credentials.",
                             vec![btn("btn sm", "Hide", move || show_connect.set(false))],
                         ), takeout_box, cookies_box, custom_oauth_details)
             })
         },
     );
 
-    let subtab_bar = crate::components::dom::el2(
-        "row",
+    let subtab_bar = el1(
+        "feed-tabs",
         segmented(
             vec![
                 ("channels", "Channels"),
                 ("playlists", "Playlists"),
-                ("videos", "Download Queue"),
-                ("presets", "Presets"),
+                ("videos", "Video downloads"),
                 ("rss", "Podcasts / RSS"),
+                ("presets", "Presets"),
             ],
             subtab,
         ),
-        crate::components::dom::el3(
-            "flex wrap g-6",
+    );
+    let find_feed = show_if(
+        move || matches!(subtab.get().as_str(), "channels" | "rss"),
+        move || {
+            let rss = subtab.get() == "rss";
             btn_icon(
-                "btn sm primary",
+                "btn primary",
                 IconKind::Plus,
                 14,
-                "Find & Add",
-                move || {
-                    app.open_find_add("");
-                },
-            ),
-            input_aria(
-                "text",
-                "input-sm sensitive-text",
-                "Channel @handle or URL",
-                "YouTube channel handle or URL",
-                add_ch_in,
-                None,
-            ),
-            btn_dyn(
-                || "btn sm",
-                move || add_ch_busy.get(),
-                move || {
-                    if add_ch_busy.get() {
-                        "Adding...".to_string()
-                    } else {
-                        "Add channel feed".to_string()
-                    }
+                if rss {
+                    "Find a podcast"
+                } else {
+                    "Find a channel"
                 },
                 move || {
-                    if add_ch_busy.get_untracked() {
-                        return;
-                    }
-                    let c = add_ch_in.get_untracked().trim().to_string();
-                    if c.is_empty() {
-                        app.toast("warn", "Enter a channel @handle, URL, or UC... ID.");
-                        return;
-                    }
-                    add_ch_busy.set(true);
-                    let cur_b = app.active_bucket.get_untracked();
-                    let mut payload = json!({ "input": c, "download_enabled": true });
-                    if !cur_b.trim().is_empty() {
-                        payload["bucket_id"] = json!(cur_b);
-                    }
-                    spawn_local(async move {
-                        let res = api_post("/api/v1/youtube/channels", payload).await;
-                        let _ = add_ch_busy.try_set(false);
-                        match res {
-                            Ok(v) => {
-                                let _ = add_ch_in.try_set(String::new());
-                                let ch_title = v
-                                    .pointer("/channel/title")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("Channel");
-                                let queued = v
-                                    .pointer("/poll/queued")
-                                    .and_then(Value::as_i64)
-                                    .unwrap_or(0);
-                                let msg = if queued > 0 {
-                                    crate::api::sbuf!(
-                                        "Added ",
-                                        ch_title,
-                                        " · ",
-                                        queued,
-                                        " video(s) queued"
-                                    )
-                                } else {
-                                    crate::api::fmt_wrap(
-                                        "Added ",
-                                        &(ch_title),
-                                        " (feed downloads enabled)",
-                                    )
-                                };
-                                app.toast("ok", msg);
-                                app.trigger_refresh();
-                            }
-                            Err(e) => app.toast("danger", e.to_string()),
-                        }
-                    });
+                    app.find_add_open.set(Some(crate::state::FindAddTarget {
+                        source: if rss { "podcast" } else { "youtube" },
+                        query: String::new(),
+                    }));
                 },
-            ),
-        ),
+            )
+        },
     );
-
+    let manual_feed = dyn_v(move || {
+        let playlist = match subtab.get().as_str() {
+            "playlists" => true,
+            "channels" => false,
+            _ => return empty(),
+        };
+        let (add_ch_in, auto_feed) = if playlist {
+            (playlist_input, playlist_auto)
+        } else {
+            (channel_input, channel_auto)
+        };
+        let label = if playlist {
+            "YouTube playlist URL"
+        } else {
+            "Channel handle, ID or URL"
+        };
+        let controls = fieldset_dis(
+            "feed-manual stack g-8",
+            Box::new(move || add_ch_busy.get()),
+            vec![
+                labelled_control(
+                    label,
+                    input_aria(
+                        "text",
+                        "sensitive-text",
+                        if playlist {
+                            "Paste a playlist link"
+                        } else {
+                            "@channel"
+                        },
+                        label,
+                        add_ch_in,
+                        None,
+                    ),
+                ),
+                checkbox_row("check-row", "Download new uploads automatically", auto_feed),
+                el1(
+                    "flex",
+                    btn_dyn(
+                        || "btn sm primary",
+                        move || add_ch_busy.get() || add_ch_in.with(|s| s.trim().is_empty()),
+                        move || {
+                            if add_ch_busy.get() {
+                                "Adding...".to_string()
+                            } else {
+                                if subtab.get() == "playlists" {
+                                    "Add playlist"
+                                } else {
+                                    "Add channel"
+                                }
+                                .into()
+                            }
+                        },
+                        move || {
+                            if add_ch_busy.get_untracked() {
+                                return;
+                            }
+                            let c = add_ch_in.get_untracked().trim().to_string();
+                            if c.is_empty() {
+                                app.toast(
+                                    "warn",
+                                    "Enter a YouTube handle, channel ID or playlist URL.",
+                                );
+                                return;
+                            }
+                            add_ch_busy.set(true);
+                            let cur_b = app.active_bucket.get_untracked();
+                            let auto = auto_feed.get_untracked();
+                            let mut payload = json!({ "input": c, "download_enabled": auto });
+                            if !cur_b.trim().is_empty() {
+                                payload["bucket_id"] = json!(cur_b);
+                            }
+                            spawn_local(async move {
+                                let res = api_post("/api/v1/youtube/channels", payload).await;
+                                let _ = add_ch_busy.try_set(false);
+                                match res {
+                                    Ok(v) => {
+                                        let _ = add_ch_in.try_set(String::new());
+                                        let _ = auto_feed.try_set(false);
+                                        let ch_title = v
+                                            .pointer("/channel/title")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("Channel");
+                                        let queued = v
+                                            .pointer("/poll/queued")
+                                            .and_then(Value::as_i64)
+                                            .unwrap_or(0);
+                                        let msg = if queued > 0 {
+                                            crate::api::sbuf!(
+                                                "Added ",
+                                                ch_title,
+                                                " · ",
+                                                queued,
+                                                " video(s) queued"
+                                            )
+                                        } else {
+                                            crate::api::fmt_wrap(
+                                                "Added ",
+                                                &(ch_title),
+                                                if auto {
+                                                    " · New uploads will download"
+                                                } else {
+                                                    " · Automatic downloads off"
+                                                },
+                                            )
+                                        };
+                                        app.toast("ok", msg);
+                                        app.trigger_refresh();
+                                    }
+                                    Err(e) => app.toast("danger", e.to_string()),
+                                }
+                            });
+                        },
+                    ),
+                ),
+            ],
+        );
+        if playlist {
+            el1("card", controls)
+        } else {
+            details_box(
+                "work-disclosure",
+                "",
+                text("Add a channel by handle, ID or link"),
+                vec![controls],
+            )
+        }
+    });
+    let groups = show_if(
+        move || matches!(subtab.get().as_str(), "rss" | "channels"),
+        move || {
+            details_box_open(
+                "work-disclosure",
+                "",
+                app.active_bucket.with_untracked(|id| !id.is_empty()),
+                dyn_v(move || {
+                    text(if app.active_bucket.with(String::is_empty) {
+                        "Filter or create groups"
+                    } else {
+                        "Group filter active"
+                    })
+                }),
+                vec![bucket_bar(app)],
+            )
+        },
+    );
     let tab_body = dyn_v(move || match subtab.get().as_str() {
         "videos" => {
             let list = videos.get();
             if list.is_empty() {
                 return empty_state(
                     "Download queue is empty",
-                    "Paste a URL in Quick Grab above or enable a channel and click Poll Enabled.",
+                    "Paste a video link above, or follow a channel to download new uploads.",
                 );
             }
             let rows: Vec<AnyView> = list
@@ -3541,7 +3592,7 @@ fn active_youtube_workspace(app: AppState) -> AnyView {
             if list.is_empty() {
                 return empty_state(
                     "No playlists tracked",
-                    "Add a YouTube playlist URL above (or import via ytdl-sub YAML) to mirror playlist items.",
+                    "Add a playlist above to follow it. You can opt in to automatic downloads.",
                 );
             }
             let cards: Vec<AnyView> = list
@@ -3571,7 +3622,7 @@ fn active_youtube_workspace(app: AppState) -> AnyView {
             if list.is_empty() {
                 return empty_state(
                     "No download presets",
-                    "Presets control video quality, codecs, SponsorBlock, and Plex folder templates.",
+                    "Presets save video quality and folder choices. Import existing ytdl-sub rules below.",
                 );
             }
             let cards: Vec<AnyView> = list
@@ -3624,22 +3675,18 @@ fn active_youtube_workspace(app: AppState) -> AnyView {
                 .filter(|f| bf.is_empty() || s_field(f, &["bucket_id"]) == bf)
                 .collect();
             if list.is_empty() {
-                return crate::components::dom::el3(
-                    "empty-state stack ai-c g-8",
-                    crate::components::dom::strong_s("No RSS or podcast feeds"),
-                    crate::components::dom::div_s(
-                        "field-hint",
-                        "Search podcasts by name or paste any RSS feed URL using Find & Add.",
-                    ),
-                    btn_icon(
-                        "btn sm primary",
-                        IconKind::Plus,
-                        14,
-                        "Find & Add",
-                        move || {
-                            app.open_find_add("");
-                        },
-                    ),
+                if !bf.is_empty() {
+                    return empty_state_actions(
+                        "No feeds in this group",
+                        "Choose another group or show all podcasts and feeds.",
+                        vec![btn("btn", "Show all groups", move || {
+                            app.active_bucket.set(String::new())
+                        })],
+                    );
+                }
+                return empty_state(
+                    "No podcasts or RSS feeds yet",
+                    "Choose Find a podcast to search by name or paste an RSS feed URL.",
                 );
             }
             let all_rss_items = rss_items.get();
@@ -3703,9 +3750,16 @@ fn active_youtube_workspace(app: AppState) -> AnyView {
                 .filter(|ch| bf.is_empty() || s_field(ch, &["bucket_id"]) == bf)
                 .collect();
             if list.is_empty() {
-                return crate::components::dom::el3("empty-state stack ai-c g-8", crate::components::dom::strong_s("No YouTube channels in this view"), crate::components::dom::div_s("field-hint", "Search YouTube channels by name, paste a @handle/URL, or connect via Google Sign-In."), btn_icon("btn sm primary", IconKind::Plus, 14, "Find & Add", move || {
-                            app.open_find_add("");
-                        }));
+                if !bf.is_empty() {
+                    return empty_state_actions(
+                        "No channels in this group",
+                        "Choose another group or show every channel.",
+                        vec![btn("btn", "Show all groups", move || {
+                            app.active_bucket.set(String::new())
+                        })],
+                    );
+                }
+                return empty_state("Follow a YouTube channel","Search by name or add a link to follow new uploads. For individual videos, open Video downloads.");
             }
             let cards: Vec<AnyView> = list
                 .into_iter()
@@ -4126,22 +4180,17 @@ Plex TV Show by Date:
         }
     });
 
-    el(
-        "page-wrap",
-        vec![
-            toolbar,
-            kpis,
-            action_banner,
-            yt_err_banner,
-            connect_hero,
-            active_approval_card,
-            connect_panel,
-            subtab_bar,
-            crate::components::dom::div_s("field-hint", "Channel feeds follow new uploads. To fill missing episodes, monitor the series in Library → Series and check its channel under Seasons & Episodes."),
-            tab_body,
-            yaml_modal,
-        ],
-    )
+    el("page-wrap feed-workspace",vec![
+        h2_cls("workspace-title",vec![text("YouTube & feeds")]),
+        subtab_bar, yt_err_banner, active_approval_card, action_banner,
+        status_summary,
+        el("flex wrap g-8 feed-actions",vec![find_feed,poll_channels,process_queue]),
+        manual_feed, grab_video, groups, tab_body,
+        view! {<div class="stack feed-account" hidden=move ||!matches!(subtab.get().as_str(),"channels"|"playlists")>
+            {connect_hero}{connect_panel}
+        </div>}.into_any(),
+        import_rules, yaml_modal,
+    ])
 }
 
 fn format_item_label(it: &Value) -> String {

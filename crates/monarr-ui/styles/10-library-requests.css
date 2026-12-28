@@ -1387,3 +1387,17 @@ dialog.duplicate-review {
 
 #folder-import-title { margin: 0; scroll-margin-top: 110px; }
 .library-catalog .setup-paths { overflow-wrap: anywhere; }
+
+.feed-workspace .feed-tabs .segmented { display:flex; width:fit-content; max-width:100%; flex-wrap:wrap; }
+.feed-workspace .feed-tabs button { min-height:40px; }
+.feed-workspace .feed-account[hidden], .feed-actions:not(:has(> button)) { display:none; }
+.feed-manual { padding:0; margin:0; border:none; min-inline-size:0; }
+.feed-fields { display:grid; gap:10px; align-items:end; grid-template-columns:minmax(0,2fr) minmax(10rem,1fr) auto; }
+.feed-fields .field { min-width:0; }
+.feed-workspace .work-disclosure { margin-block:0; }
+.feed-workspace .work-disclosure > summary { cursor:pointer; min-height:40px; padding-block:10px; }
+@media (max-width:650px) {
+  .feed-fields { grid-template-columns:minmax(0,1fr); }
+  .feed-workspace .feed-tabs button { min-height:44px; flex:1 0 auto; }
+  .feed-workspace .feed-actions .btn { flex:1 1 auto; min-height:44px; }
+}
