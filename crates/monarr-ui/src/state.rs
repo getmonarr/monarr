@@ -951,10 +951,25 @@ impl AppState {
         }
         let id = self.next_toast_id.get_untracked();
         self.next_toast_id.set(id + 1);
+        let message = msg.into();
+        let message = if self.incognito.get_untracked() {
+            match message.as_str() {
+                "Copying is off in Private mode." => message,
+                _ => match kind {
+                    "ok" => "Done. Details hidden in Private mode.",
+                    "danger" => "Couldn’t finish. Turn off Private mode to check the details.",
+                    "warn" => "Check this action. Details hidden in Private mode.",
+                    _ => "Update received. Details hidden in Private mode.",
+                }
+                .to_string(),
+            }
+        } else {
+            message
+        };
         let item = ToastItem {
             id,
             kind: kind.to_string(),
-            message: msg.into(),
+            message,
         };
         self.toasts.update(|list| {
             list.retain(|old| old.kind != item.kind || old.message != item.message);
@@ -1018,6 +1033,7 @@ impl AppState {
     }
 
     pub fn set_incognito(&self, on: bool) {
+        self.toasts.set(Vec::new());
         self.incognito.set(on);
         set_root_dataset("incognito", if on { "true" } else { "false" });
         set_stored("monarr_incognito", if on { "true" } else { "false" }, true);
@@ -1027,13 +1043,8 @@ impl AppState {
     pub fn toggle_incognito(&self) {
         let next = !self.incognito.get_untracked();
         self.set_incognito(next);
-        if next {
-            self.toast(
-                "warn",
-                "Privacy Mask ON — titles, trackers, paths & peer IPs blurred for screenshots (Shift+I)",
-            );
-        } else {
-            self.toast("info", "Privacy Mask OFF — normal view restored");
+        if !next {
+            self.toast("info", "Private mode off. Normal view restored.");
         }
     }
 

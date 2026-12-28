@@ -162,7 +162,7 @@ async fn api_send_req(
                 || lower.contains("not compiled")
                 || lower.contains("module unavailable"));
         if status >= 500 && !is_module_disabled && !path.contains("/web/telemetry/") {
-            report_client_error(path, &crate::api::sbuf!("HTTP ", status, ": ", msg));
+            report_client_error(path, status);
         }
         return Err(ApiError {
             status,
@@ -255,7 +255,7 @@ pub(crate) fn extract_api_error_message(status: u16, parsed: &Value, raw_text: &
                 "). Retry shortly.",
             ),
             401 => "Authentication required (HTTP 401). Unlock or sign in again.".to_string(),
-            403 => "Permission denied (HTTP 403).".to_string(),
+            403 => "Your account cannot make this change. Ask a server administrator to check your permissions (HTTP 403).".to_string(),
             404 => "Requested endpoint or resource was not found (HTTP 404).".to_string(),
             429 => "Rate limit reached (HTTP 429). Wait a moment and retry.".to_string(),
             _ => crate::api::fmt_wrap("Request failed (HTTP ", &(status), ")"),
@@ -714,8 +714,48 @@ pub fn spawn_mutation(
     );
 }
 
+fn diagnostic_area(path: &str) -> &'static str {
+    let Some(path) = path.strip_prefix("/api/v1/") else {
+        return if path.starts_with("/media/") {
+            "media"
+        } else {
+            "other"
+        };
+    };
+    match path.split(['/', '?', '#']).next().unwrap_or("") {
+        "library" => "library",
+        "settings" => "settings",
+        "profiles" => "profiles",
+        "search" => "search",
+        "requests" => "requests",
+        "indexers" => "indexers",
+        "guardian" => "guardian",
+        "transfers" => "transfers",
+        "clients" => "clients",
+        "swarm" => "swarm",
+        "livetv" => "livetv",
+        "plex" => "plex",
+        "notifications" => "notifications",
+        "automation" => "automation",
+        "postprocess" => "postprocess",
+        "horizon" => "horizon",
+        "onboarding" => "onboarding",
+        "status" => "status",
+        "modules" => "modules",
+        "racer" => "racer",
+        "usenet" => "usenet",
+        "auth" => "auth",
+        "assistant" => "assistant",
+        "storage" => "storage",
+        _ => "other",
+    }
+}
+
 #[inline(never)]
-pub fn report_client_error(tab: &str, message: &str) {
+fn report_client_error(path: &str, status: u16) {
+    // Never submit an item path, query, server reply or credential as telemetry.
+    let tab = diagnostic_area(path);
+    let message = format!("HTTP {status}");
     spawn_req_res(
         "POST",
         "/api/v1/web/telemetry/client-error".to_string(),
@@ -1640,6 +1680,10 @@ fn exec_command_copy(text: &str) -> bool {
 /// Copies `text` to the clipboard without throwing on non-secure HTTP LAN origins
 /// or leaking unhandled Promise rejections, showing `ok_msg` only when copy succeeds.
 pub fn copy_to_clipboard(app: AppState, text: impl Into<String>, ok_msg: impl Into<String>) {
+    if !app.current_session() || app.incognito.get_untracked() {
+        app.toast("warn", "Copying is off in Private mode.");
+        return;
+    }
     let text = text.into();
     let ok_msg = ok_msg.into();
     let nav = window().navigator();
@@ -1650,7 +1694,11 @@ pub fn copy_to_clipboard(app: AppState, text: impl Into<String>, ok_msg: impl In
                     if let Ok(clipboard) = clip_val.dyn_into::<web_sys::Clipboard>() {
                         let promise = clipboard.write_text(&text);
                         spawn_local(async move {
-                            match JsFuture::from(promise).await {
+                            let result = JsFuture::from(promise).await;
+                            if !app.current_session() || app.incognito.get_untracked() {
+                                return;
+                            }
+                            match result {
                                 Ok(_) => app.toast("ok", ok_msg),
                                 Err(_) => {
                                     if exec_command_copy(&text) {
@@ -3162,6 +3210,21 @@ mod api_ws_tests {
         assert!(!is_state_changing_method("get"));
         assert!(!is_state_changing_method("HEAD"));
         assert!(!is_state_changing_method("OPTIONS"));
+    }
+
+    #[test]
+    fn client_reports_only_static_feature_names() {
+        use super::diagnostic_area;
+        assert_eq!(
+            diagnostic_area("/api/v1/library/Film?client=private"),
+            "library"
+        );
+        assert_eq!(
+            diagnostic_area("/api/v1/transfers?instance_id=secret"),
+            "transfers"
+        );
+        assert_eq!(diagnostic_area("/api/v1/user-id"), "other");
+        assert_eq!(diagnostic_area("/media/Videos/mine"), "media");
     }
 
     #[test]

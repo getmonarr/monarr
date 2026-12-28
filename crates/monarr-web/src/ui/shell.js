@@ -1,3 +1,14 @@
+// Also cover browser shortcuts and context-menu copies of a selection
+// that already existed when the user switched modes.
+for (const name of ['copy', 'cut']) {
+  D.addEventListener(name, event => {
+    if (D.documentElement.dataset.incognito === 'true') {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+    }
+  }, true);
+}
+
 // Included in the boot module. Only load the renderer when a globe is mounted.
 // A user can leave or change the filter while the download is still in flight.
 const globeLoader = {
@@ -21,7 +32,7 @@ const globeLoader = {
         const message = M('div', 'globe-callout', 'Globe could not load. Reload to retry.');
         message.setAttribute('role', 'alert');
         Q('#globe-stage').append(message);
-        console.error(error);
+        console.error("Monarr could not load the globe.");
       }
     }
   }

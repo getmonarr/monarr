@@ -631,11 +631,11 @@ fn display_popover_view(app: AppState) -> AnyView {
                         vec![
                             dom::span_kids(
                                 "field-label flex g-5",
-                                vec![dom::icon(IconKind::Eye, 13), dom::text("Privacy Mask")],
+                                vec![dom::icon(IconKind::Eye, 13), dom::text("Private mode")],
                             ),
                             dom::span_t(
                                 "field-hint",
-                                "Blurs titles, trackers, paths, peer IPs · Shift+I".to_string(),
+                                "Hide names, media, paths and addresses. Copying is off. Shift+I toggles this.".to_string(),
                             ),
                         ],
                     ),
@@ -1355,6 +1355,21 @@ fn connection(app: AppState) -> AnyView {
 }
 
 #[inline(never)]
+fn private_notice(app: AppState) -> AnyView {
+    dom::show_if(
+        move || app.incognito.get(),
+        move || {
+            dom::el_role(
+        "banner info private-notice","status",String::new(),false,vec![
+            dom::text("Private mode hides sensitive details and turns off copying. Turn it off before editing."),
+            dom::btn("btn sm","Turn off Private mode",move||app.set_incognito(false)),
+        ]
+    )
+        },
+    )
+}
+
+#[inline(never)]
 pub fn admin_shell(children: AnyView) -> AnyView {
     let app = expect_context::<AppState>();
 
@@ -1448,7 +1463,7 @@ pub fn admin_shell(children: AnyView) -> AnyView {
                         type="button"
                         aria-label="Private"
                         aria-pressed=move || app.incognito.get().to_string()
-                        title="Blur titles, trackers, file paths and addresses for screenshots. Rest the pointer on one to see it. Shift+I."
+                        title="Hide sensitive details and turn off copying. Shift+I toggles Private mode."
                         on:click=move |_| app.toggle_incognito()
                     >
                         {move || dom::icon(if app.incognito.get() { IconKind::EyeOff } else { IconKind::Eye }, 18)}
@@ -1707,6 +1722,7 @@ pub fn admin_shell(children: AnyView) -> AnyView {
             )}
 
             <main class="app-main">
+                {private_notice(app)}
                 {ws_disconnect_banner(app)}
                 {shell_sync_banner(app)}
                 {tv_nag_banner()}
@@ -1761,11 +1777,13 @@ pub fn portal_shell(children: AnyView) -> AnyView {
                         Box::new(move || app.toggle_theme()),
                         vec![dom::icon(IconKind::Theme, 15)],
                     )}
-                    {dom::btn("btn sm", "Sign Out", move || lock_or_logout(app))}
+                    <button type="button" class="btn sm" aria-pressed=move||app.incognito.get().to_string() on:click=move |_|app.toggle_incognito()>"Private"</button>
+                {dom::btn("btn sm", "Sign Out", move || lock_or_logout(app))}
                 </div>
             </header>
 
             <main class="portal-main">
+                {private_notice(app)}
                 {children}
             </main>
 

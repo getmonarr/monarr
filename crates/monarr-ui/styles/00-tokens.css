@@ -216,23 +216,25 @@
   --ctrl-h-sm: 1.625rem;
 }
 
-/* Global Incognito / Screenshot Privacy Mask */
-:root[data-incognito="true"] :is(.sensitive-text,textarea.sensitive-text,pre,.modal-head :is(h2,h3,.card-sub),.drawer-head :is(h2,h3,.card-sub),.toast-stack .toast:not(:has(>.flex)),.toast-stack .toast>.flex) {
-  filter: blur(7px);
-  user-select: none;
-  transition: filter 0.15s ease;
+/* Conceal sensitive content from pointer, keyboard and accessibility tree.
+   Keep its layout footprint so turning the mask on does not move controls. */
+:root[data-incognito="true"] :is(
+  .sensitive-text,.sensitive-text *,pre,pre *,
+  .modal-head :is(h2,h3,.card-sub),.drawer-head :is(h2,h3,.card-sub),
+  .cal-week-card-meta,.cal-agenda-sub,.cal-cell-pill,
+  .app-shell :is(input:not([type]),input[type="text"],input[type="url"],input[type="search"],
+    input[type="password"],input[type="email"],input[type="file"],textarea),
+  .portal-shell :is(input[type="text"],input[type="search"],input[type="email"],textarea),
+  .poster-card :is(.poster-art img,.poster-fallback,.poster-title),.req-detail-hero img,.req-detail-poster,.radar-card-poster,.cal-insp-thumb,.item-thumb,.thumb-sm,.thumb-sm-ph,.yt-search-thumb,.yt-channel-banner,.yt-channel-avatar,.pipeline-video-thumb,.overlay-thumb,.artwork-preview img,.cal-premiere-poster,.reader-dialog img,.player-dialog video,.lt-logo img,.lt-vod-poster img,.vod-art img,.vod-hero-poster,.vod-thumb
+) {
+  visibility:hidden !important;
+  user-select:none !important;
+  -webkit-user-select:none !important;
+  transition:none !important;
 }
-:root[data-incognito="true"] :is(.sensitive-text,textarea.sensitive-text,pre,.modal-head :is(h2,h3,.card-sub),.drawer-head :is(h2,h3,.card-sub),.toast-stack .toast:not(:has(>.flex)),.toast-stack .toast>.flex):hover {
-  filter: blur(0px);
-  transition: filter 0.15s ease 0.2s;
+/* A parent may have its own accessible title even with hidden artwork. */
+:root[data-incognito="true"] :is(button,a,[role="button"]):is([title],[aria-label]):has(.sensitive-text,.poster-title,.item-thumb) {
+  visibility:hidden !important;
+  transition:none !important;
 }
-
-/* Poster art and media previews can spell out the title even while captions are masked. */
-:root[data-incognito="true"] :is(.poster-card :is(.poster-art img,.poster-fallback,.poster-title),.req-detail-hero img,.req-detail-poster,.radar-card-poster,.cal-insp-thumb,.item-thumb,.thumb-sm,.thumb-sm-ph,.yt-search-thumb,.yt-channel-banner,.yt-channel-avatar,.pipeline-video-thumb,.overlay-thumb,.artwork-preview img,.cal-premiere-poster,.reader-dialog img,.player-dialog video,.lt-logo img,.lt-vod-poster img,.vod-art img,.vod-hero-poster,.vod-thumb) {
-  filter:blur(14px);
-  transition:filter .15s ease;
-}
-:root[data-incognito="true"] :is(.poster-card :is(.poster-art img,.poster-fallback,.poster-title),.req-detail-hero img,.req-detail-poster,.radar-card-poster,.cal-insp-thumb,.item-thumb,.thumb-sm,.thumb-sm-ph,.yt-search-thumb,.yt-channel-banner,.yt-channel-avatar,.pipeline-video-thumb,.overlay-thumb,.artwork-preview img,.cal-premiere-poster,.reader-dialog img,.player-dialog video,.lt-logo img,.lt-vod-poster img,.vod-art img,.vod-hero-poster,.vod-thumb):hover {
-  filter:none;
-  transition-delay:.2s;
-}
+.private-notice { display:flex; flex-wrap:wrap; gap:8px; align-items:center; justify-content:space-between; }

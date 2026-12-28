@@ -1194,7 +1194,7 @@ fn render_readiness_section(
         (
             "warn",
             "Read-only",
-            "Allow changes on this client or choose Monitor existing downloads.",
+            "You can view the queue. Choose Monitor existing downloads, or ask the server admin to allow changes in Setup.",
         )
     } else if clients.total_configured() > 0 || fleet_error {
         (
@@ -2429,16 +2429,17 @@ fn render_qbit_fleet_card(
                                         "Tuner Dry-Run Advisory Mode",
                                         form.tuner_dry,
                                     )),
+                            d::div_s("field-hint", "Monarr reads the queue and file list. With write access it can add, pause and remove transfers. In read-only mode, leave the category list blank to block all changes."),
                             crate::components::dom::el2("two-col", d::checkbox_row(
                                         "check-row",
-                                        "Read-Only Mode (block mutations unless allowlisted)",
+                                        "Read-only except for listed categories",
                                         form.ro,
                                     ), d::field_input(
-                                        "Allowed Write Categories (comma-sep)",
+                                        "Categories Monarr can change (comma-separated)",
                                         "tv-sonarr, movies-radarr",
                                         form.cats,
                                     )),
-                            crate::components::dom::el3("subbox stack g-6", crate::components::dom::span_s("field-label", "Remote-to-Local Path Mappings (qBit path → Monarr local path)"), crate::components::dom::el3("flex wrap g-6", d::input_sig(
+                            crate::components::dom::el3("subbox stack g-6", crate::components::dom::span_s("field-label", "Folder paths · qBittorrent’s folder → the same folder on Monarr"), crate::components::dom::el3("flex wrap g-6", d::input_sig(
                                                 "text",
                                                 "input-sm sensitive-text f-1",
                                                 "Remote prefix (e.g. /downloads)",

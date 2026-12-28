@@ -92,6 +92,65 @@ pub(crate) struct ClientErrorBody {
     tab: Option<String>,
 }
 
+impl ClientErrorBody {
+    // A browser report is untrusted free text. Reduce it before the first
+    // trace, in-memory snapshot, incident or automatic triage can see it.
+    fn into_diagnostic(mut self) -> Self {
+        let message = self.message.trim();
+        let code = message
+            .strip_prefix("HTTP ")
+            .and_then(|s| s.split([' ', ':']).next())
+            .and_then(|s| s.parse::<u16>().ok())
+            .filter(|n| (400..=599).contains(n));
+        self.message = if let Some(status) = code {
+            format!("HTTP {status}")
+        } else {
+            match message.split(':').next().unwrap_or("") {
+                kind @ ("TypeError" | "ReferenceError" | "RangeError" | "SyntaxError"
+                | "NetworkError" | "AbortError" | "QuotaExceededError") => kind.to_owned(),
+                _ => "Browser error".into(),
+            }
+        };
+        self.kind = Some(
+            match self.kind.as_deref() {
+                Some(
+                    kind @ ("wasm_ui_error" | "api_error" | "error" | "unhandledrejection"
+                    | "client_error"),
+                ) => kind,
+                _ => "client_error",
+            }
+            .to_owned(),
+        );
+        self.source = Some(
+            match self.source.as_deref() {
+                Some(
+                    src @ ("app.js" | "monarr-ui" | "monarr-ui.js" | "monarr-player.js"
+                    | "monarr-reader.js" | "monarr-boot.js"),
+                ) => src,
+                _ => "browser",
+            }
+            .to_owned(),
+        );
+        let tab = self.tab.as_deref().unwrap_or_default().trim();
+        let tab = tab
+            .strip_prefix("/api/v1/")
+            .and_then(|v| v.split(['/', '?', '#']).next())
+            .unwrap_or(tab);
+        self.tab = Some(
+            match tab {
+                "overview" | "automation" | "rules" | "library" | "media" | "settings"
+                | "schedule" | "requests" | "search" | "indexers" | "transfers" | "guardian"
+                | "notifications" | "plex" | "livetv" | "swarm" | "profiles" | "postprocess"
+                | "web" | "onboarding" | "status" | "modules" | "assistant" | "horizon"
+                | "racer" | "usenet" | "auth" | "clients" | "events" | "system" | "storage" => tab,
+                _ => "other",
+            }
+            .to_owned(),
+        );
+        self
+    }
+}
+
 #[derive(Debug, Deserialize)]
 pub(crate) struct ErrorConfigBody {
     auto_remediate_enabled: bool,
@@ -1435,11 +1494,23 @@ pub(crate) async fn web_telemetry_middleware(
     req: axum::extract::Request,
     next: Next,
 ) -> Response {
-    let method = req.method().as_str().to_string();
+    let method = match req.method().as_str() {
+        m @ ("GET" | "HEAD" | "POST" | "PATCH" | "PUT" | "DELETE" | "OPTIONS" | "CONNECT"
+        | "TRACE") => m,
+        _ => "OTHER",
+    }
+    .to_owned();
     let path = req.uri().path().to_string();
     if path == "/lidarr" || path.starts_with("/lidarr/") {
         return next.run(req).await;
     }
+    // Keep runtime route matching and latency thresholds independent of
+    // diagnostics. A real path can include arbitrary names and credentials.
+    let route = req
+        .extensions()
+        .get::<axum::extract::MatchedPath>()
+        .map(|m| m.as_str().to_owned())
+        .unwrap_or_else(|| "/unmatched".into());
     let norm_path = normalize_route_path(&path);
     let is_internal_ui = norm_path == "/"
         || norm_path == "/favicon.ico"
@@ -1468,7 +1539,8 @@ pub(crate) async fn web_telemetry_middleware(
     let duration_ms = started.elapsed().as_millis() as u64;
     let is_module_unavailable =
         status == 503 && resp.headers().contains_key("x-monarr-module-unavailable");
-    tel.record_http(&method, &path, status, duration_ms, is_module_unavailable);
+    tel.record_http(&method, &route, status, duration_ms, is_module_unavailable);
+    let safe_route = normalize_route_path(&route);
     let slow_threshold_ms = slow_threshold_ms_for_path(&norm_path).max(1_000);
     let is_slow = !is_streaming_or_sse_route(&norm_path) && duration_ms >= slow_threshold_ms;
     if !matches!(status, 401 | 403 | 404)
@@ -1478,7 +1550,7 @@ pub(crate) async fn web_telemetry_middleware(
     {
         warn!(
             method = %method,
-            path = %norm_path,
+            path = %safe_route,
             status,
             duration_ms,
             "monarr-web flagged slow or 5xx HTTP response"
@@ -1486,9 +1558,9 @@ pub(crate) async fn web_telemetry_middleware(
         if should_capture_http_site_error(&norm_path, status) {
             let sev = if status >= 500 { "error" } else { "warning" };
             let msg = if status >= 500 {
-                format!("HTTP {status} on {method} {norm_path} ({duration_ms}ms)")
+                format!("HTTP {status} on {method} {safe_route} ({duration_ms}ms)")
             } else {
-                format!("Slow HTTP response {status} on {method} {norm_path} ({duration_ms}ms)")
+                format!("Slow HTTP response {status} on {method} {safe_route} ({duration_ms}ms)")
             };
             capture_site_error(
                 &tel,
@@ -1499,7 +1571,7 @@ pub(crate) async fn web_telemetry_middleware(
                     "http_slow"
                 },
                 "monarr-web",
-                &format!("{method} {norm_path}"),
+                &format!("{method} {safe_route}"),
                 &msg,
                 false,
             );
@@ -1541,6 +1613,7 @@ pub(crate) async fn api_web_telemetry_client_error(
     {
         return Json(json!({ "ok": true, "ignored": "module_unavailable" })).into_response();
     }
+    let body = body.into_diagnostic();
     tel.record_client_error(&body);
     let sev = body.severity.as_deref().unwrap_or("error");
     let kind = body.kind.as_deref().unwrap_or("client_error");

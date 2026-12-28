@@ -632,11 +632,18 @@ async function main() {
     await page.getByText(/test-2 · Exclusive source/).waitFor();
     await page.screenshot({ path: path.join(SHOT_DIR, 'swarm_desktop_dark_ingest.png'), fullPage: true });
 
-    // Incognito blur verification
+    // A hidden item must stay hidden on hover, in the accessible tree and on copy.
     await setPrefs(page, 'dark', 'comfortable', true);
-    const blurFilter = await page.locator('.swarm-shell .sensitive-text').first().evaluate(el => getComputedStyle(el).filter);
-    assert.ok(blurFilter.includes('blur('), `expected blur filter in incognito mode, got: ${blurFilter}`);
-    await page.screenshot({ path: path.join(SHOT_DIR, 'swarm_incognito_blur.png'), fullPage: true });
+    const masked = page.locator('.swarm-shell .sensitive-text').filter({hasText: 'test-2'}).first();
+    const box = await masked.evaluate(el => {
+      const r = el.getBoundingClientRect();
+      return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+    });
+    await page.mouse.move(box.x, box.y);
+    assert.equal(await masked.evaluate(el => getComputedStyle(el).visibility), 'hidden');
+    assert.ok(!(await page.locator('.swarm-shell').ariaSnapshot()).includes('test-2'));
+    assert.equal(await page.evaluate(() => document.dispatchEvent(new Event('copy', {cancelable: true}))), false);
+    await page.screenshot({ path: path.join(SHOT_DIR, 'swarm_private.png'), fullPage: true });
     await setPrefs(page, 'dark', 'comfortable', false);
 
     // Viewport x Theme x Density matrix (1440x900, 390x844, 375x812 x dark/light x comfortable/compact)

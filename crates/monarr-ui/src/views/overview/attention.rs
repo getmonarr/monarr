@@ -210,7 +210,7 @@ pub(super) fn card(
         (
             div_t(
                 "field-hint",
-                "Turn off Incognito to inspect this transfer.".into(),
+                "Turn off Private mode to inspect this transfer.".into(),
             ),
             empty(),
         )

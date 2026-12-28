@@ -44,7 +44,7 @@ fn confirm_backdrop(on_close: Box<dyn Fn()>, body: Vec<AnyView>) -> AnyView {
 
 #[inline(never)]
 fn toast_card(cls: String, icon_kind: IconKind, msg: String, on_dismiss: Box<dyn Fn()>) -> AnyView {
-    let msg_cls = if msg.starts_with("Privacy Mask ") {
+    let msg_cls = if expect_context::<AppState>().incognito.get() {
         ""
     } else {
         "sensitive-text"

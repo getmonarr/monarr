@@ -502,11 +502,10 @@ runWithBrowserSession(async ({ page, base, errors }) => {
   await checkHealth('desktop-dark-irc');
   await snap('automation-desktop-dark.png');
 
-  // Test Incognito blurring
+  // Private mode keeps the layout and removes names from the accessible tree.
   await page.evaluate(() => { document.documentElement.dataset.incognito = 'true'; });
-  await page.waitForTimeout(100);
-  const blurred = await page.locator('.auto-row-title.sensitive-text').first().evaluate((el) => getComputedStyle(el).filter);
-  assert.ok(blurred.includes('blur'), `Expected incognito blur on .sensitive-text, got ${blurred}`);
+  const masked = page.locator('.auto-row-title.sensitive-text').first();
+  assert.equal(await masked.evaluate(el => getComputedStyle(el).visibility), 'hidden');
   await page.evaluate(() => { delete document.documentElement.dataset.incognito; document.documentElement.dataset.theme = 'light'; });
 
   // Test Transcripts opens with #btn-announce selected BEFORE #BTN

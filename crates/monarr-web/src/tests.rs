@@ -5372,8 +5372,8 @@ async fn web_telemetry_enforces_auth_and_records_http_and_client_errors() {
                 .body(Body::from(
                     serde_json::to_vec(&json!({
                         "kind": "error",
-                        "message": "ReferenceError: boom is not defined",
-                        "source": "app.js",
+                        "message": "ReferenceError: /Users/example-private/Film?token=private-fixture",
+                        "source": "https://example-private.invalid/app.js",
                         "line": 42,
                         "col": 7,
                         "tab": "automation"
@@ -5406,10 +5406,10 @@ async fn web_telemetry_enforces_auth_and_records_http_and_client_errors() {
     assert_eq!(body["http"]["status_4xx"], 1);
     assert_eq!(body["http"]["in_flight"], 1);
     assert_eq!(body["client_error_count"], 1);
-    assert_eq!(
-        body["recent_client_errors"][0]["message"],
-        "ReferenceError: boom is not defined"
-    );
+    assert_eq!(body["recent_client_errors"][0]["message"], "ReferenceError");
+    assert_eq!(body["recent_client_errors"][0]["source"], "browser");
+    assert!(!body.to_string().contains("example-private"));
+    assert!(!body.to_string().contains("private-fixture"));
     assert_eq!(body["recent_client_errors"][0]["tab"], "automation");
 }
 

@@ -187,7 +187,7 @@ pub fn globe_view() -> AnyView {
                             <strong>"Globe setup"</strong>
                             <button class="btn sm" type="button" data-gaction="toggleSettings">"Close"</button>
                         </div>
-                        <div id="globe-privacy-note" class="field-hint hidden">"Turn off the privacy mask to change your location."</div>
+                        <div id="globe-privacy-note" class="field-hint hidden">"Turn off Private mode to change your location."</div>
                         <fieldset id="globe-location">
                             <legend>"Home location"</legend>
                             <div class="globe-search-wrap">

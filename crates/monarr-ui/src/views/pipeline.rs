@@ -1646,7 +1646,7 @@ fn swarm_host(app: AppState) -> AnyView {
         "page-wrap swarm-page",
         vec![k::dyn_v(Box::new(move || {
             if app.incognito.get() {
-                return d::p_s("card field-hint","Mycelium names and file paths are hidden. Turn off Incognito to review or change private transfers.");
+                return d::p_s("card field-hint","Mycelium names and file paths are hidden. Turn off Private mode to review or change private transfers.");
             }
             if !app.auth.get().is_admin {
                 return d::p_s("card field-hint","Only an administrator can review private transfers, repair files or change sharing rules.");
@@ -3864,7 +3864,7 @@ fn transfers_workspace(app: AppState) -> AnyView {
                     "Paste a magnet link or upload a .torrent file to start a download."
                 }
                 (false, true) => "Upload an .nzb file to start a Usenet download.",
-                _ => "This queue is read-only. Transfers will appear here when a download starts.",
+                _ => "View only. You can follow transfers here. Ask the server admin to check client access in Setup to allow changes.",
             };
             actions.push(d::btn("btn", "View history", move || {
                 app.navigate(Route::Pipeline(PipelineTab::History))
@@ -3907,6 +3907,10 @@ fn transfers_workspace(app: AppState) -> AnyView {
                 }))
             }),
             client_warning,
+            d::show_if(move||{
+                let c=clients.get();
+                populated.get() && c.online && !c.torrent && !c.nzb && !c.offline && !c.uncertain
+            },move||d::el2("banner info",d::text("View only. Server safety settings or client permissions limit changes. An administrator can check access in Setup."),setup("btn sm"))),
             d::show_if(
                 move || populated.get() && !boards.listed(),
                 move || boards.view(freed),
