@@ -463,8 +463,6 @@ function workflowTabs(container, tabs, dataset, report, render) {
   select(tabs.some(([key]) => key === dataset.tab) ? dataset.tab : tabs[0][0]);
 }
 
-// The same title picker is used for saving a personal title and blocking requests.
-// Changing the text or media type invalidates the selection, including late replies.
 function titlePicker(prefix, kind, tmdb, title) {
   const query = inputField('Find by title', {name: prefix + '_query', cls: 'input-sm sensitive-text', placeholder: 'Movie or series name'});
   const selected = el('div', 'field-hint sensitive-text');
@@ -509,7 +507,8 @@ function titlePicker(prefix, kind, tmdb, title) {
         const id = Number(item.tmdb_id ?? item.tmdbId ?? (type === 'movie' ? item.id : undefined));
         if (!Number.isSafeInteger(id) || id < 1 || seen.has(id)) continue;
         const name = String(item.title || item.name || item.original_title || '').trim();
-        if (!name) continue;
+        // Discover puts studio matches before title matches.
+        if (!name || (item.studio_match && !name.toLowerCase().includes(text.toLowerCase()))) continue;
         const year = String(item.year || item.release_date || item.first_air_date || '').slice(0, 4);
         const label = name + (/^\d{4}$/.test(year) ? ' (' + year + ')' : '');
         seen.add(id);
@@ -523,7 +522,10 @@ function titlePicker(prefix, kind, tmdb, title) {
         }, {'aria-label': 'Choose ' + label + ' · TMDB ' + id}));
         if (seen.size >= 6) break;
       }
-      selected.textContent = seen.size ? 'Choose a title.' : 'No matching TMDB titles. Try another name or enter an ID.';
+      selected.textContent = seen.size ? 'Choose a title.'
+        : data?.tmdb_configured === false ? 'Add a TMDB key in Settings → Secrets Vault or enter an ID below.'
+        : type === 'tv' && items.length ? 'These series have no TMDB IDs. Enter a TMDB ID below.'
+        : 'No matching TMDB titles. Try another name or enter an ID.';
     } catch (err) {
       if (key === generation) selected.textContent = 'Title search failed. ' + err.message + ' You can enter a TMDB ID below.';
     }

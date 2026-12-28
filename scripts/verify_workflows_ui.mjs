@@ -643,6 +643,47 @@ await flush();
 assert.deepEqual(calls.find(c => c.method === 'POST' && c.url.endsWith('watchlist')).body,
   {tmdb_id: 81, mediaType: 'tv', auto_request: false});
 
+// Discover returns studio films first, and TVMaze may have no corresponding TMDB ID.
+{
+  const query = field('watchlist_query');
+  const kind = field('watchlist_kind');
+  const choiceLabels = () => dialog.findAll(e => e.classList.contains('wf-choice')).map(e => e.textContent);
+  const search = async (text, response) => {
+    mockHandlers['GET /api/v1/discover/search?q=' + encodeURIComponent(text) + '&kind=' + kind.value] = response;
+    query.value = text;
+    query.dispatch('input');
+    button('Search titles').click();
+    await flush();
+  };
+  await search('Film', {tmdb_configured: false, candidates: []});
+  assert.ok(dialog.findAll(e => e.textContent.includes('Secrets Vault')).length);
+  await search('Studio', {candidates: [
+    ...Array.from({length: 6}, (_, i) => ({title: 'Other ' + i, tmdb_id: 10 + i, studio_match: true})),
+    {title: 'Studio', year: 2020, tmdb_id: 43},
+    {title: 'The Studio', tmdb_id: 44, studio_match: true},
+  ]});
+  assert.deepEqual(choiceLabels(), ['Studio (2020)', 'The Studio']);
+  button('Studio (2020)').click();
+  assert.equal(field('watchlist_tmdb').value, '43');
+  let finishMovie;
+  await search('Movie', () => new Promise(resolve => { finishMovie = resolve; }));
+  kind.value = 'tv';
+  kind.dispatch('change');
+  finishMovie({candidates: [{tmdb_id: 3, title: 'Late movie'}]});
+  await flush();
+  assert.deepEqual(choiceLabels(), []);
+  const maze = {kind: 'tv', title: 'Maze', tmdb_id: null, tvdb_id: 31, tvmaze_id: 88};
+  await search('Maze', {candidates: [maze]});
+  assert.deepEqual(choiceLabels(), []);
+  assert.ok(dialog.findAll(e => e.textContent.includes('no TMDB IDs')).length);
+  await search('Series', {candidates: [maze, {kind: 'tv', title: 'Series', tmdb_id: 43, tvdb_id: 81}]});
+  button('Series').click();
+  button('Add to Watchlist').click();
+  await flush();
+  assert.deepEqual(calls.filter(c => c.method === 'POST' && c.url.endsWith('watchlist')).at(-1).body,
+    {tmdb_id: 43, mediaType: 'tv', title: 'Series', auto_request: false});
+}
+
 button('Rules').click();
 await flush();
 button('Edit').click();
