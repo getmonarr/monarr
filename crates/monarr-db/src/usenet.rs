@@ -444,7 +444,9 @@ impl Database {
                 params![b.id,b.info_hash,b.catalog_item_id,serde_json::to_string(&b.node_ids).map_err(db_err)?,
                         b.indexer_id,b.release_title,b.grab_score,b.grab_cf_score,b.grab_explanation.to_string(),now],
             ).map_err(db_err)?;
-            if instance != "usenet" {
+            if instance == "usenet" {
+                crate::transfer_recovery::lease_native_producer(&tx, &b.id, &b.info_hash)?;
+            } else {
                 tx.execute(
                     "INSERT INTO external_usenet_submissions(instance_id,info_hash,generation,binding_id,state,updated_at)
                      VALUES(?1,?2,'',?3,'unsent',?4)
@@ -1224,6 +1226,11 @@ impl Database {
                 ).map_err(db_err)?;
                 if !allowed { return Ok(false); }
                 if instance == "usenet" {
+                    if let Some(id) = &owner.binding_id {
+                        if !crate::transfer_recovery::release_native_producer(&tx, id, &hash)? {
+                            return Ok(false);
+                        }
+                    }
                     if let Some(park) = &owner.park {
                         let Some(encoded_parks) = validate_park_incumbents(
                             &tx,

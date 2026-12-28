@@ -16,6 +16,7 @@ movies = ["dep:monarr-arr", "monarr-arr/radarr"]
 [dependencies]
 async-trait.workspace = true
 chrono.workspace = true
+futures.workspace = true
 chrono-tz.workspace = true
 hex.workspace = true
 monarr-arr = { workspace = true, default-features = false, optional = true }

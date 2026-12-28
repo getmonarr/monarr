@@ -33,7 +33,7 @@ mod schema;
 pub use schema::{DatabaseMaintenanceOptions, LATEST_SCHEMA_VERSION, MONARR_DB_APPLICATION_ID};
 mod transfer_recovery;
 mod transfers;
-pub use transfer_recovery::{RecoveryOutcome, RecoveryWork, RECOVERY_BATCH};
+pub use transfer_recovery::{RecoveryLane, RecoveryOutcome, RecoveryWork, RECOVERY_BATCH};
 mod catalog_coverage;
 pub use catalog_coverage::CatalogCoverage;
 mod catalog_packs;

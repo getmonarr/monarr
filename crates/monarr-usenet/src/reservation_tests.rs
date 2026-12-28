@@ -66,7 +66,12 @@ async fn native_usenet_replay_requires_the_exact_live_catalog_reservation() -> R
         req
     };
     let mut engine = UsenetEngine::new_with_db(cfg.clone(), db.clone());
+    // Forced reconciliation cannot steal a binding from a live submission.
+    assert!(db.transfer_work(true).await?.is_empty());
     let original = engine.add_transfer(request(Some(&owner))).await?;
+    let due = db.transfer_work(false).await?;
+    assert_eq!(due.len(), 1);
+    assert_eq!(due[0].id, owner);
     assert_eq!(original.info_hash, hash);
     assert_eq!(original.state, TransferState::Paused);
     for reopen in [false, true] {

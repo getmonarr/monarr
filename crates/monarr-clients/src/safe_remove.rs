@@ -1488,6 +1488,54 @@ impl TransferRouter {
             .collect())
     }
 
+    /// Recovery only observes the fleet. Run up to four independent reads
+    /// together and discard the entire snapshot if any owner is unavailable.
+    /// Destructive reviews continue to use their own pinned inventory.
+    pub async fn recovery_inventory(&self) -> Result<Vec<TransferInfo>> {
+        use futures::{stream, StreamExt};
+        let backends = self.active_backends().await;
+        let mut names = HashSet::new();
+        for backend in &backends {
+            let name = backend.instance_id().trim();
+            if name.is_empty() || !names.insert(name.to_ascii_lowercase()) {
+                return Err(MonarrError::Policy("Ambiguous recovery client".into()));
+            }
+        }
+        let mut observations = Vec::with_capacity(backends.len());
+        for backend in &backends {
+            let backend = Arc::clone(backend);
+            observations.push(async move {
+                let instance = backend.instance_id().trim().to_owned();
+                let mut rows =
+                    tokio::time::timeout(Duration::from_secs(10), backend.removal_inventory(false))
+                        .await
+                        .map_err(|_| MonarrError::Network("Client inventory timed out".into()))??;
+                for row in &mut rows {
+                    row.instance_id.clone_from(&instance);
+                }
+                Ok::<_, MonarrError>(rows)
+            });
+        }
+        let pages: Vec<_> = stream::iter(observations).buffered(4).collect().await;
+        let failed_clients = pages.iter().filter(|p| p.is_err()).count();
+        if failed_clients != 0 {
+            warn!(failed_clients, "Incomplete transfer recovery inventory");
+            return Err(MonarrError::Network("Incomplete recovery inventory".into()));
+        }
+        let current = self.active_backends().await;
+        if current.len() != backends.len()
+            || !current
+                .iter()
+                .zip(&backends)
+                .all(|(a, b)| Arc::ptr_eq(a, b))
+        {
+            return Err(MonarrError::Policy(
+                "Client routes changed during recovery".into(),
+            ));
+        }
+        Ok(pages.into_iter().flatten().flatten().collect())
+    }
+
     /// Torrent-only removal leaves the data in place. Before recycling it,
     /// account for clients using other mount names or symlinks to the same file.
     pub async fn verify_detached_payload(

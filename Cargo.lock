@@ -1961,6 +1961,7 @@ dependencies = [
  "axum",
  "chrono",
  "chrono-tz",
+ "futures",
  "hex",
  "monarr-arr",
  "monarr-clients",

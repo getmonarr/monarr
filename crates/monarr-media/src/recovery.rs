@@ -1,7 +1,8 @@
 //! Bound the number of observations per wake. A retry is always a read of
 //! current state, never another request to add the same download.
 use super::*;
-use monarr_db::{RecoveryOutcome, RecoveryWork};
+use futures::{stream::FuturesUnordered, StreamExt};
+use monarr_db::{RecoveryLane, RecoveryOutcome, RecoveryWork, RECOVERY_BATCH};
 use std::future::{poll_fn, Future};
 use std::task::{Context, Poll};
 
@@ -42,129 +43,195 @@ impl MediaManager {
         if allowed.is_some_and(HashSet::is_empty) {
             return Ok(0);
         }
-        let work = self.db.transfer_work(retry_now).await?;
-        if work.is_empty() {
-            return Ok(0);
-        }
-        // Only uncertain submissions and legacy bindings need inventory.
-        // A disconnected peer cannot block import from a committed manifest.
-        let mut inventory = HashMap::<String, Vec<TransferInfo>>::new();
-        let mut unscoped = HashSet::new();
-        for target in &work {
-            if target.attempt_id.is_none()
-                && self
-                    .db
-                    .usenet_job_instance(&target.info_hash)
-                    .await?
-                    .is_none()
-            {
-                unscoped.insert(target.info_hash.clone());
-            }
-        }
-        let mut complete_inventory = true;
-        if !unscoped.is_empty() || work.iter().any(|w| w.receipt) {
-            match self.transfers.list_transfers_fresh(false).await {
-                Ok(rows) => {
-                    for row in rows {
-                        inventory
-                            .entry(row.info_hash.to_ascii_lowercase())
-                            .or_default()
-                            .push(row);
-                    }
-                }
-                Err(_) => {
-                    complete_inventory = false;
-                    warn!("transfer receipt recovery waiting for a complete client inventory");
-                }
-            }
-        }
+        let cutoff = chrono::Utc::now().timestamp_millis();
+        let (scoped, inventory) = tokio::join!(
+            self.recover_lane(RecoveryLane::Scoped, allowed, retry_now, cutoff),
+            self.recover_lane(RecoveryLane::Inventory, allowed, retry_now, cutoff),
+        );
+        Ok(scoped? + inventory?)
+    }
+
+    async fn recover_lane(
+        &self,
+        lane: RecoveryLane,
+        allowed: Option<&HashSet<MediaKind>>,
+        mut retry_now: bool,
+        cutoff: i64,
+    ) -> Result<usize> {
         let mut imported = 0;
-        for candidate in work {
-            // An ordinary completion holds this lock from its claim check
-            // through its final commit. Never issue a claim inside that span.
-            // Release before observation, renewal or retry bookkeeping.
-            let claimed = {
-                let _completion = self.completion_lock.lock().await;
-                self.db.claim_transfer_work(candidate).await?
+        let mut page = 0;
+        let mut offline = false;
+        loop {
+            // Only the first page can bypass backoff. A frozen due cutoff
+            // prevents this sweep from following its own retries forever.
+            let through = if std::mem::take(&mut retry_now) {
+                i64::MAX
+            } else {
+                cutoff
             };
-            let Some(mut lease) = claimed else {
-                continue;
-            };
-            let started = std::time::Instant::now();
-            let rows = inventory
-                .get(&lease.info_hash)
-                .map(Vec::as_slice)
-                .unwrap_or_default();
-            if !complete_inventory && (lease.receipt || unscoped.contains(&lease.info_hash)) {
-                self.db
-                    .defer_transfer_work(&lease, RecoveryOutcome::ClientUnavailable)
-                    .await?;
-                continue;
+            let (work, age_ms) = self.db.transfer_work_page(Some(lane), through).await?;
+            let depth = work.len();
+            if depth == 0 {
+                break;
             }
-            if lease.receipt {
-                let worker = self.recovery_worker(&lease);
-                match worker.recover_receipt(&lease, rows).await {
-                    Ok(true) => {
-                        let claimed = {
-                            let _completion = self.completion_lock.lock().await;
-                            self.db.claim_receipted_import(&lease).await?
-                        };
-                        let Some(import) = claimed else {
-                            continue;
-                        };
-                        lease = import;
-                    }
-                    result => {
-                        let outcome = if result.is_err() {
-                            RecoveryOutcome::Failed
-                        } else {
-                            RecoveryOutcome::Unconfirmed
-                        };
-                        self.db.defer_transfer_work(&lease, outcome).await?;
-                        tracing::debug!(job_id=%lease.id,?outcome,elapsed_ms=started.elapsed().as_millis(),"submission awaiting reconciliation");
-                        continue;
-                    }
-                }
-            }
-            let worker = self.recovery_worker(&lease);
-            // The catalog import future is large. Keep one copy outside the
-            // renewal loop's stack frame, including in debug builds.
-            let observe = Box::pin(worker.recover_target(&lease, rows, allowed));
-            let mut refresh = tokio::time::interval(Duration::from_secs(25));
-            refresh.tick().await;
-            let result = observe_lease(&self.db, &lease, observe, |cx| {
-                refresh.poll_tick(cx).map(|_| ())
-            })
-            .await?
-            .unwrap_or_else(|| Err(MonarrError::Policy("transfer lease ended".into())));
-            let outcome = match result {
-                Ok((count, mut status)) => {
-                    imported += count;
-                    // Run the read-only hold fallback on the unscoped `self.db`: a terminal
-                    // `Seeding`/`Imported` transition deletes its own `transfer_recovery` row,
-                    // consuming `worker.db`'s scoped claim before control returns here.
-                    if matches!(status, RecoveryOutcome::InProgress)
-                        && self.db.get_transfer_hold(&lease.id).await?.is_some()
-                    {
-                        status = RecoveryOutcome::Blocked;
-                    }
-                    status
-                }
-                Err(e) => {
-                    warn!(job_id=%lease.id,error=%e,"transfer recovery held");
-                    match e {
-                        MonarrError::Storage(_) | MonarrError::Io(_) => RecoveryOutcome::Blocked,
-                        MonarrError::Network(_) | MonarrError::NotFound(_) => {
-                            RecoveryOutcome::ClientUnavailable
+            page += 1;
+            let mut inventory = HashMap::<String, Vec<TransferInfo>>::new();
+            if lane == RecoveryLane::Inventory && !offline {
+                match self.transfers.recovery_inventory().await {
+                    Ok(rows) => {
+                        for row in rows {
+                            inventory
+                                .entry(row.info_hash.to_ascii_lowercase())
+                                .or_default()
+                                .push(row);
                         }
-                        _ => RecoveryOutcome::Failed,
+                    }
+                    Err(_) => {
+                        // One failed snapshot is enough for this sweep. No
+                        // partial inventory may authorize an import.
+                        offline = true;
+                        warn!("Transfer recovery is waiting for all download clients");
                     }
                 }
-            };
-            tracing::debug!(job_id=%lease.id,?outcome,elapsed_ms=started.elapsed().as_millis(),pending_since=%lease.created_at,"transfer observation");
-            self.db.defer_transfer_work(&lease, outcome).await?;
+            }
+            let mut claimed = 0;
+            let mut active = FuturesUnordered::new();
+            let mut candidates = work.into_iter();
+            loop {
+                while active.len() < 4 {
+                    let Some(candidate) = candidates.next() else {
+                        break;
+                    };
+                    let rows = inventory
+                        .get(&candidate.info_hash)
+                        .map(Vec::as_slice)
+                        .unwrap_or_default();
+                    active.push(Box::pin(
+                        self.recover_candidate(candidate, rows, offline, allowed),
+                    ));
+                }
+                let Some(result) = active.next().await else {
+                    break;
+                };
+                if let Some(count) = result? {
+                    imported += count;
+                    claimed += 1;
+                }
+            }
+            tracing::debug!(
+                ?lane,
+                page,
+                depth,
+                claimed,
+                oldest_due_ms = age_ms,
+                offline,
+                "transfer recovery page"
+            );
+            if depth < RECOVERY_BATCH || claimed == 0 {
+                break;
+            }
+            tokio::task::yield_now().await;
         }
         Ok(imported)
+    }
+
+    async fn recover_candidate(
+        &self,
+        candidate: RecoveryWork,
+        rows: &[TransferInfo],
+        offline: bool,
+        allowed: Option<&HashSet<MediaKind>>,
+    ) -> Result<Option<usize>> {
+        let mut imported = 0;
+        // An ordinary completion holds this lock from its claim check
+        // through its final commit. Never issue a claim inside that span.
+        // Release before observation, renewal or retry bookkeeping.
+        let claimed = {
+            let waiting = Instant::now();
+            let _completion = self.completion_lock.lock().await;
+            tracing::trace!(
+                wait_ms = waiting.elapsed().as_millis(),
+                "transfer claim lock acquired"
+            );
+            self.db.claim_transfer_work(candidate).await?
+        };
+        let Some(mut lease) = claimed else {
+            return Ok(None);
+        };
+        let started = std::time::Instant::now();
+        if offline {
+            self.db
+                .defer_transfer_work(&lease, RecoveryOutcome::ClientUnavailable)
+                .await?;
+            return Ok(Some(0));
+        }
+        if lease.receipt {
+            let worker = self.recovery_worker(&lease);
+            match worker.recover_receipt(&lease, rows).await {
+                Ok(true) => {
+                    let claimed = {
+                        let _completion = self.completion_lock.lock().await;
+                        self.db.claim_receipted_import(&lease).await?
+                    };
+                    let Some(import) = claimed else {
+                        return Ok(Some(0));
+                    };
+                    lease = import;
+                }
+                result => {
+                    let outcome = if result.is_err() {
+                        RecoveryOutcome::Failed
+                    } else {
+                        RecoveryOutcome::Unconfirmed
+                    };
+                    self.db.defer_transfer_work(&lease, outcome).await?;
+                    tracing::debug!(
+                        ?outcome,
+                        elapsed_ms = started.elapsed().as_millis(),
+                        "submission awaiting reconciliation"
+                    );
+                    return Ok(Some(0));
+                }
+            }
+        }
+        let worker = self.recovery_worker(&lease);
+        // The catalog import future is large. Keep one copy outside the
+        // renewal loop's stack frame, including in debug builds.
+        let observe = Box::pin(worker.recover_target(&lease, rows, allowed));
+        let mut refresh = tokio::time::interval(Duration::from_secs(25));
+        refresh.tick().await;
+        let result = observe_lease(&self.db, &lease, observe, |cx| {
+            refresh.poll_tick(cx).map(|_| ())
+        })
+        .await?
+        .unwrap_or_else(|| Err(MonarrError::Policy("transfer lease ended".into())));
+        let outcome = match result {
+            Ok((count, mut status)) => {
+                imported += count;
+                // Run the read-only hold fallback on the unscoped `self.db`: a terminal
+                // `Seeding`/`Imported` transition deletes its own `transfer_recovery` row,
+                // consuming `worker.db`'s scoped claim before control returns here.
+                if matches!(status, RecoveryOutcome::InProgress)
+                    && self.db.get_transfer_hold(&lease.id).await?.is_some()
+                {
+                    status = RecoveryOutcome::Blocked;
+                }
+                status
+            }
+            Err(e) => {
+                tracing::debug!("transfer recovery held");
+                match e {
+                    MonarrError::Storage(_) | MonarrError::Io(_) => RecoveryOutcome::Blocked,
+                    MonarrError::Network(_) | MonarrError::NotFound(_) => {
+                        RecoveryOutcome::ClientUnavailable
+                    }
+                    _ => RecoveryOutcome::Failed,
+                }
+            }
+        };
+        tracing::debug!(?outcome,elapsed_ms=started.elapsed().as_millis(),pending_since=%lease.created_at,"transfer observation");
+        self.db.defer_transfer_work(&lease, outcome).await?;
+        Ok(Some(imported))
     }
 
     fn recovery_worker(&self, work: &RecoveryWork) -> Self {
@@ -274,6 +341,7 @@ impl MediaManager {
     pub async fn lock_transfer_publication(&self) -> TransferPublicationGuard {
         let completion = self.completion_lock.clone().lock_owned().await;
         TransferPublicationGuard {
+            epoch: Arc::clone(&self.publication_epoch),
             _visibility: self.transfer_visibility.clone().write_owned().await,
             _completion: Some(completion),
             _removing: None,
@@ -290,6 +358,7 @@ impl MediaManager {
     ) -> TransferPublicationGuard {
         if let Ok(completion) = self.completion_lock.clone().try_lock_owned() {
             return TransferPublicationGuard {
+                epoch: Arc::clone(&self.publication_epoch),
                 _visibility: self.transfer_visibility.clone().write_owned().await,
                 _completion: Some(completion),
                 _removing: None,
@@ -334,6 +403,7 @@ impl MediaManager {
                 };
                 if still_unrelated {
                     return TransferPublicationGuard {
+                        epoch: Arc::clone(&self.publication_epoch),
                         _visibility: visibility,
                         _completion: None,
                         _removing: Some(rem_guard),
@@ -466,6 +536,10 @@ mod tests {
     struct RecoveryMockBackend {
         instance: &'static str,
         rows: Mutex<HashMap<String, TransferInfo>>,
+        stall_inventory: AtomicBool,
+        stall_detail: AtomicBool,
+        entered: tokio::sync::Notify,
+        release: tokio::sync::Notify,
     }
 
     impl RecoveryMockBackend {
@@ -473,6 +547,10 @@ mod tests {
             Arc::new(Self {
                 instance,
                 rows: Mutex::new(HashMap::new()),
+                stall_inventory: AtomicBool::new(false),
+                stall_detail: AtomicBool::new(false),
+                entered: tokio::sync::Notify::new(),
+                release: tokio::sync::Notify::new(),
             })
         }
 
@@ -493,9 +571,17 @@ mod tests {
             self.instance
         }
         async fn list_transfers(&self) -> Result<Vec<TransferInfo>> {
+            if self.stall_inventory.swap(false, Ordering::SeqCst) {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
             Ok(self.rows.lock().unwrap().values().cloned().collect())
         }
         async fn get_transfer(&self, info_hash: &str) -> Result<Option<TransferInfo>> {
+            if self.stall_detail.swap(false, Ordering::SeqCst) {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
             Ok(self
                 .rows
                 .lock()
@@ -675,7 +761,37 @@ mod tests {
         backend.set_transfer(initial_info.clone());
         db.accept_torrent(&attempt.job_id, &initial_info).await?;
 
-        assert_eq!(mgr.reconcile_pending_imports(None).await?, 1);
+        // A second client never replies until explicitly released. A
+        // receipt needs the full fleet but the first import has an owner.
+        let slow = RecoveryMockBackend::new("offline");
+        slow.stall_inventory.store(true, Ordering::SeqCst);
+        mgr.transfers.register_backend(slow.clone()).await;
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO transfer_recovery(kind,id,info_hash,attempt_id,created_at)
+             VALUES('receipt','unknown','not-the-same-hash','unknown','now')",
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))
+        })
+        .await?;
+        let observer = mgr.clone();
+        let sweep = tokio::spawn(async move { observer.reconcile_pending_imports(None).await });
+        tokio::time::timeout(Duration::from_secs(4), async {
+            slow.entered.notified().await;
+            while db
+                .list_media_files(Some(item.id.clone()))
+                .await
+                .unwrap()
+                .is_empty()
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("scoped import must precede the stalled inventory reply");
+        assert!(!sweep.is_finished());
+        slow.release.notify_one();
+        assert_eq!(sweep.await.unwrap()?, 1);
         assert_eq!(db.list_media_files(Some(item.id.clone())).await?.len(), 1);
         assert_eq!(
             db.bindings_for_attempt(hash, Some(&attempt.job_id)).await?[0].state,
@@ -727,7 +843,13 @@ mod tests {
         assert!(read_import_recovery_state(&db, &attempt.job_id)
             .await?
             .is_none());
-        assert!(db.transfer_work(true).await?.is_empty());
+        let remaining = db.transfer_work(true).await?;
+        assert_eq!(remaining.len(), 1);
+        assert!(remaining[0].receipt);
+        assert_eq!(
+            remaining[0].id, "unknown",
+            "unconfirmed receipt remains held"
+        );
         Ok(())
     }
 
@@ -817,7 +939,17 @@ mod tests {
         backend.set_transfer(info.clone());
         db.accept_torrent(&attempt.job_id, &info).await?;
 
-        assert_eq!(mgr.reconcile_pending_imports(None).await?, 0);
+        backend.stall_detail.store(true, Ordering::SeqCst);
+        let observer = mgr.clone();
+        let sweep = tokio::spawn(async move { observer.reconcile_pending_imports(None).await });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            backend.entered.notified().await;
+            drop(mgr.lock_transfer_publication().await);
+        })
+        .await
+        .expect("slow inspection does not own the publication lock");
+        backend.release.notify_one();
+        assert_eq!(sweep.await.unwrap()?, 0);
         let (outcome1, failures1, _) = read_import_recovery_state(&db, &attempt.job_id)
             .await?
             .expect("downloading transfer must remain queued");
@@ -830,6 +962,43 @@ mod tests {
             .expect("downloading transfer must remain queued");
         assert_eq!(outcome2.as_deref(), Some("waiting"));
         assert_eq!(failures2, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn recovery_drains_1024_due_rows_once_without_timer_wakes() -> Result<()> {
+        let dir = tempdir()?;
+        let db = Database::open(&dir.path().join("library.db"))?;
+        let events = EventBus::new(16);
+        let mgr = MediaManager::new(
+            MediaConfig::default(),
+            ImportMode::Hardlink,
+            db.clone(),
+            StorageEngine::new(db.clone()),
+            IndexerHub::from_configs(&[], db.clone(), events.clone())?,
+            TransferRouter::new(ExternalClientsConfig::default()),
+            events,
+        );
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "WITH RECURSIVE jobs(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM jobs WHERE i<1024)
+             INSERT INTO transfer_recovery(kind,id,info_hash,created_at)
+             SELECT 'import',printf('%05d',i),printf('%040x',i),'now' FROM jobs",
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))
+        })
+        .await?;
+        let started = Instant::now();
+        assert_eq!(mgr.recover_transfer_work(None, false).await?, 0);
+        eprintln!(
+            "1024 recovery claims and deferrals in {:?}",
+            started.elapsed()
+        );
+        let observed = db.with_conn(|conn| conn.query_row(
+            "SELECT count(*) FROM transfer_recovery WHERE revision>0 AND failures=1 AND last_outcome='offline' AND lease_until_ms=0",
+            [], |row| row.get::<_, i64>(0),
+        ).map_err(|e| MonarrError::Database(e.to_string()))).await?;
+        assert_eq!(observed, 1024);
         Ok(())
     }
 
@@ -892,6 +1061,21 @@ mod tests {
         assert!(read_import_recovery_state(&db, &binding.id)
             .await?
             .is_some());
+
+        // A slow but live producer is indistinguishable from a crash until expiry.
+        assert!(db.transfer_work(true).await?.is_empty());
+        assert_eq!(mgr.reconcile_pending_imports(None).await?, 0);
+        assert_eq!(
+            db.list_transfer_bindings_for_item(&item.id).await?[0].state,
+            TransferBindingState::Snatched
+        );
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "UPDATE transfer_recovery SET lease_until_ms=0,due_ms=0 WHERE id='nzb-stub-1'",
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))
+        })
+        .await?;
 
         assert_eq!(mgr.reconcile_pending_imports(None).await?, 0);
         assert!(read_import_recovery_state(&db, &binding.id)

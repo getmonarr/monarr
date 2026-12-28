@@ -209,7 +209,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::task::JoinHandle;
@@ -409,9 +409,18 @@ impl Drop for ActiveCompletionHashGuard {
 }
 
 pub struct TransferPublicationGuard {
+    epoch: Arc<AtomicU64>,
     _visibility: tokio::sync::OwnedRwLockWriteGuard<()>,
     _completion: Option<tokio::sync::OwnedMutexGuard<()>>,
     _removing: Option<ActiveRemovalHashesGuard>,
+}
+
+impl Drop for TransferPublicationGuard {
+    fn drop(&mut self) {
+        // Invalidate observations that overlapped operator changes while
+        // the publication and removal guards are still held.
+        self.epoch.fetch_add(1, Ordering::Release);
+    }
 }
 
 /// Polymorphic `*arr` catalog manager unifying TV, Movies, Music, Books, and Subtitles
@@ -446,6 +455,7 @@ pub struct MediaManager {
     removing_hashes: Arc<std::sync::Mutex<HashMap<String, usize>>>,
     // Read-only vetoes can overlap import verification, but not operator changes.
     transfer_visibility: Arc<tokio::sync::RwLock<()>>,
+    publication_epoch: Arc<AtomicU64>,
     #[cfg(any(feature = "tv", feature = "movies"))]
     item_dispatch_locks:
         Arc<std::sync::Mutex<HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>>,
@@ -604,6 +614,7 @@ impl MediaManager {
             active_completion_hash: Arc::new(std::sync::Mutex::new(None)),
             removing_hashes: Arc::new(std::sync::Mutex::new(HashMap::new())),
             transfer_visibility: Arc::new(tokio::sync::RwLock::new(())),
+            publication_epoch: Arc::new(AtomicU64::new(0)),
             #[cfg(any(feature = "tv", feature = "movies"))]
             item_dispatch_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
             pending_vault: Arc::new(std::sync::OnceLock::new()),
@@ -4125,18 +4136,8 @@ impl MediaManager {
         if allowed_kinds.is_some_and(HashSet::is_empty) {
             return Ok(TargetProcessResult::in_progress());
         }
-        let _guard = self.completion_lock.lock().await;
-        let norm_hash = info_hash.trim().to_ascii_lowercase();
-        if self
-            .removing_hashes
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains_key(&norm_hash)
-        {
-            return Ok(TargetProcessResult::in_progress());
-        }
-        let _active_hash =
-            ActiveCompletionHashGuard::enter(Arc::clone(&self.active_completion_hash), norm_hash);
+        let observed_epoch = self.publication_epoch.load(Ordering::Acquire);
+        let mut observed_route = None;
         let owner = self.db.usenet_job_instance(info_hash).await?;
         let torrent = match reference {
             Some(r) if r.info_hash.eq_ignore_ascii_case(info_hash) && owner.is_none() => {
@@ -4155,6 +4156,101 @@ impl MediaManager {
             return Ok(TargetProcessResult::in_progress());
         }
         let scoped_path;
+        // No remote client may keep unrelated claims, completions or
+        // operator changes waiting behind the publication mutex.
+        let observed_detail = if owner.is_some() {
+            None
+        } else if let Some(attempt) = &torrent {
+            // An event may arrive before the receipt or from a sibling client.
+            // Use only the recorded owner's manifest and path.
+            if attempt.remote_id.is_none() {
+                return Ok(TargetProcessResult::in_progress());
+            }
+            let Some(backend) = self
+                .transfers
+                .backend_for_instance(&attempt.instance_id)
+                .await
+            else {
+                return Ok(TargetProcessResult::in_progress());
+            };
+            if !backend.owns_attempt(&attempt.reference()?) {
+                return Err(MonarrError::Policy("torrent owner changed".into()));
+            }
+            let mut detail =
+                tokio::time::timeout(Duration::from_secs(15), backend.inspect_transfer(info_hash))
+                    .await
+                    .map_err(|_| MonarrError::Network("Transfer inspection timed out".into()))??;
+            if detail.info.instance_id.is_empty() {
+                detail.info.instance_id = backend.instance_id().to_owned();
+            }
+            if !attempt.owns_live_row(&detail.info) {
+                return Err(MonarrError::Policy(
+                    "torrent completion identity changed".into(),
+                ));
+            }
+            if detail.info.progress != 1.0
+                || !matches!(
+                    detail.info.state,
+                    TransferState::Seeding | TransferState::Completed | TransferState::Paused
+                )
+            {
+                return Ok(TargetProcessResult::in_progress());
+            }
+            observed_route = Some(backend);
+            Some(detail)
+        } else {
+            match tokio::time::timeout(
+                Duration::from_secs(15),
+                self.transfers.inspect_transfer(info_hash),
+            )
+            .await
+            .map_err(|_| MonarrError::Network("Transfer inspection timed out".into()))?
+            {
+                Ok(detail) => Some(detail),
+                Err(MonarrError::NotFound(_)) => None,
+                Err(error) => return Err(error),
+            }
+        };
+        let waiting = Instant::now();
+        let _guard = self.completion_lock.lock().await;
+        let norm_hash = info_hash.trim().to_ascii_lowercase();
+        if self
+            .removing_hashes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&norm_hash)
+        {
+            return Ok(TargetProcessResult::in_progress());
+        }
+        let _active_hash =
+            ActiveCompletionHashGuard::enter(Arc::clone(&self.active_completion_hash), norm_hash);
+        tracing::trace!(
+            wait_ms = waiting.elapsed().as_millis(),
+            "transfer publication lock acquired"
+        );
+        if self.publication_epoch.load(Ordering::Acquire) != observed_epoch
+            || self.db.usenet_job_instance(info_hash).await? != owner
+        {
+            return Ok(TargetProcessResult::in_progress());
+        }
+        // Revalidate the generation, endpoint, live row and recovery claim
+        // after the unlocked read. A replacement never inherits its result.
+        if let Some(attempt) = &torrent {
+            let current = self.db.active_attempt(&attempt.reference()?).await?;
+            let route = self
+                .transfers
+                .backend_for_instance(&current.instance_id)
+                .await;
+            if !matches!((&observed_route, &route), (Some(before), Some(after)) if Arc::ptr_eq(before, after))
+                || !observed_detail
+                    .as_ref()
+                    .is_some_and(|d| current.owns_live_row(&d.info))
+            {
+                return Ok(TargetProcessResult::in_progress());
+            }
+        } else if owner.is_none() && self.db.torrent_attempt(info_hash).await?.is_some() {
+            return Ok(TargetProcessResult::in_progress());
+        }
         let mut live_detail = if let Some(instance) = &owner {
             let Some(backend) = self.transfers.backend_for_instance(instance).await else {
                 return Ok(TargetProcessResult::in_progress());
@@ -4177,46 +4273,8 @@ impl MediaManager {
                 info: *info,
                 ..Default::default()
             })
-        } else if let Some(attempt) = &torrent {
-            // An event may arrive before the receipt or from a sibling client.
-            // Use only the recorded owner's manifest and path.
-            if attempt.remote_id.is_none() {
-                return Ok(TargetProcessResult::in_progress());
-            }
-            let Some(backend) = self
-                .transfers
-                .backend_for_instance(&attempt.instance_id)
-                .await
-            else {
-                return Ok(TargetProcessResult::in_progress());
-            };
-            if !backend.owns_attempt(&attempt.reference()?) {
-                return Err(MonarrError::Policy("torrent owner changed".into()));
-            }
-            let mut detail = backend.inspect_transfer(info_hash).await?;
-            if detail.info.instance_id.is_empty() {
-                detail.info.instance_id = backend.instance_id().to_owned();
-            }
-            if !attempt.owns_live_row(&detail.info) {
-                return Err(MonarrError::Policy(
-                    "torrent completion identity changed".into(),
-                ));
-            }
-            if detail.info.progress != 1.0
-                || !matches!(
-                    detail.info.state,
-                    TransferState::Seeding | TransferState::Completed | TransferState::Paused
-                )
-            {
-                return Ok(TargetProcessResult::in_progress());
-            }
-            Some(detail)
         } else {
-            match self.transfers.inspect_transfer(info_hash).await {
-                Ok(detail) => Some(detail),
-                Err(MonarrError::NotFound(_)) => None,
-                Err(error) => return Err(error),
-            }
+            observed_detail
         };
         let mut bindings = self
             .db
@@ -5508,15 +5566,27 @@ impl MediaManager {
         let mut next_lag_recovery = tokio::time::Instant::now();
         let mut lagged = false;
         let repair_running = Arc::new(AtomicBool::new(false));
+        // Dropping the loop cancels outstanding observers. A single sweep
+        // owns its bounded page workers even when ticks and lag events overlap.
+        let mut sweeps = tokio::task::JoinSet::new();
         loop {
             tokio::select! {
                 _ = cancel.cancelled() => break,
+                done = sweeps.join_next(), if !sweeps.is_empty() => {
+                    if !matches!(done, Some(Ok(Ok(_)))) {
+                        warn!("Could not reconcile pending imports");
+                    }
+                    if lagged { reconcile.reset_immediately(); }
+                }
                 _ = reconcile.tick() => {
                     let allowed = enforce_active_kinds.then(|| self.active_kinds_snapshot());
-                    if self.media_cfg().auto_import_on_complete {
-                        if let Err(e) = self.recover_transfer_work(allowed.as_ref(),std::mem::take(&mut lagged)).await {
-                            warn!(error = %e, "could not reconcile pending imports");
-                        }
+                    if self.media_cfg().auto_import_on_complete && sweeps.is_empty() {
+                        let manager = self.clone();
+                        let domains = allowed.clone();
+                        let retry = std::mem::take(&mut lagged);
+                        sweeps.spawn(async move {
+                            manager.recover_transfer_work(domains.as_ref(),retry).await
+                        });
                     }
                     if repair_running
                         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)

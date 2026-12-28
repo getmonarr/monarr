@@ -267,8 +267,57 @@ fn next_revision(tx: &Transaction<'_>) -> Result<i64> {
     .map_err(db_error)
 }
 
-const DUE: &str = "SELECT kind,id,info_hash,attempt_id,revision,created_at FROM transfer_recovery
-                 WHERE due_ms<=?1 AND lease_until_ms<=?2 ORDER BY due_ms,kind,id LIMIT ?3";
+/// Protect the gap between reserving the catalog target and storing the
+/// first native checkpoint. Even an explicit retry respects a live lease.
+pub(crate) fn lease_native_producer(tx: &Transaction<'_>, id: &str, hash: &str) -> Result<()> {
+    let revision = next_revision(tx)?;
+    let expires = Utc::now().timestamp_millis() + LEASE_MS;
+    let changed = tx.execute(
+        "UPDATE transfer_recovery SET revision=?3,due_ms=?4,lease_until_ms=?4,last_outcome='submitting'
+         WHERE kind='import' AND id=?1 AND info_hash=?2 AND attempt_id='' AND revision=0",
+        params![id,hash,revision,expires],
+    ).map_err(db_error)?;
+    if changed != 1 {
+        return Err(MonarrError::Policy(
+            "Missing native submission reservation".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// The first checkpoint and the producer hand-off must commit together.
+/// An expired or superseded producer can never finish a later binding.
+/// Permit a legacy binding only if no producer or recovery worker ever claimed it.
+pub(crate) fn release_native_producer(tx: &Transaction<'_>, id: &str, hash: &str) -> Result<bool> {
+    let revision = next_revision(tx)?;
+    Ok(tx
+        .execute(
+            "UPDATE transfer_recovery SET revision=?3,due_ms=0,lease_until_ms=0,last_outcome=NULL
+         WHERE kind='import' AND id=?1 AND info_hash=?2 AND attempt_id=''
+           AND ((last_outcome='submitting' AND lease_until_ms>?4)
+             OR (revision=0 AND last_outcome IS NULL AND lease_until_ms=0))",
+            params![id, hash, revision, Utc::now().timestamp_millis()],
+        )
+        .map_err(db_error)?
+        == 1)
+}
+
+/// Inventory-dependent rows must not occupy all the slots for imports
+/// that already have an authoritative client or a native manifest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecoveryLane {
+    Scoped,
+    Inventory,
+}
+
+const DUE: &str =
+    "SELECT kind,id,info_hash,attempt_id,revision,created_at,due_ms FROM transfer_recovery r
+                 WHERE due_ms<=?1 AND lease_until_ms<=?2
+                 AND (?4 IS NULL OR kind='receipt' OR attempt_id='' OR NOT EXISTS(
+                     SELECT 1 FROM transfer_recovery pending WHERE pending.kind='receipt' AND pending.id=r.attempt_id))
+                 AND (?4 IS NULL OR ?4 = (kind='import' AND (attempt_id<>'' OR EXISTS(
+                     SELECT 1 FROM usenet_jobs j WHERE j.info_hash=r.info_hash))))
+                 ORDER BY due_ms,kind,id LIMIT ?3";
 
 impl Database {
     /// Run inside the publication transaction immediately before its durable
@@ -297,13 +346,45 @@ impl Database {
 
     /// An explicit retry can bypass a delay, but cannot take a live lease.
     pub async fn transfer_work(&self, retry_now: bool) -> Result<Vec<RecoveryWork>> {
+        let through = if retry_now {
+            i64::MAX
+        } else {
+            Utc::now().timestamp_millis()
+        };
+        self.transfer_work_page(None, through)
+            .await
+            .map(|(page, _)| page)
+    }
+
+    /// Use one cutoff throughout a sweep. Deferrals made while handling a
+    /// page belong to a future sweep, even if the current one runs slowly.
+    pub async fn transfer_work_page(
+        &self,
+        lane: Option<RecoveryLane>,
+        through: i64,
+    ) -> Result<(Vec<RecoveryWork>, i64)> {
         self.with_conn(move |conn| {
             let now = Utc::now().timestamp_millis();
             let mut st = conn.prepare_cached(DUE).map_err(db_error)?;
+            let mut oldest_due_ms = now;
             let rows = st
                 .query_map(
-                    params![if retry_now { i64::MAX } else { now }, now, RECOVERY_BATCH],
+                    params![
+                        through,
+                        now,
+                        RECOVERY_BATCH,
+                        lane.map(|l| l == RecoveryLane::Scoped)
+                    ],
                     |row| {
+                        let due = row.get::<_, i64>(6)?;
+                        let due = if due == 0 {
+                            chrono::DateTime::parse_from_rfc3339(&row.get::<_, String>(5)?)
+                                .map(|d| d.timestamp_millis())
+                                .unwrap_or(now)
+                        } else {
+                            due
+                        };
+                        oldest_due_ms = oldest_due_ms.min(due);
                         let owner: String = row.get(3)?;
                         Ok(RecoveryWork {
                             id: row.get(1)?,
@@ -316,7 +397,10 @@ impl Database {
                     },
                 )
                 .map_err(db_error)?;
-            rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db_error)
+            let page = rows
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(db_error)?;
+            Ok((page, now.saturating_sub(oldest_due_ms)))
         })
         .await
     }
@@ -333,7 +417,8 @@ impl Database {
             let now = Utc::now().timestamp_millis();
             let changed = tx
                 .execute(
-                    "UPDATE transfer_recovery SET revision=?9,due_ms=?1,lease_until_ms=?1
+                    "UPDATE transfer_recovery SET revision=?9,due_ms=?1,lease_until_ms=?1,
+                      last_outcome=CASE WHEN last_outcome='submitting' THEN 'checking_submission' ELSE last_outcome END
                  WHERE kind=?2 AND id=?3 AND revision=?4 AND lease_until_ms<=?5 AND info_hash=?6
                     AND attempt_id=?7 AND created_at=?8",
                     params![
@@ -1044,7 +1129,7 @@ mod tests {
           INSERT INTO transfer_bindings(id,info_hash,catalog_item_id,release_title,created_at,updated_at)
           SELECT printf('%05d',v),printf('%040x',v),'a','m','now','now' FROM n;").map_err(db_error)?;
         let mut st=conn.prepare(&format!("EXPLAIN QUERY PLAN {DUE}")).map_err(db_error)?;
-        let plan=st.query_map(params![1,1,32],|r|r.get::<_,String>(3)).map_err(db_error)?.collect::<rusqlite::Result<Vec<_>>>().map_err(db_error)?;
+        let plan=st.query_map(params![1,1,32,true],|r|r.get::<_,String>(3)).map_err(db_error)?.collect::<rusqlite::Result<Vec<_>>>().map_err(db_error)?;
         assert!(plan.iter().any(|v|v.contains("transfer_recovery_due")) && !plan.iter().any(|v|v.contains("TEMP B-TREE")),"{plan:?}");
         Ok(())
     }).await?;
