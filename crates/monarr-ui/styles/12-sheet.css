@@ -510,3 +510,16 @@
   .vod-search-clr, .vod-az .chip { min-width: 44px; }
   .vod-page input[type="search"], .vod-pg-jump > input { font-size: 1rem; }
 }
+
+.section-options { display: contents; }
+.section-picker { display: none; }
+@media (max-width: 700px) {
+  .subnav-bar .section-picker + .subnav-tabs, .lt-header .section-picker + .lt-tabs { display: none; }
+  .section-picker {
+    display: flex; align-items: center; gap: 12px; width: 100%; min-width: 0;
+    padding: 4px var(--gutter, 12px); color: var(--ink-2); font-size: var(--text-sm);
+  }
+  .section-picker span { flex: 0 0 4.5rem; }
+  .section-picker select { flex: 1; min-width: 0; width: 0; min-height: 44px; color: var(--ink-1); font-weight: 600; }
+  .lt-header .section-picker { padding-inline: 0; }
+}

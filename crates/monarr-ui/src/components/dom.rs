@@ -1248,12 +1248,7 @@ pub fn field_input_ty(
     placeholder: &'static str,
     sig: RwSignal<String>,
 ) -> AnyView {
-    let mut kids = Vec::with_capacity(2);
-    if !label.is_empty() {
-        kids.push(label_for("", label.to_string()));
-    }
-    kids.push(input_sig(ty, "", placeholder, sig));
-    el("field", kids)
+    labelled_control(label, input_sig(ty, "", placeholder, sig))
 }
 
 #[inline(never)]
@@ -1262,12 +1257,17 @@ pub fn field_select(
     sig: RwSignal<String>,
     opts: &'static [(&'static str, &'static str)],
 ) -> AnyView {
-    let mut kids = Vec::with_capacity(2);
-    if !label.is_empty() {
-        kids.push(label_for("", label.to_string()));
+    labelled_control(label, select_static("", label, sig, opts))
+}
+
+/// A field with one control gets a clickable, persistent name without a global ID.
+#[inline(never)]
+pub fn labelled_control(label: &'static str, control: AnyView) -> AnyView {
+    if label.is_empty() {
+        return el1("field", control);
     }
-    kids.push(select_static("", label, sig, opts));
-    el("field", kids)
+    view! {<label class="field"><span class="field-label">{label}</span>{control}</label>}
+        .into_any()
 }
 
 #[inline(never)]
@@ -1311,16 +1311,11 @@ fn segmented_cb_boxed(
         .into_iter()
         .map(|(val, lbl)| {
             let cb = on_pick.clone();
-            btn_dyn_boxed(
-                Box::new(move || {
-                    if active.get() == val {
-                        "seg-btn active"
-                    } else {
-                        "seg-btn"
-                    }
-                }),
-                Box::new(|| false),
-                Box::new(move || lbl.to_string()),
+            btn_pressed_dyn(
+                "seg-btn",
+                "seg-btn active",
+                Box::new(move || active.get() == val),
+                lbl.into(),
                 Box::new(move || cb(val)),
             )
         })

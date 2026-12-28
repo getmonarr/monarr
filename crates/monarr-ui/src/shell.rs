@@ -1370,6 +1370,19 @@ fn private_notice(app: AppState) -> AnyView {
 }
 
 #[inline(never)]
+fn skip_navigation() -> AnyView {
+    view! {
+        <a class="skip-nav" href="#main-content" on:click=move |ev| {
+            ev.prevent_default();
+            if let Some(main) = crate::api::document().get_element_by_id("main-content")
+                .and_then(|el| wasm_bindgen::JsCast::dyn_into::<web_sys::HtmlElement>(el).ok()) {
+                let _ = main.focus();
+            }
+        }>"Skip to content"</a>
+    }
+    .into_any()
+}
+
 pub fn admin_shell(children: AnyView) -> AnyView {
     let app = expect_context::<AppState>();
 
@@ -1432,6 +1445,7 @@ pub fn admin_shell(children: AnyView) -> AnyView {
 
     view! {
         <div class="app-shell">
+            {skip_navigation()}
             <header class="app-topbar">
                 <a class="brand" href="/overview" aria-label="Monarr home"
                     on:click=move |ev| {
@@ -1452,11 +1466,11 @@ pub fn admin_shell(children: AnyView) -> AnyView {
                         type="button"
                         aria-label="Search or jump to…"
                         on:click=move |_| app.cmd_open.set(true)
-                        title="Find anything (⌘K)"
+                        title="Find a page, action or title (Ctrl+K or ⌘K)"
                     >
                         {dom::icon(IconKind::Search, 18)}
                         <span class="tool-word">"Find"</span>
-                        <kbd>"⌘K"</kbd>
+                        <kbd>{if js_sys::Reflect::get(&crate::api::window().navigator(), &"platform".into()).ok().and_then(|p|p.as_string()).is_some_and(|p|p.starts_with("Mac")) {"⌘K"} else {"Ctrl K"}}</kbd>
                     </button>
                     <button
                         class="privacy-pill"
@@ -1721,7 +1735,7 @@ pub fn admin_shell(children: AnyView) -> AnyView {
                 Box::new(move || modules_popover_view(app)),
             )}
 
-            <main class="app-main">
+            <main id="main-content" tabindex="-1" class="app-main">
                 {private_notice(app)}
                 {ws_disconnect_banner(app)}
                 {shell_sync_banner(app)}
@@ -1756,6 +1770,7 @@ pub fn portal_shell(children: AnyView) -> AnyView {
     };
     view! {
         <div class="portal-shell">
+            {skip_navigation()}
             <header class="portal-header">
                 <div class="flex">
                     <span class="brand-badge">{dom::icon(IconKind::Brand, 18)}</span>
@@ -1782,7 +1797,7 @@ pub fn portal_shell(children: AnyView) -> AnyView {
                 </div>
             </header>
 
-            <main class="portal-main">
+            <main id="main-content" tabindex="-1" class="portal-main">
                 {private_notice(app)}
                 {children}
             </main>

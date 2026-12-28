@@ -97,17 +97,26 @@ pub fn LiveTvWorkspace(sub: Signal<LiveTvSubTab>) -> impl IntoView {
         last_loaded_ms,
     };
 
-    let tabs: Vec<AnyView> = [
+    let destinations = [
         (LiveTvSubTab::Dashboard, "Now Playing"),
         (LiveTvSubTab::Guide, "Guide"),
         (LiveTvSubTab::Dvr, "DVR"),
         (LiveTvSubTab::Studio, "Channels"),
         (LiveTvSubTab::Vod, "On Demand"),
         (LiveTvSubTab::Endpoints, "Sources & Clients"),
-    ]
-    .into_iter()
-    .map(|(t, lbl)| lt_tab_btn(app, sub, t, lbl))
-    .collect();
+    ];
+    let picker = crate::shell::nav::section_picker(
+        app,
+        "Live TV",
+        &destinations
+            .iter()
+            .map(|(t, l)| (Route::Ops(OpsTab::LiveTv(*t)), *l))
+            .collect::<Vec<_>>(),
+    );
+    let tabs = destinations
+        .into_iter()
+        .map(|(t, lbl)| lt_tab_btn(app, sub, t, lbl))
+        .collect();
 
     let status_pill = k::dyn_v(Box::new(move || {
         let live = app.livetv_telemetry.get();
@@ -149,8 +158,9 @@ pub fn LiveTvWorkspace(sub: Signal<LiveTvSubTab>) -> impl IntoView {
         )
     }));
 
-    let header = crate::components::dom::el2(
+    let header = crate::components::dom::el3(
         "lt-header",
+        picker,
         dom::el_role("lt-tabs", "tablist", "Live TV sections".into(), false, tabs),
         crate::components::dom::el2(
             "lt-header-right",

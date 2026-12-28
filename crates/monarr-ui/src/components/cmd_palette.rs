@@ -284,42 +284,42 @@ pub fn cmd_palette() -> AnyView {
                 ),
                 (
                     "Library · TV Series",
-                    "g l · Posters, A-Z Wall, Mass Edit",
+                    "Browse series, seasons and episodes",
                     Route::Library(LibraryTab::Tv),
                 ),
                 (
                     "Library · Movies",
-                    "Posters, Collections, Exclusions",
+                    "Browse movies and manage downloads",
                     Route::Library(LibraryTab::Movies),
                 ),
                 (
                     "Library · Duplicates & cleanup",
-                    "Delete duplicate 1080p, 720p, and same-resolution files grouped by show",
+                    "Compare copies and review what to keep before deleting",
                     Route::Library(LibraryTab::Duplicates),
                 ),
                 (
                     "Library · Storage & seeding",
-                    "Replacement policy, tracker rules, ratio, rare seeds and bonuses",
+                    "See what uses space and why files are protected",
                     Route::Library(LibraryTab::Storage),
                 ),
                 (
                     "Library · YouTube & Feeds",
-                    "Channels, Playlists, Quick Grab",
+                    "Follow a channel, playlist or podcast",
                     Route::Library(LibraryTab::Youtube),
                 ),
                 (
                     "Library · All Media",
-                    "TV, Movies, YouTube & Feeds",
+                    "g l · Browse your library, import folders or edit titles",
                     Route::Library(LibraryTab::All),
                 ),
                 (
                     "Library · Collections & Overlays",
-                    "Smart Collections & Poster Studio",
+                    "Group titles and add labels to posters",
                     Route::Library(LibraryTab::Collections),
                 ),
                 (
                     "Calendar",
-                    "g c · Month, Week, Agenda, Radar",
+                    "g c · See release dates and upcoming premieres",
                     Route::Library(LibraryTab::Schedule),
                 ),
                 (
@@ -344,42 +344,42 @@ pub fn cmd_palette() -> AnyView {
                 ),
                 (
                     "Activity · Transfers",
-                    "g p · Pipeline, downloads and seeding",
+                    "g p · Track downloads and sharing",
                     Route::Pipeline(PipelineTab::Transfers),
                 ),
                 (
                     "Activity · Wanted & Subtitles",
-                    "Missing, Cutoff, Unreleased, Subtitles",
+                    "Find missing releases, upgrades and subtitles",
                     Route::Pipeline(PipelineTab::Wanted),
                 ),
                 (
                     "Activity · Cross-Seed",
-                    "Piece SHA-1 & Season-Pack Matcher",
+                    "Check whether existing files can seed another torrent",
                     Route::Pipeline(PipelineTab::CrossSeed),
                 ),
                 (
                     "Activity · History & Blocklist",
-                    "Grab History & Blocklist",
+                    "Review past downloads and blocked releases",
                     Route::Pipeline(PipelineTab::History),
                 ),
                 (
                     "Swarm Globe",
-                    "g g · Live 3D/2D Zero-IP Peer Map",
+                    "g g · See where transfer connections are located",
                     Route::Globe,
                 ),
                 (
                     "Manage · Seeding protection",
-                    "g x · Safety Ledger, Prunes, BTN",
+                    "g x · Check sharing obligations before removing transfers",
                     Route::Ops(OpsTab::Guardian),
                 ),
                 (
                     "Manage · Automation & IRC",
-                    "IRC Monitor, Hygiene, Retention, Alerts",
+                    "Watch release announcements and manage scheduled work",
                     Route::Ops(OpsTab::Automation),
                 ),
                 (
                     "Manage · Plex Server",
-                    "PIN OAuth, Drift Audit, Sessions",
+                    "Connect Plex and check who is watching",
                     Route::Ops(OpsTab::Plex),
                 ),
                 (
@@ -413,23 +413,23 @@ pub fn cmd_palette() -> AnyView {
                     Route::Ops(OpsTab::LiveTv(LiveTvSubTab::Endpoints)),
                 ),
                 (
-                    "Manage · Indexers & Scorer",
-                    "g s · Indexer Hub & Scorer Lab",
+                    "Manage · Search sources",
+                    "Manage indexers and compare release scores",
                     Route::Settings(SettingsTab::Indexers),
                 ),
                 (
-                    "Manage · Profiles & Naming",
-                    "Quality, Custom Formats, Naming",
+                    "Manage · Media preferences",
+                    "Quality profiles, naming, formats and subtitles",
                     Route::Settings(SettingsTab::Profiles),
                 ),
                 (
                     "Manage · Secrets Vault",
-                    "AES-256-GCM Credentials & Passkey Extractor",
+                    "Store passwords and API keys",
                     Route::Settings(SettingsTab::Vault),
                 ),
                 (
                     "Manage · Setup & Modules",
-                    "Setup Guide, Modules & *arr Port",
+                    "g s · Check folders, connect download clients and manage modules",
                     Route::Settings(SettingsTab::Setup),
                 ),
                 (
@@ -847,7 +847,7 @@ pub fn cmd_palette() -> AnyView {
                                         <tbody>
                                             <tr><td><kbd>"⌘K / Ctrl+K"</kbd></td><td>"Open Command Palette"</td></tr>
                                             <tr><td><kbd>"g o"</kbd></td><td>"Home"</td></tr>
-                                            <tr><td><kbd>"g l"</kbd></td><td>"Library (TV Series)"</td></tr>
+                                            <tr><td><kbd>"g l"</kbd></td><td>"Library (All media)"</td></tr>
                                             <tr><td><kbd>"g c"</kbd></td><td>"Calendar"</td></tr>
                                             <tr><td><kbd>"g r"</kbd></td><td>"Discover & Requests"</td></tr>
                                             <tr><td><kbd>"g p"</kbd></td><td>"Activity (Transfers)"</td></tr>
@@ -859,9 +859,9 @@ pub fn cmd_palette() -> AnyView {
                                                     view! { <tr><td><kbd>"g v"</kbd></td><td>"Manage (Live TV Dashboard)"</td></tr> }.into_any()
                                                 },
                                             )}
-                                            <tr><td><kbd>"g s"</kbd></td><td>"Manage (Indexers & Scorer)"</td></tr>
+                                            <tr><td><kbd>"g s"</kbd></td><td>"Manage (Setup & modules)"</td></tr>
                                             <tr><td><kbd>"g t"</kbd></td><td>"Manage (Migration)"</td></tr>
-                                            <tr><td><kbd>"Shift+I"</kbd></td><td>"Toggle Incognito Screenshot Mask"</td></tr>
+                                            <tr><td><kbd>"Shift+I"</kbd></td><td>"Toggle Private mode"</td></tr>
                                             <tr><td><kbd>"?"</kbd></td><td>"Toggle Shortcuts Help"</td></tr>
                                         </tbody>
                                     </table>

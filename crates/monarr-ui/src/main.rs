@@ -93,6 +93,23 @@ fn App() -> impl IntoView {
     );
     notify.forget();
 
+    // Keep tabs and history recognizable without including a title, account or file.
+    Effect::new(move |_| {
+        let auth = app.auth.get();
+        let screen = if !auth.unlocked {
+            "Sign in"
+        } else if auth.is_admin {
+            app.route.get().title()
+        } else {
+            match app.route.get() {
+                Route::Requests(RequestsTab::Requests) => "My requests",
+                Route::Requests(RequestsTab::Issues) => "Issues",
+                _ => "Discover",
+            }
+        };
+        api::document().set_title(&format!("{screen} · Monarr"));
+    });
+
     // Browser back / forward (popstate)
     {
         let on_pop = Closure::<dyn FnMut()>::new(move || {
@@ -163,14 +180,16 @@ fn App() -> impl IntoView {
                 if armed {
                     match key.to_ascii_lowercase().as_str() {
                         "o" => app.navigate(Route::Overview),
-                        "l" => app.navigate(Route::Library(LibraryTab::Tv)),
+                        "l" => app.navigate(Route::Library(LibraryTab::All)),
                         "c" => app.navigate(Route::Library(LibraryTab::Schedule)),
                         "r" => app.navigate(Route::Requests(RequestsTab::Discover)),
                         "p" => app.navigate(Route::Pipeline(PipelineTab::Transfers)),
                         "g" => app.navigate(Route::Globe),
                         "x" => app.navigate(Route::Ops(OpsTab::Guardian)),
-                        "v" => app.navigate(Route::Ops(OpsTab::LiveTv(LiveTvSubTab::Dashboard))),
-                        "s" => app.navigate(Route::Settings(SettingsTab::Indexers)),
+                        "v" if app.is_module_compiled("live-tv") => {
+                            app.navigate(Route::Ops(OpsTab::LiveTv(LiveTvSubTab::Dashboard)))
+                        }
+                        "s" => app.navigate(Route::Settings(SettingsTab::Setup)),
                         "t" => app.navigate(Route::Settings(SettingsTab::Transition)),
                         _ => {}
                     }

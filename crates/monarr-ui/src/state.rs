@@ -408,7 +408,7 @@ impl Route {
             Route::Ops(OpsTab::LiveTv(LiveTvSubTab::Endpoints)) => {
                 "Manage · Live TV Sources & Clients"
             }
-            Route::Settings(SettingsTab::Indexers) => "Manage · Indexers & Scorer",
+            Route::Settings(SettingsTab::Indexers) => "Manage · Search sources",
             Route::Settings(SettingsTab::Profiles) => "Manage · Media preferences",
             Route::Settings(SettingsTab::Vault) => "Manage · Secrets Vault",
             Route::Settings(SettingsTab::Notifications) => "Manage · Notifications",

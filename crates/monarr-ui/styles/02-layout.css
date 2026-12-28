@@ -284,3 +284,11 @@ body {
 .btn.mobile-only {
   display: none;
 }
+
+.skip-nav {
+  position: fixed; top: .5rem; left: .5rem; z-index: var(--z-gate);
+  padding: .6rem 1rem; border-radius: var(--radius-md);
+  background: var(--bg-surface); color: var(--accent-fg);
+}
+.skip-nav:not(:focus) { transform: translateY(-150%); }
+#main-content:focus { outline: none; }

@@ -601,7 +601,7 @@ fn overlay_thumb(label: &'static str, url: String, alt: &'static str) -> AnyView
 
 pub fn library_view(tab: Signal<LibraryTab>) -> AnyView {
     let app = expect_context::<AppState>();
-    let tabs: Vec<AnyView> = [
+    let entries = [
         (LibraryTab::All, "All Media", IconKind::Library),
         (LibraryTab::Tv, "Series", IconKind::Tv),
         (LibraryTab::Movies, "Movies", IconKind::Movie),
@@ -613,29 +613,54 @@ pub fn library_view(tab: Signal<LibraryTab>) -> AnyView {
             "Collections & Overlays",
             IconKind::Sliders,
         ),
-    ]
-    .into_iter()
-    .map(|(t, lbl, ico)| subnav_tab_btn(app, tab, t, lbl, ico))
-    .collect();
-
-    crate::components::dom::el3("", view! { <div class="subnav-bar" class:hidden=move || tab.get()==LibraryTab::Schedule>{el("subnav-tabs", tabs)}</div> }.into_any(), show_if(
-                move || tab.get() == LibraryTab::Youtube && app.module_active("media-feeds"),
-                move || bucket_bar(app),
-            ), dyn_v(move || match tab.get() {
-                t @ (LibraryTab::Tv | LibraryTab::Movies | LibraryTab::All) => {
-                    let kind = match t {
-                        LibraryTab::Tv => "tv",
-                        LibraryTab::Movies => "movie",
-                        _ => "all",
-                    };
-                    catalog_workspace(kind, app)
-                }
-                LibraryTab::Duplicates => super::ops::cleanup::workspace(app),
-                LibraryTab::Storage => super::ops::storage::workspace(app),
-                LibraryTab::Youtube => youtube_workspace(app),
-                LibraryTab::Collections => collections_workspace(app),
-                LibraryTab::Schedule => crate::views::schedule::schedule_view(),
-            }))
+    ];
+    let nav = show_if(
+        move || tab.get() != LibraryTab::Schedule,
+        move || {
+            let choices = entries
+                .iter()
+                .map(|(t, l, _)| (Route::Library(*t), *l))
+                .collect::<Vec<_>>();
+            let tabs = entries
+                .iter()
+                .map(|(t, l, i)| subnav_tab_btn(app, tab, *t, l, *i))
+                .collect();
+            el2(
+                "subnav-bar",
+                crate::shell::nav::section_picker(app, "Library", &choices),
+                el_role(
+                    "subnav-tabs",
+                    "navigation",
+                    "Library sections".into(),
+                    false,
+                    tabs,
+                ),
+            )
+        },
+    );
+    crate::components::dom::el3(
+        "",
+        nav,
+        show_if(
+            move || tab.get() == LibraryTab::Youtube && app.module_active("media-feeds"),
+            move || bucket_bar(app),
+        ),
+        dyn_v(move || match tab.get() {
+            t @ (LibraryTab::Tv | LibraryTab::Movies | LibraryTab::All) => {
+                let kind = match t {
+                    LibraryTab::Tv => "tv",
+                    LibraryTab::Movies => "movie",
+                    _ => "all",
+                };
+                catalog_workspace(kind, app)
+            }
+            LibraryTab::Duplicates => super::ops::cleanup::workspace(app),
+            LibraryTab::Storage => super::ops::storage::workspace(app),
+            LibraryTab::Youtube => youtube_workspace(app),
+            LibraryTab::Collections => collections_workspace(app),
+            LibraryTab::Schedule => crate::views::schedule::schedule_view(),
+        }),
+    )
 }
 
 #[inline(never)]

@@ -7,10 +7,10 @@ use std::collections::BTreeSet;
 use wasm_bindgen_futures::spawn_local;
 
 const SETTINGS_SECTIONS: [(SettingsTab, &str); 7] = [
-    (SettingsTab::Indexers, "Indexers"),
+    (SettingsTab::Setup, "Setup & modules"),
+    (SettingsTab::Indexers, "Search sources"),
     (SettingsTab::Profiles, "Media preferences"),
     (SettingsTab::Vault, "Secrets Vault"),
-    (SettingsTab::Setup, "Setup & modules"),
     (SettingsTab::Notifications, "Notifications"),
     (SettingsTab::Transition, "Migration"),
     (SettingsTab::System, "System & MCP"),
@@ -32,8 +32,16 @@ pub fn settings_view(tab: Signal<SettingsTab>) -> AnyView {
                 sk::empty()
             }
         }),
-        sk::el1(
+        sk::el2(
             "subnav-bar sections",
+            crate::shell::nav::section_picker(
+                app,
+                "Settings",
+                &SETTINGS_SECTIONS
+                    .iter()
+                    .map(|(t, l)| (Route::Settings(*t), *l))
+                    .collect::<Vec<_>>(),
+            ),
             sk::el_role(
                 "subnav-tabs",
                 "group",

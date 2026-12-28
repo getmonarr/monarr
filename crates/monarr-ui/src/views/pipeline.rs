@@ -1579,9 +1579,13 @@ pub(super) fn activity_nav(app: AppState) -> AnyView {
                 (Route::Pipeline(PipelineTab::History), "History & Blocklist"),
                 (Route::Globe, "Swarm globe"),
             ];
-            if app.auth.get().is_admin && app.module_active("swarm") {
+            if app.auth.get().is_admin
+                && (app.module_active("swarm")
+                    || app.route.get() == Route::Pipeline(PipelineTab::Swarm))
+            {
                 items.push((Route::Pipeline(PipelineTab::Swarm), "Mycelium"));
             }
+            let picker = crate::shell::nav::section_picker(app, "Activity", &items);
             let buttons = items
                 .into_iter()
                 .map(|(target, label)| {
@@ -1593,7 +1597,17 @@ pub(super) fn activity_nav(app: AppState) -> AnyView {
                     )
                 })
                 .collect();
-            k::div("subnav-tabs", buttons)
+            d::el2(
+                "section-options",
+                picker,
+                d::el_role(
+                    "subnav-tabs",
+                    "navigation",
+                    "Activity sections".into(),
+                    false,
+                    buttons,
+                ),
+            )
         }))],
     )
 }

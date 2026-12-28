@@ -4,6 +4,39 @@ use super::services::Reports;
 use super::*;
 use crate::views::overview::{open_workspace, vpn_fault_count};
 
+/// The same destinations appear as a single, labelled chooser on narrow screens.
+/// A parent such as Manage remains selected throughout its nested sections.
+pub(crate) fn section_picker(
+    app: AppState,
+    name: &'static str,
+    items: &[(Route, &'static str)],
+) -> AnyView {
+    use crate::state::OpsTab;
+    let options = items.iter().map(|(route,label)| {
+        let path = route.to_path();
+        let target = route.clone();
+        let label = *label;
+        view! {
+            <option value=path selected=move || {
+                let current = app.route.get();
+                match (&target, &current) {
+                    (Route::Settings(_), Route::Settings(_)) |
+                    (Route::Ops(OpsTab::LiveTv(_)), Route::Ops(OpsTab::LiveTv(_))) if name == "Manage" => true,
+                    _ => current == target,
+                }
+            }>{label}</option>
+        }
+    }).collect_view();
+    view! {
+        <label class="section-picker">
+            <span>{name}</span>
+            <select on:change=move |ev| app.navigate(Route::from_location(&event_target_value(&ev), ""))>
+                {options}
+            </select>
+        </label>
+    }.into_any()
+}
+
 fn workspaces() -> [(Route, IconKind, &'static str); 7] {
     [
         (Route::Overview, IconKind::Overview, "Home"),

@@ -442,44 +442,57 @@ fn btn_expanded_kids(
 }
 
 pub(super) fn manage_nav(app: AppState) -> AnyView {
-    let mut tab_btns = vec![dom::subnav_tab(
-        Box::new(move || matches!(app.route.get(), Route::Settings(_))),
-        "Settings",
-        Box::new(move || app.navigate(Route::Settings(SettingsTab::Setup))),
-    )];
-    tab_btns.push(dom::subnav_tab(
-        Box::new(move || app.route.get() == Route::Requests(crate::state::RequestsTab::Users)),
-        "Users & invites",
-        Box::new(move || app.navigate(Route::Requests(crate::state::RequestsTab::Users))),
-    ));
-    tab_btns.extend(
-        [
-            (OpsTab::Guardian, "Seeding protection"),
-            (OpsTab::Automation, "Automation"),
-            (OpsTab::Plex, "Plex"),
-        ]
-        .into_iter()
-        .map(|(t, lbl)| {
-            dom::subnav_tab(
-                Box::new(move || app.route.get() == Route::Ops(t)),
-                lbl,
-                Box::new(move || app.navigate(Route::Ops(t))),
-            )
-        }),
-    );
-
-    tab_btns.push(k::show_if(
-        Box::new(move || app.is_module_compiled("live-tv")),
-        Box::new(move || {
-            dom::subnav_tab(
-                Box::new(move || matches!(app.route.get(), Route::Ops(OpsTab::LiveTv(_)))),
+    let has_tv = Memo::new(move |_| {
+        app.is_module_compiled("live-tv")
+            || matches!(app.route.get(), Route::Ops(OpsTab::LiveTv(_)))
+    });
+    dom::dyn_v(move || {
+        let mut items = vec![
+            (Route::Settings(SettingsTab::Setup), "Settings"),
+            (
+                Route::Requests(crate::state::RequestsTab::Users),
+                "Users & invites",
+            ),
+            (Route::Ops(OpsTab::Guardian), "Seeding protection"),
+            (Route::Ops(OpsTab::Automation), "Automation"),
+            (Route::Ops(OpsTab::Plex), "Plex"),
+        ];
+        if has_tv.get() {
+            items.push((
+                Route::Ops(OpsTab::LiveTv(LiveTvSubTab::Dashboard)),
                 "Live TV",
-                Box::new(move || app.navigate(Route::Ops(OpsTab::LiveTv(LiveTvSubTab::Dashboard)))),
-            )
-        }),
-    ));
-
-    k::div("subnav-bar", vec![k::div("subnav-tabs", tab_btns)])
+            ));
+        }
+        let picker = crate::shell::nav::section_picker(app, "Manage", &items);
+        let buttons = items
+            .into_iter()
+            .map(|(target, label)| {
+                let selected = target.clone();
+                dom::subnav_tab(
+                    Box::new(move || match &selected {
+                        Route::Settings(_) => matches!(app.route.get(), Route::Settings(_)),
+                        Route::Ops(OpsTab::LiveTv(_)) => {
+                            matches!(app.route.get(), Route::Ops(OpsTab::LiveTv(_)))
+                        }
+                        _ => app.route.get() == selected,
+                    }),
+                    label,
+                    Box::new(move || app.navigate(target.clone())),
+                )
+            })
+            .collect();
+        dom::el2(
+            "subnav-bar",
+            picker,
+            dom::el_role(
+                "subnav-tabs",
+                "navigation",
+                "Manage sections".into(),
+                false,
+                buttons,
+            ),
+        )
+    })
 }
 
 #[component]
