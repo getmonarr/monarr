@@ -169,6 +169,22 @@ fn run_result(
 ) -> (&'static str, String) {
     let len = |v: &Value, key: &str| arr_field(v, &[key]).len();
     let num = |key: &str| i_field(reply, &[key]).max(0) as usize;
+    if endpoint.starts_with("/api/v1/qbit/instances/") && endpoint.ends_with("/tuner") {
+        if !b_field(reply, &["ok"]) {
+            return (
+                "warn",
+                "The client did not confirm the change. Refresh the tuner status.".into(),
+            );
+        }
+        if s_field(payload, &["action"]) == "rollback" && !b_field(reply, &["applied"]) {
+            return (
+                "warn",
+                "No settings were restored. Check the current tuner mode and the saved rollback."
+                    .into(),
+            );
+        }
+        return ("ok", all_done);
+    }
     let (done, asked, verb) = match endpoint {
         "/api/v1/guardian/prune" => (len(reply, "pruned"), len(payload, "info_hashes"), "removed"),
         "/api/v1/guardian/orphans/stage" => (len(reply, "staged"), len(payload, "ids"), "moved"),
@@ -842,6 +858,21 @@ mod danger_preview_tests {
         let run = |endpoint: &str, payload: Value, reply: Value| {
             run_result(endpoint, &payload, &reply, "Done".into())
         };
+        let tuner = "/api/v1/qbit/instances/main/tuner";
+        let rollback = json!({"action":"rollback"});
+        assert_eq!(
+            run(
+                tuner,
+                rollback.clone(),
+                json!({"ok":true,"dry_run":true,"applied":false})
+            )
+            .0,
+            "warn"
+        );
+        assert_eq!(
+            run(tuner, rollback, json!({"ok":true,"applied":true})).0,
+            "ok"
+        );
         let prune = "/api/v1/guardian/prune";
         let chosen = json!({ "info_hashes": ["aa", "bb"] });
         // Everything that was not chosen is listed too, and is not a failure.

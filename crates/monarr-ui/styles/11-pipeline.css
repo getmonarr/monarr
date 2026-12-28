@@ -630,3 +630,25 @@
   .drawer-panel.transfer-inspector { overflow: auto; }
   .transfer-inspector .drawer-body { overflow: visible; flex-basis: auto; }
 }
+
+.client-preference {
+  display:grid;
+  grid-template-columns:minmax(0, 1fr) minmax(0, 1fr);
+  gap:12px;
+  align-items:center;
+  padding:10px 2px;
+  overflow-wrap:anywhere;
+  border-bottom:1px solid var(--border-subtle);
+}
+.client-preference :is(input:not([type=checkbox]), textarea, select) { width:100%; min-width:0; }
+.client-preference input[type=checkbox] { width:20px; height:20px; }
+.client-disk-check { display:grid; gap:8px; align-items:center; grid-template-columns:auto minmax(0,1fr) auto; }
+.client-disk-check input { min-width:0; width:100%; }
+@media (max-width:700px) {
+  .client-disk-check, .client-preference:not(:has(input[type=checkbox])) { grid-template-columns:minmax(0,1fr); gap:6px; }
+  .client-preference:has(input[type=checkbox]) { grid-template-columns:1fr 44px; }
+  .client-preference input[type=checkbox] { justify-self:center; }
+  .qbit-scroll .btn { white-space:normal; height:auto; min-height:44px; }
+}
+
+.client-readonly { min-width:0; padding:0; border:0; margin:0; }

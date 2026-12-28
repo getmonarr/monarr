@@ -142,11 +142,13 @@ impl LogView {
                 });
             }));
         }
-        actions.push(crate::components::dom::span_s(
-            "field-hint",
-            "Only hides loaded entries in this dialog. History and rules stay intact.",
-        ));
-        out.push(d::el("flex wrap", actions));
+        if !actions.is_empty() {
+            actions.push(crate::components::dom::span_s(
+                "field-hint",
+                "Clearing this view hides the loaded events. History and rules stay intact.",
+            ));
+            out.push(d::el("flex wrap", actions));
+        }
         if visible.is_empty() {
             out.push(crate::components::dom::div_s(
                 "field-hint",

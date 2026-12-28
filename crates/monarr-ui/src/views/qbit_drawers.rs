@@ -637,15 +637,11 @@ const PREF_SPEC: &[(&str, &str, PrefKind)] = &[
     ("listen_port", "Listen Port", PrefKind::Int),
     ("random_port", "Randomize Port on Startup", PrefKind::Bool),
     ("upnp", "UPnP / NAT-PMP Port Forwarding", PrefKind::Bool),
-    ("dht", "DHT (Disable for Private Trackers)", PrefKind::Bool),
-    ("pex", "PeX (Disable for Private Trackers)", PrefKind::Bool),
-    ("lsd", "LSD (Disable for Private Trackers)", PrefKind::Bool),
+    ("dht", "Distributed peer discovery (DHT)", PrefKind::Bool),
+    ("pex", "Peer exchange (PeX)", PrefKind::Bool),
+    ("lsd", "Local peer discovery (LSD)", PrefKind::Bool),
     ("anonymous_mode", "Anonymous Mode", PrefKind::Bool),
-    (
-        "encryption",
-        "Encryption (0=Allow, 1=Force, 2=Off)",
-        PrefKind::Int,
-    ),
+    ("encryption", "Peer encryption", PrefKind::Int),
     (
         "queueing_enabled",
         "Torrent Queueing Enabled",
@@ -677,14 +673,22 @@ const PREF_SPEC: &[(&str, &str, PrefKind)] = &[
     ("temp_path", "Incomplete Download Path", PrefKind::Str),
     (
         "auto_tmm_enabled",
-        "Auto Torrent Management (AutoTMM)",
+        "Organize torrents automatically by category",
         PrefKind::Bool,
     ),
     ("torrent_content_layout", "Content Layout", PrefKind::Layout),
-    ("dl_limit", "Global DL Limit (B/s, 0=Unlim)", PrefKind::Int),
-    ("up_limit", "Global UL Limit (B/s, 0=Unlim)", PrefKind::Int),
-    ("alt_dl_limit", "Alt DL Limit (B/s)", PrefKind::Int),
-    ("alt_up_limit", "Alt UL Limit (B/s)", PrefKind::Int),
+    ("dl_limit", "Download limit (bytes/s)", PrefKind::Int),
+    ("up_limit", "Upload limit (bytes/s)", PrefKind::Int),
+    (
+        "alt_dl_limit",
+        "Alternate download limit (bytes/s)",
+        PrefKind::Int,
+    ),
+    (
+        "alt_up_limit",
+        "Alternate upload limit (bytes/s)",
+        PrefKind::Int,
+    ),
     (
         "scheduler_enabled",
         "Alt-Speed Scheduler Enabled",
@@ -748,7 +752,7 @@ const PREF_SPEC: &[(&str, &str, PrefKind)] = &[
     ),
     (
         "scheduler_days",
-        "Scheduler Days (0=All,1=Wkday,2=Wkend,3..9=Mon..Sun)",
+        "Days to use alternate limits",
         PrefKind::Int,
     ),
     (
@@ -768,15 +772,19 @@ const PREF_SPEC: &[(&str, &str, PrefKind)] = &[
     ),
     (
         "bittorrent_protocol",
-        "Protocol (0=TCP+uTP, 1=TCP, 2=uTP)",
+        "Peer connection protocol",
         PrefKind::Int,
     ),
     (
         "utp_tcp_mixed_mode",
-        "uTP-TCP Mixed Mode (0=Prefer TCP, 1=Proportional)",
+        "Sharing bandwidth between TCP and µTP",
         PrefKind::Int,
     ),
-    ("ssrf_mitigation", "SSRF Mitigation", PrefKind::Bool),
+    (
+        "ssrf_mitigation",
+        "Local network protection (SSRF)",
+        PrefKind::Bool,
+    ),
     (
         "validate_https_tracker_certificate",
         "Validate HTTPS Tracker Certs",
@@ -815,21 +823,9 @@ const PREF_SPEC: &[(&str, &str, PrefKind)] = &[
         PrefKind::Int,
     ),
     ("disk_queue_size", "Disk Queue Size (bytes)", PrefKind::Int),
-    (
-        "disk_io_type",
-        "Disk I/O Type (0=Def,1=mmap,2=POSIX,3=pread)",
-        PrefKind::Int,
-    ),
-    (
-        "disk_io_read_mode",
-        "Disk I/O Read Mode (0=Off,1=OS Cache)",
-        PrefKind::Int,
-    ),
-    (
-        "disk_io_write_mode",
-        "Disk I/O Write Mode (0=Off,1=OS,2=WriteThrough)",
-        PrefKind::Int,
-    ),
+    ("disk_io_type", "Disk access method", PrefKind::Int),
+    ("disk_io_read_mode", "Read cache", PrefKind::Int),
+    ("disk_io_write_mode", "Write cache", PrefKind::Int),
     (
         "resume_data_storage_type",
         "Resume Data Storage",
@@ -913,12 +909,12 @@ const PREF_SPEC: &[(&str, &str, PrefKind)] = &[
     ),
     (
         "upload_slots_behavior",
-        "Upload Slots Behavior (0=Fixed,1=Rate)",
+        "Upload slot allocation",
         PrefKind::Int,
     ),
     (
         "upload_choking_algorithm",
-        "Choking Algo (0=RR,1=Fastest,2=AntiLeech)",
+        "Peer upload priority",
         PrefKind::Int,
     ),
     (
@@ -940,7 +936,7 @@ const PREF_SPEC: &[(&str, &str, PrefKind)] = &[
     ),
     (
         "banned_IPs",
-        "Banned IPs (newline separated)",
+        "Blocked IP addresses, one per line",
         PrefKind::Str,
     ),
 ];
@@ -1813,7 +1809,7 @@ fn render_qbit_stats_panel(ss: &Value) -> AnyView {
         .map(|ms| crate::api::fmt_suf(&ms, " ms"))
         .unwrap_or_else(|| "—".to_string());
     let q_ann = u64_or_dash(ss, "queued_tracker_announces");
-    let sess_paused = b_field(ss, &["session_paused", "session_state"]);
+    let sess_paused = crate::api::parse_session_paused(ss).unwrap_or_default();
     crate::components::dom::el2(
         "subbox stack g-8",
         crate::components::dom::el2(
@@ -2029,14 +2025,14 @@ fn tuner_post(
         || (action == "set_dry_run" && dry_opt == Some(false))
     {
         let title = match action {
-            "rollback" => "Rollback Tuner Changes?",
-            "enable" => "Enable Adaptive Tuner?",
+            "rollback" => "Restore previous speed settings?",
+            "enable" => "Enable speed suggestions?",
             _ => "Switch Tuner to Live Mode?",
         };
         let blast = match action {
             "rollback" => "Reverts qBittorrent preferences to the tuner's saved rollback snapshot.",
-            "enable" => "Enables adaptive tuner monitoring and limit proposals for this client.",
-            _ => "Exits dry-run mode so future applied proposals modify live speed and resource limits.",
+            "enable" => "Monarr will suggest changes using this client's activity. You can review them before allowing live changes.",
+            _ => "You can apply speed and resource changes to this client after reviewing a proposal.",
         };
         app.danger_confirm.set(Some(DangerConfirmReq {
             title: title.to_string(),
@@ -2075,7 +2071,14 @@ fn tuner_post(
             } else {
                 app.toast("ok", ok_msg);
             }
-            load_ops_data(app, &client, sigs);
+            if action == "step"
+                && s_field(&v, &["instance_id"]) == client
+                && b_field(&v, &["dry_run"])
+            {
+                sigs.ops_preview.set(v);
+            } else {
+                load_ops_data(app, &client, sigs);
+            }
         }),
     );
 }
@@ -2090,24 +2093,47 @@ fn render_qbit_ops_tab(app: AppState, id: String, sigs: OpsSignals) -> Vec<AnyVi
     if let Some(ref act_key) = armed {
         let act_exec = act_key.clone();
         let id_exec = id.clone();
-        let warn_msg = match act_key.as_str() {
-            "stop" => "Confirm graceful Stop — sends a single SIGTERM only (never a 2nd SIGTERM; allow up to 5m–30m for resume DB flush).",
-            "upgrade" => "Confirm pinned binary upgrade (blocked server-side unless BTN+PTP upgrade guard approves; saves .prev rollback).",
-            "rollback" => "Confirm rollback to previous .prev qBittorrent binary.",
-            "compact" => "Confirm offline torrents.db VACUUM (instance must be stopped & >=2x free disk space available).",
-            "rotate_key" => "Confirm WebUI API key rotation — new secret will be stored strictly write-only in AES-256-GCM Vault.",
-            "tuner_apply" => "Confirm applying adaptive tuner dial proposal to live qBittorrent preferences (rollback snapshot kept).",
-            _ => "Confirm operation.",
+        let (action, warning) = match act_key.as_str() {
+            "stop" => ("Stop qBittorrent", "Transfers on this client will stop. Saving the session can take up to 30 minutes. Wait for it to finish before restarting."),
+            "upgrade" => ("Install upgrade", "This replaces the client after the tracker checks pass. Monarr keeps the previous version for rollback."),
+            "rollback" => ("Restore previous version", "This replaces the current qBittorrent program with the saved version."),
+            "compact" => ("Compact database", "Stop the client first. Free space must be at least twice the database size."),
+            "rotate_key" => ("Replace API key", "Other apps using the current key may lose access. Monarr stores the new key in the Vault."),
+            "tuner_apply" => ("Apply speed changes", "This changes live qBittorrent settings. Monarr saves the previous values for rollback."),
+            _ => ("Apply change", "Review the settings before continuing."),
         };
         let mut pkids = vec![
-            d::strong_t(crate::api::fmt_pre("Phase-2 Confirmation · ", act_key)),
-            d::div_t("fs-12", warn_msg.to_string()),
+            d::strong_t(format!("{action}?")),
+            d::div_t("fs-12", warning.to_string()),
         ];
+        if let Some(patch) = preview.get("patch").and_then(Value::as_object) {
+            for (key, value) in patch {
+                let current = preview
+                    .pointer("/proposal/rollback_snapshot")
+                    .and_then(|values| values.get(key));
+                let before = current
+                    .map(|v| display_preference(key, v))
+                    .unwrap_or_else(|| "Current value unknown".into());
+                pkids.push(d::div_t(
+                    "field-hint sensitive-text",
+                    format!(
+                        "{} · {before} → {}",
+                        preference_title(key),
+                        display_preference(key, value)
+                    ),
+                ));
+            }
+        }
         if !preview.is_null() {
             if let Ok(pretty) = crate::json_lite::to_string_pretty(&preview) {
-                pkids.push(
-                    view! { <pre class="code-block sensitive-text">{pretty}</pre> }.into_any(),
-                );
+                pkids.push(d::details_box(
+                    "",
+                    "field-hint",
+                    d::strong_t("Technical details".into()),
+                    vec![
+                        view! { <pre class="code-block sensitive-text">{pretty}</pre> }.into_any(),
+                    ],
+                ));
             }
         }
         out.push(crate::components::dom::el2(
@@ -2117,7 +2143,7 @@ fn render_qbit_ops_tab(app: AppState, id: String, sigs: OpsSignals) -> Vec<AnyVi
                 "flex wrap g-6",
                 busy_btn(
                     "btn sm danger",
-                    "Confirm & Execute",
+                    action,
                     "Running...",
                     sigs.busy,
                     Box::new(move || {
@@ -2246,11 +2272,25 @@ fn render_qbit_ops_tab(app: AppState, id: String, sigs: OpsSignals) -> Vec<AnyVi
                 managed_post(app, &id_c, action, ok_msg, false, true, sigs);
                 return;
             }
+            let (action_name, explanation) = match action {
+                "init_config" => (
+                    "Prepare configuration",
+                    "Write the local settings qBittorrent needs to start.",
+                ),
+                "install" => (
+                    "Install qBittorrent",
+                    "Install the selected program version on this server and verify the download.",
+                ),
+                _ => (
+                    "Start qBittorrent",
+                    "The client can immediately resume downloads and uploads.",
+                ),
+            };
             app.danger_confirm.set(Some(DangerConfirmReq {
-                title: crate::api::fmt_wrap("Run Managed Action (", action, ")?"),
+                title: format!("{action_name}?"),
                 subtitle: id_c.clone(),
-                blast_summary: "Modifies the local qBittorrent installation or starts the client (may write files or begin transfers).".to_string(),
-                confirm_label: "Confirm & Execute".to_string(),
+                blast_summary: explanation.into(),
+                confirm_label: action_name.into(),
                 ack_label: None,
                 endpoint: qbit_inst_ep(&id_c, "/managed"),
                 method: "POST".to_string(),
@@ -2364,14 +2404,14 @@ fn render_qbit_ops_tab(app: AppState, id: String, sigs: OpsSignals) -> Vec<AnyVi
         vec![
             busy_btn(
                 "btn xs",
-                "Init Config",
+                "Prepare settings",
                 "...",
                 sigs.busy,
                 fire_managed_immediate("init_config", "qBittorrent config provisioned"),
             ),
             busy_btn(
                 "btn xs",
-                "Install Pinned",
+                "Install version",
                 "...",
                 sigs.busy,
                 fire_managed_immediate("install", "Pinned binary installed & SHA-256 verified"),
@@ -2385,7 +2425,7 @@ fn render_qbit_ops_tab(app: AppState, id: String, sigs: OpsSignals) -> Vec<AnyVi
             ),
             busy_btn(
                 "btn xs warning",
-                "Stop (2-Phase)",
+                "Preview stop",
                 "...",
                 sigs.busy,
                 arm_managed_dry("stop"),
@@ -2399,14 +2439,14 @@ fn render_qbit_ops_tab(app: AppState, id: String, sigs: OpsSignals) -> Vec<AnyVi
             ),
             busy_btn(
                 "btn xs warning",
-                "Upgrade (2-Phase)",
+                "Preview upgrade",
                 "...",
                 sigs.busy,
                 arm_managed_dry("upgrade"),
             ),
             busy_btn(
                 "btn xs danger",
-                "Rollback (2-Phase)",
+                "Preview version rollback",
                 "...",
                 sigs.busy,
                 arm_managed_dry("rollback"),
@@ -2426,7 +2466,7 @@ fn render_qbit_ops_tab(app: AppState, id: String, sigs: OpsSignals) -> Vec<AnyVi
         }.into()));
     }
 
-    // 2. torrents.db Health, Hot Backup (0600) & 2-Phase Offline VACUUM
+    // 2. torrents.db Health, Back up database & 2-Phase Offline VACUUM
     let db = sigs.db_health.get();
     let db_exists = b_field(&db, &["exists"]);
     let db_path = s_field(&db, &["db_path", "path"]);
@@ -2517,14 +2557,14 @@ fn render_qbit_ops_tab(app: AppState, id: String, sigs: OpsSignals) -> Vec<AnyVi
                                 return;
                             }
                             let _ = sigs.backup_rep.try_set(v);
-                            app.toast("ok", "Online VACUUM INTO backup created (0600)");
+                            app.toast("ok", "Database backup created");
                         }),
                     );
                 }),
             ),
             busy_btn(
                 "btn xs warning",
-                "Offline VACUUM (2-Phase)",
+                "Preview compaction",
                 "Checking...",
                 sigs.busy,
                 Box::new(move || {
@@ -2626,104 +2666,144 @@ fn render_qbit_ops_tab(app: AppState, id: String, sigs: OpsSignals) -> Vec<AnyVi
             .into(),
         ));
     } else {
-        out.push(crate::components::dom::el3(
-            "subbox stack g-8",
-            crate::components::dom::el2(
-                "row",
-                crate::components::dom::strong_s("Adaptive speed tuner"),
-                crate::components::dom::el2(
-                    "flex g-4",
-                    d::status_badge(
-                        if t_en { "ok" } else { "info" },
-                        if t_en { "Enabled" } else { "Disabled" }.to_string(),
-                    ),
-                    d::status_badge(
-                        if t_dry { "accent" } else { "warn" },
-                        if t_dry {
-                            "Dry-Run Advisory"
-                        } else {
-                            "Live Apply"
-                        }
-                        .to_string(),
-                    ),
-                ),
-            ),
-            d::kv_grid(vec![
+        let recovery = b_field(&tv, &["recovery_required"]);
+        let rollback = b_field(&tv, &["rollback_available"]);
+        let mut section=vec![
+            d::strong_t("Automatic speed tuning".into()),
+            d::div_t("field-hint",if recovery {
+                "An interrupted trial needs attention. Restore the previous values before starting another trial."
+            } else if !t_en {
+                "Off. Start in preview mode to see suggested client settings without changing them."
+            } else if t_dry {
+                "Preview mode. See a suggested change based on recent client activity. Turn on live changes to apply it."
+            } else {
+                "Live changes allowed. Review each proposal before applying it."
+            }.into())
+        ];
+        if recovery {
+            section.push(d::status_badge("warn", "Recovery required".into()));
+        }
+        if tot_tr > 0 || !active_tr.is_null() || !last_ev.is_null() {
+            section.push(d::kv_grid(vec![
                 (
-                    "Trials (Kept / Rollback)",
-                    crate::api::sbuf!(tot_tr, " (", kept_tr, " / ", rb_tr, ")"),
-                    "kv-val mono",
+                    "Trials",
+                    format!("{tot_tr} total · {kept_tr} kept · {rb_tr} reversed"),
+                    "kv-val",
                 ),
-                ("Active Trial", active_summary, "kv-val mono"),
-                ("Last Evaluation", last_summary, "kv-val mono"),
-            ]),
-            d::el(
-                "flex wrap g-6",
-                vec![
-                    busy_btn(
-                        if t_en { "btn xs" } else { "btn xs primary" },
-                        if t_en { "Disable" } else { "Enable" },
-                        "...",
-                        sigs.busy,
-                        fire_tuner(
-                            if t_en { "disable" } else { "enable" },
-                            None,
-                            "Tuner state updated",
-                        ),
-                    ),
-                    busy_btn(
-                        "btn xs",
-                        if t_dry {
-                            "Switch to Live Mode"
-                        } else {
-                            "Switch to Dry-Run"
-                        },
-                        "...",
-                        sigs.busy,
-                        fire_tuner("set_dry_run", Some(!t_dry), "Tuner dry-run mode updated"),
-                    ),
-                    busy_btn(
-                        "btn xs",
-                        "Step Proposal",
-                        "...",
-                        sigs.busy,
-                        fire_tuner("step", Some(true), "Tuner stepped"),
-                    ),
-                    busy_btn(
-                        "btn xs warning",
-                        "Apply (2-Phase)",
-                        "...",
-                        sigs.busy,
-                        Box::new(move || {
-                            post_ops_dry_run(
-                                app,
-                                &id_ta,
-                                "/tuner",
-                                json!({ "action": "apply", "dry_run": true }),
-                                "Tuner preview failed",
-                                "tuner_apply",
-                                sigs,
-                            );
-                        }),
-                    ),
-                    busy_btn(
-                        "btn xs danger",
-                        "Rollback",
-                        "...",
-                        sigs.busy,
-                        fire_tuner("rollback", None, "Tuner rolled back"),
-                    ),
-                ],
-            ),
-        ));
+                ("Current trial", active_summary, "kv-val"),
+                ("Last evaluation", last_summary, "kv-val"),
+            ]));
+        }
+        let mut actions = vec![];
+        if !recovery {
+            actions.push(busy_btn(
+                "btn xs",
+                if t_en {
+                    "Disable tuning"
+                } else {
+                    "Enable preview mode"
+                },
+                "Saving…",
+                sigs.busy,
+                fire_tuner(
+                    if t_en { "disable" } else { "enable" },
+                    (!t_en).then_some(true),
+                    "Tuner state updated",
+                ),
+            ));
+        }
+        if t_en || rollback || recovery {
+            actions.push(busy_btn(
+                "btn xs",
+                if t_dry {
+                    "Allow live changes"
+                } else {
+                    "Use preview mode"
+                },
+                "Saving…",
+                sigs.busy,
+                fire_tuner("set_dry_run", Some(!t_dry), "Tuner mode updated"),
+            ));
+        }
+        if t_en && !recovery {
+            if t_dry {
+                actions.push(busy_btn(
+                    "btn xs",
+                    "Show suggestion",
+                    "Checking…",
+                    sigs.busy,
+                    fire_tuner("step", Some(true), "Preview complete"),
+                ));
+                if armed.is_none()
+                    && b_field(&preview, &["dry_run"])
+                    && s_field(&preview, &["action"]) == "step"
+                {
+                    if let Some(values) = preview
+                        .get("patch")
+                        .and_then(Value::as_object)
+                        .filter(|v| !v.is_empty())
+                    {
+                        for (key, value) in values {
+                            section.push(d::div_t(
+                                "field-hint",
+                                format!(
+                                    "Suggested {} · {}",
+                                    preference_title(key),
+                                    display_preference(key, value)
+                                ),
+                            ));
+                        }
+                    } else {
+                        section.push(d::div_t("field-hint","No change recommended. Wait for more transfer activity before checking again.".into()));
+                    }
+                }
+            } else if active_tr.is_null() {
+                actions.push(busy_btn(
+                    "btn xs warning",
+                    "Preview speed changes",
+                    "Checking…",
+                    sigs.busy,
+                    Box::new(move || {
+                        post_ops_dry_run(
+                            app,
+                            &id_ta,
+                            "/tuner",
+                            json!({"action":"apply","dry_run":true}),
+                            "Tuner preview failed",
+                            "tuner_apply",
+                            sigs,
+                        )
+                    }),
+                ));
+            }
+        }
+        if rollback {
+            if t_dry {
+                section.push(d::div_t(
+                    "field-hint",
+                    "Allow live changes to restore the saved settings.".into(),
+                ));
+            } else {
+                actions.push(busy_btn(
+                    "btn xs warning",
+                    "Restore previous settings",
+                    "Restoring…",
+                    sigs.busy,
+                    fire_tuner("rollback", None, "Previous tuner settings restored"),
+                ));
+            }
+        }
+        section.push(d::el("flex wrap g-6", actions));
+        out.push(d::el("subbox stack g-8", section));
     }
+
     // 4. Write-Only WebUI API Key Rotation (2-phase)
     let id_rk = id;
     let rr = sigs.rotate_rep.get();
     let mut rk_kids = vec![
-        crate::components::dom::el2("row", crate::components::dom::el2("stack g-2", crate::components::dom::strong_s("Rotate WebUI API Key (Write-Only Vault)"), crate::components::dom::span_s("field-hint fs-12", "Rotates qBittorrent v5.2+/v5.3.1 Bearer key and persists directly into AES-256-GCM Vault. Plaintext is never displayed.")), busy_btn(
+        crate::components::dom::el2("row", crate::components::dom::el2("stack g-2", crate::components::dom::strong_s("qBittorrent API key"), crate::components::dom::span_s("field-hint fs-12", "Replace the key Monarr uses to connect. Other apps that share this key may need a new one.")), busy_btn(
                     "btn xs warning",
-                    "Rotate API Key (2-Phase)",
+                    "Preview key replacement",
                     "Validating...",
                     sigs.busy,
                     Box::new(move || {
@@ -2947,6 +3027,148 @@ fn apply_pref_patch(
     );
 }
 
+fn preference_group(key: &str) -> &'static str {
+    if key.starts_with("schedule")
+        || matches!(
+            key,
+            "dl_limit" | "up_limit" | "alt_dl_limit" | "alt_up_limit"
+        )
+    {
+        "speed"
+    } else if key.starts_with("max_active")
+        || key.contains("seeding")
+        || key.starts_with("max_ratio")
+        || matches!(
+            key,
+            "queueing_enabled" | "dont_count_slow_torrents" | "share_limits_mode"
+        )
+    {
+        "queue"
+    } else if key.ends_with("_path") && !key.starts_with("ip_filter")
+        || matches!(
+            key,
+            "temp_path_enabled" | "auto_tmm_enabled" | "torrent_content_layout"
+        )
+    {
+        "storage"
+    } else if matches!(
+        key,
+        "listen_port"
+            | "random_port"
+            | "upnp"
+            | "dht"
+            | "pex"
+            | "lsd"
+            | "anonymous_mode"
+            | "encryption"
+            | "current_interface_address"
+            | "bittorrent_protocol"
+            | "utp_tcp_mixed_mode"
+            | "ssrf_mitigation"
+            | "validate_https_tracker_certificate"
+            | "resolve_peer_countries"
+            | "announce_to_all_trackers"
+            | "announce_to_all_tiers"
+            | "banned_IPs"
+    ) || key.starts_with("ip_filter")
+    {
+        "network"
+    } else {
+        "advanced"
+    }
+}
+
+fn common_setting(key: &str) -> bool {
+    matches!(
+        key,
+        "save_path"
+            | "temp_path_enabled"
+            | "temp_path"
+            | "queueing_enabled"
+            | "max_active_downloads"
+            | "max_active_uploads"
+            | "max_active_torrents"
+            | "dl_limit"
+            | "up_limit"
+    )
+}
+
+// Values correspond to qBittorrent's numeric settings, in protocol order.
+fn named_options(key: &str) -> &'static [&'static str] {
+    match key {
+        "encryption" => &[
+            "Allow encryption",
+            "Require encryption",
+            "Disable encryption",
+        ],
+        "scheduler_days" => &[
+            "Every day",
+            "Weekdays",
+            "Weekends",
+            "Monday",
+            "Tuesday",
+            "Wednesday",
+            "Thursday",
+            "Friday",
+            "Saturday",
+            "Sunday",
+        ],
+        "bittorrent_protocol" => &["TCP and µTP", "TCP only", "µTP only"],
+        "utp_tcp_mixed_mode" => &["Prefer TCP", "Proportional"],
+        "disk_io_type" => &["Default", "Memory mapped", "POSIX", "pread"],
+        "disk_io_read_mode" => &["Off", "System cache"],
+        "disk_io_write_mode" => &["Off", "System cache", "Write through"],
+        "upload_slots_behavior" => &["Fixed", "Based on upload rate"],
+        "upload_choking_algorithm" => &["Round robin", "Fastest upload", "Anti-leech"],
+        _ => &[],
+    }
+}
+fn preference_value<'a>(pv: &'a Value, key: &str) -> Option<&'a Value> {
+    pv.get(key)
+        .or_else(|| {
+            if key == "banned_IPs" {
+                pv.get("banned_ips")
+            } else {
+                None
+            }
+        })
+        .filter(|v| !v.is_null())
+}
+
+fn display_preference(key: &str, value: &Value) -> String {
+    if let Some(active) = value.as_bool() {
+        return if active { "On" } else { "Off" }.into();
+    }
+    if let Some(n) = value.as_i64() {
+        if key == "max_ratio_act" {
+            return share_action_label(n);
+        }
+        if let Some(choice) = named_options(key).get(n as usize) {
+            return choice.to_string();
+        }
+        if matches!(
+            key,
+            "dl_limit" | "up_limit" | "alt_dl_limit" | "alt_up_limit"
+        ) && n == 0
+        {
+            return "Unlimited".into();
+        }
+    }
+    if let Some(s) = value.as_str() {
+        return if s.is_empty() { "Empty" } else { s }.into();
+    }
+    value.to_string()
+}
+
+fn preference_title(key: &str) -> String {
+    PREF_SPEC
+        .iter()
+        .find(|(k, _, _)| *k == key)
+        .map(|(_, name, _)| *name)
+        .unwrap_or(key)
+        .to_owned()
+}
+
 fn preference_table(
     pv: &Value,
     pref_filter: RwSignal<String>,
@@ -2960,67 +3182,43 @@ fn preference_table(
     let rows: Vec<AnyView> = PREF_SPEC
         .iter()
         .filter(|&&(key, label, _)| {
-            let topic = if [
-                "disk",
-                "file",
-                "storage",
-                "layout",
-                "save_path",
-                "prealloc",
-                "resume",
-            ]
-            .iter()
-            .any(|k| key.contains(k))
-            {
-                "storage"
-            } else if [
-                "speed",
-                "rate",
-                "scheduler",
-                "dl_limit",
-                "up_limit",
-                "bandwidth",
-            ]
-            .iter()
-            .any(|k| key.contains(k))
-            {
-                "speed"
-            } else if ["queue", "active", "ratio", "seeding", "share", "slow"]
-                .iter()
-                .any(|k| key.contains(k))
-            {
-                "queue"
-            } else {
-                "network"
-            };
-            if group != "all" && topic != group {
+            if q.is_empty() && group != "all" && (if group == "common" { !common_setting(key) } else { preference_group(key) != group }) {
                 return false;
             }
+            if preference_value(pv,key).is_none() {return false;}
             q.is_empty()
                 || key.to_ascii_lowercase().contains(&q)
                 || label.to_ascii_lowercase().contains(&q)
         })
         .map(|&(key, label, kind)| {
-            let lookup_key = if key == "banned_IPs" {
-                "banned_ips"
-            } else {
-                key
-            };
-            let cur_val = pv
-                .get(key)
-                .or_else(|| pv.get(lookup_key))
-                .cloned()
-                .unwrap_or(Value::Null);
-            let ctrl = if cur_val.is_null() {
-                crate::components::dom::span_s("field-hint", "Unavailable on this client")
-            } else if locked {
-                d::span_t(
-                    "sensitive-text",
-                    match (kind, cur_val.as_i64()) {
-                        (PrefKind::ShareAction, Some(n)) => share_action_label(n),
-                        _ => cur_val.to_string(),
-                    },
-                )
+            let cur_val = preference_value(pv,key).cloned().unwrap_or(Value::Null);
+            let ctrl = if locked {
+                d::span_t("sensitive-text", display_preference(key,&cur_val))
+            } else if !named_options(key).is_empty() {
+                let base=cur_val.as_i64().unwrap_or(-1);
+                d::select_ex("","input-sm",label,
+                    Box::new(move || draft.with(|m|m.get(key).and_then(Value::as_i64).unwrap_or(base).to_string())),
+                    Box::new(move |value| {
+                        let Ok(n)=value.parse::<i64>() else {return;};
+                        draft.update(|fields| {
+                            if n==base { fields.remove(key); }
+                            else if named_options(key).get(n as usize).is_some() {fields.insert(key.to_string(),json!(n));}
+                        });
+                    }),
+                    Box::new(move || {
+                        let mut values=named_options(key).iter().enumerate().map(|(i,title)|(i.to_string(),title.to_string())).collect::<Vec<_>>();
+                        if named_options(key).get(base as usize).is_none(){values.insert(0,(base.to_string(),format!("Keep current setting ({base})")));}
+                        values
+                    }))
+            } else if key=="banned_IPs" {
+                let base=cur_val.as_str().unwrap_or_default().to_string();
+                let orig=base.clone();
+                view! {<textarea class="input-sm sensitive-text" rows="4" aria-label=label
+                    prop:value=move||draft.with(|m|m.get(key).and_then(Value::as_str).unwrap_or(&base).to_string())
+                    on:input=move|ev|{
+                        let raw=event_target_value(&ev);
+                        draft.update(|fields|{ if raw==orig {fields.remove(key);} else {fields.insert(key.into(),json!(raw));} });
+                    }></textarea>}.into_any()
             } else {
                 match kind {
                     PrefKind::ShareAction => {
@@ -3226,14 +3424,26 @@ fn preference_table(
                     }
                 }
             };
-            d::tr_cells(vec![
-                d::td_t("fw-600", label.to_string()),
-                d::td_t("mono field-hint fs-12", key.to_string()),
-                d::td_v("", ctrl),
-            ])
-        })
-        .collect();
-    d::table_wrap(&["Preference", "Key", "Value"], "prefs-table", rows)
+            let description=match key {
+                "dl_limit"|"up_limit"|"alt_dl_limit"|"alt_up_limit" => "Use 0 for unlimited.",
+                "pex"|"dht"|"lsd" => "Check whether your private trackers allow this before enabling it.",
+                "max_ratio_act" => "Monarr can only set this action to Stop.",
+                "anonymous_mode"=>"Reduces identifying information shared with peers. It does not hide your IP address.",
+                "share_limits_mode"=>"Choose whether any limit or all limits must be reached before stopping.",
+                "ssrf_mitigation"=>"Restricts local network access from torrent requests.",
+                _=>"",
+            };
+            let mut title=vec![d::strong_t(label.to_string())];
+            if !description.is_empty(){title.push(d::div_t("field-hint",description.into()));}
+            if !q.is_empty() && key.contains(&q) {title.push(d::div_t("mono field-hint",key.into()));}
+            d::el("client-preference",vec![d::el("mw-0",title),ctrl])
+        }).collect();
+    if rows.is_empty() {
+        return d::div_t("field-hint",if q.is_empty(){
+            "This client reports no settings in this section. Choose another group or search all settings."
+        }else{"No available settings match. Try a shorter name or clear the search."}.into());
+    }
+    d::el("client-preferences", rows)
 }
 
 fn qbit_pane(instance: RwSignal<String>, tab: RwSignal<String>, content: AnyView) -> AnyView {
@@ -3269,13 +3479,13 @@ fn render_storage_tools(app: AppState, ctx: StorageToolCtx) -> Vec<AnyView> {
     let id_fs = id.clone();
     let fs_val = fs_res.get();
     out.push(crate::components::dom::el4(
-        "subbox flex wrap g-6 ai-c",
-        crate::components::dom::span_s("field-label", "Free Space Probe:"),
+        "subbox client-disk-check",
+        crate::components::dom::span_s("field-label", "Folder on the client"),
         d::input_aria(
             "text",
             "input-sm sensitive-text f-1",
-            "Path (e.g. /data/downloads)",
-            "Free space probe path",
+            "/data/downloads",
+            "Folder on the client",
             fs_path,
             None,
         ),
@@ -3408,7 +3618,7 @@ pub fn render_qbit_fleet_drawer(app: AppState) -> AnyView {
     let problem = d::sig_str("");
     let revision = RwSignal::new(0u32);
     let previous = d::sig_str("");
-    let task = d::sig_str("all");
+    let task = d::sig_str("common");
     let busy = d::sig_bool(false);
     let ops = OpsSignals {
         inst_id,
@@ -3445,6 +3655,16 @@ pub fn render_qbit_fleet_drawer(app: AppState) -> AnyView {
         busy,
     };
 
+    Effect::new(move |_| {
+        let _ = app.refresh_tick.get();
+        if app.qbit_drawer_open.get_untracked() && tab.get_untracked() == "ops" {
+            ops.disarm();
+            let id = inst_id.get_untracked();
+            if !id.is_empty() {
+                load_ops_data(app, &id, ops);
+            }
+        }
+    });
     Effect::new(move |_| {
         if !app.qbit_drawer_open.get() {
             revision.update(|n| *n = n.wrapping_add(1));
@@ -3623,7 +3843,7 @@ pub fn render_qbit_fleet_drawer(app: AppState) -> AnyView {
                         match cur_tab.as_str() {
                             "prefs" => {
                                 let pv = prefs.get();
-                                out.push(crate::components::dom::div_s("field-hint", "Review exact values before saving. Web login, TLS keys and startup commands cannot be changed here."));
+                                out.push(crate::components::dom::div_s("field-hint", "Only settings supported by this client are shown. Preview changes before saving."));
                                 if !problem.get().is_empty() {
                                     out.push(d::div_t("banner danger", problem.get()));
                                 }
@@ -3639,14 +3859,14 @@ pub fn render_qbit_fleet_drawer(app: AppState) -> AnyView {
                                     );
                                     if !locked && exact {
                                         let cur_obj = dr.get("current").and_then(Value::as_object);
-                                        let fmt_val = |v: Option<&Value>| -> String {
+                                        let fmt_val = |key: &str,v: Option<&Value>| -> String {
                                             match v {
                                                 None | Some(Value::Null) => "—".to_string(),
                                                 Some(Value::String(s)) if s.is_empty() => {
                                                     "(empty)".to_string()
                                                 }
                                                 Some(Value::String(s)) => s.clone(),
-                                                Some(other) => other.to_string(),
+                                                Some(other) => display_preference(key,other),
                                             }
                                         };
                                         let diff_lines: Vec<AnyView> = dr
@@ -3667,11 +3887,11 @@ pub fn render_qbit_fleet_drawer(app: AppState) -> AnyView {
                                                         d::div_t(
                                                             "mono fs-12 brk-word sensitive-text",
                                                             crate::api::sbuf!(
-                                                                k,
-                                                                ": ",
-                                                                fmt_val(old_v),
+                                                                preference_title(k),
+                                                                " · ",
+                                                                fmt_val(k,old_v),
                                                                 " → ",
-                                                                fmt_val(Some(new_v))
+                                                                fmt_val(k,Some(new_v))
                                                             ),
                                                         )
                                                     })
@@ -3714,11 +3934,11 @@ pub fn render_qbit_fleet_drawer(app: AppState) -> AnyView {
                                         out.push(crate::components::dom::el2("banner info", d::span_t(
                                                     "f-1 mw-0",
                                                     if has_invalid {
-                                                        "Fix invalid number(s) before previewing staged changes.".into()
+                                                        "Correct the highlighted numbers before previewing.".into()
                                                     } else {
                                                         crate::api::fmt_suf(
                                                             &(pending_cnt),
-                                                            " staged preference change(s).",
+                                                            " unsaved client settings.",
                                                         )
                                                     },
                                                 ), crate::components::dom::el2("flex wrap g-6 shrink-0", d::btn(
@@ -3765,21 +3985,23 @@ pub fn render_qbit_fleet_drawer(app: AppState) -> AnyView {
                                 } else {
                                     out.push(d::select_static(
                                         "input-sm",
-                                        "Task",
+                                        "Group of settings",
                                         task,
                                         &[
-                                            ("all", "All settings"),
+                                            ("common", "Common settings"),
                                             ("network", "Network & peers"),
                                             ("speed", "Speed & scheduling"),
                                             ("queue", "Queue & seeding"),
                                             ("storage", "Storage & files"),
+                                            ("advanced", "Advanced performance"),
+                                            ("all", "All available settings"),
                                         ],
                                     ));
                                     out.push(d::input_aria(
                                         "search",
                                         "input-sm",
-                                        "Filter by name or key",
-                                        "Filter preferences",
+                                        "Search all settings by name or key",
+                                        "Search all client settings",
                                         pref_filter,
                                         None,
                                     ));
@@ -3810,7 +4032,16 @@ pub fn render_qbit_fleet_drawer(app: AppState) -> AnyView {
                                             verify_armed,
                                         },
                                     ));
-                                    out.extend(render_qbit_ops_tab(app, id, ops));
+                                    let maintenance = render_qbit_ops_tab(app, id, ops);
+                                    if readonly {
+                                        out.push(d::fieldset_dis(
+                                            "client-readonly stack",
+                                            Box::new(|| true),
+                                            maintenance,
+                                        ));
+                                    } else {
+                                        out.extend(maintenance);
+                                    }
                                 }
                             }
                             "logs" => {
@@ -4035,8 +4266,9 @@ pub fn render_qbit_fleet_drawer(app: AppState) -> AnyView {
 #[cfg(test)]
 mod tests {
     use super::{
-        category_action_opts, dry_run_json, id_name_opts, inst_query, is_valid_qbit_api_key_fmt,
-        or_dash, pct_or_dash, qbit_inst_ep, removal_label, u64_or_dash, vpn_interface_opts,
+        category_action_opts, common_setting, display_preference, dry_run_json, id_name_opts,
+        inst_query, is_valid_qbit_api_key_fmt, or_dash, pct_or_dash, preference_group,
+        preference_value, qbit_inst_ep, removal_label, u64_or_dash, vpn_interface_opts,
         vpn_interface_patch,
     };
     use crate::json_lite::json;
@@ -4067,6 +4299,24 @@ mod tests {
         assert_eq!(vpn_interface_patch(&bound, "wg0"), []);
         assert_eq!(vpn_interface_patch(&vpn("", ""), ""), []);
         assert_eq!(vpn_interface_patch(&vpn("any", ""), ""), []);
+    }
+
+    #[test]
+    fn client_settings_show_supported_choices_without_changing_their_codes() {
+        let reported =
+            json!({"dht":false,"banned_ips":"127.0.0.1","temp_path":null,"encryption":1});
+        assert!(preference_value(&reported, "dht").is_some());
+        assert!(preference_value(&reported, "temp_path").is_none());
+        assert!(preference_value(&reported, "banned_IPs").is_some());
+        assert_eq!(
+            display_preference("encryption", &reported["encryption"]),
+            "Require encryption"
+        );
+        assert_eq!(display_preference("scheduler_days", &json!(9)), "Sunday");
+        assert_eq!(preference_group("schedule_from_min"), "speed");
+        assert_eq!(preference_group("temp_path"), "storage");
+        assert_eq!(preference_group("disk_queue_size"), "advanced");
+        assert!(common_setting("max_active_downloads"));
     }
 
     #[test]
