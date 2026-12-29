@@ -18,7 +18,9 @@ pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
     let sources = dom::sig_vals();
 
     let loaded_sources = dom::sig_bool(false);
-    let err_msg = dom::sig_str("");
+    let loaded_sessions = dom::sig_bool(false);
+    let sources_failed = dom::sig_bool(false);
+    let sessions_failed = dom::sig_bool(false);
     let sync_id = dom::sig_opt_str();
     let kick_target = crate::components::dom::sig_opt_val();
     let kick_busy = dom::sig_bool(false);
@@ -30,50 +32,38 @@ pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
     k::effect(Box::new(move || {
         let _tick = app.refresh_tick.get();
         let _ev = app.livetv_event_tick.get();
-        err_msg.set(String::new());
 
         let t2 = g_ses.get_untracked().wrapping_add(1);
         g_ses.set(t2);
-        kit::fetch_json_gen(
+        kit::fetch_rows_gen(
             g_ses,
             t2,
             "/api/v1/livetv/sessions".into(),
-            Box::new(move |v| {
-                let _ = sessions.try_set(arr_field(&v, &["sessions", "items"]).to_vec());
+            &["sessions", "items"],
+            Box::new(move |_, rows| {
+                let _ = sessions.try_set(rows);
+                let _ = loaded_sessions.try_set(true);
+                let _ = sessions_failed.try_set(false);
             }),
-            Box::new(move |st, msg| {
-                if st != 503 {
-                    let _ = err_msg.try_set(crate::api::sbuf!(
-                        "Could not load sessions (HTTP ",
-                        st,
-                        ": ",
-                        msg,
-                        ")"
-                    ));
-                }
+            Box::new(move |_, _| {
+                let _ = sessions_failed.try_set(true);
             }),
         );
 
         let t3 = g_src.get_untracked().wrapping_add(1);
         g_src.set(t3);
-        kit::fetch_json_gen(
+        kit::fetch_rows_gen(
             g_src,
             t3,
             "/api/v1/livetv/sources".into(),
-            Box::new(move |v| {
-                let _ = sources.try_set(arr_field(&v, &["sources", "items"]).to_vec());
+            &["sources", "items"],
+            Box::new(move |_, rows| {
+                let _ = sources.try_set(rows);
                 let _ = loaded_sources.try_set(true);
+                let _ = sources_failed.try_set(false);
             }),
-            Box::new(move |st, msg| {
-                if st != 503 {
-                    let _ = err_msg.try_set(crate::api::sbuf!(
-                        "Could not load providers (HTTP ",
-                        st,
-                        ": ",
-                        msg,
-                        ")"
-                    ));
-                }
+            Box::new(move |_, _| {
+                let _ = sources_failed.try_set(true);
             }),
         );
 
@@ -201,23 +191,21 @@ pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
         ],
     );
 
-    let err_view = k::show_if(
-        Box::new(move || !err_msg.get().is_empty()),
-        Box::new(move || {
-            kit::error_banner(
-                err_msg.get(),
-                Box::new(move || {
-                    err_msg.set(String::new());
-                    app.trigger_refresh();
-                }),
-            )
-        }),
-    );
+    let err_view = k::dyn_v(Box::new(move || {
+        let message = if sources_failed.get() {
+            "Could not check your TV providers."
+        } else if sessions_failed.get() {
+            "Could not check which channels are playing."
+        } else {
+            return dom::empty();
+        };
+        kit::error_banner(message.into(), Box::new(move || app.trigger_refresh()))
+    }));
 
     let main_body = k::dyn_v(Box::new(move || {
         let srcs = sources.get();
         if srcs.is_empty() {
-            if !err_msg.get().is_empty() {
+            if sources_failed.get() {
                 return dom::empty();
             }
             if !loaded_sources.get() {
@@ -420,14 +408,18 @@ pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
         let broadcasts_card = kit::card(vec![
             kit::section_head(
                 "Active Broadcasts",
-                if sess_list.is_empty() {
+                if sessions_failed.get() || sess_list.is_empty() {
                     String::new()
                 } else {
                     sess_list.len().to_string()
                 },
                 vec![],
             ),
-            if sess_list.is_empty() {
+            if sessions_failed.get() {
+                dom::span_s("field-hint", "Refresh before changing playback.")
+            } else if !loaded_sessions.get() {
+                kit::loading_box("Checking active broadcasts…")
+            } else if sess_list.is_empty() {
                 kit::empty_box(
                     "Nothing is streaming right now",
                     "Active channels, connected viewers, bitrates, and quick controls appear here when playback begins.",

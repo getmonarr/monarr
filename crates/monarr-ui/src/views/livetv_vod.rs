@@ -1,4 +1,4 @@
-use super::{ask_danger, fetch_json, fetch_list, lt, run_api, trigger_vod_download};
+use super::{ask_danger, lt, trigger_vod_download};
 use crate::api::{
     arr_field, document, document_is_visible, fmt_bytes, get_stored, i_field, s_field, set_stored,
     spawn_req_res, url_encode, window,
@@ -54,6 +54,14 @@ const AZ_CHARS: &[&str] = &[
     "R", "S", "T", "U", "V", "W", "X", "Y", "Z",
 ];
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QueueState {
+    Checking,
+    Ready,
+    Saving,
+    Unavailable,
+}
+
 #[derive(Clone, Copy)]
 struct VodState {
     app: AppState,
@@ -79,7 +87,10 @@ struct VodState {
     dl_at: RwSignal<String>,
     dl_tick: RwSignal<u64>,
     loading: RwSignal<bool>,
-    err: RwSignal<String>,
+    catalog_failed: RwSignal<bool>,
+    categories_failed: RwSignal<bool>,
+    queue: RwSignal<QueueState>,
+    queue_gen: RwSignal<u64>,
     filters_open: RwSignal<bool>,
     detail: RwSignal<Option<Value>>,
     queue_open: RwSignal<bool>,
@@ -91,7 +102,6 @@ struct VodState {
     ep_err: RwSignal<String>,
     ep_season: RwSignal<i64>,
     ep_q: RwSignal<String>,
-    batch_busy: RwSignal<bool>,
 }
 
 impl VodState {
@@ -116,7 +126,7 @@ impl VodState {
     }
 
     fn bump_dl(self) {
-        self.dl_tick.update(|n| *n = n.wrapping_add(1));
+        let _ = self.dl_tick.try_update(|n| *n = n.wrapping_add(1));
     }
 
     fn open_detail(self, item: Value) {
@@ -149,33 +159,100 @@ impl VodState {
                 }
                 let _ = self.ep_loading.try_set(false);
                 match res {
-                    Ok(v) => {
+                    Ok(v)
+                        if v.get("episodes").and_then(Value::as_object).is_some()
+                            && v.get("downloads").and_then(Value::as_array).is_some() =>
+                    {
                         let first = first_season_num(&v);
                         let _ = self.ep_season.try_set(first);
                         let _ = self.ep_data.try_set(Some(v));
                     }
-                    Err(e) => {
+                    _ => {
                         let _ = self
                             .ep_err
-                            .try_set(crate::api::fmt_pre("Could not load episodes: ", &e));
+                            .try_set("Could not load episodes and their download status.".into());
                     }
                 }
             }),
         );
     }
 
-    fn queue_item(self, payload: Value, ok_msg: &'static str) {
-        run_api(
-            self.app,
-            "POST",
-            "/api/v1/livetv/vod/downloads".into(),
-            payload,
-            ok_msg,
-            "Queue failed",
-            false,
-            Some(Box::new(move |_| self.bump_dl())),
-            None,
-        );
+    fn queue_notice(self) -> Option<AnyView> {
+        let msg = match self.queue.get() {
+            QueueState::Ready => return None,
+            QueueState::Checking => "Checking server downloads…",
+            QueueState::Saving => "Saving to the server…",
+            QueueState::Unavailable => {
+                return Some(lt::error_banner(
+                    "Could not check server downloads. Try again before saving.".into(),
+                    Box::new(move || self.bump_dl()),
+                ))
+            }
+        };
+        Some(dom::span_s("field-hint", msg))
+    }
+
+    // One writer for the title, season and retry buttons. A read that started
+    // before this write cannot unlock them, even if it finishes afterwards.
+    fn begin_save(self) -> bool {
+        if self.queue.try_get_untracked() != Some(QueueState::Ready) || !self.app.current_session()
+        {
+            return false;
+        }
+        self.queue_gen.update(|n| *n = n.wrapping_add(1));
+        self.queue.set(QueueState::Saving);
+        true
+    }
+
+    fn finish_save(self) {
+        let _ = self.queue.try_set(QueueState::Checking);
+        self.bump_dl();
+    }
+
+    fn queue_item(self, payload: Value) {
+        if !self.begin_save() {
+            return;
+        }
+        spawn_local(async move {
+            let result = submit_download(payload).await;
+            self.finish_save();
+            let (tone, msg) = match result {
+                Some(DownloadResult::Saved) => ("ok", "Saved in your server library."),
+                Some(DownloadResult::Active) => ("ok", "This title is in Server downloads."),
+                None => (
+                    "warn",
+                    "Could not confirm the save. Check Server downloads before trying again.",
+                ),
+            };
+            self.app.toast_for(Some("vod-save"), tone, msg.into());
+        });
+    }
+}
+
+enum DownloadResult {
+    Active,
+    Saved,
+}
+
+/// A successful request can return an existing job, even a failed one.
+/// Only a matching active or completed job confirms that the item was accepted.
+async fn submit_download(payload: Value) -> Option<DownloadResult> {
+    let mapping = s_field(&payload, &["vod_id"]).to_string();
+    let episode = s_field(&payload, &["episode_id"]).to_string();
+    let row = crate::api::api_req("POST", "/api/v1/livetv/vod/downloads", Some(payload))
+        .await
+        .ok()?;
+    if mapping.is_empty()
+        || s_field(&row, &["mapping_id"]) != mapping
+        || s_field(&row, &["id"]).is_empty()
+        || (!episode.is_empty() && s_field(&row, &["external_id"]) != episode)
+    {
+        return None;
+    }
+    match s_field(&row, &["status"]) {
+        "completed" => Some(DownloadResult::Saved),
+        s if is_active_dl(s) => Some(DownloadResult::Active),
+        _ => None,
     }
 }
 
@@ -246,18 +323,6 @@ fn dl_pct(down: u64, total: u64) -> u64 {
         .map_or(0, |v| v.min(100))
 }
 
-fn dl_rank(s: &str) -> u8 {
-    match s {
-        "downloading" => 6,
-        "importing" => 5,
-        "queued" => 4,
-        "failed" => 3,
-        "completed" => 2,
-        "cancelled" => 1,
-        _ => 0,
-    }
-}
-
 fn is_active_dl(s: &str) -> bool {
     matches!(s, "queued" | "downloading" | "importing")
 }
@@ -307,10 +372,13 @@ fn vod_poster(cls: &'static str, src: &str, title: &str) -> AnyView {
     let fb = if cls == "vod-thumb" {
         dom::empty()
     } else {
-        crate::components::dom::el2(
-            "vod-fb",
-            dom::strong_t(monogram(title)),
-            dom::span_t("sensitive-text", title.to_string()),
+        // The caption or drawer already announces the title once.
+        dom::el_role(
+            "vod-fb sensitive-text",
+            "",
+            String::new(),
+            true,
+            vec![dom::strong_t(monogram(title))],
         )
     };
     if url.is_empty() {
@@ -362,37 +430,81 @@ fn status_info(st: &str, in_lib: bool, down: u64, total: u64) -> (&'static str, 
     }
 }
 
-fn find_mapping_dl(dls: &[Value], mapping_id: &str) -> Option<Value> {
+fn dl_rank(s: &str) -> u8 {
+    match s {
+        s if is_active_dl(s) => 3,
+        "completed" => 2,
+        "failed" | "cancelled" => 1,
+        _ => 0,
+    }
+}
+
+fn dl_time(d: &Value) -> &str {
+    // Monarr writes UTC. Strip the zone before comparing fractional seconds.
+    s_field(d, &["updated_at", "created_at"])
+        .trim_end_matches("+00:00")
+        .trim_end_matches('Z')
+}
+
+fn prefer_dl(next: &Value, current: &Value) -> bool {
+    let id = s_field(next, &["id"]);
+    let new_time = dl_time(next);
+    let old_time = dl_time(current);
+    if !id.is_empty() && id == s_field(current, &["id"]) {
+        // The live queue follows the episode snapshot. A retry can reuse the ID.
+        return new_time.is_empty() || old_time.is_empty() || new_time >= old_time;
+    }
+    (dl_rank(s_field(next, &["status"])), new_time)
+        > (dl_rank(s_field(current, &["status"])), old_time)
+}
+
+fn find_mapping_dl(dls: &[Value], item: &Value) -> Option<Value> {
+    let mapping_id = s_field(item, &["id"]);
+    if mapping_id.is_empty() {
+        return None;
+    }
     let mut best: Option<&Value> = None;
     for d in dls {
-        if s_field(d, &["mapping_id"]) == mapping_id {
-            let r = dl_rank(s_field(d, &["status"]));
-            if best.is_none_or(|cur| r > dl_rank(s_field(cur, &["status"]))) {
-                best = Some(d);
-            }
+        if s_field(d, &["mapping_id"]) == mapping_id && best.is_none_or(|cur| prefer_dl(d, cur)) {
+            best = Some(d);
         }
     }
-    best.cloned()
+    // The title has no job timestamp. Only use it if the capped queue has no match.
+    if let Some(d) = best {
+        return Some(d.clone());
+    }
+    let status = s_field(item, &["download_status"]);
+    if status.is_empty() {
+        return None;
+    }
+    Some(json!({
+        "id": s_field(item, &["download_id"]),
+        "mapping_id": mapping_id,
+        "status": status,
+        "bytes_downloaded": i_field(item, &["download_bytes"]),
+        "total_bytes": i_field(item, &["download_total_bytes"]),
+        "error_msg": s_field(item, &["download_error"])
+    }))
 }
 
 fn dl_map_by_ext(dls: &[Value], mapping_id: &str) -> HashMap<String, Value> {
-    let mut out: HashMap<String, Value> = HashMap::new();
+    // Resolve each job first so a stale active row cannot hide a different saved job.
+    let mut jobs: HashMap<&str, &Value> = HashMap::new();
     for d in dls {
-        if s_field(d, &["mapping_id"]) != mapping_id {
+        if s_field(d, &["mapping_id"]) != mapping_id || s_field(d, &["external_id"]).is_empty() {
             continue;
         }
-        let eid = s_field(d, &["external_id"]).to_string();
-        if eid.is_empty() {
-            continue;
+        let id = s_field(d, &["id", "external_id"]);
+        if jobs.get(id).is_none_or(|cur| prefer_dl(d, cur)) {
+            jobs.insert(id, d);
         }
-        let r = dl_rank(s_field(d, &["status"]));
-        out.entry(eid)
-            .and_modify(|cur| {
-                if r > dl_rank(s_field(cur, &["status"])) {
-                    *cur = d.clone();
-                }
-            })
-            .or_insert_with(|| d.clone());
+    }
+    let mut out: HashMap<String, Value> = HashMap::new();
+    for d in jobs.into_values() {
+        let eid = s_field(d, &["external_id"]);
+        if out.get(eid).is_none_or(|cur| prefer_dl(d, cur)) {
+            out.insert(eid.to_string(), d.clone());
+        }
     }
     out
 }
@@ -438,44 +550,58 @@ fn drawer_shell(
 fn cancel_dl_btn(app: AppState, id: String, title: String) -> AnyView {
     k::btn(
         "btn xs warning",
-        "Cancel",
+        "Stop download",
         Box::new(move || {
             ask_danger(
                 app,
-                "Cancel VOD Download?",
+                "Stop this server download?",
                 title.clone(),
-                "Stops this queued or active VOD download immediately.".to_string(),
-                "Cancel Download",
+                "Requests a stop for this title only. Check Server downloads for its final status."
+                    .to_string(),
+                "Stop download",
                 crate::api::sbuf!("/api/v1/livetv/vod/downloads/", url_encode(&id), "/cancel"),
                 "POST",
                 json!({}),
-                "Download cancelled",
+                "Check Server downloads for the final status.",
             );
         }),
     )
 }
 
 #[inline(never)]
-fn delete_dl_btn(app: AppState, id: String, title: String) -> AnyView {
-    k::btn(
-        "btn xs danger",
-        "Delete",
-        Box::new(move || {
-            app.confirm_delete(
-                "Delete VOD Download & File?",
-                title.clone(),
-                "Removes this queue entry and permanently deletes any downloaded file from disk."
-                    .to_string(),
-                "Delete Entry & File",
-                crate::api::sbuf!(
-                    "/api/v1/livetv/vod/downloads/",
-                    url_encode(&id),
+fn delete_dl_btn(app: AppState, id: String, title: String, completed: bool) -> AnyView {
+    // Only the explicit file action may ask the server to remove a saved copy.
+    let (label, heading, explanation) = if completed {
+        (
+            "Delete file & entry",
+            "Delete this file from your server?",
+            "Permanently deletes the saved file and removes its entry from Server downloads.",
+        )
+    } else {
+        (
+            "Remove entry",
+            "Remove this download entry?",
+            "Removes the entry from Server downloads. Files on the server are kept.",
+        )
+    };
+    dom::btn("btn xs danger", label, move || {
+        app.confirm_delete(
+            heading,
+            title.clone(),
+            explanation.to_string(),
+            label,
+            crate::api::sbuf!(
+                "/api/v1/livetv/vod/downloads/",
+                url_encode(&id),
+                if completed {
                     "?delete_file=true"
-                ),
-                "Queue entry removed",
-            );
-        }),
-    )
+                } else {
+                    "?delete_file=false"
+                }
+            ),
+            "Queue entry removed",
+        );
+    })
 }
 
 #[inline(never)]
@@ -550,6 +676,7 @@ fn queue_row(st: VodState, d: &Value) -> AnyView {
             fmt_bytes(down)
         },
     ));
+    let may_have_file = !out_p.is_empty();
     let mut body = vec![
         crate::components::dom::el1("flex wrap", lt::strong_sens(title.clone())),
         k::div("flex wrap", meta),
@@ -563,21 +690,25 @@ fn queue_row(st: VodState, d: &Value) -> AnyView {
         body.push(k::div_text("field-hint trunc sensitive-text", out_p));
     }
     let mut btns = Vec::new();
-    if is_active_dl(&status) {
+    if matches!(status.as_str(), "queued" | "downloading") {
         btns.push(cancel_dl_btn(st.app, id.clone(), title.clone()));
     } else if matches!(status.as_str(), "failed" | "cancelled") {
         let p = retry_payload(d);
         btns.push(k::btn(
             "btn xs primary",
             "Retry",
-            Box::new(move || st.queue_item(p.clone(), "Retry queued")),
+            Box::new(move || st.queue_item(p.clone())),
         ));
     }
-    btns.push(delete_dl_btn(st.app, id, title));
+    if status == "completed"
+        || (matches!(status.as_str(), "failed" | "cancelled") && !may_have_file && down == 0)
+    {
+        btns.push(delete_dl_btn(st.app, id, title, status == "completed"));
+    }
     crate::components::dom::el2(
         "subbox stack",
         k::div("stack", body),
-        k::div("flex wrap", btns),
+        k::div("flex wrap sensitive-text", btns),
     )
 }
 
@@ -590,19 +721,19 @@ fn card_view(st: VodState, it: Value) -> AnyView {
     let vk = s_field(&it, &["vod_kind"]).to_string();
     let poster = s_field(&it, &["poster_url"]);
     let dls = st.dls.get();
-    let dl = find_mapping_dl(&dls, &id);
+    let dl = find_mapping_dl(&dls, &it);
     let dl_st = dl
         .as_ref()
         .map(|d| s_field(d, &["status"]).to_string())
-        .unwrap_or_else(|| s_field(&it, &["download_status"]).to_string());
+        .unwrap_or_default();
     let down = dl
         .as_ref()
         .map(|d| i_field(d, &["bytes_downloaded"]).max(0) as u64)
-        .unwrap_or_else(|| i_field(&it, &["download_bytes"]).max(0) as u64);
+        .unwrap_or(0);
     let tot = dl
         .as_ref()
         .map(|d| i_field(d, &["total_bytes"]).max(0) as u64)
-        .unwrap_or_else(|| i_field(&it, &["download_total_bytes"]).max(0) as u64);
+        .unwrap_or(0);
     let in_lib = it
         .get("in_library")
         .and_then(Value::as_bool)
@@ -634,7 +765,7 @@ fn card_view(st: VodState, it: Value) -> AnyView {
     let t_q = title.clone();
     let q_lbl = if vk == "series" { "Episodes" } else { "Watch" };
     let open_btn = dom::btn_kids(
-        "vod-card-open",
+        "vod-card-open sensitive-text",
         String::new(),
         String::new(),
         Box::new(move || st.open_detail(it_open.clone())),
@@ -648,7 +779,7 @@ fn card_view(st: VodState, it: Value) -> AnyView {
         ],
     );
     let quick_btn = dom::btn_aria_boxed(
-        "vod-quick",
+        "vod-quick sensitive-text",
         q_lbl.into(),
         crate::api::sbuf!(q_lbl, " ", t_q),
         String::new(),
@@ -692,11 +823,11 @@ fn table_view(st: VodState, list: Vec<Value>) -> AnyView {
                 .filter(|n| n.is_finite() && *n > 0.0)
                 .map(|r| crate::api::fmt_pre("★ ", &crate::api::fmt_fixed1(r)))
                 .unwrap_or_default();
-            let dl = find_mapping_dl(&dls, &id);
+            let dl = find_mapping_dl(&dls, &it);
             let dl_st = dl
                 .as_ref()
                 .map(|d| s_field(d, &["status"]).to_string())
-                .unwrap_or_else(|| s_field(&it, &["download_status"]).to_string());
+                .unwrap_or_default();
             let down = dl
                 .as_ref()
                 .map(|d| i_field(d, &["bytes_downloaded"]).max(0) as u64)
@@ -724,7 +855,7 @@ fn table_view(st: VodState, list: Vec<Value>) -> AnyView {
             });
             let act_lbl = if vk == "series" { "Episodes" } else { "Watch" };
             let act_btn = k::btn(
-                "btn xs",
+                "btn xs sensitive-text",
                 act_lbl,
                 Box::new(move || {
                     if vk == "series" {
@@ -746,7 +877,10 @@ fn table_view(st: VodState, list: Vec<Value>) -> AnyView {
             dom::tr_cells(vec![
                 dom::td_v("", crate::components::dom::el2("vod-t-cell", thumb, t_btn)),
                 dom::td_t("mono", if yr > 0 { yr.to_string() } else { "—".into() }),
-                dom::td_t("", if cat.is_empty() { "—".into() } else { cat }),
+                dom::td_t(
+                    "sensitive-text",
+                    if cat.is_empty() { "—".into() } else { cat },
+                ),
                 dom::td_t(
                     "mono",
                     if fmt_rt.is_empty() {
@@ -834,14 +968,14 @@ fn render_detail_drawer(st: VodState) -> AnyView {
             if tmdb > 0 {
                 pills.push(k::span("badge mono", crate::api::fmt_pre("TMDB ", &tmdb)));
             }
-            let id_hero = id.clone();
+            let hero_item = item.clone();
             let in_lib_base = item
                 .get("in_library")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             let status_pill = k::dyn_v(Box::new(move || {
                 let dls = st.dls.get();
-                let dl = find_mapping_dl(&dls, &id_hero);
+                let dl = find_mapping_dl(&dls, &hero_item);
                 let ds = dl
                     .as_ref()
                     .map(|d| s_field(d, &["status"]).to_string())
@@ -873,10 +1007,10 @@ fn render_detail_drawer(st: VodState) -> AnyView {
             let hero = crate::components::dom::el2(
                 "vod-hero",
                 crate::components::dom::el1(
-                    "vod-hero-poster",
+                    "vod-art vod-hero-poster",
                     vod_poster("vod-img", &poster, &title),
                 ),
-                dom::el("vod-hero-meta", hero_meta),
+                dom::el("vod-hero-meta sensitive-text", hero_meta),
             );
 
             let mut body = vec![hero];
@@ -891,8 +1025,11 @@ fn render_detail_drawer(st: VodState) -> AnyView {
                     crate::api::fmt_wrap("Download to Browser (.", &ext.to_ascii_lowercase(), ")")
                 };
                 let server_box = k::dyn_v(Box::new(move || {
+                    if let Some(notice) = st.queue_notice() {
+                        return notice;
+                    }
                     let dls = st.dls.get();
-                    let dl = find_mapping_dl(&dls, &id_sv);
+                    let dl = find_mapping_dl(&dls, &item);
                     let ds = dl
                         .as_ref()
                         .map(|d| s_field(d, &["status"]).to_string())
@@ -915,7 +1052,11 @@ fn render_detail_drawer(st: VodState) -> AnyView {
                             crate::components::dom::el2(
                                 "row",
                                 sk::status_badge("accent", status_info(&ds, false, dn, tt).1),
-                                cancel_dl_btn(st.app, dl_id, title.clone()),
+                                if ds == "importing" || dl_id.is_empty() {
+                                    dom::empty()
+                                } else {
+                                    cancel_dl_btn(st.app, dl_id, title.clone())
+                                },
                             ),
                             progress_el(dn, tt, ""),
                             k::div_text(
@@ -939,31 +1080,26 @@ fn render_detail_drawer(st: VodState) -> AnyView {
                             k::btn(
                                 "btn sm primary",
                                 "Retry Download",
-                                Box::new(move || {
-                                    st.queue_item(json!({ "vod_id": id_r }), "Retry queued")
-                                }),
+                                Box::new(move || st.queue_item(json!({ "vod_id": id_r }))),
                             ),
                         )
                     } else if ds == "completed" || in_lib_base {
                         crate::components::dom::el1(
                             "banner ok",
-                            crate::components::dom::span_s(
-                                "",
-                                "Saved in server library and indexed for playback.",
-                            ),
+                            crate::components::dom::span_s("", "Already in your server library."),
                         )
                     } else {
                         let id_q = id_sv.clone();
-                        crate::components::dom::el2("stack", k::btn(
-                                    "btn",
-                                    "Save to Server Library",
-                                    Box::new(move || {
-                                        st.queue_item(
-                                            json!({ "vod_id": id_q }),
-                                            "Queued for server library",
-                                        )
-                                    }),
-                                ), crate::components::dom::div_s("field-hint", "Downloads in background to your media folder and triggers Plex auto-scan."))
+                        dom::el2(
+                            "stack",
+                            dom::btn("btn", "Save to Server Library", move || {
+                                st.queue_item(json!({ "vod_id": id_q }));
+                            }),
+                            dom::div_s(
+                                "field-hint",
+                                "Saves a copy to your server’s media folder. Follow its progress in Server downloads.",
+                            ),
+                        )
                     }
                 }));
                 body.push(crate::components::dom::el2(
@@ -1000,7 +1136,30 @@ fn render_detail_drawer(st: VodState) -> AnyView {
 
 #[inline(never)]
 fn render_series_body(st: VodState, vid: String) -> AnyView {
-    k::dyn_v(Box::new(move || {
+    let filter = k::show_if(
+        Box::new(move || {
+            st.ep_data.with(|data| {
+                data.as_ref()
+                    .and_then(|v| v.get("episodes"))
+                    .and_then(Value::as_object)
+                    .is_some_and(|seasons| !seasons.is_empty())
+            })
+        }),
+        Box::new(move || {
+            lt::input_ac(lt::Inp {
+                ty: "search",
+                cls: "input-sm",
+                ph: "Filter episodes…",
+                ac: "",
+                min: "",
+                max: "",
+                step: "",
+                sig: st.ep_q,
+                on_extra: None,
+            })
+        }),
+    );
+    let results = k::dyn_v(Box::new(move || {
         if st.ep_loading.get() {
             return crate::components::dom::el4(
                 "stack",
@@ -1027,10 +1186,12 @@ fn render_series_body(st: VodState, vid: String) -> AnyView {
             return dom::empty();
         };
         let mut groups = BTreeMap::<(bool, i64), Vec<Value>>::new();
+        let mut seen = std::collections::HashSet::new();
         if let Some(obj) = data.get("episodes").and_then(Value::as_object) {
             for (key, rows) in obj {
                 for ep in rows.as_array().map(Vec::as_slice).unwrap_or(&[]) {
-                    if s_field(ep, &["id"]).is_empty() {
+                    let id = s_field(ep, &["id"]);
+                    if id.is_empty() || !seen.insert(id) {
                         continue;
                     }
                     let num = key
@@ -1088,58 +1249,76 @@ fn render_series_body(st: VodState, vid: String) -> AnyView {
             .collect();
         let miss_n = missing.len();
         let vid_b = vid.clone();
-        let batch_btn = dom::btn_dyn_boxed(
-            Box::new(|| "btn sm primary"),
-            Box::new(move || miss_n == 0 || st.batch_busy.get()),
-            Box::new(move || {
-                if st.batch_busy.get() {
-                    "Queueing…".into()
-                } else {
-                    crate::api::fmt_wrap("Save Season to Library (", &miss_n, ")")
-                }
-            }),
-            Box::new(move || {
-                if st.batch_busy.get_untracked() || missing.is_empty() {
-                    return;
-                }
-                st.batch_busy.set(true);
-                let to_q = missing.clone();
-                let v_id = vid_b.clone();
-                spawn_local(async move {
-                    let mut ok_n = 0usize;
-                    let mut fail_n = 0usize;
-                    for ep in to_q {
-                        let eid = s_field(&ep, &["id"]).to_string();
-                        let ep_n = i_field(&ep, &["episode_num"]);
-                        let et = s_field(&ep, &["title"]).to_string();
-                        let body = json!({
-                            "vod_id": v_id,
-                            "episode_id": eid,
-                            "season_num": s_num,
-                            "episode_num": ep_n,
-                            "title": et,
-                        });
-                        match crate::api::api_req(
-                            "POST",
-                            "/api/v1/livetv/vod/downloads",
-                            Some(body),
-                        )
-                        .await
-                        {
-                            Ok(_) => ok_n += 1,
-                            Err(_) => fail_n += 1,
-                        }
+        let queue_notice = st.queue_notice();
+        let ready = queue_notice.is_none();
+        let batch_btn = if let Some(notice) = queue_notice {
+            notice
+        } else if !q.is_empty() {
+            dom::btn("btn sm", "Clear episode search", move || {
+                st.ep_q.set(String::new())
+            })
+        } else if miss_n == 0 {
+            dom::span_s(
+                "field-hint",
+                "All episodes in this season are saved or in Server downloads.",
+            )
+        } else {
+            dom::btn_s(
+                "btn sm primary",
+                crate::api::fmt_wrap("Save Season to Library (", &miss_n, ")"),
+                move || {
+                    if !st.begin_save() {
+                        return;
                     }
-                    let _ = st.batch_busy.try_set(false);
-                    st.bump_dl();
-                    let tone = if fail_n > 0 { "warn" } else { "ok" };
-                    st.app.toast(
-                        tone,
-                        crate::api::sbuf!("Queued ", ok_n, " episode(s) (", fail_n, " failed)."),
-                    );
-                });
-            }),
-        );
+                    let to_q = missing.clone();
+                    let v_id = vid_b.clone();
+                    spawn_local(async move {
+                        let mut ok_n = 0usize;
+                        let mut fail_n = 0usize;
+                        for ep in to_q {
+                            if !st.app.current_session() {
+                                return;
+                            }
+                            let eid = s_field(&ep, &["id"]).to_string();
+                            let ep_n = i_field(&ep, &["episode_num"]);
+                            let et = s_field(&ep, &["title"]).to_string();
+                            let body = json!({
+                                "vod_id": v_id,
+                                "episode_id": eid,
+                                "season_num": s_num,
+                                "episode_num": ep_n,
+                                "title": et,
+                            });
+                            if submit_download(body).await.is_some() {
+                                ok_n += 1;
+                            } else {
+                                fail_n += 1;
+                            }
+                        }
+                        st.finish_save();
+                        let (tone, msg) = if fail_n > 0 {
+                            (
+                                "warn",
+                                crate::api::sbuf!(
+                                    "Confirmed ",
+                                    ok_n,
+                                    " of ",
+                                    miss_n,
+                                    " episodes. Check Server downloads before retrying."
+                                ),
+                            )
+                        } else {
+                            (
+                                "ok",
+                                "All missing episodes are saved or in Server downloads."
+                                    .to_string(),
+                            )
+                        };
+                        st.app.toast_for(Some("vod-save"), tone, msg);
+                    });
+                },
+            )
+        };
 
         let ep_rows: Vec<AnyView> = eps_for_season
             .1
@@ -1177,15 +1356,17 @@ fn render_series_body(st: VodState, vid: String) -> AnyView {
                         })));
                     }),
                 )];
-                if is_active_dl(ds) {
-                    if let Some(d) = dl {
+                if ready && is_active_dl(ds) {
+                    if let Some(d) =
+                        dl.filter(|d| ds != "importing" && !s_field(d, &["id"]).is_empty())
+                    {
                         btns.push(cancel_dl_btn(
                             st.app,
                             s_field(d, &["id"]).to_string(),
                             et.clone(),
                         ));
                     }
-                } else if ds != "completed" {
+                } else if ready && ds != "completed" {
                     let vid_q = vid.clone();
                     let eid_q = eid;
                     let lbl = if ds == "failed" {
@@ -1197,22 +1378,19 @@ fn render_series_body(st: VodState, vid: String) -> AnyView {
                         "btn xs primary",
                         lbl,
                         Box::new(move || {
-                            st.queue_item(
-                                json!({
-                                    "vod_id": vid_q,
-                                    "episode_id": eid_q,
-                                    "season_num": s_num,
-                                    "episode_num": ep_n,
-                                    "title": et,
-                                }),
-                                "Episode queued for server library",
-                            )
+                            st.queue_item(json!({
+                                "vod_id": vid_q,
+                                "episode_id": eid_q,
+                                "season_num": s_num,
+                                "episode_num": ep_n,
+                                "title": et,
+                            }))
                         }),
                     ));
                 }
                 btns.push(k::btn(
                     "btn xs ghost",
-                    "Browser",
+                    "Download to Browser",
                     Box::new(move || trigger_vod_download(st.app, vid_dl.clone(), eid_dl.clone())),
                 ));
                 crate::components::dom::el2(
@@ -1223,27 +1401,22 @@ fn render_series_body(st: VodState, vid: String) -> AnyView {
             })
             .collect();
 
-        crate::components::dom::el3(
+        let episodes = if ep_rows.is_empty() {
+            dom::div_s(
+                "field-hint",
+                "No episodes match this search in the selected season.",
+            )
+        } else {
+            k::div("subbox", ep_rows)
+        };
+        dom::el3(
             "stack",
             k::div("chip-bar", season_tabs),
-            crate::components::dom::el2(
-                "row",
-                lt::input_ac(lt::Inp {
-                    ty: "search",
-                    cls: "input-sm",
-                    ph: "Filter episodes…",
-                    ac: "",
-                    min: "",
-                    max: "",
-                    step: "",
-                    sig: st.ep_q,
-                    on_extra: None,
-                }),
-                batch_btn,
-            ),
-            k::div("subbox", ep_rows),
+            batch_btn,
+            episodes,
         )
-    }))
+    }));
+    dom::el2("stack", filter, results)
 }
 
 #[inline(never)]
@@ -1254,15 +1427,17 @@ fn render_queue_drawer(st: VodState) -> AnyView {
             let head = vec![
                 crate::components::dom::el2(
                     "",
-                    crate::components::dom::h3_s("", "Server VOD Queue"),
+                    crate::components::dom::h3_s("", "Server downloads"),
                     k::dyn_v(Box::new(move || {
                         let dls = st.dls.get();
                         let active = dls.iter().any(|d| is_active_dl(s_field(d, &["status"])));
                         let ts = st.dl_at.get();
-                        let txt = if active {
-                            "Live · polling every 2.5s".into()
+                        let txt = if st.queue.get() == QueueState::Unavailable {
+                            "Queue unavailable".into()
                         } else if ts.is_empty() {
-                            "Idle".into()
+                            "Checking downloads…".into()
+                        } else if active {
+                            "Checking every 2.5 seconds".into()
                         } else {
                             crate::api::fmt_pre("Updated ", &ts)
                         };
@@ -1288,6 +1463,9 @@ fn render_queue_drawer(st: VodState) -> AnyView {
                 ),
             ];
             let body = vec![k::dyn_v(Box::new(move || {
+                if let Some(notice) = st.queue_notice() {
+                    return notice;
+                }
                 let dls = st.dls.get();
                 let n_act = dls
                     .iter()
@@ -1333,7 +1511,7 @@ fn render_queue_drawer(st: VodState) -> AnyView {
             }))];
             drawer_shell(
                 "drawer-panel vod-drawer",
-                "Server VOD Queue",
+                "Server downloads",
                 Box::new(move || st.queue_open.set(false)),
                 head,
                 body,
@@ -1371,7 +1549,10 @@ pub(super) fn live_tv_vod(app: AppState, watch: RwSignal<Option<Value>>) -> AnyV
         dl_at: dom::sig_str(""),
         dl_tick: crate::components::dom::sig_u64(0),
         loading: dom::sig_bool(true),
-        err: dom::sig_str(""),
+        catalog_failed: dom::sig_bool(false),
+        categories_failed: dom::sig_bool(false),
+        queue: RwSignal::new(QueueState::Checking),
+        queue_gen: dom::sig_u64(0),
         filters_open: dom::sig_bool(false),
         detail: RwSignal::new(None),
         queue_open: dom::sig_bool(false),
@@ -1383,7 +1564,6 @@ pub(super) fn live_tv_vod(app: AppState, watch: RwSignal<Option<Value>>) -> AnyV
         ep_err: dom::sig_str(""),
         ep_season: RwSignal::new(1i64),
         ep_q: dom::sig_str(""),
-        batch_busy: dom::sig_bool(false),
     };
 
     // Debounced search (220ms) with handle cleanup.
@@ -1420,18 +1600,25 @@ pub(super) fn live_tv_vod(app: AppState, watch: RwSignal<Option<Value>>) -> AnyV
         let cur = app.escape_tick.get();
         if cur != last_esc.get_untracked() {
             last_esc.set(cur);
-            if st.cat_open.get_untracked() {
-                st.cat_open.set(false);
-            } else if st.detail.get_untracked().is_some() {
+            if st.detail.get_untracked().is_some() {
                 st.detail.set(None);
             } else if st.queue_open.get_untracked() {
                 st.queue_open.set(false);
+            } else if st.cat_open.get_untracked() {
+                st.cat_open.set(false);
             }
         }
     }));
     let on_key =
         Closure::<dyn FnMut(web_sys::KeyboardEvent)>::new(move |ev: web_sys::KeyboardEvent| {
-            if ev.key() != "/" || ev.meta_key() || ev.ctrl_key() || ev.alt_key() {
+            if ev.key() != "/"
+                || ev.meta_key()
+                || ev.ctrl_key()
+                || ev.alt_key()
+                || st.detail.get_untracked().is_some()
+                || st.queue_open.get_untracked()
+                || st.app.incognito.get_untracked()
+            {
                 return;
             }
             if let Some(el) = document()
@@ -1463,35 +1650,79 @@ pub(super) fn live_tv_vod(app: AppState, watch: RwSignal<Option<Value>>) -> AnyV
         key_stored.dispose();
     });
 
-    // Fetch categories on kind / incognito / refresh.
+    // A reply from the previous category or privacy setting must not
+    // replace the current list. Background refreshes keep the same choices.
+    let cat_gen = dom::sig_u64(0);
+    let cat_url = StoredValue::new(String::new());
     k::effect(Box::new(move || {
         let _t = app.refresh_tick.get();
         let k_str = st.kind.get();
         let inc = if app.incognito.get() { "false" } else { "true" };
-        fetch_list(
-            crate::api::sbuf!(
-                "/api/v1/livetv/vod/categories?vod_kind=",
-                url_encode(&k_str),
-                "&include_adult=",
-                inc
-            ),
+        let url = crate::api::sbuf!(
+            "/api/v1/livetv/vod/categories?vod_kind=",
+            url_encode(&k_str),
+            "&include_adult=",
+            inc
+        );
+        if cat_url.with_value(|previous| *previous != url) {
+            cat_url.set_value(url.clone());
+            st.cats.set(Vec::new());
+            st.categories_failed.set(false);
+        }
+        let gen = cat_gen.get_untracked().wrapping_add(1);
+        cat_gen.set(gen);
+        lt::fetch_rows_gen(
+            cat_gen,
+            gen,
+            url,
             &["items"],
-            st.cats,
+            Box::new(move |_, rows| {
+                let _ = st.cats.try_set(rows);
+                let _ = st.categories_failed.try_set(false);
+            }),
+            Box::new(move |_, _| {
+                let _ = st.categories_failed.try_set(true);
+            }),
         );
     }));
 
     // Fetch downloads on refresh, WS Live TV event, local mutations, and 2.5s poll while active.
+    let queue_gen = st.queue_gen;
     k::effect(Box::new(move || {
         let _t = app.refresh_tick.get();
         let _e = app.livetv_event_tick.get();
         let _d = st.dl_tick.get();
-        fetch_json(
+        if st.queue.get_untracked() == QueueState::Saving {
+            return;
+        }
+        let gen = queue_gen.get_untracked().wrapping_add(1);
+        queue_gen.set(gen);
+        lt::fetch_rows_gen(
+            queue_gen,
+            gen,
             "/api/v1/livetv/vod/downloads".into(),
-            Box::new(move |v| {
-                let _ = st.dls.try_set(arr_field(&v, &["items"]).to_vec());
+            &["items"],
+            Box::new(move |_, rows| {
+                if rows.iter().any(|d| {
+                    s_field(d, &["id"]).is_empty()
+                        || s_field(d, &["mapping_id"]).is_empty()
+                        || s_field(d, &["status"]).is_empty()
+                }) {
+                    let _ = st.queue.try_set(QueueState::Unavailable);
+                    return;
+                }
+                // Do not tear down the focused control on an unchanged poll.
+                if st.dls.try_with_untracked(|current| *current != rows) == Some(true) {
+                    let _ = st.dls.try_set(rows);
+                }
                 let _ = st.dl_at.try_set(now_hms());
+                if st.queue.try_get_untracked() != Some(QueueState::Ready) {
+                    let _ = st.queue.try_set(QueueState::Ready);
+                }
             }),
-            None,
+            Box::new(move |_, _| {
+                let _ = st.queue.try_set(QueueState::Unavailable);
+            }),
         );
     }));
     if let Ok(iv) = set_interval_with_handle(
@@ -1508,7 +1739,9 @@ pub(super) fn live_tv_vod(app: AppState, watch: RwSignal<Option<Value>>) -> AnyV
         on_cleanup(move || iv.clear());
     }
 
-    // Fetch catalog page with stale-response guard.
+    // Retain results during a refresh, never across different searches.
+    let catalog_url = StoredValue::new(String::new());
+    let has_catalog = dom::sig_bool(false);
     k::effect(Box::new(move || {
         let _t = app.refresh_tick.get();
         let k_str = st.kind.get();
@@ -1525,7 +1758,6 @@ pub(super) fn live_tv_vod(app: AppState, watch: RwSignal<Option<Value>>) -> AnyV
         let gen = st.vod_gen.get_untracked().wrapping_add(1);
         st.vod_gen.set(gen);
         st.loading.set(true);
-        st.err.set(String::new());
         let mut url = crate::api::sbuf!(
             "/api/v1/livetv/vod/mappings?vod_kind=",
             url_encode(&k_str),
@@ -1559,34 +1791,37 @@ pub(super) fn live_tv_vod(app: AppState, watch: RwSignal<Option<Value>>) -> AnyV
         if !ltr_s.is_empty() && (sort_s == "title_asc" || sort_s == "title_desc") {
             url.push_str(&crate::api::fmt_pre("&starts_with=", &url_encode(&ltr_s)));
         }
-        fetch_json(
+        if catalog_url.with_value(|previous| *previous != url) {
+            catalog_url.set_value(url.clone());
+            st.items.set(Vec::new());
+            st.total.set(0);
+            st.catalog_failed.set(false);
+        }
+        lt::fetch_rows_gen(
+            st.vod_gen,
+            gen,
             url,
-            Box::new(move |v| {
-                if st.vod_gen.try_get_untracked() != Some(gen) {
-                    return;
+            &["items"],
+            Box::new(move |v, rows| {
+                let total = (i_field(&v, &["total"]).max(0) as usize).max(rows.len());
+                let _ = st.total.try_set(total);
+                if total > 0 || !st.has_filters() && off == 0 {
+                    let _ = has_catalog.try_set(total > 0);
                 }
-                let _ = st.total.try_set(i_field(&v, &["total"]).max(0) as usize);
-                let _ = st.items.try_set(arr_field(&v, &["items"]).to_vec());
+                let _ = st.items.try_set(rows);
+                let _ = st.catalog_failed.try_set(false);
                 let _ = st.loading.try_set(false);
             }),
-            Some(Box::new(move |code, _| {
-                if st.vod_gen.try_get_untracked() == Some(gen) {
-                    let _ = st.loading.try_set(false);
-                    if code != 503 {
-                        let _ = st.err.try_set(crate::api::fmt_wrap(
-                            "VOD load failed (HTTP ",
-                            &code,
-                            ")",
-                        ));
-                    }
-                }
-            })),
+            Box::new(move |_, _| {
+                let _ = st.catalog_failed.try_set(true);
+                let _ = st.loading.try_set(false);
+            }),
         );
     }));
 
     // Header band.
     let empty_kind = Memo::new(move |_| {
-        !st.loading.get()
+        (!has_catalog.get() || (!st.loading.get() && !st.catalog_failed.get()))
             && st.items.with(Vec::is_empty)
             && st.offset.get() == 0
             && !st.has_filters()
@@ -1603,27 +1838,25 @@ pub(super) fn live_tv_vod(app: AppState, watch: RwSignal<Option<Value>>) -> AnyV
                 } else {
                     "movies"
                 };
-                let label = if st.has_filters() {
-                    crate::api::fmt_suf(&fmt_num(tot as u64), " results")
+                let label = if tot == 0 && (st.loading.get() || st.catalog_failed.get()) {
+                    "On Demand".into()
+                } else if st.has_filters() {
+                    if tot == 1 {
+                        "1 result".into()
+                    } else {
+                        crate::api::fmt_suf(&fmt_num(tot as u64), " results")
+                    }
+                } else if tot == 1 && noun == "movies" {
+                    "1 movie".into()
                 } else {
                     crate::api::sbuf!(fmt_num(tot as u64), " ", noun)
                 };
                 dom::h2_cls("vod-title", vec![dom::text_s(label)])
             })),
-            k::dyn_v(Box::new(move || {
-                let c = st.cat.get();
-                let s = if c.is_empty() {
-                    "Stream immediately, download to browser, or save to your server library."
-                        .into()
-                } else {
-                    crate::api::fmt_wrap(
-                        "Filtered to ",
-                        &c,
-                        " · stream, download, or save to library.",
-                    )
-                };
-                dom::p_t("vod-sub", s)
-            })),
+            dom::p_t(
+                "vod-sub",
+                "Choose a title to watch, download to this device or save to your server.".into(),
+            ),
         ),
         crate::components::dom::el2(
             "vod-head-act",
@@ -1637,105 +1870,80 @@ pub(super) fn live_tv_vod(app: AppState, watch: RwSignal<Option<Value>>) -> AnyV
                     .iter()
                     .filter(|d| s_field(d, &["status"]) == "failed")
                     .count();
-                let (cls, lbl) = if fail > 0 {
+                let (cls, lbl) = if st.queue.get() == QueueState::Unavailable {
+                    ("btn sm vod-q-btn", "Check downloads".into())
+                } else if fail > 0 {
                     (
                         "btn sm vod-q-btn has-fault",
-                        crate::api::fmt_wrap("Queue · ", &fail, " failed"),
+                        crate::api::fmt_wrap("Server downloads · ", &fail, " failed"),
                     )
                 } else if act > 0 {
                     (
                         "btn sm vod-q-btn has-act",
-                        crate::api::fmt_wrap("Queue · ", &act, " active"),
+                        crate::api::fmt_wrap("Server downloads · ", &act, " active"),
                     )
                 } else {
-                    ("btn sm vod-q-btn", "Queue".into())
+                    ("btn sm vod-q-btn", "Server downloads".into())
                 };
                 dom::btn_s(cls, lbl, move || {
-                    st.q_tab
-                        .set(if fail > 0 { "failed" } else { "active" }.into());
+                    st.q_tab.set(
+                        if fail > 0 {
+                            "failed"
+                        } else if act > 0 {
+                            "active"
+                        } else {
+                            "all"
+                        }
+                        .into(),
+                    );
                     st.queue_open.set(true);
                 })
             })),
-            crate::components::dom::el2(
-                "segmented",
-                lt::seg_tab(
-                    Box::new(move || st.view_mode.get() == "posters"),
-                    "Posters",
-                    Box::new(move || {
-                        st.view_mode.set("posters".into());
-                        set_stored(VIEW_KEY, "posters", true);
-                    }),
-                ),
-                lt::seg_tab(
-                    Box::new(move || st.view_mode.get() == "table"),
-                    "Table",
-                    Box::new(move || {
-                        st.view_mode.set("table".into());
-                        set_stored(VIEW_KEY, "table", true);
-                    }),
+            dom::hide_when(
+                Box::new(move || empty_kind.get()),
+                crate::components::dom::el2(
+                    "segmented",
+                    lt::seg_tab(
+                        Box::new(move || st.view_mode.get() == "posters"),
+                        "Posters",
+                        Box::new(move || {
+                            st.view_mode.set("posters".into());
+                            set_stored(VIEW_KEY, "posters", true);
+                        }),
+                    ),
+                    lt::seg_tab(
+                        Box::new(move || st.view_mode.get() == "table"),
+                        "Table",
+                        Box::new(move || {
+                            st.view_mode.set("table".into());
+                            set_stored(VIEW_KEY, "table", true);
+                        }),
+                    ),
                 ),
             ),
         ),
     );
 
-    // Inline active/failed transfer strip.
+    // The header opens downloads and reports failures. Show live progress only once.
     let strip = k::dyn_v(Box::new(move || {
-        let dls = st.dls.get();
-        let active = dls.iter().find(|d| is_active_dl(s_field(d, &["status"])));
-        let failed_n = dls
-            .iter()
-            .filter(|d| s_field(d, &["status"]) == "failed")
-            .count();
-        if active.is_none() && failed_n == 0 {
+        if st.queue.get() == QueueState::Unavailable {
             return dom::empty();
         }
-        let is_fault = failed_n > 0 && active.is_none();
-        let main = if let Some(d) = active {
-            let t = s_field(d, &["title"]).to_string();
-            let dn = i_field(d, &["bytes_downloaded"]).max(0) as u64;
-            let tt = i_field(d, &["total_bytes"]).max(0) as u64;
-            let pct_s = if tt > 0 {
-                crate::api::sbuf!(dl_pct(dn, tt), "% · ", fmt_bytes(dn), " / ", fmt_bytes(tt))
-            } else {
-                crate::api::fmt_suf(&fmt_bytes(dn), " downloaded")
-            };
-            crate::components::dom::el2(
-                "vod-strip-main",
-                crate::components::dom::el2(
-                    "row",
-                    lt::strong_sens(t),
-                    k::span("badge mono", pct_s),
-                ),
-                progress_el(dn, tt, ""),
-            )
+        let dls = st.dls.get();
+        let active = dls.iter().find(|d| is_active_dl(s_field(d, &["status"])));
+        let Some(d) = active else { return dom::empty() };
+        let t = s_field(d, &["title"]).to_string();
+        let dn = i_field(d, &["bytes_downloaded"]).max(0) as u64;
+        let tt = i_field(d, &["total_bytes"]).max(0) as u64;
+        let pct_s = if tt > 0 {
+            crate::api::sbuf!(dl_pct(dn, tt), "% · ", fmt_bytes(dn), " / ", fmt_bytes(tt))
         } else {
-            crate::components::dom::el1(
-                "vod-strip-main",
-                k::span(
-                    "wrong-text",
-                    crate::api::fmt_suf(
-                        &failed_n,
-                        " server download(s) failed — inspect error and retry.",
-                    ),
-                ),
-            )
+            crate::api::fmt_suf(&fmt_bytes(dn), " downloaded")
         };
-        crate::components::dom::el2(
-            if is_fault {
-                "vod-strip fault"
-            } else {
-                "vod-strip"
-            },
-            main,
-            k::btn(
-                "btn xs",
-                "Open Queue",
-                Box::new(move || {
-                    st.q_tab
-                        .set(if is_fault { "failed" } else { "active" }.into());
-                    st.queue_open.set(true);
-                }),
-            ),
+        dom::el2(
+            "vod-strip",
+            dom::el2("row", lt::strong_sens(t), k::span("badge mono", pct_s)),
+            progress_el(dn, tt, ""),
         )
     }));
 
@@ -1744,7 +1952,7 @@ pub(super) fn live_tv_vod(app: AppState, watch: RwSignal<Option<Value>>) -> AnyV
         <div class="vod-search-wrap">
             {sk::icon(IconKind::Search, 15)}
             <input id="vod-search-input" type="search" class="input-sm"
-                aria-label="Search VOD catalog"
+                aria-label="Search on-demand titles"
                 placeholder=move || {
                     let noun = if st.kind.get() == "series" { "series" } else { "movies" };
                     let tot = st.total.get();
@@ -1775,81 +1983,86 @@ pub(super) fn live_tv_vod(app: AppState, watch: RwSignal<Option<Value>>) -> AnyV
     }
     .into_any();
 
-    let cat_picker = crate::components::dom::el2(
-        "vod-cat-wrap",
-        dom::btn_expanded_kids(
-            "btn sm",
-            Box::new(move || st.cat_open.get()),
-            Box::new(move || st.cat_open.update(|o| *o = !*o)),
-            vec![dom::span_dyn(
-                "",
-                Box::new(move || {
-                    let c = st.cat.get();
-                    if c.is_empty() {
-                        crate::api::fmt_wrap("Categories (", &st.cats.get().len(), ")")
-                    } else {
-                        c
-                    }
-                }),
-            )],
-        ),
-        k::show_if(
-            Box::new(move || st.cat_open.get()),
+    let cat_picker = dom::btn_expanded_kids(
+        "btn sm",
+        Box::new(move || st.cat_open.get()),
+        Box::new(move || {
+            st.cat_q.set(String::new());
+            st.cat_open.update(|o| *o = !*o);
+        }),
+        vec![dom::span_dyn(
+            "",
             Box::new(move || {
-                let q_inp = lt::input_ac(lt::Inp {
-                    ty: "search",
-                    cls: "input-sm",
-                    ph: "Filter categories…",
-                    ac: "",
-                    min: "",
-                    max: "",
-                    step: "",
-                    sig: st.cat_q,
-                    on_extra: None,
-                });
-                let list_v = k::dyn_v(Box::new(move || {
-                    let q = st.cat_q.get().trim().to_ascii_lowercase();
-                    let mut btns = vec![k::btn(
-                        if st.cat.get().is_empty() {
-                            "picker-option active"
-                        } else {
-                            "picker-option"
-                        },
-                        "All Categories",
-                        Box::new(move || {
-                            st.cat.set(String::new());
+                if st.categories_failed.get() || st.cats.with(Vec::is_empty) {
+                    "Categories".into()
+                } else {
+                    crate::api::fmt_wrap("Categories (", &st.cats.with(Vec::len), ")")
+                }
+            }),
+        )],
+    );
+    // In the page flow so that a category search cannot extend beyond the right edge.
+    let cat_list = k::show_if(
+        Box::new(move || st.cat_open.get()),
+        Box::new(move || {
+            let q_inp = lt::input_ac(lt::Inp {
+                ty: "search",
+                cls: "input-sm",
+                ph: "Filter categories…",
+                ac: "",
+                min: "",
+                max: "",
+                step: "",
+                sig: st.cat_q,
+                on_extra: None,
+            });
+            let list_v = k::dyn_v(Box::new(move || {
+                let q = st.cat_q.get().trim().to_ascii_lowercase();
+                let mut btns = vec![k::btn(
+                    if st.cat.get().is_empty() {
+                        "picker-option active"
+                    } else {
+                        "picker-option"
+                    },
+                    "All Categories",
+                    Box::new(move || {
+                        st.cat.set(String::new());
+                        st.offset.set(0);
+                        st.cat_open.set(false);
+                    }),
+                )];
+                for c in st.cats.get() {
+                    let nm = s_field(&c, &["category_name"]).to_string();
+                    if nm.is_empty() || (!q.is_empty() && !nm.to_ascii_lowercase().contains(&q)) {
+                        continue;
+                    }
+                    let cnt = i_field(&c, &["item_count"]).max(0) as u64;
+                    let cls = if st.cat.get() == nm {
+                        "picker-option active"
+                    } else {
+                        "picker-option"
+                    };
+                    let nm_c = nm.clone();
+                    btns.push(dom::btn_s(
+                        cls,
+                        crate::api::sbuf!(nm, " · ", fmt_num(cnt)),
+                        move || {
+                            st.cat.set(nm_c.clone());
                             st.offset.set(0);
                             st.cat_open.set(false);
-                        }),
-                    )];
-                    for c in st.cats.get() {
-                        let nm = s_field(&c, &["category_name"]).to_string();
-                        if nm.is_empty() || (!q.is_empty() && !nm.to_ascii_lowercase().contains(&q))
-                        {
-                            continue;
-                        }
-                        let cnt = i_field(&c, &["item_count"]).max(0) as u64;
-                        let cls = if st.cat.get() == nm {
-                            "picker-option active"
-                        } else {
-                            "picker-option"
-                        };
-                        let nm_c = nm.clone();
-                        btns.push(dom::btn_s(
-                            cls,
-                            crate::api::sbuf!(nm, " · ", fmt_num(cnt)),
-                            move || {
-                                st.cat.set(nm_c.clone());
-                                st.offset.set(0);
-                                st.cat_open.set(false);
-                            },
-                        ));
-                    }
-                    dom::el("vod-cat-list", btns)
-                }));
-                crate::components::dom::el2("vod-cat-pop", q_inp, list_v)
-            }),
-        ),
+                        },
+                    ));
+                }
+                if btns.len() == 1 && !q.is_empty() {
+                    btns.push(dom::div_s(
+                        "field-hint",
+                        "No matching categories. Try a different name.",
+                    ));
+                }
+                dom::el("vod-cat-list", btns)
+            }));
+            dom::el2("vod-cat-pop", q_inp, list_v)
+        }),
     );
 
     let bar = dom::el(
@@ -1863,6 +2076,7 @@ pub(super) fn live_tv_vod(app: AppState, watch: RwSignal<Option<Value>>) -> AnyV
                     Box::new(move || {
                         st.kind.set("movie".into());
                         st.cat.set(String::new());
+                        st.cat_open.set(false);
                         st.fmt.set(String::new());
                         st.letter.set(String::new());
                         st.offset.set(0);
@@ -1874,6 +2088,7 @@ pub(super) fn live_tv_vod(app: AppState, watch: RwSignal<Option<Value>>) -> AnyV
                     Box::new(move || {
                         st.kind.set("series".into());
                         st.cat.set(String::new());
+                        st.cat_open.set(false);
                         st.fmt.set(String::new());
                         st.letter.set(String::new());
                         st.offset.set(0);
@@ -1885,7 +2100,12 @@ pub(super) fn live_tv_vod(app: AppState, watch: RwSignal<Option<Value>>) -> AnyV
                 "Sort catalog",
                 st.sort,
                 SORT_OPTS,
-                Box::new(move || st.offset.set(0)),
+                Box::new(move || {
+                    if !matches!(st.sort.get_untracked().as_str(), "title_asc" | "title_desc") {
+                        st.letter.set(String::new());
+                    }
+                    st.offset.set(0);
+                }),
             ),
             cat_picker,
             dom::btn_expanded_kids(
@@ -1900,46 +2120,6 @@ pub(super) fn live_tv_vod(app: AppState, watch: RwSignal<Option<Value>>) -> AnyV
             ),
         ],
     );
-
-    let top_chips = k::dyn_v(Box::new(move || {
-        let cur = st.cat.get();
-        let mut chips = vec![dom::btn_pressed_dyn(
-            if cur.is_empty() {
-                "chip active"
-            } else {
-                "chip"
-            },
-            "",
-            Box::new({
-                let is_on = cur.is_empty();
-                move || is_on
-            }),
-            "All".into(),
-            Box::new(move || {
-                st.cat.set(String::new());
-                st.offset.set(0);
-            }),
-        )];
-        for c in st.cats.get().into_iter().take(8) {
-            let nm = s_field(&c, &["category_name"]).to_string();
-            if nm.is_empty() {
-                continue;
-            }
-            let active = cur == nm;
-            let nm_c = nm.clone();
-            chips.push(dom::btn_pressed_dyn(
-                if active { "chip active" } else { "chip" },
-                "",
-                Box::new(move || active),
-                nm,
-                Box::new(move || {
-                    st.cat.set(nm_c.clone());
-                    st.offset.set(0);
-                }),
-            ));
-        }
-        dom::el("vod-chips", chips)
-    }));
 
     let facets = crate::components::dom::el3(
         "vod-facets",
@@ -1999,7 +2179,7 @@ pub(super) fn live_tv_vod(app: AppState, watch: RwSignal<Option<Value>>) -> AnyV
         let c = st.cat.get();
         if !c.is_empty() {
             pills.push(dom::btn_s(
-                "chip active",
+                "chip active sensitive-text",
                 crate::api::fmt_wrap("Category: ", &c, " ×"),
                 move || {
                     st.cat.set(String::new());
@@ -2064,7 +2244,7 @@ pub(super) fn live_tv_vod(app: AppState, watch: RwSignal<Option<Value>>) -> AnyV
         let q = st.search_q.get();
         if !q.trim().is_empty() {
             pills.push(dom::btn_s(
-                "chip active",
+                "chip active sensitive-text",
                 crate::api::fmt_wrap("Search: ", &q, " ×"),
                 move || {
                     st.search_raw.set(String::new());
@@ -2092,37 +2272,39 @@ pub(super) fn live_tv_vod(app: AppState, watch: RwSignal<Option<Value>>) -> AnyV
                 "vod-controls vod-tidy"
             }
         }),
-        vec![bar, top_chips, facets, az_strip, active_chips],
+        vec![bar, cat_list, facets, az_strip, active_chips],
     );
 
-    let err_banner = k::show_if(
-        Box::new(move || !st.err.get().is_empty()),
-        Box::new(move || {
-            crate::components::dom::el2(
-                "banner danger row",
-                k::span("f-1", st.err.get()),
-                k::btn(
-                    "btn xs",
-                    "Retry",
-                    Box::new(move || {
-                        st.err.set(String::new());
-                        app.trigger_refresh();
-                    }),
-                ),
-            )
-        }),
-    );
+    let err_banner = k::dyn_v(Box::new(move || {
+        let message = if st.catalog_failed.get() {
+            if st.items.with(Vec::is_empty) {
+                "Could not load on-demand titles."
+            } else {
+                "Could not refresh on-demand titles. Showing the last results."
+            }
+        } else if st.queue.get() == QueueState::Unavailable {
+            "Could not check downloads. Refresh before starting another download."
+        } else if st.categories_failed.get() && !empty_kind.get() {
+            "Could not load categories. You can still search by title."
+        } else {
+            return dom::empty();
+        };
+        lt::error_banner(message.into(), Box::new(move || app.trigger_refresh()))
+    }));
 
     let catalog = k::dyn_v(Box::new(move || {
         let list = st.items.get();
         if st.loading.get() && list.is_empty() {
+            if empty_kind.get() {
+                return lt::loading_box("Checking on-demand titles…");
+            }
             let skels: Vec<AnyView> = (0..12)
                 .map(|_| crate::components::dom::el0("skeleton vod-skel"))
                 .collect();
             return dom::el("vod-grid", skels);
         }
         if list.is_empty() {
-            if !st.err.get().is_empty() {
+            if st.catalog_failed.get() {
                 return dom::empty();
             }
             if st.has_filters() {

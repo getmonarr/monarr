@@ -8,20 +8,12 @@ mod studio;
 #[path = "../livetv_vod.rs"]
 mod vod;
 
-use crate::api::{arr_field, i_field};
+use crate::api::i_field;
 use crate::components::dom::{self, IconKind};
 use crate::components::modals::ui_kit as k;
 use crate::json_lite::Value;
-use crate::state::{AppState, LiveTvSubTab, OpsTab, Route};
-use kit::{self as lt, ask_danger, fetch_json, run_api, trigger_vod_download};
-
-fn fetch_list(url: String, keys: &'static [&'static str], target: RwSignal<Vec<Value>>) {
-    fetch_json(
-        url,
-        Box::new(move |v| target.set(arr_field(&v, keys).to_vec())),
-        None,
-    );
-}
+use crate::state::{AppState, LiveTvSubTab, ModuleStatus, OpsTab, Route};
+use kit::{self as lt, ask_danger, trigger_vod_download};
 use leptos::prelude::*;
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::JsCast;
@@ -44,7 +36,10 @@ impl LiveTvCtx {
 #[component]
 pub fn LiveTvWorkspace(sub: Signal<LiveTvSubTab>) -> impl IntoView {
     let app = expect_context::<AppState>();
-    let module_unavail = dom::sig_bool(false);
+    // Module availability and a failed status request are separate. A brief
+    // outage must not unmount the workspace and discard a form in progress.
+    let module_unavail = Memo::new(move |_| !app.module_active("live-tv"));
+    let status_failed = dom::sig_bool(false);
     let telemetry = dom::sig_null();
     let watch_target = crate::components::dom::sig_opt_val();
     let clock_secs = RwSignal::new(kit::now_epoch_secs());
@@ -73,8 +68,9 @@ pub fn LiveTvWorkspace(sub: Signal<LiveTvSubTab>) -> impl IntoView {
         // Invalidate any outstanding success even when the module just went offline.
         let my_gen = probe_gen.get_untracked().wrapping_add(1);
         probe_gen.set(my_gen);
-        if !app.module_active("live-tv") {
-            module_unavail.set(true);
+        if module_unavail.get() {
+            status_failed.set(false);
+            telemetry.set(Value::Null);
             return;
         }
         kit::fetch_json_gen(
@@ -83,13 +79,11 @@ pub fn LiveTvWorkspace(sub: Signal<LiveTvSubTab>) -> impl IntoView {
             "/api/v1/livetv/telemetry".to_string(),
             Box::new(move |snapshot| {
                 let _ = telemetry.try_set(snapshot);
-                let _ = module_unavail.try_set(false);
+                let _ = status_failed.try_set(false);
                 let _ = last_loaded_ms.try_set(kit::now_ms());
             }),
-            Box::new(move |status, _| {
-                if status == 503 {
-                    let _ = module_unavail.try_set(true);
-                }
+            Box::new(move |_, _| {
+                let _ = status_failed.try_set(true);
             }),
         );
     }));
@@ -124,13 +118,22 @@ pub fn LiveTvWorkspace(sub: Signal<LiveTvSubTab>) -> impl IntoView {
         .collect();
 
     let status_pill = k::dyn_v(Box::new(move || {
+        if module_unavail.get() {
+            return dom::empty();
+        }
         let ws = app.ws_state.get();
         let live = app.livetv_telemetry.get();
         let live = if !ws.is_live() || live.is_null() {
+            if status_failed.get() {
+                return dom::span_s("field-hint", "Live counts unavailable");
+            }
             telemetry.get()
         } else {
             live
         };
+        if live.is_null() {
+            return dom::empty();
+        }
         let ws_live = ws.is_live();
         let active = i_field(&live, &["active_channels"]);
         let viewers = i_field(&live, &["active_clients"]);
@@ -187,13 +190,25 @@ pub fn LiveTvWorkspace(sub: Signal<LiveTvSubTab>) -> impl IntoView {
     let unavail = k::show_if(
         Box::new(move || module_unavail.get()),
         Box::new(move || {
+            if app.modules.with(Vec::is_empty) {
+                return kit::loading_box("Checking Live TV…");
+            }
+            let message = match app.module_status("live-tv") {
+                ModuleStatus::NotCompiled => "This build does not include Live TV.",
+                ModuleStatus::Disabled => {
+                    "Enable Live TV to stream channels, browse the guide or schedule recordings."
+                }
+                ModuleStatus::Starting => "Live TV is starting. Refresh to check again.",
+                ModuleStatus::Stopping => "Live TV is stopping. Refresh to check again.",
+                _ => "Live TV could not start. Check its status in module settings.",
+            };
             dom::el_role(
                 "banner warn lt-alert-row",
                 "alert",
                 String::new(),
                 false,
                 vec![
-                    crate::components::dom::el2("flex wrap g-8 f-1", crate::components::dom::badge_s("warn", "Live TV unavailable"), crate::components::dom::span_s("field-hint", "Enable Live TV in module settings to stream channels, browse the guide, or schedule recordings.")),
+                    dom::span_s("f-1", message),
                     k::btn(
                         "btn sm primary",
                         "Open module settings",
@@ -204,8 +219,6 @@ pub fn LiveTvWorkspace(sub: Signal<LiveTvSubTab>) -> impl IntoView {
         }),
     );
 
-    // Telemetry writes availability on every refresh. Keep the current panel's
-    // form state and one-time credentials alive until the tab or availability changes.
     let active_panel = Memo::new(move |_| (!module_unavail.get()).then(|| sub.get()));
     let panel = k::dyn_v(Box::new(move || {
         let Some(active) = active_panel.get() else {

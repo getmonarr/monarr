@@ -517,12 +517,11 @@ pub(crate) fn playout_timezone_spec(raw: &str) -> Value {
 // Async Helpers (Generation-Guarded, Disposal-Safe)
 // ---------------------------------------------------------------------------
 
-pub(crate) fn fetch_json_gen(
+fn fetch_result_gen(
     gen_sig: RwSignal<u64>,
     my_gen: u64,
     url: String,
-    on_ok: Box<dyn FnOnce(Value)>,
-    on_err: Box<dyn FnOnce(u16, String)>,
+    on_result: Box<dyn FnOnce(Result<Value, crate::api::ApiError>)>,
 ) {
     spawn_req_res(
         "GET",
@@ -532,10 +531,54 @@ pub(crate) fn fetch_json_gen(
             if gen_sig.try_get_untracked() != Some(my_gen) {
                 return;
             }
-            match res {
-                Ok(v) => on_ok(v),
-                Err(e) => on_err(e.status, e.message),
+            on_result(res);
+        }),
+    );
+}
+
+pub(crate) fn fetch_json_gen(
+    gen_sig: RwSignal<u64>,
+    my_gen: u64,
+    url: String,
+    on_ok: Box<dyn FnOnce(Value)>,
+    on_err: Box<dyn FnOnce(u16, String)>,
+) {
+    fetch_result_gen(
+        gen_sig,
+        my_gen,
+        url,
+        Box::new(move |res| match res {
+            Ok(v) => on_ok(v),
+            Err(e) => on_err(e.status, e.message),
+        }),
+    );
+}
+
+/// Keep pagination metadata and distinguish a verified empty list from a missing one.
+pub(crate) fn fetch_rows_gen(
+    gen_sig: RwSignal<u64>,
+    my_gen: u64,
+    url: String,
+    keys: &'static [&'static str],
+    on_ok: Box<dyn FnOnce(Value, Vec<Value>)>,
+    on_err: Box<dyn FnOnce(u16, String)>,
+) {
+    fetch_result_gen(
+        gen_sig,
+        my_gen,
+        url,
+        Box::new(move |res| match res {
+            Ok(v) => {
+                let rows = v
+                    .as_array()
+                    .or_else(|| keys.iter().find_map(|key| v.get(*key)?.as_array()))
+                    .cloned();
+                match rows {
+                    Some(rows) => on_ok(v, rows),
+                    None => on_err(0, "The server returned an invalid list.".into()),
+                }
             }
+            Err(e) => on_err(e.status, e.message),
         }),
     );
 }

@@ -58,6 +58,7 @@ pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
     let search_q = dom::sig_str("");
     let guide_rows = dom::sig_vals();
     let loading = dom::sig_bool(true);
+    let guide_checked = dom::sig_bool(false);
     let err_msg = dom::sig_str("");
     let guide_gen = crate::components::dom::sig_u64(0);
     let scroll_top = RwSignal::new(0.0f64);
@@ -139,27 +140,30 @@ pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
         }
         let my_gen = guide_gen.get_untracked().wrapping_add(1);
         guide_gen.set(my_gen);
+        if !guide_checked.get_untracked() || !err_msg.with_untracked(String::is_empty) {
+            loading.set(true);
+        }
         err_msg.set(String::new());
-        kit::fetch_json_gen(
+        kit::fetch_rows_gen(
             guide_gen,
             my_gen,
             url,
-            Box::new(move |v| {
-                let _ = guide_rows.try_set(arr_field(&v, &["channels", "items", "guide"]).to_vec());
-                let _ = loading.try_set(false);
+            &["channels", "items", "guide"],
+            Box::new(move |_, rows| {
+                guide_rows.set(rows);
+                guide_checked.set(true);
+                loading.set(false);
                 ctx.mark_loaded();
             }),
-            Box::new(move |st, msg| {
-                let _ = loading.try_set(false);
-                if st != 503 {
-                    let _ = err_msg.try_set(crate::api::sbuf!(
-                        "Could not load TV guide (HTTP ",
-                        st,
-                        ": ",
-                        msg,
-                        ")"
-                    ));
+            Box::new(move |_, _| {
+                if guide_rows.with_untracked(Vec::is_empty)
+                    && filter_group.with_untracked(String::is_empty)
+                    && search_q.with_untracked(String::is_empty)
+                {
+                    guide_checked.set(false);
                 }
+                loading.set(false);
+                err_msg.set("Could not load TV guide. Try again.".into());
             }),
         );
     }));
@@ -375,7 +379,6 @@ pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
             kit::error_banner(
                 err_msg.get(),
                 Box::new(move || {
-                    err_msg.set(String::new());
                     app.trigger_refresh();
                 }),
             )
@@ -1046,15 +1049,20 @@ pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
 
     let vp_h = RwSignal::new(kit::estimate_vlist_height(true));
     let no_channels = Memo::new(move |_| {
-        !loading.get()
+        guide_checked.get()
+            && !loading.get()
             && err_msg.with(String::is_empty)
             && guide_rows.with(Vec::is_empty)
             && filter_group.with(String::is_empty)
             && search_q.with(String::is_empty)
     });
+    let hide_schedule = Memo::new(move |_| !guide_checked.get() || no_channels.get());
     let grid_card = kit::card(vec![
         toolbar,
         k::dyn_v(Box::new(move || {
+            if !guide_checked.get() {
+                return dom::empty();
+            }
             let has_any = filtered_rows.with(|r| !r.is_empty());
             if loading.get() && !has_any {
                 return kit::loading_box("Loading guide schedule…");
@@ -1302,7 +1310,11 @@ pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
     dom::el(
         "stack lt-view-stack",
         vec![
-            dom::hide_when(Box::new(move || no_channels.get()), heading_bar),
+            dom::show_if(
+                move || !guide_checked.get() && loading.get(),
+                || kit::loading_box("Loading guide schedule…"),
+            ),
+            dom::hide_when(Box::new(move || hide_schedule.get()), heading_bar),
             err_view,
             dom::show_if(
                 move || no_channels.get(),
@@ -1313,7 +1325,7 @@ pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
             ),
             automatch_panel,
             detail_sheet,
-            dom::hide_when(Box::new(move || no_channels.get()), grid_card),
+            dom::hide_when(Box::new(move || hide_schedule.get()), grid_card),
         ],
     )
 }

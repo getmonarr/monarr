@@ -12,6 +12,8 @@ use std::collections::BTreeSet;
 struct EndpointsState {
     sources: RwSignal<Vec<Value>>,
     sources_loaded: RwSignal<bool>,
+    epg_loaded: RwSignal<bool>,
+    profiles_loaded: RwSignal<bool>,
     epg_sources: RwSignal<Vec<Value>>,
     profiles: RwSignal<Vec<Value>>,
     stream_profiles: RwSignal<Vec<Value>>,
@@ -66,6 +68,8 @@ impl EndpointsState {
         Self {
             sources: dom::sig_vals(),
             sources_loaded: dom::sig_bool(false),
+            epg_loaded: dom::sig_bool(false),
+            profiles_loaded: dom::sig_bool(false),
             epg_sources: dom::sig_vals(),
             profiles: dom::sig_vals(),
             stream_profiles: dom::sig_vals(),
@@ -214,75 +218,73 @@ pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
         ep.err_msg.set(String::new());
         let sg = g_src.get_untracked().wrapping_add(1);
         g_src.set(sg);
-        kit::fetch_json_gen(
+        kit::fetch_rows_gen(
             g_src,
             sg,
             "/api/v1/livetv/sources".into(),
-            Box::new(move |v| {
-                let list = arr_field(&v, &["sources", "items"]).to_vec();
+            &["sources", "items"],
+            Box::new(move |_, list| {
                 let is_empty = list.is_empty();
-                let _ = ep.sources.try_set(list);
-                let _ = ep.sources_loaded.try_set(true);
-                if is_empty && ep.wizard_manual.try_get_untracked() == Some(false) {
-                    let _ = ep.show_wizard.try_set(true);
+                ep.sources.set(list);
+                ep.sources_loaded.set(true);
+                if is_empty && !ep.wizard_manual.get_untracked() {
+                    ep.show_wizard.set(true);
                 }
                 ctx.mark_loaded();
             }),
-            Box::new(move |st, msg| {
-                if st != 503 {
-                    let _ = ep.err_msg.try_set(crate::api::sbuf!(
-                        "Could not load sources (HTTP ",
-                        st,
-                        ": ",
-                        msg,
-                        ")"
-                    ));
-                }
+            Box::new(move |_, _| {
+                ep.sources_loaded.set(false);
+                ep.err_msg
+                    .set("Could not load providers. Try again.".into());
             }),
         );
-        kit::fetch_json(
+        kit::fetch_rows_gen(
+            g_src,
+            sg,
             "/api/v1/livetv/epg/sources".into(),
-            Box::new(move |v| {
-                let _ = ep
-                    .epg_sources
-                    .try_set(arr_field(&v, &["epg_sources", "sources", "items"]).to_vec());
+            &["epg_sources", "sources", "items"],
+            Box::new(move |_, rows| {
+                ep.epg_sources.set(rows);
+                ep.epg_loaded.set(true);
             }),
-            Some(Box::new(move |st, msg| {
-                if st != 503 {
-                    let _ = ep.err_msg.try_set(crate::api::sbuf!(
-                        "Could not load guide sources (HTTP ",
-                        st,
-                        ": ",
-                        msg,
-                        ")"
-                    ));
-                }
-            })),
+            Box::new(move |_, _| {
+                ep.epg_loaded.set(false);
+                ep.err_msg
+                    .set("Could not load guide sources. Try again.".into());
+            }),
         );
-        kit::fetch_json(
+        kit::fetch_rows_gen(
+            g_src,
+            sg,
             "/api/v1/livetv/profiles".into(),
-            Box::new(move |v| {
-                let _ = ep
-                    .profiles
-                    .try_set(arr_field(&v, &["profiles", "items"]).to_vec());
+            &["profiles", "items"],
+            Box::new(move |_, rows| {
+                ep.profiles.set(rows);
+                ep.profiles_loaded.set(true);
             }),
-            None,
+            Box::new(move |_, _| {
+                ep.profiles_loaded.set(false);
+                ep.err_msg
+                    .set("Could not load channel profiles. Try again.".into());
+            }),
         );
-        kit::fetch_json(
+        kit::fetch_rows_gen(
+            g_src,
+            sg,
             "/api/v1/livetv/stream-profiles".into(),
-            Box::new(move |v| {
-                let _ = ep
-                    .stream_profiles
-                    .try_set(arr_field(&v, &["stream_profiles", "profiles", "items"]).to_vec());
+            &["stream_profiles", "profiles", "items"],
+            Box::new(move |_, rows| ep.stream_profiles.set(rows)),
+            Box::new(move |_, _| {
+                ep.err_msg
+                    .set("Could not load stream profiles. Try again.".into())
             }),
-            None,
         );
-        kit::fetch_json_gen(
+        kit::fetch_rows_gen(
             g_src,
             sg,
             "/api/v1/livetv/clients".into(),
-            Box::new(move |v| {
-                let list = arr_field(&v, &["clients", "items"]).to_vec();
+            &["clients", "items"],
+            Box::new(move |_, list| {
                 let Some(selected) = ep.selected_client_id.try_get_untracked() else {
                     return;
                 };
@@ -332,7 +334,7 @@ pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
         let e_n = ep.epg_sources.with(|l| l.len());
         let p_n = ep.profiles.with(|l| l.len());
         let c_n = ep.clients.with(|l| l.len());
-        if !ep.sources_loaded.get() && s_n == 0 {
+        if !ep.sources_loaded.get() {
             return dom::empty();
         }
         if s_n == 0 {
@@ -350,18 +352,22 @@ pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
                     if s_n == 1 { "" } else { "s" },
                     "."
                 )),
-                dom::span_t(
-                    "quiet",
-                    crate::api::sbuf!(
-                        " ",
-                        e_n,
-                        " guide sources · ",
-                        p_n,
-                        " profiles · ",
-                        c_n,
-                        " client tokens."
-                    ),
-                ),
+                if ep.epg_loaded.get() && ep.profiles_loaded.get() && ep.clients_ready.get() {
+                    dom::span_t(
+                        "quiet",
+                        crate::api::sbuf!(
+                            " ",
+                            e_n,
+                            " guide sources · ",
+                            p_n,
+                            " profiles · ",
+                            c_n,
+                            " client tokens."
+                        ),
+                    )
+                } else {
+                    dom::empty()
+                },
             ],
         )
     }));
@@ -479,7 +485,18 @@ pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
     dom::el(
         "stack lt-view-stack",
         vec![
-            heading_bar,
+            dom::show_if(
+                move || {
+                    !ep.sources_loaded.get()
+                        && !ep.show_wizard.get()
+                        && ep.err_msg.with(String::is_empty)
+                },
+                || kit::loading_box("Checking TV providers…"),
+            ),
+            dom::hide_when(
+                Box::new(move || !ep.sources_loaded.get() && !ep.show_wizard.get()),
+                heading_bar,
+            ),
             err_view,
             onboarding_wizard(app, ep),
             dom::details_box_open(
@@ -750,6 +767,9 @@ fn providers_card(app: AppState, ep: EndpointsState) -> AnyView {
         k::dyn_v(Box::new(move || {
             let list = ep.sources.get();
             if list.is_empty() {
+                if !ep.sources_loaded.get() {
+                    return dom::empty();
+                }
                 return crate::components::dom::div_s(
                     "field-hint",
                     "No IPTV sources configured yet.",
@@ -988,6 +1008,9 @@ fn epg_sources_card(app: AppState, ep: EndpointsState) -> AnyView {
         k::dyn_v(Box::new(move || {
             let list = ep.epg_sources.get();
             if list.is_empty() {
+                if !ep.epg_loaded.get() {
+                    return dom::empty();
+                }
                 return crate::components::dom::div_s(
                     "field-hint",
                     "No guide sources configured yet.",
@@ -1200,6 +1223,9 @@ fn profiles_card(app: AppState, ep: EndpointsState) -> AnyView {
         k::dyn_v(Box::new(move || {
             let list = ep.profiles.get();
             if list.is_empty() {
+                if !ep.profiles_loaded.get() {
+                    return dom::empty();
+                }
                 return crate::components::dom::div_s("field-hint", "No channel profiles yet.");
             }
             let rows: Vec<AnyView> = list
@@ -1291,8 +1317,11 @@ fn issue_client(app: AppState, ep: EndpointsState) {
     if ep.cl_intent.busy.get_untracked() {
         return;
     }
-    if !ep.clients_ready.get_untracked() {
-        app.toast("warn", "Refresh client credentials before issuing a token.");
+    if !ep.clients_ready.get_untracked() || !ep.profiles_loaded.get_untracked() {
+        app.toast(
+            "warn",
+            "Refresh client credentials and channel profiles before issuing a token.",
+        );
         return;
     }
     if app.incognito.get_untracked() {
@@ -1379,7 +1408,7 @@ fn clients_card(app: AppState, ep: EndpointsState) -> AnyView {
             kit::section_head(
                 "Client Credentials",
                 if cnt == 0 { String::new() } else { cnt.to_string() },
-                if ep.show_add_client.get() || !ep.clients_ready.get() { vec![] } else { vec![dom::btn(
+                if ep.show_add_client.get() || !ep.clients_ready.get() || !ep.profiles_loaded.get() { vec![] } else { vec![dom::btn(
                     "btn xs",
                     "+ Issue Token",
                     move || ep.show_add_client.set(true),

@@ -21,7 +21,6 @@ struct StudioState {
     filter_source: RwSignal<String>,
     channels: RwSignal<Vec<Value>>,
     channels_total: RwSignal<usize>,
-    channels_loading: RwSignal<bool>,
     ch_offset: RwSignal<usize>,
     streams: RwSignal<Vec<Value>>,
     streams_total: RwSignal<usize>,
@@ -66,8 +65,6 @@ struct StudioState {
     pl_items_spec: RwSignal<String>,
     pl_error: RwSignal<String>,
     pl_busy: RwSignal<bool>,
-    ch_gen: RwSignal<u64>,
-    st_gen: RwSignal<u64>,
     sel_gen: RwSignal<u64>,
     studio_err: RwSignal<String>,
 }
@@ -84,7 +81,6 @@ impl StudioState {
             filter_source: dom::sig_str(""),
             channels: dom::sig_vals(),
             channels_total: RwSignal::new(0),
-            channels_loading: dom::sig_bool(true),
             ch_offset: RwSignal::new(0),
             streams: dom::sig_vals(),
             streams_total: RwSignal::new(0),
@@ -129,8 +125,6 @@ impl StudioState {
             pl_items_spec: dom::sig_str(""),
             pl_error: dom::sig_str(""),
             pl_busy: dom::sig_bool(false),
-            ch_gen: crate::components::dom::sig_u64(0),
-            st_gen: crate::components::dom::sig_u64(0),
             sel_gen: crate::components::dom::sig_u64(0),
             studio_err: dom::sig_str(""),
         }
@@ -358,29 +352,83 @@ impl StudioState {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Load {
+    Pending,
+    Ready,
+    Failed,
+}
+
+#[derive(Clone, Copy)]
+struct CatalogInput {
+    name: &'static str,
+    generation: RwSignal<u64>,
+    status: RwSignal<Load>,
+}
+
+impl CatalogInput {
+    fn new(name: &'static str) -> Self {
+        Self {
+            name,
+            generation: dom::sig_u64(0),
+            status: RwSignal::new(Load::Pending),
+        }
+    }
+
+    fn fetch(
+        self,
+        url: String,
+        keys: &'static [&'static str],
+        apply: Box<dyn FnOnce(Value, Vec<Value>)>,
+    ) {
+        let next = self.generation.get_untracked().wrapping_add(1);
+        self.generation.set(next);
+        self.status.set(Load::Pending);
+        kit::fetch_rows_gen(
+            self.generation,
+            next,
+            url,
+            keys,
+            Box::new(move |v, rows| {
+                apply(v, rows);
+                let _ = self.status.try_set(Load::Ready);
+            }),
+            Box::new(move |_, _| {
+                let _ = self.status.try_set(Load::Failed);
+            }),
+        );
+    }
+}
+
 #[inline(never)]
 pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
     let app = ctx.app;
     let st = StudioState::new();
-    let sources_loaded = dom::sig_bool(false);
-    let streams_loaded = dom::sig_bool(false);
+    // Each of these lists can rule out a first-time setup, even if the others are empty.
+    let catalog = [
+        "channel groups",
+        "TV providers",
+        "auto-rules",
+        "channels",
+        "raw streams",
+    ]
+    .map(CatalogInput::new);
+    let [groups, sources, rules, channels, streams] = catalog;
     let tools_open = dom::sig_bool(false);
 
     k::effect(Box::new(move || {
         let _tick = app.refresh_tick.get();
         let inc_adult = if app.incognito.get() { "false" } else { "true" };
-        kit::fetch_json(
+        groups.fetch(
             crate::api::fmt_wrap(
                 "/api/v1/livetv/groups?include_adult=",
                 inc_adult,
                 "&include_hidden=true",
             ),
-            Box::new(move |v| {
-                let _ = st
-                    .groups
-                    .try_set(arr_field(&v, &["groups", "items"]).to_vec());
+            &["groups", "items"],
+            Box::new(move |_, rows| {
+                let _ = st.groups.try_set(rows);
             }),
-            None,
         );
         kit::fetch_json(
             "/api/v1/livetv/stream-profiles".into(),
@@ -391,26 +439,22 @@ pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
             }),
             None,
         );
-        kit::fetch_json(
+        sources.fetch(
             "/api/v1/livetv/sources".into(),
-            Box::new(move |v| {
-                let _ = st
-                    .sources
-                    .try_set(arr_field(&v, &["sources", "items"]).to_vec());
-                let _ = sources_loaded.try_set(true);
+            &["sources", "items"],
+            Box::new(move |_, rows| {
+                let _ = st.sources.try_set(rows);
             }),
-            None,
         );
-        kit::fetch_json(
+        rules.fetch(
             "/api/v1/livetv/rules".into(),
-            Box::new(move |v| {
-                let next = arr_field(&v, &["rules", "items"]).to_vec();
+            &["rules", "items"],
+            Box::new(move |_, next| {
                 if st.rules.try_get_untracked().as_ref() != Some(&next) {
                     let _ = st.rules.try_set(next);
                     let _ = st.rules_preview.try_set(Value::Null);
                 }
             }),
-            None,
         );
     }));
 
@@ -432,19 +476,14 @@ pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
         if !gid.is_empty() {
             url.push_str(&crate::api::fmt_pre("&group_id=", &url_encode(&gid)));
         }
-        let my_gen = st.ch_gen.get_untracked().wrapping_add(1);
-        st.ch_gen.set(my_gen);
         st.studio_err.set(String::new());
-        kit::fetch_json_gen(
-            st.ch_gen,
-            my_gen,
+        channels.fetch(
             url,
-            Box::new(move |v| {
-                let items = arr_field(&v, &["items", "channels"]).to_vec();
+            &["items", "channels"],
+            Box::new(move |v, items| {
                 let total = i_field(&v, &["total"]).max(items.len() as i64) as usize;
                 let _ = st.channels.try_set(items.clone());
                 let _ = st.channels_total.try_set(total);
-                let _ = st.channels_loading.try_set(false);
                 ctx.mark_loaded();
 
                 if let Some(sel) = st.selected_channel.try_get_untracked().flatten() {
@@ -472,24 +511,12 @@ pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
                     }
                 }
             }),
-            Box::new(move |code, msg| {
-                let _ = st.channels_loading.try_set(false);
-                if code != 503 {
-                    let _ = st.studio_err.try_set(crate::api::sbuf!(
-                        "Could not load channels (HTTP ",
-                        code,
-                        ": ",
-                        msg,
-                        ")"
-                    ));
-                }
-            }),
         );
     }));
 
     k::effect(Box::new(move || {
         let _tick = app.refresh_tick.get();
-        if st.catalog_mode.get() == "rules" {
+        if st.catalog_mode.get() == "rules" && streams.status.get_untracked() != Load::Failed {
             return;
         }
         let q = st.search.get();
@@ -508,29 +535,13 @@ pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
         if !sid.is_empty() {
             url.push_str(&crate::api::fmt_pre("&source_id=", &url_encode(&sid)));
         }
-        let my_gen = st.st_gen.get_untracked().wrapping_add(1);
-        st.st_gen.set(my_gen);
-        kit::fetch_json_gen(
-            st.st_gen,
-            my_gen,
+        streams.fetch(
             url,
-            Box::new(move |v| {
-                let items = arr_field(&v, &["items", "streams"]).to_vec();
+            &["items", "streams"],
+            Box::new(move |v, items| {
                 let total = i_field(&v, &["total"]).max(items.len() as i64) as usize;
                 let _ = st.streams.try_set(items);
                 let _ = st.streams_total.try_set(total);
-                let _ = streams_loaded.try_set(true);
-            }),
-            Box::new(move |code, msg| {
-                if code != 503 {
-                    let _ = st.studio_err.try_set(crate::api::sbuf!(
-                        "Could not load raw streams (HTTP ",
-                        code,
-                        ": ",
-                        msg,
-                        ")"
-                    ));
-                }
             }),
         );
     }));
@@ -753,11 +764,28 @@ pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
         }),
     );
 
+    let ready = Memo::new(move |_| {
+        catalog
+            .iter()
+            .all(|input| input.status.get() == Load::Ready)
+    });
+    let error = Memo::new(move |_| {
+        match catalog
+            .iter()
+            .find(|input| input.status.get() == Load::Failed)
+        {
+            Some(input) => format!(
+                "Could not load {}. Try again to refresh your channels.",
+                input.name
+            ),
+            None => st.studio_err.get(),
+        }
+    });
     let err_view = k::show_if(
-        Box::new(move || !st.studio_err.get().is_empty()),
+        Box::new(move || !error.with(String::is_empty)),
         Box::new(move || {
             kit::error_banner(
-                st.studio_err.get(),
+                error.get(),
                 Box::new(move || {
                     st.studio_err.set(String::new());
                     app.trigger_refresh();
@@ -810,11 +838,12 @@ pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
         ),
     );
 
-    let fresh = Memo::new(move |_| {
-        sources_loaded.get()
-            && streams_loaded.get()
-            && !st.channels_loading.get()
-            && st.studio_err.with(String::is_empty)
+    let editor = Memo::new(move |previous: Option<&bool>| {
+        // Keep a visible editor in place while refreshing, including unsaved edits.
+        if !ready.get() {
+            return previous.copied().unwrap_or(false);
+        }
+        let fresh = st.studio_err.with(String::is_empty)
             && st.sources.with(Vec::is_empty)
             && st.channels_total.get() == 0
             && st.streams_total.get() == 0
@@ -826,6 +855,8 @@ pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
             && !tools_open.get()
             && !st.show_new_ch.get()
             && !st.show_new_grp.get()
+            && !st.show_rule_form.get();
+        !fresh
     });
     let manual = dom::el(
         "stack lt-view-stack",
@@ -845,7 +876,11 @@ pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
         vec![
             err_view,
             dom::show_if(
-                move || fresh.get(),
+                move || !editor.get() && !ready.get() && error.with(String::is_empty),
+                || kit::loading_box("Checking your channels…"),
+            ),
+            dom::show_if(
+                move || !editor.get() && ready.get(),
                 move || {
                     dom::empty_state_actions("Set up your channels",
                 "Sync a provider to choose which channels appear in the guide. You can also create channels, groups and rules by hand.",
@@ -856,7 +891,7 @@ pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
                 ])
                 },
             ),
-            dom::hide_when(Box::new(move || fresh.get()), manual),
+            dom::hide_when(Box::new(move || !editor.get()), manual),
         ],
     )
 }
@@ -947,9 +982,6 @@ fn catalog_view(ctx: LiveTvCtx, st: StudioState, is_streams: bool) -> AnyView {
             st.scroll_top,
             vp_h,
             k::dyn_v(Box::new(move || {
-                if !is_streams && st.channels_loading.get() && st.channels.with(|c| c.is_empty()) {
-                    return kit::loading_box("Loading channels…");
-                }
                 let row_h = if app.density.get() == "compact" {
                     38.0
                 } else {

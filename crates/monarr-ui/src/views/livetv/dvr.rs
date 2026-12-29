@@ -1,6 +1,6 @@
 use super::kit::{self, CreateIntent};
 use super::LiveTvCtx;
-use crate::api::{arr_field, b_field, fmt_bytes, i_field, s_field, url_encode};
+use crate::api::{b_field, fmt_bytes, i_field, s_field, url_encode};
 use crate::components::dom;
 use crate::components::modals::ui_kit as k;
 use crate::json_lite::{json, Value};
@@ -77,12 +77,10 @@ pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
     let channels = dom::sig_vals();
     let channels_checked = dom::sig_bool(false);
 
-    let rec_loading = dom::sig_bool(true);
-    let rules_loading = dom::sig_bool(true);
+    let rec_checked = dom::sig_bool(false);
+    let rules_checked = dom::sig_bool(false);
     let err_msg = dom::sig_str("");
-    let rec_gen = crate::components::dom::sig_u64(0);
-    let rule_gen = crate::components::dom::sig_u64(0);
-    let ch_gen = crate::components::dom::sig_u64(0);
+    let generation = dom::sig_u64(0);
 
     let filter = dom::sig_str("all");
     let show_rec_form = dom::sig_bool(false);
@@ -132,105 +130,73 @@ pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
         let inc_adult = if app.incognito.get() { "false" } else { "true" };
         err_msg.set(String::new());
 
-        let g1 = rec_gen.get_untracked().wrapping_add(1);
-        rec_gen.set(g1);
-        kit::fetch_json_gen(
-            rec_gen,
-            g1,
-            "/api/v1/livetv/dvr/recordings".into(),
-            Box::new(move |v| {
-                let _ = recordings.try_set(arr_field(&v, &["items"]).to_vec());
-                let _ = rec_loading.try_set(false);
-                ctx.mark_loaded();
-            }),
-            Box::new(move |st, msg| {
-                let _ = rec_loading.try_set(false);
-                if st != 503 {
-                    let _ = err_msg.try_set(crate::api::sbuf!(
-                        "Could not load recordings (HTTP ",
-                        st,
-                        ": ",
-                        msg,
-                        ")"
-                    ));
-                }
-            }),
-        );
+        let current = generation.get_untracked().wrapping_add(1);
+        generation.set(current);
+        for (path, list, checked, error) in [
+            (
+                "/api/v1/livetv/dvr/recordings",
+                recordings,
+                rec_checked,
+                "Could not load recordings. Try again.",
+            ),
+            (
+                "/api/v1/livetv/dvr/rules",
+                rules,
+                rules_checked,
+                "Could not load DVR rules. Try again.",
+            ),
+        ] {
+            kit::fetch_rows_gen(
+                generation,
+                current,
+                path.into(),
+                &["items"],
+                Box::new(move |_, rows| {
+                    list.set(rows);
+                    checked.set(true);
+                    ctx.mark_loaded();
+                }),
+                Box::new(move |_, _| {
+                    checked.set(false);
+                    err_msg.set(error.into());
+                }),
+            );
+        }
 
-        let g2 = rule_gen.get_untracked().wrapping_add(1);
-        rule_gen.set(g2);
-        kit::fetch_json_gen(
-            rule_gen,
-            g2,
-            "/api/v1/livetv/dvr/rules".into(),
-            Box::new(move |v| {
-                let _ = rules.try_set(arr_field(&v, &["items"]).to_vec());
-                let _ = rules_loading.try_set(false);
-            }),
-            Box::new(move |st, msg| {
-                let _ = rules_loading.try_set(false);
-                if st != 503 {
-                    let _ = err_msg.try_set(crate::api::sbuf!(
-                        "Could not load DVR rules (HTTP ",
-                        st,
-                        ": ",
-                        msg,
-                        ")"
-                    ));
-                }
-            }),
-        );
-
-        let g3 = ch_gen.get_untracked().wrapping_add(1);
-        ch_gen.set(g3);
-        kit::fetch_json_gen(
-            ch_gen,
-            g3,
+        kit::fetch_rows_gen(
+            generation,
+            current,
             crate::api::fmt_pre(
                 "/api/v1/livetv/channels/page?limit=500&offset=0&enabled_only=true&include_adult=",
                 inc_adult,
             ),
-            Box::new(move |v| {
-                let rows = arr_field(&v, &["channels", "items"]);
+            &["channels", "items"],
+            Box::new(move |_, rows| {
                 if let Some(id) = rec_ch.try_get_untracked() {
                     if !id.is_empty() && !rows.iter().any(|ch| s_field(ch, &["id"]) == id) {
                         let _ = rec_ch.try_set(String::new());
                     }
                 }
-                let _ = channels.try_set(rows.to_vec());
-                let _ = channels_checked.try_set(true);
+                channels.set(rows);
+                channels_checked.set(true);
             }),
-            Box::new(move |st, msg| {
-                if st != 503 {
-                    let _ = err_msg.try_set(crate::api::sbuf!(
-                        "Could not load channels (HTTP ",
-                        st,
-                        ": ",
-                        msg,
-                        ")"
-                    ));
-                }
+            Box::new(move |_, _| {
+                channels_checked.set(false);
+                err_msg.set("Could not load channels. Try again.".into());
             }),
         );
     }));
 
-    let new_dvr = Memo::new(move |_| {
-        !rec_loading.get()
-            && !rules_loading.get()
-            && err_msg.with(String::is_empty)
-            && recordings.with(Vec::is_empty)
-            && rules.with(Vec::is_empty)
-    });
+    // Wait for all three lists before offering first-time actions. Previously
+    // loaded rows and open forms remain accessible during a failed refresh.
+    let ready =
+        Memo::new(move |_| rec_checked.get() && rules_checked.get() && channels_checked.get());
+    let empty = Memo::new(move |_| recordings.with(Vec::is_empty) && rules.with(Vec::is_empty));
+    let new_dvr = Memo::new(move |_| ready.get() && empty.get());
     let needs_channel = Memo::new(move |_| channels_checked.get() && channels.with(Vec::is_empty));
     let headline = k::dyn_v(Box::new(move || {
         let recs = recordings.get();
         let rl_cnt = rules.with(|l| l.len());
-        if rec_loading.get() && recs.is_empty() {
-            return dom::h2_cls(
-                "workspace-title headline",
-                vec![dom::text("Checking DVR recordings…")],
-            );
-        }
         if new_dvr.get() {
             return dom::h2_cls("workspace-title headline", vec![dom::text("Record a show")]);
         }
@@ -648,8 +614,19 @@ pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
         })),
         k::dyn_v(Box::new(move || {
             let list = recordings.get();
-            if rec_loading.get() && list.is_empty() {
-                return kit::loading_box("Loading recordings…");
+            if list.is_empty() {
+                if !ready.get() {
+                    return dom::empty();
+                }
+                return kit::empty_box(
+                    "No recordings yet",
+                    if needs_channel.get() {
+                        "Connect a provider in Sources & Clients to record shows."
+                    } else {
+                        "Start a quick recording, or pick a show from the Guide."
+                    },
+                    None,
+                );
             }
             let c_all = list.len();
             let c_active = list
@@ -707,30 +684,7 @@ pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
                 })
                 .collect();
 
-            let body = if visible.is_empty() && c_all == 0 {
-                kit::empty_box(
-                    "No recordings yet",
-                    "Start a quick recording, or pick any show from the Guide.",
-                    Some(crate::components::dom::el2(
-                        "flex wrap g-8",
-                        k::btn(
-                            "btn sm primary",
-                            "+ Quick Record",
-                            Box::new(move || {
-                                show_rec_form.set(true);
-                                show_rule_form.set(false);
-                            }),
-                        ),
-                        k::btn(
-                            "btn sm",
-                            "Browse Guide",
-                            Box::new(move || {
-                                app.navigate(Route::Ops(OpsTab::LiveTv(LiveTvSubTab::Guide)))
-                            }),
-                        ),
-                    )),
-                )
-            } else if visible.is_empty() {
+            let body = if visible.is_empty() {
                 kit::empty_box(
                     "No recordings match this filter",
                     "Switch to All to see every recording.",
@@ -885,15 +839,7 @@ pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
                 dom::el("lt-list", rows)
             };
 
-            crate::components::dom::el2(
-                "stack g-12",
-                if c_all > 0 {
-                    dom::el("chip-bar", pills)
-                } else {
-                    dom::empty()
-                },
-                body,
-            )
+            dom::el2("stack g-12", dom::el("chip-bar", pills), body)
         })),
     ]);
 
@@ -907,35 +853,19 @@ pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
                 } else {
                     list.len().to_string()
                 },
-                vec![k::btn(
-                    "btn xs",
-                    "+ Add",
-                    Box::new(move || {
-                        reset_rule_form();
-                        show_rule_form.set(true);
-                        show_rec_form.set(false);
-                    }),
-                )],
+                vec![],
             )
         })),
         k::dyn_v(Box::new(move || {
             let list = rules.get();
-            if rules_loading.get() && list.is_empty() {
-                return kit::loading_box("Loading rules…");
-            }
             if list.is_empty() {
+                if !ready.get() {
+                    return dom::empty();
+                }
                 return kit::empty_box(
                     "No recurring rules",
-                    "Create a rule to automatically record shows like Formula 1 or nightly news.",
-                    Some(k::btn(
-                        "btn sm",
-                        "+ New Rule",
-                        Box::new(move || {
-                            reset_rule_form();
-                            show_rule_form.set(true);
-                            show_rec_form.set(false);
-                        }),
-                    )),
+                    "Choose New Rule to record matching shows automatically.",
+                    None,
                 );
             }
             let ch_list = channels.get();
@@ -1205,12 +1135,17 @@ pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
     dom::el(
         "stack lt-view-stack",
         vec![
+            dom::show_if(
+                move || !ready.get() && err_msg.with(String::is_empty),
+                || kit::loading_box("Checking recordings, rules and channels…"),
+            ),
             dom::hide_when(
                 Box::new(move || {
-                    new_dvr.get()
-                        && needs_channel.get()
-                        && !show_rule_form.get()
-                        && !show_rec_form.get()
+                    !ready.get()
+                        || (new_dvr.get()
+                            && needs_channel.get()
+                            && !show_rule_form.get()
+                            && !show_rec_form.get())
                 }),
                 heading_bar,
             ),
@@ -1231,7 +1166,7 @@ pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
                 },
             ),
             dom::hide_when(
-                Box::new(move || new_dvr.get()),
+                Box::new(move || empty.get()),
                 crate::components::dom::el2("lt-dvr-grid", recordings_card, rules_card),
             ),
             dvr_del_modal,

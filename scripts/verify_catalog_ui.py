@@ -50,6 +50,8 @@ def parse_args(argv):
                       help="Check the Library wall, the seeding rule and the Calendar with mocked data.")
     mode.add_argument("--first-use", action="store_true",
                       help="Measure the first visit to all 35 routes in an empty disposable profile.")
+    mode.add_argument("--vod", action="store_true",
+                      help="Check On Demand catalog loading, retries and downloads with a simulated TV provider.")
     mode.add_argument("--automation", action="store_true",
                       help="Check Manage -> Automation HFE rebuild, CSP, responsive layout and workflows with mocked data.")
     args = parser.parse_args(argv)
@@ -217,8 +219,8 @@ def run_catalog_ui_fixture(binary, assets_dir=None, *, race=None, screen=None, c
         db_path = root / "data" / "monarr.db"
         port = vb.free_loopback_port()
         auth_token = secrets.token_hex(32)
-        first_use = screen == "first_use"
-        cfg_path = write_catalog_ui_config(root, port, auth_token, db_path, first_use=first_use)
+        full_profile = screen in ("first_use", "vod")
+        cfg_path = write_catalog_ui_config(root, port, auth_token, db_path, first_use=full_profile)
         if race == "search":
             movies = root / "movies"
             movies.mkdir(mode=0o700)
@@ -259,7 +261,7 @@ def run_catalog_ui_fixture(binary, assets_dir=None, *, race=None, screen=None, c
             stdin=sp.DEVNULL,
             cwd=str(cwd),
             env=node_env,
-            timeout=480 if first_use else 120,
+            timeout=480 if full_profile else 120,
         )
         if res.returncode != 0:
             raise RuntimeError(f"{helper.name} exited with status {res.returncode}")
@@ -404,6 +406,8 @@ def main(argv=None):
             if args.screens
             else "first_use"
             if args.first_use
+            else "vod"
+            if args.vod
             else "automation"
             if args.automation
             else None

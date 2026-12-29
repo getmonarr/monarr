@@ -69,6 +69,11 @@ runWithBrowserSession(async ({ page, base, errors }) => {
       await page.setViewportSize(viewport);
       // Use the same sampling window at both widths, including on earlier builds.
       await page.waitForTimeout(160);
+      // Some Live TV pages must check several lists before offering setup.
+      // Measure the settled screen even if the server responds slowly.
+      if (name.startsWith('/ops/livetv')) {
+        await page.locator('main .lt-spinner:visible').first().waitFor({ state: 'hidden' });
+      }
       const row = { page: name, width: viewport.width, ...await page.evaluate(measure) };
       assert.ok(row.controls, 'No controls rendered');
       rows.push(row);
@@ -76,6 +81,8 @@ runWithBrowserSession(async ({ page, base, errors }) => {
       if (shots) {
         const file = slug(name) + '-' + viewport.width + '.png';
         await page.screenshot({ path: path.join(shots, file), animations: 'disabled' });
+        assert.deepEqual({ page: name, width: viewport.width, ...await page.evaluate(measure) }, row,
+          'Page changed during capture. Check the loading state for ' + name);
       }
       if (name === '/requests') {
         assert.ok(await page.evaluate(discoverTextIsClear),
