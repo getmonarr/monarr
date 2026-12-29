@@ -2111,6 +2111,11 @@ pub trait ControlPlane: Send + Sync {
     async fn seerr_user_quota(&self, _user_id: &str) -> Result<Value> {
         Err(MonarrError::ModuleNotCompiled(ModuleId::Requests))
     }
+    /// Create a Seerr client request for the account identified by a verified
+    /// session. A missing implementation must never fall back to the shared key.
+    async fn seerr_submit_compat_user_request(&self, _user_id: &str, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Requests))
+    }
     async fn seerr_submit_rich_request(&self, _req: Value) -> Result<Value> {
         Err(MonarrError::ModuleNotCompiled(ModuleId::Requests))
     }

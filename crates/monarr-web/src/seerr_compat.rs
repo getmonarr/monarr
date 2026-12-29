@@ -1869,15 +1869,70 @@ fn request_season_number(value: &Value) -> Option<i32> {
     value.as_u64().and_then(|n| i32::try_from(n).ok())
 }
 
+// The native Seerr service advertises server 0 with no tags. Clients can
+// echo those defaults without requesting a change. Inspect both spellings
+// so a null or default value cannot hide an override in the other field.
+fn has_request_create_overrides(body: &Value) -> std::result::Result<bool, &'static str> {
+    let supplied = |key: &str| body.get(key).filter(|v| !v.is_null());
+    let mut requested = false;
+    for root in ["rootFolder", "root_path"].into_iter().filter_map(supplied) {
+        let path = root
+            .as_str()
+            .ok_or("invalid 'rootFolder' field; expected string")?
+            .trim();
+        if path.is_empty()
+            || path.len() > 512
+            || path.chars().any(char::is_control)
+            || path.split(['/', '\\']).any(|seg| seg == "..")
+        {
+            return Err("invalid 'rootFolder' path override");
+        }
+        requested = true;
+    }
+    for profile in ["profileId", "profile_id"].into_iter().filter_map(supplied) {
+        if profile.as_i64().is_none_or(|id| id <= 0) {
+            return Err("invalid 'profileId'; expected positive integer");
+        }
+        requested = true;
+    }
+    for server in ["serverId", "server_id"].into_iter().filter_map(supplied) {
+        let id = server
+            .as_i64()
+            .filter(|&id| id >= 0)
+            .ok_or("invalid 'serverId'; expected non-negative integer")?;
+        requested |= id != 0;
+    }
+    if let Some(tags) = supplied("tags") {
+        let tags = tags
+            .as_array()
+            .ok_or("invalid 'tags' field; expected array of positive integers")?;
+        if tags.len() > 64 {
+            return Err("too many tags (max 64)");
+        }
+        if !tags.iter().all(|tag| tag.as_i64().is_some_and(|id| id > 0)) {
+            return Err("tags must contain only positive integers");
+        }
+        requested |= !tags.is_empty();
+    }
+    Ok(requested)
+}
+
 async fn seerr_request_submit(
     State(st): State<WebAppState>,
     eff_cfg_ext: Option<Extension<EffectiveWebConfig>>,
     principal_ext: Option<Extension<Option<AuthPrincipal>>>,
     headers: HeaderMap,
+    Query(raw_params): Query<std::collections::BTreeMap<String, String>>,
     Json(mut body): Json<Value>,
 ) -> Response {
     let eff_cfg = effective_web_config(&st, eff_cfg_ext.as_ref());
     let principal = principal_ext.as_ref().and_then(|Extension(p)| p.as_ref());
+    // A created record must have the same owner and identifier that the
+    // caller will see in the request list, even for an administrator session.
+    let scope = match resolve_seerr_read_scope(eff_cfg, principal, &headers, &raw_params) {
+        Ok(scope) => scope,
+        Err(resp) => return resp,
+    };
     let idempotency_key = match crate::auth::normalize_idempotency_key(&headers, &mut body) {
         Ok(k) => k,
         Err(resp) => return resp,
@@ -1932,126 +1987,60 @@ async fn seerr_request_submit(
         }
     }
 
-    let mut validated_root_folder: Option<String> = None;
-    if let Some(root_val) = body.get("rootFolder").or_else(|| body.get("root_path")) {
-        if let Some(rp) = root_val.as_str() {
-            let trimmed = rp.trim();
-            if trimmed.is_empty()
-                || trimmed.len() > 512
-                || trimmed.chars().any(char::is_control)
-                || trimmed.split(['/', '\\']).any(|seg| seg == "..")
-            {
-                return json_err(
-                    StatusCode::BAD_REQUEST,
-                    "invalid 'rootFolder' path override",
-                );
-            }
-            validated_root_folder = Some(trimmed.to_string());
-        } else if !root_val.is_null() {
-            return json_err(
-                StatusCode::BAD_REQUEST,
-                "invalid 'rootFolder' field; expected string",
-            );
-        }
-    }
-
-    let validated_profile_id: Option<i64> =
-        match body.get("profileId").or_else(|| body.get("profile_id")) {
-            None | Some(Value::Null) => None,
-            Some(v) => match v.as_i64().filter(|&n| n > 0) {
-                Some(n) => Some(n),
-                None => {
-                    return json_err(
-                        StatusCode::BAD_REQUEST,
-                        "invalid 'profileId'; expected positive integer",
-                    );
-                }
-            },
-        };
-    let validated_server_id: Option<i64> =
-        match body.get("serverId").or_else(|| body.get("server_id")) {
-            None | Some(Value::Null) => None,
-            Some(v) => match v.as_i64().filter(|&n| n >= 0) {
-                Some(n) => Some(n),
-                None => {
-                    return json_err(
-                        StatusCode::BAD_REQUEST,
-                        "invalid 'serverId'; expected non-negative integer",
-                    );
-                }
-            },
-        };
-    let validated_tags: Option<Vec<i64>> = match body.get("tags") {
-        None | Some(Value::Null) => None,
-        Some(Value::Array(arr)) => {
-            if arr.len() > 64 {
-                return json_err(StatusCode::BAD_REQUEST, "too many tags (max 64)");
-            }
-            let mut tags = Vec::with_capacity(arr.len());
-            for item in arr {
-                let Some(id) = item.as_i64().filter(|&n| n > 0) else {
-                    return json_err(
-                        StatusCode::BAD_REQUEST,
-                        "tags must contain only positive integers",
-                    );
-                };
-                tags.push(id);
-            }
-            Some(tags)
-        }
-        Some(_) => {
-            return json_err(
-                StatusCode::BAD_REQUEST,
-                "invalid 'tags' field; expected array of positive integers",
-            );
-        }
+    let has_override = match has_request_create_overrides(&body) {
+        Ok(value) => value,
+        Err(message) => return json_err(StatusCode::BAD_REQUEST, message),
     };
-
-    let has_override = validated_root_folder.is_some()
-        || validated_profile_id.is_some()
-        || validated_server_id.is_some()
-        || validated_tags.is_some();
-    if has_override
-        && !v1_extended::is_privileged_actor(
+    if has_override {
+        if !v1_extended::is_privileged_actor(
             eff_cfg,
             principal,
             &headers,
             v1_extended::PERM_MANAGE_REQUESTS_BIT,
-        )
-    {
-        return json_err(
-            StatusCode::FORBIDDEN,
-            "forbidden: request override fields require manager or admin permission",
-        );
+        ) {
+            return json_err(
+                StatusCode::FORBIDDEN,
+                "forbidden: request override fields require manager or admin permission",
+            );
+        }
+        // The create path applies configured rules only. Never reserve a
+        // request with different settings from the ones the caller selected.
+        return seerr_err_response(&MonarrError::Parse(
+            "No request was created. Remove custom folder, profile, server or tag settings and try again."
+                .into(),
+        ));
     }
 
     let mut payload = json!({
-        "__action": "seerr_compat_request",
         "mediaType": media_type,
         "mediaId": media_id,
         "seasons": body.get("seasons").cloned().unwrap_or(Value::Null),
         "is4k": body.get("is4k").or_else(|| body.get("is_4k")).and_then(Value::as_bool).unwrap_or(false),
     });
-    if let Some(rf) = validated_root_folder {
-        payload["rootFolder"] = json!(rf);
-    }
-    if let Some(pid) = validated_profile_id {
-        payload["profileId"] = json!(pid);
-    }
-    if let Some(sid) = validated_server_id {
-        payload["serverId"] = json!(sid);
-    }
-    if let Some(tags) = validated_tags {
-        payload["tags"] = json!(tags);
-    }
     if let Some(key) = idempotency_key {
         payload["idempotency_key"] = json!(key);
     }
 
-    match st.control.submit_request(payload).await {
+    let result = match scope {
+        SeerrRequestReadScope::UserSession(uid) => {
+            st.control
+                .seerr_submit_compat_user_request(uid, payload)
+                .await
+        }
+        SeerrRequestReadScope::Global => {
+            payload["__action"] = json!("seerr_compat_request");
+            st.control.submit_request(payload).await
+        }
+    };
+    match result {
+        Ok(v) if matches!(scope, SeerrRequestReadScope::UserSession(uid) if !record_matches_exact_user_id(&v, uid)) => {
+            unmappable_created_response("request ownership could not be verified")
+        }
         Ok(v) => match map_created_request_to_seerr(&v, &media_type, media_id) {
             Ok(mut out) => {
-                if eff_cfg.seerr_compat_numeric_ids {
+                if matches!(scope, SeerrRequestReadScope::Global)
+                    && eff_cfg.seerr_compat_numeric_ids
+                {
                     let native_id = match canonical_mapped_request_id(&out) {
                         Ok(id) => id,
                         Err(reason) => return unmappable_created_response(reason),

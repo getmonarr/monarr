@@ -19,6 +19,8 @@ struct SessionCompatTestControl {
     global_calls: AtomicUsize,
     user_calls: AtomicUsize,
     submitted: Mutex<Vec<Value>>,
+    user_submissions: Mutex<Vec<(String, Value)>>,
+    user_submit_reply: Mutex<Option<Result<Value>>>,
     requests_enabled: Mutex<bool>,
 }
 
@@ -30,6 +32,8 @@ impl SessionCompatTestControl {
             global_calls: AtomicUsize::new(0),
             user_calls: AtomicUsize::new(0),
             submitted: Mutex::new(Vec::new()),
+            user_submissions: Mutex::new(Vec::new()),
+            user_submit_reply: Mutex::new(None),
             requests_enabled: Mutex::new(true),
         }
     }
@@ -102,6 +106,15 @@ impl ControlPlane for SessionCompatTestControl {
                     "role": "requester"
                 }
             })),
+            "sess-manager" => Ok(json!({
+                "valid": true,
+                "user": {
+                    "id": "uid-manager",
+                    "username": "manager",
+                    "role": "manager",
+                    "permissions": super::v1_extended::PERM_MANAGE_REQUESTS_BIT
+                }
+            })),
             "sess-empty-uid" => Ok(json!({
                 "valid": true,
                 "user": {
@@ -133,6 +146,18 @@ impl ControlPlane for SessionCompatTestControl {
             .cloned()
             .collect();
         Ok(Value::Array(rows))
+    }
+
+    async fn seerr_submit_compat_user_request(&self, user_id: &str, req: Value) -> Result<Value> {
+        self.user_submissions
+            .lock()
+            .unwrap()
+            .push((user_id.to_string(), req));
+        self.user_submit_reply
+            .lock()
+            .unwrap()
+            .take()
+            .expect("unexpected account-scoped submission")
     }
 
     async fn submit_request(&self, req: Value) -> Result<Value> {
@@ -420,6 +445,213 @@ async fn p08e_session_rejects_unknown_expired_mixed_and_mismatched_owner_without
         assert!(!body.to_string().contains("uid-alice-1"), "{body}");
         assert!(body.get("results").is_none(), "{body}");
     }
+    assert_eq!(ctrl.global_calls.load(Ordering::SeqCst), 0);
+}
+
+const ALICE_WRITE_HEADERS: [(&str, &str); 3] = [
+    ("Host", "localhost:8989"),
+    ("Origin", "http://localhost:8989"),
+    ("Cookie", "monarr_session=sess-alice"),
+];
+
+#[tokio::test]
+async fn p08e_session_create_uses_verified_user_and_separates_service_key() {
+    let ctrl = Arc::new(SessionCompatTestControl::new(fixture_rows()));
+    let app = full_app(ctrl.clone(), true, true);
+    let uri = "/seerr/api/v1/request";
+    let mut headers = ALICE_WRITE_HEADERS.to_vec();
+    headers.push(("Idempotency-Key", "alice-movie-550"));
+    // Both accounts have the same display name. Only Alice's session can select the owner.
+    *ctrl.user_submit_reply.lock().unwrap() = Some(Ok(fixture_rows().remove(0)));
+    let (status, created) = send(
+        &app,
+        "POST",
+        uri,
+        &headers,
+        Some(json!({
+            "mediaType": "movie", "mediaId": 550,
+            "userId": "uid-bob-2", "user_id": "uid-bob-2",
+            "requested_by_user_id": "uid-bob-2", "requested_by": "other-user"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert_eq!(created["id"], "req-alice-1");
+    assert_eq!(created["media"]["tmdbId"], 550);
+    assert!(ctrl.submitted.lock().unwrap().is_empty());
+    {
+        let calls = ctrl.user_submissions.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        let (owner, payload) = &calls[0];
+        assert_eq!(owner, "uid-alice-1");
+        assert_eq!(payload["idempotency_key"], "alice-movie-550");
+        assert!(!payload.to_string().contains("uid-bob-2"));
+        assert!(!payload.to_string().contains("other-user"));
+    }
+
+    let key = ("X-Api-Key", "seerr-key-123");
+    let movie = json!({"mediaType": "movie", "mediaId": 550});
+    let mut mixed = ALICE_WRITE_HEADERS.to_vec();
+    mixed.push(key);
+    let (status, _) = send(&app, "POST", uri, &mixed, Some(movie.clone())).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(ctrl.submitted.lock().unwrap().is_empty());
+
+    let (status, service) = send(&app, "POST", uri, &[key], Some(movie)).await;
+    assert_eq!(status, StatusCode::CREATED, "{service}");
+    assert_eq!(service["id"], "req-created-1");
+    assert_eq!(ctrl.submitted.lock().unwrap().len(), 1);
+    assert_eq!(ctrl.user_submissions.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn p08e_session_create_accepts_default_server_and_empty_tags() {
+    let ctrl = Arc::new(SessionCompatTestControl::new(fixture_rows()));
+    let app = full_app(ctrl.clone(), true, true);
+    let uri = "/seerr/api/v1/request";
+    let mut defaults = json!({
+        "mediaType": "movie", "mediaId": 550,
+        "serverId": 0, "tags": [], "profileId": null, "rootFolder": null
+    });
+    let mut expected = json!({
+        "mediaType": "movie", "mediaId": 550, "is4k": false, "seasons": null
+    });
+    *ctrl.user_submit_reply.lock().unwrap() = Some(Ok(fixture_rows().remove(0)));
+    let (status, created) = send(
+        &app,
+        "POST",
+        uri,
+        &ALICE_WRITE_HEADERS,
+        Some(defaults.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert_eq!(ctrl.user_submissions.lock().unwrap()[0].1, expected);
+
+    defaults["serverId"] = Value::Null;
+    defaults["server_id"] = json!(0);
+    defaults["tags"] = Value::Null;
+    let (status, created) = send(
+        &app,
+        "POST",
+        uri,
+        &[("X-Api-Key", "seerr-key-123")],
+        Some(defaults),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    expected["__action"] = json!("seerr_compat_request");
+    assert_eq!(ctrl.submitted.lock().unwrap()[0], expected);
+}
+
+#[tokio::test]
+async fn p08e_session_create_rejects_unsupported_overrides_before_submission() {
+    let ctrl = Arc::new(SessionCompatTestControl::new(fixture_rows()));
+    let app = full_app(ctrl.clone(), true, true);
+    let uri = "/seerr/api/v1/request";
+    let manager = [
+        ("Host", "localhost:8989"),
+        ("Origin", "http://localhost:8989"),
+        ("Cookie", "monarr_session=sess-manager"),
+    ];
+    for mut body in [
+        json!({"rootFolder": "/media/custom"}),
+        json!({"profileId": 4}),
+        json!({"serverId": 2}),
+        json!({"tags": [11]}),
+        json!({"rootFolder": null, "root_path": "/media/custom"}),
+        json!({"profileId": null, "profile_id": 4}),
+        json!({"serverId": 0, "server_id": 2}),
+    ] {
+        body["mediaType"] = json!("movie");
+        body["mediaId"] = json!(550);
+        let (status, error) =
+            send(&app, "POST", uri, &ALICE_WRITE_HEADERS, Some(body.clone())).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}: {error}");
+        let (status, error) = send(&app, "POST", uri, &manager, Some(body.clone())).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}: {error}");
+        assert_eq!(error["message"], error["error"]);
+        assert!(error["message"].as_str().unwrap().contains("Remove custom"));
+        assert!(!error.to_string().contains("/media/custom"));
+    }
+    let (status, error) = send(
+        &app,
+        "POST",
+        uri,
+        &[("X-Api-Key", "seerr-key-123")],
+        Some(json!({"mediaType": "movie", "mediaId": 550, "serverId": 1})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{error}");
+    assert!(ctrl.user_submissions.lock().unwrap().is_empty());
+    assert!(ctrl.submitted.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn p08e_session_create_checks_malformed_overrides_even_behind_defaults() {
+    let ctrl = Arc::new(SessionCompatTestControl::new(fixture_rows()));
+    let app = full_app(ctrl.clone(), true, true);
+    for mut body in [
+        json!({"rootFolder": null, "root_path": "/media/../escape"}),
+        json!({"profileId": null, "profile_id": 0}),
+        json!({"serverId": 0, "server_id": -1}),
+        json!({"tags": [0]}),
+    ] {
+        body["mediaType"] = json!("movie");
+        body["mediaId"] = json!(550);
+        let (status, error) = send(
+            &app,
+            "POST",
+            "/seerr/api/v1/request",
+            &ALICE_WRITE_HEADERS,
+            Some(body.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}: {error}");
+    }
+    assert!(ctrl.user_submissions.lock().unwrap().is_empty());
+    assert!(ctrl.submitted.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn p08e_session_create_refuses_denial_and_unowned_replies_without_fallback() {
+    let ctrl = Arc::new(SessionCompatTestControl::new(fixture_rows()));
+    let app = full_app(ctrl.clone(), true, true);
+    let submit = || {
+        send(
+            &app,
+            "POST",
+            "/seerr/api/v1/request",
+            &ALICE_WRITE_HEADERS,
+            Some(json!({"mediaType": "movie", "mediaId": 550})),
+        )
+    };
+    *ctrl.user_submit_reply.lock().unwrap() =
+        Some(Err(MonarrError::Policy("quota reached".into())));
+    let (status, denied) = submit().await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
+    assert_eq!(ctrl.user_submissions.lock().unwrap()[0].0, "uid-alice-1");
+
+    // The movie and display name still match. Missing or contradictory ownership
+    // must not expose another account's receipt or produce a second write.
+    for (owner, alternate) in [
+        (Value::Null, Value::Null),
+        (json!("uid-bob-2"), Value::Null),
+        (json!("uid-alice-1"), json!("uid-bob-2")),
+    ] {
+        let mut row = fixture_rows().remove(0);
+        row["id"] = json!("private-receipt");
+        row["user_id"] = owner;
+        row["requested_by_user_id"] = alternate;
+        *ctrl.user_submit_reply.lock().unwrap() = Some(Ok(row));
+        let (status, body) = submit().await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        assert!(body.get("id").is_none());
+        assert!(!body.to_string().contains("private-receipt"));
+        assert!(!body.to_string().contains("uid-bob-2"));
+    }
+    assert_eq!(ctrl.user_submissions.lock().unwrap().len(), 4);
+    assert!(ctrl.submitted.lock().unwrap().is_empty());
     assert_eq!(ctrl.global_calls.load(Ordering::SeqCst), 0);
 }
 

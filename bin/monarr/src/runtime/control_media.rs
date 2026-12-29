@@ -3392,6 +3392,16 @@ impl MonarrRuntime {
     }
 
     pub(super) async fn seerr_compat_request_impl(&self, req: &Value) -> Result<Value> {
+        self.seerr_compat_request_as(req, None).await
+    }
+
+    /// The caller supplies the authenticated account separately. The shared
+    /// integration key has no user and cannot select one through JSON.
+    pub(super) async fn seerr_compat_request_as(
+        &self,
+        req: &Value,
+        session_user_id: Option<&str>,
+    ) -> Result<Value> {
         // The key is opaque client data. It only selects a replay and never a principal.
         const MAX_IDEMPOTENCY_KEY_BYTES: usize = 255;
         let idempotency_key = match req.get("idempotency_key") {
@@ -3436,6 +3446,28 @@ impl MonarrRuntime {
             .and_then(Value::as_bool)
             .unwrap_or(false);
 
+        // Refuse an ineligible account before spending a provider request.
+        // The normal account writer rechecks permissions, revision and quota.
+        let user = if let Some(id) = session_user_id {
+            let user = self
+                .auth_service
+                .get_user_by_id(id)
+                .await?
+                .filter(|user| user.id == id && user.enabled)
+                .ok_or_else(|| {
+                    MonarrError::Policy("Please sign in again to make a request.".into())
+                })?;
+            if !user.can_request(is_4k) {
+                return Err(MonarrError::Policy(if is_4k {
+                    "This account cannot request 4K titles.".into()
+                } else {
+                    "This account cannot request standard quality titles.".into()
+                }));
+            }
+            Some(user)
+        } else {
+            None
+        };
         let detail = self
             .seerr_discover_impl(&json!({
                 "mode": "detail",
@@ -3521,9 +3553,17 @@ impl MonarrRuntime {
             note: None,
             poster_url,
         };
-        let rec = self
-            .seerr_compat_submit_keyed(input, idempotency_key)
-            .await?;
+        let rec = match user {
+            Some(user) => {
+                self.seerr
+                    .submit_user_request_keyed(&user, input, idempotency_key)
+                    .await?
+            }
+            None => {
+                self.seerr_compat_submit_keyed(input, idempotency_key)
+                    .await?
+            }
+        };
         serde_json::to_value(rec).map_err(|e| MonarrError::Internal(e.to_string()))
     }
 

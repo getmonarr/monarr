@@ -6824,6 +6824,14 @@ impl ControlPlane for MonarrRuntime {
     }
 
     #[cfg(feature = "requests")]
+    async fn seerr_submit_compat_user_request(&self, user_id: &str, req: Value) -> Result<Value> {
+        self.gate(ModuleId::Requests)?;
+        self.ensure_mutations_allowed("seerr_compat_request")
+            .await?;
+        self.seerr_compat_request_as(&req, Some(user_id)).await
+    }
+
+    #[cfg(feature = "requests")]
     async fn seerr_submit_rich_request(&self, req: Value) -> Result<Value> {
         self.gate(ModuleId::Requests)?;
         self.ensure_mutations_allowed("seerr_submit_rich_request")
