@@ -9,7 +9,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
-aes = { version = "0.8.4", features = ["zeroize"] }
+aes = { version = "0.9.4", features = ["zeroize"] }
 anyhow.workspace = true
 crc = "3.4"
 crc32fast = "1"
