@@ -144,6 +144,10 @@ _STATUS_CACHE = {
 def invalidate_status_cache():
     with _STATUS_CACHE_LOCK:
         _STATUS_CACHE["generation"] += 1
+        # A monotonic clock can start near zero, so a zero timestamp alone
+        # can still fall within the cache lifetime.
+        _STATUS_CACHE["backends"] = None
+        _STATUS_CACHE["gh_repo"] = None
         _STATUS_CACHE["backends_ts"] = 0.0
         _STATUS_CACHE["gh_repo_ts"] = 0.0
 

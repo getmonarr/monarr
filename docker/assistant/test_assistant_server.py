@@ -886,7 +886,8 @@ class AssistantAutoRemediateTests(unittest.TestCase):
                 return 0, "1.0.0", ""
             return 0, "abc1234", ""
 
-        with patch.object(assistant_server, "find_agy_bin", return_value="/usr/local/bin/agy-guard"), \
+        with patch.object(assistant_server.time, "monotonic", return_value=1.0), \
+             patch.object(assistant_server, "find_agy_bin", return_value="/usr/local/bin/agy-guard"), \
              patch.object(assistant_server, "find_bin", side_effect=lambda name, env=None: f"/usr/bin/{name}"), \
              patch.object(assistant_server, "probe_ollama", side_effect=fake_probe), \
              patch.object(assistant_server, "run_cmd", side_effect=fake_run):
