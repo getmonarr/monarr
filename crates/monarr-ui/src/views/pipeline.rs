@@ -8538,7 +8538,7 @@ mod tests {
         let b = TransferRow::from_value(&json!({"instance_id":"b", "info_hash":"same"}));
         let key = a.key.clone();
         let picked = BTreeSet::from([key.clone()]);
-        let mut rows = [a, b];
+        let mut rows = [Arc::new(a), Arc::new(b)];
         rows.swap(0, 1);
         assert_eq!(focused_position(&rows, &key), Some(1));
         assert_eq!(visible_targets(&rows, &picked), ["same"]);

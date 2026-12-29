@@ -404,7 +404,7 @@ mod tests {
             "backend":"usenet", "info_hash":hash, "instance_id":"usenet",
             "state":"queued", "client_state":"queued", "added_at":added_at
         }});
-        let row = TransferRow::from_value(&detail["info"]);
+        let row = Arc::new(TransferRow::from_value(&detail["info"]));
         let selected = |v: &Value| Job::selected(&hash, v, std::slice::from_ref(&row));
         let job = selected(&detail).unwrap();
         assert!(Job::selected(&hash, &detail, &[row.clone(), row.clone()]).is_none());
@@ -421,10 +421,9 @@ mod tests {
             assert!(selected(&stale).is_none());
         }
 
-        let mut remote_row = row.clone();
-        remote_row.instance_id = "nzb-one".into();
         let mut remote_detail = detail.clone();
         remote_detail["info"]["instance_id"] = "nzb-one".into();
+        let remote_row = Arc::new(TransferRow::from_value(&remote_detail["info"]));
         assert!(Job::selected(&hash, &remote_detail, &[remote_row]).is_none());
 
         let mut controls = json!({
