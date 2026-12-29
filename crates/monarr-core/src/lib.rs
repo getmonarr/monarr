@@ -24,7 +24,9 @@ pub mod xml;
 pub use arr::*;
 pub use config::{
     normalize_config_patch_module_aliases, warn_deprecated_toml_keys, CleanuperrConfig,
-    CollectionsModuleConfig, CrossSeedConfig, DomainAutomationConfig, FeedsDomainConfig,
+    CollectionsModuleConfig, CrossSeedConfig, DomainAutomationConfig, EdgeAcmeConfig, EdgeAuthMode,
+    EdgeAuthRule, EdgeCacheConfig, EdgeCapmailAuthConfig, EdgeConfig, EdgeHealthConfig,
+    EdgeRateLimitConfig, EdgeTimeoutsConfig, EdgeTlsConfig, EdgeUpstreamRoute, FeedsDomainConfig,
     GlobeConfig, GuardianConfig, HwAccelMode, IndexersProxyConfig, LiveTvModuleConfig,
     MonarrConfig, MutationPolicy, NotificationsModuleConfig, PlexConfig, PlexPathMapping,
     PolicySyncModuleConfig, PostProcessWorkerConfig, QbittorrentMode, RequestsModuleConfig,

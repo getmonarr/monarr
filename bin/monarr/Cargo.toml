@@ -39,6 +39,7 @@ full = [
     "plex",
     "web",
     "mcp",
+    "edge",
     "reader-check",
 ]
 nas-mediacenter = [
@@ -109,6 +110,7 @@ plex = ["dep:monarr-plex"]
 horizon = ["dep:monarr-horizon"]
 web = ["dep:monarr-web"]
 mcp = ["dep:monarr-mcp"]
+edge = ["dep:monarr-edge"]
 reader-check = ["dep:monarr-arr", "archive"]
 
 [dependencies]
@@ -147,6 +149,7 @@ monarr-bt = { workspace = true, optional = true }
 monarr-capmail = { workspace = true, optional = true }
 monarr-clients = { workspace = true, optional = true }
 monarr-crossseed = { workspace = true, optional = true }
+monarr-edge = { workspace = true, optional = true }
 monarr-horizon = { workspace = true, optional = true }
 monarr-guardian = { workspace = true, optional = true }
 monarr-indexers = { workspace = true, optional = true }

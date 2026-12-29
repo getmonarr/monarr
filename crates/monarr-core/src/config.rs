@@ -33,6 +33,7 @@ pub struct MonarrConfig {
     pub email: EmailConfig,
     pub globe: GlobeConfig,
     pub plex: PlexConfig,
+    pub edge: EdgeConfig,
 }
 
 impl MonarrConfig {
@@ -1641,6 +1642,11 @@ fn default_qbit_tuner_dry_run() -> bool {
     true
 }
 
+mod edge;
+pub use edge::{
+    EdgeAcmeConfig, EdgeAuthMode, EdgeAuthRule, EdgeCacheConfig, EdgeCapmailAuthConfig, EdgeConfig,
+    EdgeHealthConfig, EdgeRateLimitConfig, EdgeTimeoutsConfig, EdgeTlsConfig, EdgeUpstreamRoute,
+};
 mod transmission;
 pub use transmission::NamedTransmissionConfig;
 

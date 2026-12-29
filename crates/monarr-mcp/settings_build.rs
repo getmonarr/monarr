@@ -131,7 +131,13 @@ impl Inventory {
 
 pub fn generate() {
     let mut inventory = Inventory::default();
-    for file in ["config.rs", "config/transmission.rs", "qbit.rs", "types.rs"] {
+    for file in [
+        "config.rs",
+        "config/edge.rs",
+        "config/transmission.rs",
+        "qbit.rs",
+        "types.rs",
+    ] {
         let path = format!("../monarr-core/src/{file}");
         println!("cargo:rerun-if-changed={path}");
         let parsed = syn::parse_file(&std::fs::read_to_string(path).unwrap()).unwrap();

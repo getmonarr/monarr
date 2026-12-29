@@ -718,3 +718,106 @@ max_peers_per_frame = 400
 history_enabled = true
 history_flush_secs = 60
 history_hourly_retention_days = 30
+
+# ---- Optional Built-in Edge Gateway (`monarr edge`, requires `edge` Cargo feature) ----
+# Pure-Rust HTTP/1.1 + HTTP/2 (`h2` + `http/1.1` ALPN) reverse proxy with TLS 1.2/1.3,
+# optional automatic Let's Encrypt ACME HTTP-01 HTTPS, and WebSocket upgrades.
+# Pair with `[web].bind_addr = "127.0.0.1:8787"` and `[web].trusted_proxy_hops = 1` on `monarr serve`.
+# In production systemd deployments, place `[edge]` in a dedicated `/etc/monarr-edge/edge.toml`
+# readable only by the `monarr-edge` user (see `deploy/monarr-edge.service`).
+
+[edge]
+bind_addr = "127.0.0.1:8080"
+# Optional plain-HTTP redirect + ACME HTTP-01 listener (requires manual [edge.tls] PEM or [edge.tls.acme]):
+# http_redirect_bind = "0.0.0.0:80"
+upstream_url = "http://127.0.0.1:8787"
+# Additional allowed HTTP Host entries beyond loopback, private/local IPs (RFC1918/ULA), and .local:
+allowed_hosts = []
+# Number of trusted downstream reverse proxies in front of `monarr edge` (0 = ignore incoming XFF):
+trusted_downstream_proxies = 0
+# Optional IP/CIDR allowlist for trusted downstream proxy peers (e.g. ["10.0.0.0/8", "fd00::/8"]).
+# Empty = trust only loopback peer IPs when `trusted_downstream_proxies > 0`.
+trusted_proxy_cidrs = []
+
+[edge.tls]
+# Supply both PEM paths to enable HTTPS with zero-downtime hot-reload (HTTP/2 `h2` + `http/1.1` ALPN):
+# cert_path = "/etc/monarr-edge/tls/fullchain.pem"
+# key_path = "/etc/monarr-edge/tls/privkey.pem"
+reload_interval_secs = 30
+hsts_max_age_secs = 31536000
+
+[edge.tls.acme]
+# Pure-Rust ACME v2 (RFC 8555) automatic HTTPS via HTTP-01 challenge (mutually exclusive with cert_path/key_path).
+# Requires `[edge].http_redirect_bind` (typically `0.0.0.0:80`) and `agree_tos = true`.
+enabled = false
+domains = []
+contact_emails = []
+directory_url = "https://acme-v02.api.letsencrypt.org/directory"
+staging = false
+cache_dir = "./monarr-edge-acme"
+renew_before_days = 30
+agree_tos = false
+
+[edge.health]
+readyz_path = "/readyz"
+poll_interval_secs = 2
+probe_timeout_ms = 1500
+unhealthy_threshold = 2
+maintenance_retry_after_secs = 5
+
+[edge.cache]
+enabled = true
+max_bytes = 67108864
+max_entry_bytes = 8388608
+# Maximum number of cached entries (bounds metadata memory even for tiny/empty responses):
+max_entries = 4096
+default_ttl_secs = 60
+max_ttl_secs = 3600
+# Explicit opt-in to cache small known-length HLS segments; false keeps `/media/hls/*` unbuffered:
+cache_hls_segments = false
+
+[edge.rate_limit]
+enabled = true
+requests_per_sec = 120
+burst = 240
+max_tracked_ips = 16384
+
+[edge.timeouts]
+connect_timeout_secs = 5
+response_header_timeout_secs = 30
+idle_keepalive_secs = 60
+shutdown_grace_secs = 15
+# Maximum idle gap between streaming request or response body frames (seconds):
+body_idle_timeout_secs = 60
+
+[edge.capmail_auth]
+# Offline Ed25519 verification of CAPMail `cap1.*` capability tokens (public verifying keys only!).
+# Cross-plane `scap1.*` and `svch1.*` tokens are always rejected with 401 even when disabled.
+# NOTE: `require_cap1` gates edge-authenticated routes and third-party/sidecar upstreams; it does
+# NOT replace `monarr-web` `/mcp`'s own `[mcp.agents]` SHA-256 observer grant authentication.
+enabled = false
+trusted_issuer_pubkeys = []
+trusted_issuer_domains = []
+# Optional newline-delimited list of revoked token IDs (fails closed if unreadable):
+# revocation_file = "/etc/monarr-edge/capmail-revoked.txt"
+revocation_reload_secs = 15
+forward_identity_headers = false
+# Strip raw `Authorization: Bearer cap1.*` before forwarding to non-primary upstreams (recommended):
+strip_token_upstream = true
+default_mode = "passthrough"
+# Example route rule requiring a scoped Ed25519 cap1.* token on an edge-authenticated route:
+# [[edge.capmail_auth.route_rules]]
+# path_prefix = "/edge-protected"
+# mode = "require_cap1"
+# required_scope = "edge:protected"
+
+# Example extra upstream route (e.g., Plex or sidecar service):
+# [[edge.upstreams]]
+# name = "qbit"
+# path_prefix = "/qbit"
+# target_url = "http://127.0.0.1:8081"
+# strip_prefix = true
+# # When false (default), upstream receives `target_url`'s authority as `Host`; set true to forward downstream `Host`:
+# preserve_host = false
+# auth_mode = "require_cap1"
+# required_cap1_scope = "edge:upstream:qbit"

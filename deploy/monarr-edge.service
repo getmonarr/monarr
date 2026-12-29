@@ -1,0 +1,89 @@
+# Hardened systemd unit for the optional Monarr Edge Gateway (`monarr edge`).
+#
+# Decoupled from monarr.service (no PartOf=/BindsTo=) so TLS termination,
+# drain-aware /readyz maintenance pages, caching, rate limiting, and CAPMail
+# cap1.* edge authentication stay online across `monarr serve` upgrades.
+#
+# Privilege separation:
+#   Runs as a dedicated `monarr-edge` user/group with ZERO read access to
+#   `/var/lib/monarr` (SQLite DB, Vault key, bootstrap token) or
+#   `/etc/monarr/monarr.toml` (daemon secrets).
+#
+# Setup:
+#   sudo useradd --system --no-create-home --shell /usr/sbin/nologin monarr-edge
+#   sudo install -d -o root -g monarr-edge -m 0750 /etc/monarr-edge
+#   # Create a dedicated edge-only config containing ONLY the [edge] section:
+#   sudo install -o root -g monarr-edge -m 0640 edge.toml /etc/monarr-edge/edge.toml
+#   sudo install -m 0644 deploy/monarr-edge.service /etc/systemd/system/monarr-edge.service
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now monarr-edge.service
+#
+# Upstream daemon (`monarr.service` in /etc/monarr/monarr.toml):
+#   Keep `[web].bind_addr = "127.0.0.1:8787"` and `[web].trusted_proxy_hops = 1`.
+#
+# TLS private key custody via systemd credentials (`LoadCredential=`):
+#   Keep private keys owned `0600 root:root` and inject them via a drop-in
+#   (`sudo systemctl edit monarr-edge.service`):
+#     [Service]
+#     LoadCredential=tls-cert:/etc/monarr-edge/tls/fullchain.pem
+#     LoadCredential=tls-key:/etc/monarr-edge/tls/privkey.pem
+#     ExecStartPre=
+#     ExecStartPre=/usr/local/bin/monarr --config ${MONARR_CONFIG} edge --tls-cert %d/tls-cert --tls-key %d/tls-key --check
+#     ExecStart=
+#     ExecStart=/usr/local/bin/monarr --config ${MONARR_CONFIG} edge --tls-cert %d/tls-cert --tls-key %d/tls-key
+#   (Note: `LoadCredential=` snapshots files at service start; for zero-downtime
+#   in-place ACME hot-reload without restarting the unit, place renewed PEMs in
+#   a `0750 root:monarr-edge` directory with `0640` key permissions and point
+#   `[edge.tls].cert_path`/`key_path` there.)
+
+[Unit]
+Description=Monarr Edge Reverse Proxy, TLS Terminator & CAPMail Gateway
+Documentation=https://github.com/getmonarr/monarr/blob/main/docs/OPERATIONS.md
+After=network-online.target local-fs.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=monarr-edge
+Group=monarr-edge
+UMask=0077
+
+Environment="MONARR_CONFIG=/etc/monarr-edge/edge.toml"
+EnvironmentFile=-/etc/monarr-edge/monarr-edge.env
+
+# Validate [edge] config, PEM certs, and CAPMail pubkeys/revocation list before binding.
+ExecStartPre=/usr/local/bin/monarr --config ${MONARR_CONFIG} edge --check
+ExecStart=/usr/local/bin/monarr --config ${MONARR_CONFIG} edge
+
+KillSignal=SIGTERM
+TimeoutStopSec=20
+Restart=on-failure
+RestartSec=3s
+LimitNOFILE=65536
+
+# Filesystem & privilege sandboxing (allows binding 80/443 without full root).
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+RestrictNamespaces=true
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+RestrictAddressFamilies=AF_INET AF_INET6
+InaccessiblePaths=/var/lib/monarr
+
+[Install]
+WantedBy=multi-user.target

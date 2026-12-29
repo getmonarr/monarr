@@ -1,4 +1,6 @@
 mod auto_triage;
+#[cfg(feature = "edge")]
+mod edge;
 mod email;
 mod email_template;
 #[cfg(feature = "mediaserver")]
@@ -70,6 +72,28 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Run the pure-Rust Monarr edge reverse proxy (never opens SQLite).
+    #[cfg(feature = "edge")]
+    Edge {
+        /// Override [edge].bind_addr (e.g. 0.0.0.0:443)
+        #[arg(long)]
+        bind: Option<String>,
+        /// Override [edge].upstream_url (e.g. http://127.0.0.1:8787)
+        #[arg(long)]
+        upstream: Option<String>,
+        /// Override [edge.tls].cert_path (PEM certificate chain)
+        #[arg(long)]
+        tls_cert: Option<PathBuf>,
+        /// Override [edge.tls].key_path (PEM private key)
+        #[arg(long)]
+        tls_key: Option<PathBuf>,
+        /// Override [edge].http_redirect_bind (plain HTTP 308 redirect to HTTPS)
+        #[arg(long)]
+        http_redirect_bind: Option<String>,
+        /// Validate [edge] config, TLS PEM files, and CAPMail auth config without binding sockets
+        #[arg(long)]
+        check: bool,
+    },
     #[cfg(all(unix, feature = "usenet"))]
     #[command(hide = true)]
     UsenetWorker,
@@ -1149,6 +1173,29 @@ fn main() -> Result<()> {
         swarm_cli::reject_cli_arg_tokens(std::env::args_os().skip(1))?;
     }
     let cli = Cli::parse();
+    // Run the edge gateway without touching SQLite or ControlPlane so it survives daemon drains/restarts.
+    #[cfg(feature = "edge")]
+    if let Commands::Edge {
+        bind,
+        upstream,
+        tls_cert,
+        tls_key,
+        http_redirect_bind,
+        check,
+    } = &cli.command
+    {
+        return edge::run(
+            &cli.config,
+            edge::EdgeCliArgs {
+                bind: bind.clone(),
+                upstream: upstream.clone(),
+                tls_cert: tls_cert.clone(),
+                tls_key: tls_key.clone(),
+                http_redirect_bind: http_redirect_bind.clone(),
+                check: *check,
+            },
+        );
+    }
     // Keep confined codecs out of the Tokio runtime, settings, vault and DB.
     #[cfg(all(unix, feature = "archive"))]
     if let Commands::UsenetArchive { args } = &cli.command {
@@ -1363,6 +1410,8 @@ fn sanitize_video_migration_reverse_summary(
 
 async fn async_main(cli: Cli) -> Result<()> {
     match cli.command {
+        #[cfg(feature = "edge")]
+        Commands::Edge { .. } => unreachable!("edge gateway runs before DB bootstrap"),
         #[cfg(all(unix, feature = "archive"))]
         Commands::UsenetArchive { .. } => {
             unreachable!("worker modes are dispatched before bootstrap")

@@ -6,6 +6,7 @@ members = [
     "bin/xtask",
     "crates/monarr-core",
     "crates/monarr-db",
+    "crates/monarr-edge",
     "crates/monarr-storage",
     "crates/monarr-kernel",
     "crates/monarr-indexers",
@@ -61,6 +62,7 @@ monarr-archive = { path = "crates/monarr-archive" }
 monarr-probe = { path = "crates/monarr-probe" }
 monarr-core = { path = "crates/monarr-core" }
 monarr-db = { path = "crates/monarr-db" }
+monarr-edge = { path = "crates/monarr-edge" }
 monarr-storage = { path = "crates/monarr-storage" }
 monarr-kernel = { path = "crates/monarr-kernel" }
 monarr-indexers = { path = "crates/monarr-indexers" }
