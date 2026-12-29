@@ -4691,10 +4691,7 @@ fn render_delete_confirm_modal(ctx: ProfilesCtx) -> AnyView {
         )];
 
         if target.kind == DeleteKind::QualityProfile && !target.reassign_options.is_empty() {
-            let mut opts = vec![(
-                "".to_string(),
-                "Delete only if unused".to_string(),
-            )];
+            let mut opts = vec![("".to_string(), "Delete only if unused".to_string())];
             opts.extend(target.reassign_options.clone());
             kids.push(crate::components::dom::el3(
                 "field",

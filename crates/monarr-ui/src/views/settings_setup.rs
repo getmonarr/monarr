@@ -964,6 +964,7 @@ fn render_readiness_section(
             .is_some_and(|nets| nets.iter().any(|n| b_field(n, &["connected"])));
     let bridge_ready = b_field(&irc_bridge, &["ready"]);
 
+    let builtin = ptr_str(&assistant, "/health/backend") == "builtin";
     let ai_ready = b_field(&assistant, &["ready"]);
     let ai_url = s_field(&assistant, &["url"]).to_string();
     let ai_err = ptr_str(&assistant, "/health/error");
@@ -1674,7 +1675,11 @@ fn render_readiness_section(
 
     let mut ai_body = vec![opt_title_div(
         app,
-        ai_url,
+        if builtin {
+            "Rules run on this server".to_owned()
+        } else {
+            ai_url
+        },
         "No sidecar URL configured",
         "field-hint mono trunc sensitive-text",
     )];
@@ -1689,8 +1694,16 @@ fn render_readiness_section(
         ));
     }
     let ai_tile = readiness_tile(
-        "AI Assistant",
-        bool_badge(ai_ready, "ok", "info", "Online", "Offline"),
+        if builtin {
+            "Built-in diagnosis"
+        } else {
+            "AI Assistant"
+        },
+        if builtin {
+            bool_badge(ai_ready, "ok", "info", "Ready", "Unavailable")
+        } else {
+            bool_badge(ai_ready, "ok", "info", "Online", "Offline")
+        },
         ai_body,
         nav_footer(
             "btn xs",

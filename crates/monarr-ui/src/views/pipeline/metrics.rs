@@ -174,6 +174,8 @@ pub(super) struct TransferRow {
     pub(super) client_state: String,
     pub(super) tracker_status: String,
     pub(super) backend: String,
+    pub(super) backend_lower: String,
+    pub(super) search_haystack: String,
     pub(super) instance_id: String,
     pub(super) category: String,
     pub(super) tags: Vec<String>,
@@ -208,8 +210,40 @@ pub(super) struct TransferRow {
 
 impl TransferRow {
     pub(super) fn from_value(t: &Value) -> Self {
+        fn push_ascii_lower(out: &mut String, s: &str) {
+            out.extend(s.chars().map(|c| c.to_ascii_lowercase()));
+        }
         let hash = s_field(t, &["info_hash", "hash"]);
         let client = s_field(t, &["instance_id"]);
+        let name = s_field(t, &["name"]);
+        let tracker = s_field(t, &["tracker_domain", "tracker_host"]);
+        let client_state = s_field(t, &["client_state"]);
+        let backend = s_field(t, &["backend", "client"]);
+        let category = s_field(t, &["category"]);
+        let tags: Vec<String> = arr_field(t, &["tags"])
+            .iter()
+            .filter_map(Value::as_str)
+            .map(ToOwned::to_owned)
+            .collect();
+        let backend_lower = backend.to_ascii_lowercase();
+        let tags_bytes: usize = tags.iter().map(|s| s.len() + 1).sum();
+        let mut search_haystack = String::with_capacity(
+            name.len()
+                + hash.len()
+                + tracker.len()
+                + category.len()
+                + client_state.len()
+                + tags_bytes
+                + 5,
+        );
+        for part in [name, hash, tracker, category, client_state] {
+            push_ascii_lower(&mut search_haystack, part);
+            search_haystack.push('\0');
+        }
+        for tag in &tags {
+            push_ascii_lower(&mut search_haystack, tag);
+            search_haystack.push('\0');
+        }
         // Negative counts from the client mean unknown, distinct from zero.
         let count = |key: &str| t.get(key).and_then(Value::as_u64);
         let speed_limit = |key: &str| match t.get(key).and_then(Value::as_i64) {
@@ -220,25 +254,23 @@ impl TransferRow {
         Self {
             key: crate::api::sbuf!(client, "\0", hash),
             hash: hash.to_string(),
-            name: s_field(t, &["name"]).to_string(),
-            tracker: s_field(t, &["tracker_domain", "tracker_host"]).to_string(),
+            name: name.to_string(),
+            tracker: tracker.to_string(),
             state: s_field(t, &["state"]).to_string(),
-            client_state: s_field(t, &["client_state"]).to_string(),
+            client_state: client_state.to_string(),
             tracker_status: s_field(t, &["tracker_status"]).to_string(),
-            backend: s_field(t, &["backend", "client"]).to_string(),
+            backend: backend.to_string(),
+            backend_lower,
+            search_haystack,
             instance_id: client.to_string(),
-            category: s_field(t, &["category"]).to_string(),
+            category: category.to_string(),
             badge_key: s_field(t, &["badge_key"]).to_string(),
             verification: if s_field(t, &["badge_key"]).is_empty() {
                 Verification::from_value(t)
             } else {
                 Verification::Loading
             },
-            tags: arr_field(t, &["tags"])
-                .iter()
-                .filter_map(Value::as_str)
-                .map(ToOwned::to_owned)
-                .collect(),
+            tags,
             is_private: b_field(t, &["is_private"]),
             pct: norm_pct(f_field(t, &["progress"])),
             dl: i_field(t, &["download_rate_bps", "dl_speed_bps", "download_rate"]).max(0) as u64,
@@ -302,6 +334,24 @@ impl TransferRow {
 
     pub(super) fn jobs(&self) -> impl Iterator<Item = &str> {
         self.tag_labels().filter(|tag| job_tag(tag))
+    }
+
+    pub(super) fn matches_search(&self, q_lower: &str) -> bool {
+        if q_lower.is_empty() {
+            return true;
+        }
+        if !q_lower.contains('\0') {
+            return self.search_haystack.contains(q_lower);
+        }
+        self.name.to_ascii_lowercase().contains(q_lower)
+            || self.hash.to_ascii_lowercase().contains(q_lower)
+            || self.tracker.to_ascii_lowercase().contains(q_lower)
+            || self.category.to_ascii_lowercase().contains(q_lower)
+            || self.client_state.to_ascii_lowercase().contains(q_lower)
+            || self
+                .tags
+                .iter()
+                .any(|tg| tg.to_ascii_lowercase().contains(q_lower))
     }
 
     fn activity(&self) -> (u8, Reverse<u64>) {
@@ -553,5 +603,29 @@ mod tests {
         assert_eq!(compare(&a, &b, "peers"), Ordering::Greater);
         assert_eq!(compare(&a, &b, "down"), Ordering::Less);
         assert_eq!(compare(&a, &b, "activity"), Ordering::Greater);
+    }
+
+    #[test]
+    fn search_haystack_matches_all_fields_without_cross_field_leaks() {
+        let row = TransferRow::from_value(&json!({
+            "name": "Example.Show.S01E01",
+            "info_hash": "AbCdEf123456",
+            "tracker_domain": "Tracker.Example",
+            "category": "TV-HD",
+            "client_state": "stalledUP",
+            "backend": "qBittorrent",
+            "tags": ["PrivateTag", "Archive"]
+        }));
+        assert_eq!(row.backend_lower, "qbittorrent");
+        assert!(row.matches_search(""));
+        assert!(row.matches_search("example.show"));
+        assert!(row.matches_search("abcdef123456"));
+        assert!(row.matches_search("tracker.example"));
+        assert!(row.matches_search("tv-hd"));
+        assert!(row.matches_search("stalledup"));
+        assert!(row.matches_search("privatetag"));
+        assert!(row.matches_search("archive"));
+        // NUL delimiter prevents matching across field boundaries.
+        assert!(!row.matches_search("e01abcdef"));
     }
 }

@@ -42,7 +42,7 @@ impl Filters {
 
     pub(super) fn sidebar(
         self,
-        transfers: RwSignal<Vec<TransferRow>>,
+        transfers: RwSignal<Vec<Arc<TransferRow>>>,
         scroll_top: RwSignal<f64>,
     ) -> AnyView {
         let groups = [
@@ -97,7 +97,7 @@ enum Group {
 }
 
 impl Group {
-    fn counts(self, rows: &[TransferRow]) -> BTreeMap<String, usize> {
+    fn counts(self, rows: &[Arc<TransferRow>]) -> BTreeMap<String, usize> {
         let mut tally = BTreeMap::<&str, usize>::new();
         for row in rows {
             let key = match self {
@@ -161,7 +161,7 @@ impl Group {
 
     fn section(
         self,
-        transfers: RwSignal<Vec<TransferRow>>,
+        transfers: RwSignal<Vec<Arc<TransferRow>>>,
         selected: RwSignal<String>,
         scroll_top: RwSignal<f64>,
     ) -> AnyView {
@@ -259,14 +259,16 @@ mod tests {
     #[test]
     fn counts_and_combined_filters_match_the_rows_even_for_reserved_names() {
         let rows = [
-            TransferRow::from_value(&json!({
+            Arc::new(TransferRow::from_value(&json!({
                 "state": "downloading", "client_state": "stalledDL",
                 "tags": ["all", "all"], "category": "tv", "tracker_domain": "example.org"
-            })),
-            TransferRow::from_value(&json!({
+            }))),
+            Arc::new(TransferRow::from_value(&json!({
                 "state": "seeding", "client_state": "stalledUP", "upload_rate_bps": 1, "tags": ["✓ Monarr Verified"]
-            })),
-            TransferRow::from_value(&json!({"state":"error", "tags":["tv"]})),
+            }))),
+            Arc::new(TransferRow::from_value(
+                &json!({"state":"error", "tags":["tv"]}),
+            )),
         ];
         let status = Group::Status.counts(&rows);
         assert_eq!(status["attention"], 2);

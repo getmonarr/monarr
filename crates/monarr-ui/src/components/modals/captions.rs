@@ -123,13 +123,23 @@ fn language_field(
     }))
 }
 
-fn model_name(key: &str) -> &'static str {
-    match key {
-        "base" => "Base · fastest",
+fn model_name(key: &str) -> String {
+    let (family, quant) = key.split_once("-q").unwrap_or((key, ""));
+    let name = match family {
+        "tiny" => "Tiny",
+        "base" => "Base",
         "small" => "Small",
-        "large-v3-turbo-q5_0" => "Large v3 Turbo · compressed",
-        "large-v3-q5_0" => "Large v3 · compressed",
-        _ => "Large v3",
+        "medium" => "Medium",
+        "large-v1" => "Large v1",
+        "large-v2" => "Large v2",
+        "large-v3" => "Large v3",
+        "large-v3-turbo" => "Large v3 Turbo",
+        _ => return key.to_owned(),
+    };
+    if quant.is_empty() {
+        name.into()
+    } else {
+        format!("{name} · Q{quant}")
     }
 }
 
@@ -204,7 +214,8 @@ pub(super) fn actions(
     if !ready_yt {
         youtube.push(k::div_text(
             "field-hint",
-            "Install yt-dlp on the server to fetch captions without downloading the video.".into(),
+            "Public YouTube captions are unavailable for this video. Try another caption source."
+                .into(),
         ));
     } else if links.len() > 1 {
         youtube.push(k::div_text(
@@ -294,7 +305,10 @@ pub(super) fn actions(
     }
     let mut local = vec![k::div_text("card-title", "Generate from audio".into())];
     if !ready_local {
-        local.push(k::div_text("field-hint","Local transcription requires FFmpeg, whisper-cli and a model in MONARR_WHISPER_MODELS on the server.".into()));
+        let issue = tools["whisper_issue"].as_str().unwrap_or(
+            "Set MONARR_WHISPER_MODELS to a server folder containing multilingual APR v2 or GGML weights.",
+        );
+        local.push(k::div_text("field-hint", issue.to_owned()));
     } else {
         local.push(k::div_text("field-hint","Choose the spoken language above. Whisper transcribes one audio track locally. Larger models take more memory and time.".into()));
         local.push(k::div_text("field-hint", "Whisper model".into()));
@@ -304,7 +318,7 @@ pub(super) fn actions(
                 .into_iter()
                 .map(|key| {
                     let name = model_name(&key);
-                    (key, name.to_owned())
+                    (key, name)
                 })
                 .collect(),
             model,

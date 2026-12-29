@@ -43,12 +43,21 @@ pub(super) fn summary(
         "/api/v1/swarm/bounties/fill" => ("Submit release",format!("Submit {hash} for request {}. Payment depends on acceptance.",get_str(preview,"request_id"))),
         "/api/v1/swarm/retract" => ("Withdraw release",format!("Withdraw your release {hash} from the shared catalog.")),
         "/api/v1/swarm/flags" => ("Report release",format!("Report {hash} for “{}”. Reporting requires a bond of {}.", super::requests::report_reason(&get_str(payload,"reason_code")),points(preview,"bond_mbp"))),
+        "/api/v1/swarm/ingest/backfill" if get_bool(payload,"stop") => ("Stop backfill","Finish the current file and keep existing seeds.".into()),
+        "/api/v1/swarm/ingest/backfill" => {
+            let n=|key|metric(preview,key,|n|n.to_string());
+            let mode=if get_val(preview,"publish").as_bool()?{
+                format!("Matching files will join existing releases. Unmatched files can become new releases, up to {} per hour.",n("limit"))
+            }else{"Only matching files will join existing releases.".to_string()};
+            ("Start backfill",format!("Reviewed {} qBittorrent imports. {} already staged. Check {} candidates against saved rules. {mode} Original video bytes, including embedded details, will be shared.",n("scanned"),n("existing"),n("total")))
+        }
         "/api/v1/swarm/ingest/policy" => {
             let policy=get_val(preview,"policy");
             let toggle=|key| match get_val(&policy,key).as_bool(){Some(true)=>"on",Some(false)=>"off",None=>"unavailable"};
             let min=get_val(&policy,"min_height_px").as_f64().filter(|v|*v>0.0).map(|n|format!("{n} px")).unwrap_or_else(||"none".into());
-            ("Save sharing rules",format!("Automatic publishing {} · automatic cross-seeding {}. Up to {} new releases per hour. Minimum video height {min}.",
-              toggle("auto_publish_enabled"),toggle("auto_cross_seed_enabled"),metric(&policy,"max_auto_publishes_per_hour",|n|n.to_string())))
+            let qb=if super::get_arr(&policy,"allowed_source_backends").iter().any(|v|v.as_string().as_deref()==Some("qbittorrent")){"included"}else{"excluded"};
+            ("Save sharing rules",format!("Private qBittorrent imports {qb}. Automatic library backfill {}. Automatic publishing {} · automatic cross-seeding {}. Up to {} new releases per hour. Minimum video height {min}.",
+              toggle("auto_backfill_enabled"),toggle("auto_publish_enabled"),toggle("auto_cross_seed_enabled"),metric(&policy,"max_auto_publishes_per_hour",|n|n.to_string())))
         }
         _ => return None,
     };

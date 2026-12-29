@@ -133,6 +133,7 @@ fn page_guide(app: AppState, page: &Route) -> (&'static str, &'static str) {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Services {
+    builtin: bool,
     local: bool,
     assistant: bool,
     tv: bool,
@@ -146,9 +147,13 @@ impl Services {
             .or_else(|| helper.get("ready"))
             .and_then(Value::as_bool)
             == Some(true);
+        let builtin = b_field(status, &["builtin_diagnosis"]);
         Self {
-            local: b_field(status, &["native_diagnosis_configured"]),
-            assistant: ready && status.get("assistant_ok").and_then(Value::as_bool) != Some(false),
+            builtin,
+            local: builtin || b_field(status, &["native_diagnosis_configured"]),
+            assistant: !builtin
+                && ready
+                && status.get("assistant_ok").and_then(Value::as_bool) != Some(false),
             tv: b_field(status, &["tv_alerts_ok"]),
         }
     }
@@ -256,7 +261,9 @@ fn connected(app: AppState, route: Route, services: Services) -> AnyView {
         let mut form = vec![
             sk::div_s(
                 "field-hint",
-                if services.local {
+                if services.builtin {
+                    "Monarr checks your question against built-in troubleshooting rules on this server. It cannot change settings or repair files. Leave passwords and keys out."
+                } else if services.local {
                     "Local diagnosis receives this page, your question and up to 15 recent events. Leave passwords and keys out."
                 } else {
                     "Your assistant receives this page, your question and up to 15 recent events. Leave passwords and keys out."
@@ -270,7 +277,9 @@ fn connected(app: AppState, route: Route, services: Services) -> AnyView {
                 "flex",
                 sk::btn_dis_fn(
                     "btn primary",
-                    if services.local {
+                    if services.builtin {
+                        "Check symptoms"
+                    } else if services.local {
                         "Ask locally"
                     } else {
                         "Ask assistant"
@@ -362,7 +371,7 @@ fn connected(app: AppState, route: Route, services: Services) -> AnyView {
                 ),
             ],
         ));
-    } else {
+    } else if !services.builtin {
         sections.push(sk::div_s(
             "field-hint",
             "TV alerts need a connected TV gateway.",
@@ -503,11 +512,15 @@ mod tests {
     }
     #[test]
     fn assistant_readiness_and_tv_connectivity_are_independent() {
+        let local =
+            Services::read(&json!({"builtin_diagnosis":true, "assistant":{"active_ready":true}}));
+        assert!(local.builtin && local.local && !local.assistant);
         let state =
             json!({"assistant_ok":true,"assistant":{"active_ready":true},"tv_alerts_ok":false});
         assert_eq!(
             Services::read(&state),
             Services {
+                builtin: false,
                 assistant: true,
                 local: false,
                 tv: false
@@ -517,6 +530,7 @@ mod tests {
         assert_eq!(
             Services::read(&state),
             Services {
+                builtin: false,
                 assistant: false,
                 local: true,
                 tv: true

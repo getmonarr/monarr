@@ -215,6 +215,37 @@ fn render(st: &Rc<RefCell<SwarmState>>, data: &JsValue) -> Result<(), JsValue> {
     add(&form, &hw)?;
     add(&form, &apw)?;
     add(&form, &acw)?;
+    let qb_label = el(&doc, "label", "swarm-check")?;
+    let qb: web_sys::HtmlInputElement = doc.create_element("input")?.unchecked_into();
+    qb.set_type("checkbox");
+    let allowed = get_arr(data, "allowed_source_backends")
+        .iter()
+        .any(|v| v.as_string().as_deref() == Some("qbittorrent"));
+    qb.set_checked(allowed);
+    add(&qb_label, &qb)?;
+    add(
+        &qb_label,
+        &el_text(
+            &doc,
+            "span",
+            "",
+            "Include eligible private qBittorrent imports",
+        )?,
+    )?;
+    add(&form, &qb_label)?;
+    let automatic = get_bool(data, "auto_backfill_enabled");
+    let label = el(&doc, "label", "swarm-check")?;
+    let history_toggle: web_sys::HtmlInputElement = doc.create_element("input")?.unchecked_into();
+    history_toggle.set_type("checkbox");
+    history_toggle.set_checked(automatic);
+    add(&label, &history_toggle)?;
+    add(
+        &label,
+        &el_text(&doc, "span", "", "Automatically backfill my library")?,
+    )?;
+    add(&form, &label)?;
+    add(&form,&el_text(&doc,"p","field-hint","Requires matching files and private qBittorrent imports. Checks existing imports on startup and every five minutes. Turn off automatic publishing for matches only.")?)?;
+    add(&form,&el_text(&doc,"p","field-hint","qBittorrent keeps seeding to the tracker. Mycelium shares the original video using separate torrent metadata. Embedded details stay in the video. Only share files you have permission to redistribute.")?)?;
     let st_save = Rc::clone(st);
     add(
         &form,
@@ -261,11 +292,82 @@ fn render(st: &Rc<RefCell<SwarmState>>, data: &JsValue) -> Result<(), JsValue> {
                 "auto_cross_seed_enabled",
                 JsValue::from_bool(aci.checked()),
             );
+            if history_toggle.checked() && !(aci.checked() && qb.checked()) {
+                set_status(&st_save, "Enable matching files and private qBittorrent imports, or turn off automatic backfill.");
+                return;
+            }
+            obj_set(
+                &p,
+                "auto_backfill_enabled",
+                JsValue::from_bool(history_toggle.checked()),
+            );
+            obj_set(&p, "allow_qbittorrent", JsValue::from_bool(qb.checked()));
             request_two_phase(Rc::clone(&st_save), "/api/v1/swarm/ingest/policy", p);
         })?,
     )?;
     add(&p_card, &form)?;
     add(&body, &p_card)?;
+
+    let history = el(&doc, "div", "card stack")?;
+    add(
+        &history,
+        &el_text(&doc, "h3", "card-title", "Existing qBittorrent downloads")?,
+    )?;
+    let job = get_val(data, "backfill");
+    let phase = get_str(&job, "state");
+    let running =
+        phase == "running" || (phase == "waiting for hourly limit" && !get_bool(&job, "automatic"));
+    if !phase.is_empty() {
+        let n = |key| get_num(&job, key) as u64;
+        let progress = format!(
+            "Backfill {phase} · {} candidates · {} matched · {} published · {} deferred · {} skipped · {} failed",
+            n("total"), n("matched"), n("published"), n("deferred"), n("skipped"), n("failed")
+        );
+        add(&history, &el_text(&doc, "p", "", &progress)?)?;
+    }
+    let hint = if automatic {
+        "Automatic backfill is on. Turn it off in sharing rules to stop future scans. Existing seeds stay in place."
+    } else if running {
+        "Stopping finishes the current file. Existing seeds stay in place."
+    } else if !auto_cs || !allowed {
+        "Save both sharing rules for matching files and eligible qBittorrent imports before scanning."
+    } else if auto_pub {
+        "Review all imported movies and TV episodes. Saved rules allow publishing new releases when no match exists."
+    } else {
+        "Review all imported movies and TV episodes for exact matches in Mycelium. New releases are off."
+    };
+    add(&history, &el_text(&doc, "p", "field-hint", hint)?)?;
+    let owner = Rc::clone(st);
+    if !automatic && (running || (auto_cs && allowed)) {
+        add(
+            &history,
+            &btn_click(
+                &doc,
+                "btn sm",
+                if running {
+                    "Stop backfill"
+                } else {
+                    "Review library backfill"
+                },
+                move || {
+                    let request = js_sys::Object::new();
+                    obj_set(&request, "stop", JsValue::from_bool(running));
+                    request_two_phase(owner.clone(), "/api/v1/swarm/ingest/backfill", request);
+                },
+            )?,
+        )?;
+    }
+    if running || automatic {
+        let owner = Rc::clone(st);
+        add(
+            &history,
+            &btn_click(&doc, "btn sm", "Refresh progress", move || {
+                let epoch = owner.borrow().epoch;
+                load(owner.clone(), epoch);
+            })?,
+        )?;
+    }
+    add(&body, &history)?;
 
     // Dry-run batch preview
     let prev_card = el(&doc, "div", "card stack")?;

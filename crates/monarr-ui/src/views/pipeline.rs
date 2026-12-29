@@ -25,6 +25,7 @@ use crate::views::settings_setup::set_kit as hk;
 use leptos::prelude::*;
 use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
+use std::sync::Arc;
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::{spawn_local, JsFuture};
@@ -661,7 +662,7 @@ struct BadgeRequests {
 
 #[derive(Clone, Copy)]
 struct TransferFeed {
-    rows: RwSignal<Vec<TransferRow>>,
+    rows: RwSignal<Vec<Arc<TransferRow>>>,
     read: RwSignal<QueueRead>,
     request: RwSignal<(u32, bool)>,
     badges: RwSignal<BadgeRequests>,
@@ -709,9 +710,9 @@ fn fetch_transfers(app: AppState, feed: TransferFeed, force: bool) {
                     return;
                 }
             };
-            let mut items: Vec<TransferRow> = arr_field(&v, &["transfers", "items"])
+            let mut items: Vec<Arc<TransferRow>> = arr_field(&v, &["transfers", "items"])
                 .iter()
-                .map(TransferRow::from_value)
+                .map(|row| Arc::new(TransferRow::from_value(row)))
                 .collect();
             let mut dl = 0u64;
             let mut ul = 0u64;
@@ -731,7 +732,9 @@ fn fetch_transfers(app: AppState, feed: TransferFeed, force: bool) {
                     .collect();
                 for row in &mut items {
                     if let Some(mark) = proofs.get(row.badge_key.as_str()) {
-                        row.verification = *mark;
+                        if row.verification != *mark {
+                            Arc::make_mut(row).verification = *mark;
+                        }
                     }
                 }
             });
@@ -813,7 +816,9 @@ fn fetch_badges(feed: TransferFeed, scope: BadgeScope, force: bool) {
             feed.rows.update(|rows| {
                 for row in rows {
                     if let Some(mark) = marks.get(row.badge_key.as_str()) {
-                        row.verification = *mark;
+                        if row.verification != *mark {
+                            Arc::make_mut(row).verification = *mark;
+                        }
                     }
                 }
             });
@@ -2579,12 +2584,12 @@ fn render_add_transfer_modal(
     )
 }
 
-fn focused_position(rows: &[TransferRow], key: &str) -> Option<usize> {
+fn focused_position(rows: &[Arc<TransferRow>], key: &str) -> Option<usize> {
     rows.iter().position(|row| row.key == key)
 }
 
 // A filtered-out transfer must never be silently included in a batch.
-fn visible_targets(rows: &[TransferRow], selection: &BTreeSet<String>) -> Vec<String> {
+fn visible_targets(rows: &[Arc<TransferRow>], selection: &BTreeSet<String>) -> Vec<String> {
     rows.iter()
         .filter(|row| selection.contains(&row.key))
         .map(|row| row.hash.clone())
@@ -2592,7 +2597,7 @@ fn visible_targets(rows: &[TransferRow], selection: &BTreeSet<String>) -> Vec<St
 }
 
 fn transfers_workspace(app: AppState) -> AnyView {
-    let transfers = RwSignal::new(Vec::<TransferRow>::new());
+    let transfers = RwSignal::new(Vec::<Arc<TransferRow>>::new());
     let active = Memo::new(move |_| {
         (
             app.module_active("bt-external"),
@@ -2801,7 +2806,7 @@ fn transfers_workspace(app: AppState) -> AnyView {
             .iter()
             .map(TransferRow::from_value)
             .filter(|r| !r.hash.is_empty())
-            .map(|r| (r.key.clone(), r))
+            .map(|r| (r.key.clone(), Arc::new(r)))
             .collect();
         let removed: BTreeSet<String> = arr_field(&ev, &["removed"])
             .iter()
@@ -2822,7 +2827,7 @@ fn transfers_workspace(app: AppState) -> AnyView {
                 }
                 if let Some(mut u) = updated.remove(&slot.key) {
                     if !u.badge_key.is_empty() && u.badge_key == slot.badge_key {
-                        u.verification = slot.verification;
+                        Arc::make_mut(&mut u).verification = slot.verification;
                     }
                     *slot = u;
                 }
@@ -2841,29 +2846,64 @@ fn transfers_workspace(app: AppState) -> AnyView {
         }
     }));
 
-    // 150ms debounced search
-    k::effect(Box::new(move || {
-        let val = search_raw.get();
-        let seq = search_seq.get_untracked().wrapping_add(1);
-        search_seq.set(seq);
-        // Clear filters already applied the empty search synchronously. Cancel
-        // any older timer without clearing a newly focused transfer 150 ms later.
-        if search_debounced.with_untracked(|current| current == &val) {
-            return;
+    // 150ms debounced search (replaces prior timer/closure without cb.forget())
+    {
+        struct SearchDebounce {
+            timer: Option<i32>,
+            cb: Option<Closure<dyn FnMut()>>,
         }
-        let cb = Closure::once(move || {
-            if search_seq.try_get_untracked() == Some(seq) {
-                let _ = search_debounced.try_set(val);
-                let _ = scroll_top.try_set(0.0);
-                let _ = focused_key.try_set(None);
+        impl SearchDebounce {
+            fn cancel(&mut self) {
+                if let Some(id) = self.timer.take() {
+                    window().clear_timeout_with_handle(id);
+                }
+                // Safe to drop here because this runs outside the closure itself.
+                self.cb = None;
             }
+        }
+        let debounce_slot = StoredValue::new_local(SearchDebounce {
+            timer: None,
+            cb: None,
         });
-        let _ = window().set_timeout_with_callback_and_timeout_and_arguments_0(
-            cb.as_ref().unchecked_ref(),
-            150,
-        );
-        cb.forget();
-    }));
+        on_cleanup(move || {
+            let _ = debounce_slot.try_update_value(SearchDebounce::cancel);
+            debounce_slot.dispose();
+        });
+        k::effect(Box::new(move || {
+            let val = search_raw.get();
+            let seq = search_seq.get_untracked().wrapping_add(1);
+            search_seq.set(seq);
+            let _ = debounce_slot.try_update_value(SearchDebounce::cancel);
+            // Clear filters already applied the empty search synchronously. Cancel
+            // any older timer without clearing a newly focused transfer 150 ms later.
+            if search_debounced.with_untracked(|current| current == &val) {
+                return;
+            }
+            let cb = Closure::<dyn FnMut()>::new(move || {
+                // Only clear timer id here; never drop the active Closure mid-call.
+                let _ = debounce_slot.try_update_value(|d| {
+                    d.timer = None;
+                });
+                if search_seq.try_get_untracked() == Some(seq) {
+                    let _ = search_debounced.try_set(val.clone());
+                    let _ = scroll_top.try_set(0.0);
+                    let _ = focused_key.try_set(None);
+                }
+            });
+            if let Ok(id) = window().set_timeout_with_callback_and_timeout_and_arguments_0(
+                cb.as_ref().unchecked_ref(),
+                150,
+            ) {
+                let stored = debounce_slot.try_update_value(|d| {
+                    d.timer = Some(id);
+                    d.cb = Some(cb);
+                });
+                if stored.is_none() {
+                    window().clear_timeout_with_handle(id);
+                }
+            }
+        }));
+    }
 
     // Visibility-gated polling: 2s fallback when WS disconnected, gentle 12s reconcile when WS live
     {
@@ -2922,15 +2962,15 @@ fn transfers_workspace(app: AppState) -> AnyView {
         });
     }
 
-    // Filtered & sorted list memo
-    let filtered_rows = Memo::new(move |_| -> Vec<TransferRow> {
+    // Filtered & sorted list memo (shares Arc<TransferRow> without deep-cloning rows)
+    let filtered_rows = Memo::new(move |_| -> Vec<Arc<TransferRow>> {
         let q = search_debounced.get().trim().to_ascii_lowercase();
         let chosen = filters.selected();
         let inf = instance_filter.get();
         let bf = backend_filter.get();
         let col = layout.sort.get();
         let asc = layout.asc.get();
-        let mut out: Vec<TransferRow> = transfers.with(|list| {
+        let mut out: Vec<Arc<TransferRow>> = transfers.with(|list| {
             list.iter()
                 .filter(|t| {
                     if !chosen.matches(t) {
@@ -2939,23 +2979,15 @@ fn transfers_workspace(app: AppState) -> AnyView {
                     if inf != "all" && !t.instance_id.eq_ignore_ascii_case(&inf) {
                         return false;
                     }
-                    if bf != "all" && !t.backend.to_ascii_lowercase().contains(&bf) {
+                    if bf != "all" && !t.backend_lower.contains(&bf) {
                         return false;
                     }
-                    if !q.is_empty() {
-                        let hit = t.name.to_ascii_lowercase().contains(&q)
-                            || t.hash.to_ascii_lowercase().contains(&q)
-                            || t.tracker.to_ascii_lowercase().contains(&q)
-                            || t.category.to_ascii_lowercase().contains(&q)
-                            || t.client_state.to_ascii_lowercase().contains(&q)
-                            || t.tags.iter().any(|tg| tg.to_ascii_lowercase().contains(&q));
-                        if !hit {
-                            return false;
-                        }
+                    if !t.matches_search(&q) {
+                        return false;
                     }
                     true
                 })
-                .cloned()
+                .map(Arc::clone)
                 .collect()
         });
 
@@ -2970,8 +3002,12 @@ fn transfers_workspace(app: AppState) -> AnyView {
         out
     });
 
-    let row_by_key = Memo::new(move |_| -> HashMap<String, TransferRow> {
-        transfers.with(|list| list.iter().map(|r| (r.key.clone(), r.clone())).collect())
+    let row_by_key = Memo::new(move |_| -> HashMap<String, Arc<TransferRow>> {
+        transfers.with(|list| {
+            list.iter()
+                .map(|r| (r.key.clone(), Arc::clone(r)))
+                .collect()
+        })
     });
 
     let queue = grid::Queue {
@@ -4069,7 +4105,7 @@ fn transfers_workspace(app: AppState) -> AnyView {
 fn transfer_inspector_drawer(
     app: AppState,
     hash: String,
-    transfers: Option<RwSignal<Vec<TransferRow>>>,
+    transfers: Option<RwSignal<Vec<Arc<TransferRow>>>>,
     inspector: inspection::Inspector,
 ) -> AnyView {
     let inspection::Inspector {

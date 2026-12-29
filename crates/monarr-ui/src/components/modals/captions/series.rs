@@ -154,10 +154,7 @@ impl Form {
     }
 
     fn options(self, languages: RwSignal<Vec<Value>>, models: &[String]) -> AnyView {
-        let choices: Vec<_> = models
-            .iter()
-            .map(|m| (m.clone(), model_name(m).to_owned()))
-            .collect();
+        let choices: Vec<_> = models.iter().map(|m| (m.clone(), model_name(m))).collect();
         k::div("stack", vec![
             k::div_text("field-hint", "Choose the spoken language and audio track for all videos. Whisper creates one SRT at a time on this server.".into()),
             k::div("series-caption-fields", vec![
@@ -223,8 +220,10 @@ pub fn whole_show(
             if !b_field(&tools, &["whisper"]) || models.is_empty() {
                 return k::div_text(
                     "banner info",
-                    "Show-wide subtitles require Whisper, a model and FFmpeg on this server."
-                        .into(),
+                    tools["whisper_issue"]
+                        .as_str()
+                        .unwrap_or("Install a supported speech model on the server to generate subtitles for a whole show.")
+                        .to_owned(),
                 );
             }
             let step = RwSignal::new(Step::Closed);

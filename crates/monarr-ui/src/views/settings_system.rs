@@ -926,6 +926,10 @@ fn render_config_editor_card(
                 // The running daemon refuses a new assistant address, and one
                 // refused key rejects the whole save.
                 let current = cfg.get();
+                let builtin = current
+                    .pointer("/web/assistant_builtin_diagnosis")
+                    .and_then(Value::as_bool)
+                    == Some(true);
                 let native = current
                     .pointer("/web/assistant_native_incidents")
                     .and_then(Value::as_bool)
@@ -938,7 +942,9 @@ fn render_config_editor_card(
                     .pointer("/web/assistant_auto_repair")
                     .and_then(Value::as_bool)
                     == Some(true);
-                let destination = if native {
+                let destination = if builtin {
+                    "Built-in rules on this server"
+                } else if native {
                     "Local diagnosis"
                 } else {
                     current
@@ -966,7 +972,9 @@ fn render_config_editor_card(
                         ),
                         d::div_s(
                             if repair { "banner warn" } else { "field-hint" },
-                            if repair {
+                            if builtin {
+                                "Troubleshooting stays on this server. Built-in rules can suggest checks and cannot make repairs."
+                            } else if repair {
                                 "The bundled assistant can save a proposed fix on a local branch for review. Deployment is separate."
                             } else {
                                 "The assistant can investigate reports. Automatic repairs are off."
@@ -1251,8 +1259,15 @@ fn render_errors_panel(
                     .and_then(Value::as_bool)
                     == Some(true)
             });
+            let builtin = cfg.with(|c| {
+                c.pointer("/web/assistant_builtin_diagnosis")
+                    .and_then(Value::as_bool)
+                    == Some(true)
+            });
             d::check_ex(
-                if allow_fixes {
+                if builtin {
+                    "Automatically check issues with built-in rules"
+                } else if allow_fixes {
                     "Automatically send issues to the assistant for repair"
                 } else {
                     "Automatically send issues to the assistant for diagnosis"
@@ -1386,11 +1401,18 @@ fn render_errors_panel(
                         if !summary.is_empty() {
                             card_kids.push(d::div_t("field-hint sensitive-text", summary));
                         }
+                        let builtin = cfg.with(|c| {
+                            c.pointer("/web/assistant_builtin_diagnosis")
+                                .and_then(Value::as_bool)
+                                == Some(true)
+                        });
                         card_kids.push(crate::components::dom::el2(
                             "flex wrap",
                             d::btn_dis_fn(
                                 "btn xs primary",
-                                if cfg.with(|c| {
+                                if builtin {
+                                    "Check with built-in rules"
+                                } else if cfg.with(|c| {
                                     c.pointer("/web/assistant_auto_repair")
                                         .and_then(Value::as_bool)
                                         == Some(true)
@@ -1422,7 +1444,14 @@ fn render_errors_panel(
                                         .await
                                         {
                                             Ok(_) => {
-                                                app.toast("ok", "Issue sent to assistant");
+                                                app.toast(
+                                                    "ok",
+                                                    if builtin {
+                                                        "Local diagnosis requested"
+                                                    } else {
+                                                        "Issue sent to assistant"
+                                                    },
+                                                );
                                                 app.trigger_refresh();
                                             }
                                             Err(e) => app.toast("danger", e.to_string()),

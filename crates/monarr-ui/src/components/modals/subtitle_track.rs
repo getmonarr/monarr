@@ -41,7 +41,7 @@ fn timing_receipt(reply: &Value) -> (&'static str, String) {
             if offset == 0 {
                 "Subtitle timing checked".into()
             } else {
-                format!("Subtitle timing adjusted by {offset} ms")
+                format!("Subtitle timing adjusted. Initial offset {offset} ms")
             },
         );
     }
@@ -109,9 +109,13 @@ pub(super) fn row(
     }
     if b_field(track, &["synced"]) {
         let offset = i_field(track, &["sync_offset_ms"]);
-        detail.push_str(" · Timing adjusted");
+        detail.push_str(match s_field(track, &["sync_engine"]) {
+            "rust_ref" => " · Matched to subtitles",
+            "rust_audio" => " · Matched to audio",
+            _ => " · Timing adjusted",
+        });
         if offset != 0 {
-            detail.push_str(&format!(" ({offset} ms)"));
+            detail.push_str(&format!(" (initial offset {offset} ms)"));
         }
     } else {
         detail.push_str(" · Original timing");

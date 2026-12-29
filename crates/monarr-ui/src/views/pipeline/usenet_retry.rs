@@ -39,7 +39,7 @@ fn opt_ts(v: Option<&Value>) -> Option<Option<String>> {
 }
 
 impl Job {
-    fn selected(hash: &str, detail: &Value, rows: &[TransferRow]) -> Option<Self> {
+    fn selected(hash: &str, detail: &Value, rows: &[Arc<TransferRow>]) -> Option<Self> {
         let info = detail.get("info")?;
         let mut matching = rows.iter().filter(|row| row.hash == hash);
         let row = matching.next()?;
@@ -230,7 +230,7 @@ pub(super) fn panel(
     inspected_hash: RwSignal<Option<String>>,
     inspect_data: RwSignal<Value>,
     inspect_tab: RwSignal<String>,
-    transfers: RwSignal<Vec<TransferRow>>,
+    transfers: RwSignal<Vec<Arc<TransferRow>>>,
 ) -> AnyView {
     // Inspector refreshes must neither poll controls nor reset an in-flight request.
     let current = Memo::new(move |_| {

@@ -47,7 +47,7 @@ pub(super) fn picker(arrange: RwSignal<String>) -> AnyView {
 pub(super) struct Boards {
     pub app: AppState,
     pub arrange: RwSignal<String>,
-    pub rows: RwSignal<Vec<TransferRow>>,
+    pub rows: RwSignal<Vec<Arc<TransferRow>>>,
     pub inspector: Inspector,
 }
 
@@ -1097,8 +1097,12 @@ fn weight_line(sum: Weight) -> String {
 }
 
 /// The same request the list makes, so both go through one preview.
-fn target(rows: &[TransferRow], hashes: Vec<String>) -> Option<TransferRemoveTarget> {
-    let picked: Vec<&TransferRow> = rows.iter().filter(|r| hashes.contains(&r.hash)).collect();
+fn target(rows: &[Arc<TransferRow>], hashes: Vec<String>) -> Option<TransferRemoveTarget> {
+    let picked: Vec<&TransferRow> = rows
+        .iter()
+        .map(std::ops::Deref::deref)
+        .filter(|r| hashes.contains(&r.hash))
+        .collect();
     let first = picked.first()?;
     let one = hashes.len() == 1;
     Some(TransferRemoveTarget {
@@ -1117,7 +1121,7 @@ fn target(rows: &[TransferRow], hashes: Vec<String>) -> Option<TransferRemoveTar
     })
 }
 
-fn arrival_line(rows: &[TransferRow]) -> String {
+fn arrival_line(rows: &[Arc<TransferRow>]) -> String {
     let coming: Vec<i64> = rows
         .iter()
         .filter(|r| stage(r) == Stage::Coming)
@@ -1143,12 +1147,12 @@ fn arrival_line(rows: &[TransferRow]) -> String {
 mod tests {
     use super::*;
 
-    fn row(state: &str, client: &str, progress: f64, eta: i64) -> TransferRow {
-        TransferRow::from_value(&json!({
+    fn row(state: &str, client: &str, progress: f64, eta: i64) -> Arc<TransferRow> {
+        Arc::new(TransferRow::from_value(&json!({
             "info_hash": format!("{state}{client}{eta}"), "name": "Glass.Harbor.S01E04.720p.WEB",
             "state": state, "client_state": client, "progress": progress, "eta_secs": eta,
             "total_bytes": 5 * GIB, "backend": "qbittorrent",
-        }))
+        })))
     }
 
     #[test]
@@ -1340,7 +1344,7 @@ mod tests {
     #[test]
     fn removal_goes_through_the_same_preview_as_the_list() {
         let mut a = row("seeding", "uploading", 1.0, 0);
-        a.is_private = true;
+        Arc::make_mut(&mut a).is_private = true;
         let b = row("seeding", "stalledUP", 1.0, 0);
         let one = target(&[a.clone(), b.clone()], vec![b.hash.clone()]).unwrap();
         assert_eq!(one.label, b.name);

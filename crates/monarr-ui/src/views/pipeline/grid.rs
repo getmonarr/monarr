@@ -45,8 +45,8 @@ fn open_after_release(button: web_sys::HtmlElement, held: bool) {
 pub(super) struct Queue {
     pub(super) app: AppState,
     pub(super) feed: TransferFeed,
-    pub(super) rows: Memo<Vec<TransferRow>>,
-    pub(super) by_key: Memo<HashMap<String, TransferRow>>,
+    pub(super) rows: Memo<Vec<Arc<TransferRow>>>,
+    pub(super) by_key: Memo<HashMap<String, Arc<TransferRow>>>,
     pub(super) layout: Layout,
     pub(super) scroll: RwSignal<f64>,
     pub(super) selection: RwSignal<BTreeSet<String>>,

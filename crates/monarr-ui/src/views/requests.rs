@@ -788,7 +788,11 @@ fn private_overview(tab: RequestsTab, st: ReqState) -> AnyView {
         ),
         RequestsTab::Requests => (
             "Media Requests",
-            count(st.req_items, &["requests", "results", "items"], "Requests loaded · "),
+            count(
+                st.req_items,
+                &["requests", "results", "items"],
+                "Requests loaded · ",
+            ),
         ),
         RequestsTab::Issues => (
             "Reported issues",

@@ -719,6 +719,21 @@ pub(crate) fn request_two_phase(
                     return;
                 }
                 let preview = get_val(&v, "preview");
+                if endpoint == "/api/v1/swarm/ingest/backfill" {
+                    let plan = get_str(&preview, "plan_id");
+                    if plan.is_empty() {
+                        set_status(&st, "Review expired. Try again.");
+                        return;
+                    }
+                    if !get_bool(&payload, "stop") && get_num(&preview, "total") == 0.0 {
+                        set_status(
+                            &st,
+                            "No new candidates. Existing Mycelium transfers were skipped.",
+                        );
+                        return;
+                    }
+                    obj_set(&payload, "plan_id", JsValue::from_str(&plan));
+                }
                 let repair = endpoint == repairs::ENDPOINT;
                 if repair && get_bool(&preview, "existing") {
                     switch_panel(&st, Panel::Standing);

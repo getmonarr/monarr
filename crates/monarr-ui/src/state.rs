@@ -1014,6 +1014,7 @@ impl AppState {
         self.module_change.set(None);
         self.module_feedback.set(None);
         self.toasts.set(Vec::new());
+        clear_all_toast_timers();
     }
 
     pub fn toast(&self, kind: &str, msg: impl Into<String>) {
@@ -1051,6 +1052,7 @@ impl AppState {
             kind: kind.to_string(),
             message,
         };
+        let mut kept_ids = Vec::with_capacity(5);
         self.toasts.update(|list| {
             list.retain(|old| {
                 old.topic != topic
@@ -1060,16 +1062,24 @@ impl AppState {
             if list.len() > 5 {
                 list.remove(0);
             }
+            kept_ids.extend(list.iter().map(|t| t.id));
         });
+        reap_toast_timers(&kept_ids);
         let toasts = self.toasts;
-        let cb = wasm_bindgen::closure::Closure::once(move || {
-            toasts.update(|list| list.retain(|t| t.id != id));
+        let cb = wasm_bindgen::closure::Closure::<dyn FnMut()>::new(move || {
+            let _ = toasts.try_update(|list| list.retain(|t| t.id != id));
+            // Defer dropping the Closure until the next toast/session-end call
+            // so we never free a Closure synchronously inside its own JS frame.
+            mark_toast_timer_expired(id);
         });
-        let _ = crate::api::window().set_timeout_with_callback_and_timeout_and_arguments_0(
-            wasm_bindgen::JsCast::unchecked_ref(cb.as_ref()),
-            4500,
-        );
-        cb.forget();
+        if let Ok(timer_id) = crate::api::window()
+            .set_timeout_with_callback_and_timeout_and_arguments_0(
+                wasm_bindgen::JsCast::unchecked_ref(cb.as_ref()),
+                4500,
+            )
+        {
+            store_toast_timer(id, timer_id, cb);
+        }
     }
 
     pub fn set_theme(&self, t: &str) {
@@ -1307,6 +1317,57 @@ pub fn sync_globe_privacy_mask(enabled: bool) {
             }
         }
     }
+}
+
+thread_local! {
+    static TOAST_TIMERS: std::cell::RefCell<
+        std::collections::HashMap<u64, (i32, wasm_bindgen::closure::Closure<dyn FnMut()>)>,
+    > = std::cell::RefCell::new(std::collections::HashMap::new());
+    static TOAST_EXPIRED: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn mark_toast_timer_expired(id: u64) {
+    TOAST_EXPIRED.with(|q| q.borrow_mut().push(id));
+}
+
+fn store_toast_timer(id: u64, timer_id: i32, cb: wasm_bindgen::closure::Closure<dyn FnMut()>) {
+    TOAST_TIMERS.with(|map| {
+        if let Some((old_timer, _)) = map.borrow_mut().insert(id, (timer_id, cb)) {
+            crate::api::window().clear_timeout_with_handle(old_timer);
+        }
+    });
+}
+
+fn reap_toast_timers(kept_ids: &[u64]) {
+    let expired: Vec<u64> = TOAST_EXPIRED.with(|q| std::mem::take(&mut *q.borrow_mut()));
+    TOAST_TIMERS.with(|map| {
+        let mut map = map.borrow_mut();
+        for id in expired {
+            map.remove(&id);
+        }
+        let stale: Vec<u64> = map
+            .keys()
+            .copied()
+            .filter(|id| !kept_ids.contains(id))
+            .collect();
+        for id in stale {
+            if let Some((timer_id, _)) = map.remove(&id) {
+                crate::api::window().clear_timeout_with_handle(timer_id);
+            }
+        }
+    });
+}
+
+fn clear_all_toast_timers() {
+    let expired: Vec<u64> = TOAST_EXPIRED.with(|q| std::mem::take(&mut *q.borrow_mut()));
+    let expired_set: std::collections::HashSet<u64> = expired.into_iter().collect();
+    TOAST_TIMERS.with(|map| {
+        for (id, (timer_id, _)) in map.borrow_mut().drain() {
+            if !expired_set.contains(&id) {
+                crate::api::window().clear_timeout_with_handle(timer_id);
+            }
+        }
+    });
 }
 
 #[cfg(test)]
