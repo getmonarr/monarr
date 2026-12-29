@@ -11,7 +11,6 @@ Usage:
 import hashlib
 import os
 import secrets
-import sqlite3
 import sys
 import tempfile
 import uuid
@@ -200,8 +199,7 @@ def seed_offline_catalog_and_horizon(
     alice_forged_hz_id = f"hz-alice-forged-{uuid.uuid4().hex[:12]}"
     bob_hz_id = f"hz-bob-{uuid.uuid4().hex[:12]}"
 
-    conn = sqlite3.connect(os.fspath(db_path))
-    try:
+    with vrs.edit_stopped_request_fixture(db_path) as conn:
         conn.execute("PRAGMA foreign_keys = ON")
 
         # 1. Private request titles are isolation sentinels. They must not also be
@@ -357,10 +355,6 @@ def seed_offline_catalog_and_horizon(
                       999, 999, ?, 'upcoming', 'active', NULL, ?)""",
             ("hz-unrelated-880099", "Unrelated Comedy", "unrelated comedy", now, now),
         )
-
-        conn.commit()
-    finally:
-        conn.close()
 
     assert vb.query_sqlite_ro(db_path, "PRAGMA quick_check") == [("ok",)]
 

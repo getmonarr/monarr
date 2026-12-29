@@ -16,6 +16,7 @@ import secrets
 import sqlite3
 import sys
 import tempfile
+from contextlib import closing, contextmanager
 from http.cookies import SimpleCookie
 from pathlib import Path
 
@@ -216,11 +217,20 @@ def login_user(port, username, password, secrets_and_paths):
     return session_token
 
 
+def session_write_headers(port, session_token):
+    # Match the browser on cookie writes so tests reach the actual permission
+    # check. Keep http_json neutral for explicit cross-origin and missing-origin cases.
+    return {
+        "Cookie": f"monarr_session={session_token}",
+        "Origin": f"http://{HOST}:{port}",
+    }
+
+
 def submit_session_request(
     port, session_token, payload, secrets_and_paths, *, extra_headers=None, expected=(201,)
 ):
     """Submit a media request as an authenticated session user."""
-    headers = {"Cookie": f"monarr_session={session_token}"}
+    headers = session_write_headers(port, session_token)
     if extra_headers:
         headers.update(extra_headers)
     _, created, _ = http_json(
@@ -693,7 +703,7 @@ def assert_separate_session_logout_revocation(
         "POST",
         "/api/v1/auth/logout",
         negative_secrets,
-        headers={"Cookie": f"monarr_session={logout_sess}"},
+        headers=session_write_headers(port, logout_sess),
         expected=(200,),
         route_template="/api/v1/auth/logout",
     )
@@ -724,31 +734,54 @@ def assert_separate_session_logout_revocation(
     print("PASS separate_session_logout_revocation", flush=True)
 
 
+@contextmanager
+def edit_stopped_request_fixture(db_path):
+    """Edit a disposable profile only after confirming the daemon closed its WAL."""
+    path = Path(db_path).absolute()
+    assert path.is_file() and not path.is_symlink()
+    vb.assert_no_sqlite_sidecars(path, context="stopped request fixture")
+    # Some system SQLite libraries persist even an empty WAL and SHM. Use
+    # SQLite's own journal transition while this fixture has one offline writer.
+    # Preserve the daemon's WAL mode and the strict sidecar check on both sides.
+    with closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True)) as conn:
+        lock = conn.execute("PRAGMA locking_mode=EXCLUSIVE").fetchone()
+        assert lock == ("exclusive",)
+        original = conn.execute("PRAGMA journal_mode").fetchone()
+        assert original in (("wal",), ("delete",))
+        if original == ("wal",):
+            mode = conn.execute("PRAGMA journal_mode=DELETE").fetchone()
+            assert mode == ("delete",)
+        try:
+            with conn:
+                yield conn
+        finally:
+            if original == ("wal",):
+                mode = conn.execute("PRAGMA journal_mode=WAL").fetchone()
+                assert mode == original
+    vb.assert_no_sqlite_sidecars(path, context="edited request fixture")
+
+
 def expire_sacrificial_session_in_db(db_path, user_id, session_token, session_id=None):
     """Set `expires_at` into the past for a single sacrificial `user_sessions` row while stopped."""
     past_rfc3339 = "2020-01-01T00:00:00+00:00"
     token_hash = hashlib.sha256(session_token.encode("utf-8")).hexdigest()
-    conn = sqlite3.connect(str(db_path))
-    try:
-        with conn:
-            if session_id:
-                cur = conn.execute(
-                    "UPDATE user_sessions SET expires_at = ? WHERE id = ? AND user_id = ?",
-                    (past_rfc3339, session_id, user_id),
-                )
-            else:
-                cur = conn.execute(
-                    "UPDATE user_sessions SET expires_at = ? WHERE token_hash = ? AND user_id = ?",
-                    (past_rfc3339, token_hash, user_id),
-                )
-            assert cur.rowcount == 1, f"expected 1 sacrificial session row, updated {cur.rowcount}"
-            active_remaining = conn.execute(
-                "SELECT COUNT(*) FROM user_sessions WHERE user_id = ? AND expires_at > ? AND revoked_at IS NULL",
-                (user_id, past_rfc3339),
-            ).fetchone()[0]
-            assert active_remaining >= 1
-    finally:
-        conn.close()
+    with edit_stopped_request_fixture(db_path) as conn:
+        if session_id:
+            cur = conn.execute(
+                "UPDATE user_sessions SET expires_at = ? WHERE id = ? AND user_id = ?",
+                (past_rfc3339, session_id, user_id),
+            )
+        else:
+            cur = conn.execute(
+                "UPDATE user_sessions SET expires_at = ? WHERE token_hash = ? AND user_id = ?",
+                (past_rfc3339, token_hash, user_id),
+            )
+        assert cur.rowcount == 1, f"expected 1 sacrificial session row, updated {cur.rowcount}"
+        active_remaining = conn.execute(
+            "SELECT COUNT(*) FROM user_sessions WHERE user_id = ? AND expires_at > ? AND revoked_at IS NULL",
+            (user_id, past_rfc3339),
+        ).fetchone()[0]
+        assert active_remaining >= 1
 
 
 def assert_bob_revoked_denial(port, fixture, negative_secrets, positive_secrets):
@@ -825,7 +858,7 @@ def assert_bob_revoked_denial(port, fixture, negative_secrets, positive_secrets)
         (
             "/api/v1/requests/mine",
             {"Authorization": f"Bearer {bob_sess}"},
-            (403,),
+            (401,),
             True,
             "/api/v1/requests/mine",
         ),
@@ -913,25 +946,27 @@ def assert_cross_access_and_mixed_credentials(port, fixture, negative_secrets, p
         )
         assert body == missing_body
 
-    # Forbidden writes: session POST on /seerr, non-request /seerr routes, cross-user moderation/DELETE, unknown IDs.
-    http_json(
-        port,
-        "POST",
-        "/seerr/api/v1/request",
-        negative_secrets,
-        headers={"Cookie": f"monarr_session={alice_sess}"},
-        payload={"mediaType": "movie", "mediaId": 550},
-        expected=(401, 403),
-        route_template="/seerr/api/v1/request",
-    )
-    http_json(
+    # Status is public. A requester must still be denied the administrative
+    # status route and all attempts to moderate someone else's requests.
+    _, status, _ = http_json(
         port,
         "GET",
         "/seerr/api/v1/status",
         negative_secrets,
         headers={"Cookie": f"monarr_session={alice_sess}"},
-        expected=(403,),
+        expected=(200,),
         route_template="/seerr/api/v1/status",
+    )
+    assert isinstance(status.get("version"), str) and status["version"]
+    assert "appDataPath" not in status and "totalRequests" not in status
+    http_json(
+        port,
+        "GET",
+        "/seerr/api/v1/status/appdata",
+        negative_secrets,
+        headers={"Cookie": f"monarr_session={alice_sess}"},
+        expected=(403,),
+        route_template="/seerr/api/v1/status/appdata",
     )
     for mod_action in ("approve", "decline"):
         http_json(
@@ -939,7 +974,7 @@ def assert_cross_access_and_mixed_credentials(port, fixture, negative_secrets, p
             "POST",
             f"/api/v1/request/{bob_id}/{mod_action}",
             negative_secrets,
-            headers={"Cookie": f"monarr_session={alice_sess}"},
+            headers=session_write_headers(port, alice_sess),
             expected=(403,),
             route_template=f"/api/v1/request/{{id}}/{mod_action}",
         )
@@ -948,7 +983,7 @@ def assert_cross_access_and_mixed_credentials(port, fixture, negative_secrets, p
         "DELETE",
         f"/api/v1/request/{bob_id}",
         negative_secrets,
-        headers={"Cookie": f"monarr_session={alice_sess}"},
+        headers=session_write_headers(port, alice_sess),
         expected=(403, 404),
         route_template="/api/v1/request/{id}",
     )
@@ -957,7 +992,7 @@ def assert_cross_access_and_mixed_credentials(port, fixture, negative_secrets, p
         "DELETE",
         "/api/v1/request/nonexistent-id-0",
         negative_secrets,
-        headers={"Cookie": f"monarr_session={alice_sess}"},
+        headers=session_write_headers(port, alice_sess),
         expected=(404,),
         route_template="/api/v1/request/{id}",
     )
@@ -1236,7 +1271,7 @@ def assert_lifecycle_and_replay_across_restart(
         "DELETE",
         f"/api/v1/request/{lifecycle_id}",
         negative_secrets,
-        headers={"Cookie": f"monarr_session={alice_sess}"},
+        headers=session_write_headers(port, alice_sess),
         expected=(403,),
         route_template="/api/v1/request/{id}",
     )
@@ -1283,7 +1318,7 @@ def assert_lifecycle_and_replay_across_restart(
         "DELETE",
         f"/api/v1/request/{temp_id}",
         positive_secrets,
-        headers={"Cookie": f"monarr_session={alice_sess}"},
+        headers=session_write_headers(port, alice_sess),
         expected=(200,),
         route_template="/api/v1/request/{id}",
     )
@@ -1313,7 +1348,7 @@ def extract_list_entries(body, keys=("requests", "items", "issues", "results")):
 def assert_native_requests_mine(
     port, auth_token, fixture, positive_secrets, negative_secrets, *, include_bob=True
 ):
-    """Verify GET /api/v1/requests/mine returns cookie-scoped row objects with strict schema and denials."""
+    """Verify GET /api/v1/requests/mine returns session-scoped row objects with strict schema and denials."""
     alice_sess = fixture["alice"]["session"]
     alice_user_id = fixture["alice"]["user"]["id"]
     alice_ids = {r["id"] for r in fixture["alice"]["requests"]}
@@ -1339,13 +1374,13 @@ def assert_native_requests_mine(
         }
     )
 
-    def assert_mine_rows(sess, expected_ids, expected_user_id, forbidden_ids):
+    def assert_mine_rows(headers, expected_ids, expected_user_id, forbidden_ids):
         _, rows, resp_headers = http_json(
             port,
             "GET",
             "/api/v1/requests/mine",
             positive_secrets,
-            headers={"Cookie": f"monarr_session={sess}"},
+            headers=headers,
             expected=(200,),
             route_template="/api/v1/requests/mine",
         )
@@ -1372,108 +1407,50 @@ def assert_native_requests_mine(
         for fid in forbidden_ids:
             assert fid not in row_ids
 
-    assert_mine_rows(alice_sess, alice_ids, alice_user_id, {bob_id, service_id})
+    # WEB-P1-04 accepts a login session in either form. Exercise the same
+    # ownership, projection and no-store requirements on every successful read.
+    def assert_session_rows(sess, expected_ids, expected_user_id, forbidden_ids):
+        cookie = {"Cookie": f"monarr_session={sess}"}
+        bearer = {"Authorization": f"Bearer {sess}"}
+        for headers in (cookie, bearer, {**cookie, **bearer}):
+            assert_mine_rows(headers, expected_ids, expected_user_id, forbidden_ids)
 
+    assert_session_rows(alice_sess, alice_ids, alice_user_id, {bob_id, service_id})
     if include_bob:
-        assert_mine_rows(bob_sess, {bob_id}, bob_user_id, alice_ids | {service_id})
+        assert_session_rows(bob_sess, {bob_id}, bob_user_id, alice_ids | {service_id})
 
+    path = "/api/v1/requests/mine"
+    alice_cookie = {"Cookie": f"monarr_session={alice_sess}"}
     bad_sess = secrets.token_hex(24)
+    # The configured-token middleware returns 401 when no identity validates.
+    # An admin token or a user session mixed with an API key reaches the
+    # personal endpoint, which rejects these credentials with 403.
     denial_cases = [
-        ("/api/v1/requests/mine", {}, (401,), False, "/api/v1/requests/mine"),
-        (
-            "/api/v1/requests/mine",
-            {"Cookie": f"monarr_session={bad_sess}"},
-            (401,),
-            False,
-            "/api/v1/requests/mine",
-        ),
-        (
-            "/api/v1/requests/mine",
-            {"Authorization": f"Bearer {bad_sess}"},
-            (403,),
-            True,
-            "/api/v1/requests/mine",
-        ),
-        (
-            "/api/v1/requests/mine",
-            {"Authorization": f"Bearer {alice_sess}"},
-            (403,),
-            True,
-            "/api/v1/requests/mine",
-        ),
-        (
-            "/api/v1/requests/mine",
-            {
-                "Cookie": f"monarr_session={alice_sess}",
-                "Authorization": f"Bearer {alice_sess}",
-            },
-            (403,),
-            True,
-            "/api/v1/requests/mine",
-        ),
-        (
-            "/api/v1/requests/mine",
-            {"Authorization": f"Bearer {auth_token}"},
-            (403,),
-            True,
-            "/api/v1/requests/mine",
-        ),
-        (
-            "/api/v1/requests/mine",
-            {"X-Api-Key": seerr_key},
-            (403,),
-            False,
-            "/api/v1/requests/mine",
-        ),
-        (
-            f"/api/v1/requests/mine?user_id={bob_user_id}",
-            {"Cookie": f"monarr_session={alice_sess}"},
-            (400,),
-            True,
-            "/api/v1/requests/mine",
-        ),
-        (
-            "/api/v1/requests/mine?take=5",
-            {"Cookie": f"monarr_session={alice_sess}"},
-            (400,),
-            True,
-            "/api/v1/requests/mine",
-        ),
-        (
-            "/api/v1/requests/mine?",
-            {"Cookie": f"monarr_session={alice_sess}"},
-            (400,),
-            True,
-            "/api/v1/requests/mine",
-        ),
+        (path, {}, 401),
+        (path, {"Cookie": f"monarr_session={bad_sess}"}, 401),
+        (path, {"Authorization": f"Bearer {bad_sess}"}, 401),
+        (path, {"X-Api-Key": seerr_key}, 401),
+        (path, {"Authorization": f"Bearer {auth_token}"}, 403),
+        (path, {**alice_cookie, "Authorization": f"Bearer {auth_token}"}, 403),
+        (path, {**alice_cookie, "X-Api-Key": seerr_key}, 403),
+        (f"{path}?user_id={bob_user_id}", alice_cookie, 400),
+        (f"{path}?take=5", alice_cookie, 400),
+        (f"{path}?", alice_cookie, 400),
     ]
-    if include_bob:
-        denial_cases.append(
-            (
-                "/api/v1/requests/mine",
-                {"Authorization": f"Bearer {bob_sess}"},
-                (403,),
-                True,
-                "/api/v1/requests/mine",
-            )
-        )
-    for idx, (path, headers, expected_statuses, require_no_store, route) in enumerate(denial_cases):
+    for idx, (target, headers, status) in enumerate(denial_cases):
         if idx > 0 and idx % 4 == 0:
-            reset_auth_failures(
-                port, alice_sess, positive_secrets, path="/api/v1/requests/mine"
-            )
+            reset_auth_failures(port, alice_sess, positive_secrets, path=path)
         _, body, resp_headers = http_json(
             port,
             "GET",
-            path,
+            target,
             negative_secrets,
             headers=headers,
-            expected=expected_statuses,
-            route_template=route,
+            expected=(status,),
+            route_template=path,
         )
         assert not isinstance(body, list)
-        if require_no_store:
-            assert resp_headers.get("cache-control") == "private, no-store"
+        assert resp_headers.get("cache-control") == "private, no-store"
 
     # Reset auth-failure tracking on loopback with a valid Alice request.
     reset_headers = reset_auth_failures(
@@ -1536,7 +1513,7 @@ def assert_issues_report_and_list(port, auth_token, fixture, positive_secrets, n
         "POST",
         "/api/v1/issues",
         positive_secrets,
-        headers={"Cookie": f"monarr_session={alice_sess}"},
+        headers=session_write_headers(port, alice_sess),
         payload={
             "title": "Alice Synthetic Issue",
             "kind": "movie",
@@ -1556,7 +1533,7 @@ def assert_issues_report_and_list(port, auth_token, fixture, positive_secrets, n
         "POST",
         "/api/v1/issues",
         positive_secrets,
-        headers={"Cookie": f"monarr_session={bob_sess}"},
+        headers=session_write_headers(port, bob_sess),
         payload={
             "title": "Bob Synthetic Issue",
             "kind": "tv",
@@ -1589,30 +1566,34 @@ def assert_issues_report_and_list(port, auth_token, fixture, positive_secrets, n
             bob_user_id,
         ),
     ):
-        _, listed, _ = http_json(
-            port,
-            "GET",
-            "/api/v1/issues",
-            positive_secrets,
-            headers={"Cookie": f"monarr_session={sess}"},
-            expected=(200,),
-            route_template="/api/v1/issues",
-        )
-        entries = extract_list_entries(listed, keys=("issues", "items", "results"))
-        listed_ids = {e.get("id") for e in entries if isinstance(e, dict)}
-        listed_titles = {e.get("title") for e in entries if isinstance(e, dict)}
-        assert own_id in listed_ids
-        assert own_title in listed_titles
-        assert foreign_id not in listed_ids
-        assert foreign_title not in listed_titles
-        for entry in entries:
-            assert isinstance(entry, dict)
-            owner_vals = [
-                entry.get(k)
-                for k in ("reported_by_user_id", "user_id")
-                if entry.get(k) is not None
-            ]
-            assert owner_vals and all(val == owner_uid for val in owner_vals)
+        for headers in (
+            {"Cookie": f"monarr_session={sess}"},
+            {"Authorization": f"Bearer {sess}"},
+        ):
+            _, listed, _ = http_json(
+                port,
+                "GET",
+                "/api/v1/issues",
+                positive_secrets,
+                headers=headers,
+                expected=(200,),
+                route_template="/api/v1/issues",
+            )
+            entries = extract_list_entries(listed, keys=("issues", "items", "results"))
+            listed_ids = {e.get("id") for e in entries if isinstance(e, dict)}
+            listed_titles = {e.get("title") for e in entries if isinstance(e, dict)}
+            assert own_id in listed_ids
+            assert own_title in listed_titles
+            assert foreign_id not in listed_ids
+            assert foreign_title not in listed_titles
+            for entry in entries:
+                assert isinstance(entry, dict)
+                owner_vals = [
+                    entry.get(k)
+                    for k in ("reported_by_user_id", "user_id")
+                    if entry.get(k) is not None
+                ]
+                assert owner_vals and all(val == owner_uid for val in owner_vals)
 
     _, admin_listed, _ = http_json(
         port,
@@ -1632,7 +1613,7 @@ def assert_issues_report_and_list(port, auth_token, fixture, positive_secrets, n
         "GET",
         "/api/v1/issues",
         negative_secrets,
-        headers={"Authorization": f"Bearer {alice_sess}"},
+        headers={"Authorization": f"Bearer {alice_sess}", "X-Api-Key": fixture["seerr_key"]},
         expected=(403,),
         route_template="/api/v1/issues",
     )
@@ -1644,7 +1625,7 @@ def assert_issues_report_and_list(port, auth_token, fixture, positive_secrets, n
         "POST",
         f"/api/v1/issues/{alice_issue_id}/comments",
         positive_secrets,
-        headers={"Cookie": f"monarr_session={alice_sess}"},
+        headers=session_write_headers(port, alice_sess),
         payload={
             "body": "Alice synthetic issue comment",
             "author_name": "spoofed_author",
@@ -1671,7 +1652,7 @@ def assert_issues_report_and_list(port, auth_token, fixture, positive_secrets, n
         expected=(404,), route_template="/api/v1/issues/{id}",
     )
     for actor, payload, http_status, expected_status in (
-        (alice_headers, {"status": "resolved"}, 403, "open"),
+        (session_write_headers(port, alice_sess), {"status": "resolved"}, 403, "open"),
         (admin_headers, {"status": "open"}, 200, "open"),
         (admin_headers, {"status": "invalid"}, 400, "open"),
         (admin_headers, {}, 400, "open"),
@@ -1696,7 +1677,7 @@ def assert_issues_report_and_list(port, auth_token, fixture, positive_secrets, n
         "POST",
         "/api/v1/issues/nonexistent-issue-id-0/comments",
         negative_secrets,
-        headers={"Cookie": f"monarr_session={bob_sess}"},
+        headers=session_write_headers(port, bob_sess),
         payload={"body": "Bob comment on missing issue"},
         expected=(404,),
         route_template="/api/v1/issues/{id}/comments",
@@ -1708,7 +1689,7 @@ def assert_issues_report_and_list(port, auth_token, fixture, positive_secrets, n
         "POST",
         f"/api/v1/issues/{alice_issue_id}/comments",
         negative_secrets,
-        headers={"Cookie": f"monarr_session={bob_sess}"},
+        headers=session_write_headers(port, bob_sess),
         payload={"body": "Bob cross-user comment attempt"},
         expected=(403, 404),
         route_template="/api/v1/issues/{id}/comments",
@@ -1722,7 +1703,7 @@ def assert_issues_report_and_list(port, auth_token, fixture, positive_secrets, n
         "POST",
         "/api/v1/issues",
         negative_secrets,
-        headers={"Cookie": f"monarr_session={alice_sess}"},
+        headers=session_write_headers(port, alice_sess),
         payload={
             "title": spoof_title,
             "kind": "movie",
@@ -1921,18 +1902,53 @@ def assert_seerr_auth_me_denials(port, auth_token, fixture, negative_secrets, po
     print("PASS seerr_auth_me_denials", flush=True)
 
 
+def create_owned_seerr_request(port, fixture):
+    """The same account must own a Seerr POST, its replay and its readback."""
+    alice = fixture["alice"]["session"]
+    headers = session_write_headers(port, alice)
+    headers["Idempotency-Key"] = secrets.token_hex(18)
+    hidden = fixture["all_secrets"] + [headers["Idempotency-Key"]]
+    request_id = None
+    # Sending the advertised defaults and omitting them are the same request.
+    for defaults in ({"serverId": 0, "tags": []}, {}):
+        _, row, _ = http_json(
+            port, "POST", "/seerr/api/v1/request", hidden, headers=headers,
+            payload={"mediaType": "movie", "mediaId": 880018, **defaults}, expected=(201,),
+        )
+        assert row["media"]["tmdbId"] == 880018 and row["status"] == 1
+        assert isinstance(row["id"], str) and row["id"]
+        if request_id is not None:
+            assert request_id == row["id"]
+        request_id = row["id"]
+    _, detail, _ = http_json(
+        port, "GET", f"/seerr/api/v1/request/{request_id}", hidden,
+        headers={"Cookie": f"monarr_session={alice}"}, expected=(200,),
+        route_template="/seerr/api/v1/request/{id}",
+    )
+    assert detail["id"] == request_id and detail["media"]["tmdbId"] == 880018
+    return request_id, headers["Idempotency-Key"]
+
+
 def verify_disabled_gates(
-    binary, root, db_path, env, cwd, auth_token, seerr_key, fixture, active_children
+    binary, root, db_path, env, cwd, auth_token, seerr_key, fixture, active_children, replay_key
 ):
     """Verify fail-closed behavior when portal, seerr_compat, or requests module is disabled."""
     alice_sess = fixture["alice"]["session"]
     alice_id = fixture["alice"]["requests"][0]["id"]
-    negative_secrets = fixture["all_secrets"]
+    negative_secrets = fixture["all_secrets"] + [replay_key]
+    existing = vb.query_sqlite_ro(db_path, "SELECT id, user_id FROM media_requests ORDER BY id")
+
+    def check_denial(body, module_enabled):
+        if not module_enabled:
+            # A failed session or unrelated outage must not pass as a Requests shutdown.
+            assert isinstance(body, dict) and body.get("module") == "requests"
+        if isinstance(body, dict):
+            assert not {"results", "media", "id"}.intersection(body)
 
     cases = (
         ("portal_disabled", True, False, True, (403,)),
         ("seerr_compat_disabled", True, True, False, (404,)),
-        ("requests_module_disabled", False, True, True, (401, 503)),
+        ("requests_module_disabled", False, True, True, (503,)),
     )
     for label, req_mod, portal_on, seerr_on, expected_statuses in cases:
         port = vb.free_loopback_port()
@@ -1963,10 +1979,19 @@ def verify_disabled_gates(
                     expected=expected_statuses,
                     route_template=route,
                 )
-                assert not isinstance(body, dict) or ("results" not in body and "id" not in body)
+                check_denial(body, req_mod)
+            # Even a previously successful request must recheck the current access rules.
+            headers = session_write_headers(port, alice_sess)
+            headers["Idempotency-Key"] = replay_key
+            _, body, _ = http_json(
+                port, "POST", "/seerr/api/v1/request", negative_secrets, headers=headers,
+                payload={"mediaType": "movie", "mediaId": 880018}, expected=expected_statuses,
+            )
+            check_denial(body, req_mod)
         finally:
             vb.stop_monarr(proc, active_children)
-        print(f"PASS {label}", flush=True)
+        assert vb.query_sqlite_ro(db_path, "SELECT id, user_id FROM media_requests ORDER BY id") == existing
+        print(f"PASS {label}_reads_and_replay_denied", flush=True)
 
 
 def run_verification(binary):
@@ -2051,6 +2076,7 @@ def run_verification(binary):
 
         # Verify SQLite state is clean after shutdown.
         assert vb.query_sqlite_ro(db_path, "PRAGMA quick_check") == [("ok",)]
+        assert vb.query_sqlite_ro(db_path.with_name("telemetry.db"), "PRAGMA quick_check") == [("ok",)]
         assert (
             vb.query_sqlite_ro(
                 db_path,
@@ -2068,6 +2094,17 @@ def run_verification(binary):
             expired_session_id,
         )
         assert vb.query_sqlite_ro(db_path, "PRAGMA quick_check") == [("ok",)]
+
+        # A local title with no file allows the client to request it offline.
+        with edit_stopped_request_fixture(db_path) as conn:
+            conn.execute(
+                """INSERT INTO catalog_items (
+                    id, kind, title, year, external_id, monitored, quality_profile,
+                    root_path, status, metadata_json, created_at, updated_at
+                ) VALUES ('seerr-owner', 'movie', 'Seerr Owner Film', 2025, 'tmdb:880018',
+                          0, 'default', ?, 'wanted', ?, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')""",
+                (str(root / "movies"), json.dumps({"tmdb_id": 880018})),
+            )
 
         # Boot 2: restart with same DB/data_dir; verify durability, expired session denial, permission change, and user revocation.
         port2 = vb.free_loopback_port()
@@ -2095,6 +2132,27 @@ def run_verification(binary):
         )
         print("PASS boot2_expired_session_denial", flush=True)
 
+        # Changing a role revokes the old session in the user-update transaction.
+        # Prove the old requester login stayed revoked across restart, then exercise
+        # the same user's read access and write denial with a fresh viewer login.
+        previous_bob_session = fixture["bob"]["session"]
+        assert_session_denied_both_forms(
+            port2,
+            previous_bob_session,
+            fixture["bob"]["requests"][0]["id"],
+            seerr_key,
+            negative_secrets,
+            active_session=fixture["alice"]["session"],
+            positive_secrets=positive_secrets,
+        )
+        viewer_session = login_user(
+            port2, "bob_req_u2", fixture["bob"]["password"], negative_secrets
+        )
+        assert viewer_session != previous_bob_session
+        fixture["bob"]["session"] = viewer_session
+        fixture["all_secrets"].append(viewer_session)
+        print("PASS boot2_role_change_revoked_old_session", flush=True)
+
         assert_lifecycle_and_replay_across_restart(
             port2, auth_token, fixture, positive_secrets, negative_secrets
         )
@@ -2103,6 +2161,22 @@ def run_verification(binary):
         assert_native_requests_mine(
             port2, auth_token, fixture, positive_secrets, negative_secrets
         )
+
+        # A signed-in viewer can read their requests but cannot create new ones.
+        # The Seerr route must reject Bob before looking up the movie.
+        _, denied, _ = http_json(
+            port2,
+            "POST",
+            "/seerr/api/v1/request",
+            negative_secrets,
+            headers=session_write_headers(port2, viewer_session),
+            payload={"mediaType": "movie", "mediaId": 550},
+            expected=(403,),
+            route_template="/seerr/api/v1/request",
+        )
+        reason = "This account cannot request standard quality titles."
+        assert denied == {"error": reason, "message": reason}
+        print("PASS boot2_viewer_seerr_request_denial", flush=True)
 
         # Revoke Bob by disabling his account (revokes all sessions in DB).
         http_json(
@@ -2125,12 +2199,18 @@ def run_verification(binary):
         assert_native_requests_mine(
             port2, auth_token, fixture, positive_secrets, negative_secrets, include_bob=False
         )
+        account_request, replay_key = create_owned_seerr_request(port2, fixture)
         vb.stop_monarr(proc2, active_children)
+        assert vb.query_sqlite_ro(
+            db_path, "SELECT id, user_id, status FROM media_requests WHERE title = ?",
+            ("Seerr Owner Film",),
+        ) == [(account_request, fixture["alice"]["user"]["id"], "pending")]
+        print("PASS boot2_owned_seerr_request_replay_and_readback", flush=True)
         print("PASS boot2_restart_durability_and_revoked_user", flush=True)
 
         # Disabled portal / seerr_compat / requests module gates.
         verify_disabled_gates(
-            binary, root, db_path, env, cwd_dir, auth_token, seerr_key, fixture, active_children
+            binary, root, db_path, env, cwd_dir, auth_token, seerr_key, fixture, active_children, replay_key
         )
         print("PASS all_request_session_checks", flush=True)
     finally:
