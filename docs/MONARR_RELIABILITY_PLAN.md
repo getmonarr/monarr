@@ -128,6 +128,10 @@ In Chrome using the embedded interface, a fresh review of 1,000 titles updated 9
 
 ## Compatibility baseline
 
+**Requests from signed-in Seerr clients.** The client could submit a title using the integration account even after signing in as a person. [The request handler](../crates/monarr-web/src/seerr_compat.rs) now takes the account ID from the session, uses a dedicated [account request](../crates/monarr-kernel/src/control.rs) and checks that the saved record belongs to that person. A viewer is refused before a provider lookup. The [same rules as the portal](../crates/monarr-arr/src/ops/seerr.rs) handle 4K permission, quota, approvals and repeat submissions. A shared key alone still identifies the integration. A failed account request never retries under that key.
+
+Seerr clients can send server `0` and empty tags, or omit both. A new request uses the rules configured on the server. Custom folders, quality profiles, other servers and nonempty tags were accepted from managers but silently ignored. Monarr now rejects these choices before creating a request. Remove the unsupported fields to use the configured rules. Changing an existing request is a separate operation.
+
 The [local inventory](../scripts/arr_coverage.py) reads literal methods and path templates against the pinned specifications. Run `python3 -B scripts/arr_coverage.py` to reproduce the counts. All 95 registered workflows reference tests. A reference says nothing about whether that test ran or passed. Likewise a matching route does not establish equivalent permissions, payloads or effects.
 
 | API | Case-sensitive candidates | Pinned operations | Unmatched |
@@ -161,6 +165,24 @@ Regenerate the [120 unmatched operations](arr-rebuild/evidence/unmatched-routes.
 
 For every supported workflow, require an authenticated success, a scoped denial and the expected result after reopening. Never infer safe behavior from a route count.
 
+## Recovering an on-demand download
+
+A double click or two open browsers could both find an empty queue and schedule the same movie. The [Live TV engine](../crates/monarr-livetv/src/vod.rs) now serializes submissions for the same provider mapping and episode within one daemon. A worker must claim a row that is still queued and unchanged. An outdated list cannot restart a completed or deleted job. A failed transfer with no retained file reuses its row on retry.
+
+A transfer can finish before the library drive is ready. Keep the staging folder and database together. Restore access to the destination and choose **Retry**. Monarr checks the recorded source, file type and lengths before publishing the retained download. An incomplete or uncertain file stays in place. Removing even the list entry is refused while the record is needed for recovery. The check uses file sizes and recorded identity. It cannot detect every edit of the same size, and the per-item lock assumes one daemon owns the queue.
+
+Use [the recovery example](../crates/monarr-livetv/tests/livetv_integration.rs) to rehearse an occupied destination with a disposable library. Confirm the occupant survives, both forms of removal are refused, the same download ID survives and the recovered file matches the original bytes with the provider stopped.
+
+## Stopping before an upgrade
+
+A high-priority checkpoint could finish while an earlier background save was waiting. A second writer could still be holding `telemetry.db`. The daemon logged a clean exit even when a checkpoint timed out. These are risks found in the code. We found no evidence that a production library lost data.
+
+When [the service stops](../bin/monarr/src/runtime/shutdown.rs), [the main writer](../crates/monarr-db/src/actor.rs) and [the activity writer](../crates/monarr-db/src/telemetry_db.rs) stop accepting new work, finish their accepted queues, check the last checkpoint and close both connections. They share the time left in the shutdown budget. If either database fails to close cleanly or misses the deadline, the daemon returns a nonzero status. A background task can still stop early with a warning even when both databases close cleanly. Follow the [stop and restore procedure](OPERATIONS.md) before touching the files. A clean stop cannot guarantee that earlier requests succeeded, that every activity sample was accepted, or that a forced power loss will finish work still in memory.
+
+On Unix the daemon listens for a stop signal before starting modules. If a module is already turning off, [the registry](../crates/monarr-kernel/src/lib.rs) hands that task to the normal shutdown sequence. It shares the module deadline with Swarm instead of adding another five-second wait. The final eighth of the budget is reserved for the main and activity writers. A blocked operating system call can still overrun a deadline.
+
+The file-backed check canceled a caller after its background save entered the queue. The value survived a close and reopen with another database handle still in memory. All 65 queued activity records survived a separate check, including the last partial batch. An open transaction caused a shutdown error.
+
 ## Release and rollout
 
 **Local change.** [The builder](../scripts/release/build.sh) previously recorded seven served asset digests and could select an old build directory when only a lazy module changed. It now checks 20 compressed assets against the candidate, compares 17 directly packaged assets to their sources, and records 19 served digests, including all three Swarm assets. A local fixture assembled from current Cargo outputs passed. Omitting Swarm WASM caused rejection. This exercised the manifest code without creating a production image. The macOS debug linker warned that the exception-handling section exceeded 16 MB. It can slow stack unwinding. The local run did not measure that cost.
@@ -181,7 +203,10 @@ For every supported workflow, require an authenticated success, a scoped denial 
 | Storage | Three snapshot checks and one same-resolution deletion scenario passed, including a third upgrade, a damaged snapshot, track mismatches and a local mock client. |
 | Transfers | Four live-transfer tests passed using local loopback, including pause, timeout, fallback, finished-file validation and accounting. |
 | Interface | Targeted main UI, Swarm and workflow checks passed. A 390-pixel Chrome fixture exercised interrupted cleanup using simulated responses. Expanding the disclosure revealed paths, privacy mode removed the paths and a single check sent one reconciliation request. The warning stayed visible after the only verifiable record was resolved. No retry was offered for the remaining damaged record. No deletion was requested. |
-| Embedded assets | The startup size was 1,077,177 of 2,097,152 bytes. The lazy Swarm bundle was 61,483 of 131,072 bytes. Browser fixtures exercised the embedded library and removal review, including narrow screens, changed selections and partial results. |
+| Requests | Seven router checks passed. Across [five local starts](../scripts/verify_request_session.py), a requester owned one record after two submissions and a viewer could not request. Turning off the portal, Seerr compatibility or the Requests module blocked reads and a repeat of a previously successful submission. The request IDs and owners were unchanged after each of those three denials. |
+| Shutdown | On a fresh local profile, Monarr received a stop signal while the first database was still zero bytes. It exited successfully. Both databases passed offline SQLite checks with no leftover journals. |
+| Live TV | Two engine checks and one integration check covered simultaneous saves and retries, a refusal to discard recoverable data and recovery from staging with the provider stopped. In the [populated browser check](../scripts/verify_vod_ui.cjs), two clicks sent one request. A failed job returned with HTTP 200 still produced a warning. |
+| Embedded assets | The final packaged startup size was 1,178,683 of 2,097,152 bytes. The lazy Swarm bundle was 68,464 of 131,072 bytes. Browser fixtures exercised the embedded library and removal review, including narrow screens, changed selections and partial results. |
 | Discovery | Six daemon and seven web checks covered provider paths, bad filters, browser-facing payloads, login requirements and global visibility. They used local responses. Two database and two web checks covered collection membership, permissions and failed lookups. No live TMDB requests were made. |
 | Release | 24 release and PR verifier checks passed. The isolated upgrade and rollback ran on loopback. No production image, remote activation or live migration was performed. |
 
