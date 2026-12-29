@@ -1,6 +1,10 @@
 # Phase 12 · Track illustrated series without losing coverage
 
-[Program](README.md) · Depends on [P10](10-music.md) for node identities and [P09](09-post-processing.md) for archive isolation · Comics, manga and reader integration maintainers
+[Phase index](README.md#delivery-sequence) · [Remaining work](#remaining-work) · [Recorded checks](#recorded-checks) · [December evidence](evidence/p12-candidate-2026-12-13.md)
+
+**Can an issue be replaced without losing other issues in the same collection or either reader’s place?**
+
+Depends on [P10](10-music.md) for node identities and [P09](09-post-processing.md) for archive isolation · Comics, manga and reader integration maintainers
 
 One collection can satisfy many issues. A translated chapter may have several distinct revisions. Preserve those relationships explicitly so that replacing one file cannot silently reopen the rest of a series.
 
@@ -8,7 +12,7 @@ One collection can satisfy many issues. A translated chapter may have several di
 
 [Delivery plan](DELIVERY.md) · Build the identity previews and page fixtures in parallel. Keep comics and manga independently switchable. Publication requires P10-A occurrence recovery, P10-B domain registration, P09 isolation and P01–02 file ownership. No music adapter is required. A replacement that discards a collection can remove five unaffected issues while appearing to upgrade one.
 
-**Next check.** Carry the P10 occurrence checks into the existing illustrated module. Give comics and manga independent acceptance, permissions and recovery. [All phases](README.md#delivery-sequence)
+**Next check.** Carry the P10 occurrence checks into the existing illustrated module. Give comics and manga independent acceptance, permissions and recovery.
 
 ## Remaining work
 

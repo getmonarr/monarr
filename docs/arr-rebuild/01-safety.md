@@ -1,6 +1,10 @@
 # Phase 01 · Protect libraries and stop false success
 
-[Program](README.md) · Depends on the affected [P00](00-scope-and-evidence.md) cases · Storage, media, requests and transition maintainers
+[Phase index](README.md#delivery-sequence) · [Remaining work](#remaining-work) · [Recorded checks](#recorded-checks) · [December evidence](evidence/delivery-2026-12-12.md#library-safety-and-publication)
+
+**After a partial removal, which files still exist and which protected copies must remain untouched?**
+
+Depends on the affected [P00](00-scope-and-evidence.md) cases · Storage, media, requests and transition maintainers
 
 An attempted operation grants no permission to destroy data. A completed operation needs independent evidence of its effect. Protect current installations before widening automation. The [first execution record](EXECUTION.md) contains local results for all five original regressions. The failures described below are historical reproductions. Preserve those cases when changing shared services. The isolated publication and competing scan cases passed. Cross-filesystem recovery remains open.
 
@@ -8,7 +12,7 @@ An attempted operation grants no permission to destroy data. A completed operati
 
 [Delivery plan](DELIVERY.md) · R01 admission, R02 inspection and R11 handback. A pathname can outlive its owner. Authorize a change against the current file and every target it still satisfies. Use P00-A for isolated cases and P00-C for comparison with the selected predecessor.
 
-**Next check.** Preserve the four local passes. Reopen a check when publication, cleanup, path translation, permissions or storage changes. [All phases](README.md#delivery-sequence)
+**Next check.** Preserve the four local passes. Reopen a check when publication, cleanup, path translation, permissions or storage changes.
 
 ## Remaining work
 

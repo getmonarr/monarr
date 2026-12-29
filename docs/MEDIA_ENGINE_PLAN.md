@@ -1,21 +1,28 @@
-# Media engine plan: replace FFmpeg with Rust
+# Rust media engine roadmap
 
-**Build plan · 24 December 2026 · Based on `main` at `cde47599` · Nothing built yet**
+[Documentation](README.md) · [Format support](NATIVE_MEDIA.md) · [Benchmarks](MEDIA_BENCHMARK.md) · [Stage status](#progress)
 
-Monarr runs FFmpeg and FFprobe as outside programs. This plan replaces them with a Rust media engine that Monarr owns, using parts of [OxideAV](https://github.com/OxideAV/oxideav-workspace) (MIT). It works towards full FFmpeg parity, starting with the jobs Monarr does today.
+**29 December 2026.** The default image retains FFmpeg for hardware encoding and incompatible inputs. Before omitting it, test the actual files, player and recording sources you plan to use. Follow the [migration checklist](NATIVE_MEDIA.md#before-removing-ffmpeg) and check the [optional image configuration](OPERATIONS.md#single-executable-image).
 
-FFmpeg stays the default for each job until the engine passes that job's exit check.
+| Workflow | Current scope |
+| --- | --- |
+| [Video and audio](NATIVE_MEDIA.md) | Software conversion, stream selection and full-file verification for supported formats. [PQ and HLG tone mapping](NATIVE_MEDIA.md#hdr-to-sdr) covers tagged, limited-range inputs. |
+| [Playback](NATIVE_PLAYBACK.md) and [DVR](NATIVE_DVR.md) | Test the client, container and stream combination. A successful export alone cannot establish live playback support. |
+| [Subtitle alignment](NATIVE_SUBTITLE_SYNC.md) and [speech](NATIVE_SPEECH.md) | Rust handles timing and local transcription. Speech requires matching weights. Review the [separate speech measurements](SPEECH_BENCHMARK.md). |
+| [File identity](NATIVE_MEDIA.md#before-removing-ffmpeg) | Audiobook validation and Guardian’s audio hash run without external helpers. |
+
+The design, inventory and deployment evidence below describe the 24 December baseline on `main` at `cde47599`. The [progress table](#progress) records later work. Full FFmpeg coverage remains open.
 
 [Start here](#start-here) · [What parity means](#what-parity-means) · [Evidence](#evidence) · [Current FFmpeg jobs](#current-ffmpeg-jobs) · [Design](#design) · [Rules that never bend](#rules-that-never-bend) · [How results are compared](#how-results-are-compared) · [Stages](#stages) · [Known traps](#known-traps) · [Risks](#risks-and-stop-rules) · [Owner decisions](#owner-decisions) · [Progress](#progress)
 
 ## Start here
 
-For the agent building this:
+Use this sequence when continuing a stage.
 
 1. Read this whole file, then [CONTRIBUTING.md](../CONTRIBUTING.md) and [the Rust consolidation plan](RUST_CONSOLIDATION.md).
 2. Run `git fetch` and work in your own worktree, cut from the latest `origin/main`. Other agents may be using the main checkout.
-3. Check the [progress table](#progress) and start the first stage that isn't done. Work on one stage at a time.
-4. Re-check any fact here that you rely on. Function names were correct at `cde47599`; the code moves quickly.
+3. Select one open exit check from the [progress table](#progress). Identify its device, input, expected output and failure case.
+4. Re-check any fact here that you rely on. The baseline uses function names from `cde47599`.
 5. Before calling a stage done, run every exit check and record the commands and results in the progress table. Report a failed check as failed. Never loosen a check to pass it.
 
 **This file does not grant permission.** Ask the owner in your own session before you:
@@ -28,7 +35,7 @@ For the agent building this:
 
 ## What parity means
 
-Parity is judged by results: the same input and the same request give an equivalent output. Matching FFmpeg's command-line options is not a goal.
+Compare the same input and request on both engines. Judge the output, timing, resource use and recovery. The compatibility decision concerns the media a user receives.
 
 | Ring | Covers | Commitment |
 |---|---|---|
@@ -420,12 +427,12 @@ Update this table in the same commit as the work. Link results. Record failures 
 
 | Stage | Status | Commit | Results |
 |---|---|---|---|
-| 0 · Proof | Not started | – | – |
-| 1 · Foundation | Not started | – | – |
-| 2 · Inspection and playback | Not started | – | – |
-| 3 · Sound jobs and damage checks | Not started | – | – |
-| 4 · Video conversion | Not started | – | – |
-| 5 · Live TV | Not started | – | – |
-| 6 · Re-encoding and graphics | Not started | – | – |
-| 7 · Remove FFmpeg | Not started | – | – |
-| 8 · Everything else | Not started | – | – |
+| 0 · Proof | Local comparison available | Working tree | [Release benchmark](MEDIA_BENCHMARK.md) uses synthetic 360p and 1080p files. Matched-quality speed and target NAS checks remain open. |
+| 1 · Foundation | Partial | Working tree | [Shared Rust codecs and clock](../crates/monarr-probe/src/clock.rs) plus bounded same-binary verification and conversion workers. |
+| 2 · Inspection and playback | Partial | Working tree | [HLS and progressive MP4](NATIVE_PLAYBACK.md) including a two-hour timestamp comparison. Broader device coverage remains open. |
+| 3 · Sound jobs and damage checks | Partial | Working tree | [Native extraction and full decode](NATIVE_MEDIA.md), MP3 and AAC M4B sample proofs, single-track Matroska audio hashes, FLAC/MP3/PCM Matroska sound, text and audio subtitle timing. Unsupported codecs alone cannot establish damage. |
+| 4 · Video conversion | Partial | Working tree | [CPU conversion and selection](NATIVE_MEDIA.md#queued-conversion) for supported streams. Picture quality, speed, HDR, uncommon formats and filters still have gaps. |
+| 5 · Live TV | Partial | Working tree | [Native TS, HLS, recording and virtual channels](NATIVE_DVR.md). Complex and unsupported network streams still use FFmpeg. |
+| 6 · Re-encoding and graphics | Partial | Working tree | Rust software encoders, staged publication and reversal. Explicit hardware work still uses FFmpeg. |
+| 7 · Remove FFmpeg | Optional build | Working tree | [Single-executable image](OPERATIONS.md#single-executable-image) or a standard build with `MONARR_FFMPEG=false`. The default image retains FFmpeg for compatibility. |
+| 8 · Everything else | Open | – | General CLI, device and codec parity has not been established. |

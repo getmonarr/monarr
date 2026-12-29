@@ -9,8 +9,7 @@
   padding: clamp(3rem, 6vw, 4.75rem) 0 clamp(2rem, 4vw, 3rem);
   border-bottom: 1px solid var(--border-subtle);
   background:
-    radial-gradient(60% 80% at 15% 0%, var(--accent-bg), transparent 70%),
-    radial-gradient(50% 60% at 90% 10%, var(--violet-bg), transparent 70%);
+    radial-gradient(ellipse 75% 180% at 90% 0%, var(--accent-bg), transparent);
 }
 
 .page-hero-inner {
@@ -192,6 +191,7 @@
 }
 
 .arch-diagram-wrap {
+  display: block;
   background: oklch(0.145 0.012 252);
   padding: clamp(0.75rem, 2vw, 1.5rem);
   border-bottom: 1px solid var(--border-subtle);
@@ -214,6 +214,7 @@
 /* ---------- Responsive Technical Tables ---------- */
 
 .table-scroll {
+  margin-top: 1.25rem;
   width: 100%;
   max-width: 100%;
   overflow-x: auto;
@@ -1184,4 +1185,17 @@
     width: 100%;
     justify-content: center;
   }
+}
+
+.arch-note {
+  max-width: 80ch;
+  margin-top: 1.25rem;
+  color: var(--ink-2);
+}
+.arch-figure a:focus-visible { outline: 2px solid var(--accent); outline-offset: -3px; }
+.section-header-stack .section-title, .section-header-stack .section-eyebrow { margin-bottom: 0; }
+.panel-card-title, .panel-card-copy, .lane-policy, .section-lead { overflow-wrap: anywhere; }
+@media (max-width: 680px) {
+  .arch-diagram-wrap { padding: 0; }
+  .arch-figcaption { padding: 1rem; }
 }

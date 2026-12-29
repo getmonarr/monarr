@@ -1,8 +1,14 @@
 # Phase 05 · Complete the native Usenet queue and processor
 
-[Program](README.md) · Depends on [P02](02-durable-jobs.md) · Shares transfer safeguards with P04 and P06 · [Scheduling controls and evidence](evidence/native-scheduling.md)
+[Phase index](README.md#delivery-sequence) · [Remaining work](#remaining-work) · [Recorded checks](#recorded-checks) · [December evidence](evidence/p05-candidate-2026-12-13.md)
+
+**After a failed article or an interrupted repair, can Monarr reuse valid inputs and publish only verified files?**
+
+Depends on [P02](02-durable-jobs.md) · Shares transfer safeguards with P04 and P06 · [Scheduling controls and evidence](evidence/native-scheduling.md)
 
 **Active replacement.** Built-in NNTP owns Usenet intake, scheduling, repair and extraction with SABnzbd and NZBGet removed from runtime. A successful BODY reply permits decoding. Only verified files enter an import manifest. [P07](07-tv-and-movies.md) determines episode and movie coverage. [P09](09-post-processing.md) owns subsequent media transformations.
+
+The Rust worker handles child supervision when running as PID 1. [Local Linux isolation](../OPERATIONS.md#container-startup-and-isolation) can ship independently of legacy archive tools.
 
 ## Execution sequence
 
@@ -10,7 +16,7 @@
 
 Pin the daemon, worker, enabled features and synthetic articles under P00/R10. Use P01's protected roots and P02's generation and recovery claims. Run without SABnzbd or NZBGet. A lost checkpoint can spend provider quota twice. An incomplete repair must never publish a partial pack.
 
-**Next check.** Finish the built-in downloader beyond the working P07 subset. Recheck only affected P06 retirement controls and keep inbound protocol claims in P08-F. [All phases](README.md#delivery-sequence)
+**Next check.** Finish the built-in downloader beyond the working P07 subset. Recheck only affected P06 retirement controls and keep inbound protocol claims in P08-F.
 
 ## Remaining work
 
@@ -36,13 +42,17 @@ Prepare archive fixtures during intake. Run provider, pressure and repair compar
 
 ## 05.1 · Preserve the working baseline
 
+**Current processing.** [Native archive and PAR2 workers](../USENET_AND_RUNTIME_PLAN.md#native-archive-processing-and-queue-views) run in the Monarr executable. Legacy decoder paths migrate to the built-in operations. The isolated socket worker accepts only those operations. Use a matching worker image with a private job mount, or omit `worker_dir` for local isolation. Linux checks both Landlock and seccomp policies before choosing them and retains a tested Bubblewrap fallback. macOS uses `sandbox-exec`. Unsupported formats and unavailable isolation keep their source files. References to external archive tools below describe independent fixture checks and historical builds.
+
+**Linux isolation check.** A disposable Debian 6.12.117 ARM64 guest ran the production archive crate through a small musl test launcher as UID 1000, with one CPU, 256 MiB of RAM, no network, no host mounts and no Bubblewrap. Both capability probes passed. The worker streamed a valid ZIP, rejected a truncated ZIP without changing it and refused the retired listing operation. A truncated PAR2 payload returned repairable status, recovered the exact original bytes and passed a fresh verification. Both policies blocked reads, writes and metadata lookups outside the job, socket creation and child execution. A hard-linked input and an inherited regular-file stdin also failed. The x86-64 musl policy passed a separate compile check. The guest exercised the local launcher and decoder boundary. The Compose worker has its own socket and deployment requirements.
+
 **Demonstrated on isolated builds.** A networkless [Linux AMD64 worker on ZFS](../USENET_AND_RUNTIME_PLAN.md#evidence-and-limits) recovered a missing 4 KiB ZIP article using late PAR2, published via exclusive hardlinks and retained one episode across restart. Without the worker another job stayed in `pending_unpack` with no manifest. The [Alpine socket run](../RUST_CONSOLIDATION.md#initial-verification-record) recovered ZIP, TAR and TAR.GZ fixtures and preserved unrecoverable inputs.
 
 The Rust path covers [selected single and split 7z sets](../RUST_CONSOLIDATION.md#phase-5-verification-record), [bounded PAX and GNU names](../RUST_CONSOLIDATION.md#phase-3-verification-record) and [multipart RAR4 and RAR5](../RUST_CONSOLIDATION.md#nas-integration-with-migration-41). In the latter Linux comparison all 14 outputs from 21 volumes matched bsdtar. Four missing-volume cases produced no member data. A [sparse ZIP64 comparison](../RUST_CONSOLIDATION.md#split-zip-and-ogg-vorbis) subsequently hashed the full first member beyond 4 GiB. The [migration 45 Linux build](../RUST_CONSOLIDATION.md#nas-zip-and-mixed-queue-checks-with-migration-45) matched all 26 valid split ZIP cases, rejected 139 invalid cases and recovered missing volumes in two generated jobs.
 
 The [BZip2 worker and queue checks](../RUST_CONSOLIDATION.md#bzip2-on-the-nas) cover method 12 ZIP with and without AES, solid and separate 7z folders, split volumes and TAR.BZ2. A checksum failure after the TAR end markers kept the job on hold across restart.
 
-**Release gate.** Preserve the [build features](../../bin/monarr/Cargo.toml) and [opt-ins](../../monarr.example.toml). `full` includes Usenet. Add `usenet` to `nas-mediacenter`. Configure TLS, a vault reference, download root and media domain. Enable processing and repair separately, retain PAR2 verification and restart after provider, mount or tool changes. Repeat the relevant cases with matching daemon and worker binaries on the target filesystem. Earlier Linux results apply to the executables identified in each record.
+**Release gate.** Preserve the [build features](../../bin/monarr/Cargo.toml) and [opt-ins](../../monarr.example.toml). `full` includes Usenet. Add `usenet` to `nas-mediacenter`. Configure TLS, a vault reference, download root and media domain. Enable processing and repair separately, retain PAR2 verification and restart after provider, mount or worker changes. Repeat the relevant cases with matching daemon and worker binaries on the target filesystem. Earlier Linux results apply to the executables identified in each record.
 
 ## 05.2 · Normalize intake, categories and duplicates
 

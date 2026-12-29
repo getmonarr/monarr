@@ -1,39 +1,45 @@
 # Monarr in plain English
 
-Imagine Monarr is a librarian for your movies, shows, music and books. It keeps track of what you own. With your permission, it can find missing episodes and ask another app to download them.
+[Documentation](README.md) · [Install Monarr](../README.md) · [Find a screen](MONARR_FIRST_USE_REVIEW.md#walk-through-the-screens)
+
+Monarr keeps a catalog of your movies, shows, music and books. You can browse files you already own without connecting a downloader. If you want a missing episode, you can pick a release yourself or ask Monarr to watch for one.
+
+On a new server, choose **Admin token** and use the [first sign-in instructions](OPERATIONS.md#1-day-0-bootstrap--credential-custody). If someone sent you an invitation, start with [requesting a title](#request-a-title).
 
 ## I already have my shows
 
-On **Home**, choose **Set up Monarr**, then **Browse my existing library**. Check that Monarr can read your folder. You can skip the downloader.
-
-Open **Library**, choose **All Media**, then **Import folders**. Check the folder paths and title counts in the preview. Leave **Allow automatic downloads for new titles** off if you only want to browse. Choose **Import to library** to scan again and save the results. If you cancel and reopen the preview instead, the box is unchecked again.
-
-You can search the whole library after the first sixty cards load. In one 10,000-title example, this used 76% less catalog data than loading every card.
+1. On **Home**, choose **Set up Monarr → Browse my existing library**. If you dismissed the welcome panel, open **Manage** or **More → Manage** on a phone.
+2. Check that Monarr can read your folder. If you use Docker, choose the path inside the container. With the default mounts, a host folder named `./data/media/tv` appears as `/data/media/tv`.
+3. Open **Library → All Media → Import folders**. Check each folder and the number of titles. Leave **Allow automatic downloads for new titles** off to browse only. Reopening a cancelled preview clears this choice.
+4. Choose **Import to library**. Monarr scans again and saves the results. Search for a familiar title and check that its episodes appear. Search covers the whole catalog even while only the first 60 cards are visible.
 
 ## I want a missing episode
 
-Search in **Find & Add**. When results appear, turn **Allow automatic downloads** off to see **Add to library**, or on to see **Add and monitor** for new releases and upgrades.
+A search source finds releases. A download client such as [qBittorrent](TV_WITH_QBITTORRENT.md) or [Transmission](TRANSMISSION_INTEGRATION.md) retrieves the files. Monarr then matches the files to your library. Check that the source and client are connected before you start.
 
-Open the saved show. In **Seasons & Episodes** (**Episodes** on phones), use the magnifying glass beside the missing episode. Choose **Download now** beside the release you want.
+1. Search in **Find & Add**. Turn **Allow automatic downloads** off and choose **Add to library** to pick releases yourself. Choose **Add and monitor** if you want Monarr to watch for new releases and upgrades.
+2. Open the saved show. In **Seasons & Episodes** (**Episodes** on phones), choose the magnifying glass beside the missing episode. Check the episode number, quality and language before choosing **Download now**.
+3. Follow the job in **Transfers**. When it finishes, check the episode in **Library**. If it is missing, check the client and the import path before downloading another copy. A completed download can still be waiting for import.
 
-Using a household account? Open **Discover** to request a show. Choose **Track this title** to see how it’s going. An approved show might still be downloading. Wait for **Available**.
+If one offline service stalls many downloads, **Home** groups them into one problem. Open it to see the affected downloads. If a notification service asks Monarr to wait, Monarr remembers when to try again across restarts.
 
-When one offline app stalls thirty downloads, Home shows one problem. Open it to see the affected downloads. When a service says it’s too busy to accept a notification, Monarr remembers when to try again, even after a restart.
+### Request a title
+
+On a household account, open **Discover** and request a show or season. Choose **Track this title** or open **My Requests**. **Pending approval** means a manager needs to decide. **Approved** can still mean the file is in the queue. Look for **Available** before trying to watch. See [invited accounts](MONARR_FIRST_USE_REVIEW.md#if-someone-invited-you) for permissions and suggestions.
 
 ## I want to change something
 
-Suppose you pick twelve shows. Filter the list until one matches. Changing automatic downloads leaves the other eleven alone. If someone changes the library while you decide, Monarr asks you to review again.
-
-Subtitles appearing too early? Open **Subtitles**, choose the video or episode and expand its **Manage** row. **Adjust timing** rewrites the subtitle file. **Block download** skips that result in future automatic searches for this video and keeps your file. **Allow download** reverses the block. **Delete file** permanently removes the separate subtitle. Keep your own backup.
+| Goal | What to do | What changes |
+| --- | --- | --- |
+| Change automatic downloads | Filter the list and check the selected count before confirming. | If only one of twelve selected shows still matches, the other eleven stay unchanged. A concurrent edit can require another review. |
+| Fix subtitles that appear too early | Open **Subtitles**, choose the video or episode, then expand **Manage → Adjust timing**. | A successful [timing job](NATIVE_SUBTITLE_SYNC.md) rewrites the separate subtitle file. Keep a backup and check the result near the start and end. |
+| Skip a bad subtitle result | Choose **Block download**. | Future automatic searches for this video skip that provider result. Your file stays in place. **Allow download** reverses the block. **Delete file** permanently removes the separate subtitle. |
+| Set aside a duplicate | Open **Library → All Media → Review duplicates** on the title. | Recovery keeps a restorable copy and still uses space. **Library → Duplicates** can permanently delete files. [Compare the choices](DUPLICATE_REVIEW.md) before confirming. |
 
 ## What if the power goes out during cleanup?
 
-Imagine the librarian’s notebook says “throw away the extra copy.” Did that happen before the lights went out?
-
-Monarr remembers both files you reviewed. It checks which copies survived before fixing its records. It never repeats a deletion to find out what happened. If a drive is missing, Monarr protects both paths. Reconnect it and choose **Check files again**. If the record is too damaged to identify the pair, duplicate removal pauses.
-
-Files in recovery still use disk space. Read the [cleanup guide](DUPLICATE_REVIEW.md) before permanently deleting copies.
+Monarr remembers the pair you reviewed and checks which files survived before updating its records. It never repeats a deletion to find out what happened. Reconnect any missing drive, open **Library → Duplicates** and choose **Check files again**. If Monarr cannot identify the pair, duplicate removal pauses. [Resolve an interrupted cleanup](DUPLICATE_REVIEW.md#if-cleanup-was-interrupted) before trying again.
 
 ## Where did the other choices go?
 
-Less common settings open when you need them. At phone width, Monarr shows [40% fewer controls](MONARR_FIRST_USE_REVIEW.md#what-changed-on-a-phone) across its main pages and sign-in. [Find a task by screen](MONARR_FIRST_USE_REVIEW.md#walk-through-the-screens) or [see how the checks work](MONARR_RELIABILITY_PLAN.md).
+On a phone, open **More** to reach **Discover** and **Manage**. In the administrator view, **Help** explains the current screen offline. For background on the interface, see [the phone layout review](MONARR_FIRST_USE_REVIEW.md#what-changed-on-a-phone) and [how Monarr checks each step](MONARR_RELIABILITY_PLAN.md#follow-one-episode).

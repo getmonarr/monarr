@@ -1,56 +1,54 @@
-name: Feature Request
-description: Propose a new capability, Cargo feature, MCP tool, or UX enhancement
-title: "[Feature]: "
+name: Feature request
+description: Describe a workflow you want to improve or a capability you need.
+title: "[Feature] "
 labels:
   - enhancement
 body:
   - type: markdown
     attributes:
       value: |
-        > **Redaction Warning:** Never include private tracker passkeys, private tracker URLs, API tokens, LAN IPs, or personal filesystem paths in feature requests. Use generic examples such as `https://tracker.example/announce?passkey=<REDACTED>`.
-
+        **This request is public.** Use fictional examples such as `tracker.example`. Remove private details from text and screenshots. [Report security concerns privately](https://github.com/getmonarr/monarr/security/advisories/new).
   - type: dropdown
     id: area
     attributes:
-      label: Target Area
+      label: Which area would change?
       options:
-        - Core / Media (*arr, indexers, scoring, library)
-        - qBittorrent Fleet / Private-Tracker Ops (Guardian, Cross-Seed, Racer)
-        - Web UI / UX (Leptos WASM)
-        - MCP / REST API / Headless Agents
-        - Packaging / Docker / Deployment
-        - Documentation
+        - Setup, settings or CLI
+        - Discovery, requests or indexers
+        - Torrents, qBittorrent, Transmission or Swarm
+        - Native Usenet, repair or extraction
+        - Library, imports, feeds or subtitles
+        - Playback, live TV, DVR or readers
+        - Web interface
+        - REST API, compatibility routes or MCP
+        - Packaging or deployment
+        - Documentation or website
+        - Other or unsure
     validations:
       required: true
-
   - type: textarea
     id: problem
     attributes:
-      label: Problem Statement
-      description: What workflow gap, performance bottleneck, or missing integration does this solve?
+      label: What are you trying to do?
+      description: Describe the workflow, the point where you get stuck and any workaround you use.
     validations:
       required: true
-
   - type: textarea
     id: proposal
     attributes:
-      label: Proposed Design
-      description: Describe the desired CLI flags, config fields, UI behavior, or API/MCP endpoints.
+      label: What would a successful result look like?
+      description: Give one example of the behavior you would expect. Include a design or command if you have one.
     validations:
       required: true
-
   - type: textarea
     id: constraints
     attributes:
-      label: Feature-Gate, Security & Compliance Considerations
-      description: Note any Cargo feature gating (`bin/monarr/Cargo.toml`), WASM `<= 2 MiB` budget impact, BEP-27 private-tracker constraints, or additive `/api/v1/*` compatibility concerns.
-    validations:
-      required: false
-
+      label: Compatibility or deployment needs
+      description: Mention relevant platforms, permissions, tracker rules, feature flags, UI size limits or API consumers.
   - type: checkboxes
     id: privacy_checklist
     attributes:
-      label: Privacy & Scope Check
+      label: Before posting
       options:
-        - label: I have excluded all passkeys, private tracker URLs, API tokens, and personal filesystem paths from this request.
+        - label: I removed passkeys, private tracker URLs, tokens, private IPs and personal paths from the request and attachments.
           required: true

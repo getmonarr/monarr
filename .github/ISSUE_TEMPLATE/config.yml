@@ -1,14 +1,11 @@
 blank_issues_enabled: false
 contact_links:
-  - name: Security Vulnerability (Private Disclosure)
+  - name: Report a vulnerability privately
     url: https://github.com/getmonarr/monarr/security/advisories/new
-    about: >
-      Report security issues, credential leaks, or SSRF/isolation bypasses privately
-      via GitHub Security Advisories (fallback: security@getmonarr.com). Never open a
-      public issue for vulnerabilities, and always redact passkeys, tracker URLs, API
-      tokens, and personal paths.
-  - name: Standalone monarr-bt BitTorrent Engine Issues
+    about: Use a private advisory for suspected vulnerabilities or credential leaks. If unavailable, email security@getmonarr.com. Remove secrets and identifying details first.
+  - name: Read the documentation
+    url: https://github.com/getmonarr/monarr/blob/main/docs/README.md
+    about: Find setup guides, integration notes, recovery procedures and development references.
+  - name: Report a standalone monarr-bt issue
     url: https://github.com/getmonarr/monarr-bt/issues
-    about: >
-      monarr-bt now lives in its own standalone repository. File native BitTorrent
-      engine, BEP-27, and tracker-whitelist issues in getmonarr/monarr-bt.
+    about: Use this for the standalone daemon. Report Monarr’s embedded transport and Swarm integration issues here in the Monarr repository.

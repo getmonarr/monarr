@@ -1,6 +1,10 @@
 # Phase 00 · Establish what must be replaced
 
-[Program](README.md) · First phase · Transition and compatibility maintainers
+[Phase index](README.md#delivery-sequence) · [Remaining work](#remaining-work) · [Recorded checks](#recorded-checks) · [December evidence](evidence/p00-candidate-2026-12-13.md)
+
+**Can the same request be traced from a specific caller through permissions and storage to the result after restart?**
+
+Transition and compatibility maintainers · Establish scope before evaluating a replacement
 
 A manager earns retirement when its users can obtain the same outcomes and recover from the same failures with the old process absent. Ordinary use, automation, historical data and recovery are separate obligations. Build this inventory first so a working happy path cannot hide missing functionality.
 
@@ -8,7 +12,7 @@ A manager earns retirement when its users can obtain the same outcomes and recov
 
 [Delivery plan](DELIVERY.md) · R10 packaging and R11 qualification. Compare the [current inventory](README.md#evidence-and-execution) with the [original snapshot](evidence/consolidation-2026-12-12.json). An approval must identify both the behavior and the inputs that made it safe. Treat an unknown caller as an open dependency.
 
-**Next check.** Use the [current source assessment](evidence/status-2026-12-13.md) for planning. Refresh only the exact P07 candidate and consumers when execution resumes. [All phases](README.md#delivery-sequence)
+**Next check.** Rebuild the [local inventory](evidence/README.md#reproduce-the-inventory) for the proposed binary and identify the consumers affected by each difference from the [13 December audit](evidence/status-2026-12-13.md).
 
 ## Remaining work
 

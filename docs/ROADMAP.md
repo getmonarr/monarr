@@ -1,6 +1,29 @@
-# Monarr finish plan
+# Monarr engineering roadmap
 
-**13 December 2026 · All 19 service phases (`P01`/`P02`/`P06` regression baselines + 16 dated NAS candidate records `P07`–`P18` & `P00`) are reconciled against the Wave 4 authoritative NAS candidate (`source_sha256 = d61fdfe4...`, `monarr = 800abfa8...`, `xtask = 4591fb50...`, `lock_sha256 = 160b1fa1...`); Wave 4 CLOSED clean-room Bookworm `wasm-opt 108` UI reproducibility (`1,045,550 / 1,048,576 B`, `3,026 B` headroom, `TWO_RUN_DETERMINISM_BYTE_IDENTICAL_OK`) and all `26` `Required` pinned HTTP API matrix gaps (`876 / 1,015` static inventory ONLY, `0` `Required` remaining), while final-binary `P01`/`P02`/`P06`/`P18` replays, `P17-B` packaging/Compose matrix, unobserved `P18-C`/`P18-D` external former-writer scheduler fencing, unavailable `/usr/bin/bwrap` tests, and all live site/cutover/pilot/hosted-CI gates remain explicitly `pending` or out of scope (`live release promotion & cutover BLOCKED`).**
+[Documentation](README.md) · [Architecture](arr-ecosystem-architecture.md) · [Service phases](arr-rebuild/README.md) · [Release and rollback](MONARR_RELIABILITY_PLAN.md#release-and-rollout)
+
+**The next release remains on hold.** A user should be able to request an episode, restart Monarr halfway through the import and still play the right file. The release review must also show that the previous installation can be restored without losing files, queue ownership or credentials.
+
+| If you need to… | Start here |
+| --- | --- |
+| Choose software for an installation | [Requirements by feature](RUST_CONSOLIDATION.md#software-needed-by-feature) and [upgrade checklist](OPERATIONS.md#upgrading-the-runtime) |
+| Fix an interrupted import or unsafe removal | [Follow one episode](MONARR_RELIABILITY_PLAN.md#follow-one-episode), then check the [safety baselines](#regression-and-core-safety-baselines) |
+| Decide what to verify next | [Work to schedule](#first-work-to-schedule), [service order](#replacement-order) and [acceptance scenario](#first-library-acceptance) |
+| Interpret older results | [Evidence guide](arr-rebuild/evidence/README.md), [execution log](arr-rebuild/EXECUTION.md) and [site-specific decision](arr-rebuild/18-cutover.md#execution-sequence) |
+
+## How to use this plan
+
+Start with the user's workflow and the exact build under review. Each service phase has a **Remaining work** section and a dated checklist. The [dependency index](arr-rebuild/delivery.csv) identifies the owner of each task. Use the [delivery plan](arr-rebuild/DELIVERY.md) for shared decisions and the [architecture work packages](ARCHITECTURE_GAP_PLAN.md#order-and-dependencies) for cross-service changes.
+
+### What the records establish
+
+- **12–13 December 2026.** The [original audit](arr-rebuild/evidence/status-2026-12-13.md) classified 92 tasks. It recorded 74 passes within the tested scope, 16 partial results and two tasks without new evidence. The [subsequent NAS runs](arr-rebuild/README.md#delivery-sequence) exercised additional cases on several builds.
+- **14–16 December.** The [architecture log](arr-rebuild/EXECUTION.md) records later component checks. The [handoff for one installation](arr-rebuild/evidence/acquisition-cutover-2026-12-16.md#live-handoff-complete-for-this-installation) covers its existing TV, movie and import work. Its writer and cleanup restrictions remain specific to that installation.
+- **Later development builds.** Review [runtime checks](RUST_CONSOLIDATION.md#verification-on-28-december-2026), [media coverage](MEDIA_ENGINE_PLAN.md#progress) and [release rehearsals](MONARR_RELIABILITY_PLAN.md#release-and-rollout) separately. The current full build includes Mycelium. Keep it disabled in production pending its own qualification.
+
+<details>
+<summary>13 December NAS verification details and candidate identities</summary>
+
 - **Wave 4 verified on `d61fdfe4...` / `800abfa8...` / `xtask 4591fb50...` (`24 passed; 0 failed` across 17 focused filters):**
   - **`P17-B` Track 4A clean-room Bookworm UI reproducibility CLOSED:** Two-run from-source `./scripts/build_ui_wasm.sh` under `--network=none` (`rustc 1.88.0`, Bookworm `wasm-opt 108` + offline `scripts/monarr_wasm.rs::repair_externref_table_export`, `12/12` `monarr_js` + `3/3` `monarr_css`) achieved `TWO_RUN_DETERMINISM_BYTE_IDENTICAL_OK`, **`1,045,550 / 1,048,576 B`** `flate2` startup (`3,026 B` headroom), `globe_on_demand = 27,642 / 65,536 B`, live Node `v24.18.0` `initSync` + `externref` (`table_idx=1` `0x6f`), `CSS_ROOT_CUSTOM_PROPS_OK` (`90`), `verify_workflows_ui.mjs` (`7/7`), and `p17b_served_boot_asset_matches_ui_bundle_and_fits_1mib_budget` (`1/1` on `ea43a29f...`).
   - **Wave 4 native & safety defect fixes verified (`24/24`, `0 failed`):** Rebuilt Wave 4 test ELFs (`test_monarr_media bad2a433...` `7/7`, `test_monarr_arr f9465b42...` `1/1`, `test_monarr_kernel dcb07be9...` `1/1`, `test_monarr_web ea43a29f...` `10/10`, `test_monarr_bin d49640cd...` `5/5`) verified multi-client SHA-256-ID `remotepathmapping` + native `/api/v1/transfers/path-mappings*`, transactional native `detach_catalog_item_files` (`DELETE /api/v1/requests/media/{media_id}/files` & `/seerr/api/v1/media/{mediaId}/file`, preserving disk files, protected seeds & request/media state), native `/api/v1/calendar.ics` via production `build_router` (`401`/`403`/`200` + Music-only `MediaMusic` album calendar event without TV/Movies/compat), `prowlarr_gate_middleware` `/prowlarr/ping`, and `POST /api/v1/feeds/rss/prune`. Earlier checks not re-executed on `800abfa8...` are labeled **`Reused evidence (<source_sha256> / <elf_sha256>)`** across `98ae2e2c...`, `75ca9b0b...`, `f41b2115...`, `5d03169b...`, `909b1635...`, `da811ef0...`, `f8044f4e...`, `8d03afd0...`, and `a014c2bb...`.
@@ -10,13 +33,7 @@ The immutable [13 December audit](arr-rebuild/evidence/status-2026-12-13.md) bas
 
 [Baselines (P01/P02/P06)](#regression-and-core-safety-baselines) · [Replacement order](#replacement-order) · [P00-B triage](arr-rebuild/evidence/consumer-scope.md) · [P00](arr-rebuild/evidence/p00-candidate-2026-12-13.md) · [P03](arr-rebuild/evidence/p03-candidate-2026-12-13.md) · [P04](arr-rebuild/evidence/p04-candidate-2026-12-13.md) · [P05](arr-rebuild/evidence/p05-candidate-2026-12-13.md) · [P07](arr-rebuild/evidence/p07-candidate-2026-12-13.md) · [P08](arr-rebuild/evidence/p08-candidate-2026-12-13.md) · [P09](arr-rebuild/evidence/p09-candidate-2026-12-13.md) · [P10–P16](arr-rebuild/README.md#delivery-sequence) · [P17](arr-rebuild/evidence/p17-candidate-2026-12-13.md) · [P18](arr-rebuild/evidence/p18-candidate-2026-12-13.md) · [API backlog](arr-rebuild/evidence/status-2026-12-13.md#operation-groups)
 
-## How to use this plan
-
-For the December 14 review, follow the [architecture gap implementation plan](ARCHITECTURE_GAP_PLAN.md#order-and-dependencies) to sequence fixes before widening write access. The service phases below still define replacement and release acceptance.
-
-Read this page for priority, then open the next phase's **Remaining work** section. Use the [delivery plan](arr-rebuild/DELIVERY.md) for shared decisions, the [dependency index](arr-rebuild/delivery.csv) for owners and the task tables for the exact checks. The [original audit](arr-rebuild/CONSOLIDATION_AUDIT.md) and [execution record](arr-rebuild/EXECUTION.md) preserve earlier results.
-
-**Wave 4 NAS verification state & remaining open release gates.** Independent verifiers have reconciled all 16 dated candidate ledgers plus the `P01`/`P02`/`P06` baselines against `source_sha256 = d61fdfe4...` (`monarr = 800abfa8...`, `xtask = 4591fb50...`, `24/24` Wave 4 focused tests passing with `0 failed`, clean-room two-run byte-identical Bookworm UI build at `1,045,550 / 1,048,576 B`, and `876/1,015` static inventory matches with `0` `Required` pinned matrix gaps remaining), keeping protected `audit13` sandbox/UI files intact and zero live installations touched. Every check not re-executed on `800abfa8...` (including `P09-B` `98ae2e2c...` and all earlier binaries) is explicitly tagged `Reused evidence (<source_sha256> / <elf_sha256>)`. Remaining open release gates (`P01`/`P02`/`P06`/`P18` full final-binary `800abfa8...` replays, `P17-B` prior-schema/feature/Compose packaging matrix, `P00-D` site overlay for `104` Seerr `Unknown`, `P13-B` disabled, unavailable `/usr/bin/bwrap` tests, unobserved `P18-C`/`P18-D` external former-writer scheduler fencing, and all live site/cutover/pilot/hosted-CI gates) remain explicitly `pending` or out of scope (`live release promotion & cutover BLOCKED`).
+</details>
 
 ## What determines the order
 
@@ -28,7 +45,16 @@ Read this page for priority, then open the next phase's **Remaining work** secti
 
 ## Regression and core safety baselines
 
-Keep [P01](arr-rebuild/01-safety.md#remaining-work), [P02](arr-rebuild/02-durable-jobs.md#remaining-work), and [P06](arr-rebuild/06-remote-usenet.md#remaining-work) as explicit regression baselines alongside the replacement order below. All 12 baseline rows passed on `12–13 Dec` inputs and partially overlap later NAS candidate checks, while dedicated full replays on the final candidate after post-`audit13` shared-crate edits remain explicitly `pending` with named owners.
+Keep [P01](arr-rebuild/01-safety.md#remaining-work), [P02](arr-rebuild/02-durable-jobs.md#remaining-work), and [P06](arr-rebuild/06-remote-usenet.md#remaining-work) as explicit regression baselines alongside the replacement order below. All 12 baseline checks passed on the 12–13 December inputs. Later NAS checks covered parts of the same workflows. Repeat the complete set on each release candidate.
+
+| Regression | What must survive |
+| --- | --- |
+| [P01 · Library safety](arr-rebuild/01-safety.md#remaining-work) | Keep the last good copy, protected seeds and unrelated files intact, including across a failed removal. |
+| [P02 · Durable jobs](arr-rebuild/02-durable-jobs.md#remaining-work) | Reconcile a lost reply or interrupted import against the original owner. Repeat only missing work. |
+| [P06 · Retired Usenet clients](arr-rebuild/06-remote-usenet.md#remaining-work) | Keep old jobs on hold. Reject outgoing routes to retired clients. Verify incoming compatibility separately. |
+
+<details>
+<summary>Regression evidence, earlier binaries and checks outstanding at the NAS checkpoint</summary>
 
 | Baseline phase (`tasks` · `workflows`) | Current decision & matched evidence | Overlapping NAS checks & explicit open/`pending` gaps |
 |---|---|---|
@@ -36,9 +62,23 @@ Keep [P01](arr-rebuild/01-safety.md#remaining-work), [P02](arr-rebuild/02-durabl
 | [P02 · Durable jobs](arr-rebuild/02-durable-jobs.md#remaining-work) (`P02-A..D` · `2/2`) | **12–13 Dec scoped baseline pass · final-binary `800abfa8...` replay `pending`** ([first checkpoint](arr-rebuild/evidence/delivery-2026-12-12.md#first-checkpoint), [recovery & approval interruption](arr-rebuild/evidence/delivery-2026-12-12.md#recovery-and-approval-interruption), [ownership & recovery](arr-rebuild/evidence/ownership-and-recovery.md), [remote queues](arr-rebuild/evidence/remote-queues.md)) | Overlapping checks: Wave 4 `recovery::tests::` `5/5` (`d61fdfe4...` / `bad2a433...`) & `p08_wave15_`/`p18_wave18_` reopen (`d61fdfe4...` / `d49640cd...`); `Reused evidence`: `P09-B` durable hold/reopen (`5edafd70...` / `98ae2e2c...`), `P17-C` restored transfer (`76faa6d0...` / `75ca9b0b...`), `P07-C` `SIGKILL` repair recovery (`ef9cc1c1...` / `8d03afd0...`), `P09-A/E` two-restart recovery (`4489c8ca...` / `da811ef0...`), `P18` disposable lost-notification cold-return (`7de843c8...` / `5d03169b...`). Explicit `pending` gaps: dedicated full P02 replay on `800abfa8...` (`db + media + kernel`), populated-upgrade missing-owner/held-mapping/FK & representative query-plan latency audit (`db/migrations`), large mounted-pack blocking peer-reread cost (`clients/verified_output`), and real target-mount process-kill & external client policy checks (`runtime/recovery`). |
 | [P06 · Retire external Usenet clients](arr-rebuild/06-remote-usenet.md#remaining-work) (`P06-A..D` · `2/2`) | **12–13 Dec scoped baseline pass · final-binary `800abfa8...` replay `pending`** ([no outbound routing](arr-rebuild/evidence/execution-2026-12-12.md#no-outbound-usenet-routing), [retired jobs held](arr-rebuild/evidence/execution-2026-12-12.md#retired-jobs-stay-held), [provider/downloader separation](arr-rebuild/evidence/execution-2026-12-12.md#provider-and-downloader-separation), [protected native delivery](arr-rebuild/evidence/execution-2026-12-12.md#protected-native-archive-delivery), [remote queues](arr-rebuild/evidence/remote-queues.md)) | Overlapping checks: Wave 4 `p18_wave18_` native Usenet reopen without compat modes (`d61fdfe4...` / `d49640cd...`) & `sabnzbd_self_authed_external_route_enforces_strict_post_only` (`ea43a29f...`); `Reused evidence`: `P05` native Usenet without external managers (`bf4fe095...` / `909b1635...` & `76faa6d0...` `monarr-usenet 11/11`), `P08-F` `verify_downloader_rotation.py` (`a84233c7...` / `f41b2115...`). Explicit `pending` gaps: `verify_retired_clients.py` & `P06-B/C/D` replay on `800abfa8...` (`runtime/usenet + transition`), incoming third-party Usenet queue consumer parity under `P08-F` (`web/usenet_compat`), and zero live external SABnzbd/NZBGet retirement claim pending `P00-D`/`P17`/`P18` (`ops/transition`). |
 
+</details>
+
 ## Replacement order
 
 Refresh [P00-A–C](arr-rebuild/00-scope-and-evidence.md#remaining-work) for the specific caller before accepting each result. Keep restricted data out of ordinary trials (verified by [P13-A](arr-rebuild/evidence/p13-candidate-2026-12-13.md); [P13-B](arr-rebuild/13-specialized-catalogs.md#remaining-work) remains disabled).
+
+| Order | Work | How to decide |
+| --- | --- | --- |
+| 1 | [TV and movies](arr-rebuild/07-tv-and-movies.md) | Start with the [first library](#first-library-acceptance). Verify both the file and the specific user's access after interruption. |
+| 2 | [Search](arr-rebuild/03-indexers-and-policy.md), [processing](arr-rebuild/09-post-processing.md), [torrents](arr-rebuild/04-bittorrent.md), [native Usenet](arr-rebuild/05-native-usenet.md) | Widen the tested routes one at a time. Replay the affected library checks after a shared change. |
+| 3 | [Requests and clients](arr-rebuild/08-requests-and-compatibility.md) | Trace one approval from the original caller through verified delivery. Test denied requests and duplicate submissions. |
+| 4 | [Music](arr-rebuild/10-music.md), [books and audio](arr-rebuild/11-books-and-audio.md), [illustrated works](arr-rebuild/12-comics-and-manga.md) | Preserve every required track, edition or issue through an upgrade and a second scan. |
+| 5 | [Feeds](arr-rebuild/14-feeds.md), [playback and live TV](arr-rebuild/15-playback-and-live-tv.md), [specialized catalogs](arr-rebuild/13-specialized-catalogs.md), [operations](arr-rebuild/16-library-operations.md) | Check visibility, interrupted delivery, retention and recovery for the selected services. |
+| 6 | [Site inventory](arr-rebuild/00-scope-and-evidence.md), [release qualification](arr-rebuild/17-release-readiness.md), [handover and return](arr-rebuild/18-cutover.md) | Identify every caller, restore the proposed installation on a copy and rehearse the return to its prior owner. |
+
+<details>
+<summary>Phase-by-phase NAS results, reused evidence and open work as of 13 December</summary>
 
 | Next phase in order | Current decision | Required result |
 |---|---|---|
@@ -59,16 +99,27 @@ Refresh [P00-A–C](arr-rebuild/00-scope-and-evidence.md#remaining-work) for the
 | [P17 · Qualification](arr-rebuild/17-release-readiness.md#remaining-work) | **PARTIAL · `P17-B` Track 4A Clean-Room Bookworm UI Reproducibility CLOSED (`1,045,550 / 1,048,576 B`) · Packaging matrix & site qualification `pending` (`LIVE PROMOTION BLOCKED`)** ([record](arr-rebuild/evidence/p17-candidate-2026-12-13.md)) | **Verified on `d61fdfe4...` / `800abfa8...` / `xtask 4591fb50...`:** Clean two-run `./scripts/build_ui_wasm.sh` under `--network=none` (`rustc 1.88.0`, Bookworm `wasm-opt 108` + `repair_externref_table_export`, `12/12` `monarr_js`, `3/3` `monarr_css`) passed **`TWO_RUN_DETERMINISM_BYTE_IDENTICAL_OK`**, **`1,045,550 / 1,048,576 B`** `flate2` (`3,026 B` headroom), `globe_on_demand = 27,642 / 65,536 B`, live Node `v24.18.0` `initSync` + `externref` (`table_idx=1` `0x6f`), `CSS_ROOT_CUSTOM_PROPS_OK` (`90`), `verify_workflows_ui.mjs` (`7/7`), and `p17b_served_boot_asset_matches_ui_bundle_and_fits_1mib_budget` (`1/1` on `ea43a29f...`). `Reused evidence`: `76faa6d0... / 75ca9b0b...` (`P17-C` `verify_restored_transfer.py` `loss_count=0` & `xtask bundle::tests 4/4`); `7de843c8... / 5d03169b...` (`verify_offline_snapshot.py --rehydrate-copy` `14/14`). Explicit `pending`: `P17-B` packaging matrix (prior-schema upgrade, `nas-mediacenter`/`arr-ecosystem`, Compose — `runtime/packaging`) and out-of-scope site `P17-A/C/D/E` (`ops/transition`, `runtime/storage`, `runtime/perf`). |
 | [P18 · Handover and return](arr-rebuild/18-cutover.md#remaining-work) | **Disposable checks only (`p18_wave18_` on `d61fdfe4...`; full rehearsal `Reused evidence` `5d03169b...`) · LIVE CUTOVER BLOCKED** ([record](arr-rebuild/evidence/p18-candidate-2026-12-13.md)) | **Verified on `d61fdfe4...`:** `test_monarr_bin d49640cd...` (`p18_wave18_` compat-off native reopen `1/1`). `Reused evidence (76faa6d0... / 75ca9b0b...)`: disposable `verify_restored_transfer.py` (`loss_count=0`). `Reused evidence (7de843c8... / 5d03169b...)`: full shadow/cold-return rehearsal (`verify_restored_transfer.py` returning `monarr.p03_frozen` `f8044f4e...` + `verify_transfer_check.py` `18/18` — compiled **before** `#56`, `#63`/`#64`, Step 2 & Wave 4, **NOT** a final-binary pass, observing only single-process stop + `db checkpoint` + shadow dry-run with indexing/automation disabled). Explicit `pending` (`ops/transition + runtime/transition`): **unobserved independent external former-writer scheduler fencing (`P18-C`/`P18-D`)**, **final-binary `800abfa8...` full rehearsal**, and out-of-scope live site/cutover authorization (**zero live cutover authorized**). |
 
+</details>
+
 ## Delivery order
 
 The sequence above is the work queue. Dependencies explain when evidence can be accepted. P07 uses the already exercised direct provider and transfer subsets. P03, P04 and P05 later widen them and replay only the affected library paths. P09 owns archived torrents. P08 owns request fulfillment and incoming client protocols. P15 owns recorder arbitration used by P13. A TV installation may be assessed separately when its own prerequisites pass. Other product obligations stay open.
 
 ## First work to schedule
 
+1. **Identify the release pair.** Record the running and proposed artifacts, enabled modules, schema, mounts, workers and actual consumers. Compare the [packaged assets and module profiles](MONARR_RELIABILITY_PLAN.md#release-and-rollout). Repeat the P01, P02, P06 and P18 checks on the selected binaries.
+2. **Exercise the selected routes.** Run [first library acceptance](#first-library-acceptance) on disposable data. Test archive isolation on the target kernel, playback on the selected browser and hardware, and recovery while workers compete for resources. Record a missing dependency or skipped case explicitly.
+3. **Rehearse rollback.** Restore the database, vault key, configuration and corresponding files together. Verify the prior writer has stopped before starting a successor. Interrupt the switch and measure the time and data needed to return. Keep production changes outside the rehearsal.
+
+<details>
+<summary>Original Wave 4 follow-up list for the 13 December binaries</summary>
+
 1. **Completed Wave 4 NAS verification (`source_sha256 = d61fdfe4...`, `monarr = 800abfa8...`, `xtask = 4591fb50...`):** Closed `P17-B` Track 4A clean-room two-run byte-identical Bookworm `wasm-opt 108` UI reproducibility (`1,045,550 / 1,048,576 B`, `3,026 B` headroom, `externref` `table_idx=1` `0x6f`, `7/7` `verify_workflows_ui.mjs`, served-boot parity PASS), closed all `26` `Required` pinned HTTP API matrix gaps (`876/1,015` static inventory ONLY, `0` `Required` remaining), and passed all `24/24` focused Wave 4 tests (`0 failed`) across `bad2a433...`, `f9465b42...`, `dcb07be9...`, `ea43a29f...`, and `d49640cd...`.
 2. **Final-binary `800abfa8...` regression & packaging matrix (`pending`, `runtime/packaging + storage + db + ops/transition`):** Run full `P01`, `P02`, `P06` (`verify_retired_clients.py`), and `P18` full-rehearsal replays on `800abfa8...`, plus the `P17-B` packaging matrix (prior-schema upgrade, `nas-mediacenter`/`arr-ecosystem` feature profiles, and Compose validation).
 3. **Close deferred `pending` technical gaps before broad replacement claims:** Resolve direct `/usr/bin/bwrap` tests on a `bwrap`-equipped Linux environment (`P07`, `P09` `real_stored_rar`, `P05-F` hooks, `P12` `.cbr`), `P15-B` browser/hardware HLS proof, and independent external former-writer scheduler fencing (`P18-C`/`P18-D`).
 4. **Out of scope / gated live site qualification and authorized handover (`P00-D`, `P17-A/C/D/E`, `P18`):** Live site qualification (`P00-D` resolving `104` Seerr `Unknown` routes), live cutover, restricted pilot (`P13-B`), and hosted CI remain out of scope; keep live production libraries untouched until site inventory (`P00-D`), site budgets/mount/load qualification (`P17-A/C/D/E`), and separately authorized per-instance cutover/handback (`P18`) pass (`live release promotion & cutover BLOCKED`). Use [the isolated pilot guide](TV_WITH_QBITTORRENT.md) for the selected qBittorrent route.
+
+</details>
 
 ## First library acceptance
 
@@ -93,7 +144,9 @@ Use the [19 phase results](arr-rebuild/README.md#delivery-sequence) and the [ope
 
 ## Closing compatibility gaps
 
-All 95 workflows have linked tests (`808` fixtures), and `876 / 1,015` pinned HTTP API operations have case-sensitive static path matches (`Sonarr 221/226`, `Radarr 220/228`, `Prowlarr 113/118`, `Seerr 100/217`, `Lidarr 222/226`; up from `237 / 1,015` at the immutable [13 December audit](arr-rebuild/evidence/status-2026-12-13.md#operation-groups); Readarr is archived with `0` pinned live ops). **These counts establish static inventory ONLY — never runtime parity.** Per [P00-B triage](arr-rebuild/evidence/consumer-scope.md), the remaining `139` unmatched matrix operations are never blanket-labeled "optional"; after Wave 4 closed all `26` `Required` matrix gaps (`5` Radarr remote path mappings + `21` Seerr native `Requests`/blocklist/override/`watch_data` routes), the `139` unmatched matrix ops separate into **`0` `Required`**, **`35` `Denied`** by design / retired legacy coupling (`14` Sonarr/Lidarr/Prowlarr shutdown/restart/backup-restore, `8` Radarr updater/backup, `13` Seerr external Sonarr/Radarr/Tautulli settings), and **`104` `Unknown`** (Seerr routes awaiting `P00-D` site overlay — `0` assumed `Unused`), alongside the `48` non-matrix operations (`19` `/login*` + `12` legacy web UI `Denied`; `/ping`, `/api`, `.ics`, and Prowlarr aliases tracked separately). Verify runtime behavior on each critical caller before claiming compatibility.
+The [13 December Wave 4 inventory](arr-rebuild/evidence/p00-candidate-2026-12-13.md) found a matching method and path for 876 of 1,015 pinned HTTP operations, up from 237 at the [initial audit](arr-rebuild/evidence/status-2026-12-13.md#operation-groups). It also linked 808 fixtures across 95 workflows. For the current checkout, [rebuild the inventory](arr-rebuild/evidence/README.md#reproduce-the-inventory).
+
+The [consumer review](arr-rebuild/evidence/consumer-scope.md) resolved the 26 known required gaps on that candidate. It classified 35 other operations as denied by design and left 104 Seerr operations unresolved until actual callers could be identified. It tracked 48 additional operations outside the matrix. For every required caller, verify the permissions, request and response formats, side effects and recovery on the proposed build.
 
 A native equivalent can replace an app for a user while a third-party client still needs its original protocol. Record both decisions. An unsupported required behavior remains a gap even if Monarr safely refuses it. Keep the [ecosystem list](arr-rebuild/README.md#coverage-map) open for every unverified service, helper, format and client.
 

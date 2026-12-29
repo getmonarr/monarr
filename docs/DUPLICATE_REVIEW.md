@@ -1,6 +1,17 @@
 # Review duplicates and free disk space
 
-**Choose how to handle the extra copy.** To keep the option to restore it, start with a single title in All Media. To free space by permanently deleting replaced files, go to [Library → Duplicates](#delete-replaced-files-across-the-library). That screen skips recovery.
+[Documentation](README.md) · [Library basics](MONARR_IN_PLAIN_ENGLISH.md) · [Disk space report](REPLACEMENT_SPACE.md)
+
+Before removing a copy, play the version you plan to keep. Check its language, subtitles, edition and ending. The smallest file or the one closest to your target resolution may be missing something you care about.
+
+| Goal | Start here | Can I undo it? |
+| --- | --- | --- |
+| Compare two copies of one title | [Move a copy to recovery](#move-a-copy-to-recovery) | Yes, if the original path is clear and the saved file still matches. This keeps the bytes on disk. |
+| Free space after checking a recovered copy | [Permanently delete reviewed copies](#permanently-delete-reviewed-copies) | No. Only selected copies in recovery are erased. |
+| Clean up replacements across shows | [Delete replaced files across the library](#delete-replaced-files-across-the-library) | No. This skips recovery and can stop seeding an entire season pack. |
+| Resolve a warning after an interruption | [Check the files again](#if-cleanup-was-interrupted) | The check reconciles records and leaves the files in place. |
+
+## Move a copy to recovery
 
 Open **Library → All Media**, choose **Duplicates** under **All copies**, then choose **Review duplicates** on a poster or table row. Clear other filters first to see every title. A series with 10 episodes and 20 files might have 10 extra copies. Some may need to stay.
 
@@ -20,7 +31,7 @@ Open **Library → All Media**, choose **Duplicates** under **All copies**, then
 
 Monarr verifies both files against the checksums and identities recorded at the move, compares their tracks again and checks for playback, transfers and protection rules. It removes one file at a time. **Stop after this file** prevents later deletions. A failed check or lost response stops the batch. Review the refreshed list before trying again.
 
-The result counts confirmed deletions and shows their combined file size. Snapshots, shared storage blocks or open files can reduce or delay the increase in available space. Monarr retains the superseded catalog record and deletion history.
+The result counts confirmed deletions and shows their combined file size. Snapshots, shared blocks or open files can [delay or reduce the space you recover](REPLACEMENT_SPACE.md#read-the-storage-report). Monarr retains the superseded catalog record and deletion history.
 
 An older recovery entry without a record of the kept copy can be restored and reviewed again. If a deletion was interrupted, Monarr blocks further deletion of that entry. **Restore** is available only when Monarr can still verify the recovery file and safely return it to its original location.
 
@@ -35,13 +46,17 @@ Open **Library → Duplicates** (`/library/duplicates`) or choose **Open duplica
 
 For same-resolution TV duplicates (such as a `720p WEB-DL` and a `720p BluRay` of the same episode), Monarr proposes keeping the smaller file. It only deletes the larger file after checking seeding rules, duration, checksums and tracks. If the larger copy has an extra audio or subtitle track, Monarr keeps both. It compares track counts by language and flags such as commentary, forced captions and hearing impairment. It cannot judge the content of two tracks with identical labels. If the larger file is still held by seeding rules or hit-and-run protections, it stays under **Kept for now**. When the larger file held the episode pointer, Monarr atomically repoints the episode to the smaller kept copy inside the same database transaction.
 
-A file is ready when all of these are true:
+### What makes a file eligible
 
-* Off-target replacements: the smaller copy at your target resolution is verified (same episode, matching running time and at least the same audio languages). Same-resolution duplicates: both files match resolution, running time and checksums, and the smaller copy keeps every audio language.
+Monarr checks all of the following before offering deletion.
+
+* For a replacement at your target resolution, the smaller copy must cover the same episode, run for the same duration and keep at least the same audio languages. For a same-resolution pair, Monarr also verifies the saved checksums and compares the track details.
 * The file has no torrent, or exactly one, and that torrent has met its seeding goals with enough other seeders. Protected tags, categories and hit-and-run rules still apply.
 * The smaller copy has a subtitle in every language that Monarr saved for the larger file, either as its own file or as a text track inside the video. Forced subtitles and subtitles for the hard of hearing only match their own kind.
 * No other file shares its name, and nothing else on disk shares its data except that torrent's download.
 * No other video could be the same episode. A video that Monarr could not match to an episode holds only the episode its name states. If the name is unclear, it holds the whole show. The reason names the video.
+
+### What happens to subtitles and seeding
 
 **Subtitles go with their video.** Subtitle files that Monarr saved for the larger file are deleted right after it. The copy you keep and its subtitles are never touched. A companion file that Monarr did not add, such as artwork or your own subtitle, keeps the larger file in place.
 

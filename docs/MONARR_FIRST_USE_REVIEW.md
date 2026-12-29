@@ -1,6 +1,15 @@
 # Monarr on the first visit
 
-From **Home**, choose **Set up Monarr**. If you dismissed the welcome panel, open **Manage** (on a phone, **More → Manage**). This opens **Setup & modules**. For shows already on disk, choose **Browse my existing library** and check your folder. Open **Library → All Media → Import folders** to review paths and title counts. You can leave automatic downloads off and connect a downloader later.
+[Documentation](README.md) · [Invited users](#if-someone-invited-you) · [Before you confirm](#before-you-confirm) · [Phone review](#what-changed-on-a-phone) · [Repeat the checks](#how-to-repeat-the-comparison)
+
+## Start with a folder you know
+
+1. From **Home**, choose **Set up Monarr**. If you dismissed the welcome panel, open **Manage** or **More → Manage** on a phone.
+2. In **Setup & modules**, choose **Browse my existing library** and check the folder path as Monarr sees it.
+3. Open **Library → All Media → Import folders**. Compare the paths and title counts with the folder you chose. Leave automatic downloads off while reviewing the import.
+4. Open one imported title. Check the edition and try playback with the account that will use it. If a title is missing, check the [library walkthrough](MONARR_IN_PLAIN_ENGLISH.md) before connecting a downloader.
+
+The screen review below records interface behavior. The [first-time user study](#what-still-needs-a-first-time-user) is still open.
 
 ## Walk through the screens
 

@@ -1,8 +1,17 @@
-# Try native TV with qBittorrent
+# Try one TV series with qBittorrent
 
-In the native replacement order, Monarr owns TV discovery, release ranking, and backlog/wanted tracking, sends selected torrents to qBittorrent, and imports episodes onto the media filesystem. qBittorrent downloads and seeds them. The only external dependencies for this pilot are your existing qBittorrent Web UI, direct Torznab provider(s), and the media filesystem. No running Sonarr instance is required (`enable_sonarr_compat = false`), and there is no fallback for old queue names—use a fresh, dedicated pilot category.
+[Documentation](README.md) · [Client setup](QBITTORRENT_INTEGRATION.md) · [Independent movie trial](#check-an-independent-movie-profile)
 
-**Start with the connection check.** It signs in to qBittorrent and reads version information. The optional source check also reads the category, save path and provider capabilities. Keep the isolated pilot read-only by default (`read_only = true`, `allowed_write_categories = []`, `tv_automation_enabled = false`, `tv_automation_dry_run = true`); granting writes to a single category or enabling automation requires separate, explicit configuration changes. This guide covers isolated validation only—no deployment or live switch. The [isolated trial](arr-rebuild/evidence/execution-2026-12-12.md#standalone-tv-with-qbittorrent) used synthetic episodes and two disposable qBittorrent 5.0.4 profiles. Your server and library have not been tested.
+Monarr can find releases, rank them, track missing episodes and import completed files. qBittorrent downloads and seeds the chosen release. This trial uses an existing qBittorrent Web UI, an authorized Torznab provider and an isolated filesystem layout. Sonarr can stay offline. Use a dedicated category with no other manager watching it.
+
+| Stage | What it does | Stop here if… |
+| --- | --- | --- |
+| [Connection check](#check-the-connection) | Signs in to the client and reads version information. | You only need to check credentials and paths. |
+| [Source check](#check-the-category-and-provider) | Reads the category, save path, client preferences and provider capabilities. | You want read-only validation. Neither check submits a torrent. |
+| [Manual trial](#try-one-series-manually) | Saves one series and submits the release you choose. | The import, episode mapping or seeding source cannot be verified. |
+| [Scheduler preview](#preview-scheduled-downloads) | Compares candidate releases and quality decisions. | You want to keep automatic submissions disabled. |
+
+Start with `read_only = true`, `allowed_write_categories = []` and TV automation disabled. The [isolated trial](arr-rebuild/evidence/execution-2026-12-12.md#standalone-tv-with-qbittorrent) used synthetic episodes and two disposable qBittorrent 5.0.4 profiles. Repeat the checks in your own environment before any handoff.
 
 ## Review an existing library offline
 
@@ -18,6 +27,8 @@ Use one JSON object per library. Its `series` or `movie` array supplies unique p
 The separate `monarr import-arr --kind sonarr --snapshot /pilot/series.json` command previews a flat JSON **array** of catalog rows. Only `import-arr --apply` writes those rows into the configured database. The rows start inactive. Neither command transfers live downloads or enables automatic searches.
 
 ## Prepare an isolated profile
+
+Use a build with `bt-external`, `media-tv` and, for source checks, `indexers`. The movie variant needs `media-movies`. The [checks](../bin/monarr/src/tv_check.rs) require a client in `external` mode and an exact instance ID.
 
 Use an absolute, private directory with four existing subdirectories named `data`, `downloads`, `staging` and `tv`. Keep the pilot separate from any managed library, existing download roots and watch folders. Put `downloads` and `tv` on the same filesystem to allow hardlinks.
 
@@ -154,9 +165,11 @@ Use a separate private copy of the template with its own data, database, staging
 
 Run `monarr -c /path/to/monarr-movie-pilot/monarr.toml movie-check --instance pilot-qbit --password-stdin --check-sources`. Look for `source_checks.torznab_movie_capable`. A TV-only provider fails this check. The movie check also works without `--check-sources`. Neither check starts an importer or changes a torrent.
 
-Before trying a manual TV grab, verify that the dedicated `tv-pilot` category saves into the pilot download directory and that no other manager watches it.
-
 ## Try one series manually
+
+**This stage writes to the pilot database and can submit a real download.** Return to the TV profile. Confirm that the dedicated `tv-pilot` category saves into the pilot download directory and no other manager watches it. Store the client password privately for the daemon. The preflight prompt does not persist credentials.
+
+To permit submissions only to this category, change `allowed_write_categories` to `["tv-pilot"]` under `[clients.qbittorrent]` and keep `read_only = true`. Leave `tv_automation_enabled = false`. Repeat the connection and source checks. Expect `tv_category_write_allowed: true`. Return the list to `[]` and restart the pilot when you want to withdraw this permission.
 
 Run `monarr -c /path/to/monarr-pilot/monarr.toml check`, then `monarr -c /path/to/monarr-pilot/monarr.toml serve`. Keep the bind address on loopback. Use a local API client with `Authorization: Bearer <private web token>` and JSON bodies under `http://127.0.0.1:8787/api/v1`.
 
@@ -173,9 +186,9 @@ Run `monarr -c /path/to/monarr-pilot/monarr.toml check`, then `monarr -c /path/t
 
 For a series with a missing episode, send `POST /tv/rss-sync?dry_run=true` with an empty JSON object. Compare `would_grab` against interactive search. Check the episode targets, quality, score and policy revision. Resolve any differences before allowing automatic submissions.
 
-In the planned browser flow, optional native preview endpoints—`POST /api/v1/wanted/missing/search` and the wanted cutoff search endpoint—use `expected_selection_revision` to preview missing or cutoff candidates and reject stale selections before submitting a grab. Treat this new native wanted control as pending integration verification; it was not part of the isolated trial below.
+For a separate backlog preview, use `POST /api/v1/wanted/missing/search` or `POST /api/v1/wanted/cutoff/search` with `{"kind":"tv","limit":1,"preview_only":true}`. Omit `expected_selection_revision` during preview. The [API handler](../crates/monarr-web/src/handlers_media.rs) requires that field only for live requests, using the exact `selection_revision` returned by the preview. A changed selection returns HTTP 409. Review again before considering a live request. The earlier isolated trial did not cover this workflow.
 
-To limit the scheduler to one series, stop the pilot and edit the existing `[media]` section. Set `tv_torrent_instance = "pilot-qbit"` and `tv_canary_item_ids = ["<returned series id>"]`. Substitute the exact ID from the pilot catalog. An empty list lets the scheduler consider every monitored series. Set `tv_automation_enabled = true`, keep `tv_automation_dry_run = true`, then check the configuration and restart. Only grant `allowed_write_categories = ["tv-pilot"]` and change the dry-run setting to false as separate explicit steps when you want automatic grabs in the dedicated pilot category.
+To limit the scheduler to one series, stop the pilot and edit the existing `[media]` section. Set `tv_torrent_instance = "pilot-qbit"` and `tv_canary_item_ids = ["<returned series id>"]`. Substitute the exact ID from the pilot catalog. An empty list lets the scheduler consider every monitored series. Set `tv_automation_enabled = true`, keep `tv_automation_dry_run = true`, then check the configuration and restart. While testing schedules, you can withdraw the manual submission exception by returning `allowed_write_categories` to `[]`. Automatic grabs need both a writable category and `tv_automation_dry_run = false`. Review each change separately.
 
 The [scheduled rehearsal](arr-rebuild/evidence/execution-2026-12-12.md#scheduled-tv-and-recovery) covered a lost reply, an occupied destination and duplicate hashes on two downloaders. Without a clear owner Monarr can hold the job across restarts. Check both clients before resubmitting. A [second run with sealed credentials](arr-rebuild/evidence/execution-2026-12-12.md#scheduled-tv-with-credentials-in-the-vault) recovered both episodes on two isolated qBittorrent 5.0.4 profiles. It used no external TV manager.
 

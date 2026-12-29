@@ -1,6 +1,10 @@
 # Phase 02 · Give every job one durable owner
 
-[Program](README.md) · Depends on [P01](01-safety.md) · Core, database, kernel and runtime maintainers
+[Phase index](README.md#delivery-sequence) · [Remaining work](#remaining-work) · [Recorded checks](#recorded-checks) · [December evidence](evidence/ownership-and-recovery.md)
+
+**If a client accepts a submission but its reply disappears, how does recovery avoid a second download?**
+
+Depends on [P01](01-safety.md) · Core, database, kernel and runtime maintainers
 
 SQLite, the filesystem and a remote downloader cannot share one commit. A response can disappear after a successful add. A process can die after installing a file. Persist intent before the external effect, then reconcile observed facts before retrying. Aim for one logical outcome under repeat delivery.
 
@@ -8,7 +12,7 @@ SQLite, the filesystem and a remote downloader cannot share one commit. A respon
 
 [Delivery plan](DELIVERY.md) · R01 admission and R04/R05 transfers. A completion event may be repeated or lost. Durable state must decide whether the exact binding, attempt and output can still commit. P00-A supplied the local fixtures. P01 identified the writers to check again on the intended installation.
 
-**Next check.** Use the P07 failed-repair claim as the next interruption boundary. Retain the four existing claim and receipt results. [All phases](README.md#delivery-sequence)
+**Next check.** Interrupt the [P07 repair workflow](07-tv-and-movies.md#remaining-work) after it records a claim and before it starts a replacement search. Retain the four existing claim and receipt results.
 
 ## Remaining work
 

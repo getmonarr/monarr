@@ -135,10 +135,15 @@
   function applyTheme(theme, options) {
     const opts = options || {};
     const normalized = theme === 'light' ? 'light' : 'dark';
+    // Swap ink and background together so controls stay legible in both themes.
+    document.documentElement.classList.add('changing-theme');
     document.documentElement.dataset.theme = normalized;
     const metaTheme = document.querySelector('meta[name="theme-color"]');
     if (metaTheme) metaTheme.setAttribute('content', normalized === 'light' ? '#f3f5f8' : '#070a0f');
     syncThemeControls(normalized);
+    requestAnimationFrame(() => requestAnimationFrame(() => {
+      document.documentElement.classList.remove('changing-theme');
+    }));
 
     if (opts.persist) {
       safeStorageSet(THEME_STORAGE_KEY, normalized);
@@ -485,25 +490,25 @@
       }
 
       if (matchedPreset === 'full') {
-        cargoCmdEl.textContent = 'cargo build --release -p monarr';
+        cargoCmdEl.textContent = 'cargo build --release --locked -p monarr';
         dockerCmdEl.textContent = 'MONARR_FEATURES=full docker compose up -d --build';
       } else if (matchedPreset === 'nas-mediacenter') {
         cargoCmdEl.textContent =
-          'cargo build --release -p monarr --no-default-features --features nas-mediacenter';
+          'cargo build --release --locked -p monarr --no-default-features --features nas-mediacenter';
         dockerCmdEl.textContent = 'MONARR_FEATURES=nas-mediacenter docker compose up -d --build';
       } else if (ordered.length === 0) {
-        cargoCmdEl.textContent = 'cargo build --release -p monarr --no-default-features';
+        cargoCmdEl.textContent = 'cargo build --release --locked -p monarr --no-default-features';
         dockerCmdEl.textContent = 'MONARR_FEATURES=none docker compose up -d --build';
       } else {
         const joined = ordered.join(',');
         cargoCmdEl.textContent =
-          'cargo build --release -p monarr --no-default-features --features "' + joined + '"';
+          'cargo build --release --locked -p monarr --no-default-features --features "' + joined + '"';
         dockerCmdEl.textContent = 'MONARR_FEATURES="' + joined + '" docker compose up -d --build';
       }
 
       if (shouldAnnounce) {
         announce(
-          'Profile set to ' + matchedPreset + ' with ' + ordered.length + ' of ' + ALL_FEATURES.length + ' modules enabled.'
+          'Profile set to ' + matchedPreset + ' with ' + ordered.length + ' of ' + ALL_FEATURES.length + ' modules selected.'
         );
       }
     }
@@ -544,7 +549,6 @@
     initCopyButtons();
     initTabGroup('data-preview-tab', 'data-preview-panel');
     initTabGroup('data-deploy-tab', 'data-deploy-panel');
-    initTabGroup('data-hero-cmd-tab', 'data-hero-cmd-panel');
     initFeatureBuilder();
   }
 

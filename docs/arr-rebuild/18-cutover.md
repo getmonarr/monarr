@@ -1,6 +1,10 @@
 # Phase 18 · Transfer ownership one instance at a time
 
-[Program](README.md) · Depends on [P17](17-release-readiness.md) for each candidate · Transition and operations maintainers
+[Phase index](README.md#delivery-sequence) · [Remaining work](#remaining-work) · [Recorded checks](#recorded-checks) · [December evidence](evidence/p18-candidate-2026-12-13.md)
+
+**Can the old writer hand over its work and take it back after interruption without duplicate jobs or missing files?**
+
+Depends on [P17](17-release-readiness.md) for each candidate · Transition and operations maintainers
 
 Discovery shows what exists. Retirement requires proof that every obligation of a specific instance has another verified owner. Preserve one writer per resource throughout migration. These are implementation and rehearsal instructions. Applying them to a live deployment requires separate authorization.
 
@@ -8,7 +12,7 @@ Discovery shows what exists. Retirement requires proof that every obligation of 
 
 [Delivery plan](DELIVERY.md) · R11 qualification, with R04 and R05 for client routing. The safety property is at most one writer per resource and no missing accepted job. A short pause with zero writers is safe if the queue survives. Test the runtime path early on disposable fixtures. The full handback rehearsal follows P17-E.
 
-**Current installation decision.** The [live Monarr handoff](evidence/acquisition-cutover-2026-12-16.md#live-handoff-complete-for-this-installation) is complete for existing TV, movie and import work. One successor runs the existing schedules. Retain the consumed movie claim, 53 seeds, four protected absences and [episode reservations for six monitored series](evidence/acquisition-cutover-2026-12-16.md#reviewed-episode-orders). Outstanding duties still block reassignment and retirement. The [seven historical assignments](evidence/acquisition-cutover-2026-12-16.md#seven-historical-assignments) are reconciled and the scheduled BTN feed has succeeded. Keep general cleanup locked. Only the scoped withdrawal policy may retire a proven obsolete copy. The remaining project-wide work below is independent of that installation decision. See the [operating plan](evidence/cutover-rehearsal-2026-12-16.md) and [all phases](README.md#delivery-sequence).
+**Current installation decision.** The [live Monarr handoff](evidence/acquisition-cutover-2026-12-16.md#live-handoff-complete-for-this-installation) is complete for existing TV, movie and import work. One successor runs the existing schedules. Retain the consumed movie claim, 53 seeds, four protected absences and [episode reservations for six monitored series](evidence/acquisition-cutover-2026-12-16.md#reviewed-episode-orders). Outstanding duties still block reassignment and retirement. The [seven historical assignments](evidence/acquisition-cutover-2026-12-16.md#seven-historical-assignments) are reconciled and the scheduled BTN feed has succeeded. Keep general cleanup locked. Only the scoped withdrawal policy may retire a proven obsolete copy. The remaining project-wide work below is independent of that installation decision. See the [operating plan](evidence/cutover-rehearsal-2026-12-16.md) for the limits of that decision.
 
 ## Remaining work
 

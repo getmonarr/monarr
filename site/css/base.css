@@ -9,6 +9,7 @@
 
 html {
   scroll-behavior: smooth;
+  scroll-padding-top: 1rem;
 }
 
 html, body {
@@ -66,6 +67,10 @@ code, pre, kbd, .mono {
 
 [hidden] {
   display: none !important;
+}
+
+.changing-theme * {
+  transition: none !important;
 }
 
 /* Accessibility Helpers */

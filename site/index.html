@@ -3,21 +3,22 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <title>Monarr — Single-Binary Rust *arr Stack, qBittorrent Control Plane &amp; MCP Server</title>
-  <meta name="description" content="Monarr consolidates 26 runtime *arr modules (28 compile-time Cargo flags), deep qBittorrent 4.x/5.x fleet orchestration, Usenet, cross-seeding, media serving, and a 2-phase MCP server into one static Rust binary backed by SQLite WAL and a <= 2 MiB Leptos WASM UI.">
+  <title>Monarr — Self-hosted media automation</title>
+  <meta name="description" content="Browse your media, track new episodes and manage downloads and playback on your own server. Get started with Docker Compose or Rust.">
   <meta name="theme-color" content="#070a0f">
   <link rel="canonical" href="https://getmonarr.com/">
 
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="Monarr">
-  <meta property="og:title" content="Monarr — One Static Rust Binary for Your Entire *arr Stack">
-  <meta property="og:description" content="26 runtime modules (28 full Cargo flags) across 6 archetypes on one exclusive SQLite WAL substrate, with BEP-27 strict compliance, POSIX inode provenance, and 2-phase MCP governance.">
+  <meta property="og:title" content="Monarr — Self-hosted media automation">
+  <meta property="og:description" content="Browse your media, track new episodes and manage downloads and playback on your own server. Get started with Docker Compose or Rust.">
   <meta property="og:url" content="https://getmonarr.com/">
   <meta property="og:image" content="https://getmonarr.com/assets/brand/og-image.png">
+  <meta property="og:image:alt" content="Monarr — Your media, on your server. Three illustrated media covers.">
 
   <meta name="twitter:card" content="summary_large_image">
-  <meta name="twitter:title" content="Monarr — Single-Binary Rust *arr Stack &amp; MCP Control Plane">
-  <meta name="twitter:description" content="Single static Rust binary (#![forbid(unsafe_code)]), zero Node.js runtime, <= 2 MiB Leptos WASM UI, SQLite WAL, and native MCP.">
+  <meta name="twitter:title" content="Monarr — Self-hosted media automation">
+  <meta name="twitter:description" content="Browse your media, track new episodes and manage downloads and playback on your own server. Get started with Docker Compose or Rust.">
   <meta name="twitter:image" content="https://getmonarr.com/assets/brand/og-image.png">
 
   <link rel="icon" href="assets/brand/favicon.ico" sizes="any">
@@ -47,7 +48,8 @@
       <nav class="site-nav" aria-label="Primary">
         <a class="nav-link active" href="index.html" aria-current="page">Overview</a>
         <a class="nav-link" href="architecture.html">Architecture</a>
-        <a class="nav-link" href="brand.html">Brand Kit</a>
+        <a class="nav-link" href="brand.html">Brand kit</a>
+        <a class="nav-link" href="https://github.com/getmonarr/monarr/tree/main/docs">Docs</a>
         <a class="nav-link" href="https://github.com/getmonarr/monarr" target="_blank" rel="noopener noreferrer">GitHub</a>
       </nav>
 
@@ -66,7 +68,7 @@
           </svg>
           <span data-theme-label>Light</span>
         </button>
-        <a class="btn btn-primary" href="#quickstart">Deploy Monarr</a>
+        <a class="btn btn-primary" href="#quickstart">Get started</a>
         <button type="button" class="mobile-menu-btn" data-mobile-nav-toggle aria-expanded="false" aria-controls="mobile-drawer" aria-label="Open navigation menu">
           <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <line x1="3" y1="6" x2="21" y2="6"></line>
@@ -80,324 +82,215 @@
     <nav id="mobile-drawer" class="mobile-drawer" aria-label="Mobile navigation" aria-hidden="true">
       <a class="nav-link active" href="index.html" aria-current="page">Overview</a>
       <a class="nav-link" href="architecture.html">Architecture</a>
-      <a class="nav-link" href="brand.html">Brand Kit</a>
+      <a class="nav-link" href="brand.html">Brand kit</a>
+      <a class="nav-link" href="https://github.com/getmonarr/monarr/tree/main/docs">Docs</a>
       <a class="nav-link" href="https://github.com/getmonarr/monarr" target="_blank" rel="noopener noreferrer">GitHub</a>
-      <a class="btn btn-primary" href="#quickstart">Deploy Monarr</a>
+      <a class="btn btn-primary" href="#quickstart">Get started</a>
     </nav>
   </header>
 
   <main id="main-content">
-    <!-- 1. Hero + Orbital Swarm Telemetry Globe -->
     <section class="hero-section" aria-labelledby="hero-heading">
       <div class="container hero-grid">
         <div class="hero-copy">
-          <div class="hero-badges">
-            <span class="badge badge-accent">v0.1.3 · MIT OR Apache-2.0</span>
-            <span class="badge badge-ok">#![forbid(unsafe_code)]</span>
-            <span class="badge badge-violet">Native MCP</span>
-          </div>
-
-          <h1 id="hero-heading" class="hero-title">
-            One Static Rust Binary. <span class="hero-title-accent">Your Entire *arr Stack.</span>
-          </h1>
-
-          <p class="hero-lead">
-            Monarr consolidates fragmented .NET, Python, and Node.js media daemons onto one shared SQLite WAL database and EventBus—uniting catalog automation, indexer quota lanes, deep qBittorrent 4.x/5.x fleet orchestration, cross-seeding, HnR protection, a &lt;= 2 MiB Leptos WASM console, and a 2-phase MCP server.
-          </p>
-
-          <div class="hero-quick-cmd">
-            <div class="hero-cmd-bar">
-              <div class="hero-cmd-tabs" role="tablist" aria-label="Hero Quickstart Command">
-                <button type="button" id="hero-tab-docker" class="hero-cmd-tab active" role="tab" aria-selected="true" aria-controls="hero-panel-docker" data-hero-cmd-tab="docker" tabindex="0">Docker</button>
-                <button type="button" id="hero-tab-cargo" class="hero-cmd-tab" role="tab" aria-selected="false" aria-controls="hero-panel-cargo" data-hero-cmd-tab="cargo" tabindex="-1">Cargo</button>
-              </div>
-              <span class="globe-hint">Zero Node.js · Port 8787</span>
-            </div>
-            <div id="hero-panel-docker" class="hero-cmd-body" role="tabpanel" aria-labelledby="hero-tab-docker" data-hero-cmd-panel="docker">
-              <code id="hero-docker-cmd" class="hero-cmd-code">docker compose up -d --build</code>
-              <button type="button" class="copy-btn" data-copy-target="hero-docker-cmd" aria-label="Copy Docker Compose command">Copy</button>
-            </div>
-            <div id="hero-panel-cargo" class="hero-cmd-body" role="tabpanel" aria-labelledby="hero-tab-cargo" data-hero-cmd-panel="cargo" hidden>
-              <code id="hero-cargo-cmd" class="hero-cmd-code">cargo run -p monarr -- serve --bind 127.0.0.1:8787</code>
-              <button type="button" class="copy-btn" data-copy-target="hero-cargo-cmd" aria-label="Copy Cargo run command">Copy</button>
-            </div>
-          </div>
-
+          <p class="section-eyebrow">Self-hosted media automation</p>
+          <h1 id="hero-heading" class="hero-title">Your media,<br><span class="hero-title-accent">on your server.</span></h1>
+          <p class="hero-lead">Monarr brings your library, downloads and playback together. Browse what you own, follow a series and choose which episodes to download automatically.</p>
           <div class="hero-actions">
-            <a class="btn btn-primary" href="#quickstart">Deploy Monarr</a>
-            <a class="btn btn-secondary" href="architecture.html">Explore Architecture</a>
+            <a class="btn btn-primary" href="#quickstart">Set up Monarr <span aria-hidden="true">↓</span></a>
+            <a class="btn btn-secondary" href="https://github.com/getmonarr/monarr/blob/main/docs/MONARR_IN_PLAIN_ENGLISH.md">Read the guide</a>
           </div>
-
-          <div class="hero-metrics" aria-label="Verified architecture metrics">
-            <div class="hero-metric">
-              <span class="hero-metric-val">6 / 26</span>
-              <span class="hero-metric-lbl">Archetypes / Runtime modules (28 flags)</span>
-            </div>
-            <div class="hero-metric">
-              <span class="hero-metric-val">EXCLUSIVE</span>
-              <span class="hero-metric-lbl">SQLite WAL + FULL sync</span>
-            </div>
-            <div class="hero-metric">
-              <span class="hero-metric-val">&lt;= 2 MiB</span>
-              <span class="hero-metric-lbl">Gzipped Leptos WASM UI</span>
-            </div>
-            <div class="hero-metric">
-              <span class="hero-metric-val">4.x / 5.x</span>
-              <span class="hero-metric-lbl">qBittorrent Sync Engine</span>
-            </div>
-          </div>
+          <p class="hero-meta">Open source <span aria-hidden="true">·</span> Built in Rust <span aria-hidden="true">·</span> Docker or Cargo</p>
         </div>
-
-        <aside class="globe-stage-card" aria-label="Orbital swarm telemetry preview">
-          <div class="globe-stage-header">
-            <span class="globe-stage-title">
-              <span class="pulse-dot" aria-hidden="true"></span>
-              Orbital Swarm Telemetry
-            </span>
-            <div class="globe-stage-flags">
-              <span class="badge badge-ok">BEP-27 Strict</span>
-              <span class="badge badge-info">Zero-IP</span>
-            </div>
-          </div>
-          <div class="globe-canvas-wrap">
-            <canvas id="hero-globe-canvas" role="img" aria-label="Interactive 3D orbital swarm telemetry globe illustrating Monarr zero-IP node topology and geodesic peer arcs"></canvas>
-          </div>
-          <div class="globe-stage-footer">
-            <div class="globe-legend">
-              <span class="legend-item"><span class="legend-swatch swatch-inbound" aria-hidden="true"></span>Inbound</span>
-              <span class="legend-item"><span class="legend-swatch swatch-outbound" aria-hidden="true"></span>Outbound</span>
-              <span class="legend-item"><span class="legend-swatch swatch-mcp" aria-hidden="true"></span>MCP Route</span>
-              <span class="legend-item"><span class="legend-swatch swatch-seed" aria-hidden="true"></span>Seed OK</span>
-            </div>
-            <span class="globe-hint">Drag to orbit</span>
-          </div>
-        </aside>
+        <div class="hero-art">
+          <img src="assets/brand/monarr-library.svg" alt="" width="640" height="520" fetchpriority="high">
+        </div>
       </div>
     </section>
 
-    <!-- 2. Interactive 6-Archetype / 26-Module Stack Consolidation & Build Profile Builder -->
-    <section id="feature-builder" class="section-band" aria-labelledby="builder-heading">
+    <section class="library-tour" aria-label="Library guides">
+      <div class="container tour-grid">
+        <article>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6a2 2 0 0 1 2-2h5l3 3h6a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2ZM3 11h18"/></svg>
+          <h2>Start with a folder</h2>
+          <p>Preview the titles Monarr finds in your library. You can browse them before connecting a download client.</p>
+          <a href="https://github.com/getmonarr/monarr/blob/main/docs/MONARR_FIRST_USE_REVIEW.md">Tour the library →</a>
+        </article>
+        <article>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h7m5 0h6M3 12h12m5 0h1M3 18h2m5 0h11"/><circle cx="12.5" cy="6" r="2.5"/><circle cx="17.5" cy="12" r="2.5"/><circle cx="7.5" cy="18" r="2.5"/></svg>
+          <h2>Choose what to follow</h2>
+          <p>Try one show with qBittorrent. Pick a release by hand or let your quality profile guide future downloads.</p>
+          <a href="https://github.com/getmonarr/monarr/blob/main/docs/TV_WITH_QBITTORRENT.md">Connect a client →</a>
+        </article>
+        <article>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="4" width="20" height="16" rx="3"/><path d="m10 8 6 4-6 4Z"/></svg>
+          <h2>Play it in your browser</h2>
+          <p>Stream a compatible file directly, select an audio track or add captions. Monarr can convert the sound while keeping the original video.</p>
+          <a href="https://github.com/getmonarr/monarr/blob/main/docs/NATIVE_PLAYBACK.md">Check playback support →</a>
+        </article>
+      </div>
+    </section>
+
+    <section id="quickstart" class="section-band" aria-labelledby="quickstart-heading">
       <div class="container">
         <div class="section-head">
-          <span class="section-eyebrow">Modular Cargo Architecture</span>
-          <h2 id="builder-heading" class="section-title">Six Archetypes. Twenty-Six Runtime Modules (28 Cargo Flags).</h2>
+          <span class="section-eyebrow">Installation</span>
+          <h2 id="quickstart-heading" class="section-title">Run Monarr locally</h2>
           <p class="section-lead">
-            Ship the full media automation platform in one binary (<code>full</code>: 26 runtime modules, 28 Cargo flags including <code>maker</code> and <code>reader-check</code>), select <code>nas-mediacenter</code> (21 modules, 23 flags) for lean NAS / Plex deployments, or strip down to headless <code>bt-external,mcp</code>. Any compiled module can also be toggled cleanly at runtime.
+            Start with Docker Compose or a Rust checkout. If you already run Monarr, read the <a href="https://github.com/getmonarr/monarr/blob/main/docs/OPERATIONS.md#upgrading-the-runtime">upgrade guide</a> before replacing your installation.
           </p>
         </div>
 
-        <div class="builder-toolbar" role="region" aria-label="Cargo build profile presets">
-          <div class="preset-group">
-            <button type="button" class="preset-btn active" data-profile-preset="full" aria-pressed="true">Full Stack (26 modules · 28 flags)</button>
-            <button type="button" class="preset-btn" data-profile-preset="nas-mediacenter" aria-pressed="false">NAS MediaCenter (21 modules · 23 flags)</button>
-            <button type="button" class="preset-btn" data-profile-preset="qbit-mcp" aria-pressed="false">Headless qBit + MCP (2)</button>
-            <button type="button" class="preset-btn" data-profile-preset="custom" aria-pressed="false">Custom</button>
-          </div>
-          <span id="feature-count-badge" class="badge badge-accent">26 / 26 runtime modules · full</span>
+        <div class="deploy-tabs-bar" role="tablist" aria-label="Installation options">
+          <button type="button" id="deploy-tab-docker" class="tab-btn active" role="tab" aria-selected="true" aria-controls="deploy-panel-docker" data-deploy-tab="docker" tabindex="0">Docker Compose</button>
+          <button type="button" id="deploy-tab-cargo" class="tab-btn" role="tab" aria-selected="false" aria-controls="deploy-panel-cargo" data-deploy-tab="cargo" tabindex="-1">Cargo</button>
+          <button type="button" id="deploy-tab-release" class="tab-btn" role="tab" aria-selected="false" aria-controls="deploy-panel-release" data-deploy-tab="release" tabindex="-1">Verify a release</button>
+          <button type="button" id="deploy-tab-mcp" class="tab-btn" role="tab" aria-selected="false" aria-controls="deploy-panel-mcp" data-deploy-tab="mcp" tabindex="-1">Local MCP</button>
         </div>
 
-        <div class="archetype-grid">
-          <article class="archetype-card" data-archetype-card="catalog">
-            <div class="archetype-head">
-              <div>
-                <div class="archetype-code">Archetype A</div>
-                <h3 class="archetype-title">Catalog Acquisition</h3>
-              </div>
-              <span class="badge badge-accent" data-archetype-count>6/6</span>
-            </div>
-            <p class="archetype-desc">Shared <code>CatalogItem</code>, <code>ExternalIdRef</code>, quality profiles, and atomic hardlink imports across TV, Movies, Feeds, Music, Books, and Comics.</p>
-            <div class="chip-list">
-              <button type="button" class="feature-chip active" data-feature-chip="media-tv" aria-pressed="true"><span class="feature-chip-dot" aria-hidden="true"></span>media-tv <span class="feature-chip-eq">Sonarr</span></button>
-              <button type="button" class="feature-chip active" data-feature-chip="media-movies" aria-pressed="true"><span class="feature-chip-dot" aria-hidden="true"></span>media-movies <span class="feature-chip-eq">Radarr</span></button>
-              <button type="button" class="feature-chip active" data-feature-chip="media-feeds" aria-pressed="true"><span class="feature-chip-dot" aria-hidden="true"></span>media-feeds <span class="feature-chip-eq">Pinchflat</span></button>
-              <button type="button" class="feature-chip active" data-feature-chip="media-music" aria-pressed="true"><span class="feature-chip-dot" aria-hidden="true"></span>media-music <span class="feature-chip-eq">Music</span></button>
-              <button type="button" class="feature-chip active" data-feature-chip="media-books" aria-pressed="true"><span class="feature-chip-dot" aria-hidden="true"></span>media-books <span class="feature-chip-eq">Books</span></button>
-              <button type="button" class="feature-chip active" data-feature-chip="media-illustrated" aria-pressed="true"><span class="feature-chip-dot" aria-hidden="true"></span>media-illustrated <span class="feature-chip-eq">Comics</span></button>
-            </div>
-          </article>
-
-          <article class="archetype-card" data-archetype-card="discovery">
-            <div class="archetype-head">
-              <div>
-                <div class="archetype-code">Archetype B</div>
-                <h3 class="archetype-title">Discovery &amp; Signal</h3>
-              </div>
-              <span class="badge badge-accent" data-archetype-count>3/3</span>
-            </div>
-            <p class="archetype-desc">Priority quota lanes (<code>Interactive &gt; RacerAnnounce &gt; RssSync &gt; BacklogHunt</code>) with <code>interactive_reserve</code> and Horizon release intelligence.</p>
-            <div class="chip-list">
-              <button type="button" class="feature-chip active" data-feature-chip="indexers" aria-pressed="true"><span class="feature-chip-dot" aria-hidden="true"></span>indexers <span class="feature-chip-eq">Prowlarr</span></button>
-              <button type="button" class="feature-chip active" data-feature-chip="racer" aria-pressed="true"><span class="feature-chip-dot" aria-hidden="true"></span>racer <span class="feature-chip-eq">autobrr</span></button>
-              <button type="button" class="feature-chip active" data-feature-chip="horizon" aria-pressed="true"><span class="feature-chip-dot" aria-hidden="true"></span>horizon <span class="feature-chip-eq">Radar</span></button>
-            </div>
-          </article>
-
-          <article class="archetype-card" data-archetype-card="transport">
-            <div class="archetype-head">
-              <div>
-                <div class="archetype-code">Archetype C</div>
-                <h3 class="archetype-title">Transport &amp; Seed Lifecycle</h3>
-              </div>
-              <span class="badge badge-accent" data-archetype-count>5/5</span>
-            </div>
-            <p class="archetype-desc">Deep qBittorrent 4.x/5.x incremental fleet engine (+ Transmission), Usenet, BEP-3/BEP-52 piece cross-seeding, and Guardian HnR locks (plus <code>maker</code> CLI/API flag).</p>
-            <div class="chip-list">
-              <button type="button" class="feature-chip active" data-feature-chip="bt-external" aria-pressed="true"><span class="feature-chip-dot" aria-hidden="true"></span>bt-external <span class="feature-chip-eq">qBit/TR</span></button>
-              <button type="button" class="feature-chip active" data-feature-chip="swarm" aria-pressed="true"><span class="feature-chip-dot" aria-hidden="true"></span>swarm <span class="feature-chip-eq">MonarrSwarm</span></button>
-              <button type="button" class="feature-chip active" data-feature-chip="usenet" aria-pressed="true"><span class="feature-chip-dot" aria-hidden="true"></span>usenet <span class="feature-chip-eq">SAB/NZB</span></button>
-              <button type="button" class="feature-chip active" data-feature-chip="crossseed" aria-pressed="true"><span class="feature-chip-dot" aria-hidden="true"></span>crossseed <span class="feature-chip-eq">BEP-3</span></button>
-              <button type="button" class="feature-chip active" data-feature-chip="guardian" aria-pressed="true"><span class="feature-chip-dot" aria-hidden="true"></span>guardian <span class="feature-chip-eq">qbit_manage</span></button>
-            </div>
-          </article>
-
-          <article class="archetype-card" data-archetype-card="postimport">
-            <div class="archetype-head">
-              <div>
-                <div class="archetype-code">Archetype D</div>
-                <h3 class="archetype-title">Post-Import Ops</h3>
-              </div>
-              <span class="badge badge-accent" data-archetype-count>4/4</span>
-            </div>
-            <p class="archetype-desc">Inode-guarded post-processing: sidecar subtitle sync, copy-on-write transcoding when <code>nlink &gt; 1</code> or HnR-locked, container integrity checks, and smart collections.</p>
-            <div class="chip-list">
-              <button type="button" class="feature-chip active" data-feature-chip="media-subtitles" aria-pressed="true"><span class="feature-chip-dot" aria-hidden="true"></span>media-subtitles <span class="feature-chip-eq">Bazarr</span></button>
-              <button type="button" class="feature-chip active" data-feature-chip="transcode" aria-pressed="true"><span class="feature-chip-dot" aria-hidden="true"></span>transcode <span class="feature-chip-eq">Tdarr</span></button>
-              <button type="button" class="feature-chip active" data-feature-chip="integrity" aria-pressed="true"><span class="feature-chip-dot" aria-hidden="true"></span>integrity <span class="feature-chip-eq">Checkrr</span></button>
-              <button type="button" class="feature-chip active" data-feature-chip="collections" aria-pressed="true"><span class="feature-chip-dot" aria-hidden="true"></span>collections <span class="feature-chip-eq">Kometa</span></button>
-            </div>
-          </article>
-
-          <article class="archetype-card" data-archetype-card="policy">
-            <div class="archetype-head">
-              <div>
-                <div class="archetype-code">Archetype E</div>
-                <h3 class="archetype-title">Policy &amp; Scoring-as-Code</h3>
-              </div>
-              <span class="badge badge-accent" data-archetype-count>1/1</span>
-            </div>
-            <p class="archetype-desc">Versioned TRaSH-Guides and Dictionarry custom-format policy bundles with dry-run drift diffing and live SQLite profile activation.</p>
-            <div class="chip-list">
-              <button type="button" class="feature-chip active" data-feature-chip="policy-sync" aria-pressed="true"><span class="feature-chip-dot" aria-hidden="true"></span>policy-sync <span class="feature-chip-eq">Recyclarr</span></button>
-            </div>
-          </article>
-
-          <article class="archetype-card" data-archetype-card="ops">
-            <div class="archetype-head">
-              <div>
-                <div class="archetype-code">Archetype F</div>
-                <h3 class="archetype-title">Requests, Retention &amp; Ops</h3>
-              </div>
-              <span class="badge badge-accent" data-archetype-count>8/8</span>
-            </div>
-            <p class="archetype-desc">Media requests, fail-closed retention eviction, deduplicated alerts, Live TV EPG curation, self-hosted streaming, Plex sync, WASM UI, and MCP.</p>
-            <div class="chip-list">
-              <button type="button" class="feature-chip active" data-feature-chip="requests" aria-pressed="true"><span class="feature-chip-dot" aria-hidden="true"></span>requests <span class="feature-chip-eq">Seerr</span></button>
-              <button type="button" class="feature-chip active" data-feature-chip="retention" aria-pressed="true"><span class="feature-chip-dot" aria-hidden="true"></span>retention <span class="feature-chip-eq">Maintainerr</span></button>
-              <button type="button" class="feature-chip active" data-feature-chip="notifications" aria-pressed="true"><span class="feature-chip-dot" aria-hidden="true"></span>notifications <span class="feature-chip-eq">Notifiarr</span></button>
-              <button type="button" class="feature-chip active" data-feature-chip="live-tv" aria-pressed="true"><span class="feature-chip-dot" aria-hidden="true"></span>live-tv <span class="feature-chip-eq">Dispatcharr</span></button>
-              <button type="button" class="feature-chip active" data-feature-chip="mediaserver" aria-pressed="true"><span class="feature-chip-dot" aria-hidden="true"></span>mediaserver <span class="feature-chip-eq">/media</span></button>
-              <button type="button" class="feature-chip active" data-feature-chip="plex" aria-pressed="true"><span class="feature-chip-dot" aria-hidden="true"></span>plex <span class="feature-chip-eq">PMS</span></button>
-              <button type="button" class="feature-chip active" data-feature-chip="web" aria-pressed="true"><span class="feature-chip-dot" aria-hidden="true"></span>web <span class="feature-chip-eq">WASM UI</span></button>
-              <button type="button" class="feature-chip active" data-feature-chip="mcp" aria-pressed="true"><span class="feature-chip-dot" aria-hidden="true"></span>mcp <span class="feature-chip-eq">JSON-RPC</span></button>
-            </div>
-          </article>
-        </div>
-
-        <div class="builder-outputs">
-          <div class="code-block">
-            <div class="code-header">
-              <span>Generated Cargo Build Command</span>
-              <button type="button" class="copy-btn" data-copy-target="generated-cargo-cmd">Copy</button>
-            </div>
-            <pre><code id="generated-cargo-cmd">cargo build --release -p monarr</code></pre>
+        <div id="deploy-panel-docker" class="deploy-panel-card active" role="tabpanel" aria-labelledby="deploy-tab-docker" data-deploy-panel="docker">
+          <div class="deploy-notes">
+            <h3>Start the service</h3>
+            <p>Run these commands on the machine that will host Monarr. Docker stores settings in <code>./config</code> and mounts <code>./data</code> at <code>/data</code>.</p>
+            <ul>
+              <li>Wait for <code>docker compose ps</code> to show a healthy service.</li>
+              <li>Open <code>http://127.0.0.1:8787</code> on that machine. Choose <strong>Admin token</strong> and read <code>./config/bootstrap.token</code> privately.</li>
+              <li>In Setup, choose <strong>Browse my existing library</strong>.</li>
+            </ul>
           </div>
           <div class="code-block">
             <div class="code-header">
-              <span>Generated Docker Compose Build Command</span>
-              <button type="button" class="copy-btn" data-copy-target="generated-docker-cmd">Copy</button>
+              <span>Docker Compose</span>
+              <button type="button" class="copy-btn" data-copy-target="deploy-code-docker">Copy</button>
             </div>
-            <pre><code id="generated-docker-cmd">MONARR_FEATURES=full docker compose up -d --build</code></pre>
+            <pre><code id="deploy-code-docker">git clone https://github.com/getmonarr/monarr.git
+cd monarr
+mkdir -p config data
+docker compose up -d --build
+docker compose ps</code></pre>
+          </div>
+        </div>
+
+        <div id="deploy-panel-cargo" class="deploy-panel-card" role="tabpanel" aria-labelledby="deploy-tab-cargo" data-deploy-panel="cargo" hidden>
+          <div class="deploy-notes">
+            <h3>Build from source</h3>
+            <p>Start in a fresh checkout with the pinned Rust toolchain. The browser app is bundled with the server.</p>
+            <ul>
+              <li>Check the configuration and database before starting the service.</li>
+              <li>Open <code>http://127.0.0.1:8787</code>. The example configuration puts the first sign-in token at <code>./monarr-data/bootstrap.token</code>.</li>
+            </ul>
+          </div>
+          <div class="code-block">
+            <div class="code-header">
+              <span>Rust and Cargo</span>
+              <button type="button" class="copy-btn" data-copy-target="deploy-code-cargo">Copy</button>
+            </div>
+            <pre><code id="deploy-code-cargo">cargo run --locked -p monarr -- init-config --output monarr.toml
+cargo run --locked -p monarr -- check
+cargo run --locked -p monarr -- serve --bind 127.0.0.1:8787</code></pre>
+          </div>
+        </div>
+
+        <div id="deploy-panel-release" class="deploy-panel-card" role="tabpanel" aria-labelledby="deploy-tab-release" data-deploy-panel="release" hidden>
+          <div class="deploy-notes">
+            <h3>Check the signed downloads</h3>
+            <p>Download the checksums, signature bundle and all listed files from the <a href="https://github.com/getmonarr/monarr/releases">same release</a> into a clean folder.</p>
+            <ul>
+              <li>Verify the checksum signature first. Stop if any check fails.</li>
+              <li>Set <code>ARCHIVE</code> to the tarball for your platform. See the <a href="https://github.com/getmonarr/monarr/blob/main/docs/OPERATIONS.md">operations guide</a> for backup and rollback steps.</li>
+            </ul>
+          </div>
+          <div class="code-block">
+            <div class="code-header">
+              <span>Release checks</span>
+              <button type="button" class="copy-btn" data-copy-target="deploy-code-release">Copy</button>
+            </div>
+            <pre><code id="deploy-code-release">cosign verify-blob --bundle SHA256SUMS.txt.sigstore.json \
+  --certificate-identity-regexp "^https://github.com/getmonarr/monarr/" \
+  --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+  SHA256SUMS.txt &amp;&amp;
+sha256sum -c SHA256SUMS.txt &amp;&amp;
+gh attestation verify "${ARCHIVE:?Set ARCHIVE to your tarball}" \
+  --repo getmonarr/monarr</code></pre>
+          </div>
+        </div>
+
+        <div id="deploy-panel-mcp" class="deploy-panel-card" role="tabpanel" aria-labelledby="deploy-tab-mcp" data-deploy-panel="mcp" hidden>
+          <div class="deploy-notes">
+            <h3>Connect an MCP client</h3>
+            <p>After configuring Monarr, run the local server over standard input and output. The web interface can stay enabled.</p>
+            <ul>
+              <li>Start with <code>read_only = true</code> in <code>[mcp]</code>. HTTP access is off by default.</li>
+              <li>Use <code>monarr://agent-guide</code> to inspect the available tools. See the <a href="https://github.com/getmonarr/monarr/blob/main/docs/MCP_AND_API_AGENT_GUIDE.md">agent guide</a> for permissions.</li>
+            </ul>
+          </div>
+          <div class="code-block">
+            <div class="code-header">
+              <span>Local stdio</span>
+              <button type="button" class="copy-btn" data-copy-target="deploy-code-mcp">Copy</button>
+            </div>
+            <pre><code id="deploy-code-mcp">cargo run --locked -p monarr -- mcp</code></pre>
           </div>
         </div>
       </div>
     </section>
 
-    <!-- 3. Interactive Control Plane Preview -->
     <section id="control-plane" class="section-band" aria-labelledby="control-plane-heading">
       <div class="container">
         <div class="section-head">
-          <span class="section-eyebrow">Unified Control Plane</span>
-          <h2 id="control-plane-heading" class="section-title">One Provenance Graph. Zero Blind Mutations.</h2>
+          <span class="section-eyebrow">How it works</span>
+          <h2 id="control-plane-heading" class="section-title">Follow a file through Monarr</h2>
           <p class="section-lead">
-            Every grab, hardlink, cross-seed sibling, and automated prune flows through one transactional SQLite graph and deterministic safety gate.
+            Explore examples of shared files, download clients and agent permissions. All the data shown here is illustrative.
           </p>
         </div>
 
-        <div class="preview-tabs-bar" role="tablist" aria-label="Control Plane Preview Tabs">
-          <button type="button" id="preview-tab-provenance" class="tab-btn active" role="tab" aria-selected="true" aria-controls="preview-panel-provenance" data-preview-tab="provenance" tabindex="0">Unified Inode Provenance Graph</button>
-          <button type="button" id="preview-tab-bep27" class="tab-btn" role="tab" aria-selected="false" aria-controls="preview-panel-bep27" data-preview-tab="bep27" tabindex="-1">BEP-27 &amp; qBittorrent Fleet</button>
-          <button type="button" id="preview-tab-mcp" class="tab-btn" role="tab" aria-selected="false" aria-controls="preview-panel-mcp" data-preview-tab="mcp" tabindex="-1">MCP Cryptographic confirm_token</button>
+        <div class="preview-tabs-bar" role="tablist" aria-label="Example workflows">
+          <button type="button" id="preview-tab-provenance" class="tab-btn active" role="tab" aria-selected="true" aria-controls="preview-panel-provenance" data-preview-tab="provenance" tabindex="0">Shared files</button>
+          <button type="button" id="preview-tab-bep27" class="tab-btn" role="tab" aria-selected="false" aria-controls="preview-panel-bep27" data-preview-tab="bep27" tabindex="-1">qBittorrent</button>
+          <button type="button" id="preview-tab-mcp" class="tab-btn" role="tab" aria-selected="false" aria-controls="preview-panel-mcp" data-preview-tab="mcp" tabindex="-1">Agent access</button>
+          <button type="button" id="preview-tab-globe" class="tab-btn" role="tab" aria-selected="false" aria-controls="preview-panel-globe" data-preview-tab="globe" tabindex="-1">Network globe</button>
         </div>
 
         <div id="preview-panel-provenance" class="preview-panel active" role="tabpanel" aria-labelledby="preview-tab-provenance" data-preview-panel="provenance">
           <div class="preview-split">
             <div class="preview-copy">
-              <span class="badge badge-ok">POSIX Hardlink &amp; HnR Safety</span>
-              <h3>Bidirectional Catalog-to-Inode Provenance</h3>
+              <span class="badge badge-ok">Hard links</span>
+              <h3>Two paths, one file</h3>
               <p>
-                Monarr joins every library entry to its physical POSIX inode <code>(dev, ino, nlink)</code> and active <code>TransferBinding</code>. Before Guardian pruning, Maintainerr eviction, or Tdarr transcoding executes, <code>compute_safety_verdict</code> verifies hardlink sharing and Hit-and-Run obligations.
+                A film can stay in your download folder for seeding while appearing in your library under a different name. Both paths can point to the same data.
               </p>
               <ul class="preview-facts">
-                <li><span class="fact-marker">+</span><span><code>transfer_file_bindings</code> maps <code>(info_hash, file_index)</code> to <code>catalog_node_id</code></span></li>
-                <li><span class="fact-marker">+</span><span>Auto-import hardlinks non-sample files and auto-fulfills Seerr requests on <code>FileImported</code></span></li>
-                <li><span class="fact-marker">+</span><span><code>nlink &gt; 1</code> or <code>hnr_protected</code> triggers Copy-on-Write or fail-closed lock</span></li>
+                <li><span class="fact-marker" aria-hidden="true">–</span><span>A hard link requires both paths to be on the same filesystem.</span></li>
+                <li><span class="fact-marker" aria-hidden="true">–</span><span>The link count tells Monarr when other paths still reference the file.</span></li>
+                <li><span class="fact-marker" aria-hidden="true">–</span><span>Guardian checks sharing obligations before cleanup. <a href="https://github.com/getmonarr/monarr/blob/main/docs/DUPLICATE_REVIEW.md">Review duplicates →</a></span></li>
               </ul>
             </div>
 
             <div>
               <div class="provenance-chain" aria-label="Provenance chain flow">
                 <div class="prov-node">
-                  <span class="prov-node-label">1. CatalogItem</span>
-                  <span class="prov-node-val">Dune: Part Two (2024)</span>
-                  <span class="prov-node-meta">tmdb:693134 · imdb:tt15239678</span>
+                  <span class="prov-node-label">1. Library title</span>
+                  <span class="prov-node-val">Northern Passage (2026)</span>
+                  <span class="prov-node-meta">Film · Library item 42</span>
                 </div>
                 <div class="prov-node">
-                  <span class="prov-node-label">2. TransferBinding</span>
+                  <span class="prov-node-label">2. Transfer</span>
                   <span class="prov-node-val">9f8a4b...c41e (Seeding)</span>
-                  <span class="prov-node-meta">grab_score +1840 · uhd-remux</span>
+                  <span class="prov-node-meta">Quality profile · UHD</span>
                 </div>
                 <div class="prov-node">
-                  <span class="prov-node-label">3. POSIX Inode Index</span>
+                  <span class="prov-node-label">3. File details</span>
                   <span class="prov-node-val">dev=2049 ino=4829104 nlink=2</span>
                   <span class="prov-node-meta">1 download seed + 1 library link</span>
                 </div>
                 <div class="prov-node prov-node-lock">
-                  <span class="prov-node-label">4. Guardian HnR Lock</span>
-                  <span class="prov-node-val">SafetyVerdict::Protected</span>
-                  <span class="prov-node-meta">Evict blocked · CoW transcode enforced</span>
+                  <span class="prov-node-label">4. Cleanup review</span>
+                  <span class="prov-node-val">Protected</span>
+                  <span class="prov-node-meta">An active seed still needs this file</span>
                 </div>
               </div>
-              <div class="code-block">
-                <div class="code-header">
-                  <span>GET /api/v1/library/{item_id}/provenance · example fields</span>
-                  <button type="button" class="copy-btn" data-copy-target="preview-code-provenance">Copy</button>
-                </div>
-                <pre><code id="preview-code-provenance">{
-  "item": { "id": "movie-42", "title": "Dune: Part Two" },
-  "external_ids": [],
-  "nodes": [],
-  "transfers": [],
-  "files": [],
-  "file_bindings": [],
-  "grab_history": [],
-  "overall_safety": {
-    "hnr_locked": false,
-    "safe_to_delete_file": false,
-    "safe_to_transcode_in_place": false
-  },
-  "explain_summary": "No files linked yet."
-}</code></pre>
-              </div>
+              <p class="sample-route">Inspect a title with <code>GET /api/v1/library/{item_id}/provenance</code>.</p>
             </div>
           </div>
         </div>
@@ -405,30 +298,22 @@
         <div id="preview-panel-bep27" class="preview-panel" role="tabpanel" aria-labelledby="preview-tab-bep27" data-preview-panel="bep27" hidden>
           <div class="preview-split">
             <div class="preview-copy">
-              <span class="badge badge-accent">qBittorrent 4.x &amp; 5.x · Delta Sync</span>
-              <h3>Deep Fleet Sync, VPN Interface Watchdog &amp; Whitelist Safety</h3>
+              <span class="badge badge-accent">qBittorrent 4.x and 5.x</span>
+              <h3>Check the client before a download</h3>
               <p>
-                Monarr maintains one incremental <code>sync/maindata</code> (<code>rid</code>) store per qBittorrent instance—negotiating 4.x vs 5.x endpoints automatically, guarding VPN interface bindings at submission time, and enforcing BTN external client version whitelists fail-closed.
+                Monarr tracks changes from each client separately. The last successful refresh helps you spot a stalled connection before relying on its queue.
               </p>
               <ul class="preview-facts">
-                <li><span class="fact-marker">+</span><span>Automatic 4.x/5.x WebAPI negotiation (<code>stop</code>/<code>start</code> vs <code>pause</code>/<code>resume</code>, zero 404s)</span></li>
-                <li><span class="fact-marker">+</span><span>Strict safe-allowlist preferences control (hard-blocks <code>web_ui_*</code> &amp; <code>autorun_*</code>)</span></li>
-                <li><span class="fact-marker">+</span><span>BEP-27 private-torrent tracker guards &amp; canonical <code>RemotePathMapping</code> hardlink checks</span></li>
+                <li><span class="fact-marker" aria-hidden="true">–</span><span>Monarr picks the commands supported by each client version.</span></li>
+                <li><span class="fact-marker" aria-hidden="true">–</span><span>Path mappings translate a remote download location into a local path.</span></li>
+                <li><span class="fact-marker" aria-hidden="true">–</span><span>Check category permissions and the network interface before allowing writes. <a href="https://github.com/getmonarr/monarr/blob/main/docs/QBITTORRENT_INTEGRATION.md">Client guide →</a></span></li>
               </ul>
             </div>
 
             <div>
-              <div class="compliance-matrix" aria-label="qBittorrent safety and sync matrix">
-                <div class="matrix-cell"><span>sync_mode</span><span class="badge badge-ok">maindata rid</span></div>
-                <div class="matrix-cell"><span>webapi_5x</span><span class="badge badge-accent">stop/start</span></div>
-                <div class="matrix-cell"><span>vpn_iface</span><span class="badge badge-ok">wg0 bound</span></div>
-                <div class="matrix-cell"><span>autorun_patch</span><span class="badge badge-danger">BLOCKED</span></div>
-                <div class="matrix-cell"><span>btn_whitelist</span><span class="badge badge-ok">VERIFIED</span></div>
-                <div class="matrix-cell"><span>delete_policy</span><span class="badge badge-accent">safe_hardlink</span></div>
-              </div>
               <div class="code-block">
                 <div class="code-header">
-                  <span>monarr://qbit/instances (Fleet Snapshot)</span>
+                  <span>Illustrative client status</span>
                   <button type="button" class="copy-btn" data-copy-target="preview-code-bep27">Copy</button>
                 </div>
                 <pre><code id="preview-code-bep27">{
@@ -448,15 +333,15 @@
         <div id="preview-panel-mcp" class="preview-panel" role="tabpanel" aria-labelledby="preview-tab-mcp" data-preview-panel="mcp" hidden>
           <div class="preview-split">
             <div class="preview-copy">
-              <span class="badge badge-violet">JSON-RPC 2.0 · 300s Single-Use Token</span>
-              <h3>Two-Phase MCP Dry-Run &amp; Untrusted Data Fencing</h3>
+              <span class="badge badge-violet">Model Context Protocol</span>
+              <h3>Review changes before an agent acts</h3>
               <p>
-                Run <code>monarr mcp</code> over local <code>stdio</code> or authenticated <code>POST /mcp</code> (max <code>24 MiB</code>, 32 JSON depth, Host allowlist). Destructive mutations default to dry-run preview and issue a single-use cryptographic <code>confirm_token</code> bound to the exact action fingerprint. Review the preview before confirming and include any required digests it returns.
+                An agent can list tools through the local MCP server. You choose the toolsets to expose and whether they can make changes.
               </p>
               <ul class="preview-facts">
-                <li><span class="fact-marker">+</span><span>Phase 1 returns dry-run impact + <code>confirm_token</code> (300s TTL)</span></li>
-                <li><span class="fact-marker">+</span><span>Indexer titles &amp; <code>.torrent</code> metadata fenced as <code>untrusted_external_data</code></span></li>
-                <li><span class="fact-marker">+</span><span>Server-side <code>[mcp].read_only</code> &amp; <code>[mcp].toolsets</code> least-privilege enforcement</span></li>
+                <li><span class="fact-marker" aria-hidden="true">–</span><span>Leave MCP read-only until you have checked the available tools.</span></li>
+                <li><span class="fact-marker" aria-hidden="true">–</span><span>For actions requiring confirmation, review the preview first. The single-use token expires after five minutes.</span></li>
+                <li><span class="fact-marker" aria-hidden="true">–</span><span>Treat external titles and tracker messages as data. <a href="https://github.com/getmonarr/monarr/blob/main/docs/MCP_AND_API_AGENT_GUIDE.md">Agent guide →</a></span></li>
               </ul>
             </div>
 
@@ -471,17 +356,181 @@
             </div>
           </div>
         </div>
+
+        <div id="preview-panel-globe" class="preview-panel" role="tabpanel" aria-labelledby="preview-tab-globe" data-preview-panel="globe" hidden>
+          <div class="preview-split">
+            <div class="preview-copy">
+              <span class="badge badge-info">Interactive demo</span>
+              <h3>Explore sample connections</h3>
+              <p>Drag the globe to see routes between cities. This illustration uses fixed locations and simulated transfers. It runs locally in your browser without connecting to peers or reading your server.</p>
+            </div>
+            <aside class="globe-stage-card" aria-label="Example network">
+              <div class="globe-canvas-wrap">
+                <canvas id="hero-globe-canvas" role="img" aria-label="Simulated routes between locations on a rotating globe"></canvas>
+              </div>
+              <div class="globe-stage-footer">
+                <div class="globe-legend">
+                  <span class="legend-item"><span class="legend-swatch swatch-inbound" aria-hidden="true"></span>Inbound</span>
+                  <span class="legend-item"><span class="legend-swatch swatch-outbound" aria-hidden="true"></span>Outbound</span>
+                  <span class="legend-item"><span class="legend-swatch swatch-mcp" aria-hidden="true"></span>MCP</span>
+                  <span class="legend-item"><span class="legend-swatch swatch-seed" aria-hidden="true"></span>Seeding</span>
+                </div>
+                <span class="globe-hint">Drag to orbit</span>
+              </div>
+            </aside>
+          </div>
+        </div>
       </div>
     </section>
 
-    <!-- 4. Engineering Invariants & Security Pillars -->
+    <section id="feature-builder" class="section-band" aria-labelledby="builder-heading">
+      <div class="container">
+        <div class="section-head">
+          <span class="section-eyebrow">Custom builds</span>
+          <h2 id="builder-heading" class="section-title">Choose the modules to compile</h2>
+          <p class="section-lead">
+            Select a preset or change individual modules. The commands below update as you go. Use <code>full</code> for browser playback or <code>nas-mediacenter</code> if Plex serves your files. Compare <a href="https://github.com/getmonarr/monarr/blob/main/docs/BUILD_PROFILES.md">features and settings</a> before you build.
+          </p>
+        </div>
+
+        <div class="builder-toolbar" role="region" aria-label="Cargo build profile presets">
+          <div class="preset-group">
+            <button type="button" class="preset-btn active" data-profile-preset="full" aria-pressed="true">Full Stack (27 modules · 31 flags)</button>
+            <button type="button" class="preset-btn" data-profile-preset="nas-mediacenter" aria-pressed="false">NAS MediaCenter (22 modules · 26 flags)</button>
+            <button type="button" class="preset-btn" data-profile-preset="qbit-mcp" aria-pressed="false">Clients + MCP (2)</button>
+            <button type="button" class="preset-btn" data-profile-preset="custom" aria-pressed="false">Custom</button>
+          </div>
+          <span id="feature-count-badge" class="badge badge-accent">27 / 27 runtime modules · full</span>
+        </div>
+
+        <div class="archetype-grid">
+          <article class="archetype-card" data-archetype-card="catalog">
+            <div class="archetype-head">
+              <div>
+                <h3 class="archetype-title">Library</h3>
+              </div>
+              <span class="badge badge-accent" data-archetype-count>6/6</span>
+            </div>
+            <p class="archetype-desc">Follow shows and films. Feeds, music, books and comics have different limits on automatic changes.</p>
+            <div class="chip-list">
+              <button type="button" class="feature-chip active" data-feature-chip="media-tv" aria-pressed="true"><span class="feature-chip-dot" aria-hidden="true"></span>media-tv</button>
+              <button type="button" class="feature-chip active" data-feature-chip="media-movies" aria-pressed="true"><span class="feature-chip-dot" aria-hidden="true"></span>media-movies</button>
+              <button type="button" class="feature-chip active" data-feature-chip="media-feeds" aria-pressed="true"><span class="feature-chip-dot" aria-hidden="true"></span>media-feeds</button>
+              <button type="button" class="feature-chip active" data-feature-chip="media-music" aria-pressed="true"><span class="feature-chip-dot" aria-hidden="true"></span>media-music</button>
+              <button type="button" class="feature-chip active" data-feature-chip="media-books" aria-pressed="true"><span class="feature-chip-dot" aria-hidden="true"></span>media-books</button>
+              <button type="button" class="feature-chip active" data-feature-chip="media-illustrated" aria-pressed="true"><span class="feature-chip-dot" aria-hidden="true"></span>media-illustrated</button>
+            </div>
+          </article>
+
+          <article class="archetype-card" data-archetype-card="discovery">
+            <div class="archetype-head">
+              <div>
+                <h3 class="archetype-title">Discovery</h3>
+              </div>
+              <span class="badge badge-accent" data-archetype-count>3/3</span>
+            </div>
+            <p class="archetype-desc">Search providers, filter release announcements and check upcoming episodes.</p>
+            <div class="chip-list">
+              <button type="button" class="feature-chip active" data-feature-chip="indexers" aria-pressed="true"><span class="feature-chip-dot" aria-hidden="true"></span>indexers</button>
+              <button type="button" class="feature-chip active" data-feature-chip="racer" aria-pressed="true"><span class="feature-chip-dot" aria-hidden="true"></span>racer</button>
+              <button type="button" class="feature-chip active" data-feature-chip="horizon" aria-pressed="true"><span class="feature-chip-dot" aria-hidden="true"></span>horizon</button>
+            </div>
+          </article>
+
+          <article class="archetype-card" data-archetype-card="transport">
+            <div class="archetype-head">
+              <div>
+                <h3 class="archetype-title">Transfers</h3>
+              </div>
+              <span class="badge badge-accent" data-archetype-count>5/5</span>
+            </div>
+            <p class="archetype-desc">Connect qBittorrent or Transmission. Usenet is experimental. Keep Mycelium (<code>swarm</code>) disabled in production.</p>
+            <div class="chip-list">
+              <button type="button" class="feature-chip active" data-feature-chip="bt-external" aria-pressed="true"><span class="feature-chip-dot" aria-hidden="true"></span>bt-external</button>
+              <button type="button" class="feature-chip active" data-feature-chip="swarm" aria-pressed="true"><span class="feature-chip-dot" aria-hidden="true"></span>swarm</button>
+              <button type="button" class="feature-chip active" data-feature-chip="usenet" aria-pressed="true"><span class="feature-chip-dot" aria-hidden="true"></span>usenet</button>
+              <button type="button" class="feature-chip active" data-feature-chip="crossseed" aria-pressed="true"><span class="feature-chip-dot" aria-hidden="true"></span>crossseed</button>
+              <button type="button" class="feature-chip active" data-feature-chip="guardian" aria-pressed="true"><span class="feature-chip-dot" aria-hidden="true"></span>guardian</button>
+            </div>
+          </article>
+
+          <article class="archetype-card" data-archetype-card="postimport">
+            <div class="archetype-head">
+              <div>
+                <h3 class="archetype-title">Media processing</h3>
+              </div>
+              <span class="badge badge-accent" data-archetype-count>4/4</span>
+            </div>
+            <p class="archetype-desc">Sync captions, convert media, check files and organize collections.</p>
+            <div class="chip-list">
+              <button type="button" class="feature-chip active" data-feature-chip="media-subtitles" aria-pressed="true"><span class="feature-chip-dot" aria-hidden="true"></span>media-subtitles</button>
+              <button type="button" class="feature-chip active" data-feature-chip="transcode" aria-pressed="true"><span class="feature-chip-dot" aria-hidden="true"></span>transcode</button>
+              <button type="button" class="feature-chip active" data-feature-chip="integrity" aria-pressed="true"><span class="feature-chip-dot" aria-hidden="true"></span>integrity</button>
+              <button type="button" class="feature-chip active" data-feature-chip="collections" aria-pressed="true"><span class="feature-chip-dot" aria-hidden="true"></span>collections</button>
+            </div>
+          </article>
+
+          <article class="archetype-card" data-archetype-card="policy">
+            <div class="archetype-head">
+              <div>
+                <h3 class="archetype-title">Quality profiles</h3>
+              </div>
+              <span class="badge badge-accent" data-archetype-count>1/1</span>
+            </div>
+            <p class="archetype-desc">Compare quality rules and custom formats before applying a policy update.</p>
+            <div class="chip-list">
+              <button type="button" class="feature-chip active" data-feature-chip="policy-sync" aria-pressed="true"><span class="feature-chip-dot" aria-hidden="true"></span>policy-sync</button>
+            </div>
+          </article>
+
+          <article class="archetype-card" data-archetype-card="ops">
+            <div class="archetype-head">
+              <div>
+                <h3 class="archetype-title">Access and playback</h3>
+              </div>
+              <span class="badge badge-accent" data-archetype-count>8/8</span>
+            </div>
+            <p class="archetype-desc">Choose the browser, media server, Plex or MCP. Add requests, retention rules, alerts or live TV as needed.</p>
+            <div class="chip-list">
+              <button type="button" class="feature-chip active" data-feature-chip="requests" aria-pressed="true"><span class="feature-chip-dot" aria-hidden="true"></span>requests</button>
+              <button type="button" class="feature-chip active" data-feature-chip="retention" aria-pressed="true"><span class="feature-chip-dot" aria-hidden="true"></span>retention</button>
+              <button type="button" class="feature-chip active" data-feature-chip="notifications" aria-pressed="true"><span class="feature-chip-dot" aria-hidden="true"></span>notifications</button>
+              <button type="button" class="feature-chip active" data-feature-chip="live-tv" aria-pressed="true"><span class="feature-chip-dot" aria-hidden="true"></span>live-tv</button>
+              <button type="button" class="feature-chip active" data-feature-chip="mediaserver" aria-pressed="true"><span class="feature-chip-dot" aria-hidden="true"></span>mediaserver</button>
+              <button type="button" class="feature-chip active" data-feature-chip="plex" aria-pressed="true"><span class="feature-chip-dot" aria-hidden="true"></span>plex</button>
+              <button type="button" class="feature-chip active" data-feature-chip="web" aria-pressed="true"><span class="feature-chip-dot" aria-hidden="true"></span>web</button>
+              <button type="button" class="feature-chip active" data-feature-chip="mcp" aria-pressed="true"><span class="feature-chip-dot" aria-hidden="true"></span>mcp</button>
+            </div>
+          </article>
+        </div>
+
+        <p class="builder-note">The count shows modules in the build. Enable them separately in <code>monarr.toml</code>. The full preset also includes the edge proxy, speech, torrent creation and reader checks. Custom builds list only the selected features and their dependencies. Without <code>web</code>, use Cargo or adapt the Compose health check.</p>
+        <div class="builder-outputs">
+          <div class="code-block">
+            <div class="code-header">
+              <span>Cargo build</span>
+              <button type="button" class="copy-btn" data-copy-target="generated-cargo-cmd">Copy</button>
+            </div>
+            <pre><code id="generated-cargo-cmd">cargo build --release --locked -p monarr</code></pre>
+          </div>
+          <div class="code-block">
+            <div class="code-header">
+              <span>Docker Compose</span>
+              <button type="button" class="copy-btn" data-copy-target="generated-docker-cmd">Copy</button>
+            </div>
+            <pre><code id="generated-docker-cmd">MONARR_FEATURES=full docker compose up -d --build</code></pre>
+          </div>
+        </div>
+      </div>
+    </section>
+
     <section id="invariants" class="section-band" aria-labelledby="invariants-heading">
       <div class="container">
         <div class="section-head">
-          <span class="section-eyebrow">Verified Hardening</span>
-          <h2 id="invariants-heading" class="section-title">Six Engineering Invariants. Zero Shortcuts.</h2>
+          <span class="section-eyebrow">Server settings</span>
+          <h2 id="invariants-heading" class="section-title">Before you open access</h2>
           <p class="section-lead">
-            Every layer from storage I/O and SQLite locking to secret management and release provenance is enforced in code and verified in CI.
+            Keep the first installation local. Review these settings before inviting other people or enabling automatic changes.
           </p>
         </div>
 
@@ -491,11 +540,11 @@
               <span class="pillar-icon" aria-hidden="true">
                 <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path><path d="m9 12 2 2 4-4"></path></svg>
               </span>
-              <span class="badge badge-ok">Memory Safe</span>
+              <span class="badge badge-ok">Access</span>
             </div>
-            <h3 class="pillar-title">#![forbid(unsafe_code)]</h3>
-            <p class="pillar-body">Enforced at the workspace lint level across all 29 Rust crates. Compiles to static Linux musl targets with <code>mimalloc</code> and zero Node.js runtime dependencies.</p>
-            <div class="pillar-proof">Cargo.toml: [workspace.lints.rust] unsafe_code = "forbid"</div>
+            <h3 class="pillar-title">Verify administrator sign-in</h3>
+            <p class="pillar-body">Create an account and test it in a private window. Keep the bootstrap token and active configuration out of support reports.</p>
+            <a href="https://github.com/getmonarr/monarr/blob/main/docs/OPERATIONS.md">Sign-in guide →</a>
           </article>
 
           <article class="pillar-card">
@@ -503,11 +552,11 @@
               <span class="pillar-icon" aria-hidden="true">
                 <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="5" rx="9" ry="3"></ellipse><path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"></path><path d="M3 12c0 1.66 4 3 9 3s9-1.34 9-3"></path></svg>
               </span>
-              <span class="badge badge-accent">Single Substrate</span>
+              <span class="badge badge-accent">Backups</span>
             </div>
-            <h3 class="pillar-title">SQLite WAL (EXCLUSIVE / FULL)</h3>
-            <p class="pillar-body"><code>monarr.db</code> sets <code>PRAGMA locking_mode = EXCLUSIVE</code> before WAL (preventing <code>-shm</code> file creation) and <code>PRAGMA synchronous = FULL</code> with clean shutdown truncation.</p>
-            <div class="pillar-proof">docker-compose.yml: stop_grace_period: 25s</div>
+            <h3 class="pillar-title">Protect the catalog</h3>
+            <p class="pillar-body">Monarr uses SQLite with exclusive locking. Use the built-in backup command while the service is running and test a restore separately.</p>
+            <a href="https://github.com/getmonarr/monarr/blob/main/docs/OPERATIONS.md">Back up the database →</a>
           </article>
 
           <article class="pillar-card">
@@ -515,11 +564,11 @@
               <span class="pillar-icon" aria-hidden="true">
                 <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="11" x="3" y="11" rx="2" ry="2"></rect><path d="M7 11V7a5 5 0 0 1 10 0v4"></path></svg>
               </span>
-              <span class="badge badge-violet">Write-Only</span>
+              <span class="badge badge-violet">Credentials</span>
             </div>
-            <h3 class="pillar-title">AES-256-GCM Secret Vault</h3>
-            <p class="pillar-body">API keys, passkeys, and client passwords are sealed via <code>ring::aead::AES_256_GCM</code> bound to per-key AAD <code>monarr-secret-v1:&lt;key&gt;</code> and redacted from MCP and config reads.</p>
-            <div class="pillar-proof">CLI: monarr secrets set &lt;key&gt; --verify</div>
+            <h3 class="pillar-title">Use the vault</h3>
+            <p class="pillar-body">Store client passwords and API keys in the vault. Keep a protected copy of the matching key so you can recover the encrypted values.</p>
+            <a href="https://github.com/getmonarr/monarr/blob/main/docs/OPERATIONS.md">Manage credentials →</a>
           </article>
 
           <article class="pillar-card">
@@ -527,11 +576,11 @@
               <span class="pillar-icon" aria-hidden="true">
                 <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path><path d="M12 11v6"></path><path d="m9 14 3 3 3-3"></path></svg>
               </span>
-              <span class="badge badge-warn">Storage Guard</span>
+              <span class="badge badge-warn">Storage</span>
             </div>
-            <h3 class="pillar-title">Canonical Path Mapping &amp; SafeHardlink</h3>
-            <p class="pillar-body"><code>RemotePathMapping</code> rejects <code>..</code> traversal and verifies same-filesystem hardlinks (<code>EXDEV</code> check). <code>SafeHardlink</code> unlinks only verified <code>nlink == 1</code> files via <code>openat</code>/<code>unlinkat</code>.</p>
-            <div class="pillar-proof">monarr-storage + monarr-clients: verify-paths &amp; free_space guard</div>
+            <h3 class="pillar-title">Test the download path</h3>
+            <p class="pillar-body">Check that Monarr can see the file reported by your client. Test a hard link before relying on one to save space.</p>
+            <a href="https://github.com/getmonarr/monarr/blob/main/docs/QBITTORRENT_INTEGRATION.md">Verify path mappings →</a>
           </article>
 
           <article class="pillar-card">
@@ -539,11 +588,11 @@
               <span class="pillar-icon" aria-hidden="true">
                 <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="20" height="14" x="2" y="3" rx="2"></rect><line x1="8" y1="21" x2="16" y2="21"></line><line x1="12" y1="17" x2="12" y2="21"></line></svg>
               </span>
-              <span class="badge badge-accent">Zero Node.js</span>
+              <span class="badge badge-accent">Playback</span>
             </div>
-            <h3 class="pillar-title">Leptos CSR WASM &lt;= 2 MiB gz</h3>
-            <p class="pillar-body"><code>xtask bundle</code> gates the primary startup shell below <code>1,048,576 B</code> gz, the lazy WebGL2 Swarm Globe below <code>65,536 B</code> gz, and split admin WASM below <code>524,288 B</code> gz—with strict <code>style-src 'self'</code> CSP and zero inline scripts.</p>
-            <div class="pillar-proof">Gate: startup &lt;= 2 MiB gz · lazy Globe &lt;= 64 KiB gz · split admin &lt;= 512 KiB gz</div>
+            <h3 class="pillar-title">Check media support</h3>
+            <p class="pillar-body">The default image keeps FFmpeg for compatibility. Test the formats and hardware you use before switching to the smaller native image.</p>
+            <a href="https://github.com/getmonarr/monarr/blob/main/docs/NATIVE_MEDIA.md">Compare formats →</a>
           </article>
 
           <article class="pillar-card">
@@ -551,192 +600,54 @@
               <span class="pillar-icon" aria-hidden="true">
                 <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z"></path><polyline points="14 2 14 8 20 8"></polyline><path d="m9 15 2 2 4-4"></path></svg>
               </span>
-              <span class="badge badge-ok">Signed Supply Chain</span>
+              <span class="badge badge-ok">Releases</span>
             </div>
-            <h3 class="pillar-title">Cosign &amp; GitHub Attestation</h3>
-            <p class="pillar-body">Release builds verify zero private-tracker doc leaks, sign <code>SHA256SUMS.txt</code> with keyless Sigstore Cosign, and attach SLSA build provenance plus CycloneDX SBOMs.</p>
-            <div class="pillar-proof">Verify: cosign verify-blob &amp;&amp; gh attestation verify</div>
+            <h3 class="pillar-title">Verify an upgrade</h3>
+            <p class="pillar-body">Check the release signature and archive, then drain active work before replacing the running service. Keep your previous build available.</p>
+            <a href="https://github.com/getmonarr/monarr/blob/main/docs/OPERATIONS.md#verify-a-tagged-release">Verify a release →</a>
           </article>
         </div>
       </div>
     </section>
 
-    <!-- 5. Transition Studio 4-Step Migration Strip -->
     <section id="transition" class="section-band" aria-labelledby="transition-heading">
       <div class="container">
         <div class="section-head">
           <span class="section-eyebrow">Transition Studio</span>
-          <h2 id="transition-heading" class="section-title">Migrate Without Dropping a Single Seed.</h2>
+          <h2 id="transition-heading" class="section-title">Move one service at a time</h2>
           <p class="section-lead">
-            Inspect running Sonarr, Radarr, Prowlarr, and qBittorrent instances read-only first, verify filesystem hardlink parity, rehearse with dry-run diffs, and cut over per domain with reversible snapshots.
+            Start with a read-only inventory. Keep the original service and a tested backup until you have verified the new workflow.
           </p>
         </div>
 
         <div class="transition-grid">
           <article class="transition-step">
             <span class="step-num">STEP 01 · READ-ONLY</span>
-            <h3 class="step-title">Discovery &amp; Vault Sealing</h3>
-            <p class="step-desc">Scans Docker Compose, Unraid templates, and <code>*arr</code> config/SQLite snapshots read-only; seals harvested keys directly into the AES-256-GCM Vault.</p>
+            <h3 class="step-title">Find existing services</h3>
+            <p class="step-desc">Inspect Compose files, Unraid templates and configuration snapshots for Sonarr, Radarr, Prowlarr and download clients.</p>
             <span class="step-endpoint">POST /api/v1/transition/discover</span>
           </article>
 
           <article class="transition-step">
             <span class="step-num">STEP 02 · VALIDATE</span>
-            <h3 class="step-title">Topology &amp; Parity Diff</h3>
-            <p class="step-desc">Analyzes download-to-media filesystem boundaries for atomic hardlinks <code>(dev, ino)</code> and scores catalog, indexer, and strict tracker-route parity.</p>
+            <h3 class="step-title">Compare settings</h3>
+            <p class="step-desc">Check folder mappings, hard links, client routes and missing titles before changing anything.</p>
             <span class="step-endpoint">POST /api/v1/transition/parity</span>
           </article>
 
           <article class="transition-step">
             <span class="step-num">STEP 03 · DRY-RUN</span>
-            <h3 class="step-title">Shadow Sync Preview</h3>
-            <p class="step-desc">Rehearses catalog, indexer, and Recyclarr/TRaSH policy synchronization with <code>dry_run = true</code> before touching live download queues.</p>
+            <h3 class="step-title">Preview the changes</h3>
+            <p class="step-desc">Review the proposed catalog and policy changes. Resolve mismatches before allowing Monarr to manage the queue.</p>
             <span class="step-endpoint">POST /api/v1/transition/shadow</span>
           </article>
 
           <article class="transition-step">
-            <span class="step-num">STEP 04 · REVERSIBLE</span>
-            <h3 class="step-title">Cutover &amp; 1-Click Rollback</h3>
-            <p class="step-desc">Generates per-domain cutover patches and exact upstream stop commands while persisting DB snapshots for instant <code>transition_rollback</code>.</p>
+            <span class="step-num">STEP 04 · ROLLBACK</span>
+            <h3 class="step-title">Plan a way back</h3>
+            <p class="step-desc">Keep a snapshot and a rollback plan. Verify downloads, imports and active seeds before retiring a service.</p>
             <span class="step-endpoint">POST /api/v1/transition/rollback</span>
           </article>
-        </div>
-      </div>
-    </section>
-
-    <!-- 6. Tabbed Quickstart Section -->
-    <section id="quickstart" class="section-band" aria-labelledby="quickstart-heading">
-      <div class="container">
-        <div class="section-head">
-          <span class="section-eyebrow">Deployment</span>
-          <h2 id="quickstart-heading" class="section-title">Deploy in One Command. Verify Every Byte.</h2>
-          <p class="section-lead">
-            Run via Docker Compose with clean SQLite WAL grace periods, build tailored feature sets with Cargo, verify cryptographic release signatures, or launch headless MCP.
-          </p>
-        </div>
-
-        <div class="deploy-tabs-bar" role="tablist" aria-label="Quickstart Deployment Modes">
-          <button type="button" id="deploy-tab-docker" class="tab-btn active" role="tab" aria-selected="true" aria-controls="deploy-panel-docker" data-deploy-tab="docker" tabindex="0">Docker Compose</button>
-          <button type="button" id="deploy-tab-cargo" class="tab-btn" role="tab" aria-selected="false" aria-controls="deploy-panel-cargo" data-deploy-tab="cargo" tabindex="-1">Cargo Source</button>
-          <button type="button" id="deploy-tab-release" class="tab-btn" role="tab" aria-selected="false" aria-controls="deploy-panel-release" data-deploy-tab="release" tabindex="-1">Signed Release</button>
-          <button type="button" id="deploy-tab-mcp" class="tab-btn" role="tab" aria-selected="false" aria-controls="deploy-panel-mcp" data-deploy-tab="mcp" tabindex="-1">Headless MCP</button>
-        </div>
-
-        <div id="deploy-panel-docker" class="deploy-panel-card active" role="tabpanel" aria-labelledby="deploy-tab-docker" data-deploy-panel="docker">
-          <div class="deploy-notes">
-            <span class="badge badge-accent">docker-compose.yml</span>
-            <h3>Single-Container Compose Stack</h3>
-            <p>
-              Keep <code>/data/downloads</code> and <code>/data/media</code> on the same filesystem volume so imports hardlink atomically in O(1).
-            </p>
-            <ul>
-              <li><code>stop_grace_period: 25s</code> exceeds Monarr's 15s shutdown timeout for clean WAL truncation.</li>
-              <li>Auto-generates <code>vault.key</code> and <code>bootstrap.token</code> (<code>0600</code>) inside <code>/config</code> on first boot.</li>
-              <li>Healthcheck probes <code>http://127.0.0.1:8787/readyz</code>.</li>
-            </ul>
-          </div>
-          <div class="code-block">
-            <div class="code-header">
-              <span>Docker Compose Quickstart</span>
-              <button type="button" class="copy-btn" data-copy-target="deploy-code-docker">Copy</button>
-            </div>
-            <pre><code id="deploy-code-docker">git clone https://github.com/getmonarr/monarr.git
-cd monarr
-
-# Override feature profile (full | nas-mediacenter | custom)
-MONARR_CONFIG_DIR=./config \
-MONARR_MEDIA_DIR=./data \
-MONARR_FEATURES=full \
-docker compose up -d --build</code></pre>
-          </div>
-        </div>
-
-        <div id="deploy-panel-cargo" class="deploy-panel-card" role="tabpanel" aria-labelledby="deploy-tab-cargo" data-deploy-panel="cargo" hidden>
-          <div class="deploy-notes">
-            <span class="badge badge-ok">Rust 1.99+ · Zero Node.js</span>
-            <h3>Compile &amp; Run From Source</h3>
-            <p>
-              Generate a documented default <code>monarr.toml</code>, verify SQLite WAL wiring with <code>check</code>, and boot the unified daemon on loopback.
-            </p>
-            <ul>
-              <li><code>explain-release</code> scores any release title against custom formats offline.</li>
-              <li><code>--no-default-features</code> strips unneeded crates down to exact target roles.</li>
-            </ul>
-          </div>
-          <div class="code-block">
-            <div class="code-header">
-              <span>Cargo CLI Quickstart</span>
-              <button type="button" class="copy-btn" data-copy-target="deploy-code-cargo">Copy</button>
-            </div>
-            <pre><code id="deploy-code-cargo"># Generate safe-by-default config &amp; validate SQLite WAL
-cargo run -p monarr -- init-config --output monarr.toml
-cargo run -p monarr -- check
-
-# Run Web UI, REST API, HTTP /mcp, and /media on loopback
-cargo run -p monarr -- serve --bind 127.0.0.1:8787</code></pre>
-          </div>
-        </div>
-
-        <div id="deploy-panel-release" class="deploy-panel-card" role="tabpanel" aria-labelledby="deploy-tab-release" data-deploy-panel="release" hidden>
-          <div class="deploy-notes">
-            <span class="badge badge-ok">Sigstore Cosign + SLSA</span>
-            <h3>Verify Signed Releases &amp; GHCR Images</h3>
-            <p>
-              Every tagged release publishes static musl/macOS archives, multi-arch <code>ghcr.io/getmonarr/monarr</code> images, SHA-256 manifests, keyless Cosign signature bundles, CycloneDX SBOMs, and GitHub SLSA provenance attestations.
-            </p>
-            <ul>
-              <li>Drain active work with <code>monarr drain --wait</code> before upgrading so tracker <code>stopped</code> announces flush cleanly.</li>
-              <li>Run <code>monarr check</code> before resuming live swarms.</li>
-            </ul>
-          </div>
-          <div class="code-block">
-            <div class="code-header">
-              <span>Cryptographic Release Verification</span>
-              <button type="button" class="copy-btn" data-copy-target="deploy-code-release">Copy</button>
-            </div>
-            <pre><code id="deploy-code-release">sha256sum -c SHA256SUMS.txt
-
-cosign verify-blob --bundle SHA256SUMS.txt.sigstore.json \
-  --certificate-identity-regexp \
-    "^https://github.com/getmonarr/monarr/" \
-  --certificate-oidc-issuer \
-    "https://token.actions.githubusercontent.com" \
-  SHA256SUMS.txt
-
-gh attestation verify \
-  monarr-v0.1.3-x86_64-unknown-linux-musl.tar.gz \
-  --owner getmonarr
-
-gh attestation verify \
-  oci://ghcr.io/getmonarr/monarr:v0.1.3 \
-  --owner getmonarr</code></pre>
-          </div>
-        </div>
-
-        <div id="deploy-panel-mcp" class="deploy-panel-card" role="tabpanel" aria-labelledby="deploy-tab-mcp" data-deploy-panel="mcp" hidden>
-          <div class="deploy-notes">
-            <span class="badge badge-violet">JSON-RPC 2.0 · stdio &amp; HTTP</span>
-            <h3>Headless Agent Control Plane</h3>
-            <p>
-              Disable the browser UI with <code>[web].enable_ui = false</code> and attach AI agents over local <code>stdio</code> or Bearer-authenticated <code>POST /mcp</code>.
-            </p>
-            <ul>
-              <li>Scoped via <code>[mcp].toolsets</code> and <code>[mcp].read_only</code> server-side.</li>
-              <li>Reads embedded <code>monarr://agent-guide</code>, <code>monarr://qbit/instances</code>, and <code>monarr://transfers</code> resources.</li>
-            </ul>
-          </div>
-          <div class="code-block">
-            <div class="code-header">
-              <span>Headless MCP Agent Launch</span>
-              <button type="button" class="copy-btn" data-copy-target="deploy-code-mcp">Copy</button>
-            </div>
-            <pre><code id="deploy-code-mcp"># Local stdio JSON-RPC 2.0 MCP server (&lt;= 24 MiB frames)
-cargo run -p monarr -- mcp
-
-# Or compile a lean qBittorrent + MCP binary only:
-cargo build --release -p monarr \
-  --no-default-features --features "bt-external,mcp"</code></pre>
-          </div>
         </div>
       </div>
     </section>
@@ -748,9 +659,7 @@ cargo build --release -p monarr \
         <div class="footer-brand">
           <img class="theme-img-dark" src="assets/brand/monarr-lockup-horizontal-dark.svg" alt="Monarr" width="124" height="28">
           <img class="theme-img-light" src="assets/brand/monarr-lockup-horizontal-light.svg" alt="Monarr" width="124" height="28">
-          <p class="footer-tagline">
-            Single-binary modular Rust platform consolidating the *arr stack, deep qBittorrent fleet orchestration, media serving, and MCP governance.
-          </p>
+          <p class="footer-tagline">Self-hosted media automation for your library, downloads and playback.</p>
           <span class="badge badge-ok">MIT OR Apache-2.0</span>
         </div>
 
@@ -758,18 +667,18 @@ cargo build --release -p monarr \
           <h3 class="footer-col-title">Platform</h3>
           <ul class="footer-links">
             <li><a href="index.html">Overview</a></li>
-            <li><a href="architecture.html">Architecture &amp; Invariants</a></li>
-            <li><a href="brand.html">Brand Kit &amp; Tokens</a></li>
-            <li><a href="#quickstart">Deploy Quickstart</a></li>
+            <li><a href="architecture.html">Architecture</a></li>
+            <li><a href="brand.html">Brand kit</a></li>
+            <li><a href="#quickstart">Get started</a></li>
           </ul>
         </div>
 
         <div>
           <h3 class="footer-col-title">Capabilities</h3>
           <ul class="footer-links">
-            <li><a href="#feature-builder">6-Archetype Matrix</a></li>
-            <li><a href="#control-plane">Inode Provenance</a></li>
-            <li><a href="#invariants">Security Hardening</a></li>
+            <li><a href="#feature-builder">Build profiles</a></li>
+            <li><a href="#control-plane">File history</a></li>
+            <li><a href="#invariants">Server settings</a></li>
             <li><a href="#transition">Transition Studio</a></li>
           </ul>
         </div>
@@ -777,17 +686,17 @@ cargo build --release -p monarr \
         <div>
           <h3 class="footer-col-title">Project</h3>
           <ul class="footer-links">
-            <li><a href="https://github.com/getmonarr/monarr" target="_blank" rel="noopener noreferrer">GitHub Repository</a></li>
-            <li><a href="https://github.com/getmonarr/monarr/releases" target="_blank" rel="noopener noreferrer">Signed Releases</a></li>
-            <li><a href="architecture.html#bt-storage">BEP-27 Compliance</a></li>
-            <li><a href="architecture.html#security-model">MCP &amp; Vault Security</a></li>
+            <li><a href="https://github.com/getmonarr/monarr" target="_blank" rel="noopener noreferrer">GitHub repository</a></li>
+            <li><a href="https://github.com/getmonarr/monarr/releases" target="_blank" rel="noopener noreferrer">Releases</a></li>
+            <li><a href="architecture.html#bt-storage">Transfer rules</a></li>
+            <li><a href="architecture.html#security-model">Access control</a></li>
           </ul>
         </div>
       </div>
 
       <div class="footer-bottom">
         <span>Monarr Contributors · Dual-licensed MIT OR Apache-2.0</span>
-        <span class="mono">#![forbid(unsafe_code)] · Zero Node.js · Strict CSP</span>
+        <a href="https://github.com/getmonarr/monarr/tree/main/docs">Documentation ↗</a>
       </div>
     </div>
   </footer>

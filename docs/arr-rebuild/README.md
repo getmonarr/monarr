@@ -1,4 +1,22 @@
-# Monarr rebuild plan
+# Monarr service plans and verification
+
+[Documentation](../README.md) · [Roadmap](../ROADMAP.md) · [Architecture](../arr-ecosystem-architecture.md) · [Open checks](DELIVERY.md#open-checks) · [Evidence guide](evidence/README.md)
+
+These 19 phases cover 92 decisions about replacing a service or changing who owns a job. Start with the outcome a user needs. Each phase links the remaining work, the original checks and the evidence for a specific build.
+
+| Task | Phases |
+| --- | --- |
+| Identify callers and protect existing data | [00 Scope](00-scope-and-evidence.md) · [01 Safety](01-safety.md) · [02 Durable jobs](02-durable-jobs.md) |
+| Find and download a release | [03 Search and policy](03-indexers-and-policy.md) · [04 Torrents](04-bittorrent.md) · [05 Native Usenet](05-native-usenet.md) · [06 Retired clients](06-remote-usenet.md) |
+| Deliver a requested title | [07 TV and movies](07-tv-and-movies.md) · [08 Requests](08-requests-and-compatibility.md) · [09 Processing](09-post-processing.md) |
+| Expand a catalog | [10 Music](10-music.md) · [11 Books and audio](11-books-and-audio.md) · [12 Comics and manga](12-comics-and-manga.md) · [13 Specialized catalogs](13-specialized-catalogs.md) |
+| Watch and manage a library | [14 Feeds](14-feeds.md) · [15 Playback and live TV](15-playback-and-live-tv.md) · [16 Library operations](16-library-operations.md) |
+| Qualify a release or transfer ownership | [17 Restore and release](17-release-readiness.md) · [18 Handover and return](18-cutover.md) |
+
+**How to read the results.** The [13 December audit](evidence/status-2026-12-13.md) recorded 74 scoped passes, 16 partial results and two tasks with no new evidence. The [delivery table](#delivery-sequence) keeps that baseline separate from later NAS trials. The [16 December handoff](18-cutover.md#execution-sequence) applies to one installation. For a new package, read the [release review](../MONARR_RELIABILITY_PLAN.md#release-and-rollout) and [runtime requirements](../RUST_CONSOLIDATION.md#software-needed-by-feature).
+
+<details>
+<summary>NAS candidate summary and per-phase verification details from 13 December 2026</summary>
 
 **13 December 2026 · 92 tasks across 19 service phases.** The immutable [13 December audit baseline](evidence/status-2026-12-13.md) recorded 74 scoped passes, 16 partial results and 2 tasks without new evidence (all 12 `P01`/`P02`/`P06` baseline checks passed on `12–13 Dec`). Wave 4 authoritative NAS verification is pinned at **`source_sha256 = d61fdfe4...`**, **`monarr = 800abfa8...`** (`--features full`), **`xtask = 4591fb50...`** (`lock_sha256 = 160b1fa1...`, `24 passed; 0 failed` across 17 focused filters on rebuilt Wave 4 test ELFs). Wave 4 **CLOSED** clean-room two-run Bookworm `wasm-opt 108` UI reproducibility (**`1,045,550 / 1,048,576 B`** `flate2`, `3,026 B` headroom, `TWO_RUN_DETERMINISM_BYTE_IDENTICAL_OK`, `externref` `table_idx=1` `0x6f`, `7/7` `verify_workflows_ui.mjs`, served-boot parity PASS) and all `26` `Required` pinned HTTP API matrix gaps (**`876 / 1,015` path matches and `95 / 95` workflow links [`808` fixtures] — static inventory ONLY, never runtime parity**; `139` unmatched = `0` `Required`, `35` `Denied`, `104` `Unknown` awaiting `P00-D` — see [P00-B triage](evidence/consumer-scope.md)). **No live production installation has been changed, qualified, or cut over (`live release promotion & cutover BLOCKED`)** — full final-binary `800abfa8...` replays (`P01`/`P02`/`P06`/`P18`), `P17-B` packaging/Compose matrix, `P00-D` site overlay, `P13-B` disabled, unavailable `/usr/bin/bwrap` tests, unobserved `P18-C`/`P18-D` external former-writer scheduler fencing, and all live site/cutover/pilot/hosted-CI gates remain explicitly `pending` or out of scope.
 
@@ -13,6 +31,8 @@
 - **[P14 · Feeds](evidence/p14-candidate-2026-12-13.md), [P15 · Playback and live TV](evidence/p15-candidate-2026-12-13.md), [P13 · Specialized catalogs](evidence/p13-candidate-2026-12-13.md), [P16 · Library operations](evidence/p16-candidate-2026-12-13.md):** Wave 4 verified on `d61fdfe4...` (`P14`: `POST /api/v1/feeds/rss/prune` on `ea43a29f...` + `dcb07be9...`; `P13-A`: restricted `.ics` filter on `ea43a29f...`) + `Reused evidence (5edafd70... / 672607f6... P15-B EncoderFailed; 76faa6d0... monarr-mcp 4/4; a84233c7... / f41b2115..., eb8f649f..., e51dc41a..., 98d86151..., 91faf7ee...; bf4fe095... / 714ce55f...; 7de843c8... / 5d03169b...)`. `P13-B` restricted pilot remains DISABLED/`pending`; `P15-B` browser/hw HLS & per-phase unified replays `pending`.
 - **[P00 · Scope and evidence](evidence/p00-candidate-2026-12-13.md), [P17 · Release readiness](evidence/p17-candidate-2026-12-13.md), [P18 · Cutover and handback](evidence/p18-candidate-2026-12-13.md):** `P00-A` pinned on `d61fdfe4...` (`exact_json_equal = True`, `876/1,015` static path matches, `95/95` workflows, `808` fixtures, `0` `Required` matrix gaps) with [P00-B triage](evidence/consumer-scope.md); `P17` **PARTIAL** — **`P17-B` Track 4A clean-room Bookworm UI reproducibility CLOSED** on `d61fdfe4...` / `800abfa8...` (`1,045,550 / 1,048,576 B` `flate2`, `3,026 B` headroom, `TWO_RUN_DETERMINISM_BYTE_IDENTICAL_OK`, `externref` `table_idx=1` `0x6f`, `7/7` `verify_workflows_ui.mjs`, served-boot parity PASS) + `Reused evidence` `P17-C` restore (`76faa6d0... / 75ca9b0b...` & `7de843c8... / 5d03169b...`), while `P17-B` packaging/Compose matrix and `P17-A/C/D/E` site qualification remain `pending`; `P18` verified `p18_wave18_` reopen on `d61fdfe4...` (`d49640cd...`) + `Reused evidence` disposable shadow/cold-return rehearsal on **pre-fix `5d03169b...` (`7de843c8...`, NOT final binary)** — unobserved `P18-C`/`P18-D` external former-writer scheduler fencing & final-binary `800abfa8...` full rehearsal `pending`; **zero live cutover authorized**. See [roadmap](../ROADMAP.md#replacement-order).
 
+</details>
+
 [Roadmap](../ROADMAP.md) · [Next work](DELIVERY.md#open-checks) · [Task results](#delivery-sequence) · [Backend rules](#backend-rules) · [Ecosystem coverage](#coverage-map) · [Evidence](#evidence-and-execution)
 
 ## How to execute the roadmap
@@ -26,6 +46,8 @@ Use [native TV with qBittorrent](../TV_WITH_QBITTORRENT.md) as the first isolate
 The [offline snapshot](evidence/execution-2026-12-12.md#pilot-and-installation-checks) restored configuration and sealed credentials without activation. The database-only compatibility copies still require separate configuration. [Two starts with independent media](evidence/execution-2026-12-12.md#independent-media-copies) recovered all fixture bytes with dispatch blocked. A [pending TV transfer](evidence/execution-2026-12-12.md#canonical-catalog-visibility-and-video-rescans) resumed with one submission across two Monarr builds. Two notifications with lost replies stayed held. Other writers and installation recovery limits still need proof. Keep one writer per effect and leave automatic deletion disabled.
 
 ## Delivery sequence
+
+The first three result columns describe the original audit. The NAS column records later tests on named binaries. A linked workflow counts a test reference. See [the execution log](EXECUTION.md) for actual test runs.
 
 | Phase | Audit scoped pass (74) | Audit partial (16) | Audit no new evidence (2) | NAS candidate status | Workflows linked / total | Rust workstreams |
 |---|---|---|---|---|---|---|
@@ -93,7 +115,7 @@ This maps every [recognized upstream kind](../../crates/monarr-transition/src/ty
 |---|---|---|
 | Prowlarr, Jackett, NZBHydra2 | 03 | Direct provider search, selection and delivery. Retire the live source as each native workflow is verified. |
 | Recyclarr, Profilarr, Configarr, TRaSH | 03 | Native versioned policy evaluation with separately pinned policy sources. |
-| qBittorrent, Transmission, Deluge, rTorrent, aria2, archived monarr-bt | 04 | Monarr controls qualified engines. qBittorrent and Transmission are the initial targets. Keep monarr-bt as a historical migration source. |
+| qBittorrent, Transmission, Deluge, rTorrent, aria2, MonarrBT | 04 | qBittorrent and Transmission remain separate clients. The embedded MonarrBT engine serves Mycelium. Preserve old standalone exports for inspection. |
 | autobrr, cross-seed, mkbrr, qbit_manage, Cleanuparr, Decluttarr, Swaparr | 04 | Native announcements, seeding, creation and guarded cleanup using client capabilities. |
 | SABnzbd, NZBGet | 05, 06, 08 | Monarr owns Usenet. Keep outgoing adapters disabled and hold old job identities. Test optional incoming protocols in isolation. |
 | Sonarr, Radarr, Huntarr, lists and backlog | 03, 07 | Native TV and movie monitoring, scoring, backlog, publication and recovery. Replace live source sync with offline migration. |
@@ -114,7 +136,16 @@ Use the [community inventory](https://github.com/Ravencentric/awesome-arr) to id
 
 ## Evidence and execution
 
-The [Rust and Python inventories](evidence/status-2026-12-13.md#api-and-workflow-inventory) agreed on 25 discovery kinds. All 95 workflows have a linked test. At the immutable 13 December audit baseline, 661 links included partial checks, refusals and 35 historical outgoing protocol fixture links, and of [1,015 versioned operations](evidence/API-matrix.csv), 237 had a candidate method and path and 778 were unmatched. On the post-P03 NAS candidate ([`p03-candidate-2026-12-13.md`](evidence/p03-candidate-2026-12-13.md), `source_sha256` `6659c0d1...`), `xtask coverage --json --candidate` and `scripts/arr_coverage.py --json --candidate` matched identically at **701** fixture links across `95/95` workflows, **255** route candidates, and **760** unmatched operations (`142` Sonarr v3, `154` Radarr v3, and `62` Prowlarr v1 unmatched). On the post-P09 NAS candidate ([`p09-candidate-2026-12-13.md`](evidence/p09-candidate-2026-12-13.md), `source_sha256` `4489c8ca...`), both extractors matched identically at **807** fixture links across `95/95` workflows and `1,110` capabilities; on the Wave 4 authoritative NAS candidate ([`p00-candidate-2026-12-13.md`](evidence/p00-candidate-2026-12-13.md), `source_sha256` `d61fdfe4...`, `monarr` `800abfa8...`, `xtask` `4591fb50...`), `/work/xtask coverage --json --candidate` and `scripts/arr_coverage.py --json --candidate` matched identically (`exact_json_equal = True`) at **808** fixture links across `95/95` workflows, **876** case-sensitive static path matches (`Sonarr 221/226`, `Radarr 220/228`, `Prowlarr 113/118`, `Seerr 100/217`, `Lidarr 222/226`; Readarr archived at `0` live ops), and **139** unmatched operations — establishing **static inventory ONLY**, never runtime parity. [P00-B triage](evidence/consumer-scope.md) classifies all `139` unmatched matrix ops into **`0` `Required`**, `35` `Denied`, and `104` `Unknown` (Seerr awaiting `P00-D` — `0` assumed `Unused`), alongside `48` non-matrix operations. The [audit](CONSOLIDATION_AUDIT.md) tracks 48 additional operations separately. Each consumer still needs direct behavioral verification.
+Rebuild the [current inventory](evidence/README.md#reproduce-the-inventory) before making a decision. These earlier comparisons all covered 95 workflows. The number of fixture links includes partial checks and expected refusals.
+
+| Checkpoint | Fixture links | Case-sensitive HTTP matches out of 1,015 |
+| --- | ---: | ---: |
+| [Original audit](evidence/status-2026-12-13.md#api-and-workflow-inventory) | 661 | 237 |
+| [After P03](evidence/p03-candidate-2026-12-13.md) | 701 | 255 |
+| [After P09](evidence/p09-candidate-2026-12-13.md) | 807 | See the candidate record |
+| [Wave 4](evidence/p00-candidate-2026-12-13.md) | 808 | 876 |
+
+For Wave 4, the [consumer review](evidence/consumer-scope.md) classified 35 unmatched operations as denied by design and identified 104 Seerr operations requiring verification at the installation. Another 48 operations were outside the matrix. A method and path match says nothing about the caller's permissions, the response body or recovery after failure.
 
 The [six dated check lists](evidence/delivery-2026-12-12.md#component-evidence-and-remaining-gaps) contain 362 distinct passing test names across incremental builds. Use the individual reports for build identity, manual observations, failures and remaining work.
 

@@ -1,45 +1,41 @@
 <!--
-  PRIVACY & REDACTION REMINDER:
-  Before submitting this PR, verify that your diff, commit messages, and this
-  description contain NO passkeys, tracker URLs, API tokens, passwords, LAN IPs,
-  personal handles/emails, local workstation/volume paths, or untracked plan docs.
+Keep suspected vulnerabilities and credential leaks private.
+https://github.com/getmonarr/monarr/security/advisories/new
+Remove identifying details from the diff, commit messages, logs and screenshots.
 -->
 
-## Summary
+## What changed and why?
 
-<!-- Concise summary of what this PR changes and why. -->
+<!-- Describe the problem and the observable difference. Link a related issue if applicable. -->
 
-Closes #
+## Scope and compatibility
 
-## Component & Feature Scope
+<!-- Select all that apply. Mention affected Cargo profiles and any migration or rollback steps. -->
 
-- [ ] `monarr` core / daemon / CLI (`bin/monarr`, `crates/monarr-*`)
-- [ ] `monarr-clients` (qBittorrent 4.x/5.x, Transmission, Usenet, path mappings)
-- [ ] `monarr-ui` / `monarr-web` (Leptos WASM UI, REST, `*arr` compat)
-- [ ] `monarr-mcp` (MCP tools, resources, prompts)
-- [ ] CI / Docker / Packaging / Documentation
+- [ ] Daemon, CLI or configuration
+- [ ] Discovery, downloads, clients or Swarm
+- [ ] Library, media processing, readers or playback
+- [ ] Web app, REST, compatibility routes or MCP
+- [ ] CI, scripts, packages or containers
+- [ ] Documentation, website or brand assets
 
-## Verification
+## How to verify
 
-List the exact commands executed after your final edit:
+<!-- Give reviewers one reproducible example. Include redacted before/after images for visual changes. -->
 
-- [ ] `cargo fmt --all -- --check`
-- [ ] `cargo clippy --locked --workspace --all-targets -- -D warnings`
-- [ ] `cargo test --locked --workspace --lib`
-- [ ] Lean feature checks (`bin/monarr/Cargo.toml`):
-  - `cargo check --locked -p monarr --no-default-features`
-  - `cargo check --locked -p monarr --no-default-features --features nas-mediacenter`
-  - `cargo check --locked -p monarr --no-default-features --features "bt-external,mcp"`
-- [ ] Targeted crate / script checks (if applicable):
-  - `cargo test --locked -p monarr-clients` / `cargo deny --locked check`
-  - `./scripts/build_ui_wasm.sh` (combined gzipped bundle `<= 2 MiB`)
-  - `python3 -m unittest docker/assistant/test_assistant_server.py scripts/test_monarr_pr_verifier.py`
+| Command or manual step | Expected result | Observed result |
+| --- | --- | --- |
+| | | |
 
-## Privacy, Security & Feature-Gate Checklist
+<!-- Add the checks you ran after your final edit. Explain any skipped checks relevant to this change.
+See https://github.com/getmonarr/monarr/blob/main/CONTRIBUTING.md#verification-gates
+for workspace tests, feature combinations, UI validation, docs parity and script tests. -->
 
-- [ ] **Redaction & zero-leak hygiene:** No passkeys, private tracker URLs, API tokens, cookies, LAN IPs, personal names/handles, local workstation paths, `.env` secrets, or internal plan files appear anywhere in the diff or PR text.
-- [ ] **Memory & dependency safety:** `#![forbid(unsafe_code)]` is preserved; no `openssl-sys` or unapproved dependencies added (`deny.toml`).
-- [ ] **Feature-gate & API compatibility:** Default and lean Cargo profiles build cleanly; `/api/v1/*` and `*arr` compat endpoints remain additive.
-- [ ] **Private-tracker & qBittorrent safety** *(if touching client/indexer/tracker code)*: BTN external client version whitelist enforcement stays fail-closed, `autorun_*`/`web_ui_*` preferences remain blocked, and `redact_url_secrets` covers any new URL or log paths.
-- [ ] **UI WASM & CSP compliance** *(if touching UI/web code)*: Bundle fits `<= 2 MiB` gzipped via `./scripts/build_ui_wasm.sh`, preserves strict CSP (`'wasm-unsafe-eval'`, no inline scripts), and uses zero Node.js runtime tooling.
-- [ ] **Contribution licensing & DCO:** Submitted under `MIT OR Apache-2.0` (`LICENSE-MIT` / `LICENSE-APACHE`) per `CONTRIBUTING.md`.
+## Review checklist
+
+- [ ] I removed credentials, private tracker URLs, personal information, private paths, LAN addresses and local planning files.
+- [ ] I updated affected tests, examples, documentation and release notes where applicable.
+- [ ] Rust changes preserve the unsafe-code and dependency policies and build under the applicable default and lean profiles.
+- [ ] API changes keep existing clients working. Client changes preserve tracker version checks, write permissions, blocked preferences and URL redaction.
+- [ ] UI changes preserve the strict CSP and meet the compressed bundle limits, including the 2 MiB startup limit.
+- [ ] I agree to the contribution terms and DCO in [CONTRIBUTING.md](https://github.com/getmonarr/monarr/blob/main/CONTRIBUTING.md#licensing--dco) under MIT OR Apache-2.0.

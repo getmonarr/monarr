@@ -2,6 +2,17 @@
 
 [Current task results](../README.md#delivery-sequence) · [Open checks](../DELIVERY.md#open-checks) · [Execution history](../EXECUTION.md) · [Usenet contracts](usenet-contracts.md)
 
+## Choose the right record
+
+| Decision | Evidence to use |
+| --- | --- |
+| Does the checkout still reference real test functions? | [Rebuild the inventory](#reproduce-the-inventory) from the current [workflow list](workflows.csv) and [fixture links](fixtures.csv). |
+| Did the scenario actually run? | Read the [execution record](../EXECUTION.md) and the [phase table](../README.md#delivery-sequence). Check the original build, selected features, failures and reruns. |
+| Will a specific installation work? | Match its private [observation overlay](#local-observations) to the tested inputs. Review the [restore](../17-release-readiness.md) and [handover](../18-cutover.md) requirements. |
+| Why do counts differ between reports? | [Compare earlier snapshots](#preserving-the-local-inventory) at their recorded revisions. A changed fixture or source file changes its fingerprint. |
+
+The CSV inventory evolves with the source. Dated reports, input manifests and saved JSON snapshots retain their original results. A fixture link can point to a refusal test, a partial case or a recovery check. It cannot establish a passing result.
+
 ## Reading the 12 December results
 
 | Question | Record to use |
@@ -19,13 +30,15 @@ The [consolidation snapshot](consolidation-2026-12-12.json) and [audit](../CONSO
 
 The [13 December repository audit](status-2026-12-13.md#api-and-workflow-inventory) reconciles 661 links to 599 distinct file and test pairs across all 95 workflows. The [operation groups](status-2026-12-13.md#operation-groups) assign all 1,015 pinned operations, including 237 route candidates and 778 static misses. The [631-link checkpoint](execution-2026-12-12.md#inventory-after-usenet-retirement) is historical. Retain its original counts.
 
-Run from the repository root with the workspace toolchain and locked dependencies cached locally. These commands read the checkout and make no requests to upstream services.
+Run from the repository root with the workspace toolchain and locked dependencies cached locally. The first command prints summary counts. The second emits every capability. Use the third only when you have prepared a local observations file. These commands read the checkout and make no requests to upstream services.
 
 ```sh
 cargo run --offline --locked -p xtask -- coverage
 cargo run --offline --locked -p xtask -- coverage --json
 cargo run --offline --locked -p xtask -- coverage --overlay "$HOME/.config/monarr/observations.json"
 ```
+
+For a second implementation of the inventory, run `python3 scripts/arr_coverage.py --json` from the same checkout. Compare parsed JSON values. Key order and whitespace can differ. If a test was moved or replaced, inspect its assertions before updating the [live fixture index](fixtures.csv). Keep earlier snapshots intact.
 
 [The manifest](specs.json) pins the upstream revisions and their original digests. [The API matrix](API-matrix.csv) is the historical comparison against those revisions. Its line numbers belong to the initial snapshot. The Rust evaluator checks product totals, version references, duplicate keys and observations. It separately scans current literal Axum routes and chained verbs in the service routers. It checks the Prowlarr mount and normalizes path parameter names and trailing slashes. The Seerr server prefix is already present in the matrix. Both a case-sensitive and a case-folded result are reported. Static analysis cannot establish that a route is enabled, authorized or compatible at runtime. A changed router structure requires checking the extractor.
 
@@ -82,7 +95,7 @@ A claimed pass becomes failed for an absent or unchanged artifact, failed restor
 
 ## Preserving the local inventory
 
-Use the [current inventory](../README.md#evidence-and-execution) for the active checkout. The following comparisons are historical snapshots and retain their original fixture counts.
+Use the [inventory commands](#reproduce-the-inventory) for the active checkout. The following comparisons are historical snapshots and retain their original fixture counts.
 
 The [timing and delivery inventory](p01-06-inspection-candidate.json) adds nine fixture links, reaching 278 across 49 workflows. It preserves the 207 literal API matches. Check the [92 inputs](p01-06-inspection-inputs.sha256) with `shasum -a 256 -c docs/arr-rebuild/evidence/p01-06-inspection-inputs.sha256`. The [eight batches](../EXECUTION.md#timing-and-independent-delivery) produced 86 distinct test and binary pairs, including five native archive checks. Interrupted processes and independent client trials are recorded separately.
 

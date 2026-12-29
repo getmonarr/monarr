@@ -1,0 +1,533 @@
+{
+  "debug_assertions": false,
+  "ffmpeg": "ffmpeg version 7.1 Copyright (c) 2000-2024 the FFmpeg developers",
+  "order": [
+    "rust",
+    "ffmpeg"
+  ],
+  "platform": "macos-aarch64",
+  "results": [
+    {
+      "ffmpeg": {
+        "args": [
+          "-nostdin",
+          "-hide_banner",
+          "-v",
+          "error",
+          "-xerror",
+          "-filter_threads",
+          "1",
+          "-filter_complex_threads",
+          "1",
+          "-threads",
+          "1",
+          "-i",
+          "input.mp4",
+          "-threads",
+          "1",
+          "-map",
+          "0:v",
+          "-map",
+          "0:a",
+          "-progress",
+          "pipe:1",
+          "-f",
+          "null",
+          "-"
+        ],
+        "cpu_s": 0.06999999999999999,
+        "output_bytes": 0,
+        "peak_rss_bytes": 29851648,
+        "realtime_x": 8.042357747138075,
+        "validation": {
+          "frames": 48
+        },
+        "wall_s": 0.248683292
+      },
+      "resolution": "360p",
+      "rust": {
+        "args": [
+          "--worker",
+          "decode",
+          "input.mp4",
+          "decode-rust.none"
+        ],
+        "cpu_s": 0.16999999999999998,
+        "output_bytes": 0,
+        "peak_rss_bytes": 24494080,
+        "realtime_x": 5.485146974828587,
+        "validation": {
+          "frames": 48
+        },
+        "wall_s": 0.364621041
+      },
+      "source_bytes": 247874,
+      "task": "decode"
+    },
+    {
+      "ffmpeg": {
+        "args": [
+          "-nostdin",
+          "-hide_banner",
+          "-v",
+          "error",
+          "-xerror",
+          "-filter_threads",
+          "1",
+          "-filter_complex_threads",
+          "1",
+          "-threads",
+          "1",
+          "-i",
+          "input.mp4",
+          "-threads",
+          "1",
+          "-map",
+          "0",
+          "-c",
+          "copy",
+          "copy-ffmpeg.mkv"
+        ],
+        "cpu_s": 0.02,
+        "output_bytes": 247050,
+        "peak_rss_bytes": 19824640,
+        "realtime_x": 9.117389221737923,
+        "validation": {
+          "stream_sha256": [
+            "0,v,SHA256=75862de94400ab2ae016548adf64d3d5bdf317c7267cdb1f13bb400697fac05e",
+            "1,a,SHA256=459ddd87e0835ba79c08583a7b88859857eb25f9cdf6d86f2bb5d359840122a0"
+          ]
+        },
+        "wall_s": 0.219361042
+      },
+      "resolution": "360p",
+      "rust": {
+        "args": [
+          "--worker",
+          "copy",
+          "input.mp4",
+          "copy-rust.mkv"
+        ],
+        "cpu_s": 0.0,
+        "output_bytes": 248051,
+        "peak_rss_bytes": 3948544,
+        "realtime_x": 31.05443373311466,
+        "validation": {
+          "stream_sha256": [
+            "0,v,SHA256=75862de94400ab2ae016548adf64d3d5bdf317c7267cdb1f13bb400697fac05e",
+            "1,a,SHA256=459ddd87e0835ba79c08583a7b88859857eb25f9cdf6d86f2bb5d359840122a0"
+          ]
+        },
+        "wall_s": 0.064403042
+      },
+      "source_bytes": 247874,
+      "task": "copy"
+    },
+    {
+      "ffmpeg": {
+        "args": [
+          "-nostdin",
+          "-hide_banner",
+          "-v",
+          "error",
+          "-xerror",
+          "-filter_threads",
+          "1",
+          "-filter_complex_threads",
+          "1",
+          "-threads",
+          "1",
+          "-drc_scale",
+          "0",
+          "-i",
+          "ac3.mkv",
+          "-threads",
+          "1",
+          "-map",
+          "0:a:0",
+          "-ac",
+          "2",
+          "-c:a",
+          "aac",
+          "-b:a",
+          "192k",
+          "-f",
+          "adts",
+          "ac3-ffmpeg.aac"
+        ],
+        "cpu_s": 0.12,
+        "output_bytes": 45798,
+        "peak_rss_bytes": 21643264,
+        "realtime_x": 4.659605171710691,
+        "validation": {
+          "correlation": 0.9999993696803312,
+          "delay_ms": 21.333333333333332,
+          "delay_samples": 1024,
+          "delay_us": 21333,
+          "duration_ms": 2048.0,
+          "duration_samples": 98304,
+          "duration_us": 2048000,
+          "level_change_db": -0.003011563340013261,
+          "snr_db": 58.38181627451979
+        },
+        "wall_s": 0.429220916
+      },
+      "resolution": "360p",
+      "rust": {
+        "args": [
+          "--worker",
+          "ac3",
+          "ac3.mkv",
+          "ac3-rust.aac"
+        ],
+        "cpu_s": 0.05,
+        "output_bytes": 13355,
+        "peak_rss_bytes": 5947392,
+        "realtime_x": 8.767547665803072,
+        "validation": {
+          "correlation": 0.9999992528417142,
+          "delay_ms": -5.333333333333333,
+          "delay_samples": -256,
+          "delay_us": -5333,
+          "duration_ms": 2026.6666666666667,
+          "duration_samples": 97280,
+          "duration_us": 2026667,
+          "level_change_db": -0.0003157972032044248,
+          "snr_db": 58.294866364734304
+        },
+        "wall_s": 0.228113958
+      },
+      "source_bytes": 308043,
+      "task": "ac3"
+    },
+    {
+      "ffmpeg": {
+        "args": [
+          "-nostdin",
+          "-hide_banner",
+          "-v",
+          "error",
+          "-xerror",
+          "-filter_threads",
+          "1",
+          "-filter_complex_threads",
+          "1",
+          "-threads",
+          "1",
+          "-drc_scale",
+          "0",
+          "-i",
+          "eac3.mkv",
+          "-threads",
+          "1",
+          "-map",
+          "0:a:0",
+          "-ac",
+          "2",
+          "-c:a",
+          "aac",
+          "-b:a",
+          "192k",
+          "-f",
+          "adts",
+          "eac3-ffmpeg.aac"
+        ],
+        "cpu_s": 0.12,
+        "output_bytes": 45658,
+        "peak_rss_bytes": 21921792,
+        "realtime_x": 4.01997896582186,
+        "validation": {
+          "correlation": 0.9999993262430503,
+          "delay_ms": 21.333333333333332,
+          "delay_samples": 1024,
+          "delay_us": 21333,
+          "duration_ms": 2048.0,
+          "duration_samples": 98304,
+          "duration_us": 2048000,
+          "level_change_db": -0.003098318266610009,
+          "snr_db": 58.043134877772395
+        },
+        "wall_s": 0.497515041
+      },
+      "resolution": "360p",
+      "rust": {
+        "args": [
+          "--worker",
+          "eac3",
+          "eac3.mkv",
+          "eac3-rust.aac"
+        ],
+        "cpu_s": 0.060000000000000005,
+        "output_bytes": 13400,
+        "peak_rss_bytes": 5996544,
+        "realtime_x": 9.126252578166353,
+        "validation": {
+          "correlation": 0.9999992678418028,
+          "delay_ms": -5.333333333333333,
+          "delay_samples": -256,
+          "delay_us": -5333,
+          "duration_ms": 2026.6666666666667,
+          "duration_samples": 97280,
+          "duration_us": 2026667,
+          "level_change_db": -0.00026583274410385684,
+          "snr_db": 58.32399673688664
+        },
+        "wall_s": 0.219148
+      },
+      "source_bytes": 308031,
+      "task": "eac3"
+    },
+    {
+      "ffmpeg": {
+        "args": [
+          "-nostdin",
+          "-hide_banner",
+          "-v",
+          "error",
+          "-xerror",
+          "-filter_threads",
+          "1",
+          "-filter_complex_threads",
+          "1",
+          "-threads",
+          "1",
+          "-i",
+          "input.mp4",
+          "-threads",
+          "1",
+          "-map",
+          "0",
+          "-c:v",
+          "libx264",
+          "-crf",
+          "23",
+          "-preset",
+          "veryfast",
+          "-threads:v",
+          "1",
+          "-c:a",
+          "copy",
+          "-movflags",
+          "+faststart",
+          "h264-ffmpeg.mp4"
+        ],
+        "cpu_s": 0.26,
+        "output_bytes": 184747,
+        "peak_rss_bytes": 51167232,
+        "realtime_x": 3.89886823165613,
+        "validation": {
+          "audio_sha256": "1,a,SHA256=459ddd87e0835ba79c08583a7b88859857eb25f9cdf6d86f2bb5d359840122a0",
+          "frames": 48,
+          "psnr_db": 42.95608
+        },
+        "wall_s": 0.512969375
+      },
+      "resolution": "360p",
+      "rust": {
+        "args": [
+          "--worker",
+          "h264",
+          "input.mp4",
+          "h264-rust.mp4"
+        ],
+        "cpu_s": 0.77,
+        "output_bytes": 172636,
+        "peak_rss_bytes": 33849344,
+        "realtime_x": 0.9711019878323679,
+        "validation": {
+          "audio_sha256": "1,a,SHA256=459ddd87e0835ba79c08583a7b88859857eb25f9cdf6d86f2bb5d359840122a0",
+          "frames": 48,
+          "psnr_db": 39.617711
+        },
+        "wall_s": 2.059515916
+      },
+      "source_bytes": 247874,
+      "task": "h264"
+    },
+    {
+      "ffmpeg": {
+        "args": [
+          "-nostdin",
+          "-hide_banner",
+          "-v",
+          "error",
+          "-xerror",
+          "-filter_threads",
+          "1",
+          "-filter_complex_threads",
+          "1",
+          "-threads",
+          "1",
+          "-i",
+          "input.mp4",
+          "-threads",
+          "1",
+          "-map",
+          "0:v",
+          "-map",
+          "0:a",
+          "-progress",
+          "pipe:1",
+          "-f",
+          "null",
+          "-"
+        ],
+        "cpu_s": 0.41000000000000003,
+        "output_bytes": 0,
+        "peak_rss_bytes": 54378496,
+        "realtime_x": 1.317383117241334,
+        "validation": {
+          "frames": 48
+        },
+        "wall_s": 1.51816125
+      },
+      "resolution": "1080p",
+      "rust": {
+        "args": [
+          "--worker",
+          "decode",
+          "input.mp4",
+          "decode-rust.none"
+        ],
+        "cpu_s": 1.01,
+        "output_bytes": 0,
+        "peak_rss_bytes": 131727360,
+        "realtime_x": 0.7174902692624389,
+        "validation": {
+          "frames": 48
+        },
+        "wall_s": 2.78749425
+      },
+      "source_bytes": 1658018,
+      "task": "decode"
+    },
+    {
+      "ffmpeg": {
+        "args": [
+          "-nostdin",
+          "-hide_banner",
+          "-v",
+          "error",
+          "-xerror",
+          "-filter_threads",
+          "1",
+          "-filter_complex_threads",
+          "1",
+          "-threads",
+          "1",
+          "-i",
+          "input.mp4",
+          "-threads",
+          "1",
+          "-map",
+          "0",
+          "-c",
+          "copy",
+          "copy-ffmpeg.mkv"
+        ],
+        "cpu_s": 0.03,
+        "output_bytes": 1657314,
+        "peak_rss_bytes": 25034752,
+        "realtime_x": 11.106832944174897,
+        "validation": {
+          "stream_sha256": [
+            "0,v,SHA256=cd10d71abcd77404f20610609c7eb63263efe5d313a9199583b422d84540c7c1",
+            "1,a,SHA256=459ddd87e0835ba79c08583a7b88859857eb25f9cdf6d86f2bb5d359840122a0"
+          ]
+        },
+        "wall_s": 0.180069333
+      },
+      "resolution": "1080p",
+      "rust": {
+        "args": [
+          "--worker",
+          "copy",
+          "input.mp4",
+          "copy-rust.mkv"
+        ],
+        "cpu_s": 0.0,
+        "output_bytes": 1658387,
+        "peak_rss_bytes": 4161536,
+        "realtime_x": 16.03939274859054,
+        "validation": {
+          "stream_sha256": [
+            "0,v,SHA256=cd10d71abcd77404f20610609c7eb63263efe5d313a9199583b422d84540c7c1",
+            "1,a,SHA256=459ddd87e0835ba79c08583a7b88859857eb25f9cdf6d86f2bb5d359840122a0"
+          ]
+        },
+        "wall_s": 0.124693
+      },
+      "source_bytes": 1658018,
+      "task": "copy"
+    },
+    {
+      "ffmpeg": {
+        "args": [
+          "-nostdin",
+          "-hide_banner",
+          "-v",
+          "error",
+          "-xerror",
+          "-filter_threads",
+          "1",
+          "-filter_complex_threads",
+          "1",
+          "-threads",
+          "1",
+          "-i",
+          "input.mp4",
+          "-threads",
+          "1",
+          "-map",
+          "0",
+          "-c:v",
+          "libx264",
+          "-crf",
+          "23",
+          "-preset",
+          "veryfast",
+          "-threads:v",
+          "1",
+          "-c:a",
+          "copy",
+          "-movflags",
+          "+faststart",
+          "h264-ffmpeg.mp4"
+        ],
+        "cpu_s": 1.84,
+        "output_bytes": 1071218,
+        "peak_rss_bytes": 241631232,
+        "realtime_x": 0.7189936678752535,
+        "validation": {
+          "audio_sha256": "1,a,SHA256=459ddd87e0835ba79c08583a7b88859857eb25f9cdf6d86f2bb5d359840122a0",
+          "frames": 48,
+          "psnr_db": 43.887324
+        },
+        "wall_s": 2.781665666
+      },
+      "resolution": "1080p",
+      "rust": {
+        "args": [
+          "--worker",
+          "h264",
+          "input.mp4",
+          "h264-rust.mp4"
+        ],
+        "cpu_s": 5.8,
+        "output_bytes": 857128,
+        "peak_rss_bytes": 185860096,
+        "realtime_x": 0.09715041145476214,
+        "validation": {
+          "audio_sha256": "1,a,SHA256=459ddd87e0835ba79c08583a7b88859857eb25f9cdf6d86f2bb5d359840122a0",
+          "frames": 48,
+          "psnr_db": 40.900138
+        },
+        "wall_s": 20.586634375
+      },
+      "source_bytes": 1658018,
+      "task": "h264"
+    }
+  ],
+  "seconds": 2.0,
+  "threads": 1
+}

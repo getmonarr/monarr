@@ -1,53 +1,69 @@
-# Security Policy
+# Security policy
 
-Monarr (`getmonarr/monarr`) treats memory safety, credential isolation, web defense, qBittorrent control-plane safety, and private-tracker compliance as hard security invariants.
+**[Report a vulnerability privately](https://github.com/getmonarr/monarr/security/advisories/new)** or email [security@getmonarr.com](mailto:security@getmonarr.com) if GitHub is unavailable. Keep suspected vulnerabilities and credential leaks out of public issues, discussions and pull requests.
 
-> **Standalone `monarr-bt` engine:** Security reports for the standalone Rust BitTorrent daemon belong in [getmonarr/monarr-bt](https://github.com/getmonarr/monarr-bt).
+## Reporting a vulnerability
 
-## Supported Versions
+Include enough detail for a maintainer to reproduce the issue with synthetic data.
 
-| Version / Branch | Support Status | Notes |
-|---|---|---|
-| `monarr` `0.1.x` / `main` | :white_check_mark: Supported | Active security fixes for the unified `monarr` control plane (`0.1.0`) |
-| Older pre-release snapshots | :x: Not supported | Upgrade to `main` |
+1. Identify the affected component, Monarr version or commit, and deployment type. Include relevant client versions.
+2. Describe the expected behavior, what happened, who could trigger it and what data or operations were affected.
+3. Include minimal reproduction steps and sanitized evidence. If relevant, describe the web bind address, proxy arrangement, HTTP MCP exposure, client `read_only` state or `allowed_write_categories`.
 
-## Reporting a Vulnerability
+We aim to acknowledge reports within **72 hours**, provide an initial assessment within **7 days** and coordinate the fix and advisory with the reporter.
 
-**Do not open a public GitHub issue, pull request, or discussion for security vulnerabilities or suspected credential leaks.**
+### What to remove before sharing
 
-1. **Primary channel (GitHub Private Vulnerability Reporting):**
-   Submit a private advisory at
-   [https://github.com/getmonarr/monarr/security/advisories/new](https://github.com/getmonarr/monarr/security/advisories/new).
-2. **Fallback channel (Email):**
-   Send encrypted or plaintext details to [security@getmonarr.com](mailto:security@getmonarr.com) if you cannot access GitHub Security Advisories.
+Review all screenshots, configuration excerpts, stack traces and logs, even for a private report.
 
-Please include:
-- Affected component (`monarr`, `monarr-clients`, `monarr-web`, `monarr-mcp`, `monarr-ui`, `monarr-guardian`, `monarr-crossseed`, packaging/Docker) and version or commit SHA.
-- Clear reproduction steps, minimal proof of concept, and security impact assessment.
-- Any affected configuration settings (for example, bind address, qBittorrent instance `read_only` / `allowed_write_categories`, proxy/reverse-proxy settings, or HTTP `/mcp` exposure).
+| Remove | What to share instead |
+|---|---|
+| Private torrents, complete announce URLs and passkeys, including `passkey`, `authkey`, `torrent_pass`, `pid` and `key` parameters | A synthetic tracker name such as `tracker.example` and the operation that failed |
+| Web and MCP tokens, passwords, cookies, `Authorization` or `X-Api-Key` headers, vault keys, bootstrap files and client credentials | Whether the credential was configured, which role was used and the response status |
+| Private IPs and hostnames, personal directories and NAS mount paths | A diagram or example using loopback, `.example` names and generic paths |
 
-We aim to acknowledge new reports within **72 hours**, provide an initial triage assessment within **7 days**, and coordinate remediation and advisory publication responsibly with the reporter.
+When available, start with the redacted `monarr://config` resource, `GET /api/v1/qbit/instances` or logs processed by `redact_url_secrets`. Check the output for identifying details before sharing it.
 
-## Secret, Passkey & Private-Data Redaction Warning
+## Supported versions
 
-Before submitting logs, stack traces, configuration files, or diagnostic bundles—even in a private advisory—redact all sensitive values:
-- Private tracker passkeys (`?passkey=`, `?authkey=`, `?torrent_pass=`, `?pid=`, `?key=`), full announce URLs, and `.torrent` files from private trackers.
-- API tokens (`[web].auth_token`, `[mcp].auth_token`, qBittorrent/indexer/media-server credentials), vault keys (`.vault.key`), session cookies, and `Authorization` / `X-Api-Key` headers.
-- LAN IP addresses, non-public hostnames, and personal local filesystem paths.
+Security fixes cover **Monarr 0.1.x and `main`**. Older pre-release snapshots are unsupported. Upgrade to a supported build before reproducing a problem when possible.
 
-Use Monarr's redacted outputs (`monarr://config`, `GET /api/v1/qbit/instances`, and `redact_url_secrets` log formatting) rather than raw secret material.
+Report problems in the [embedded transport](crates/monarr-bt) or its Monarr integration here. For the separate standalone BitTorrent daemon, follow the [monarr-bt project’s security process](https://github.com/getmonarr/monarr-bt/security).
 
-## Core Security Boundaries
+## Security boundaries
 
-| Boundary | Enforcement Mechanism | Reference |
-|---|---|---|
-| **Memory & Supply-Chain Safety** | Workspace-wide `#![forbid(unsafe_code)]` via `[workspace.lints.rust] unsafe_code = "forbid"` (and `crates/monarr-ui`); pure-Rust TLS (`rustls` + `ring`); `openssl-sys` banned via `deny.toml`. | [Cargo.toml](Cargo.toml), [deny.toml](deny.toml) |
-| **Write-Only AES-256-GCM SecretVault** | Credentials (`clients.qbittorrent.<id>.password`, indexer keys, passkeys, `artwork.hmac_secret`) are sealed in `SecretVault` using AES-256-GCM (`ring::aead`) with per-seal random 96-bit nonces and key-bound AAD (`monarr-secret-v1:<key_name>`). Master key material (`MONARR_VAULT_KEY_FILE`, `MONARR_VAULT_KEY`, or `<data_dir>/.vault.key`) and derived HKDF subkeys (`derive_subkey`) are wrapped in `zeroize::Zeroizing` and support atomic offline rotation via `monarr secrets rotate-key`. `<data_dir>/.vault.key` opens/creates strictly with `O_NOFOLLOW` and `0600` regular-file checks (rejecting symlinks), whereas explicit `MONARR_VAULT_KEY_FILE` (`load_from_key_file`) supports both Kubernetes `Secret` `subPath` mounts with `defaultMode: 0400` (`256`) and projected `..data/key` / `/run/secrets` symlinks resolving to a canonical regular file owned by `root` (`uid 0`) or the daemon UID with `mode & 0o027 == 0` (`0400`/`0440`/`0600`, rejecting group-write and world access). Unreadable `${secret:*}` auth placeholders fail closed on startup. API/MCP catalog responses expose only configuration status and non-reversible masked hints (`••••<last4>` or `••••`). | [crates/monarr-core/src/vault.rs](crates/monarr-core/src/vault.rs), [crates/monarr-core/src/secret.rs](crates/monarr-core/src/secret.rs) |
-| **Strict Web CSP & HTTP Guardrails** | Browser UI responses enforce `Content-Security-Policy: default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data: blob: https:; media-src 'self' blob:; connect-src 'self'; font-src 'self' data:; manifest-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'` (dynamically scoping `connect-src` to `'self' ws://<host> wss://<host>` for validated `Host` headers, with zero `'unsafe-inline'` in `script-src` or `style-src`), `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, and `Cache-Control: no-store`. Non-loopback binds without `auth_token` or an enabled admin user fail closed; first native/Docker boots generate a `0600` `bootstrap.token`; per-IP failed auth triggers `429` lockouts; DNS-rebinding `Host` checks return `403`; proxy forwarding headers disable zero-user loopback implicit admin and local LAN auth bypass; HTTP `/mcp` is disabled and `mcp.read_only = true` by default; MCP enforces untrusted-data fencing, operator-only preference gating, and two-phase cryptographic `confirm_token` gates (withholding in-band destructive `confirm_token` responses from non-operator HTTP `/mcp` sessions). | [crates/monarr-web/src/middleware.rs](crates/monarr-web/src/middleware.rs), [docs/MCP_AND_API_AGENT_GUIDE.md](docs/MCP_AND_API_AGENT_GUIDE.md) |
-| **qBittorrent Control-Plane & Path Containment** | Per-instance `read_only` and `allowed_write_categories` are enforced server-side on every mutating route and MCP tool. `app/setPreferences` patches enforce a strict safe allowlist, hard-rejecting `web_ui_*` and `autorun_*` to prevent RCE or lockout. `RemotePathMapping` rejects `..` traversal and null bytes, `SafeHardlink` verifies `nlink == 1` via `rustix` `openat`/`statat`/`unlinkat` under configured download roots, and `log/main` + `log/peers` are scrubbed through `redact_url_secrets`. | [crates/monarr-clients/src/lib.rs](crates/monarr-clients/src/lib.rs), [crates/monarr-storage/src/lib.rs](crates/monarr-storage/src/lib.rs) |
-| **Private-Tracker & BEP-27 Safety** | External qBittorrent/Transmission version validation enforces strict-whitelist tracker rules (such as BTN's published client whitelist) fail-closed; tracker CRUD refuses adding unauthorized public trackers onto `private=1` torrents; BTN HTML is never crawled. | [crates/monarr-core/src/policy.rs](crates/monarr-core/src/policy.rs), [crates/monarr-clients/src/lib.rs](crates/monarr-clients/src/lib.rs) |
-| **`0600` Filesystem & Exclusive SQLite WAL** | `monarr.db` enables `PRAGMA locking_mode = EXCLUSIVE;` prior to `PRAGMA journal_mode = WAL;` and `PRAGMA synchronous = FULL;` (preventing shared `-shm` files). `<data_dir>/.vault.key` uses `O_CREAT \| O_EXCL \| O_NOFOLLOW`, `sync_all()`, and parent dir fsync with `0600` file / `0700` directory modes. | [crates/monarr-db/src/lib.rs](crates/monarr-db/src/lib.rs), [crates/monarr-core/src/vault.rs](crates/monarr-core/src/vault.rs) |
+For setup, token replacement, backup and recovery procedures, use the [operations guide](docs/OPERATIONS.md). The sections below describe the controls a report may concern.
 
-## Repository Leak Prevention
+### Browser and API access
 
-All commits and pull requests are checked against [.gitleaks.toml](.gitleaks.toml) and [privacy-security-guard.yml](.github/workflows/privacy-security-guard.yml) to catch accidental secrets, private keys, database files, or local workstation paths before they enter history. See [CONTRIBUTING.md](CONTRIBUTING.md) for contributor hygiene guidelines.
+- By default, [web middleware](crates/monarr-web/src/middleware.rs) refuses a non-loopback bind without a token or enabled administrator. The explicit `allow_unauthenticated_non_loopback` setting relaxes this check. Fresh native and Docker installs can generate a private `bootstrap.token` with mode `0600`.
+- With the default access rules, forwarding headers disqualify a request from direct-loopback bootstrap and local LAN authentication bypass. A rejected `Host` returns HTTP 403. Repeated failed authentication can trigger an HTTP 429 response for the client IP.
+- HTTP `/mcp` starts disabled and `mcp.read_only` defaults to `true`. [MCP controls](docs/MCP_AND_API_AGENT_GUIDE.md) separate untrusted input from instructions, restrict preference changes to operators and require bound confirmation tokens for protected writes. Non-operator HTTP sessions cannot obtain destructive confirmation tokens in the response.
+
+The embedded web app uses the following base Content Security Policy. A validated `Host` can add `ws://<host>` and `wss://<host>` to `connect-src` for WebSockets. Inline scripts and styles remain disabled.
+
+`Content-Security-Policy: default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data: blob: https:; media-src 'self' blob:; connect-src 'self'; font-src 'self' data:; manifest-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'`
+
+The middleware also sets `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY` and `Referrer-Policy: no-referrer`. Sensitive responses use `Cache-Control: no-store`.
+
+### Vault and database
+
+[SecretVault](crates/monarr-core/src/vault.rs) seals credentials with AES-256-GCM, a random 96-bit nonce per seal and associated data bound to `monarr-secret-v1:<key_name>`. The master key and derived HKDF subkeys use `zeroize::Zeroizing`. Credential catalogs return status and masked hints such as `••••` or `••••<last4>`. Unresolved [authentication placeholders](crates/monarr-core/src/secret.rs) block startup.
+
+| Key source, in lookup order | Behavior |
+|---|---|
+| `MONARR_VAULT_KEY_FILE` | Supports Kubernetes `Secret` mounts using `subPath` with `defaultMode: 0400` (decimal 256) and projected symlinks such as `..data/key`. On Unix, the resolved target must be a regular file owned by root or the daemon user. The permission check `mode & 0o027 == 0` allows `0400`, `0440` or `0600` and rejects group writes and world access. The standard container uses `/config/vault.key`. |
+| `MONARR_VAULT_KEY` | Supplies key material directly. The offline rotation command refuses to run with this override set. |
+| `<data_dir>/.vault.key` | The native fallback rejects symlinks and uses `O_NOFOLLOW` on Unix. New key files use exclusive creation, mode `0600` and a private `0700` directory. |
+
+[Offline rotation](bin/monarr/src/main.rs) uses `monarr secrets rotate-key` to back up the old file-backed key and reseal records. Keep each database backup with the matching key. [Monarr’s database](crates/monarr-db/src) sets SQLite exclusive locking before WAL mode and uses full synchronization. The live database does not need a shared `-shm` file.
+
+### Client permissions and storage
+
+- [qBittorrent controls](crates/monarr-clients/src/qbit_control.rs) apply instance write restrictions and category exceptions on the server. The `app/setPreferences` allowlist excludes `web_ui_*` and `autorun_*`. Client logs from `log/main` and `log/peers` pass through URL redaction.
+- [Tracker policy](crates/monarr-core/src/policy.rs) requires approved external client versions for restricted trackers. Monarr rejects unauthorized public tracker additions to private torrents and forbids crawling BTN HTML.
+- Remote path mappings reject traversal and null bytes. The [storage engine](crates/monarr-storage/src/lib.rs) confines deletion to approved roots. The ordinary `SafeHardlink` deletion path requires a single live link (`nlink == 1`) before unlinking.
+
+### Repository checks
+
+The [workspace](Cargo.toml) and [web UI](crates/monarr-ui/Cargo.toml) forbid unsafe Rust. [Dependency rules](deny.toml) ban `openssl-sys` and the workspace uses rustls with ring for TLS. The [Privacy & Security Guard](.github/workflows/privacy-security-guard.yml) scans history, the working tree and tracked paths. See [contributor checks](CONTRIBUTING.md#preserve-compatibility-and-privacy) for local scanning commands.

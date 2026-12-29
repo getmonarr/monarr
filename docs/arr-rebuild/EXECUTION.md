@@ -1,6 +1,17 @@
-# Rebuild execution record · 2026-12-12
+# Rebuild execution record · 12–15 December 2026
 
-[Latest audit and unresolved runs](evidence/status-2026-12-13.md) · [Current task results](README.md#delivery-sequence) · [Open checks](DELIVERY.md#open-checks) · [Inventory and reproduction](evidence/README.md) · [Named tests](evidence/fixtures.csv) · [Original audit](CONSOLIDATION_AUDIT.md)
+[Documentation](../README.md) · [Service plans](README.md) · [Architecture review](../ARCHITECTURE_GAP_PLAN.md) · [Runtime requirements](../RUST_CONSOLIDATION.md#software-needed-by-feature)
+
+This log preserves the commands, failures and reruns for specific builds. Match the source revision, executable and test environment before reusing a result. Earlier helper versions and tool names belong to the original trials.
+
+| Question | Where to look |
+| --- | --- |
+| Which work packages ran on each candidate? | [Architecture checks](#architecture-gap-closure-log--2026-12-14) and [independent verification](#independent-verification) |
+| What did the first delivery trials cover? | [Delivery trials](#delivery-trials) and [timing comparisons](#timing-and-independent-delivery) |
+| What happened after an interrupted operation? | [Recovery and history](#recovery-claims-and-history) and [delivery ownership](#delivery-and-ownership-checks) |
+| What happened after this log? | [Installation handoff](18-cutover.md#execution-sequence) and [later runtime checks](../RUST_CONSOLIDATION.md#verification-on-28-december-2026) |
+
+[13 December audit and failures](evidence/status-2026-12-13.md) · [Current task results](README.md#delivery-sequence) · [Open checks](DELIVERY.md#open-checks) · [Inventory and reproduction](evidence/README.md) · [Named tests](evidence/fixtures.csv) · [Original audit](CONSOLIDATION_AUDIT.md)
 
 **13 December · Scope change.** The [replacement order](../ROADMAP.md#replacement-order) supersedes earlier instructions to retain external applications in the runtime. P06 now tests removal of the two outgoing downloaders. Historical comparisons below stay associated with the versions and work they measured. Current implementation and local checks do not authorize any change on a live installation.
 

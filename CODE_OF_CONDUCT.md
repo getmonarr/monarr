@@ -1,5 +1,7 @@
 # Contributor Covenant Code of Conduct
 
+**Report a concern privately** to [conduct@getmonarr.com](mailto:conduct@getmonarr.com). See [Enforcement](#enforcement) for how reports are handled. For a vulnerability or exposed credential, use the [security reporting process](SECURITY.md#reporting-a-vulnerability).
+
 ## Our Pledge
 
 We as members, contributors, and leaders pledge to make participation in our

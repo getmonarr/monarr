@@ -1,14 +1,20 @@
 # Phase 17 · Qualify a reproducible installation and restore
 
-[Program](README.md) · Depends on P00–P02 and the capability phases in the candidate · Runtime, storage and packaging maintainers
+[Phase index](README.md#delivery-sequence) · [Remaining work](#remaining-work) · [Recorded checks](#recorded-checks) · [December evidence](evidence/p17-candidate-2026-12-13.md)
+
+**Can a second installation restore the exact package, protected credentials and library state within the agreed limits?**
+
+Depends on P00–P02 and the capability phases in the candidate · Runtime, storage and packaging maintainers
 
 A healthy process proves very little about whether a particular job can run. Qualify a specific build, configuration, dependency set and filesystem. A limited installation may be useful while whole-stack parity stays open. Run the checks below incrementally when a dependency changes and assemble existing valid evidence at this gate.
+
+See [current runtime requirements](../RUST_CONSOLIDATION.md#software-needed-by-feature) before reproducing an older comparison with external tools.
 
 ## Execution sequence
 
 [Delivery plan](DELIVERY.md) · R01 admission, R09 browser, R10 packaging and R11 qualification. A release claim belongs to a particular installation. A daemon that starts might still lack the worker, permission or storage semantics required for its first job. Begin A and restore design with P00. Admit the installation only after testing its selected paths.
 
-**Next check.** Start only for an identified installation after P00-D. Keep release, deployment and production changes outside this plan. [All phases](README.md#delivery-sequence)
+**Next check.** Use the [release and rollback review](../MONARR_RELIABILITY_PLAN.md#release-and-rollout) to select the version pair. Start installation checks only after P00-D. Keep release, deployment and production changes outside this plan.
 
 ## Remaining work
 
@@ -74,7 +80,7 @@ Use the existing shared Cargo target cache. Batch packages for the same feature 
 
 1. Compare [base Compose](../../docker-compose.yml) and [the optional worker](../../docker-compose.usenet.yml). Render with disposable values and run `docker compose -f docker-compose.yml -f docker-compose.usenet.yml config -q` when the worker is selected. Simulate a missing socket, wrong user, unwritable scratch, isolation failure and restart. A [healthy startup dependency](https://docs.docker.com/compose/how-tos/startup-order/) still needs a runtime failure test.
 2. Confirm same-host SQLite storage, exclusive writer and a durable configuration directory. Keep the database off network shares per [SQLite WAL constraints](https://www.sqlite.org/wal.html). Test remote media mounts separately. Check ownership, case behavior, directory sync, link counts, rename capabilities, cross-device fallback policy, available bytes, inode limits, scratch bounds, mount replacement and concurrent seeding. Missing storage must suspend writers before any path recreation.
-3. Probe installed FFmpeg, ffprobe, archive tools, PAR2, subtitle helpers and selected media providers with generated fixtures. Verify thread, connection, disk and memory budgets under simultaneous download, extraction, DVR and playback. Measure queue age, p95 actor wait, search latency, startup recovery, peak scratch and stream interruptions. Set target budgets from the current host and workload before the run. A failed budget is an explicit blocker for that workload.
+3. Run [native media checks](../NATIVE_MEDIA.md) and archive and PAR2 checks with generated fixtures. Exercise installed compatibility tools, selected media providers and the [FFmpeg comparison](../MEDIA_BENCHMARK.md) separately. Verify thread, connection, disk and memory budgets under simultaneous download, extraction, DVR and playback. Measure queue age, p95 actor wait, search latency, startup recovery, peak scratch and stream interruptions. Set target budgets from the current host and workload before the run. A failed budget is an explicit blocker for that workload.
 4. Test [web routes](../../crates/monarr-web/src/lib.rs), CLI socket, proxy prefixes, [MCP](../MCP_AND_API_AGENT_GUIDE.md), health probes, permission denial, session expiry, webhook validation and credential rotation. Exercise the loopback media exception through the real proxy topology. Ensure no unauthorized access on any supported path. Protect config, vault and bootstrap tokens. Verify log and export redaction. An occupied port must exit before announcing readiness.
 5. Keep the [1 MiB startup limit](../../scripts/build_ui_wasm.sh), 900 KiB advisory threshold and separate 65,536-byte on-demand limit. Compare the [current measurement](#ui-packaging-evidence) with the historical [Phase 9](../RUST_CONSOLIDATION.md#other-compatibility-checks) and [P06 retry UI](evidence/remote-queues.md#browser-and-mcp-clients) results only for equivalent profiles. Qualify a fresh locked build using the shared cache, record tool versions and compare hashes with the served assets. Check HTML, the lazy player and globe data separately from that gate. Reclaim space and defer optional views before adding domain screens. Validate keyboard navigation, accessible holds and previews, playback seek and narrow layouts. Use `--use-mock-keychain` and `--password-store=basic` for direct headless Chromium on macOS.
 

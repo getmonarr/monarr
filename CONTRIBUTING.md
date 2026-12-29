@@ -1,125 +1,167 @@
 # Contributing to Monarr
 
-Thank you for your interest in contributing to **Monarr** (`getmonarr/monarr`). Please read this guide carefully before opening a pull request so your changes pass all safety, build, privacy, and compliance gates cleanly.
+[Documentation](docs/README.md) · [Script guide](scripts/README.md) · [Pull request checklist](.github/PULL_REQUEST_TEMPLATE.md) · [Code of conduct](CODE_OF_CONDUCT.md)
 
-## Code of Conduct
+Start with the smallest change that reproduces a problem or improves a workflow. For a bug, include a failing test or a short, repeatable example. For a documentation change, check the example against the current binary or source and follow its links.
 
-Participation in this repository is governed by the [Code of Conduct](CODE_OF_CONDUCT.md). Report unacceptable behavior to [conduct@getmonarr.com](mailto:conduct@getmonarr.com). For security vulnerabilities, follow [SECURITY.md](SECURITY.md) instead of opening a public issue or PR.
+**Report vulnerabilities and credential leaks [privately](SECURITY.md#reporting-a-vulnerability).** Report conduct concerns to [conduct@getmonarr.com](mailto:conduct@getmonarr.com).
 
-## Development Toolchain
+## Choose a starting point
 
-- **Rust Toolchain:** Minimum Supported Rust Version is **Rust 1.99** (`rust-version = "1.99"` in [Cargo.toml](Cargo.toml), pinned to `1.99.1` via [rust-toolchain.toml](rust-toolchain.toml)) with `rustfmt` and `clippy` components.
-- **Web UI WASM Toolchain (only when modifying `crates/monarr-ui` or UI assets):**
-  - `rustup target add wasm32-unknown-unknown`
-  - `wasm-bindgen-cli` matching [crates/monarr-ui/Cargo.toml](crates/monarr-ui/Cargo.toml) (`wasm-bindgen = "=0.2.130"`)
-  - `wasm-opt` **and** `wasm-split` from **Binaryen** (`version_134.a`+; both are required by [scripts/build_ui_wasm.sh](scripts/build_ui_wasm.sh) to optimize and split on-demand admin WASM modules)
-  - `node` (used solely as a build-time syntax & WebAssembly module instantiation verifier in [scripts/build_ui_wasm.sh](scripts/build_ui_wasm.sh) and for headless Playwright CSP smoke checks in `tests/browser/`; zero Node.js runtime exists in `monarr`)
-- **Recommended Security Tooling:** `gitleaks`, `cargo-deny`, and `cargo-audit` (enforced by repository CI workflows across root, `crates/monarr-ui`, and `tools/tear`).
+| Change | Start here | Check locally |
+|---|---|---|
+| Documentation, configuration examples or packaging | [Documentation map](docs/README.md) and [example configuration](monarr.example.toml) | [Documentation and packaging](#documentation-and-packaging) |
+| Daemon or library behavior | [CLI entry point](bin/monarr/src/main.rs), [features](bin/monarr/Cargo.toml) and the affected crate | [Change-specific checks](#run-checks-for-your-change) and [workspace tests](#workspace-tests) |
+| External download clients | [qBittorrent](docs/QBITTORRENT_INTEGRATION.md) or [Transmission](docs/TRANSMISSION_INTEGRATION.md) | [Client tests](#client-tests) |
+| Web app, public site or brand | [Leptos UI](crates/monarr-ui), [site](site) and [brand assets](brand/README.md) | [UI and site checks](#ui-and-site-checks) |
+| Build scripts and release tooling | [Scripts](scripts/README.md) and [MediaCenter release guide](scripts/release/README.md) | [Script tests](#script-tests) |
 
-### Shared Build Cache (`CARGO_TARGET_DIR`)
+The [standalone BitTorrent daemon](https://github.com/getmonarr/monarr-bt) has its own repository. Changes to Monarr’s [embedded transport crate](crates/monarr-bt) and Swarm integration belong here.
 
-When working across multiple branches or git worktrees, set a shared `CARGO_TARGET_DIR` (and optionally `RUSTC_WRAPPER=sccache`) in your shell environment rather than cold-building per worktree. Note that [scripts/build_ui_wasm.sh](scripts/build_ui_wasm.sh) respects `CARGO_TARGET_DIR` (defaulting to `./target-wasm` when unset). Never commit `target/` or `target-wasm/` directories.
+## Set up the toolchain
 
-## Architectural & Safety Invariants
+Run commands from the repository root. [Rustup configuration](rust-toolchain.toml) pins Rust 1.99.1 with rustfmt, Clippy and `wasm32-unknown-unknown`. The [workspace](Cargo.toml) declares Rust 1.99 as its minimum. The UI and `tools/tear` have separate manifests and lockfiles.
 
-- **`#![forbid(unsafe_code)]`:** Enforced workspace-wide via `[workspace.lints.rust] unsafe_code = "forbid"` in [Cargo.toml](Cargo.toml) and [crates/monarr-ui/Cargo.toml](crates/monarr-ui/Cargo.toml).
-- **Pure-Rust TLS & Static Portability:** `openssl-sys` is banned in [deny.toml](deny.toml); all TLS/crypto uses `rustls` and `ring`.
-- **Client Safety & API Compatibility:**
-  - BTN external client version whitelist enforcement (`crates/monarr-core/src/policy.rs`, `crates/monarr-clients`) must stay fail-closed.
-  - qBittorrent `app/setPreferences` mutations must stay behind the server-side safe allowlist (hard-blocking `web_ui_*` and `autorun_*`), and `log/main` + `log/peers` must always pass through `redact_url_secrets`.
-  - `/api/v1/*` and `*arr` compatibility endpoints must remain strictly additive, and legacy `monarr.toml` / `monarr.db` `native_bt` entries must degrade gracefully to `qbittorrent`.
-  - *(Contributions to the standalone `monarr-bt` engine belong in [getmonarr/monarr-bt](https://github.com/getmonarr/monarr-bt).)*
-- **UI & CSP Constraints:** Pure Rust/WASM (`Leptos CSR`), zero Node.js runtime, strict CSP (`'wasm-unsafe-eval'`, no inline scripts/HTML).
+```bash
+rustup show active-toolchain
+cargo fetch --locked
+cargo check --locked -p monarr --bin monarr
+```
 
-## Verification Gates
+For multiple worktrees, you can share an absolute `CARGO_TARGET_DIR` and optionally use `RUSTC_WRAPPER=sccache`. The UI build respects `CARGO_TARGET_DIR` and otherwise uses `target-wasm/`. Keep build caches out of Git.
 
-Run the workspace checks locally before opening a pull request (unset proxy environment variables so loopback HTTP/qBittorrent fixtures connect directly, and bound `--test-threads` on `--bin monarr` to prevent SQLite `EXCLUSIVE` lock contention on high-core hosts):
+## Run checks for your change
+
+The [verification planner](bin/xtask/src/verify.rs) takes explicit repository-relative paths. Preview its JSON list first. Add `--run` to execute the checks for those paths.
+
+```bash
+cargo run --locked -p xtask -- verify crates/monarr-clients/src/lib.rs
+cargo run --locked -p xtask -- verify --run crates/monarr-clients/src/lib.rs
+```
+
+The planner runs Cargo checks offline and clears proxy variables for Cargo tests. Fetch dependencies for each affected manifest first. When no rule matches, it falls back to a workspace check. Run the documentation checks separately for prose changes.
+
+## Verification gates
+
+[Workspace CI](.github/workflows/ci.yml) defines the full matrix. Use a dedicated shell for the following commands so the proxy changes only affect local tests. Direct loopback connections keep HTTP and download-client fixtures local.
 
 ```bash
 unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy
 export NO_PROXY="127.0.0.1,localhost" no_proxy="127.0.0.1,localhost"
+```
 
-# 1. Formatting (workspace, monarr-ui, tools/tear)
+### Documentation and packaging
+
+```bash
+cargo test --locked -p xtask docs_parity::
+cargo run --locked -p xtask -- docs-parity
+```
+
+Look for `DOCS_PARITY_OK`. This covers the documented Content Security Policy (CSP), toolchain pins, container startup, Unraid XML, notices, changelog, Binaryen references and executable bits. Review links and example commands separately.
+
+### Formatting and linting
+
+```bash
 cargo fmt --all -- --check
 cargo fmt --manifest-path crates/monarr-ui/Cargo.toml --all -- --check
 cargo fmt --manifest-path tools/tear/Cargo.toml --all -- --check
 
-# 2. Zero-warning Clippy across workspace, wasm32 UI, and tools/tear targets
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo clippy --locked --manifest-path crates/monarr-ui/Cargo.toml --target wasm32-unknown-unknown --all-targets -- -D warnings
 cargo clippy --locked --manifest-path tools/tear/Cargo.toml --all-targets -- -D warnings
+```
 
-# 3. Workspace, daemon binary, UI host, tools/tear, and non-skipping chaos/recovery tests
-#    (cap test threads and strip debug symbols to bound peak RSS and prevent SQLite EXCLUSIVE lock contention)
-CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 cargo test --locked --workspace --exclude monarr --all-targets -- --test-threads=2
-CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 cargo test --locked -p monarr --bin monarr -- --test-threads=2
-cargo test --locked --manifest-path crates/monarr-ui/Cargo.toml -- --test-threads=2
-cargo test --locked --manifest-path tools/tear/Cargo.toml -- --test-threads=2
+### Workspace tests
+
+Run the daemon tests serially to limit contention for exclusive SQLite locks. Setting the debug profiles to zero reduces memory use during compilation.
+
+```bash
+export CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
+cargo test --locked --workspace --exclude monarr --all-targets -- --test-threads=2
+cargo test --locked -p monarr --all-targets -- --test-threads=1
+CARGO_TARGET_DIR=target-ui-host cargo test --locked --manifest-path crates/monarr-ui/Cargo.toml -- --test-threads=2
+CARGO_TARGET_DIR=target-tear cargo test --locked --manifest-path tools/tear/Cargo.toml -- --test-threads=2
 cargo run --locked -p xtask -- chaos --run
+```
 
-# 4. Change-scoped deterministic verification planner (scrubs *_PROXY automatically)
-cargo run --locked -p xtask -- verify --run <repo-relative-changed-files>
+### Feature combinations and dependencies
 
-# 5. Lean feature-profile & standalone crate Clippy checks (matching bin/monarr/Cargo.toml)
+Keep optional modules out of builds that omit them. Run the lean profiles from [the daemon manifest](bin/monarr/Cargo.toml) and check all three lockfiles using `cargo-deny`.
+
+```bash
 cargo clippy --locked -p monarr --no-default-features --bins -- -D warnings
 cargo clippy --locked -p monarr --no-default-features --features nas-mediacenter --bins -- -D warnings
 cargo clippy --locked -p monarr --no-default-features --features arr-ecosystem --bins -- -D warnings
 cargo clippy --locked -p monarr --no-default-features --features "bt-external,mcp" --bins -- -D warnings
-cargo clippy --locked -p monarr-clients --all-targets -- -D warnings
-
-# 6. Multi-lockfile supply-chain & docs parity checks
 cargo deny --locked check
 cargo deny --locked --manifest-path crates/monarr-ui/Cargo.toml check
 cargo deny --locked --manifest-path tools/tear/Cargo.toml check advisories bans licenses
-python3 scripts/ci/check_docs_parity.py
 ```
 
-Additional targeted checks when modifying specific subsystems:
+### Client tests
 
-- **qBittorrent & external download clients (`crates/monarr-clients`, `crates/monarr-metainfo`, `crates/monarr-crossseed`, `crates/monarr-guardian`):**
-  ```bash
-  cargo clippy --locked -p monarr-clients --all-targets -- -D warnings
-  cargo test --locked -p monarr-clients --all-targets -- --test-threads=2
-  cargo test --locked -p monarr-crossseed --lib -- --test-threads=2
-  cargo test --locked -p monarr-guardian --all-targets -- --test-threads=2
-  cargo deny --locked check
-  cargo deny --locked --manifest-path crates/monarr-ui/Cargo.toml check
-  ```
-- **Embedded Leptos WASM UI & Headless Browser CSP Smoke (`crates/monarr-ui`, `crates/monarr-web/src/ui`, `tests/browser/`):**
-  ```bash
-  ./scripts/build_ui_wasm.sh
-  (cd tests/browser && npm ci && npx --no-install playwright-core install chromium && MONARR_BIN=../../target/debug/monarr node csp-smoke.mjs)
-  ```
-  Both `wasm-opt` and `wasm-split` are mandatory (`scripts/build_ui_wasm.sh` fails closed without them; there is no unoptimized WASM bypass flag). The startup gzipped bundle (`monarr_ui_bg.wasm` + `monarr_ui.js` + `monarr_ui.css` + `monarr_boot.js`) must stay **<= 2 MiB (`2097152` bytes)** (warning above `1843200` bytes / `1,800 KiB`), and the on-demand globe split (`globe.min.js` + `monarr_globe.js` + `monarr_globe_bg.wasm`) must stay **<= 64 KiB (`65536` bytes)**.
-- **Python assistant, docs parity & verifier tooling (`docker/assistant/`, `scripts/`):**
-  ```bash
-  python3 -m unittest docker/assistant/test_assistant_server.py scripts/test_monarr_pr_verifier.py
-  python3 scripts/ci/check_docs_parity.py --self-test
-  ```
+For client, metainfo, cross-seeding or Guardian changes, exercise client policy and recovery as well as the crate you edited.
 
-## Privacy & Anti-Leak Hygiene
+```bash
+cargo clippy --locked -p monarr-clients --all-targets -- -D warnings
+cargo test --locked -p monarr-clients --all-targets -- --test-threads=2
+cargo test --locked -p monarr-crossseed --lib -- --test-threads=2
+cargo test --locked -p monarr-guardian --all-targets -- --test-threads=2
+```
 
-Repository CI ([privacy-security-guard.yml](.github/workflows/privacy-security-guard.yml)) and [.gitleaks.toml](.gitleaks.toml) enforce strict public-repository hygiene. Never include any of the following in commits, tests, examples, issues, or PR descriptions:
+### UI and site checks
 
-- Secrets, API keys, vault master keys, passwords, cookies, or auth tokens.
-- Real private-tracker passkeys, `authkey`/`torrent_pass` tokens, unredacted announce URLs, or private `.torrent` files.
-- Private LAN IP addresses (use `127.0.0.1` or `*.example` domains in tests and docs).
-- Personal names, email addresses, handles, local user home directories, external volume mount paths, or internal NAS pool/package paths.
-- Untracked local planning directories, `.env` files (other than `.env.example`), `.pem`/`.key`, or `.db`/`.sqlite` files.
+For the public website or brand assets, validate the staged site and the embedded app’s bundle checks. The website command writes a local build under `deploy/website/dist/`.
 
-You can scan staged changes and the working tree locally before pushing:
+```bash
+cargo run --locked -p xtask -- website
+cargo run --locked -p xtask -- bundle
+```
+
+For the embedded app, install the matching [wasm-bindgen CLI](crates/monarr-ui/Cargo.toml) (0.2.130), Binaryen (CI pins `version_134.a`), Python 3 and Node.js (CI uses 22). Both `wasm-opt` and `wasm-split` are required. Node runs build-time validation and Playwright tests. The daemon does not need Node at runtime.
+
+Rebuild the daemon **after** packaging the UI so Chromium tests the new embedded assets. With a custom Cargo target directory, point `MONARR_BIN` at its absolute binary path.
+
+```bash
+./scripts/build_ui_wasm.sh
+cargo build --locked -p monarr --no-default-features --features nas-mediacenter --bin monarr
+(
+  export MONARR_BIN="$PWD/target/debug/monarr"
+  cd tests/browser && npm ci &&
+    npx --no-install playwright-core install chromium &&
+    node csp-smoke.mjs --self-test &&
+    node csp-smoke.mjs
+)
+```
+
+The [bundle checker](bin/xtask/src/bundle.rs) caps the gzipped startup files at 2 MiB and warns above 1,800 KiB. It also limits the globe with loader to 64 KiB, Swarm to 128 KiB, Operations and Settings to 512 KiB each, and other lazy JavaScript to 32 KiB per module and 64 KiB combined.
+
+### Script tests
+
+```bash
+python3 -m unittest docker/assistant/test_assistant_server.py scripts/test_monarr_pr_verifier.py
+python3 -m unittest scripts/release/test_module_gate.py scripts/release/test_restore_set.py
+```
+
+## Preserve compatibility and privacy
+
+- Keep `unsafe_code = "forbid"` in the workspace and UI. Use the configured rustls and ring stack for TLS. [Dependency policy](deny.toml) bans `openssl-sys`.
+- Preserve additive changes to `/api/v1/*` and `*arr` compatibility endpoints. Keep the [legacy backend mapping](crates/monarr-core/src/types.rs) from `native_bt` to `qbittorrent`.
+- Preserve [tracker rules](crates/monarr-core/src/policy.rs). If a required external client version cannot be verified, refuse the operation. Keep qBittorrent preference writes behind the server allowlist. Reject `web_ui_*` and `autorun_*` and pass `log/main` and `log/peers` through `redact_url_secrets`.
+- Keep the embedded Leptos/WASM app compatible with the [web CSP](SECURITY.md#browser-and-api-access). Avoid inline scripts, inline styles and unsafe HTML insertion.
+- Use synthetic data, `127.0.0.1` and `.example` domains in examples and fixtures. Remove credentials, cookies, passkeys, full tracker URLs, private torrents, LAN addresses, personal details, workstation paths, mounted volumes and private NAS paths from code, logs, screenshots and PR text.
+- Keep private plans, keys, database files and environment files out of Git. Use `.env.example` for placeholders. Review [.gitleaks.toml](.gitleaks.toml) and run the local checks before pushing.
 
 ```bash
 gitleaks protect --staged --no-banner --redact
 gitleaks detect --source . --no-git --no-banner --redact
 ```
 
-## Commit Style & Pull Request Workflow
+## Open a pull request
 
-- **Conventional Commits:** Prefix commit titles with `<type>(<scope>): <summary>` (for example, `feat(qbit): ...`, `fix(web): ...`, `docs(community): ...`, `ci(repo): ...`).
-- **Keep Changes Focused:** Preserve unrelated comments and docstrings, add targeted unit/integration tests for behavioral changes, and avoid unrelated refactors.
-- **Pull Request Checklist:** Fill out every applicable item in [.github/PULL_REQUEST_TEMPLATE.md](.github/PULL_REQUEST_TEMPLATE.md). See [scripts/README.md](scripts/README.md) for an index of canonical build/CI scripts vs subsystem verification harnesses.
-- **No `[skip ci]` on `main`:** Never include `[skip ci]` or `[ci skip]` in commits or merge messages targeting `main`. Both [Workspace CI](.github/workflows/ci.yml) and [Privacy & Security Guard](.github/workflows/privacy-security-guard.yml) are mandatory, non-bypassable status checks (see [docs/OPERATIONS.md](docs/OPERATIONS.md#5-release-verification--repository-governance)).
+1. Keep the diff focused. Preserve unrelated comments and add tests for changed behavior.
+2. Use Conventional Commits, for example `fix(web): preserve the selected library after refresh`. Omit `[skip ci]` and `[ci skip]` from commits and merge messages targeting `main`.
+3. Complete the [pull request checklist](.github/PULL_REQUEST_TEMPLATE.md). Include the checks you ran and explain any gaps. Both [Workspace CI](.github/workflows/ci.yml) and the [Privacy & Security Guard](.github/workflows/privacy-security-guard.yml) are required for `main`. See the [operations guide](docs/OPERATIONS.md) for release verification and branch rules.
 
 ## Licensing & DCO
 

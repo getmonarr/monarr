@@ -3,8 +3,8 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "build": "node build.mjs",
-    "deploy:dry-run": "node build.mjs && cf deploy ./dist --dry-run",
-    "deploy": "node build.mjs && cf deploy ./dist"
+    "build": "cargo run --locked --manifest-path ../../Cargo.toml -p xtask -- website",
+    "deploy:dry-run": "cargo run --locked --manifest-path ../../Cargo.toml -p xtask -- website && cf deploy ./dist --dry-run",
+    "deploy": "cargo run --locked --manifest-path ../../Cargo.toml -p xtask -- website && cf deploy ./dist"
   }
 }

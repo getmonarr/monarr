@@ -1,6 +1,6 @@
-name: Bug Report
-description: Report a reproducible bug in monarr, qBittorrent integration, the Web UI, or MCP/REST APIs
-title: "[Bug]: "
+name: Bug report
+description: Help us reproduce a problem with Monarr or one of its integrations.
+title: "[Bug] "
 labels:
   - bug
   - triage
@@ -8,86 +8,79 @@ body:
   - type: markdown
     attributes:
       value: |
-        > **Redaction Warning:** Public issues are visible to everyone.
-        > **Redact all private tracker passkeys (`?passkey=`, `?authkey=`, `?torrent_pass=`), full tracker URLs, API tokens, session cookies, LAN IP addresses, and personal filesystem paths** before submitting.
-        > If you are reporting a security vulnerability, close this form and submit a private [Security Advisory](https://github.com/getmonarr/monarr/security/advisories/new) instead.
+        **This report is public.** For a vulnerability or suspected credential leak, [report it privately](https://github.com/getmonarr/monarr/security/advisories/new).
 
+        Use synthetic data. Remove full tracker URLs, passkeys, tokens, passwords, cookies, private IPs, hostnames and personal paths from text, screenshots and logs.
   - type: dropdown
     id: component
     attributes:
-      label: Component
-      description: Which part of Monarr is affected?
+      label: Where did the problem occur?
       options:
-        - monarr (unified daemon / CLI)
-        - monarr-clients (qBittorrent 4.x/5.x / Transmission / Usenet)
-        - monarr-ui (Leptos WASM Web UI)
-        - monarr-web (REST / *arr compat API)
-        - monarr-mcp (MCP server)
-        - Docker / Packaging / Build
+        - Setup, sign-in, settings or CLI
+        - Discovery, requests or indexers
+        - Torrents, qBittorrent or Transmission
+        - Native Usenet, repair or extraction
+        - Library, imports, feeds or subtitles
+        - Playback, live TV, DVR or readers
+        - Swarm or embedded transport
+        - Web interface
+        - REST API, compatibility routes or MCP
+        - Container, package or source build
+        - Documentation or website
+        - Other or unsure
     validations:
       required: true
-
   - type: input
     id: version
     attributes:
-      label: Version or Commit SHA
-      description: Output of `monarr --version` (or git commit SHA), plus qBittorrent version if applicable.
-      placeholder: "e.g., monarr 0.1.0 / qBittorrent v5.1.2 (WebAPI 2.11.2)"
+      label: Monarr version or commit
+      description: Use `monarr --version` or a commit ID. Include the client version if relevant.
+      placeholder: "Monarr 0.1.3, qBittorrent 5.1.2"
     validations:
       required: true
-
   - type: input
     id: environment
     attributes:
-      label: OS, Architecture & Deployment Mode
-      description: Include host OS/arch, container image/native binary, and reverse proxy if applicable.
-      placeholder: "e.g., Linux x86_64 musl Docker container / macOS arm64"
+      label: Environment
+      description: Include OS, CPU architecture, install method and any proxy. For UI issues, include the browser.
+      placeholder: "Linux x86_64, Docker Compose, direct connection, Firefox"
     validations:
       required: true
-
   - type: input
     id: features
     attributes:
-      label: Cargo Feature Profile (if built from source)
-      placeholder: "e.g., full (default), nas-mediacenter, bt-external,mcp"
-    validations:
-      required: false
-
-  - type: textarea
-    id: description
-    attributes:
-      label: What Happened? (Actual vs Expected Behavior)
-      description: Describe the defect clearly, including any error codes or HTTP/MCP statuses.
-    validations:
-      required: true
-
+      label: Cargo features for source builds
+      placeholder: "full, nas-mediacenter or a custom feature list"
   - type: textarea
     id: reproduction
     attributes:
-      label: Steps to Reproduce
-      description: Minimal commands, redacted TOML config excerpts, or API/MCP calls to reproduce the issue.
-      value: |
-        1.
-        2.
-        3.
+      label: Steps to reproduce
+      description: Start with the smallest example that triggers the problem. Include sanitized settings or commands if needed.
+      placeholder: |
+        1. Open …
+        2. Choose …
+        3. Repeat …
     validations:
       required: true
-
+  - type: textarea
+    id: description
+    attributes:
+      label: What did you expect, and what happened?
+      description: Include any error code, HTTP status or MCP response. Mention how often this happens.
+    validations:
+      required: true
   - type: textarea
     id: logs
     attributes:
-      label: Redacted Logs or Diagnostic Output
-      description: Replace passkeys, tracker URLs, API tokens, and personal home/mount paths with `<REDACTED>` before pasting.
+      label: Redacted diagnostics
+      description: Paste only the relevant lines. Replace private values with `<REDACTED>`.
       render: text
-    validations:
-      required: false
-
   - type: checkboxes
     id: privacy_checklist
     attributes:
-      label: Privacy & Redaction Confirmation
+      label: Before posting
       options:
-        - label: I have redacted all passkeys, private tracker URLs, API tokens, auth headers, LAN IPs, and personal filesystem paths.
+        - label: I removed private details, credentials and tracker URLs from the report and attachments.
           required: true
-        - label: I confirm this report is not a security vulnerability (security issues must be submitted privately via Security Advisories).
+        - label: This report contains no suspected vulnerability or credential leak.
           required: true

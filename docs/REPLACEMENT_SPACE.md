@@ -1,10 +1,22 @@
 # Disk space after replacing media
 
-Monarr approves removal per original file. A ZFS snapshot preserves an entire filesystem at one point in time. Its lifetime and rollback scope are independent of an episode or movie. Even a verified removal with five other seeders cannot authorize deletion of the shared snapshot.
+[Documentation](README.md) · [Duplicate review](DUPLICATE_REVIEW.md) · [Back up application state](OPERATIONS.md#3-online-database-backups--sealed-snapshots)
+
+**Removing an 8 GiB file from your library can leave free space unchanged.** A hard link, an open reader or a snapshot may still hold the same blocks.
+
+![The download and library paths share one 8 GiB file. Removing the library link frees 0 GiB while the download link remains.](assets/hard-links.svg)
+
+Check these in order before removing anything else.
+
+1. In **Library → All Media → In recovery**, look for the saved copy. Moving it to recovery preserves the entire file.
+2. In **Library → Duplicates**, resolve any [interrupted file checks](DUPLICATE_REVIEW.md#if-cleanup-was-interrupted). Only a confirmed permanent removal contributes to the total below.
+3. Compare the recorded size with available space on the device that held the file. Check whether an active torrent, reader or snapshot still uses the data. Keep active seeds and restore points intact.
+
+Monarr approves removal per original file. A ZFS snapshot preserves an entire filesystem at one point in time. Even a verified removal with five other seeders cannot authorize deletion of a shared snapshot.
 
 ## Read the storage report
 
-The `replacement_space` field on `GET /api/v1/library/storage` describes recorded removals. It cannot authorize any action.
+Read `replacement_space` in the authenticated `GET /api/v1/library/storage` response for the history of recorded removals. It cannot authorize any action.
 
 | Field | Meaning |
 | --- | --- |
@@ -18,7 +30,7 @@ A null value means unavailable. Older v1 receipts and archive reviews retain `fr
 
 ## Check a QNAP host
 
-Use the read-only [snapshot audit](../scripts/verify_replacement_snapshots.py) on the host. Monarr needs no access to the host ZFS controls. For file checks, supply a private JSON array of original media identities recorded before removal. Each object has a path relative to the dataset root starting with `Public/`, the inode number and the exact file length.
+Run the read-only [snapshot audit](../scripts/verify_replacement_snapshots.py) on the QNAP host with access to `/sbin/zfs` and `/proc/self/mountinfo`. Set `DATASET` to the ZFS dataset name and `MOUNTPOINT` to its absolute mount path. Monarr needs no access to the host ZFS controls. For file checks, supply a private JSON array of original media identities recorded before removal. Each object has a path relative to the dataset root starting with `Public/`, the inode number and the exact file length.
 
 ```json
 [{"relative_path":"Public/Library/example.mkv","ino":12345,"size_bytes":123456789}]

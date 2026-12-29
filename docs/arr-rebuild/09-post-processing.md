@@ -1,8 +1,18 @@
 # Phase 09 · Process downloads without losing the source
 
-[Program](README.md) · Depends on [P07](07-tv-and-movies.md) and the [P01 safety rules](01-safety.md) · Storage, media and worker maintainers
+[Phase index](README.md#delivery-sequence) · [Remaining work](#remaining-work) · [Recorded checks](#recorded-checks) · [December evidence](evidence/p09-candidate-2026-12-13.md)
 
-**Invariant.** Every operation identifies the exact bytes it can read, the outputs it owns and the proof required to publish them. An archive may be the only copy a client can seed. An extracted payload may be the only copy a library can play. Treat those lifetimes separately.
+**Can a stopped worker resume from verified input without overwriting a later edit or changing a protected seed?**
+
+Depends on [P07](07-tv-and-movies.md) and the [P01 safety rules](01-safety.md) · Storage, media and worker maintainers
+
+Every operation identifies the exact bytes it can read, the outputs it owns and the proof required to publish them. An archive may be the only copy a client can seed. An extracted payload may be the only copy a library can play. Treat those lifetimes separately.
+
+Rust now extracts supported timed text and speech audio. [Queued CPU recipes](../NATIVE_MEDIA.md#queued-conversion) can select streams, copy packets, encode supported video and verify the full output in Rust. The safety checks and reverse publication receipt apply to either engine. See [subtitle and speech configuration](../NATIVE_MEDIA.md#subtitles-and-speech) for opt-in helpers and model formats.
+
+The [caption workflow check](../SPEECH_BENCHMARK.md#check-the-caption-workflow) queues a real local transcription, reads back the installed subtitle track and checks that the original video is unchanged. The CPU and Apple Silicon Metal workers share the same recognition and publication rules.
+
+See [current runtime requirements](../RUST_CONSOLIDATION.md#software-needed-by-feature) before reproducing an older comparison with external tools.
 
 ## Execution sequence
 
@@ -10,7 +20,7 @@
 
 Two workers acting on the same input can erase a seed or replace an operator's edit. Start from the verified P07 plain-file owner. Enable integration once P01 protects originals, P02 can recover the claim and P07 can publish verified output. Keep library installation in the media manager.
 
-**Next check.** After direct discovery, trace one job from the real scheduler to a verified output and its receipt. Close the archive, subtitle and conversion paths independently. [All phases](README.md#delivery-sequence)
+**Next check.** After direct discovery, trace one job from the real scheduler to a verified output and its receipt. Close the archive, subtitle and conversion paths independently.
 
 ## Remaining work
 
@@ -38,7 +48,7 @@ Hold unsupported tools, uncertain ownership and partial outputs. Stop new claims
 
 The [Usenet rehearsal](../USENET_AND_RUNTIME_PLAN.md#evidence-and-limits) covers native parity repair, selected archive formats and external queue fixtures. Native processing has its own [checkpoint and extraction code](../../crates/monarr-usenet/src/processing.rs). The general [worker](../../crates/monarr-postprocess/src/worker.rs) has leases, retries and module gates. [Bootstrap](../../bin/monarr/src/runtime/bootstrap.rs) registers subtitle, Plex collection and feed handlers. [Transcoding](../../crates/monarr-arr/src/postops/tdarr.rs) waits for cancellation in its module loop, with real execution available [on request](../../bin/monarr/src/runtime/control_ecosystem.rs). [Integrity checks](../../crates/monarr-arr/src/postops/checkrr.rs) record a recommendation. These are separate starting points.
 
-Reuse [monarr-probe](../../crates/monarr-probe/src/lib.rs) and [monarr-archive](../../crates/monarr-archive/src/lib.rs) through their existing isolation and resource controls. Consolidation workstreams 2, 3 and 6 own inspection, archive formats and synchronization. Keep FFprobe validation before destructive replacement. Invalidate cached metadata when the active file revision or probe version changes. Matching fields from fixed-block FLAC, MP4 or Matroska headers cannot authorize a transcode replacement. Keep independent decode validation for the selected output and preserve hardlinked seeds.
+Reuse [monarr-probe](../../crates/monarr-probe/src/lib.rs) and [monarr-archive](../../crates/monarr-archive/src/lib.rs) through their existing isolation and resource controls. Consolidation workstreams 2, 3 and 6 own inspection, archive formats and synchronization. Require a complete stream inventory and independent replacement checks before retiring files. Invalidate cached metadata when the active file revision or probe version changes. Matching fields from fixed-block FLAC, MP4 or Matroska headers cannot authorize a transcode replacement. Keep independent decode validation for the selected output and preserve hardlinked seeds.
 
 [Phase 4](../RUST_CONSOLIDATION.md#phase-4-verification-record) established one framed extraction stream and a bounded [Ogg Opus projection](../../crates/monarr-probe/src/opus.rs). Require the end marker, EOF, successful worker exit and verified files before import. A valid payload followed by a failed worker exit must remain unpublished. Exercise this through each new source route without adding a second decoder.
 
@@ -64,7 +74,7 @@ Publish verified media and allowed sidecars without overwrite. Require an import
 
 [Phase 4 audio tests](../RUST_CONSOLIDATION.md#phase-4-verification-record) covered all six conversion directions between 24000/1001, 24 and 25 fps. The [shared timing model](../../crates/monarr-postprocess/src/sync_timeline.rs) now also handles steady drift up to 5% given strong evidence. [Stream selection](../../crates/monarr-postprocess/src/postprocess.rs) considers language and an explicit audio override. Keep UTF-8 and BOM-marked UTF-16 text, positioning and line endings intact.
 
-[Phase 7 helper comparisons](../RUST_CONSOLIDATION.md#subtitle-timing-and-helper-safety) matched text references. ALASS placed synthetic audio endpoints 83–181 ms later than the known times. Keep this difference open. Compare real dialogue, time-varying drift, multiple tracks and ambiguous matches. Preserve the user's version if a manual edit races the final rename. Keep helper inputs private and recover an interrupted publication without losing the prior sidecar. Replay provider cooldowns and require an unchanged second sweep.
+[Earlier reference comparisons](../RUST_CONSOLIDATION.md#subtitle-timing-and-helper-safety) measured differences on synthetic audio. [The current timing engine](../NATIVE_SUBTITLE_SYNC.md) uses Rust for both audio and reference tracks. Compare real dialogue, changing drift, multiple tracks and ambiguous matches. Preserve the user's version if a manual edit races publication. Replay provider cooldowns and require an unchanged second sweep.
 
 ## 09.4 · Automate conversion and repair
 

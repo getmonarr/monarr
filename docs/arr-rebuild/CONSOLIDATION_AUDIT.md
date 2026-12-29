@@ -1,5 +1,9 @@
 # Consolidation audit · 12 December 2026
 
+[Documentation](../README.md) · [Measurements](#what-was-measured) · [Risks](#risks-that-change-the-order) · [Rust workstreams](#rust-workstream-crosswalk)
+
+Use this audit to reconstruct the original findings. For each finding, compare its inputs with the [later phase records](README.md#delivery-sequence) before opening a defect. Start with [requirements by feature](../RUST_CONSOLIDATION.md#software-needed-by-feature) for current deployment choices. References to external tools in this audit describe earlier builds or comparison fixtures.
+
 [Consolidated roadmap](../ROADMAP.md) · [Machine-readable results](evidence/consolidation-2026-12-12.json) · [Original service phases](README.md) · [Rust records](../RUST_CONSOLIDATION.md) · [Service records](EXECUTION.md)
 
 > **Historical baseline.** This audit predates the [five-route replay](evidence/delivery-2026-12-12.md#five-outbound-routes), [Transmission reload and claim fixes](evidence/delivery-2026-12-12.md#experiments), and [feed staging checks](evidence/delivery-2026-12-12.md#what-the-local-checks-established). Its counts, source line numbers, findings and recommendations describe those earlier inputs. Consult the [current task results](README.md#delivery-sequence) and [remaining work](DELIVERY.md#open-checks) for later decisions.

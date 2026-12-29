@@ -1,6 +1,15 @@
-# Monarr Mycelium Cross-Machine Handoff
+# Monarr Mycelium test handoff
 
-> **Production release decision: HOLD.** Keep `[modules].swarm = false` in production. This handoff describes the pre-merge branches. The Monarr feature branch was subsequently merged into local `main` at `dbc4939`. The [remaining release gates](../MONARR_RELIABILITY_PLAN.md#release-and-rollout) still apply.
+[Documentation](../README.md) · [Design](monarr-swarm-master-plan.md) · [Isolated verification](../OPERATIONS.md#mycelium-verification-in-an-isolated-installation) · [Release review](../MONARR_RELIABILITY_PLAN.md#release-and-rollout)
+
+**Production remains on hold.** Keep `swarm = false` under `[modules]` in production. This record follows the original feature branches through local tests, a three-node ring and a separate two-node lab. The Monarr feature branch later merged into local `main` at `dbc4939`.
+
+| To check | Read |
+| --- | --- |
+| Which code ran | Section 1 identifies the Monarr and companion billing branches. The recorded revisions describe the lab at the time of each run. |
+| Which transfers were exercised | Sections 2–4 cover the 720 MiB ring, fixes, interruptions and the pause in sustained testing. |
+| Which issues were retested | Section 5 records the later Fly.io builds, follow-up fixes and expired leases. A result on one build applies only to that test window. |
+| What still blocks rollout | The [release review](../MONARR_RELIABILITY_PLAN.md#release-and-rollout) covers trust, governance, settlement, tracker isolation and a restore rehearsal. |
 
 ## 1. Repositories, Branches, and Commits
 
@@ -26,7 +35,9 @@
 - **Commit added since `c3447a3`:**
   - `5ac26e1` — `feat(billing): add mailbox-scoped zero-oracle voucher reconciliation endpoint`
 
-### Quick Checkout on Another Machine
+### Reproduce the historical branch
+
+Use a separate checkout for the original experiment. Compare the resulting revision with the recorded hashes before interpreting a rerun. The branch tip may have moved.
 
 ```bash
 git clone https://github.com/getmonarr/monarr.git

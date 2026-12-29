@@ -1,14 +1,22 @@
 # Phase 11 · Preserve books, editions and narrated versions
 
-[Program](README.md) · Depends on the shared extension from [P10](10-music.md) · Books and metadata maintainers
+[Phase index](README.md#delivery-sequence) · [Remaining work](#remaining-work) · [Recorded checks](#recorded-checks) · [December evidence](evidence/p11-candidate-2026-12-13.md)
+
+**Can a reader keep a translation, a separate narration and their listening position after a partial import?**
+
+Depends on the shared extension from [P10](10-music.md) · Books and metadata maintainers
 
 A reader may want a particular translation and a particular narration of the same work. Both must survive acquisition, rescans and upgrades. [Readarr is archived](https://github.com/Readarr/Readarr). Preserve its migration behavior and use [Chaptarr](https://github.com/Chaptarr/chaptarr) and [Listenarr](https://github.com/Listenarrs/Listenarr) as active behavioral references. Pin the tested releases because their metadata and import behavior can differ.
+
+Use `monarr calibre-inspect /absolute/library 42` to inspect a catalog entry without launching Calibre. [Monarr's Rust client](../NATIVE_CALIBRE.md) can also deliver a missing EPUB to an existing book through Calibre Content Server with explicit approval.
+
+See [current runtime requirements](../RUST_CONSOLIDATION.md#software-needed-by-feature) before reproducing an older comparison with external tools.
 
 ## Execution sequence
 
 [Delivery plan](DELIVERY.md) · Begin read-only mapping and content fixtures together. Before enabling a writer, require P10-A recovery of a published file whose node update was interrupted, P10-B domain registration and P01–02 publication safeguards. Music provider adapters are independent. A mistaken match can replace a translation or move a reader's bookmark to a different narration.
 
-**Next check.** Reproduce the [Readarr preview failure](evidence/status-2026-12-13.md#failures-to-reproduce-first) with the current checksum logic. Keep acquisition off for unresolved editions. [All phases](README.md#delivery-sequence)
+**Next check.** The [NAS run](evidence/p11-candidate-2026-12-13.md) resolved the [earlier Readarr preview failure](evidence/status-2026-12-13.md#failures-to-reproduce-first) on its test build. Repeat the detached preview and [Calibre readback](../NATIVE_CALIBRE.md) on the candidate. Keep acquisition off for unresolved editions.
 
 ## Remaining work
 
@@ -47,9 +55,9 @@ On any mismatch, suspend the affected root, keep the previous reader authoritati
 
 ## 11.3 · Verify files and hand off safely
 
-For EPUB, validate the archive in P09 isolation, container, package, manifest, reading order and referenced resources against [EPUB 3.3](https://www.w3.org/TR/epub-33/). Treat PDF and other formats as distinct importers with declared validation levels. Unsupported or inaccessible files remain held. For M4B and multipart MP3, inspect playable streams, duration, order and chapter bounds. One missing part keeps the edition incomplete. Preserve companion PDFs, artwork and chapter sidecars.
+For EPUB, validate the archive in P09 isolation, container, package, manifest, reading order and referenced resources against [EPUB 3.3](https://www.w3.org/TR/epub-33/). Treat PDF and other formats as distinct importers with declared validation levels. Unsupported or inaccessible files remain held. For supported AAC M4B and multipart MP3, use [native whole-track sample checks](../NATIVE_MEDIA.md#before-removing-ffmpeg) to verify playable duration and chapter bounds, then verify the part order. One missing part keeps the edition incomplete. Preserve companion PDFs, artwork and chapter sidecars.
 
-Offer conversion as an explicit P09 job on a private copy. Compare source and output chapter order, duration and successful seeking. Keep the original until the new mapping verifies. For Calibre-owned libraries, use [the supported database client](https://manual.calibre-ebook.com/generated/en/calibredb.html) through a configured handoff. Avoid direct writes into its managed database or simultaneous folder management. Confirm the returned item and formats before retrying a lost reply. Check audio grouping and chapter navigation with an isolated [Audiobookshelf](https://www.audiobookshelf.org/) library. Record downstream sync independently of local file availability.
+Offer conversion as an explicit P09 job on a private copy. Compare source and output chapter order, duration and successful seeking. Keep the original until the new mapping verifies. For Calibre-owned libraries, use [native read-only inspection and approved Content Server delivery](../NATIVE_CALIBRE.md). Avoid direct writes into its managed database or simultaneous folder management. Confirm the returned item and formats before retrying a lost reply. Check audio grouping and chapter navigation with an isolated [Audiobookshelf](https://www.audiobookshelf.org/) library. Record downstream sync independently of local file availability.
 
 ## 11.4 · Acceptance and recovery
 

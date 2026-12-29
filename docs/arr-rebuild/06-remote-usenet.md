@@ -1,6 +1,10 @@
 # Phase 06 · Retire external Usenet clients
 
-[Program](README.md) · [Replacement order](../ROADMAP.md#replacement-order) · [Shared recovery](02-durable-jobs.md) · [Native engine](05-native-usenet.md)
+[Phase index](README.md#delivery-sequence) · [Remaining work](#remaining-work) · [Recorded checks](#recorded-checks) · [December evidence](evidence/execution-2026-12-12.md#no-outbound-usenet-routing)
+
+**Can an upgraded installation resume native downloads while leaving an uncertain job with its original owner?**
+
+[Replacement order](../ROADMAP.md#replacement-order) · [Shared recovery](02-durable-jobs.md) · [Native engine](05-native-usenet.md)
 
 **Revised 13 December 2026.** Monarr owns download intake, scheduling, article retrieval, verification, repair, extraction and delivery. SABnzbd and NZBGet have been removed as outgoing clients in normal builds. An application may still send either protocol to Monarr. The only Usenet download owner in a new configuration is `usenet`.
 
@@ -8,7 +12,7 @@
 
 The [dependency table](delivery.csv) tracks four completed local checks. Maintain their evidence with the original applications absent.
 
-**Next check.** Keep the four local retirement checks as regression coverage. Reopen only when routing, configuration, queue recovery, credential handling or native publication changes. [All phases](README.md#delivery-sequence)
+**Next check.** Keep the four local retirement checks as regression coverage. Reopen only when routing, configuration, queue recovery, credential handling or native publication changes.
 
 ## Remaining work
 

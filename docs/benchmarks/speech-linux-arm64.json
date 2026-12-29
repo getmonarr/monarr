@@ -1,0 +1,1361 @@
+{
+  "model": "GGML multilingual Base, F16 file",
+  "model_sha256": "60ed5bc3dd14eea856493d334349b405782ddcaf0028d4b5df4088345fba2efe",
+  "model_bytes": 147951465,
+  "reference": "whisper.cpp 1.9.6, static glibc, CPU only, clang -O3 -march=armv8.2-a+fp16+dotprod, no OpenMP or BLAS",
+  "monarr": "Integrated Rust speech::run source, thin standalone entrypoint. Static aarch64-unknown-linux-musl, rustc 1.99.1, --release opt-level=3, CGU 2, no cross-crate LTO, pure Rust ndarray",
+  "source_hashes": {
+    "src/decode.rs": "3019b719f8d6bd8a89ab3314285774f3fc1719202445e54584a70f26b0a38856",
+    "src/main.rs": "fa7104e18a5f600e54fbd4046bb7a1f577ea3ee52a308901c4e831c8eb0f8c1c",
+    "src/speech.rs": "4bcb62024e65b05e9e832f8719c91ae3df6b0e8e8f3cf1d42a8802c11c2f956f",
+    "src/speech/encoder.rs": "132aa40cedbabcd3db880a5342451ff1c5bb190e933fd389c19193071cd3cd97",
+    "src/speech/decoder.rs": "d6dbe2f4924408c3233095b9874d8bfcf5e4e9c80eef840db61632f9c7baf668",
+    "src/speech/matrix.rs": "4b8ba3415ba0377d18d854c15ca322fd333c198cf34910eacc72088150c37dbf",
+    "src/speech/gpu.rs": "2b4050d1260e832d3823904e8ea82e5eaea09f8c9fa04d7db7f2ac5ecd3f3688",
+    "src/speech/math.rs": "07d2f67062a94394ca663c8fff73b58192094bd48b62e5f811c7719f84bfaaa5",
+    "src/speech/ggml.rs": "ae0ba7dc482c2631bf75f43a343f220cb3cbf47828e99fcae3bb904eb42b8326",
+    "src/speech/model.rs": "e52da6686d7539a8070a45479827e344e3127d5584ddca3a9c95b6e470a8bdb9",
+    "src/speech/gpu/encoder.rs": "694c1623f97c01e9120e062db155fe38ede21268073bad0a967253cc2d0bf3f4",
+    "src/speech/gpu/decoder.rs": "62fe9962cf8144cb89a1c9e0424f77f7eea3d327747b87d4371f44ed7e21230f"
+  },
+  "programs": {
+    "monarr": {
+      "bytes": 1210232,
+      "sha256": "919c7d85e2893667c4d70db0b1f2afd578089c4f758914d16ff1d38674aafd72"
+    },
+    "whisper-cli": {
+      "bytes": 3034496,
+      "sha256": "3355203cc1b61498b3ce9e1814346eeef77c86311fd8c98fd612f4924e8a7013"
+    }
+  },
+  "kernel": "vmlinuz-6.12.117+deb13-cloud-arm64",
+  "vm": "Apple Virtualization.framework, Linux arm64, native virtualization, 2 vCPUs, 2 GiB RAM. No shares, networking, disks or GPU.",
+  "host_cpu": "Apple M3 Max",
+  "host_logical_cpus": 16,
+  "host_load_before": [
+    4.48779296875,
+    5.29833984375,
+    6.06640625
+  ],
+  "language": "en",
+  "threads": 2,
+  "runs": 3,
+  "warmups": 1,
+  "monarr_args": [
+    "/models/ggml-base.bin",
+    "en"
+  ],
+  "reference_args": [
+    "-m",
+    "/models/ggml-base.bin",
+    "-t",
+    "2",
+    "-p",
+    "1",
+    "-ng",
+    "-l",
+    "en",
+    "-bs",
+    "1",
+    "-bo",
+    "1",
+    "-tp",
+    "0",
+    "-nf",
+    "-osrt",
+    "-of",
+    "captions",
+    "-f",
+    "speech.wav"
+  ],
+  "environment": {
+    "PATH": "",
+    "LC_ALL": "C",
+    "RAYON_NUM_THREADS": "2",
+    "OMP_NUM_THREADS": "2",
+    "OPENBLAS_NUM_THREADS": "2",
+    "VECLIB_MAXIMUM_THREADS": "1"
+  },
+  "timing": "Guest monotonic wall and Linux wait4 per child, model load through SRT creation and process exit. Fresh directory and process, no per-run polling except warmup. Guest CPU time may include vCPU descheduling.",
+  "clips": {
+    "short-human": {
+      "duration_ms": 5855,
+      "wav_sha256": "799f78ed4beb4de7ceae3a809262d4ce242394342ccd1d58cef7d49dbc2def46",
+      "pcm_sha256": "156e1e1821700d4c4ad31a63e6d901a5088d5ee155fafd02a9d0d2de37f771e6",
+      "expected_words": 17,
+      "expected_sha256": "198d6d76e586d48917463a868e3dfb88cfa76f93c17283cf870ae73c282d4210",
+      "engines": {
+        "monarr": {
+          "runs": [
+            {
+              "words": 17,
+              "word_errors": 1,
+              "wer": 0.058823529411764705,
+              "transcript_sha256": "65c59a35db7d3f5c3bb9176ff8fde4bee740af42934b58499d609c18971a4979",
+              "cues": 1,
+              "last_ms": 5440,
+              "overshoot_ms": 0,
+              "invalid_cues": 0,
+              "overlaps": 0,
+              "timing_valid": true,
+              "intervals_ms": [
+                [
+                  0,
+                  5440
+                ]
+              ],
+              "round": 1,
+              "position": 2,
+              "wall_seconds": 0.949714,
+              "cpu_seconds": 1.686411,
+              "rtf": 0.1622056362083689,
+              "cpu_rtf": 0.2880292058070026,
+              "peak_rss_bytes": 340717568,
+              "wall_us": 949714,
+              "user_us": 1549781,
+              "system_us": 136630,
+              "sampled_threads": null
+            },
+            {
+              "words": 17,
+              "word_errors": 1,
+              "wer": 0.058823529411764705,
+              "transcript_sha256": "65c59a35db7d3f5c3bb9176ff8fde4bee740af42934b58499d609c18971a4979",
+              "cues": 1,
+              "last_ms": 5440,
+              "overshoot_ms": 0,
+              "invalid_cues": 0,
+              "overlaps": 0,
+              "timing_valid": true,
+              "intervals_ms": [
+                [
+                  0,
+                  5440
+                ]
+              ],
+              "round": 2,
+              "position": 1,
+              "wall_seconds": 0.951399,
+              "cpu_seconds": 1.685677,
+              "rtf": 0.1624934244235696,
+              "cpu_rtf": 0.28790384286934245,
+              "peak_rss_bytes": 340717568,
+              "wall_us": 951399,
+              "user_us": 1492239,
+              "system_us": 193438,
+              "sampled_threads": null
+            },
+            {
+              "words": 17,
+              "word_errors": 1,
+              "wer": 0.058823529411764705,
+              "transcript_sha256": "65c59a35db7d3f5c3bb9176ff8fde4bee740af42934b58499d609c18971a4979",
+              "cues": 1,
+              "last_ms": 5440,
+              "overshoot_ms": 0,
+              "invalid_cues": 0,
+              "overlaps": 0,
+              "timing_valid": true,
+              "intervals_ms": [
+                [
+                  0,
+                  5440
+                ]
+              ],
+              "round": 3,
+              "position": 2,
+              "wall_seconds": 0.957709,
+              "cpu_seconds": 1.691028,
+              "rtf": 0.16357113578138344,
+              "cpu_rtf": 0.2888177625960717,
+              "peak_rss_bytes": 340705280,
+              "wall_us": 957709,
+              "user_us": 1566056,
+              "system_us": 124972,
+              "sampled_threads": null
+            }
+          ],
+          "warmup": [
+            {
+              "words": 17,
+              "word_errors": 1,
+              "wer": 0.058823529411764705,
+              "transcript_sha256": "65c59a35db7d3f5c3bb9176ff8fde4bee740af42934b58499d609c18971a4979",
+              "cues": 1,
+              "last_ms": 5440,
+              "overshoot_ms": 0,
+              "invalid_cues": 0,
+              "overlaps": 0,
+              "timing_valid": true,
+              "intervals_ms": [
+                [
+                  0,
+                  5440
+                ]
+              ],
+              "round": 0,
+              "position": 1,
+              "wall_seconds": 0.998409,
+              "cpu_seconds": 1.706777,
+              "rtf": 0.17052245943637914,
+              "cpu_rtf": 0.29150760034158835,
+              "peak_rss_bytes": 340652032,
+              "wall_us": 998409,
+              "user_us": 1562268,
+              "system_us": 144509,
+              "sampled_threads": 3
+            }
+          ],
+          "median": {
+            "wall_seconds": 0.951399,
+            "cpu_seconds": 1.686411,
+            "rtf": 0.1624934244235696,
+            "cpu_rtf": 0.2880292058070026,
+            "wer": 0.058823529411764705,
+            "peak_rss_bytes": 340717568
+          },
+          "range_wall_s": [
+            0.949714,
+            0.957709
+          ],
+          "transcript_stable": true,
+          "intervals_stable": true
+        },
+        "whisper-cli": {
+          "runs": [
+            {
+              "words": 17,
+              "word_errors": 1,
+              "wer": 0.058823529411764705,
+              "transcript_sha256": "65c59a35db7d3f5c3bb9176ff8fde4bee740af42934b58499d609c18971a4979",
+              "cues": 1,
+              "last_ms": 5440,
+              "overshoot_ms": 0,
+              "invalid_cues": 0,
+              "overlaps": 0,
+              "timing_valid": true,
+              "intervals_ms": [
+                [
+                  0,
+                  5440
+                ]
+              ],
+              "round": 1,
+              "position": 1,
+              "wall_seconds": 1.560005,
+              "cpu_seconds": 3.057185,
+              "rtf": 0.2664397950469684,
+              "cpu_rtf": 0.5221494449188727,
+              "peak_rss_bytes": 243658752,
+              "wall_us": 1560005,
+              "user_us": 3029175,
+              "system_us": 28010,
+              "sampled_threads": null
+            },
+            {
+              "words": 17,
+              "word_errors": 1,
+              "wer": 0.058823529411764705,
+              "transcript_sha256": "65c59a35db7d3f5c3bb9176ff8fde4bee740af42934b58499d609c18971a4979",
+              "cues": 1,
+              "last_ms": 5440,
+              "overshoot_ms": 0,
+              "invalid_cues": 0,
+              "overlaps": 0,
+              "timing_valid": true,
+              "intervals_ms": [
+                [
+                  0,
+                  5440
+                ]
+              ],
+              "round": 2,
+              "position": 2,
+              "wall_seconds": 1.558673,
+              "cpu_seconds": 3.054922,
+              "rtf": 0.2662122971818958,
+              "cpu_rtf": 0.5217629376601195,
+              "peak_rss_bytes": 243707904,
+              "wall_us": 1558673,
+              "user_us": 3026969,
+              "system_us": 27953,
+              "sampled_threads": null
+            },
+            {
+              "words": 17,
+              "word_errors": 1,
+              "wer": 0.058823529411764705,
+              "transcript_sha256": "65c59a35db7d3f5c3bb9176ff8fde4bee740af42934b58499d609c18971a4979",
+              "cues": 1,
+              "last_ms": 5440,
+              "overshoot_ms": 0,
+              "invalid_cues": 0,
+              "overlaps": 0,
+              "timing_valid": true,
+              "intervals_ms": [
+                [
+                  0,
+                  5440
+                ]
+              ],
+              "round": 3,
+              "position": 1,
+              "wall_seconds": 1.555277,
+              "cpu_seconds": 3.047895,
+              "rtf": 0.2656322801024765,
+              "cpu_rtf": 0.5205627668659265,
+              "peak_rss_bytes": 247435264,
+              "wall_us": 1555277,
+              "user_us": 3015939,
+              "system_us": 31956,
+              "sampled_threads": null
+            }
+          ],
+          "warmup": [
+            {
+              "words": 17,
+              "word_errors": 1,
+              "wer": 0.058823529411764705,
+              "transcript_sha256": "65c59a35db7d3f5c3bb9176ff8fde4bee740af42934b58499d609c18971a4979",
+              "cues": 1,
+              "last_ms": 5440,
+              "overshoot_ms": 0,
+              "invalid_cues": 0,
+              "overlaps": 0,
+              "timing_valid": true,
+              "intervals_ms": [
+                [
+                  0,
+                  5440
+                ]
+              ],
+              "round": 0,
+              "position": 2,
+              "wall_seconds": 1.569692,
+              "cpu_seconds": 3.062867,
+              "rtf": 0.2680942783945346,
+              "cpu_rtf": 0.5231198975234841,
+              "peak_rss_bytes": 243765248,
+              "wall_us": 1569692,
+              "user_us": 3030879,
+              "system_us": 31988,
+              "sampled_threads": 2
+            }
+          ],
+          "median": {
+            "wall_seconds": 1.558673,
+            "cpu_seconds": 3.054922,
+            "rtf": 0.2662122971818958,
+            "cpu_rtf": 0.5217629376601195,
+            "wer": 0.058823529411764705,
+            "peak_rss_bytes": 243707904
+          },
+          "range_wall_s": [
+            1.555277,
+            1.560005
+          ],
+          "transcript_stable": true,
+          "intervals_stable": true
+        }
+      },
+      "compare": {
+        "monarr_over_reference": {
+          "wall_seconds": 0.6103903769424376,
+          "cpu_seconds": 0.5520307883474603,
+          "peak_rss_bytes": 1.3980571102035328
+        },
+        "pairs": [
+          {
+            "round": 1,
+            "between_engine_word_edits": 0,
+            "identical_intervals": true,
+            "native_minus_reference_end_ms": 0
+          },
+          {
+            "round": 2,
+            "between_engine_word_edits": 0,
+            "identical_intervals": true,
+            "native_minus_reference_end_ms": 0
+          },
+          {
+            "round": 3,
+            "between_engine_word_edits": 0,
+            "identical_intervals": true,
+            "native_minus_reference_end_ms": 0
+          }
+        ]
+      }
+    },
+    "english30": {
+      "duration_ms": 30000,
+      "wav_sha256": "3145a462149def4d91ead603b2a52c264d2039db8c63452f8bd09a55531bc1c6",
+      "pcm_sha256": "2366a803785c52a4948d01c7ffcfeb45afed7a72ebae12fe450e3769e262261f",
+      "expected_words": 68,
+      "expected_sha256": "4f287f5410549d3f4ab781f59ad6ad5a44918f7f98d972496f0752ec52b53ca4",
+      "engines": {
+        "monarr": {
+          "runs": [
+            {
+              "words": 66,
+              "word_errors": 10,
+              "wer": 0.14705882352941177,
+              "transcript_sha256": "2bacbadcaf5034796362baa7d50a6e1649a7cd23b1fbc49cbe2a42cf3f5538ee",
+              "cues": 6,
+              "last_ms": 28960,
+              "overshoot_ms": 0,
+              "invalid_cues": 0,
+              "overlaps": 0,
+              "timing_valid": true,
+              "intervals_ms": [
+                [
+                  0,
+                  6760
+                ],
+                [
+                  6760,
+                  11600
+                ],
+                [
+                  11600,
+                  17300
+                ],
+                [
+                  17300,
+                  19880
+                ],
+                [
+                  19880,
+                  24800
+                ],
+                [
+                  24800,
+                  28960
+                ]
+              ],
+              "round": 1,
+              "position": 2,
+              "wall_seconds": 1.824935,
+              "cpu_seconds": 2.891986,
+              "rtf": 0.060831166666666665,
+              "cpu_rtf": 0.09639953333333334,
+              "peak_rss_bytes": 342204416,
+              "wall_us": 1824935,
+              "user_us": 2603189,
+              "system_us": 288797,
+              "sampled_threads": null
+            },
+            {
+              "words": 66,
+              "word_errors": 10,
+              "wer": 0.14705882352941177,
+              "transcript_sha256": "2bacbadcaf5034796362baa7d50a6e1649a7cd23b1fbc49cbe2a42cf3f5538ee",
+              "cues": 6,
+              "last_ms": 28960,
+              "overshoot_ms": 0,
+              "invalid_cues": 0,
+              "overlaps": 0,
+              "timing_valid": true,
+              "intervals_ms": [
+                [
+                  0,
+                  6760
+                ],
+                [
+                  6760,
+                  11600
+                ],
+                [
+                  11600,
+                  17300
+                ],
+                [
+                  17300,
+                  19880
+                ],
+                [
+                  19880,
+                  24800
+                ],
+                [
+                  24800,
+                  28960
+                ]
+              ],
+              "round": 2,
+              "position": 1,
+              "wall_seconds": 1.957064,
+              "cpu_seconds": 3.132377,
+              "rtf": 0.06523546666666666,
+              "cpu_rtf": 0.10441256666666666,
+              "peak_rss_bytes": 342269952,
+              "wall_us": 1957064,
+              "user_us": 2936858,
+              "system_us": 195519,
+              "sampled_threads": null
+            },
+            {
+              "words": 66,
+              "word_errors": 10,
+              "wer": 0.14705882352941177,
+              "transcript_sha256": "2bacbadcaf5034796362baa7d50a6e1649a7cd23b1fbc49cbe2a42cf3f5538ee",
+              "cues": 6,
+              "last_ms": 28960,
+              "overshoot_ms": 0,
+              "invalid_cues": 0,
+              "overlaps": 0,
+              "timing_valid": true,
+              "intervals_ms": [
+                [
+                  0,
+                  6760
+                ],
+                [
+                  6760,
+                  11600
+                ],
+                [
+                  11600,
+                  17300
+                ],
+                [
+                  17300,
+                  19880
+                ],
+                [
+                  19880,
+                  24800
+                ],
+                [
+                  24800,
+                  28960
+                ]
+              ],
+              "round": 3,
+              "position": 2,
+              "wall_seconds": 1.64839,
+              "cpu_seconds": 2.606162,
+              "rtf": 0.05494633333333333,
+              "cpu_rtf": 0.08687206666666666,
+              "peak_rss_bytes": 342269952,
+              "wall_us": 1648390,
+              "user_us": 2404134,
+              "system_us": 202028,
+              "sampled_threads": null
+            }
+          ],
+          "warmup": [
+            {
+              "words": 66,
+              "word_errors": 10,
+              "wer": 0.14705882352941177,
+              "transcript_sha256": "2bacbadcaf5034796362baa7d50a6e1649a7cd23b1fbc49cbe2a42cf3f5538ee",
+              "cues": 6,
+              "last_ms": 28960,
+              "overshoot_ms": 0,
+              "invalid_cues": 0,
+              "overlaps": 0,
+              "timing_valid": true,
+              "intervals_ms": [
+                [
+                  0,
+                  6760
+                ],
+                [
+                  6760,
+                  11600
+                ],
+                [
+                  11600,
+                  17300
+                ],
+                [
+                  17300,
+                  19880
+                ],
+                [
+                  19880,
+                  24800
+                ],
+                [
+                  24800,
+                  28960
+                ]
+              ],
+              "round": 0,
+              "position": 1,
+              "wall_seconds": 1.305024,
+              "cpu_seconds": 2.165216,
+              "rtf": 0.0435008,
+              "cpu_rtf": 0.07217386666666667,
+              "peak_rss_bytes": 342261760,
+              "wall_us": 1305024,
+              "user_us": 2078457,
+              "system_us": 86759,
+              "sampled_threads": 3
+            }
+          ],
+          "median": {
+            "wall_seconds": 1.824935,
+            "cpu_seconds": 2.891986,
+            "rtf": 0.060831166666666665,
+            "cpu_rtf": 0.09639953333333334,
+            "wer": 0.14705882352941177,
+            "peak_rss_bytes": 342269952
+          },
+          "range_wall_s": [
+            1.64839,
+            1.957064
+          ],
+          "transcript_stable": true,
+          "intervals_stable": true
+        },
+        "whisper-cli": {
+          "runs": [
+            {
+              "words": 66,
+              "word_errors": 10,
+              "wer": 0.14705882352941177,
+              "transcript_sha256": "2bacbadcaf5034796362baa7d50a6e1649a7cd23b1fbc49cbe2a42cf3f5538ee",
+              "cues": 6,
+              "last_ms": 28960,
+              "overshoot_ms": 0,
+              "invalid_cues": 0,
+              "overlaps": 0,
+              "timing_valid": true,
+              "intervals_ms": [
+                [
+                  0,
+                  6760
+                ],
+                [
+                  6760,
+                  11600
+                ],
+                [
+                  11600,
+                  17300
+                ],
+                [
+                  17300,
+                  19880
+                ],
+                [
+                  19880,
+                  24800
+                ],
+                [
+                  24800,
+                  28960
+                ]
+              ],
+              "round": 1,
+              "position": 1,
+              "wall_seconds": 2.221197,
+              "cpu_seconds": 4.326296,
+              "rtf": 0.0740399,
+              "cpu_rtf": 0.14420986666666666,
+              "peak_rss_bytes": 245968896,
+              "wall_us": 2221197,
+              "user_us": 4294456,
+              "system_us": 31840,
+              "sampled_threads": null
+            },
+            {
+              "words": 66,
+              "word_errors": 10,
+              "wer": 0.14705882352941177,
+              "transcript_sha256": "2bacbadcaf5034796362baa7d50a6e1649a7cd23b1fbc49cbe2a42cf3f5538ee",
+              "cues": 6,
+              "last_ms": 28960,
+              "overshoot_ms": 0,
+              "invalid_cues": 0,
+              "overlaps": 0,
+              "timing_valid": true,
+              "intervals_ms": [
+                [
+                  0,
+                  6760
+                ],
+                [
+                  6760,
+                  11600
+                ],
+                [
+                  11600,
+                  17300
+                ],
+                [
+                  17300,
+                  19880
+                ],
+                [
+                  19880,
+                  24800
+                ],
+                [
+                  24800,
+                  28960
+                ]
+              ],
+              "round": 2,
+              "position": 2,
+              "wall_seconds": 2.527018,
+              "cpu_seconds": 4.911715,
+              "rtf": 0.08423393333333333,
+              "cpu_rtf": 0.16372383333333335,
+              "peak_rss_bytes": 248242176,
+              "wall_us": 2527018,
+              "user_us": 4867538,
+              "system_us": 44177,
+              "sampled_threads": null
+            },
+            {
+              "words": 66,
+              "word_errors": 10,
+              "wer": 0.14705882352941177,
+              "transcript_sha256": "2bacbadcaf5034796362baa7d50a6e1649a7cd23b1fbc49cbe2a42cf3f5538ee",
+              "cues": 6,
+              "last_ms": 28960,
+              "overshoot_ms": 0,
+              "invalid_cues": 0,
+              "overlaps": 0,
+              "timing_valid": true,
+              "intervals_ms": [
+                [
+                  0,
+                  6760
+                ],
+                [
+                  6760,
+                  11600
+                ],
+                [
+                  11600,
+                  17300
+                ],
+                [
+                  17300,
+                  19880
+                ],
+                [
+                  19880,
+                  24800
+                ],
+                [
+                  24800,
+                  28960
+                ]
+              ],
+              "round": 3,
+              "position": 1,
+              "wall_seconds": 2.67401,
+              "cpu_seconds": 5.17142,
+              "rtf": 0.08913366666666667,
+              "cpu_rtf": 0.17238066666666668,
+              "peak_rss_bytes": 246054912,
+              "wall_us": 2674010,
+              "user_us": 5119507,
+              "system_us": 51913,
+              "sampled_threads": null
+            }
+          ],
+          "warmup": [
+            {
+              "words": 66,
+              "word_errors": 10,
+              "wer": 0.14705882352941177,
+              "transcript_sha256": "2bacbadcaf5034796362baa7d50a6e1649a7cd23b1fbc49cbe2a42cf3f5538ee",
+              "cues": 6,
+              "last_ms": 28960,
+              "overshoot_ms": 0,
+              "invalid_cues": 0,
+              "overlaps": 0,
+              "timing_valid": true,
+              "intervals_ms": [
+                [
+                  0,
+                  6760
+                ],
+                [
+                  6760,
+                  11600
+                ],
+                [
+                  11600,
+                  17300
+                ],
+                [
+                  17300,
+                  19880
+                ],
+                [
+                  19880,
+                  24800
+                ],
+                [
+                  24800,
+                  28960
+                ]
+              ],
+              "round": 0,
+              "position": 2,
+              "wall_seconds": 1.867741,
+              "cpu_seconds": 3.593431,
+              "rtf": 0.06225803333333334,
+              "cpu_rtf": 0.11978103333333333,
+              "peak_rss_bytes": 246030336,
+              "wall_us": 1867741,
+              "user_us": 3553460,
+              "system_us": 39971,
+              "sampled_threads": 2
+            }
+          ],
+          "median": {
+            "wall_seconds": 2.527018,
+            "cpu_seconds": 4.911715,
+            "rtf": 0.08423393333333333,
+            "cpu_rtf": 0.16372383333333335,
+            "wer": 0.14705882352941177,
+            "peak_rss_bytes": 246054912
+          },
+          "range_wall_s": [
+            2.221197,
+            2.67401
+          ],
+          "transcript_stable": true,
+          "intervals_stable": true
+        }
+      },
+      "compare": {
+        "monarr_over_reference": {
+          "wall_seconds": 0.7221693711718713,
+          "cpu_seconds": 0.5887935273117435,
+          "peak_rss_bytes": 1.3910307630842988
+        },
+        "pairs": [
+          {
+            "round": 1,
+            "between_engine_word_edits": 0,
+            "identical_intervals": true,
+            "native_minus_reference_end_ms": 0
+          },
+          {
+            "round": 2,
+            "between_engine_word_edits": 0,
+            "identical_intervals": true,
+            "native_minus_reference_end_ms": 0
+          },
+          {
+            "round": 3,
+            "between_engine_word_edits": 0,
+            "identical_intervals": true,
+            "native_minus_reference_end_ms": 0
+          }
+        ]
+      }
+    }
+  },
+  "started_utc": "2026-12-29T06:52:02Z",
+  "host_load_samples": [
+    [
+      [
+        "short-human",
+        "monarr",
+        "0"
+      ],
+      [
+        4.48779296875,
+        5.29833984375,
+        6.06640625
+      ]
+    ],
+    [
+      [
+        "short-human",
+        "whisper-cli",
+        "0"
+      ],
+      [
+        4.48779296875,
+        5.29833984375,
+        6.06640625
+      ]
+    ],
+    [
+      [
+        "short-human",
+        "whisper-cli",
+        "1"
+      ],
+      [
+        4.44873046875,
+        5.2763671875,
+        6.05419921875
+      ]
+    ],
+    [
+      [
+        "short-human",
+        "monarr",
+        "1"
+      ],
+      [
+        4.44873046875,
+        5.2763671875,
+        6.05419921875
+      ]
+    ],
+    [
+      [
+        "short-human",
+        "monarr",
+        "2"
+      ],
+      [
+        4.44873046875,
+        5.2763671875,
+        6.05419921875
+      ]
+    ],
+    [
+      [
+        "short-human",
+        "whisper-cli",
+        "2"
+      ],
+      [
+        4.65283203125,
+        5.3046875,
+        6.0595703125
+      ]
+    ],
+    [
+      [
+        "short-human",
+        "whisper-cli",
+        "3"
+      ],
+      [
+        4.65283203125,
+        5.3046875,
+        6.0595703125
+      ]
+    ],
+    [
+      [
+        "short-human",
+        "monarr",
+        "3"
+      ],
+      [
+        4.65283203125,
+        5.3046875,
+        6.0595703125
+      ]
+    ],
+    [
+      [
+        "english30",
+        "monarr",
+        "0"
+      ],
+      [
+        4.65283203125,
+        5.3046875,
+        6.0595703125
+      ]
+    ],
+    [
+      [
+        "english30",
+        "whisper-cli",
+        "0"
+      ],
+      [
+        4.60009765625,
+        5.28271484375,
+        6.04736328125
+      ]
+    ],
+    [
+      [
+        "english30",
+        "whisper-cli",
+        "1"
+      ],
+      [
+        4.60009765625,
+        5.28271484375,
+        6.04736328125
+      ]
+    ],
+    [
+      [
+        "english30",
+        "monarr",
+        "1"
+      ],
+      [
+        4.60009765625,
+        5.28271484375,
+        6.04736328125
+      ]
+    ],
+    [
+      [
+        "english30",
+        "monarr",
+        "2"
+      ],
+      [
+        4.5517578125,
+        5.26123046875,
+        6.03515625
+      ]
+    ],
+    [
+      [
+        "english30",
+        "whisper-cli",
+        "2"
+      ],
+      [
+        4.5517578125,
+        5.26123046875,
+        6.03515625
+      ]
+    ],
+    [
+      [
+        "english30",
+        "whisper-cli",
+        "3"
+      ],
+      [
+        4.42724609375,
+        5.2236328125,
+        6.01708984375
+      ]
+    ],
+    [
+      [
+        "english30",
+        "monarr",
+        "3"
+      ],
+      [
+        4.42724609375,
+        5.2236328125,
+        6.01708984375
+      ]
+    ]
+  ],
+  "host_cpu_supplement": {
+    "approximate": true,
+    "source": "macOS proc_pid_rusage RUSAGE_INFO_V0 of a single VM service",
+    "scope": "The VM service includes guest kernel and virtualization overhead. Excludes other VMs and the Python launcher.",
+    "limitations": "Serial notifications arrive after guest events. Scheduling and buffering can shift both boundaries. Values supplement the original guest counters and are not interchangeable with guest CPU time.",
+    "markers": [
+      "GUEST_BEGIN",
+      "RUN"
+    ],
+    "records": [
+      {
+        "clip": "short-human",
+        "engine": "monarr",
+        "round": 0,
+        "position": 1,
+        "warmup": true,
+        "guest_wall_seconds": 0.998409,
+        "approx_host_cpu_seconds": 1.4183279166666665,
+        "approx_host_user_seconds": 1.4144095416666664,
+        "approx_host_system_seconds": 0.003918375,
+        "marker_interval_seconds": 0.78943352,
+        "marker_minus_guest_wall_seconds": -0.20897548,
+        "possible_serial_delay": true
+      },
+      {
+        "clip": "short-human",
+        "engine": "whisper-cli",
+        "round": 0,
+        "position": 2,
+        "warmup": true,
+        "guest_wall_seconds": 1.569692,
+        "approx_host_cpu_seconds": 3.0662771249999996,
+        "approx_host_user_seconds": 3.0628699999999998,
+        "approx_host_system_seconds": 0.0034071249999999996,
+        "marker_interval_seconds": 1.569792666,
+        "marker_minus_guest_wall_seconds": 0.00010066599999980497,
+        "possible_serial_delay": false
+      },
+      {
+        "clip": "short-human",
+        "engine": "whisper-cli",
+        "round": 1,
+        "position": 1,
+        "warmup": false,
+        "guest_wall_seconds": 1.560005,
+        "approx_host_cpu_seconds": 3.0585875416666664,
+        "approx_host_user_seconds": 3.0560229999999997,
+        "approx_host_system_seconds": 0.0025645416666666664,
+        "marker_interval_seconds": 1.560119229,
+        "marker_minus_guest_wall_seconds": 0.00011422900000002123,
+        "possible_serial_delay": false
+      },
+      {
+        "clip": "short-human",
+        "engine": "monarr",
+        "round": 1,
+        "position": 2,
+        "warmup": false,
+        "guest_wall_seconds": 0.949714,
+        "approx_host_cpu_seconds": 1.6921586666666666,
+        "approx_host_user_seconds": 1.688270333333333,
+        "approx_host_system_seconds": 0.003888333333333333,
+        "marker_interval_seconds": 0.949833021,
+        "marker_minus_guest_wall_seconds": 0.00011902100000005245,
+        "possible_serial_delay": false
+      },
+      {
+        "clip": "short-human",
+        "engine": "monarr",
+        "round": 2,
+        "position": 1,
+        "warmup": false,
+        "guest_wall_seconds": 0.951399,
+        "approx_host_cpu_seconds": 1.6915872083333332,
+        "approx_host_user_seconds": 1.6876678749999998,
+        "approx_host_system_seconds": 0.003919333333333333,
+        "marker_interval_seconds": 0.951514146,
+        "marker_minus_guest_wall_seconds": 0.0001151459999999549,
+        "possible_serial_delay": false
+      },
+      {
+        "clip": "short-human",
+        "engine": "whisper-cli",
+        "round": 2,
+        "position": 2,
+        "warmup": false,
+        "guest_wall_seconds": 1.558673,
+        "approx_host_cpu_seconds": 3.056252208333333,
+        "approx_host_user_seconds": 3.0540411666666665,
+        "approx_host_system_seconds": 0.0022110416666666663,
+        "marker_interval_seconds": 1.558786291,
+        "marker_minus_guest_wall_seconds": 0.00011329100000012637,
+        "possible_serial_delay": false
+      },
+      {
+        "clip": "short-human",
+        "engine": "whisper-cli",
+        "round": 3,
+        "position": 1,
+        "warmup": false,
+        "guest_wall_seconds": 1.555277,
+        "approx_host_cpu_seconds": 3.0491712499999997,
+        "approx_host_user_seconds": 3.047021333333333,
+        "approx_host_system_seconds": 0.0021499166666666663,
+        "marker_interval_seconds": 1.555368708,
+        "marker_minus_guest_wall_seconds": 9.170800000002366e-05,
+        "possible_serial_delay": false
+      },
+      {
+        "clip": "short-human",
+        "engine": "monarr",
+        "round": 3,
+        "position": 2,
+        "warmup": false,
+        "guest_wall_seconds": 0.957709,
+        "approx_host_cpu_seconds": 1.698054083333333,
+        "approx_host_user_seconds": 1.6940290833333331,
+        "approx_host_system_seconds": 0.004025,
+        "marker_interval_seconds": 0.957810208,
+        "marker_minus_guest_wall_seconds": 0.00010120800000001928,
+        "possible_serial_delay": false
+      },
+      {
+        "clip": "english30",
+        "engine": "monarr",
+        "round": 0,
+        "position": 1,
+        "warmup": true,
+        "guest_wall_seconds": 1.305024,
+        "approx_host_cpu_seconds": 2.1786477916666667,
+        "approx_host_user_seconds": 2.1700922916666663,
+        "approx_host_system_seconds": 0.008555499999999999,
+        "marker_interval_seconds": 1.305140458,
+        "marker_minus_guest_wall_seconds": 0.00011645799999993045,
+        "possible_serial_delay": false
+      },
+      {
+        "clip": "english30",
+        "engine": "whisper-cli",
+        "round": 0,
+        "position": 2,
+        "warmup": true,
+        "guest_wall_seconds": 1.867741,
+        "approx_host_cpu_seconds": 3.5991000416666665,
+        "approx_host_user_seconds": 3.5945081249999995,
+        "approx_host_system_seconds": 0.004591916666666666,
+        "marker_interval_seconds": 1.867860854,
+        "marker_minus_guest_wall_seconds": 0.00011985399999980828,
+        "possible_serial_delay": false
+      },
+      {
+        "clip": "english30",
+        "engine": "whisper-cli",
+        "round": 1,
+        "position": 1,
+        "warmup": false,
+        "guest_wall_seconds": 2.221197,
+        "approx_host_cpu_seconds": 4.3299782916666665,
+        "approx_host_user_seconds": 4.324793666666666,
+        "approx_host_system_seconds": 0.005184624999999999,
+        "marker_interval_seconds": 2.221368355,
+        "marker_minus_guest_wall_seconds": 0.00017135499999998416,
+        "possible_serial_delay": false
+      },
+      {
+        "clip": "english30",
+        "engine": "monarr",
+        "round": 1,
+        "position": 2,
+        "warmup": false,
+        "guest_wall_seconds": 1.824935,
+        "approx_host_cpu_seconds": 2.91679175,
+        "approx_host_user_seconds": 2.90057275,
+        "approx_host_system_seconds": 0.016218999999999997,
+        "marker_interval_seconds": 1.825048042,
+        "marker_minus_guest_wall_seconds": 0.00011304199999995213,
+        "possible_serial_delay": false
+      },
+      {
+        "clip": "english30",
+        "engine": "monarr",
+        "round": 2,
+        "position": 1,
+        "warmup": false,
+        "guest_wall_seconds": 1.957064,
+        "approx_host_cpu_seconds": 3.1560957916666665,
+        "approx_host_user_seconds": 3.1368467916666662,
+        "approx_host_system_seconds": 0.019249,
+        "marker_interval_seconds": 1.957302146,
+        "marker_minus_guest_wall_seconds": 0.00023814600000005015,
+        "possible_serial_delay": false
+      },
+      {
+        "clip": "english30",
+        "engine": "whisper-cli",
+        "round": 2,
+        "position": 2,
+        "warmup": false,
+        "guest_wall_seconds": 2.527018,
+        "approx_host_cpu_seconds": 4.918809666666666,
+        "approx_host_user_seconds": 4.911800333333333,
+        "approx_host_system_seconds": 0.007009333333333333,
+        "marker_interval_seconds": 2.527240396,
+        "marker_minus_guest_wall_seconds": 0.00022239599999984705,
+        "possible_serial_delay": false
+      },
+      {
+        "clip": "english30",
+        "engine": "whisper-cli",
+        "round": 3,
+        "position": 1,
+        "warmup": false,
+        "guest_wall_seconds": 2.67401,
+        "approx_host_cpu_seconds": 5.177146166666666,
+        "approx_host_user_seconds": 5.169584041666666,
+        "approx_host_system_seconds": 0.007562124999999999,
+        "marker_interval_seconds": 2.674225916,
+        "marker_minus_guest_wall_seconds": 0.0002159160000001492,
+        "possible_serial_delay": false
+      },
+      {
+        "clip": "english30",
+        "engine": "monarr",
+        "round": 3,
+        "position": 2,
+        "warmup": false,
+        "guest_wall_seconds": 1.64839,
+        "approx_host_cpu_seconds": 2.627614458333333,
+        "approx_host_user_seconds": 2.6146434999999997,
+        "approx_host_system_seconds": 0.012970958333333333,
+        "marker_interval_seconds": 1.648496855,
+        "marker_minus_guest_wall_seconds": 0.00010685500000007231,
+        "possible_serial_delay": false
+      }
+    ],
+    "measured_runs": {
+      "english30": {
+        "monarr": {
+          "samples": 3,
+          "delayed_markers": 0,
+          "median_approx_host_cpu_seconds": 2.91679175
+        },
+        "whisper-cli": {
+          "samples": 3,
+          "delayed_markers": 0,
+          "median_approx_host_cpu_seconds": 4.918809666666666
+        }
+      },
+      "short-human": {
+        "monarr": {
+          "samples": 3,
+          "delayed_markers": 0,
+          "median_approx_host_cpu_seconds": 1.6921586666666666
+        },
+        "whisper-cli": {
+          "samples": 3,
+          "delayed_markers": 0,
+          "median_approx_host_cpu_seconds": 3.056252208333333
+        }
+      }
+    },
+    "replayed_image_sha256": "88b6c36579f889217a2d432a36612f8d912a9f72d15978f84e6a3d6b7ce22df8",
+    "started_utc": "2026-12-29T06:52:02Z"
+  },
+  "replayed_image_sha256": "88b6c36579f889217a2d432a36612f8d912a9f72d15978f84e6a3d6b7ce22df8",
+  "host_load_after": [
+    4.42724609375,
+    5.2236328125,
+    6.01708984375
+  ],
+  "ended_utc": "2026-12-29T06:52:28Z",
+  "guest": [
+    "GUEST Linux 6.12.117+deb13-cloud-arm64 aarch64 cpus=2 interfaces=[\"lo\"]",
+    "GUEST ARM64 NEON=true FP16=true DOTPROD=true",
+    "GUEST /worker sha256=919c7d85e2893667c4d70db0b1f2afd578089c4f758914d16ff1d38674aafd72 bytes=1210232",
+    "GUEST /whisper-cli sha256=3355203cc1b61498b3ce9e1814346eeef77c86311fd8c98fd612f4924e8a7013 bytes=3034496",
+    "GUEST F16 model 147951465 bytes, uid=1493, PATH empty, RAYON_NUM_THREADS=2"
+  ],
+  "diagnostics": [
+    "DIAG whisper_model_load: ftype         = 1",
+    "DIAG system_info: n_threads = 2 / 2 | WHISPER : VITISAI = 0 | COREML = 0 | OPENVINO = 0 | CPU : NEON = 1 | ARM_FMA = 1 | FP16_VA = 1 | DOTPROD = 1 | REPACK = 1 | ",
+    "DIAG main: processing 'speech.wav' (93680 samples, 5.9 sec), 2 threads, 1 processors, 1 beams + best of 1, lang = en, task = transcribe, timestamps = 1 ...",
+    "DIAG whisper_print_timings:     load time =    42.65 ms",
+    "DIAG whisper_print_timings:     fallbacks =   0 p /   0 h",
+    "DIAG whisper_print_timings:      mel time =     6.17 ms",
+    "DIAG whisper_print_timings:   sample time =     6.83 ms /     1 runs (     6.83 ms per run)",
+    "DIAG whisper_print_timings:   encode time =  1420.48 ms /     1 runs (  1420.48 ms per run)",
+    "DIAG whisper_print_timings:   decode time =    70.61 ms /    24 runs (     2.94 ms per run)",
+    "DIAG whisper_print_timings:   batchd time =     8.06 ms /     3 runs (     2.69 ms per run)",
+    "DIAG whisper_print_timings:   prompt time =     0.00 ms /     1 runs (     0.00 ms per run)",
+    "DIAG whisper_print_timings:    total time =  1558.20 ms",
+    "DIAG whisper_model_load: ftype         = 1",
+    "DIAG system_info: n_threads = 2 / 2 | WHISPER : VITISAI = 0 | COREML = 0 | OPENVINO = 0 | CPU : NEON = 1 | ARM_FMA = 1 | FP16_VA = 1 | DOTPROD = 1 | REPACK = 1 | ",
+    "DIAG main: processing 'speech.wav' (480000 samples, 30.0 sec), 2 threads, 1 processors, 1 beams + best of 1, lang = en, task = transcribe, timestamps = 1 ...",
+    "DIAG whisper_print_timings:     load time =    43.42 ms",
+    "DIAG whisper_print_timings:     fallbacks =   0 p /   0 h",
+    "DIAG whisper_print_timings:      mel time =    23.37 ms",
+    "DIAG whisper_print_timings:   sample time =    29.26 ms /     1 runs (    29.26 ms per run)",
+    "DIAG whisper_print_timings:   encode time =  1416.74 ms /     1 runs (  1416.74 ms per run)",
+    "DIAG whisper_print_timings:   decode time =   315.27 ms /   106 runs (     2.97 ms per run)",
+    "DIAG whisper_print_timings:   batchd time =     8.29 ms /     3 runs (     2.76 ms per run)",
+    "DIAG whisper_print_timings:   prompt time =     0.00 ms /     1 runs (     0.00 ms per run)",
+    "DIAG whisper_print_timings:    total time =  1840.35 ms"
+  ],
+  "host_load_1min_start_end": [
+    4.49,
+    4.43
+  ]
+}

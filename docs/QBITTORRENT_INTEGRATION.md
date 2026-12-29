@@ -1,60 +1,113 @@
-# qBittorrent v5.3.1 Integration Guide
+# Connect and maintain qBittorrent
 
-Monarr integrates tightly with **unmodified, SHA-256-pinned `qbittorrent-nox` `v5.3.1`** (`release-5.3.1`, `2026-11-24`, WebAPI **`2.16.2`**, peer ID **`-qB5310-`**, User-Agent **`qBittorrent/5.3.1`**) over HTTP WebAPI v2. Monarr stays 100% pure Rust (`#![forbid(unsafe_code)]`, `MIT OR Apache-2.0`) with zero bundled GPLv3+ binaries, keeps torrent seeding 100% uninterrupted across `monarr` restarts, and presents a strictly unmodified client to private trackers.
+[Documentation](README.md) · [One-series trial](TV_WITH_QBITTORRENT.md) · [Transmission routing](TRANSMISSION_INTEGRATION.md) · [Application backups](OPERATIONS.md#3-online-database-backups--sealed-snapshots)
 
-> **Transport note:** `qbittorrent-nox` `v5.3.1` does **not** support Unix domain sockets for WebUI (`Http::Server` inherits `QTcpServer`; `QLocalServer` is used solely for the single-instance lock). Use TCP loopback (`127.0.0.1`) for bare-metal Mode A or the internal Docker bridge network (`http://qbittorrent:8080` / `http://gluetun:8080`) for Mode B.
+Monarr selects releases, sends requests over HTTP WebAPI v2 and imports completed files. The separate `qbittorrent-nox` process owns private tracker sessions, downloads and seeding. You can restart Monarr while that client keeps running. The repository pins qBittorrent **5.3.1**. [Transmission](TRANSMISSION_INTEGRATION.md) has its own RPC backend. Embedded MonarrBT handles Mycelium separately.
 
----
+## 1. Choose a deployment
 
-## 1. Deployment Topologies (Modes A / B / C)
+| If you have… | Set `mode` to | Connect from Monarr using |
+| --- | --- | --- |
+| An existing client on a NAS, desktop or seedbox (Mode C) | `"external"` (configuration default) | The existing Web UI URL. Loopback only works if the two programs share a network namespace. |
+| A [Compose sidecar](#run-a-compose-sidecar) (Mode B) | `"sidecar"` | `http://qbittorrent:8080` on the Compose bridge, or `http://gluetun:8080` for the VPN profile. |
+| A [managed Linux client](#run-a-managed-linux-client) (Mode A) | `"managed"` | `http://127.0.0.1:8080` on the same host. The supplied systemd unit gives the client its own lifetime. |
 
-All three modes speak the exact same `QbittorrentBackend` HTTP WebAPI v2 contract and can be mixed across `[clients.qbittorrent]` and `[[clients.qbittorrent_instances]]`.
+All modes use TCP for Web UI access. The pinned client has no Web UI Unix socket. Adjust the examples if you change the Web UI port. You can mix modes across `[clients.qbittorrent]` and `[[clients.qbittorrent_instances]]`. Keep instance IDs unique across both clients. Mycelium reserves `monarr_swarm` regardless of letter case. A conflict blocks startup without moving jobs.
 
-| Mode | `mode =` | Target Environment | Artifact Source | Seeding Survives `monarr` Restart | VPN Isolation | GPLv3 §6 Duty |
-|---|---|---|---|---|---|---|
-| **Mode B (Default)** | `"sidecar"` | Docker Compose / Unraid | Official upstream `qbittorrentofficial/qbittorrent-nox` (`@sha256` pinned) | Yes (separate container) | **Optimal** (`network_mode: service:gluetun` isolates ONLY qBit; Monarr/Plex/LiveTV stay on LAN) | Zero (user pulls upstream) |
-| **Mode A** | `"managed"` | Bare-metal Linux / NAS (`musl`) | On-demand SHA-256-verified `userdocs/qbittorrent-nox-static` binary | Yes (`monarr-qbit@.service` or `setsid` + PID/cmdline adoption; never `--daemon`) | Shared host netns (`Session\Interface=wg0` + host policy routing) | Zero (fetched on-demand) |
-| **Mode C** | `"external"` | Existing NAS / remote seedbox fleet | User-managed (`4.x`/`5.x`, mixed `lt1`+`lt2`) | Yes (external) | Per-node | Zero |
+### Connect an existing client
 
-### Quickstart — Mode B (Docker Compose Sidecar)
+Start with monitoring only. Merge the following into the existing sections of `monarr.toml`. For a sidecar, change both the mode and URL using the table above. Substitute the actual username.
 
-Pre-create host directories owned by `${PUID:-1000}:${PGID:-1000}` (required because the hardened sidecar runs non-root with `read_only: true`, `cap_drop: [ALL]`, and `no-new-privileges:true`):
+```toml
+[modules]
+bt_external = true
 
-```bash
-mkdir -p ./config ./qbit-config ./data
-chown -R "${PUID:-1000}:${PGID:-1000}" ./config ./qbit-config ./data
+[clients.qbittorrent]
+id = "primary"
+mode = "external"
+url = "http://127.0.0.1:8080"
+username = "admin"
+read_only = true
+allowed_write_categories = []
 ```
 
-- **Standard LAN sidecar (`http://qbittorrent:8080`):**
-  ```bash
-  docker compose --profile qbit up -d
-  ```
-- **VPN-isolated sidecar via Gluetun `v3.41.3` (`http://gluetun:8080`):**
-  Set `VPN_SERVICE_PROVIDER`, `VPN_TYPE=wireguard`, `WIREGUARD_PRIVATE_KEY`, and `WIREGUARD_ADDRESSES` in `.env` (never commit keys), then run:
-  ```bash
-  docker compose --profile qbit-vpn up -d
-  ```
-  Do **not** enable both `qbit` and `qbit-vpn` simultaneously against the same `./qbit-config` directory.
-- **Standalone Monarr only (backward-compatible default):**
-  ```bash
-  docker compose up -d
-  ```
-- **Hardlinks:** Both `monarr` and the qBittorrent sidecar mount `${MONARR_MEDIA_DIR:-./data}:/data` so imports and cross-seeds occur on one filesystem via atomic zero-copy hardlinks.
-- **Unraid:** Use [docker/unraid/my-monarr.xml](../docker/unraid/my-monarr.xml) alongside a companion qBittorrent `v5.3.1` container sharing `/mnt/user/data -> /data` with `--stop-timeout=300` (or `1800` for `>5k` torrents).
+Store the password using the private prompt for the same profile. For a new native installation, run `monarr -c /path/to/monarr.toml secrets set clients.qbittorrent.primary.password`. Start or restart Monarr after file edits. The [credential section](#3-authenticate-the-client) explains API keys and instance names.
 
-### Quickstart — Mode A (Bare-Metal / NAS via systemd)
+1. Check authenticated `GET /api/v1/qbit/instances` for `primary`. Confirm the endpoint, version and read-only state. Use `GET /api/v1/qbit/instances/primary/diagnose` to investigate a failed connection.
+2. Compare the actual save directory with `[storage].download_roots`. If the client sees `/downloads` and Monarr sees the **same files** at `/data/downloads`, add the mapping below. A mapping translates names. It cannot mount files or give the process access.
+3. Check the [effective route](TRANSMISSION_INTEGRATION.md#route-downloads-with-both-clients) and the [category and provider](TV_WITH_QBITTORRENT.md#check-the-category-and-provider) before granting writes. Even with `read_only = true`, an entry in `allowed_write_categories` can permit new submissions in that category.
 
-1. Download and verify the pinned static binary listed in [deploy/qbit-release-manifest.json](../deploy/qbit-release-manifest.json) (or run `monarr qbit install`) to `/var/lib/monarr/qbit/bin/qbittorrent-nox`.
-2. Install [deploy/monarr-qbit@.service](../deploy/monarr-qbit@.service):
-   ```bash
-   sudo install -m 0644 deploy/monarr-qbit@.service /etc/systemd/system/
-   sudo systemctl daemon-reload
-   sudo systemctl enable --now monarr-qbit@primary.service
-   ```
-3. Optional per-instance overrides live in `/etc/monarr/qbit-<instance>.env` or `sudo systemctl edit monarr-qbit@primary.service`.
-4. Note that `monarr-qbit@.service` is intentionally **not** `PartOf=` or `BindsTo=` `monarr.service`, so restarting `monarr` never interrupts seeding.
+```toml
+[[clients.qbittorrent.path_mappings]]
+remote_prefix = "/downloads"
+local_prefix = "/data/downloads"
+```
 
-> **CLI flag syntax (`src/app/cmdoptions.cpp:246`):** `qbittorrent-nox` **requires `=`** for value flags (e.g. `--profile=/var/lib/monarr/qbit/primary`, `--webui-port=8080`, `--torrenting-port=6881`). Every `--foo-bar` flag also reads `QBT_FOO_BAR` (CLI wins). There is **no** `--webui-address` flag — bind to `127.0.0.1` inside `qBittorrent.conf`.
+### Using an existing host VPN
+
+If qBittorrent already runs on a VPN-equipped NAS, seedbox or desktop, you can use the `external` mode without a Gluetun container. Configure the tunnel and a host firewall that continues to enforce egress when the VPN stops. In qBittorrent, select the tunnel under **Advanced → Network interface**. Use the interface on the qBittorrent host, which may differ from the Monarr host.
+
+For a local instance, merge these options into the existing section, keeping credentials and path mappings. For a remote instance, keep its existing authenticated Web API URL. Each entry under `[[clients.qbittorrent_instances]]` can have its own policy.
+
+```toml
+[clients.qbittorrent]
+mode = "external"
+url = "http://127.0.0.1:8080"
+require_vpn_bound = true
+require_vpn_interface = "wg0"
+```
+
+An explicit interface also enables the binding requirement. Use its exact ID or name, including letter case. Selecting only `require_vpn_bound` allows any concrete active interface, including ordinary Ethernet. With the named policy, Monarr checks qBittorrent's live preferences, interface list and transfer status before allowing an add, resume, force-start or reannounce. Missing or stale evidence, a different interface and a disconnected client block the request. A firewalled but connected interface can still transfer. Pausing remains available.
+
+These checks cover commands from Monarr. They cannot establish a tunnel, observe all packets, stop traffic from already-running peers or protect the separate Transmission process. Keep the host firewall or the isolated Gluetun profile for continuous network enforcement.
+
+### Run a Compose sidecar
+
+[Compose](../docker-compose.yml) starts only Monarr by default. Choose **one** sidecar profile. The two profiles share the same qBittorrent configuration directory and cannot run together against it. The sidecar runs as the configured numeric user with a read-only root filesystem. Ensure the mounted configuration and download directories are writable by that user.
+
+For a fresh Linux installation with the default paths and IDs, create the directories before starting. If a directory already contains a library or profile, inspect its permissions instead of recursively changing ownership.
+
+```sh
+sudo install -d -o 1000 -g 1000 -m 0700 ./config ./qbit-config ./data
+```
+
+| Profile | Start command | Network |
+| --- | --- | --- |
+| Standard | `docker compose --profile qbit up -d` | qBittorrent shares Monarr’s bridge. The host publishes the Web UI on loopback. |
+| VPN | `docker compose --profile qbit-vpn up -d` | Only qBittorrent shares Gluetun’s tunnel. Monarr, Plex and Live TV keep their normal connections. |
+
+For WireGuard, configure `VPN_SERVICE_PROVIDER`, `VPN_TYPE=wireguard`, `WIREGUARD_PRIVATE_KEY` and `WIREGUARD_ADDRESSES` privately before starting the VPN profile. Keep secrets out of source control. Check Gluetun’s health and the client’s selected interface before submitting work.
+
+Both services mount `${MONARR_MEDIA_DIR:-./data}:/data`. Configure qBittorrent to save under `/data/downloads` and keep library files under `/data/media` on the same filesystem for hardlinks. Use the [connection steps](#connect-an-existing-client) to give Monarr its endpoint and credentials. Selecting a Compose profile starts the service without registering it in Monarr.
+
+On Unraid, use [the Monarr template](../docker/unraid/my-monarr.xml) with a separate qBittorrent container. Share `/mnt/user/data` as `/data` and set `--stop-timeout=300` or longer for a large fleet.
+
+### Run a managed Linux client
+
+The [systemd template](../deploy/monarr-qbit@.service) uses the `monarr` service account. Prepare that [account and state directory](OPERATIONS.md#prepare-a-new-systemd-installation) first. Check the unit’s `/data` write path and use a drop-in if your media is elsewhere.
+
+Set `id = "primary"`, `mode = "managed"` and `profile_dir = "/var/lib/monarr/qbit/primary"` under `[clients.qbittorrent]`. Use the loopback URL above. Set the profile explicitly because the CLI’s default path adds a `profile` subdirectory that the supplied unit does not use. The default binary path under this service’s data directory is `/var/lib/monarr/qbit/bin/qbittorrent-nox`.
+
+Preview the binary and profile destinations before writing either one.
+
+```sh
+sudo -u monarr monarr -c /etc/monarr/monarr.toml qbit install --instance primary --dry-run
+sudo -u monarr monarr -c /etc/monarr/monarr.toml qbit init-config --instance primary --dry-run
+```
+
+For a **new** client, compare the artifact with the [release manifest](../deploy/qbit-release-manifest.json), then repeat each command without `--dry-run`. Provisioning generates an API key in the private profile and reports the intended vault slot. Store the key in that slot privately. If a profile already exists, back it up and review it before making changes.
+
+```sh
+sudo install -m 0644 deploy/monarr-qbit@.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now monarr-qbit@primary.service
+```
+
+Use `/etc/monarr/qbit-primary.env` or `sudo systemctl edit monarr-qbit@primary.service` for overrides. The unit uses `--profile=/var/lib/monarr/qbit/primary`, `--webui-port=8080` and `--torrenting-port=6881` by default. Use `=` for value flags. Bind the Web UI in `qBittorrent.conf` with `Address=127.0.0.1`. Check that the unit and the Monarr instance use the same paths and port.
+
+When Monarr starts a managed client itself, Linux with glibc or musl and macOS use the operating system’s session-creation flag through Rust. Monarr starts the configured qBittorrent binary directly, disconnects its standard streams and records its PID and exact profile argument. No `setsid` command or `--daemon` option is needed. A host that rejects session creation reports a launch error. Other targets continue to use direct launch with disconnected standard streams.
+
+A running Monarr collects exited children. Restarting Monarr leaves an independent client running and the next start can adopt it. A service manager can still stop every process in a service group, so use the separate systemd unit above for independent service lifetimes. Private tracker identity, version checks and single-signal shutdown stay unchanged.
 
 ### Pinned `v5.3.1` Release Manifest
 
@@ -71,14 +124,11 @@ All verified digests live in [deploy/qbit-release-manifest.json](../deploy/qbit-
 
 ---
 
-## 2. `MigrationVersion=12` `[WebUI]` Config Layout
+## 2. Review the qBittorrent profile
 
-- **Filename:** `qBittorrent.conf` on Linux/BSD; `qBittorrent.ini` on macOS/Windows (`QSettings::IniFormat`).
-- **Critical `v5.3.0+` INI break (`src/app/upgrade.cpp:579-618`):** All `WebUI/*` keys moved from deprecated `[Preferences] WebUI\...` (`<= 5.2.4`) to a **top-level `[WebUI]` section** at `MigrationVersion=12`. Writing `[Preferences] WebUI\APIKey=...` alongside `MigrationVersion=12` is **silently ignored**.
-- **Enum serialization (`src/base/settingsstorage.h`):** `Q_ENUM_NS` settings serialize as **exact string names**, never integers.
-- **Case sensitivity in `[AutoRun]`:** Finished-torrent keys are **lowercase** (`enabled`, `program`), whereas added-torrent keys are **PascalCase** (`OnTorrentAdded\Enabled`, `OnTorrentAdded\Program`).
+The [profile generator](../crates/monarr-clients/src/qbit_provision.rs) writes `qBittorrent.conf` on Linux and BSD or `qBittorrent.ini` on macOS and Windows. In version 5.3.1 with `MigrationVersion=12`, Web UI keys belong in the top-level `[WebUI]` section. Older `[Preferences]` entries such as `WebUI\APIKey` can be ignored. Enum settings use exact names. Finished-torrent hooks use lowercase `enabled` and `program`, while added-torrent keys use `OnTorrentAdded\Enabled` and `OnTorrentAdded\Program`.
 
-Minimal hardened `v5.3.1` example (`0600` inside a `0700` profile directory):
+Use this excerpt to review a stopped client’s profile. The key and password hash are placeholders. Keep the file private (mode `0600` in a `0700` directory).
 
 ```ini
 [Meta]
@@ -127,53 +177,47 @@ OnTorrentAdded\Program=
 
 ---
 
-## 3. Authentication: `Authorization: Bearer` vs `v5.4` `X-API-Key`
+## 3. Authenticate the client
 
-| Behavior | `v5.3.1` (`API_VERSION 2.16.2`) | `v5.4` `master` (`2.17.0`, unreleased) |
-|---|---|---|
-| API key header | **`Authorization: Bearer qbt_<28>`** (only!) | `Authorization: Bearer` **or** `X-API-Key` |
-| Invalid API key HTTP status | **`403 Forbidden`** on `/api/v2/*` (`404` elsewhere) | `401 Unauthorized` + `WWW-Authenticate: Bearer` |
-| Key format (`apikey.cpp:38-49`) | `qbt_` + exact 28 alphanum chars (**32 total**) | Same |
-| `auth/*` routes with API key | Rejected (`403`) | Rejected |
-| `auth/login` invalid password (`>= 2.14.0`) | `401 Unauthorized` (triggers Monarr exponential backoff) | Same |
+Use [Monarr’s vault](OPERATIONS.md#store-the-vault-key) to store secrets. [Named clients](../crates/monarr-core/src/config.rs) have separate credential slots. An ID of `primary` is a named client even if it is the first one in the file.
 
-- **Vault storage:** Store keys write-only in Monarr's AES-256-GCM Vault and reference them in `monarr.toml` (`api_key = "${secret:clients.qbittorrent.primary.api_key}"`, `password = "${secret:clients.qbittorrent.primary.password}"`). Key resolution order is `clients.qbittorrent.<id>.api_key` -> `clients.qbittorrent.api_key` -> `qbit.api_key`.
-- **Why Monarr splits Bearer + Cookie sessions:** In qBittorrent (`webapplication.cpp:827-838`), all Bearer callers share **one** `APIKeyBasedWebSession`. If another script/tool uses the same API key to call `sync/maindata`, it clobbers the incremental `rid` cursor. Therefore Monarr uses:
-  1. **`Authorization: Bearer`** for stateless RPCs (automatically skipping CSRF checks), and
-  2. A **dedicated cookie session** (`auth/login` -> unique `SID_<port>`, serialized by a mutex) for stateful `sync/maindata` and `sync/torrentPeers` polling (falling back to mutex-serialized Bearer only when no username/password is configured).
-- **Rotation:** `app/rotateAPIKey` (`POST` -> `{"apiKey":"qbt_..."}`) invalidates the old key immediately (`slowEquals`), and the old session slot is reclaimed on LRU eviction. `web_ui_api_key` cannot be modified via `app/setPreferences` and stays hard-blocked in Monarr's preference allowlist.
-- **Notable `v5.3.x` WebAPI contract quirks handled automatically by Monarr:**
-  - `server_state.session_state == true` means the session is **PAUSED** (`session->isPaused()`).
-  - `torrents/add` uses `seedMode=true` on `>= 2.16.0` (renamed from `skip_checking`, no alias) and parses JSON `{success_count, failure_count, pending_count, added_torrent_ids}` + `202`/`409` on `>= 2.14.0`.
-  - `torrents/setShareLimits` sends `shareLimitAction` (`>= 2.12.0`) and `shareLimitsMode` (`Default|MatchAny|MatchAll`, `>= 2.15.3`).
-  - `torrents/editTracker` sends `url` (`>= 2.13.0`) instead of `origUrl`.
-  - Coalesce preference key is `enable_coalesce_read_write` (not `coalesce_reads_writes`).
+| Client ID | Password slot | API key slot |
+| --- | --- | --- |
+| `primary` | `clients.qbittorrent.primary.password` | `clients.qbittorrent.primary.api_key` |
+| `qbittorrent` | `clients.qbittorrent.password`, then legacy `qbit.password` | `clients.qbittorrent.api_key`, then legacy `qbit.api_key` |
 
----
+Named clients use only their own slots. To reference a saved password explicitly, set `password = "${secret:clients.qbittorrent.primary.password}"` in the matching client section. Use the corresponding `api_key` reference for a saved key.
 
-## 4. Private Tracker Compliance (BTN / PTP) & 3-IP Egress Rule
+**API keys.** The [pinned release](../deploy/qbit-release-manifest.json) uses WebAPI 2.16.2 with `Authorization: Bearer qbt_<28 alphanumeric characters>`. The full key is 32 characters. A rejected key can return 403 on `/api/v2/*`. Use the login endpoint only with a username and password. A rejected password can return 401 and trigger backoff. Monarr only expects `X-API-Key` support from WebAPI 2.17.0 onward.
 
-- **On-wire identity (`release-5.3.1`):** Peer ID prefix `-qB5310-`, HTTP User-Agent `qBittorrent/5.3.1`.
-- **Mandatory private defaults:** `Session\AnonymousModeEnabled=false` (enabling it strips User-Agent and randomizes peer ID -> instant rejection/ban), `DHTEnabled=false`, `PeXEnabled=false`, `LSDEnabled=false`.
-- **Exact approved version ranges:**
-  - **BTN:** `2.3.x–3.3.x`, `4.0.x–4.4.x`, `4.5.2–4.5.5`, `4.6.x`, `5.0.x–5.3.x` (`4.5.0`/`4.5.1` excluded).
-  - **PTP (stricter):** `4.0–4.4.5`, `4.5.2–4.5.5`, `4.6.0–4.6.7`, `5.0.0–5.0.5`, `5.1.0–5.1.4`, `5.2.0–5.2.4`, `5.3.x` (`2.3–3.3`, `4.5.0`/`4.5.1`, and higher patch numbers excluded).
-- **Prereleases rejected hard:** Any `alpha`, `beta`, `rc`, `dev`, or `git` suffix (e.g. `v5.3.0beta1`, `v5.4.0alpha1`) is rejected *before* numeric parsing.
-- **3-IP max simultaneous seeding rule:** Both **BTN** and **PTP** cap simultaneous seeding to **at most 3 distinct egress IP addresses** per account across all clients/seedboxes. Monarr aggregates `last_external_address_v4` / `last_external_address_v6` across all configured qBittorrent instances seeding BTN or PTP and surfaces alerts before/when the 3-IP ceiling is crossed.
-- **Whitelist-gated upgrade guard:** Monarr never auto-upgrades a managed instance to an unapproved release (e.g. `v5.4.0`). Upgrades require: (1) manifest SHA-256 pin + non-prerelease version, (2) intersection approval from *every* active strict-whitelist tracker, (3) 2-phase confirmation, (4) pre-upgrade `torrents.db` + `qBittorrent.conf` snapshot, (5) keeping `qbittorrent-nox.prev` for rollback, and (6) post-boot attestation (`app/version`, `app/buildInfo`, `anonymous_mode=false`).
+**Polling.** An API key works for stateless requests. For `sync/maindata` and `sync/torrentPeers`, configuring a username and password as well lets Monarr keep a dedicated cookie session. This prevents another program using the same key from advancing the shared incremental sync cursor (`rid`). With only an API key, Monarr serializes its own polling requests.
 
----
+**Rotation.** `app/rotateAPIKey` invalidates the old key immediately. Update other consumers, then verify a fresh poll. The [operator tool](MCP_AND_API_AGENT_GUIDE.md#qbittorrent-preferences-and-instance-controls) writes the replacement to the vault. The ordinary preference editor blocks changes to `web_ui_api_key`.
 
-## 5. Graceful Shutdown: `stop_grace_period`, `S6_KILL_GRACETIME` & Single-`SIGTERM`
+### WebAPI compatibility
 
-> **CRITICAL — NEVER SEND A SECOND `SIGTERM` (OR `SIGINT`):**
-> Upstream `src/app/signalhandler.cpp:95-129` traps `SIGTERM`/`SIGINT` **once** and resets the signal handler to `SIG_DFL` immediately. A second `SIGTERM` kills `qbittorrent-nox` instantly — dropping tracker `event=stopped` announces and risking unflushed SQLite `torrents.db` writes. (`SIGHUP` is not trapped.)
+[Monarr’s capability checks](../crates/monarr-core/src/qbit.rs) adapt to the client’s reported WebAPI version.
 
-On the first `SIGTERM`, `qbittorrent-nox` executes:
-1. `m_nativeSession->pause()` -> sends tracker `event=stopped` (bounded by `Session\StopTrackerTimeout`, upstream default `2s` — raise to **`5–10s`**).
-2. Starts deadline timer from `Session\ShutdownTimeout` (upstream default `-1` infinite).
-3. `saveResumeData()` writes modified fastresume handles and lets active storage moves complete (`30s` inactivity timeout per alert).
-4. Joins the SQLite resume-data worker thread, commits all queued WAL writes, and closes `torrents.db`.
+- `server_state.session_state = true` indicates a paused session.
+- `torrents/add` uses `seedMode` from 2.16.0. From 2.14.0 onward, Monarr reads JSON submission counts and IDs and handles HTTP 202 and 409.
+- `torrents/setShareLimits` requires `shareLimitAction` from 2.12.0 and `shareLimitsMode` (`Default`, `MatchAny` or `MatchAll`) from 2.15.3.
+- `torrents/editTracker` uses `url` from 2.13.0. The coalescing preference is `enable_coalesce_read_write`.
+
+## 4. Check private tracker policy before an upgrade
+
+These checks describe the policy encoded in this revision. Verify the tracker’s current requirements separately. The [pinned manifest](../deploy/qbit-release-manifest.json) records peer ID prefix `-qB5310-` and User-Agent `qBittorrent/5.3.1`. Keep anonymous mode, DHT, PeX and LSD disabled for the private profile.
+
+- Monarr’s BTN check accepts stable `2.3.x–3.3.x`, `4.0.x–4.4.x`, `4.5.2–4.5.5`, `4.6.x` and `5.0.x–5.3.x`.
+- Its PTP check accepts `4.0–4.4.5`, `4.5.2–4.5.5`, `4.6.0–4.6.7`, `5.0.0–5.0.5`, `5.1.0–5.1.4`, `5.2.0–5.2.4` and `5.3.x`. Both reject prerelease or development builds.
+- Use `GET /api/v1/qbit/fleet/ip-audit` to inspect egress. Monarr’s [routing guard](../crates/monarr-clients/src/lib.rs) groups overlapping external IPv4 and IPv6 reports and counts an active instance with unknown addresses conservatively as another host. Review any unknowns before adding work across the three-host limit.
+
+For a managed client, use `monarr -c /etc/monarr/monarr.toml qbit check-upgrade --instance primary --target-version 5.3.1 --tracker broadcasthe.net --tracker passthepopcorn.me`, substituting the actual tracker domains. Review the decision and preview `qbit upgrade` with the same arguments. The CLI requires `--apply` to install an upgrade. Back up the profile and database first. Keep the previous binary for rollback. After restarting, verify the version, build information, interface, anonymous mode and current seeds.
+
+## 5. Stop qBittorrent cleanly
+
+**Send a single shutdown signal and wait for exit.** A second `SIGTERM` or `SIGINT` during shutdown can interrupt tracker notices and database writes. Use the service manager to stop its own process. Do not also run `monarr qbit stop` on the same process.
+
+Allow time to pause the session, send stopped announces, finish storage moves, save resume data and close `torrents.db`. The outer service timeout must leave time beyond the client’s shutdown deadline.
 
 ### Recommended Timeout Matrix
 
@@ -183,56 +227,56 @@ On the first `SIGTERM`, `qbittorrent-nox` executes:
 | `1,000–5,000` torrents | `10` s | `120` s | `5m` (`300` s) | `300000` |
 | `> 5,000` torrents / HDD / heavy moves | `10` s | `300`–`1500` s | `30m` (`1800` s) | `1800000` |
 
-> **LSIO / hotio warning:** Images using `s6-overlay` default to a **3-second** kill grace time regardless of Docker's `stop_grace_period`. You **must** also set `S6_KILL_GRACETIME` in milliseconds (e.g. `300000` for 5 minutes, `1800000` for 30 minutes) if substituting LinuxServer or hotio images.
+For an image using `s6-overlay`, check its internal kill timeout as well as Docker’s grace period. An internal timeout shorter than Docker’s can terminate the client early. Set `S6_KILL_GRACETIME` in milliseconds when applicable.
 
 ---
 
-## 6. `torrents.db` (`DB_VERSION=10`) Backup & Offline `VACUUM`
+## 6. Back up resume data
 
-When `Session\ResumeDataStorageType=SQLite` is enabled, qBittorrent stores fastresume state in `<profile>/data/BT_backup/torrents.db` (or `<SpecialFolder::Data>/torrents.db`) with `meta.value = 10` (note: **not** `PRAGMA user_version`). qBittorrent sets `PRAGMA journal_mode = WAL` only during `createDB()` and does not run `auto_vacuum` or destructor checkpoints.
+When `Session\ResumeDataStorageType=SQLite`, [Monarr’s database checks](../crates/monarr-clients/src/qbit_db_guard.rs) locate `torrents.db` under the configured profile and check `meta.version` (10 for the pinned release). The profile must be visible to the process performing the backup. The default Compose mount for Monarr does not include the sidecar profile.
 
-- **Read-only live telemetry:** Open strictly with `SQLITE_OPEN_READONLY` (`file:torrents.db?mode=ro` — **never** `immutable=1` on a live database; `-shm` mmap access is required) plus `PRAGMA query_only=ON; PRAGMA busy_timeout=5000;`. Safe queries include `page_count`, `page_size`, `freelist_count`, `journal_mode`, `meta`, and `COUNT(*) FROM torrents`.
-- **Live hot backups (`0o600`):** **Never** plain-`cp` `torrents.db` while `qbittorrent-nox` is running. Use Monarr's backup action (`monarr qbit backup` or WebUI card), which performs SQLite **`VACUUM INTO`** (or Online Backup API) + `PRAGMA quick_check`.
-- **Secret hygiene (`0o600` mandatory):** `libtorrent_resume_data`, `metadata`, `ssl_private_key`, and SQLite **freelist pages** contain raw private-tracker **passkeys** and TLS private keys. All backups must be created with **`0o600`** permissions inside an unshared directory and never committed or logged.
-- **Offline `VACUUM` compaction:** Stop `qbittorrent-nox` cleanly (single `SIGTERM`, wait for exit), verify at least **`2×` DB size** in free disk space, run `PRAGMA wal_checkpoint(TRUNCATE); VACUUM;`, then start `qbittorrent-nox`.
+```sh
+sudo -u monarr monarr -c /etc/monarr/monarr.toml qbit status --instance primary
+sudo -u monarr monarr -c /etc/monarr/monarr.toml qbit backup --instance primary
+```
 
----
+- Review `db_health` and the reported backup location. The backup uses the SQLite backup API, compacts the copy and runs `quick_check`. A plain copy of a running database can miss recent writes.
+- Keep the copy in a private directory with file mode `0600`. Resume data, metadata, TLS key fields and unused pages can contain private information. Back up the profile configuration separately.
+- For read-only live inspection, use `mode=ro`, `PRAGMA query_only=ON` and a busy timeout. Avoid `immutable=1` for a live database. SQLite needs access to shared memory.
+- For offline compaction, stop qBittorrent cleanly and allow at least twice the database size in free space. Preview `qbit compact --instance primary` with the same configuration. Add `--apply` only after checking the path and backup. Restart and confirm the expected seeds return.
 
-## 7. Sub-100ms Completion Push (`monarr qbit-hook` HMAC Webhook)
+## 7. Notify Monarr when a download finishes
 
 In Mode A or a shared-binary sidecar setup, qBittorrent can trigger a delta sync as soon as a download finishes. The hook defaults to `http://127.0.0.1:8787`. Pass `--url` to select a different Monarr listener. Hooks, cache refreshes and periodic polls use the same completion transition. An accepted hook confirms receipt. Import success is recorded separately on the transfer binding.
 
 When automatic imports are enabled, Monarr also checks pending bindings against completed transfers on startup and every 30 seconds. It skips ambiguous hashes, retains failed imports for retry, and avoids re-importing successful files. Keep a transfer in its client until the library shows the imported file.
 
-1. Create a high-entropy random HMAC secret file readable **only** by the qBittorrent and Monarr user (`chmod 0600`):
-   ```bash
-   install -m 0600 /dev/null /var/lib/monarr/qbit/primary/qbit-hook.secret
-   openssl rand -hex 32 > /var/lib/monarr/qbit/primary/qbit-hook.secret
-   ```
-2. Configure `[clients.qbittorrent]` in `monarr.toml`:
-   ```toml
-   hook_enabled = true
-   hook_secret_path = "/var/lib/monarr/qbit/primary/qbit-hook.secret"
-   ```
-3. Configure `[AutoRun]` in `qBittorrent.conf` (auto-generated by Monarr in Mode A):
-   ```ini
-   [AutoRun]
-   enabled=true
-   program=/usr/local/bin/monarr qbit-hook --instance primary --event finished --id %K
-   ```
+Both processes must be able to read the same private secret. With the example systemd setup, use the `monarr` account. Reuse the generated hook secret if one already exists. Otherwise create a fresh file in a private directory. Keep existing files intact.
 
-**Security invariants:**
-- qBittorrent executes `program` via `QProcess::startDetached` (**no shell**); pass only fixed safe token `%K` (torrent ID/hash).
-- **NEVER pass the HMAC secret in CLI arguments (`argv`):** upstream `src/app/application.cpp:736` logs the expanded AutoRun command line! `monarr qbit-hook` always reads the secret from its `0o600` file.
-- Each request hits `POST /api/v1/qbit/instances/{id}/hook` with `X-Monarr-Timestamp` and `X-Monarr-Signature` computed as `HMAC-SHA256(secret, timestamp || "\n" || body)`, verified in constant time with a **`<= 30s` replay window**.
-- `autorun_*`, `*program*`, `*command*`, and `web_ui_api_key` are **hard-blocked** in `QBIT_SAFE_PREF_ALLOWLIST` so WebUI/API users can never reconfigure AutoRun remotely (preventing RCE escalation).
-- Native Lua `5.5.1` scripting plugins exist only on `v5.4` `master` and remain deferred until `v5.4.x` is released and whitelisted on BTN/PTP.
+```sh
+sudo -u monarr sh -c 'umask 077 && set -C && openssl rand -hex 32 > /var/lib/monarr/qbit/primary/qbit-hook.secret'
+```
 
----
+In Monarr’s existing `[clients.qbittorrent]` section, configure the path for that instance.
+
+```toml
+hook_enabled = true
+hook_secret_path = "/var/lib/monarr/qbit/primary/qbit-hook.secret"
+```
+
+Check `[AutoRun]` in the stopped client’s `qBittorrent.conf`. When using a non-default Monarr configuration path, specify it so the hook can resolve the same secret.
+
+```ini
+[AutoRun]
+enabled=true
+program=/usr/local/bin/monarr -c /etc/monarr/monarr.toml qbit-hook --instance primary --event finished --id %K
+```
+
+Pass only the torrent ID placeholder `%K`. qBittorrent can log the expanded command. Keep secrets and filenames out of arguments. The [hook](../crates/monarr-clients/src/qbit_hook.rs) reads a private `0600` file and signs the timestamp, newline and body using HMAC-SHA256. Monarr checks `X-Monarr-Timestamp` and `X-Monarr-Signature` on `POST /api/v1/qbit/instances/{id}/hook`. Keep clocks aligned within the 30-second replay window. Configure AutoRun locally. Monarr’s remote preferences editor blocks command, program, AutoRun and Web UI credential changes.
 
 ## 8. Optional External Adaptive Tuner
 
-Keep the official client in charge of peer connections, tracker identity, announces and accounting. MonarrBT is deprecated as a production engine. The optional Rust controller uses supported WebAPI telemetry and a small allowlist of reversible preferences. It leaves tracker announce concurrency alone. Use the version and build permitted by each tracker.
+Keep the official client in charge of peer connections, tracker identity, announces and accounting. [MonarrBT](../crates/monarr-bt) handles the separate Mycelium swarm. Enabling Mycelium cross-seeding leaves private tracker seeding with qBittorrent. The optional Rust controller uses supported WebAPI telemetry and a small allowlist of reversible preferences. It leaves tracker announce concurrency alone. Use the version and build permitted by each tracker.
 
 Set `tuner_enabled = true` for the selected client. Keep `tuner_dry_run = true` for recommendations. A dry-run proposal cannot write preferences, train the controller or authorize a rollback. A live trial requires explicit live configuration, a writable instance and fresh, unpaused telemetry. The controller can change only values actually observed within their supported range.
 
@@ -248,13 +292,8 @@ Review the current values. Use `rollback` to restore the original values when th
 
 ---
 
-## 9. GPLv3+ License Boundary
+## 9. Distribution and notices
 
-| Component | License | Distribution Path |
-|---|---|---|
-| **Monarr** (`ghcr.io/getmonarr/monarr`, `monarr` binary) | `MIT OR Apache-2.0` (`#![forbid(unsafe_code)]`) | Distributed by GetMonarr — contains **zero** qBittorrent / Qt / OpenSSL / GPL binaries. |
-| **qBittorrent `v5.3.1`** (`qbittorrent-nox`) | **Binary:** `GPL-3.0-or-later` with OpenSSL exception<br>**Source:** `GPL-2.0-or-later` with OpenSSL exception | Pulled directly by the operator from official upstream Docker Hub/GHCR (`Mode B`) or downloaded on-demand from `userdocs/qbittorrent-nox-static` (`Mode A`). |
+Monarr’s own code uses the MIT or Apache-2.0 license. The [standard container](../Dockerfile) can also include programs such as FFmpeg. qBittorrent runs as a separate process, either from an upstream image, a separately downloaded static binary or an existing installation.
 
-Running unmodified `qbittorrent-nox` out-of-process over the standard HTTP WebAPI v2 establishes a clean **GPL "mere aggregation"** boundary (separate address space and lifecycle, identical protocol to BYO remote clients). Because GetMonarr does **not** bundle or redistribute `qbittorrent-nox`, GetMonarr incurs **zero** GPLv3 §6(d) Corresponding Source hosting obligation.
-
-> If you build and redistribute a **custom combined image or tarball** containing `qbittorrent-nox`, GPLv3 §6 requires you to include `COPYING`/`COPYING.GPLv3` notices and convey Corresponding Source for qBittorrent `5.3.1`, Qt6, libtorrent, Boost, OpenSSL, zlib, and build scripts (e.g., mirroring `userdocs/qbt-workflow-files` and including `/sbom.txt`) for as long as you distribute the binary.
+See [third-party notices](../THIRD_PARTY_NOTICES.md#external-services) for component licenses and the [release manifest](../deploy/qbit-release-manifest.json) for artifact and source locations. If you redistribute a combined package, review the licenses, notices and corresponding source requirements for every included component.

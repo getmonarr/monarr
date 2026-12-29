@@ -1,7 +1,7 @@
 {
-  "name": "Monarr — Single-Binary Rust *arr & qBittorrent Control Plane",
+  "name": "Monarr — Self-hosted media automation",
   "short_name": "Monarr",
-  "description": "Single static Rust binary consolidating the *arr media stack, deep qBittorrent 4.x/5.x fleet integration, cross-seeding, HnR guardian, embedded Web UI, and MCP control plane.",
+  "description": "Browse your library, follow new releases and manage downloads and playback on your server.",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",

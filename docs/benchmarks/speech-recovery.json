@@ -1,0 +1,438 @@
+{
+  "scope": "Instrumented optimized workers, separate from the timed release app. Setup faults follow device upload. Second-window faults follow its encoder and start token. Window publication records an internal commit to the temporary SRT.",
+  "audio_sha256": "0621a646b0b84488faec45893293f1dd48d0dd7571474d0a007bc5932c760e65",
+  "models": {
+    "tiny-q4_0": {
+      "cases": {
+        "cpu-none": {
+          "exit_code": 0,
+          "events": [
+            "window",
+            "cpu_input",
+            "published",
+            "window",
+            "cpu_input",
+            "published",
+            "window",
+            "cpu_input",
+            "published"
+          ],
+          "srt_sha256": "6d9632b601c84da6e41b231bea108429c643da640a0e258d7a79b1a71ebc93c3"
+        },
+        "auto-second": {
+          "exit_code": 0,
+          "events": [
+            "gpu_ready",
+            "window",
+            "gpu_input",
+            "gpu_done",
+            "published",
+            "window",
+            "gpu_input",
+            "gpu_done",
+            "fault_second",
+            "cpu_input",
+            "published",
+            "window",
+            "cpu_input",
+            "published"
+          ],
+          "srt_sha256": "6d9632b601c84da6e41b231bea108429c643da640a0e258d7a79b1a71ebc93c3",
+          "byte_identical_to_cpu": true
+        }
+      },
+      "windows": 3,
+      "cues": 16,
+      "request_offsets": [
+        0,
+        363840,
+        841920
+      ],
+      "model_sha256": "b19643e85a695ac4bd0576d43ae26641ca6d2f9cf3768ae57f20cfb7ade6fe56",
+      "matrix_type": 2,
+      "bytes_per_block": 20
+    },
+    "tiny-q4_1": {
+      "cases": {
+        "cpu-none": {
+          "exit_code": 0,
+          "events": [
+            "window",
+            "cpu_input",
+            "published",
+            "window",
+            "cpu_input",
+            "published",
+            "window",
+            "cpu_input",
+            "published"
+          ],
+          "srt_sha256": "5d5ceb154d864dbb173d3a29de1066e519521e2ffc309c7499791e02a7d1c719"
+        },
+        "auto-second": {
+          "exit_code": 0,
+          "events": [
+            "gpu_ready",
+            "window",
+            "gpu_input",
+            "gpu_done",
+            "published",
+            "window",
+            "gpu_input",
+            "gpu_done",
+            "fault_second",
+            "cpu_input",
+            "published",
+            "window",
+            "cpu_input",
+            "published"
+          ],
+          "srt_sha256": "5d5ceb154d864dbb173d3a29de1066e519521e2ffc309c7499791e02a7d1c719",
+          "byte_identical_to_cpu": true
+        }
+      },
+      "windows": 3,
+      "cues": 14,
+      "request_offsets": [
+        0,
+        475200,
+        945600
+      ],
+      "model_sha256": "ab31c56174eb98332972ed402ff486dd3b8c30143fc28719356aa7ee7de14470",
+      "matrix_type": 3,
+      "bytes_per_block": 20
+    },
+    "tiny-q5_0": {
+      "cases": {
+        "cpu-none": {
+          "exit_code": 0,
+          "events": [
+            "window",
+            "cpu_input",
+            "published",
+            "window",
+            "cpu_input",
+            "published",
+            "window",
+            "cpu_input",
+            "published"
+          ],
+          "srt_sha256": "e664d3e5f32b7c1e2c6f8c31b140b8a03e5bbaa47c854f4c62e3fd18e546bc66"
+        },
+        "auto-second": {
+          "exit_code": 0,
+          "events": [
+            "gpu_ready",
+            "window",
+            "gpu_input",
+            "gpu_done",
+            "published",
+            "window",
+            "gpu_input",
+            "gpu_done",
+            "fault_second",
+            "cpu_input",
+            "published",
+            "window",
+            "cpu_input",
+            "published"
+          ],
+          "srt_sha256": "e664d3e5f32b7c1e2c6f8c31b140b8a03e5bbaa47c854f4c62e3fd18e546bc66",
+          "byte_identical_to_cpu": true
+        }
+      },
+      "windows": 3,
+      "cues": 13,
+      "request_offsets": [
+        0,
+        464000,
+        848000
+      ],
+      "model_sha256": "bf65504605bf1b8c7775b641aae82990010ea27d589e3b84ac82592cbdd38ed0",
+      "matrix_type": 6,
+      "bytes_per_block": 24
+    },
+    "tiny-q5_1": {
+      "cases": {
+        "cpu-none": {
+          "exit_code": 0,
+          "events": [
+            "window",
+            "cpu_input",
+            "published",
+            "window",
+            "cpu_input",
+            "published",
+            "window",
+            "cpu_input",
+            "published"
+          ],
+          "srt_sha256": "40e0ca95e7b184354818e18489f13c6fec6fcb22c3bcaf9f34f7509f1caaabec"
+        },
+        "auto-second": {
+          "exit_code": 0,
+          "events": [
+            "gpu_ready",
+            "window",
+            "gpu_input",
+            "gpu_done",
+            "published",
+            "window",
+            "gpu_input",
+            "gpu_done",
+            "fault_second",
+            "cpu_input",
+            "published",
+            "window",
+            "cpu_input",
+            "published"
+          ],
+          "srt_sha256": "40e0ca95e7b184354818e18489f13c6fec6fcb22c3bcaf9f34f7509f1caaabec",
+          "byte_identical_to_cpu": true
+        }
+      },
+      "windows": 3,
+      "cues": 11,
+      "request_offsets": [
+        0,
+        464000,
+        942400
+      ],
+      "model_sha256": "798b1aa609b93763b7bcffec46b1ecad4fb87a0bcc2a4f0934554476b9207d9e",
+      "matrix_type": 7,
+      "bytes_per_block": 24
+    },
+    "tiny-q8_0": {
+      "cases": {
+        "cpu-none": {
+          "exit_code": 0,
+          "events": [
+            "window",
+            "cpu_input",
+            "published",
+            "window",
+            "cpu_input",
+            "published",
+            "window",
+            "cpu_input",
+            "published"
+          ],
+          "srt_sha256": "5eb439fb6420e9ba225191568ed9d38df66ceaa55acf120da224b237276cfd75"
+        },
+        "auto-second": {
+          "exit_code": 0,
+          "events": [
+            "gpu_ready",
+            "window",
+            "gpu_input",
+            "gpu_done",
+            "published",
+            "window",
+            "gpu_input",
+            "gpu_done",
+            "fault_second",
+            "cpu_input",
+            "published",
+            "window",
+            "cpu_input",
+            "published"
+          ],
+          "srt_sha256": "5eb439fb6420e9ba225191568ed9d38df66ceaa55acf120da224b237276cfd75",
+          "byte_identical_to_cpu": true
+        }
+      },
+      "windows": 3,
+      "cues": 12,
+      "request_offsets": [
+        0,
+        464000,
+        856000
+      ],
+      "model_sha256": "c2085835d3f50733e2ff6e4b41ae8a2b8d8110461e18821b09a15c40c42d1cca",
+      "matrix_type": 8,
+      "bytes_per_block": 36
+    },
+    "base": {
+      "cases": {
+        "cpu-none": {
+          "exit_code": 0,
+          "events": [
+            "window",
+            "cpu_input",
+            "published",
+            "window",
+            "cpu_input",
+            "published",
+            "window",
+            "cpu_input",
+            "published"
+          ],
+          "srt_sha256": "08ac58440e505e43c69c410afd0316953f49b1662d8d92bdabf3f5bb5d8fd743"
+        },
+        "auto-second": {
+          "exit_code": 0,
+          "events": [
+            "gpu_ready",
+            "window",
+            "gpu_input",
+            "gpu_done",
+            "published",
+            "window",
+            "gpu_input",
+            "gpu_done",
+            "fault_second",
+            "cpu_input",
+            "published",
+            "window",
+            "cpu_input",
+            "published"
+          ],
+          "srt_sha256": "08ac58440e505e43c69c410afd0316953f49b1662d8d92bdabf3f5bb5d8fd743",
+          "byte_identical_to_cpu": true
+        },
+        "auto-setup": {
+          "exit_code": 0,
+          "events": [
+            "gpu_ready",
+            "fault_setup",
+            "window",
+            "cpu_input",
+            "published",
+            "window",
+            "cpu_input",
+            "published",
+            "window",
+            "cpu_input",
+            "published"
+          ],
+          "srt_sha256": "08ac58440e505e43c69c410afd0316953f49b1662d8d92bdabf3f5bb5d8fd743",
+          "byte_identical_to_cpu": true
+        },
+        "metal-setup": {
+          "exit_code": 1,
+          "events": [
+            "gpu_ready",
+            "fault_setup"
+          ],
+          "srt_sha256": null
+        },
+        "metal-second": {
+          "exit_code": 1,
+          "events": [
+            "gpu_ready",
+            "window",
+            "gpu_input",
+            "gpu_done",
+            "published",
+            "window",
+            "gpu_input",
+            "gpu_done",
+            "fault_second"
+          ],
+          "srt_sha256": "2a0e5db0984cf994934fbbc914398668c60409539254f2117a1b9835a9571886"
+        }
+      },
+      "windows": 3,
+      "cues": 14,
+      "request_offsets": [
+        0,
+        474880,
+        951040
+      ],
+      "model_sha256": "60ed5bc3dd14eea856493d334349b405782ddcaf0028d4b5df4088345fba2efe",
+      "matrix_type": 1,
+      "bytes_per_block": 64
+    },
+    "base-q5_1": {
+      "cases": {
+        "cpu-none": {
+          "exit_code": 0,
+          "events": [
+            "window",
+            "cpu_input",
+            "published",
+            "window",
+            "cpu_input",
+            "published",
+            "window",
+            "cpu_input",
+            "published"
+          ],
+          "srt_sha256": "a5aff9ed3d5084af510f0dd4853e5c2900f4bfc35b863bfbc6e276639ca94724"
+        },
+        "auto-second": {
+          "exit_code": 0,
+          "events": [
+            "gpu_ready",
+            "window",
+            "gpu_input",
+            "gpu_done",
+            "published",
+            "window",
+            "gpu_input",
+            "gpu_done",
+            "fault_second",
+            "cpu_input",
+            "published",
+            "window",
+            "cpu_input",
+            "published"
+          ],
+          "srt_sha256": "a5aff9ed3d5084af510f0dd4853e5c2900f4bfc35b863bfbc6e276639ca94724",
+          "byte_identical_to_cpu": true
+        },
+        "auto-setup": {
+          "exit_code": 0,
+          "events": [
+            "gpu_ready",
+            "fault_setup",
+            "window",
+            "cpu_input",
+            "published",
+            "window",
+            "cpu_input",
+            "published",
+            "window",
+            "cpu_input",
+            "published"
+          ],
+          "srt_sha256": "a5aff9ed3d5084af510f0dd4853e5c2900f4bfc35b863bfbc6e276639ca94724",
+          "byte_identical_to_cpu": true
+        },
+        "metal-setup": {
+          "exit_code": 1,
+          "events": [
+            "gpu_ready",
+            "fault_setup"
+          ],
+          "srt_sha256": null
+        },
+        "metal-second": {
+          "exit_code": 1,
+          "events": [
+            "gpu_ready",
+            "window",
+            "gpu_input",
+            "gpu_done",
+            "published",
+            "window",
+            "gpu_input",
+            "gpu_done",
+            "fault_second"
+          ],
+          "srt_sha256": "40f2fdd8bae19cec3620244594c4f4ca6ecac6b05a75e39e961838c938b7f990"
+        }
+      },
+      "windows": 3,
+      "cues": 13,
+      "request_offsets": [
+        0,
+        475520,
+        874880
+      ],
+      "model_sha256": "422f1ae452ade6f30a004d7e5c6a43195e4433bc370bf23fac9cc591f01a8898",
+      "matrix_type": 7,
+      "bytes_per_block": 24
+    }
+  }
+}

@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="340" viewBox="0 0 920 340" role="img" aria-labelledby="title description">
+  <title id="title">Two hard links share one file</title>
+  <desc id="description">Before cleanup, a download path and a library path point to the same 8 GiB file. Removing the library link leaves the download link and the 8 GiB file intact.</desc>
+  <rect width="920" height="340" rx="18" fill="#081727"/>
+  <path d="M460 32V308" stroke="#30455b"/>
+  <g font-family="Arial, Helvetica, sans-serif" text-anchor="middle" fill="#f3f8ff">
+    <g font-weight="bold" font-size="24">
+      <text x="230" y="52">Two hard links</text>
+      <text x="690" y="52">Library link removed</text>
+    </g>
+    <g fill="#102b43" stroke="#407097" stroke-width="1.5">
+      <rect x="34" y="84" width="180" height="56" rx="10"/>
+      <rect x="246" y="84" width="180" height="56" rx="10"/>
+      <rect x="494" y="84" width="180" height="56" rx="10"/>
+      <rect x="706" y="84" width="180" height="56" rx="10" stroke-dasharray="6 6" fill="none"/>
+    </g>
+    <g font-size="20" fill="#d9e8f7">
+      <text x="124" y="119">Download path</text>
+      <text x="336" y="119">Library path</text>
+      <text x="584" y="119">Download path</text>
+      <text x="796" y="119" fill="#a2b5ca">Removed</text>
+    </g>
+    <g fill="none" stroke="#65d6f7" stroke-width="3">
+      <path d="M124 140v18q0 12 12 12h188q12 0 12-12v-18M230 170v31"/>
+      <path d="M584 140v18q0 12 12 12h82q12 0 12 12v19"/>
+    </g>
+    <g fill="#0b394a" stroke="#65d6f7" stroke-width="1.5">
+      <rect x="84" y="201" width="292" height="57" rx="10"/>
+      <rect x="544" y="201" width="292" height="57" rx="10"/>
+    </g>
+    <g font-size="22" font-weight="bold">
+      <text x="230" y="237">8 GiB on disk</text>
+      <text x="690" y="237">8 GiB on disk</text>
+    </g>
+    <g font-size="19" fill="#b9cde0">
+      <text x="230" y="301">One file, two names</text>
+      <text x="690" y="301">Space reclaimed · 0 GiB</text>
+    </g>
+  </g>
+</svg>

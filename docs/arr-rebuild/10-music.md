@@ -1,6 +1,10 @@
 # Phase 10 · Acquire and maintain a music library
 
-[Program](README.md) · Depends on [P08](08-requests-and-compatibility.md) and [P09](09-post-processing.md) · Music domain and metadata maintainers
+[Phase index](README.md#delivery-sequence) · [Remaining work](#remaining-work) · [Recorded checks](#recorded-checks) · [December evidence](evidence/p10-candidate-2026-12-13.md)
+
+**After an album upgrade, does the library still contain every required track on every disc of the selected release?**
+
+Depends on [P08](08-requests-and-compatibility.md) and [P09](09-post-processing.md) · Music domain and metadata maintainers
 
 A complete album means every required track of a chosen release is present. A release group can describe editions with different tracks. Artist names, folder names and audio file counts alone cannot resolve those differences.
 
@@ -10,7 +14,7 @@ A complete album means every required track of a chosen release is present. A re
 
 One recording can satisfy distinct track positions. Merging them can hide a missing disc or overwrite a collected edition. Start after shared publication, P08 request decisions and P09 processing are qualified for the selected path. Keep new catalog writers in preview while rehearsing recovery.
 
-**Next check.** Use one multi-disc album to prove a complete monitored lifecycle, including the client readback and an interrupted upgrade. [All phases](README.md#delivery-sequence)
+**Next check.** Use one multi-disc album to prove a complete monitored lifecycle, including the client readback and an interrupted upgrade.
 
 ## Remaining work
 

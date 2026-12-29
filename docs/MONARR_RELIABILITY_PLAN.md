@@ -1,10 +1,18 @@
 # Monarr reliability and usability review
 
-This review covers the combined tree after local merge `dbc4939` of `0c9114b` and `b968556`, including the follow-up fixes described below. [Read the plain English version](MONARR_IN_PLAIN_ENGLISH.md). Production Swarm remains on hold.
+[Documentation](README.md) · [Plain English guide](MONARR_IN_PLAIN_ENGLISH.md) · [Verification record](#verification-record) · [Release and rollout](#release-and-rollout)
+
+**Production rollout remains on hold.** Keep Swarm disabled in production. This review covers local merge `dbc4939` of `0c9114b` and `b968556`, plus follow-up changes.
+
+| Symptom | Where to start |
+| --- | --- |
+| A removal stopped partway through | [Check which copy survived](DUPLICATE_REVIEW.md#if-cleanup-was-interrupted) before another deletion. |
+| A finished download never appeared | [Follow one episode](#follow-one-episode) from the client to the catalog and [recover the download](#recovering-an-on-demand-download). |
+| An upgrade is waiting for work to finish | [Stop safely](#stopping-before-an-upgrade), then check the [release pair](../scripts/release/README.md#choose-the-release-pair). |
 
 **First priority** is knowing what actually happened to a file. Interrupted cleanup now blocks another deletion of the affected pair until the outcome is known. A stale report about disk space is inconvenient. A confident but wrong answer about which copy survived can prompt another irreversible action.
 
-**How to read the evidence.** The changes below are committed to local main. Open findings describe possible outcomes traced through source, unless a specific check is named. They are not reports of production incidents. Timing and usability targets below are proposed acceptance criteria. There has been no production traffic study or user study.
+**How to read the evidence.** The results below apply to the local builds described in each check. Open findings describe possible outcomes traced through source, unless a specific check is named. They are not reports of production incidents. Timing and usability targets below are proposed acceptance criteria. There has been no production traffic study or user study.
 
 ## Follow one episode
 

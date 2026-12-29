@@ -1,71 +1,94 @@
-# Monarr `*arr` Ecosystem Integration Architecture
+# How Monarr connects the media library
 
-The [roadmap](ROADMAP.md#one-backend-and-one-release-decision) defines ownership. The [phase index](arr-rebuild/README.md#delivery-sequence) separates demonstrated behavior from open work. The six groups below describe the intended architecture. A component name identifies its role and grants no permission to retire an upstream service.
+[Documentation](README.md) · [Runtime requirements](RUST_CONSOLIDATION.md#software-needed-by-feature) · [Service plans](arr-rebuild/README.md) · [Release criteria](ROADMAP.md#one-backend-and-one-release-decision)
 
-**13 December 2026.** The [domain registry](../crates/monarr-arr/src/domains/mod.rs) and [runtime bootstrap](../bin/monarr/src/runtime/bootstrap.rs) include paths for music, books and illustrated works as well as TV, films and feeds. Feature selection, active modules, accepted acquisition and verified publication are separate decisions. Reuse the existing registration and [shared contracts](arr-rebuild/README.md#backend-rules). See the [current audit](arr-rebuild/evidence/status-2026-12-13.md) for unproven paths.
+A TV request can reach three different milestones. The downloader finishes the transfer. The importer verifies and registers the episode. The viewer opens the right edition. Each milestone has its own owner and can fail independently. This distinction explains why a completed download can still appear under **Wanted**.
 
-## 1. First-Principles Decomposition: 6 Archetypes, 26 Runtime Modules (`ModuleId`)
+The Rust daemon shares a control plane, a catalog in SQLite and an event bus. UI actions, CLI commands, HTTP clients, MCP tools and scheduled jobs use the same underlying services. A download client still owns its network session. Enabling a compatibility route lets another application talk to Monarr using a familiar protocol.
 
-Monarr uses a shared Rust backend, one SQLite database in WAL mode and an event bus. Domain-specific rules live behind Rust traits and Cargo features (`crates/monarr-arr/src/lib.rs`). Durable ownership and file receipts determine which operations may proceed after a restart.
+## Follow a request through a restart
 
-| Archetype | Shared Foundation | Modules (`ModuleId`) & Upstream Equivalents | Dissimilar Domain Axes |
-|---|---|---|---|
-| **A. Catalog Acquisition** | `CatalogItem` + `ExternalIdRef` + `CatalogNode` + `SearchQuery` + `QualityProfile` + `TransferBinding` + Atomic Hardlink Import | **Qualified:** `media-tv` (**Sonarr**), `media-movies` (**Radarr**)<br>**Non-qualified / Preview:** `media-feeds` (**Pinchflat** / Podgrab, `preview_timers`), `media-music` (**Lidarr**, `shadow_preview`), `media-books` (**Chaptarr** / retired Readarr, `preview_only`), `media-illustrated` (**Kapowarr** / Mylar3 / Kaizoku / Suwayomi, `preview_only`) | Hierarchy depth (`Series->Season->Episode`, `Album->Disc->Track`, `Work->Chapter`, `Volume->Issue`), release availability gates, edition/format scoring, TPB coverage dedup, non-tracker RSS/Atom feed ingestion |
-| **B. Discovery & Signal** | `IndexerClient` + `TokenBucket` + `CircuitBreaker` + `PersistentHourlyQuotaBudget` (`monarr-db`) + `grab_history` + `EventBus` | `indexers` (**Prowlarr**), `racer` (**autobrr**), `horizon` (**Horizon**, backlog/hunt) | Priority lanes (`Interactive` > `RacerAnnounce` > `RssSync` > `BacklogHunt` with `interactive_reserve`), sub-second IRC announce matching, per-item hunt cooldowns |
-| **C. Transport & Seed Lifecycle** | `TransferBackend` + `QbitSyncStore` (`sync/maindata`) + `TransferBinding` + `inode_index` `(dev, ino, nlink)` | `bt-external` (deep **qBittorrent 4.x/5.x** fleet engine + **Transmission**), `usenet` (**experimental** `monarr-usenet` NNTP/yEnc, `modules.usenet = false` default; optional PAR2 repair and extraction, SABnzbd and NZBGet queues), `crossseed` (**cross-seed**, depends on `bt-external`), `guardian` (**qbit_manage / Cleanuperr**, depends on `bt-external`) *(plus `maker` / `reader-check` Cargo helpers)* | Incremental `rid` delta sync, 4.x/5.x capability negotiation, VPN kill-switch monitoring, canonical `RemotePathMapping`, strict-whitelist client verification (`monarr-core::policy`), BEP-3/BEP-52 piece cross-seeding, HnR/ratio/bonus pruning |
-| **D. Post-Import Ops** | `MediaFile` + `postprocess_jobs` + `SafetyVerdict` (`nlink` & HnR lock) | `media-subtitles` (**Bazarr**), `transcode` (**Tdarr / Unmanic / FileFlows**), `integrity` (**Checkrr**), `collections` (**Kometa / PMM**, workflow dep: `plex`) | Sidecar subtitle language detection, **copy-on-write transcode on `nlink > 1` or HnR lock**, container magic-byte integrity verification, declarative smart collections |
-| **E. Policy & Scoring-as-Code** | `monarr-scoring::QualityProfile` + `policy_bundles` + `kv_settings` | `policy-sync` (**Recyclarr / Profilarr / Configarr**) | Versioned TRaSH-Guides & Dictionarry custom-format bundles, dry-run drift diffing, live SQLite profile activation |
-| **F. Requests, Retention & Ops** | `media_requests` + `watch_events` + `SafetyVerdict` + `EventBus` + `ControlPlane` | `requests` (**Seerr / Overseerr / Jellyseerr**, workflow dep: `media-tv`/`media-movies`), `retention` (**Maintainerr / Janitorr**, `guarded_preview`), `notifications` (**Notifiarr**), `live-tv` (**Dispatcharr / Tunarr**), `mediaserver`, `plex`, `web` (daemon shutdown required to stop), `mcp` | Per-user weekly quotas & auto-fulfill on `FileImported`, **fail-closed HnR/hardlink retention guard**, deduplicated alerts, M3U/XMLTV EPG, HTTP UI/REST & MCP |
+This example follows an approved request for two episodes in one torrent. The recording of intent lets Monarr check what happened if the reply goes missing.
 
-### Runtime Capability Truth, Dependencies & Lifecycle Boundaries
+```mermaid
+sequenceDiagram
+    participant R as Requests
+    participant M as Media service
+    participant D as SQLite
+    participant T as Torrent client
+    R->>M: Request episodes 1 and 2
+    M->>D: Save targets and transfer attempt
+    M->>T: Submit selected release
+    Note over M,T: The reply is lost
+    M->>T: Reconcile the original attempt
+    T-->>M: Matching transfer and selected files
+    M->>D: Record verified episode 1
+    Note over M,D: Episode 2 destination is unavailable
+    M->>D: Read pending work after restart
+    M->>D: Register episode 2 after verification
+    R->>D: Check coverage for both targets
+```
 
-1. **Five Distinct Runtime Flags (`ModuleId` + `/api/v1/modules` + `/api/v1/ecosystem`):**
-   - `compiled`: Cargo feature compiled into the running binary (`media-library` compiles shared catalog types cleanly without enabling `bt-external` or `indexers`).
-   - `enabled`: Runtime toggle in `ModuleRegistry` (`monarr.toml` `[modules]` / UI / REST / MCP).
-   - `healthy`: `compiled && enabled && state == Running` (live subsystem operational health).
-   - `operationally_qualified` + `qualification_status`: Whether automated mutating workflows are qualified (`qualified`) versus gated (`experimental`: `usenet`; `shadow_preview`: `media-music`; `preview_only`: `media-books`, `media-illustrated`; `guarded_preview`: `retention`; `preview_timers`: `media-feeds`).
-   - `restart_required`: Config or binding changes that cannot hot-swap cleanly and need a daemon restart.
-2. **Cross-Module Dependency Enforcement:**
-   - Required module dependencies (`crossseed -> bt-external`, `guardian -> bt-external`) and workflow-scoped dependencies (`media-tv`/`media-movies` `release_search -> indexers` and `transfer_dispatch -> bt-external`, `racer -> bt-external`, `horizon -> indexers`, `requests -> media-tv/media-movies`, `collections -> plex`) are derived from `ArrRegistry`.
-   - Disabling `bt-external` fails closed on pending transfer dispatch (`ModuleDisabled(BtExternal)`) while preserving catalog items and durable attempt ownership and keeping unrelated modules healthy. Unavailable module/dependency controls are disabled consistently in REST, UI, and MCP (`tools/list` filtering + `tools/call` `MODULE_DISABLED` / `MODULE_NOT_COMPILED` gate).
-3. **Toggle, Patch, Restart & Rollback Rules:**
-   - `web` refuses runtime disable (`stop_requires_daemon_shutdown: true`; stop the daemon or set `[modules] web = false` before boot).
-   - Changing static HTTP listener/UI routes (`web.bind`, `web.tls`, `web.enable_ui`), static MCP route/credentials/assistant backend (`mcp.http_path`, `mcp.auth_token`, `web.assistant_backend`), or weakening MCP security flags sets `restart_required` cleanly.
-   - Invalid mixed config patches or validation failures roll back cleanly without corrupting live module state.
+1. **Decide what to acquire.** The [domain](../crates/monarr-arr/src/domains/mod.rs) resolves the series and episodes. The [indexer hub](../crates/monarr-indexers/src/lib.rs) distinguishes interactive searches, announcements, RSS and backlog work. A short-term token bucket and persistent hourly limits protect provider capacity. Backlog searches yield when they reach the interactive reserve. [Scoring](../crates/monarr-scoring/src/lib.rs) compares eligible releases against the quality profile.
+2. **Identify the owner.** The [media service](../crates/monarr-media/src/lib.rs) records a [durable attempt](../crates/monarr-db/src/torrent_attempts.rs) for an instance, hash and generation. The same hash on another client can refer to a different selection of files. An uncertain submission needs a read from the original client before retry.
+3. **Publish verified files.** Completion events and the [recovery sweep](../crates/monarr-media/src/recovery.rs) reach the importer. A [claim](arr-rebuild/02-durable-jobs.md) protects the binding while the importer works. If the second destination is unavailable, the first episode keeps its mapping. After the destination is repaired, recovery can complete the missing work.
+4. **Check the user's outcome.** [Coverage](../crates/monarr-db/src/catalog_coverage.rs) links the requested targets to active files. Test each episode through the viewer's account. Preserve seeding obligations even after playback succeeds. See the [first library test](ROADMAP.md#first-library-acceptance) for the failure cases.
 
-## 2. Shared Data Engineering Graph (`0002_arr_ecosystem.sql`)
+## Which module owns the work?
 
-All modules read and write one SQLite WAL database (`monarr-db`):
+The [module registry](../crates/monarr-core/src/types.rs) defines 27 IDs across six groups. The table uses API identifiers. The [Cargo feature list](../bin/monarr/Cargo.toml) and [configuration keys](../monarr.example.toml) use different spellings in places. For example, the API reports `cross-seed` and `media-server`, while Cargo uses `crossseed` and `mediaserver`.
 
-- `catalog_items` ← `external_ids` (`imdb`, `tmdb`, `tvdb`, `tvmaze`, `anilist`, `mal`, `anidb`, `musicbrainz_*`, `isbn13`, `asin`, `comicvine`, `mangadex`, `stashdb`, `tpdb`, `youtube_channel`, `rss_feed`) — several domains share these identifiers before their runtime workers are available.
-- `catalog_items` ← `catalog_nodes` (`season`, `episode`, `special`, `edition`, `album`, `track`, `work`, `chapter`, `issue`, `scene`, `feed_entry`)
-- `catalog_items` ← `transfer_bindings` (`info_hash`, `indexer_id`, `release_title`, `grab_score`, `state`, `hnr_protected`, `blocklisted`, `blocklist_reason`)
-- `grab_history` & `indexer_capabilities` (shared feedback loop between Prowlarr, Sonarr/Radarr, backlog hunting, and Cleanuperr/Guardian)
-- `postprocess_jobs`, `media_requests`, `retention_rules` / `retention_queue`, `policy_bundles`, `watch_events`, `notification_channels`
+| Responsibility | Module IDs | Decision |
+| --- | --- | --- |
+| Catalog and acquisition | `media-tv`, `media-movies`, `media-feeds`, `media-music`, `media-books`, `media-illustrated` | Which episode, edition, track, issue or feed entry is wanted? |
+| Discovery | `indexers`, `racer`, `horizon` | Which provider can answer, and when can it be queried? |
+| Transfers and seeding | `bt-external`, `usenet`, `cross-seed`, `guardian`, `swarm` | Who owns the transfer, and which files must remain available? |
+| Processing | `media-subtitles`, `transcode`, `integrity`, `collections` | What can be generated or verified while preserving the original? |
+| Policy | `policy-sync` | Which version of a quality profile or scoring rule applies? |
+| Requests, playback and operations | `requests`, `retention`, `notifications`, `live-tv`, `media-server`, `plex`, `web`, `mcp` | Who can request, view or change an item, and how is the outcome reported? |
 
-## 3. Deep In-Process Integration Mechanics
+For comparisons with Sonarr, Radarr, Prowlarr and other services, see the [application map](arr-rebuild/README.md#coverage-map). An alias in a route or module name describes the interface. Check [recorded workflows](arr-rebuild/README.md#delivery-sequence) before assuming a client can switch.
 
-### Deep BitTorrent ↔ `*arr` Coupling
-1. **Acquisition.** [Media selection](../crates/monarr-media/src/lib.rs#L1501) passes the candidate to the selected client. A [durable attempt](../crates/monarr-db/src/torrent_attempts.rs) distinguishes the instance, hash and generation. Reconcile a lost reply before resubmitting.
-2. **Publication.** Completion events and the [recovery sweep](../crates/monarr-media/src/recovery.rs) converge on the importer. The [claim checks](arr-rebuild/02-durable-jobs.md#execution-sequence) protect the binding during publication. Requests and playback use verified file coverage. Seeding and delivery receipts remain separate.
-3. **Blocklisting.** [MediaManager::blocklist_transfer](../crates/monarr-media/src/lib.rs#L1627) serializes the decision with publication and records the affected transfer and history. [Replacement limits](arr-rebuild/evidence/delivery-2026-12-12.md#tv-and-movie-refresh-upgrades-and-retry-limits) were checked separately. A full corruption-to-replacement trial remains open.
+### Read the runtime state
 
-### Deep Prowlarr ↔ `*arr` Coupling
-- **Priority Quota Lanes (`IndexerHub::search_with_intent`)**: Every indexer enforces both a short-term `TokenBucket` and a SQLite-backed 1-hour sliding `PersistentHourlyQuotaBudget` (defaulting BTN to 150 req/hr shared across Hub, Racer, Horizon, CrossSeed, and Guardian). `IndexerSearchIntent::BacklogHunt` yields automatically when remaining hourly quota reaches `interactive_reserve`, guaranteeing background hunting never starves interactive or RSS searches.
+Inspect the authenticated `GET /api/v1/modules` and `GET /api/v1/ecosystem` responses. The [registry](../crates/monarr-arr/src/lib.rs) answers several independent questions.
 
-### External Client & Usenet Status
-- **External BitTorrent Clients (`monarr-clients`)**: Supports **qBittorrent** and **Transmission** only (strict-whitelist additions fail closed on unreachable/unverified client versions).
-- **Usenet** remains experimental and disabled by default. Native NNTP/yEnc supports [optional article pacing](arr-rebuild/evidence/native-scheduling.md#scheduling-and-capacity) and isolated PAR2 repair and extraction. External SABnzbd and NZBGet clients own their processing. [Native, outbound, inbound and peer checks](USENET_AND_RUNTIME_PLAN.md#implementation-and-validation) have separate results.
+| Question | Fields to inspect |
+| --- | --- |
+| Does this build include the module? | `compiled` comes from the build. A setting cannot add a missing feature. |
+| Did the module start? | Check `enabled`, `state` and `last_error`. A healthy module is compiled, enabled and running. |
+| Is the dependency available? | Check `blocked_dependencies` and `workflow_dependencies`. Cross-Seed and Guardian require the external torrent module. Search requires Indexers. A catalog can stay available while search is offline. |
+| How far does automation go? | Read `operationally_qualified`, `qualification_status` and `qualification_note`. The service still checks the caller's permissions and the current state of each target. |
+| Can this change take effect now? | Check `runtime_toggleable`, `restart_required` and `restart_triggers`. Changing the web listener, Swarm switch, static MCP credentials or MCP HTTP path requires a restart. |
 
-## 4. Dissimilar Domain Trait Contracts (`crates/monarr-core/src/traits.rs`)
+**Preview limits.** The registry labels music `shadow_preview`, books, illustrated works and Swarm `preview_only`, and Usenet `experimental`. Feed imports can run while scheduled pruning stays in preview. Retention allows guarded staging and keeps permanent purge disabled. Check the [reliability review](MONARR_RELIABILITY_PLAN.md#release-and-rollout) before evaluating a release.
 
-- `ArrCatalogDomain`: `build_search_queries`, `evaluate_candidate`, `plan_import_path`, `release_gate`, `should_upgrade`.
-- `PostImportProcessor`: `check_inode_safety(&SafetyVerdict)` + `plan_action`.
-- `PolicySyncProvider`: `diff_bundle(&PolicyBundleSpec)`.
-- `LifecycleCoordinator`: `evaluate_dry_run()`.
+### Choose the transfer owner
 
-## 5. Multi-Domain Engineering Standards
+- [qBittorrent](QBITTORRENT_INTEGRATION.md) owns its private tracker sessions and accounting. [Transmission](TRANSMISSION_INTEGRATION.md) has separate RPC sessions and explicit routes. Check remote path mappings from the Monarr host before relying on a client's completion report.
+- [Native Usenet](USENET_AND_RUNTIME_PLAN.md#configure-a-route) uses NNTP providers directly. SABnzbd and NZBGet compatibility endpoints accept incoming requests when configured. Enabled outgoing queues for those applications are rejected.
+- [Mycelium](design/monarr-swarm-master-plan.md) uses embedded MonarrBT for its own private transfers. Keep `swarm = false` under `[modules]` in production. Sharing requires a separate policy.
 
-- **Rust Engineering**: `#![forbid(unsafe_code)]`, zero circular crate dependencies ([monarr-arr](../crates/monarr-arr/Cargo.toml) uses `monarr-core`, `monarr-db`, `monarr-kernel`, `monarr-scoring`, `monarr-storage` and optional `monarr-probe`), independent compile-time Cargo features and runtime hot-toggling.
-- **Storage and recovery.** Check file identity, links, active readers, seed obligations and writer authority before a destructive action. [Batch removal defaults to preview](arr-rebuild/evidence/delivery-2026-12-12.md#library-safety-and-publication). Direct unlink lacks a reversible batch receipt. [Feed timers](arr-rebuild/14-feeds.md#execution-sequence) remain in preview. A verified local hold cannot establish safe cleanup on every mount.
-- **Human Factors & UI/UX**: Zero-Node.js pure Rust/WASM frontend (`crates/monarr-ui`, Leptos CSR, `<=1 MiB` gzipped bundle) embedded by `monarr-web` under strict CSP (`'wasm-unsafe-eval'`, no inline scripts/HTML), 7-landmark IA + `⌘K` palette, and a single-pane **Unified Provenance Inspector** joining Catalog, External IDs, Nodes, `transfers[].binding`, `live_transfer`, `files[].safety`, and `overall_safety` (treating unavailable/stale/ambiguous evidence fail-closed as `Unknown`, disabling unsafe UI controls while keeping server checks and `review_digest` confirmation authoritative).
+## Where the state lives
+
+The [database actor](../crates/monarr-db/src/actor.rs) manages the main SQLite database in WAL mode. The [initial ecosystem schema](../crates/monarr-db/migrations/0002_arr_ecosystem.sql) and [later migrations](../crates/monarr-db/migrations) describe how these records fit together.
+
+| Records | What to reconcile after a failure |
+| --- | --- |
+| `catalog_items`, `external_ids`, `catalog_nodes` | Match the provider identity and the requested child, such as a season, track or edition. |
+| `transfer_bindings`, `grab_history`, `indexer_capabilities` | Reconcile the original route, recorded release, blocklist decision and client state. `MediaManager::blocklist_transfer` coordinates with publication. |
+| `postprocess_jobs`, `media_requests`, `watch_events` | Distinguish unfinished processing from missing coverage, request fulfillment and playback progress. |
+| `policy_bundles`, `retention_rules`, `retention_queue`, `notification_channels` | Verify the active policy and outstanding effects before replaying an action. |
+
+A filename alone cannot establish ownership. Inspect file identity, hardlinks, active readers, seed obligations and the replacement's coverage before cleanup. [Duplicate review](DUPLICATE_REVIEW.md) explains how to investigate an interrupted removal.
+
+## Extend an existing domain
+
+Use the [shared traits](../crates/monarr-core/src/traits.rs) and register the implementation in [runtime bootstrap](../bin/monarr/src/runtime/bootstrap.rs). Keep policy in the domain and protocol translation at the interface.
+
+- `ArrCatalogDomain` builds queries, evaluates candidates, plans import paths and decides when to release or upgrade.
+- `PostImportProcessor` checks a `SafetyVerdict` before planning an action. Preserve linked and protected originals when producing a new file.
+- `PolicySyncProvider::diff_bundle` previews a policy change. `LifecycleCoordinator::evaluate_dry_run` previews lifecycle work.
+- The [Leptos UI](../crates/monarr-ui) is embedded by [monarr-web](../crates/monarr-web). Keep optional work lazy, preserve the startup bundle budget and enforce permissions in the service even when the UI disables an action.
+
+Use the [contributor checks](../CONTRIBUTING.md) and [service acceptance rules](arr-rebuild/README.md#backend-rules) to test a change through its caller, including interruption and recovery.

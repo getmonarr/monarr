@@ -1,8 +1,14 @@
 # Phase 15 · Serve libraries and run live channels
 
-[Program](README.md) · Depends on [P07](07-tv-and-movies.md) and [P09](09-post-processing.md) · Media server, Plex, Live TV and player maintainers
+[Phase index](README.md#delivery-sequence) · [Remaining work](#remaining-work) · [Recorded checks](#recorded-checks) · [December evidence](evidence/p15-candidate-2026-12-13.md)
 
-**Invariant.** A viewer may play only an authorized edition or channel. Every byte, subtitle, seek, progress update and recording belongs to a known session or job. Library availability, remote visibility and current playability are separate observations.
+**Can one viewer stop playback without interrupting another viewer or a scheduled recording?**
+
+Depends on [P07](07-tv-and-movies.md) and [P09](09-post-processing.md) · Media server, Plex, Live TV and player maintainers
+
+A viewer may play only an authorized edition or channel. Every byte, subtitle, seek, progress update and recording belongs to a known session or job. Library availability, remote visibility and current playability are separate observations.
+
+[Native library playback](../NATIVE_PLAYBACK.md), [live TV and DVR](../NATIVE_DVR.md) and [offline video export](../NATIVE_MEDIA.md#local-media-and-book-commands) share Rust media components. Explicit FFmpeg profiles, hardware encoding, network broadcast video transcoding and unsupported formats still need the compatibility tool.
 
 ## Execution sequence
 
@@ -10,7 +16,7 @@
 
 An authorized path can hold different bytes by encoder startup. Bind permission and file identity at each read. Use P07 publication and P09 processing evidence for the selected media. Reuse P14 feed playback cases where relevant. Use P08 identities for remote accounts and P02 ownership for recording. Keep existing server routes available during rehearsal.
 
-**Next check.** Close P15-B on the served player. Compare actual decoded playback for clients with and without native HLS support. [All phases](README.md#delivery-sequence)
+**Next check.** Close P15-B on the served player. Compare actual decoded playback for clients with and without native HLS support.
 
 ## Remaining work
 
@@ -56,6 +62,8 @@ Issue short-lived, revocable access for the authenticated user, file revision an
 
 ## 15.3 · Prove IPTV, VOD and recording behavior
 
+The [native live path](../NATIVE_DVR.md) feeds clear TS and eligible multiplexed fragmented MP4 HLS into the channel hub. Browser remux can copy H.264 and AAC or convert AC-3 and E-AC-3 to stereo AAC. The recorder keeps full channel audio when publishing eligible H.264 transport streams to MP4 or Matroska. It preserves the captured TS after a failed conversion or interrupted publication. Matroska timestamps derive from absolute boundaries in microseconds. The synthetic two-hour check covers 44.1 kHz AAC and 24000/1001 fps pictures, including transport clock rollover.
+
 Use [Dispatcharr](https://github.com/Dispatcharr/Dispatcharr) and [Jellyfin Live TV](https://jellyfin.org/docs/general/server/live-tv/) as reference clients and workflows. Extend [source and guide management](../../crates/monarr-livetv/src/lib.rs) with stable provider mappings, manual overrides, guide overlap resolution and explicit time zones. Validate XMLTV, Schedules Direct, M3U, Xtream, HDHomeRun discovery, channel groups and per-user exports individually. Account for upstream slots, shared fanout, stalled sources, failover, provider catch-up windows and subscriber limits.
 
 Carry [DVR](../../crates/monarr-livetv/src/dvr.rs) and [VOD](../../crates/monarr-livetv/src/vod.rs) through P02 manifests. Resolve series rules, duplicate airings, padding, conflicts and preemption before allocating a tuner. Allow authorized in-progress viewing. Preserve raw captures through remux, optional commercial markers and failed registration. Require playable tracks and verified mapping before marking the selected episode available. Reconcile an interrupted VOD download using the original provider identity and byte validator.
@@ -64,7 +72,9 @@ Rehearse a [recording](../../crates/monarr-livetv/src/dvr.rs) whose destination 
 
 ## 15.4 · Implement library-backed playout
 
-The [virtual source branch](../../crates/monarr-livetv/src/ingest/mod.rs#L297) updates sync status. [Tunarr](https://github.com/chrisbenincasa/tunarr) also schedules library content. Persist channel revision, permitted source files, ordered or seeded random slots, filler, timezone and an immutable published schedule. Generate guide and media from that same schedule. Compute the current program and offset from wall time on tune and restart. Deliver a defined fallback for missing files, with no private metadata exposure. Swap revisions at a program boundary.
+On Unix, eligible scheduled MP4 and Matroska files use the handoff's verified descriptor. Rust sends timed TS to TV clients and fragmented MP4 to the browser. The browser's software transcode option can seek into supported local media and encode H.264 with stereo AAC. The first chunk must be ready before HTTP success. The admission lease stays with the producer during conversion. See [eligibility and limits](../NATIVE_DVR.md#compatibility-and-recovery).
+
+The [virtual source branch](../../crates/monarr-livetv/src/ingest/mod.rs) updates sync status. [Tunarr](https://github.com/chrisbenincasa/tunarr) also schedules library content. Persist channel revision, permitted source files, ordered or seeded random slots, filler, timezone and an immutable published schedule. Generate guide and media from that same schedule. Compute the current program and offset from wall time on tune and restart. Deliver a defined fallback for missing files, with no private metadata exposure. Swap revisions at a program boundary.
 
 ## Local exit and rollback
 
@@ -72,9 +82,12 @@ Run focused local checks using generated media, isolated mock servers and the sh
 
 ```sh
 cargo test --locked -p monarr-plex coalesces_burst
+cargo test --locked -p monarr-livetv --lib -- native_transport dvr_interrupted_remux_recovers_once_and_preserves_conflicting_owner
 cargo test --locked -p monarr-mediaserver real_ffmpeg_hls -- --ignored
 cargo test --locked -p monarr-livetv --test livetv_integration real_ffmpeg_dvr -- --ignored
 ```
+
+The two ignored checks above exercise external compatibility tools. The native transport checks use a local fixture and a loopback HLS server.
 
 Require two users isolated across seek and token rotation, correct 206 and 416 responses, subtitle timing, one resumed progress record and no leaked sessions. Test a daylight-saving transition, lost guide refresh, two viewers sharing a tuner, simultaneous recording, failed remux, repeated VOD import and restart mid-program. Compare decoded timestamps with the published guide. Record each client and device version. Keep untested combinations unclaimed.
 

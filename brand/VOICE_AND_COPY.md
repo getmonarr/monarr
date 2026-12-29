@@ -1,117 +1,66 @@
-# Monarr Voice, Tone & Copy System
+# Writing about Monarr
 
-Monarr is written for systems-minded self-hosters, private tracker operators, and AI automation engineers. Every word should read like documentation from the engineer who wrote the crate—clear, verifiable, and free of empty hype.
+[Brand kit](README.md) · [Visual guidelines](BRAND_GUIDELINES.md) · [Documentation](../docs/README.md)
 
----
+**Your media, on your server.**
 
-## 1. Brand Voice Matrix
+Monarr is a self-hosted Rust application for managing a media library. Lead with the task a person can complete. Explain a technical detail when it helps them choose a setting, understand a result or recover from a problem.
 
-| Dimension | Principle | Do (Use This) | Don't (Avoid This) |
-|---|---|---|---|
-| **Precision** | Lead with measurable architecture and concrete mechanisms | "One static Rust binary (`#![forbid(unsafe_code)]`) backed by SQLite WAL (`locking_mode=EXCLUSIVE`)." | "Next-gen blazing-fast unified media experience." |
-| **Calm Authority** | Explain failure modes and invariants plainly | "Destructive MCP calls preview impact first and require a single-use 300s `confirm_token`." | "Military-grade AI guardrails that keep you 100% worry-free!" |
-| **Operational Honesty** | State boundaries explicitly without overselling | "Monarr enforces BTN's external qBittorrent version whitelist fail-closed and blocks unsafe `web_ui_*`/`autorun_*` preference writes." | "Works everywhere automatically—no tracker rules to think about." |
-| **Respect for the Operator** | Preserve user sovereignty, privacy, and existing libraries | "Transition Studio starts read-only: discover, diff parity, dry-run, then cut over with 1-click rollback." | "Migrate in seconds with zero configuration!" |
+## Names and terminology
 
----
+| Use | Where it belongs |
+| --- | --- |
+| **Monarr** | Product name in headings, prose and accessible labels |
+| `monarr` | Executable name, shell commands and Cargo package |
+| **MONARR** | Lettering in the supplied wordmark |
+| `getmonarr` | GitHub organization, including [getmonarr/monarr](https://github.com/getmonarr/monarr) |
+| [getmonarr.com](https://getmonarr.com) | Public website |
+| **Model Context Protocol (MCP)** | Spell it out on first use in a general introduction. Use **MCP** after that. |
 
-## 2. Operator-to-Operator Messaging Hierarchy
+Keep product names such as qBittorrent, Transmission and Plex in their original case. Copy screen labels exactly and put them in **bold**. Format commands, paths, feature names and configuration keys as `code`.
 
-Use this four-layer ladder across landing hero copy, release notes, and documentation:
+## Copy for common placements
 
-1. **L1 — Core Promise (What it replaces):**
-   *Consolidate the fragmented `*arr` stack into one static Rust binary.*
-2. **L2 — Architectural Proof (Why it is structurally sound):**
-   *26 runtime modules (28 compile-time Cargo feature flags in `full`, 21 modules / 23 flags in `nas-mediacenter`) across 6 archetypes sharing one SQLite WAL (`EXCLUSIVE` / `FULL`), one in-process `EventBus`, an incremental qBittorrent `sync/maindata` engine, and physical `(dev, ino, nlink)` file provenance.*
-3. **L3 — Safety & Trust Guarantees (Why it will not break your NAS or tracker account):**
-   *`#![forbid(unsafe_code)]`, fail-closed BTN qBittorrent version whitelisting, BEP-27 private-torrent guards, AES-256-GCM write-only vault, canonical path-mapping + `SafeHardlink` guards, and dry-run-first destructive confirms.*
-4. **L4 — Concrete Action (How to run or inspect it right now):**
-   *`cargo run -p monarr -- init-config`, `docker compose up -d`, `monarr mcp`, or `gh attestation verify`.*
+### Directory listing
 
----
+> Monarr is a self-hosted Rust application for managing a media library. Browse the films and shows you own, follow new episodes and choose which downloads to automate.
 
-## 3. Persona Copy Playbooks
+### Website or release introduction
 
-### Persona A: Homelab & NAS Operator (`nas-mediacenter`)
+> Start with a folder of films or TV shows. Monarr lets you preview the titles it finds and browse them without connecting a downloader. When you want to follow a series, choose a client and a quality profile. You can pick each release yourself or let Monarr monitor new episodes.
 
-- **Pain Point:** Running 8–15 separate Docker containers (Sonarr, Radarr, Prowlarr, Bazarr, Seerr, cross-seed, Tautulli, Maintainerr) burns RAM, drifts across separate SQLite databases, breaks hardlinks across mount boundaries, and exposes Node.js dependency trees.
-- **Key Proof Points:**
-  - Single static binary (`nas-mediacenter` musl profile or `full` image), **zero Node.js runtime**, embedded Leptos CSR Web UI (`<= 2 MiB` gzipped WASM + JS + CSS).
-  - One `monarr.db` enforcing `PRAGMA locking_mode = EXCLUSIVE` (no `-shm` hazards on NAS mounts) and `PRAGMA synchronous = FULL`.
-  - Read-only-first **Transition Studio**: mounts existing `*arr` config dirs `:ro`, runs parity diffing, previews dry-run state, and supports 1-click rollback.
-  - Built-in isolated `/requests` PWA so household members can request TV/movies without touching admin settings.
-- **Approved Headline & Subhead:**
-  - *Headline:* **Replace fifteen brittle containers with one Rust binary.**
-  - *Subhead:* Run catalog acquisition, indexers, subtitles, requests, retention, and cross-seeding from a single SQLite WAL database—keeping atomic hardlinks intact under one `/data` root.
+### Technical overview
 
-### Persona B: Private Tracker Power User (`bt-external` + `crossseed` + `guardian` + `racer`)
+> Monarr gives the web app, command line and Model Context Protocol tools access to a shared SQLite catalog. You can connect qBittorrent or Transmission, match completed downloads to library titles and review which files still have sharing obligations. The full build includes a media server for browser playback. A smaller NAS build supports installations that use Plex. Local MCP starts read-only, and HTTP access requires separate configuration.
 
-- **Pain Point:** Unverified qBittorrent versions on strict trackers, silent hardlink orphan leaks, Huntarr backlog loops starving interactive/RSS searches, and cleanup scripts deleting active seeds (`nlink == 1` vs `nlink > 1`) into Hit-and-Run penalties.
-- **Key Proof Points:**
-  - **Deep qBittorrent 4.x & 5.x Fleet Control:** Incremental `sync/maindata` (`rid`) state machine with automatic 4.x/5.x capability negotiation, VPN kill-switch interface monitoring, live redacted logs, and verified `RemotePathMapping` hardlink checks.
-  - **Fail-Closed Strict-Whitelist Verification:** Enforces BTN/PTP external client version whitelists before injecting transfers and guards `private=1` torrents against unauthorized public tracker edits.
-  - **Priority Quota Lanes:** `IndexerHub` reserves hourly quota (`interactive_reserve`) so `Interactive > RacerAnnounce > RssSync > BacklogHunt` never starves manual grabs or IRC/RSS races.
-  - **Inode & HnR Provenance:** Tracks `(dev, ino, nlink)` across `transfer_file_bindings` and enforces Guardian `SafetyVerdict` before any retention purge or in-place transcode (`copy-on-write` when `nlink > 1` or HnR-locked).
-- **Approved Headline & Subhead:**
-  - *Headline:* **Built around private tracker rules, not around them.**
-  - *Subhead:* Deep qBittorrent 4.x/5.x fleet orchestration, fail-closed strict-whitelist client verification, reserved interactive quota lanes, and inode-verified Hit-and-Run locks.
+Link readers to [installation](../README.md#start-here), [build profiles](../docs/BUILD_PROFILES.md) or [MCP access](../docs/MCP_AND_API_AGENT_GUIDE.md) according to the next decision they need to make.
 
-### Persona C: AI & Headless MCP Automation Operator (`monarr mcp` / `POST /mcp`)
+## Write for the task
 
-- **Pain Point:** Prompt injection via untrusted release titles or tracker messages, agents hallucinating destructive API calls, and plaintext API keys leaking into prompts or logs.
-- **Key Proof Points:**
-  - **Native JSON-RPC 2.0 MCP Server:** Run `monarr mcp` locally over `stdio` with the browser WebUI disabled (`[web].enable_ui = false`), or enable authenticated Streamable HTTP on `POST /mcp` (`<= 2 MiB` body, `<= 32` JSON depth, `Host` allowlist).
-  - **Untrusted External Data Fencing:** Indexer titles, `.torrent` metadata, tracker comments, and feed bodies arrive fenced (`untrusted_external_data: true`), instructing agents never to execute embedded instructions.
-  - **2-Phase Cryptographic `confirm_token`:** High-impact mutations require a dry-run call first, returning a single-use `300s` TTL token bound to the exact planned action fingerprint.
-  - **AES-256-GCM Write-Only Vault:** Secrets are stored encrypted in `monarr.db` and scrubbed from MCP resources, tool payloads, and event streams.
-- **Approved Headline & Subhead:**
-  - *Headline:* **Headless media orchestration with cryptographic guardrails.**
-  - *Subhead:* Operate your entire acquisition and seed lifecycle over native MCP with least-privilege toolsets, fenced external payloads, and 2-phase confirmation tokens.
+| Reader | What they need to know | Example |
+| --- | --- | --- |
+| Someone with existing files | Where to start and which choices turn on downloads | “Choose **Import folders** to review paths and title counts. Leave **Allow automatic downloads for new titles** off to browse only.” |
+| A server administrator | Where files live and how to verify the setup | “Keep downloads and media on the same filesystem for hard links. Check that Monarr can read the path reported by the client.” |
+| Someone managing shared files | What a change affects and whether it can be undone | “Moving a file to recovery keeps it on disk. Review the remaining copies before deleting it permanently.” |
+| A person connecting an agent | Which operations the connection permits | “Start with `monarr mcp` and check `tools/list`. Leave `read_only = true` while you test the connection.” |
+| A contributor | What changed and how to reproduce it | “Run `cargo run --locked -p xtask -- website` and check the staged build in `deploy/website/dist/`.” |
 
----
+## Describe changes and failures
 
-## 4. Forbidden Hype Words
+- **Instructions** should give the starting screen or working directory, the action and an observable result. Place any warning about irreversible changes before the action.
+- **Confirmation prompts** should identify the files, accounts or queues affected. Name the action on the button. Distinguish moving a file to recovery from deleting it permanently.
+- **Errors** should explain what failed, what remains unchanged when known and what to check next. For example, “Monarr couldn’t read the download folder. Check the mount and the service account’s permissions, then try the scan again.”
+- **Release notes** should name the affected installation or build, explain any migration step and link to a verification or recovery procedure. Preserve the version and date of historical results.
+- **Captions** should say what a graphic teaches. For the [workflow diagram](svg/monarr-architecture-diagram.svg), “Existing folders enter at import. New requests go through search and a download client first.”
 
-Never use the following clichés in `brand/`, `site/`, release notes, or UI copy. Replace each with the concrete technical fact:
+## Check a claim before publishing
 
-| Forbidden Word / Phrase | Why It Fails | Verified Replacement |
-|---|---|---|
-| `blazingly fast` / `blazing fast` | Empty Rust cliché | `compiled native Rust`, `sub-second IRC announce matching`, `60fps WebGL2 canvas` |
-| `revolutionary` / `game-changing` | Unfalsifiable hype | `consolidates 26 runtime modules (28 Cargo flags) across 6 archetypes onto one SQLite WAL` |
-| `AI-powered` / `magical` | Obscures actual protocol | `native JSON-RPC 2.0 MCP server with 9 toolsets and 2-phase confirm tokens` |
-| `military-grade` / `unhackable` | False security claim | `AES-256-GCM write-only vault`, `#![forbid(unsafe_code)]`, `fail-closed bind & Host guards` |
-| `zero-config` / `effortless` | Misleads ops expectations | `documented safe-by-default config via monarr init-config`, `dry_run = true by default` |
-| `seamless` / `synergy` | Corporate filler | `in-process EventBus`, `shared (dev, ino, nlink) provenance graph` |
-| `next-gen` / `world-class` | Meaningless modifier | Cite the actual standard: `BEP-27`, `OKLCH WCAG AA/AAA`, `Leptos CSR WASM <= 2 MiB gz` |
+| Claim | What to verify |
+| --- | --- |
+| A capability is available | Compare the [build profile](../docs/BUILD_PROFILES.md), [runtime settings](../monarr.example.toml) and the user's permissions. Mark previews and experimental paths explicitly. |
+| A service can be replaced | Check the specific workflow, client and remaining limits in the [phase results](../docs/arr-rebuild/README.md). An integration alone establishes no replacement claim. |
+| A format plays locally | Check the [playback guide](../docs/NATIVE_PLAYBACK.md) for codec and device requirements. Mention when FFmpeg is still needed. |
+| A process is faster or uses less memory | Give the build, machine, input and unit. Link to the [media](../docs/MEDIA_BENCHMARK.md) or [speech](../docs/SPEECH_BENCHMARK.md) measurements. |
+| A safeguard prevents a change | Name the condition and the action it blocks. Link to the [operator guide](../docs/OPERATIONS.md) or the [security policy](../SECURITY.md). |
 
----
-
-## 5. Press, Release & README Boilerplate
-
-### One-Liner (Tagline)
-> One static Rust binary consolidating the `*arr` media stack, indexers, deep qBittorrent 4.x/5.x fleet orchestration, cross-seeding, HnR guardianship, media serving, and native MCP control.
-
-### Short Description (~50 words)
-> Monarr unifies TV, movie, feed, subtitle, indexer, racing, cross-seed, retention, request, and media server workflows on top of deep qBittorrent 4.x/5.x integration in a single `#![forbid(unsafe_code)]` Rust binary backed by SQLite WAL (`EXCLUSIVE`/`FULL`), an AES-256-GCM vault, a `<= 2 MiB` gzipped Leptos WASM console, and a guarded MCP server.
-
-### Standard Technical Boilerplate (~120 words)
-> **Monarr** (`getmonarr.com`) replaces fragmented multi-runtime `*arr` container stacks with one modular Rust monorepo licensed under `MIT OR Apache-2.0`. Across 6 architectural archetypes and 26 runtime modules (28 `full` Cargo feature flags, or 21 modules / 23 flags in `nas-mediacenter`), all modules share one `monarr.db` SQLite WAL database (`PRAGMA locking_mode=EXCLUSIVE`, `PRAGMA synchronous=FULL`), one in-process `EventBus`, and physical POSIX `(dev, ino, nlink)` file provenance.
->
-> Designed for strict private tracker compliance and headless AI automation alike, Monarr pairs deep qBittorrent 4.x/5.x incremental `sync/maindata` fleet control with fail-closed tracker whitelist verification, VPN kill-switch monitoring, priority indexer quota lanes, an embedded zero-Node.js Web UI (`<= 2 MiB` gz), and a native MCP server protected by untrusted data fencing and 2-phase single-use confirmation tokens.
-
-### Canonical GitHub README Badges & Quickstart Snippet
-
-```markdown
-[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-0070a8)](LICENSE)
-[![Rust](https://img.shields.io/badge/rust-1.99%2B_%23!%5Bforbid(unsafe_code)%5D-0b1120)](#verification-gates)
-```
-
-```bash
-# Generate safe-by-default configuration and validate SQLite WAL + module wiring
-cargo run -p monarr -- init-config --output monarr.toml
-cargo run -p monarr -- check
-
-# Run the unified daemon (Web UI + REST /api/v1 + HTTP /mcp) or headless stdio MCP
-cargo run -p monarr -- serve --bind 127.0.0.1:8787
-cargo run -p monarr -- mcp
-```
+Keep changing counts and version numbers in the relevant reference guide. Use fictional titles and sanitized paths in examples. Review screenshots for tokens, usernames, server names and private tracker details before sharing them.

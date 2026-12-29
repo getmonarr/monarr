@@ -1,6 +1,10 @@
 # Phase 13 · Isolate restricted catalogs and model sports events
 
-[Program](README.md) · Depends on the [P10](10-music.md) domain extension · Authorization, metadata and scheduling maintainers
+[Phase index](README.md#delivery-sequence) · [Remaining work](#remaining-work) · [Recorded checks](#recorded-checks) · [December evidence](evidence/p13-candidate-2026-12-13.md)
+
+**Does the ordinary catalog remain usable without disclosing restricted items, and does a rescheduled game keep its recording?**
+
+Depends on the [P10](10-music.md) domain extension · Authorization, metadata and scheduling maintainers
 
 Two independent additions test what the common backend can safely express. One needs visibility boundaries that survive every projection. The other needs stable identity when a schedule changes. Ship and qualify them separately. Both start disabled and require explicit configuration. Treat an unimplemented domain as a gap in ecosystem coverage.
 
@@ -8,7 +12,7 @@ Two independent additions test what the common backend can safely express. One n
 
 [Delivery plan](DELIVERY.md) · Run the restricted access checks and sports calendar work independently. R01 governs isolation, R02 verifies the replay and R09 owns playback. Each proposed writer needs P10-A occurrence recovery and P10-B registration alongside P01–02 protections. Neither depends on music services. Verify [coverage rules](../../crates/monarr-db/src/catalog_coverage.rs) for the exact target and event revision before enabling any additional writer.
 
-**Next check.** Keep the restricted catalog disabled. Reproduce the [four unresolved checks](evidence/status-2026-12-13.md#failures-to-reproduce-first) before any mixed-data trial. Sports has a separate decision. [All phases](README.md#delivery-sequence)
+**Next check.** Keep the restricted catalog disabled. The [candidate record](evidence/p13-candidate-2026-12-13.md) reports passes on the [four original failures](evidence/status-2026-12-13.md#failures-to-reproduce-first). Repeat the checks with synthetic data on the proposed build before any mixed-data trial. Sports has a separate decision.
 
 ## Remaining work
 

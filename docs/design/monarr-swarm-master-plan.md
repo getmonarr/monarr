@@ -1,7 +1,15 @@
-# Monarr Mycelium (MonarrSwarm) Master Design & Engineering Implementation Plan
+# Monarr Mycelium design and implementation plan
 
-> **Status:** Converged architecture & implementation plan (reconciled across `capmail-crypto`, `swarm-tracker`, `game-economist`, `hfe-product`, and `red-team`). Public product/CLI brand: **Monarr Mycelium** (`monarr mycelium` / `monarr myc`; internal workspace crates `monarr-swarm-*`).
-> **Branch:** `feat/monarr-swarm` (isolated worktree off `bfcc89d6`).
+[Documentation](../README.md) · [Runtime architecture](../arr-ecosystem-architecture.md) · [Test handoff](monarr-swarm-handoff.md) · [Release review](../MONARR_RELIABILITY_PLAN.md#release-and-rollout)
+
+**Production remains on hold.** Mycelium is an optional, invitation-only network. The [full build](../../bin/monarr/Cargo.toml) includes its code. The [configuration](../../monarr.example.toml) keeps `swarm = false` under `[modules]` at startup. Changing that switch requires a restart. Publication has its own opt-in policy.
+
+For an isolated evaluation, follow the [operator verification steps](../OPERATIONS.md#mycelium-verification-in-an-isolated-installation). The CLI uses `monarr mycelium` with aliases `myc` and `swarm`. The internal crates retain the `monarr-swarm` name. Embedded MonarrBT handles private Mycelium transfers. qBittorrent continues to own its external tracker sessions.
+
+## Original design scope
+
+This proposal was prepared on `feat/monarr-swarm` from `bfcc89d6`. The sections below preserve the initial design decisions and proposed milestones. Consult the [handoff](monarr-swarm-handoff.md) for the cases actually tested and the remaining release conditions.
+
 > **Hard Safety Boundary:** Upstream dirty `main`, standalone read-only `monarr-bt` (`3f2d6dd`), and the MuddleMail CAPMail server repo remain untouched during Phase 0. `#![forbid(unsafe_code)]`, `panic = "abort"`, zero `-rc` OpenMLS crates in Epoch 1, and `PUBLIC_DISCOVERY_COMPILED == false` on `monarr-bt` are immutable invariants.
 
 ---

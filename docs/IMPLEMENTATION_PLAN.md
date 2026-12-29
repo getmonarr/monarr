@@ -1,6 +1,8 @@
 # Monarr implementation plan and acceptance checks
 
-**Regression checklist.** These five sections preserve the original cases. Use the [roadmap](ROADMAP.md) for priorities, the [phase index](arr-rebuild/README.md#delivery-sequence) for what passed and the [delivery plan](arr-rebuild/DELIVERY.md#open-checks) for outstanding work. The section numbers here are independent of the service phases.
+[Documentation](README.md) · [Architecture](arr-ecosystem-architecture.md) · [First library acceptance](ROADMAP.md#first-library-acceptance)
+
+This checklist preserves the original five regression scenarios. Use the [roadmap](ROADMAP.md) for priorities, the [phase index](arr-rebuild/README.md#delivery-sequence) for what passed and the [delivery plan](arr-rebuild/DELIVERY.md#open-checks) for outstanding work. The section numbers here are independent of the service phases.
 
 **12 December 2026.** [Safety](arr-rebuild/01-safety.md#execution-sequence), [recovery](arr-rebuild/02-durable-jobs.md#execution-sequence) and the [approval interruption](arr-rebuild/08-requests-and-compatibility.md#execution-sequence) checks passed within their recorded scopes. All [five plain-file routes](arr-rebuild/evidence/delivery-2026-12-12.md#five-outbound-routes) recovered. [Configuration restore and command state](arr-rebuild/evidence/backup-replay-2026-12-12.md) failed on both compatibility routes. Automatic cleanup and service retirement remain unqualified.
 
@@ -31,7 +33,7 @@ Remote clients cannot commit a distributed transaction. If an API fails after an
 
 **Acceptance.** Exercise one signed hook and one polled completion with a deliberately blocked destination. Confirm that only the successful file and its edition are available. Repair the destination and restart without emitting a second completion. Verify exactly one row per file. Test linked and new requests, duplicate seasons, unaired episodes, retry quotas, malformed NZBs, interrupted jobs and archive handling with local fixtures.
 
-**Recovery boundary.** Automatic imports require a catalog binding. Usenet imports can recover from a verified on-disk manifest after remote history expires. Native PAR2 and extraction are opt-in. SABnzbd and NZBGet manage their own post-processing. [Native BODY pacing](arr-rebuild/evidence/native-scheduling.md#scheduling-and-capacity) can delay article requests across providers and restarts. A single response can still burst to 16 MiB.
+**Recovery boundary.** Automatic imports require a catalog binding. Usenet imports can recover from a verified on-disk manifest after remote history expires. Native archive processing and PAR2 repair are separate opt-ins. [Outgoing SABnzbd and NZBGet routes are retired](arr-rebuild/06-remote-usenet.md). Keep historical jobs on hold. Test incoming client requests through the [native queue endpoints](USENET_AND_RUNTIME_PLAN.md#native-queue-http-endpoints). [Native BODY pacing](arr-rebuild/evidence/native-scheduling.md#scheduling-and-capacity) can delay article requests across providers and restarts. A single response can still burst to 16 MiB.
 
 ## 3. Connect discovery, recordings and playback
 
@@ -42,7 +44,7 @@ Remote clients cannot commit a distributed transaction. If an API fails after an
 - Generate mounted `/media` links for direct streams, subtitles and HLS. Offer playback from Library posters, rows and the Files tab. Use short-lived, file-scoped cookies for bearer-authenticated native media reads. Save progress and stop HLS sessions when playback ends.
 - Load player code on demand. Keep the original 1 MiB compressed dashboard gate, validate the emitted Wasm module, and check that optional transfer services can be disabled without producing a stale dashboard warning.
 
-**Acceptance.** Discover a local WebM and SRT, restart with the same database, open Movies in Chrome, play and seek, and confirm a 206 range response, WebVTT subtitles and successful progress writes. Check user isolation and token rotation, failed remux recovery, VOD downloads and idempotent rescans separately. HLS requires FFmpeg and browser support.
+**Acceptance.** Discover a local WebM and SRT, restart with the same database, open Movies in Chrome, play and seek, and confirm a 206 range response, WebVTT subtitles and successful progress writes. Check user isolation and token rotation, failed remux recovery, VOD downloads and idempotent rescans separately. Verify the selected browser and [native HLS profile](NATIVE_PLAYBACK.md). Test the FFmpeg path separately for unsupported inputs or explicitly selected hardware encoders.
 
 ## 4. Make startup and integrations predictable
 
@@ -65,8 +67,8 @@ The following checks require an operator environment and remain separate from th
 
 - Compare previews with fresh, representative multi-client inventories before any live removal. Retain a database backup and a filesystem snapshot before cutover.
 - Exercise a real provider account and a dedicated test download category, including remote path translation, tracker rules and network interruption. Confirm that the resulting file plays and that the tracker still sees the expected seed.
-- Validate container startup and a real FFmpeg remux, HLS session and DVR capture on the target host. Check browser codec support and the recording recovery path.
-- See the [Usenet implementation and validation record](USENET_AND_RUNTIME_PLAN.md#implementation-and-validation) for native PAR2 repair, archive extraction, SABnzbd and NZBGet queues, and the provider, container and FFmpeg acceptance checks.
+- Validate container startup, a [native remux](NATIVE_MEDIA.md), an [HLS session](NATIVE_PLAYBACK.md) and [DVR capture](NATIVE_DVR.md) on the target host. Exercise the FFmpeg compatibility path separately when included. Check browser codec support and the recording recovery path.
+- See the [Usenet implementation and validation record](USENET_AND_RUNTIME_PLAN.md#implementation-and-validation) for native PAR2 repair, archive extraction, inbound SABnzbd and NZBGet requests and the provider and container checks.
 
 ## Local execution record
 

@@ -1,12 +1,37 @@
 # Changelog
 
-All notable changes to **Monarr** (`monarr`) are documented in this file. The standalone `monarr-bt` BitTorrent daemon now lives in its own repository at [getmonarr/monarr-bt](https://github.com/getmonarr/monarr-bt).
+[Upgrade guide](docs/OPERATIONS.md#upgrading-the-runtime) · [Documentation](docs/README.md) · [Tagged releases](https://github.com/getmonarr/monarr/releases)
 
-The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
-
----
+Monarr follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html). The standalone BitTorrent daemon has a [separate release history](https://github.com/getmonarr/monarr-bt).
 
 ## [Unreleased]
+
+**Before upgrading**, use the new binary to run `monarr --config /path/to/monarr.toml helper-check` against your configuration. Its [dependency inventory](docs/OPERATIONS.md#check-your-dependencies) lists compiled features, configured clients and retired executables without printing connection details. Review the [runtime migration checklist](docs/OPERATIONS.md#upgrading-the-runtime) for changes to models, subtitles, Calibre and worker isolation.
+
+### Added
+
+- [Native video conversion](docs/NATIVE_MEDIA.md) and full-stream verification for supported formats. Local tools include `media-transcode`, `media-verify`, stereo AAC and raw AVC export, speech WAV export and plain-text subtitle extraction. Library conversions retain the existing claim, backup and reversal checks.
+- [Browser playback](docs/NATIVE_PLAYBACK.md), [live TV and DVR processing](docs/NATIVE_DVR.md), clear fragmented MP4 byte ranges for live TV, and opt-in [HDR to SDR conversion](docs/NATIVE_MEDIA.md#hdr-to-sdr) for tagged PQ and HLG sources. New timestamps use absolute boundaries with microsecond precision where supported. See the [comparison with FFmpeg](docs/MEDIA_BENCHMARK.md).
+- Rust inspection for PCM AIFF, ADTS AAC, MP3 chapters and cover art, color metadata, additional Matroska audio formats and attachment details. Monarr can verify MP3 and AAC M4B audiobook samples and compare compressed audio hashes when replacing Matroska episodes with a single audio track.
+- [GGML speech model import](docs/NATIVE_SPEECH.md), [read-only Calibre inspection and Content Server delivery](docs/NATIVE_CALIBRE.md), and bounded Zstandard extraction for supported ZIP and TAR archives.
+- [YouTube feed support](docs/NATIVE_MEDIA.md) for scoped watch cookies, whole-file DASH, MKV output and embedded captions.
+- Opt-in [incident diagnosis](docs/NATIVE_ASSISTANT.md) and local schedule review.
+
+### Changed
+
+- [Native speech recognition](docs/NATIVE_SPEECH.md) loads checkpoints directly, tiles attention and caches audio projections. Apple Silicon builds can retain compressed weights on Metal and recover on the CPU. Both `full` and `nas-mediacenter` include APR speech support and omit the unused C Zstandard dependency. See the [whisper-cli comparison](docs/SPEECH_BENCHMARK.md) for timing, memory and word errors.
+- The caption worker carries unfinished speech across windows. Monarr checks language, model and audio track before queuing a video or series and recognizes legacy language aliases in queued subtitles.
+- [Transmission](docs/TRANSMISSION_INTEGRATION.md) remains a permanent RPC backend alongside qBittorrent. Embedded MonarrBT handles Mycelium. Monarr also strengthens the opt-in qBittorrent interface guard and direct indexer feed handling.
+- The static Monarr binary replaces the Python Usenet worker and handles PID 1 supervision for both the worker and daemon. Supported Linux hosts can confine native workers with Landlock and seccomp. A separate build option enables the fallback sandbox. macOS and BSD use native interface lookup.
+
+### Fixed
+
+- Monarr now picks up Transmission completions that could previously be missed during a settings reload.
+
+### Removed
+
+- Retired the whisper-cli, ALASS, ffsubsync, calibredb, bsdtar and par2 executable paths.
+- Removed FFprobe, yt-dlp and Deno from runtime images. [Check existing feeds and media formats](docs/NATIVE_MEDIA.md#upgrading) before upgrading. FFmpeg remains available for compatibility. Set `MONARR_FFMPEG=false` at build time to omit it.
 
 ---
 

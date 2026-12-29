@@ -1,8 +1,12 @@
 # Phase 03 · Indexers, application sync and release policy
 
-[Program](README.md) · Requires [02 durable jobs](02-durable-jobs.md) and [01 safety](01-safety.md) · Supplies [07 TV and movies](07-tv-and-movies.md) and [08 compatibility](08-requests-and-compatibility.md)
+[Phase index](README.md#delivery-sequence) · [Remaining work](#remaining-work) · [Recorded checks](#recorded-checks) · [December evidence](evidence/p03-candidate-2026-12-13.md)
 
-**Invariant.** Every consumer must see the same eligible providers and release decision for the same actor, intent, target, time, catalog state and policy revision. An operator must be able to explain why a result was excluded, delayed, selected or delivered after restarting the daemon.
+**Can an operator explain why this exact release won and reproduce the decision with the same policy and provider limits?**
+
+Requires [02 durable jobs](02-durable-jobs.md) and [01 safety](01-safety.md) · Supplies [07 TV and movies](07-tv-and-movies.md) and [08 compatibility](08-requests-and-compatibility.md)
+
+Every consumer must see the same eligible providers and release decision for the same actor, intent, target, time, catalog state and policy revision. An operator must be able to explain why a result was excluded, delayed, selected or delivered after restarting the daemon.
 
 ## Execution sequence
 
@@ -10,7 +14,7 @@
 
 Start with P00's pinned consumer versions and P01–02's permission and reservation checks. R10 records the exact fixtures and candidate. A stale routing decision can disclose a credential or spend quota on a forbidden provider. Keep all writes in disposable instances.
 
-**Next check.** After P07, trace every live indexer source through discovery, credential lookup, refresh and download. Remove dependencies on an online indexer manager. [All phases](README.md#delivery-sequence)
+**Next check.** After P07, trace every live indexer source through discovery, credential lookup, refresh and download. Remove dependencies on an online indexer manager.
 
 ## Remaining work
 

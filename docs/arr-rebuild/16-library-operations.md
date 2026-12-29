@@ -1,14 +1,18 @@
 # Phase 16 · Manage library policy, discovery and operations
 
-[Program](README.md) · Depends on [P08](08-requests-and-compatibility.md), [P09](09-post-processing.md) and [P15](15-playback-and-live-tv.md) · Collections, requests, Horizon and operations maintainers
+[Phase index](README.md#delivery-sequence) · [Remaining work](#remaining-work) · [Recorded checks](#recorded-checks) · [December evidence](evidence/p16-candidate-2026-12-13.md)
 
-**Invariant.** An observation can inform a recommendation. A write requires a current rule, an authorized actor, a known target and recoverable evidence. A stale server or incomplete history must never turn a title into an automatic deletion candidate.
+**Can an operator trace a recommendation to its source, review the proposed change and reverse its effects?**
+
+Depends on [P08](08-requests-and-compatibility.md), [P09](09-post-processing.md) and [P15](15-playback-and-live-tv.md) · Collections, requests, Horizon and operations maintainers
+
+An observation can inform a recommendation. A write requires a current rule, an authorized actor, a known target and recoverable evidence. A stale server or incomplete history must never turn a title into an automatic deletion candidate.
 
 ## Execution sequence
 
 [Delivery plan](DELIVERY.md) · Start read-only history, delivery simulations and R08 diagnosis alongside each other once P08 identities and P02 effect receipts are stable. Use P09 file revisions and P15 session evidence before enabling changes. A missed stop or stale watch report can expose another user's activity or make an active title appear disposable. Keep destructive operations last.
 
-**Next check.** Close P16-A on simultaneous stop events, role-filtered widgets and exports. Incomplete viewing history must never authorize retention. [All phases](README.md#delivery-sequence)
+**Next check.** Close P16-A on simultaneous stop events, role-filtered widgets and exports. Incomplete viewing history must never authorize retention.
 
 ## Remaining work
 
@@ -34,7 +38,7 @@ On divergent readback, stop affected writers, preserve receipts and restore only
 
 ## Starting evidence
 
-[Kometa integration](../../crates/monarr-arr/src/postops/kometa.rs) has YAML parsing, collection reconciliation and reversible overlays. [Horizon](../../crates/monarr-horizon/src/lib.rs) reconciles release dates and exposes conflicts. [Watch telemetry](../../bin/monarr/src/runtime/control_ecosystem.rs#L544) and [Plex history](../../crates/monarr-plex/src/history.rs) feed local reports. [Notifications](../../crates/monarr-arr/src/ops/notifiarr.rs) already claim each destination, [collection updates](../../crates/monarr-arr/src/postops/kometa.rs) check ownership receipts, and [retention](../../crates/monarr-arr/src/ops/maintainerr.rs) uses recoverable staging. Reuse these records for P02 effect reconciliation. A timed-out delivery stays uncertain until readback or explicit review. Require [P01](01-safety.md) regressions before live retention.
+[Kometa integration](../../crates/monarr-arr/src/postops/kometa.rs) has YAML parsing, collection reconciliation and reversible overlays. [Horizon](../../crates/monarr-horizon/src/lib.rs) reconciles release dates and exposes conflicts. [Watch telemetry](../../bin/monarr/src/runtime/control_ecosystem.rs) and [Plex history](../../crates/monarr-plex/src/history.rs) feed local reports. [Notifications](../../crates/monarr-arr/src/ops/notifiarr.rs) already claim each destination, [collection updates](../../crates/monarr-arr/src/postops/kometa.rs) check ownership receipts, and [retention](../../crates/monarr-arr/src/ops/maintainerr.rs) uses recoverable staging. Reuse these records for P02 effect reconciliation. A timed-out delivery stays uncertain until readback or explicit review. Require [P01](01-safety.md) regressions before live retention.
 
 The opt-in [Rust incident worker](../../bin/monarr/src/runtime/incidents.rs) keeps bounded SQLite history and shares a model permit with interactive diagnosis. [Phase 7 checks](../RUST_CONSOLIDATION.md#incident-handling-and-browser-code) exercised concurrency, recovery, redaction and stale replies with a loopback model. Interrupted work requires explicit retry. Consolidation workstream 8 owns remaining provider management and repair through the [assistant sidecar](../../docker/assistant/assistant_server.py). Preserve the existing authentication guard and one approval path. Reject stale approvals and verify an ambiguous write cannot be repeated by a recommendation.
 

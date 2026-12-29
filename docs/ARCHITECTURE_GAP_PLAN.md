@@ -1,6 +1,10 @@
 # Closing Monarr’s architecture gaps
 
-**14 December 2026 · Implementation plan · Open**
+[Documentation](README.md) · [Architecture](arr-ecosystem-architecture.md) · [Execution log](arr-rebuild/EXECUTION.md) · [Release review](MONARR_RELIABILITY_PLAN.md#release-and-rollout)
+
+**Scope of this plan.** The 14 December 2026 review grouped changes into 20 work packages (W01–W20). The [service phases](arr-rebuild/README.md) describe the outcomes users need. The [Rust workstreams](arr-rebuild/DELIVERY.md#close-the-rust-workstreams) identify the shared code that supplies them. The execution log records which checks ran on each build.
+
+The registry mismatch and bundle measurements below belong to the original review. The [registry test](../crates/monarr-core/src/config.rs) now checks 27 IDs, including Swarm. Check the build's [actual module profile](MONARR_RELIABILITY_PLAN.md#release-and-rollout) before interpreting a count.
 
 Start with three failures that can cause lasting harm. A removal can lose its protection, two producers can submit the same release, and two schedulers can believe they own the same library. Fix those boundaries first. Then prove one TV and movie acquisition through restart and playback before extending the same contracts to other catalogs.
 
@@ -225,7 +229,7 @@ Prove P08-D and P09-A before P10-A/B. Use the music occurrence model to exercise
 ### W16 Complete feed delivery and reversible retention
 
 - Reuse W09 receipts across [RSS](../crates/monarr-arr/src/domains/feeds.rs) and [YouTube](../crates/monarr-arr/src/domains/youtube.rs). Preserve stable GUIDs, channel IDs, repeats, playlist order, metadata, artwork and captions. Keep occurrence-to-file provenance visible in the catalog even when source tables differ.
-- Test OPML import/export twice, changed enclosure URLs, partial media, validator changes and interrupted resume. Reconcile authoritative subscription pages only when complete and unique. Treat incomplete browse results as additive. Compare native format selection, extraction, remux and fallback against permitted pinned examples and the configured yt-dlp version.
+- Test OPML import/export twice, changed enclosure URLs, partial media, validator changes and interrupted resume. Reconcile authoritative subscription pages only when complete and unique. Treat incomplete browse results as additive. Compare native format selection, extraction, remux and fallback against permitted pinned examples and an offline reference version of yt-dlp.
 - Keep timer pruning in preview until an explicit retention policy passes W02 and W18. Verify the last good revision remains playable through an update. Revoke active sessions on loss of access. Restore a staged episode and show that replay or a changed playlist cannot delete another occurrence.
 
 **Exit.** Use [feed playback](../scripts/verify_feed_playback.py), [OPML transfer](../scripts/verify_opml_transfer.py) and the browser workflow with a restart and an interrupted delivery. Compare media bytes, progress, jobs and notifications. Record live provider availability separately.
@@ -285,7 +289,7 @@ Execute [P18](arr-rebuild/18-cutover.md) only on an isolated restored copy for t
 
 ### First local checks
 
-Run from the repository root using the populated shared Cargo cache. Select the filters for the work being changed. The first test reproduces the known registry mismatch on the review baseline. The others are regression controls. Extend them through production entry points where the review identified missing wiring.
+Run from the repository root using the populated shared Cargo cache. Select the filters for the work being changed. The first test caught the registry mismatch on the original baseline. Keep it as a regression check alongside the others. Extend them through production entry points where the review identified missing wiring.
 
 ```sh
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}"
