@@ -6,9 +6,13 @@ Monarr follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ## [Unreleased]
 
+## [0.1.4] - 2026-12-29
+
 **Before upgrading**, use the new binary to run `monarr --config /path/to/monarr.toml helper-check` against your configuration. Its [dependency inventory](docs/OPERATIONS.md#check-your-dependencies) lists compiled features, configured clients and retired executables without printing connection details. Review the [runtime migration checklist](docs/OPERATIONS.md#upgrading-the-runtime) for changes to models, subtitles, Calibre and worker isolation.
 
 ### Added
+
+- Optional pure-Rust `monarr edge` reverse proxy (`crates/monarr-edge`, `edge` Cargo feature) with HTTP/2 and HTTP/1.1 ALPN, hot-reloading PEM TLS and opt-in Let's Encrypt ACME HTTP-01 auto-HTTPS, drain-aware `/readyz` maintenance pages, zero-copy streaming and WebSocket upgrade tunneling, bounded singleflight LRU caching, slow-body idle timeouts, per-IP rate limiting, multi-upstream routing, offline Ed25519 CAPMail `cap1.*` edge authentication, and [`deploy/monarr-edge.service`](deploy/monarr-edge.service).
 
 - [Native video conversion](docs/NATIVE_MEDIA.md) and full-stream verification for supported formats. Local tools include `media-transcode`, `media-verify`, stereo AAC and raw AVC export, speech WAV export and plain-text subtitle extraction. Library conversions retain the existing claim, backup and reversal checks.
 - [Browser playback](docs/NATIVE_PLAYBACK.md), [live TV and DVR processing](docs/NATIVE_DVR.md), clear fragmented MP4 byte ranges for live TV, and opt-in [HDR to SDR conversion](docs/NATIVE_MEDIA.md#hdr-to-sdr) for tagged PQ and HLG sources. New timestamps use absolute boundaries with microsecond precision where supported. See the [comparison with FFmpeg](docs/MEDIA_BENCHMARK.md).
@@ -180,7 +184,8 @@ Initial public release of the **Monarr** unified modular Rust control plane.
 
 - **Historical standalone `monarr-bt` releases (`monarr-bt-v0.1.0` – `monarr-bt-v0.2.0`):** Previously developed in this monorepo and subsequently extracted into the dedicated repository [getmonarr/monarr-bt](https://github.com/getmonarr/monarr-bt).
 
-[Unreleased]: https://github.com/getmonarr/monarr/compare/v0.1.3...HEAD
+[Unreleased]: https://github.com/getmonarr/monarr/compare/v0.1.4...HEAD
+[0.1.4]: https://github.com/getmonarr/monarr/compare/v0.1.3...v0.1.4
 [0.1.3]: https://github.com/getmonarr/monarr/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/getmonarr/monarr/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/getmonarr/monarr/compare/v0.1.0...v0.1.1

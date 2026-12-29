@@ -209,7 +209,7 @@ RUN install -d /rootfs/etc/ssl/certs /rootfs/usr/share /rootfs/opt/monarr-models
 # Opt in with --target runtime-native. The normal runtime remains the last
 # stage for hardware encoders, optional host integrations and older kernels.
 FROM scratch AS runtime-native
-ARG MONARR_VERSION=0.1.3
+ARG MONARR_VERSION=0.1.4
 ARG MONARR_GIT_SHA=""
 LABEL org.opencontainers.image.title="Monarr" \
       org.opencontainers.image.description="Static Monarr with built-in media workers" \
@@ -296,7 +296,7 @@ CMD ["serve"]
 
 FROM runtime-base AS runtime-prebuilt
 ARG TARGETARCH
-ARG MONARR_VERSION=0.1.3
+ARG MONARR_VERSION=0.1.4
 ARG MONARR_GIT_SHA=""
 LABEL org.opencontainers.image.title="Monarr" \
       org.opencontainers.image.description="Single-binary modular Rust *arr, deep qBittorrent fleet, media server, and MCP control plane" \
@@ -309,7 +309,7 @@ RUN sha256sum /usr/local/bin/monarr | awk '{print $1}' > /usr/local/share/monarr
     && chmod 0444 /usr/local/share/monarr.sha256
 
 FROM runtime-base AS runtime
-ARG MONARR_VERSION=0.1.3
+ARG MONARR_VERSION=0.1.4
 ARG MONARR_GIT_SHA=""
 ARG MONARR_BINARY_SHA256=""
 LABEL org.opencontainers.image.title="Monarr" \
