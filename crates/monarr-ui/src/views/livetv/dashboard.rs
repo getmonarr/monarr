@@ -519,8 +519,13 @@ pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
         dom::el("stack lt-view-stack", stack_kids)
     }));
 
+    k::effect(Box::new(move || {
+        if app.incognito.get() && !kick_busy.get() {
+            kick_target.set(None);
+        }
+    }));
     let kick_modal = k::show_if(
-        Box::new(move || kick_target.get().is_some()),
+        Box::new(move || !app.incognito.get() && kick_target.get().is_some()),
         Box::new(move || {
             let kt = kick_target.get().unwrap_or(Value::Null);
             let ch_id = s_field(&kt, &["channel_id"]).to_string();
@@ -552,7 +557,10 @@ pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
                         "Disconnect viewers".to_string(),
                         Box::new(move || kick_busy.get()),
                         Box::new(move || {
-                            if kick_busy.get_untracked() || cid_run.is_empty() {
+                            if kick_busy.get_untracked()
+                                || cid_run.is_empty()
+                                || !app.can_review_change()
+                            {
                                 return;
                             }
                             kick_busy.set(true);
@@ -929,6 +937,9 @@ fn render_session_row(
                     "btn xs danger",
                     "Stop",
                     Box::new(move || {
+                        if !app.can_review_change() {
+                            return;
+                        }
                         kick_target.set(Some(json!({
                             "channel_id": ch_kick,
                             "channel_name": name_kick,

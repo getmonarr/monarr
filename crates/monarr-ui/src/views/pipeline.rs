@@ -3100,7 +3100,8 @@ fn transfers_workspace(app: AppState) -> AnyView {
                     || feed.read.get_untracked() != QueueRead::Ready
                     || arrange.with_untracked(|view| view != boards::LIST)
                     || app.transfer_add_open.get_untracked()
-                    || app.transfer_remove_target.get_untracked().is_some()
+                    || (!app.incognito.get_untracked()
+                        && app.transfer_remove_target.with_untracked(Option::is_some))
                     || app.danger_confirm.get_untracked().is_some()
                     || inspected_hash.get_untracked().is_some()
                 {
@@ -3611,6 +3612,9 @@ fn transfers_workspace(app: AppState) -> AnyView {
                                 Box::new(move || batch_busy.get()),
                                 "",
                                 Box::new(move || {
+                                    if !app.can_review_change() {
+                                        return;
+                                    }
                                     let hashes = selected_hashes.get_untracked();
                                     if hashes.is_empty() {
                                         return;
@@ -4420,6 +4424,9 @@ fn transfer_inspector_drawer(
             "btn sm danger",
             "Remove",
             Box::new(move || {
+                if !app.can_review_change() {
+                    return;
+                }
                 let d = inspect_data.get_untracked();
                 let inf = d.get("info");
                 let name = inf

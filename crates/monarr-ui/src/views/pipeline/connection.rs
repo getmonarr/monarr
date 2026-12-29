@@ -442,6 +442,9 @@ pub(super) fn diagnosis(app: AppState, inspector: Inspector, hash: String) -> An
                 let h_r = hash.clone();
                 let meta = remove_meta.get();
                 extra.push(d::btn("btn danger", "Remove", move || {
+                    if !app.can_review_change() {
+                        return;
+                    }
                     let (label, is_private, tracker) = meta
                         .clone()
                         .unwrap_or_else(|| (h_r.clone(), false, String::new()));

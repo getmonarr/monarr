@@ -214,6 +214,9 @@ fn run_bool_toast_api(
     body: Value,
     ok_msg: &'static str,
 ) {
+    if app.incognito.get_untracked() {
+        return;
+    }
     busy_sig.set(true);
     run_toast_api(
         app,
@@ -236,6 +239,9 @@ fn run_id_toast_api(
     body: Value,
     ok_msg: &'static str,
 ) {
+    if app.incognito.get_untracked() {
+        return;
+    }
     busy_sig.set(Some(id));
     run_toast_api(
         app,
@@ -502,7 +508,10 @@ impl ReqState {
         receipt
     }
 
-    fn run_discover(&self) {
+    fn run_discover(&self, app: AppState) {
+        if app.incognito.get_untracked() {
+            return;
+        }
         self.movie_page.set(1);
         self.discover_items.reset();
         self.series_items.reset();
@@ -740,9 +749,60 @@ pub fn requests_view(tab: Signal<RequestsTab>) -> AnyView {
         }),
     );
 
+    // Keep filters and unfinished forms mounted. An action next to a masked name
+    // is still actionable, so replace the entire working area with a safe summary.
+    // The global Private mode notice and navigation stay outside this boundary.
+    let masked = move || app.incognito.get() && page.get().1;
     d::el(
         "",
-        vec![subnav, page_wrap, render_discover_detail_modal(app, st)],
+        vec![
+            subnav,
+            d::show_if(masked, move || private_overview(tab.get(), st)),
+            d::hide_when(Box::new(masked), page_wrap),
+            render_discover_detail_modal(app, st),
+        ],
+    )
+}
+
+fn private_overview(tab: RequestsTab, st: ReqState) -> AnyView {
+    // Use only the current response, never a cached total or a provider error
+    // which might contain a username, search term or title.
+    let count = |read: PortalRead, keys: &[&str], label: &str| {
+        if read.loading.get() {
+            return "Loading…".to_string();
+        }
+        if read.error.with(Option::is_some) {
+            return "Count unavailable".to_string();
+        }
+        read.data.with(|v| {
+            if v.as_array().is_none() && !keys.iter().any(|k| v[*k].as_array().is_some()) {
+                return "Count unavailable".to_string();
+            }
+            crate::api::sbuf!(label, arr_field(v, keys).len())
+        })
+    };
+    let (heading, detail) = match tab {
+        RequestsTab::Discover => (
+            "Discover",
+            "Search results and personal suggestions are hidden.".into(),
+        ),
+        RequestsTab::Requests => (
+            "Media Requests",
+            count(st.req_items, &["requests", "results", "items"], "Requests loaded · "),
+        ),
+        RequestsTab::Issues => (
+            "Reported issues",
+            count(st.issues, &["issues", "items"], "Reports on this page · "),
+        ),
+        RequestsTab::Users => (
+            "Users & invites",
+            count(st.users, &["users", "items"], "Accounts loaded · "),
+        ),
+    };
+    d::el2(
+        "card stack",
+        d::h2_cls("workspace-title headline", vec![d::text(heading)]),
+        d::div_t("field-hint", detail),
     )
 }
 
@@ -954,7 +1014,7 @@ fn discover_workspace(app: AppState, st: ReqState, sug: suggestions::Suggestions
                 "Search by title or movie studio",
                 "Search by title or movie studio",
                 st.discover_q,
-                Some(Box::new(move || st.run_discover())),
+                Some(Box::new(move || st.run_discover(app))),
             ),
             d::select_static(
                 "",
@@ -966,7 +1026,7 @@ fn discover_workspace(app: AppState, st: ReqState, sug: suggestions::Suggestions
                     ("tv", "TV series"),
                 ],
             ),
-            d::btn("btn primary", "Search", move || st.run_discover()),
+            d::btn("btn primary", "Search", move || st.run_discover(app)),
         ],
     );
     let quota = d::dyn_v(move || {
@@ -1009,7 +1069,7 @@ fn discover_workspace(app: AppState, st: ReqState, sug: suggestions::Suggestions
                     ),
                     d::btn("btn", "Clear search", move || {
                         st.discover_q.set(String::new());
-                        st.run_discover();
+                        st.run_discover(app);
                     }),
                 ],
             ));
@@ -1336,6 +1396,9 @@ fn discover_card(app: AppState, st: ReqState, mut it: Value, source: &'static st
 }
 
 fn submit_quick_request(app: AppState, st: ReqState, key: RequestKey, it: &Value) {
+    if app.incognito.get_untracked() {
+        return;
+    }
     let body = match build_request_payload(it, false, "") {
         Ok(body) => body,
         Err(msg) => return app.toast("danger", msg),
@@ -1464,6 +1527,12 @@ fn tracking_panel(app: AppState, st: ReqState, query: RwSignal<String>) -> AnyVi
     let pages = RequestPages::new(query);
     let item = d::sig_null();
     let open = d::sig_bool(false);
+    Effect::new(move |_| {
+        if app.incognito.get() {
+            open.set(false);
+            item.set(Value::Null);
+        }
+    });
     d::el(
         "card stack",
         vec![
@@ -1625,6 +1694,17 @@ fn render_requests_tab(app: AppState, st: ReqState, sug: suggestions::Suggestion
     let decline_open = d::sig_bool(false);
     let decline_target = RwSignal::new((String::new(), String::new()));
     let decline_reason = d::sig_str("");
+    // Retire confirmations on a privacy change. A hidden dialog must not
+    // capture the keyboard or resume with an old target after Show info.
+    Effect::new(move |_| {
+        if app.incognito.get() {
+            remove_open.set(false);
+            decline_open.set(false);
+            remove_target.set(Default::default());
+            decline_target.set(Default::default());
+            decline_reason.set(String::new());
+        }
+    });
     let requests = d::el(
         "card stack",
         vec![
@@ -1928,7 +2008,7 @@ fn render_issues_tab(app: AppState, st: ReqState) -> AnyView {
                 Box::new(move || st.issue_submitting.get()),
                 Box::new(move || !requests_portal_available(app) || st.issue_submitting.get()),
                 Box::new(move || {
-                    if st.issue_submitting.get_untracked() {
+                    if app.incognito.get_untracked() || st.issue_submitting.get_untracked() {
                         return;
                     }
                     let t = st.issue_title.get_untracked();
@@ -2452,7 +2532,7 @@ impl UserAdminUi {
 
     #[inline(never)]
     fn submit(self, app: AppState) {
-        if self.saving.get_untracked() {
+        if app.incognito.get_untracked() || self.saving.get_untracked() {
             return;
         }
         let is_edit = self.editing_id.get_untracked().is_some();
@@ -2837,7 +2917,7 @@ fn render_user_modal(app: AppState, ui: UserAdminUi) -> AnyView {
         d::el("stack", kids)
     });
     d::show_if_boxed(
-        Box::new(move || ui.modal_open.get()),
+        Box::new(move || !app.incognito.get() && ui.modal_open.get()),
         Box::new(move || {
             let title = if ui.editing_id.get_untracked().is_some() {
                 "Edit User"
@@ -2960,6 +3040,9 @@ fn render_users_invites_tab(app: AppState, st: ReqState) -> AnyView {
                         "Saving...",
                         Box::new(move || ui.def_saving.get()),
                         Box::new(move || {
+                            if app.incognito.get_untracked() {
+                                return;
+                            }
                             let Some(m) = parse_quota_num(&movie_draft.get_untracked(), 0, 10_000)
                             else {
                                 app.toast("danger", "Movie default quota must be 0–10000");
@@ -3137,6 +3220,9 @@ fn render_users_invites_tab(app: AppState, st: ReqState) -> AnyView {
                                             Box::new(move || del_disabled),
                                             del_title,
                                             Box::new(move || {
+                                                if app.incognito.get_untracked() {
+                                                    return;
+                                                }
                                                 let (uid, name) = del_sv.get_value();
                                                 app.confirm_delete(
                                                     "Delete User?",
@@ -3216,7 +3302,7 @@ fn render_users_invites_tab(app: AppState, st: ReqState) -> AnyView {
                                 Box::new(move || {
                                     let role = st.inv_role.get_untracked();
                                     let Some(max_uses) = invite_uses(&st.inv_max_uses.get_untracked()) else { return; };
-                                    if st.inv_creating.get_untracked() { return; }
+                                    if app.incognito.get_untracked() || st.inv_creating.get_untracked() { return; }
                                     st.inv_creating.set(true);
                                     run_api(
                                         "POST",
@@ -3314,6 +3400,9 @@ fn render_users_invites_tab(app: AppState, st: ReqState) -> AnyView {
                             "Revoke".to_string(),
                             id.is_empty(),
                             Box::new(move || {
+                                if app.incognito.get_untracked() {
+                                    return;
+                                }
                                 app.confirm_delete(
                                     "Revoke invite?",
                                     sub_del.clone(),
@@ -3613,7 +3702,7 @@ fn request_outcome(response: &Value) -> &'static str {
 
 fn render_discover_detail_modal(app: AppState, st: ReqState) -> AnyView {
     d::show_if_boxed(
-        Box::new(move || !st.selected_item.get().is_null()),
+        Box::new(move || !app.incognito.get() && !st.selected_item.get().is_null()),
         Box::new(move || {
             let receipt_view = d::show_if_boxed(
                 Box::new(move || st.receipt.get().is_some()),
@@ -4063,7 +4152,8 @@ fn render_discover_detail_modal(app: AppState, st: ReqState) -> AnyView {
                                             && st.req_seasons.with(|s| missing_seasons(s)))
                                 }),
                                 Box::new(move || {
-                                    if st.req_submitting.get_untracked()
+                                    if app.incognito.get_untracked()
+                                        || st.req_submitting.get_untracked()
                                         || st.detail_epoch.get_untracked() != selection
                                     {
                                         return;

@@ -269,7 +269,7 @@ impl SuggestionsState {
 
     #[inline(never)]
     fn submit_put(&self, app: AppState, body: Value, op: PutOp) {
-        if self.busy.get_untracked() {
+        if app.incognito.get_untracked() || self.busy.get_untracked() {
             return;
         }
         let req_epoch = self.epoch.get_untracked();
@@ -455,7 +455,11 @@ fn render_suggestion_row(
             },
             String::new(),
             busy,
-            Box::new(move || cb(discover_val.clone())),
+            Box::new(move || {
+                if !app.incognito.get_untracked() {
+                    cb(discover_val.clone());
+                }
+            }),
         ));
     }
 

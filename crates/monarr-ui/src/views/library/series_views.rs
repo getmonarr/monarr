@@ -1728,6 +1728,9 @@ pub(super) fn mass_tray(actions: CatalogActions, kind: &'static str) -> AnyView 
                 "btn sm ghost",
                 "Review removal",
                 Box::new(move || {
+                    if !actions.app.can_review_change() {
+                        return;
+                    }
                     let ids: Vec<String> = actions.targets.get_untracked().into_iter().collect();
                     if ids.is_empty() || actions.batch_busy.get_untracked() {
                         return;

@@ -732,6 +732,12 @@ runWithBrowserSession(async ({ page, base, errors }) => {
   const remove = page.locator('.batch-bar').getByRole('button', { name: 'Remove', exact: true });
   assert.equal(await remove.count(), 0);
   await page.locator('.batch-bar').getByRole('button', { name: 'Show all' }).click();
+  // Hidden names are not enough information to choose what to remove.
+  await page.getByRole('button', { name: 'Hide info', exact: true }).click();
+  await remove.click();
+  await page.getByText('Choose Show info, then try again to review what will change.', { exact: true }).waitFor();
+  assert.equal(await page.locator('.confirm-layer').count(), 0);
+  await page.getByRole('button', { name: 'Show info', exact: true }).click();
   await remove.click();
   console.log('PASS stable keyboard target and hidden-selection protection');
 
@@ -802,4 +808,39 @@ runWithBrowserSession(async ({ page, base, errors }) => {
   assert.ok(await cancelRequest.evaluate(el => el === document.activeElement));
   assert.deepEqual(errors, []);
   console.log('PASS request removal review, cancellation and focus restoration');
+
+  const portalHeader = page.locator('.portal-header');
+  const requestTitle = page.getByText('Glass Harbor', { exact: true });
+  const trackingDetails = page.getByRole('button', { name: 'Details', exact: true });
+  await requestTitle.waitFor();
+  await trackingDetails.waitFor();
+  await portalHeader.getByRole('button', { name: 'Hide info', exact: true }).click();
+  await requestTitle.waitFor({ state: 'hidden' });
+  await cancelRequest.waitFor({ state: 'hidden' });
+  await trackingDetails.waitFor({ state: 'hidden' });
+  await portalHeader.getByRole('button', { name: 'Show info', exact: true }).click();
+  await requestTitle.waitFor();
+  await cancelRequest.waitFor();
+  await trackingDetails.waitFor();
+  assert.equal(loadedAdmin, false);
+  assert.deepEqual(errors, []);
+  console.log('PASS requester privacy hides and restores the title and its actions');
+
+  await mock('issues', () => ({ items: [] }));
+  await page.goto(base + '/requests/issues');
+  const subject = page.getByRole('textbox', { name: 'Movie or episode', exact: true });
+  const problem = page.getByRole('textbox', { name: 'What went wrong?', exact: true });
+  const send = page.getByRole('button', { name: 'Send report', exact: true });
+  await subject.fill('Glass Harbor');
+  await problem.fill('The sound cuts out.');
+  await portalHeader.getByRole('button', { name: 'Hide info', exact: true }).click();
+  await subject.waitFor({ state: 'hidden' });
+  await problem.waitFor({ state: 'hidden' });
+  await send.waitFor({ state: 'hidden' });
+  await portalHeader.getByRole('button', { name: 'Show info', exact: true }).click();
+  await send.waitFor();
+  assert.equal(await subject.inputValue(), 'Glass Harbor');
+  assert.equal(await problem.inputValue(), 'The sound cuts out.');
+  assert.deepEqual(errors, []);
+  console.log('PASS issue drafts survive Private mode without offering to send a hidden draft');
 });

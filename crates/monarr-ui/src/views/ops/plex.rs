@@ -316,7 +316,7 @@ fn run_drift_link_action(
     ok_msg: String,
     on_done: Option<Box<dyn FnOnce()>>,
 ) {
-    if row_action_key.get_untracked().is_some() {
+    if !app.can_review_change() || row_action_key.get_untracked().is_some() {
         return;
     }
     row_action_key.set(Some(busy_key));
@@ -356,7 +356,7 @@ fn run_drift_ignore_action(
     ok_msg: String,
     on_done: Option<Box<dyn FnOnce()>>,
 ) {
-    if row_action_key.get_untracked().is_some() {
+    if !app.can_review_change() || row_action_key.get_untracked().is_some() {
         return;
     }
     row_action_key.set(Some(busy_key));
@@ -597,7 +597,7 @@ fn run_single_scan(
     path: Option<String>,
     sections: BTreeMap<String, String>,
 ) {
-    if scanning_key.get_untracked().is_some() {
+    if !app.can_review_change() || scanning_key.get_untracked().is_some() {
         return;
     }
     scanning_key.set(Some(row_key));
@@ -788,7 +788,9 @@ pub fn plex_workspace() -> AnyView {
         let cur = app.escape_tick.get();
         if cur != last_esc.get_untracked() {
             last_esc.set(cur);
-            resolve_target.set(None);
+            if !app.incognito.get_untracked() {
+                resolve_target.set(None);
+            }
         }
     }));
 
@@ -1093,7 +1095,30 @@ pub fn plex_workspace() -> AnyView {
                         vec![
                             render_kpi_strip(app, status, drift),
                             render_sessions_card(app, sessions_state),
-                            render_drift_workbench(app, drift_state),
+                            d::show_if(
+                                move || !app.incognito.get(),
+                                move || render_drift_workbench(app, drift_state),
+                            ),
+                            d::show_if(
+                                move || app.incognito.get(),
+                                move || {
+                                    d::el2(
+                                        "card",
+                                        d::div_s(
+                                            "field-hint",
+                                            "Turn off Private mode to review Plex library differences.",
+                                        ),
+                                        d::show_if(
+                                            move || drift_state.dry_run_scanning.get(),
+                                            move || {
+                                                d::btn("btn sm", "Cancel Plex scan", move || {
+                                                    drift_state.scan_cancel.set(true);
+                                                })
+                                            },
+                                        ),
+                                    )
+                                },
+                            ),
                             render_drift_resolve_modal(app, drift_state),
                         ],
                     )
@@ -2231,7 +2256,7 @@ fn render_drift_workbench(app: AppState, s: PlexDriftState) -> AnyView {
                             }
                         },
                         move || {
-                            if s.dry_run_scanning.get_untracked() {
+                            if !app.can_review_change() || s.dry_run_scanning.get_untracked() {
                                 return;
                             }
                             let items = items_for_dry.clone();
@@ -2439,6 +2464,9 @@ fn render_drift_workbench(app: AppState, s: PlexDriftState) -> AnyView {
                             move || !app.module_active("plex"),
                             move || btn_lbl.clone(),
                             move || {
+                                if !app.can_review_change() {
+                                    return;
+                                }
                                 app.danger_confirm.set(Some(DangerConfirmReq {
                                     title: "Empty Plex Section Trash?".to_string(),
                                     subtitle: lbl_confirm.clone(),
@@ -2538,6 +2566,9 @@ fn render_drift_workbench(app: AppState, s: PlexDriftState) -> AnyView {
                 move || !app.module_active("plex") || s.dry_run_scanning.get(),
                 move || crate::api::fmt_wrap("Apply Preview (", &apply_cnt, ")"),
                 move || {
+                    if !app.can_review_change() || s.dry_run_scanning.get_untracked() {
+                        return;
+                    }
                     let paths = resolved_paths.clone();
                     let n = paths.len();
                     s.scan_cancel.set(false);
@@ -2975,6 +3006,9 @@ fn render_drift_workbench(app: AppState, s: PlexDriftState) -> AnyView {
                             move || !rk_ok,
                             || "Resolve".to_string(),
                             move || {
+                                if !app.can_review_change() {
+                                    return;
+                                }
                                 let mut payload = tgt_item.clone();
                                 if let Some(obj) = payload.as_object_mut() {
                                     obj.set_val(
@@ -3054,6 +3088,9 @@ fn render_drift_workbench(app: AppState, s: PlexDriftState) -> AnyView {
                             move || !rk_ok,
                             || "Link".to_string(),
                             move || {
+                                if !app.can_review_change() {
+                                    return;
+                                }
                                 let mut payload = tgt_item.clone();
                                 if let Some(obj) = payload.as_object_mut() {
                                     obj.set_val("_bucket", Value::String("plex_only".into()));
@@ -3257,6 +3294,9 @@ fn render_drift_resolve_modal(app: AppState, s: PlexDriftState) -> AnyView {
     };
 
     ui_k::effect(Box::new(move || {
+        if app.incognito.get() {
+            return;
+        }
         let Some(tgt) = s.resolve_target.get() else {
             return;
         };
@@ -3304,7 +3344,8 @@ fn render_drift_resolve_modal(app: AppState, s: PlexDriftState) -> AnyView {
     }));
 
     ui_k::effect(Box::new(move || {
-        if s.resolve_target.get().is_none()
+        if app.incognito.get()
+            || s.resolve_target.get().is_none()
             || tab.get() != "link"
             || lib_loaded.get_untracked()
             || lib_loading.get_untracked()
@@ -3326,8 +3367,9 @@ fn render_drift_resolve_modal(app: AppState, s: PlexDriftState) -> AnyView {
         );
     }));
 
+    // Keep the draft signals alive while removing the dialog and its focus trap.
     d::show_if_boxed(
-        Box::new(move || s.resolve_target.get().is_some()),
+        Box::new(move || !app.incognito.get() && s.resolve_target.with(Option::is_some)),
         Box::new(move || {
             let Some(tgt) = s.resolve_target.get() else {
                 return d::empty();
@@ -3701,6 +3743,9 @@ fn render_drift_resolve_modal(app: AppState, s: PlexDriftState) -> AnyView {
                                             }),
                                             Box::new(move || applying_guid.get().is_some()),
                                             Box::new(move || {
+                                                if !app.can_review_change() || applying_guid.get_untracked().is_some() {
+                                                    return;
+                                                }
                                                 let g = guid_send.clone();
                                                 let n = name_send.clone();
                                                 let y = (c_yr > 0).then_some(c_yr as u16);
@@ -3762,6 +3807,9 @@ fn render_drift_resolve_modal(app: AppState, s: PlexDriftState) -> AnyView {
                     Box::new(move || refreshing_meta.get()),
                     Box::new(move || refreshing_meta.get() || rk_ref_dis.is_empty()),
                     Box::new(move || {
+                        if !app.can_review_change() || refreshing_meta.get_untracked() {
+                            return;
+                        }
                         refreshing_meta.set(true);
                         spawn_req_res(
                             "POST",

@@ -608,6 +608,8 @@ pub struct IncidentReview {
     pub allow_ui_merge: bool,
 }
 
+const PRIVATE_REVIEW_HELP: &str = "Choose Show info, then try again to review what will change.";
+
 #[derive(Clone, Debug)]
 pub struct DangerConfirmReq {
     pub title: String,
@@ -995,6 +997,11 @@ impl AppState {
     pub fn end_session_notifications(&self) {
         self.pr_merge_target.set(None);
         self.danger_confirm.set(None);
+        self.delete_target.set(None);
+        self.transfer_remove_target.set(None);
+        self.detail_target.set(None);
+        self.isearch_target.set(None);
+        self.find_add_open.set(None);
         self.setup_target.set(None);
         self.profile_target.set(None);
         self.request_filter.set(String::new());
@@ -1026,7 +1033,7 @@ impl AppState {
         self.next_toast_id.set(id + 1);
         let message = if self.incognito.get_untracked() {
             match message.as_str() {
-                "Copying is off in Private mode." => message,
+                "Copying is off in Private mode." | PRIVATE_REVIEW_HELP => message,
                 _ => match kind {
                     "ok" => "Done. Details hidden in Private mode.",
                     "danger" => "Couldn’t finish. Turn off Private mode to check the details.",
@@ -1106,6 +1113,19 @@ impl AppState {
         self.ui_scale.set(next.to_string());
         set_root_dataset("scale", next);
         set_stored("monarr_ui_scale", next, true);
+    }
+
+    /// Check at the point of action. A dialog opened before a privacy or
+    /// session change is no longer permission to act on a hidden selection.
+    pub(crate) fn can_review_change(&self) -> bool {
+        if !self.current_session() {
+            return false;
+        }
+        if self.incognito.get_untracked() {
+            self.toast("info", PRIVATE_REVIEW_HELP);
+            return false;
+        }
+        true
     }
 
     pub fn set_incognito(&self, on: bool) {

@@ -402,6 +402,12 @@ pub fn danger_confirm_modal() -> AnyView {
             busy.set(false);
             return dom::empty();
         };
+        // Confirmations can arrive from asynchronous previews as well as clicks.
+        // Retire a masked target before starting any additional review work.
+        if !app.can_review_change() {
+            app.danger_confirm.set(None);
+            return dom::empty();
+        }
         ack.set(false);
         action_error.set(String::new());
         let needs_preview = requires_scoped_preview(&req.endpoint);
@@ -461,7 +467,9 @@ pub fn danger_confirm_modal() -> AnyView {
 
         let req_exec = req.clone();
         let on_exec = move || {
-            if !ack.get_untracked()
+            if !preview_seq.is_current(req_seq)
+                || !app.can_review_change()
+                || !ack.get_untracked()
                 || busy.get_untracked()
                 || (needs_preview && (p_load.get_untracked() || p_blk.get_untracked()))
             {

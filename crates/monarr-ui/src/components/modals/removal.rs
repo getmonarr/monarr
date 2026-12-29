@@ -132,7 +132,8 @@ impl Review {
     }
 
     fn submit(self, app: AppState, ids: &[String]) {
-        if self.busy.get_untracked()
+        if !app.can_review_change()
+            || self.busy.get_untracked()
             || app
                 .delete_target
                 .get_untracked()
@@ -206,6 +207,9 @@ impl Review {
                     Ok(report) => format!("Removed {} of {n}. Review the remaining titles in your library before trying again.", i_field(&report,&["deleted_count"])),
                     Err(_) => "Removal could not be confirmed. Check your library and review the selection again.".into(),
                 };
+                if app.incognito.get_untracked() {
+                    app.toast("warn", &err);
+                }
                 self.error.set(err);
                 self.disk.set(false);
                 self.exclude.set(false);
@@ -328,11 +332,23 @@ pub(super) fn dialog(app: AppState) -> AnyView {
         busy: dom::sig_bool(false),
         generation: RwSignal::new(0),
     };
+    // Keep an in-flight review alive so a partial result can be read after unmasking.
+    k::effect(Box::new(move || {
+        if app.incognito.get() && app.delete_target.with_untracked(Option::is_some) {
+            r.confirm.set(false);
+            if !r.busy.get_untracked() {
+                app.delete_target.set(None);
+            }
+        }
+    }));
     k::effect(Box::new(move || {
         let _ = app.delete_target.get();
         r.load(app);
     }));
     k::dyn_v(Box::new(move || {
+        if app.incognito.get() {
+            return sk::empty();
+        }
         let Some(target) = app.delete_target.get() else {
             return sk::empty();
         };

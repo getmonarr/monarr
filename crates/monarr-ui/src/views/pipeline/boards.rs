@@ -1009,6 +1009,9 @@ impl Boards {
                         </p>
                         {d::show_if(any, move || {
                             d::btn("btn primary", "See what removing does", move || {
+                                if !app.can_review_change() {
+                                    return;
+                                }
                                 let hashes: Vec<String> =
                                     chosen.with_untracked(|c| c.keys().cloned().collect());
                                 if let Some(target) =

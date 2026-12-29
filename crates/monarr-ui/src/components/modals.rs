@@ -1670,6 +1670,9 @@ fn detail_drawer(app: AppState) -> AnyView {
                                     del_title.into(),
                                     del_label.into(),
                                     Box::new(move || {
+                                        if !app.can_review_change() {
+                                            return;
+                                        }
                                         app.delete_target.set(Some(crate::state::DeleteTarget {
                                             ids: vec![id_for_del.clone()],
                                             label: title_for_del.clone(),

@@ -823,6 +823,9 @@ pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
                                 "btn xs danger",
                                 "Delete",
                                 Box::new(move || {
+                                    if !app.can_review_change() {
+                                        return;
+                                    }
                                     dvr_del_target.set(Some(json!({
                                         "id": id_del,
                                         "title": t_del,
@@ -1019,8 +1022,13 @@ pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
         })),
     ]);
 
+    k::effect(Box::new(move || {
+        if app.incognito.get() && !dvr_del_busy.get() {
+            dvr_del_target.set(None);
+        }
+    }));
     let dvr_del_modal = k::show_if(
-        Box::new(move || dvr_del_target.get().is_some()),
+        Box::new(move || !app.incognito.get() && dvr_del_target.get().is_some()),
         Box::new(move || {
             let Some(tgt) = dvr_del_target.get() else {
                 return dom::empty();
@@ -1059,7 +1067,10 @@ pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
                     "Remove DVR entry only",
                     dvr_del_busy,
                     move || {
-                        if dvr_del_busy.get_untracked() || id_rec.is_empty() {
+                        if dvr_del_busy.get_untracked()
+                            || id_rec.is_empty()
+                            || !app.can_review_change()
+                        {
                             return;
                         }
                         dvr_del_busy.set(true);
@@ -1091,7 +1102,10 @@ pub(crate) fn view(ctx: LiveTvCtx) -> AnyView {
                     "Delete record & file",
                     dvr_del_busy,
                     move || {
-                        if dvr_del_busy.get_untracked() || id_both.is_empty() {
+                        if dvr_del_busy.get_untracked()
+                            || id_both.is_empty()
+                            || !app.can_review_change()
+                        {
                             return;
                         }
                         dvr_del_busy.set(true);

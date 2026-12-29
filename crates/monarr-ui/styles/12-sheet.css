@@ -3,6 +3,8 @@
 
 /* Type and controls */
 .headline.workspace-title { flex: 1 1 24rem; max-width: 60ch; font-size: clamp(1.75rem, 1.2rem + 1.6vw, 2.375rem); line-height: 1.12; font-weight: 640; letter-spacing: -.022em; text-wrap: balance; }
+/* A private summary stacks its count below the title. Do not reserve a row width as height. */
+:root[data-incognito="true"] .card.stack > .headline.workspace-title { flex: none; }
 .headline .quiet { color: var(--ink-3); }
 .sheet-head { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 14px; min-height: 40px; }
 .sheet-head > h3 { font-size: var(--text-base); font-weight: 640; color: var(--ink-1); }

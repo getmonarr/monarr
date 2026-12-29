@@ -131,7 +131,7 @@ impl St {
 
     #[inline(never)]
     fn submit_pause(self, app: AppState, hashes: Vec<String>) {
-        if self.pausing.get_untracked() || self.busy.get_untracked() {
+        if !app.can_review_change() || self.pausing.get_untracked() || self.busy.get_untracked() {
             return;
         }
         let ep = self.preview_epoch.get_untracked();
@@ -197,7 +197,10 @@ impl St {
 
     #[inline(never)]
     fn submit_remove(self, app: AppState, list: Vec<String>) {
-        if !self.ack.get_untracked() || untrack(move || self.unavailable()) {
+        if !app.can_review_change()
+            || !self.ack.get_untracked()
+            || untrack(move || self.unavailable())
+        {
             return;
         }
         let epoch = self.preview_epoch.get_untracked();
@@ -553,6 +556,16 @@ fn render_blocked(safety: &TransferRemoveSafetyUi, mut rows: Vec<Value>) -> AnyV
 pub(super) fn dialog(app: AppState) -> AnyView {
     let st = St::new();
 
+    // Changing the target also cancels pause checks and invalidates pending results.
+    k::effect(Box::new(move || {
+        if app.incognito.get() && app.transfer_remove_target.with_untracked(Option::is_some) {
+            st.ack.set(false);
+            if !untrack(move || st.locked()) {
+                app.transfer_remove_target.set(None);
+            }
+        }
+    }));
+
     k::effect(Box::new(move || {
         let rows = st.audit_matches.get();
         let dr = st.dry_run_preview.get();
@@ -770,7 +783,7 @@ pub(super) fn dialog(app: AppState) -> AnyView {
     }));
 
     k::show_if(
-        Box::new(move || app.transfer_remove_target.get().is_some()),
+        Box::new(move || !app.incognito.get() && app.transfer_remove_target.with(Option::is_some)),
         Box::new(move || {
             k::dyn_v(Box::new(move || {
                 let Some(target) = app.transfer_remove_target.get() else {

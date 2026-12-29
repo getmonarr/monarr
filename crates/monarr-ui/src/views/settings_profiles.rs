@@ -3018,6 +3018,15 @@ pub fn profiles_workspace() -> AnyView {
         delete_err: sig_str(""),
     };
 
+    crate::components::modals::ui_kit::effect(Box::new(move || {
+        if app.incognito.get() && ctx.delete_target.with_untracked(Option::is_some) {
+            ctx.delete_ack.set(false);
+            if !ctx.delete_busy.get_untracked() {
+                ctx.delete_target.set(None);
+            }
+        }
+    }));
+
     let last_esc = RwSignal::new(app.escape_tick.get_untracked());
     crate::components::modals::ui_kit::effect(Box::new(move || {
         let esc = app.escape_tick.get();
@@ -3480,6 +3489,9 @@ fn run_yaml_import(ctx: ProfilesCtx, dry_run: bool) {
 }
 
 fn open_qp_delete(ctx: ProfilesCtx, id: String, label: String) {
+    if !ctx.app.can_review_change() || ctx.delete_busy.get_untracked() {
+        return;
+    }
     let k = ctx.kind.get_untracked();
     let others: Vec<(String, String)> = ctx
         .qp
@@ -3496,12 +3508,7 @@ fn open_qp_delete(ctx: ProfilesCtx, id: String, label: String) {
             }
         })
         .collect();
-    ctx.delete_reassign.set(
-        others
-            .first()
-            .map(|(pid, _)| pid.clone())
-            .unwrap_or_default(),
-    );
+    ctx.delete_reassign.set(String::new());
     ctx.delete_ack.set(false);
     ctx.delete_err.set(String::new());
     ctx.delete_target.set(Some(DeleteTarget {
@@ -3513,6 +3520,9 @@ fn open_qp_delete(ctx: ProfilesCtx, id: String, label: String) {
 }
 
 fn open_simple_delete(ctx: ProfilesCtx, kind: DeleteKind, id: String, label: String) {
+    if !ctx.app.can_review_change() || ctx.delete_busy.get_untracked() {
+        return;
+    }
     ctx.delete_reassign.set(String::new());
     ctx.delete_ack.set(false);
     ctx.delete_err.set(String::new());
@@ -4631,6 +4641,9 @@ fn render_yaml_import_modal(ctx: ProfilesCtx) -> AnyView {
 #[inline(never)]
 fn render_delete_confirm_modal(ctx: ProfilesCtx) -> AnyView {
     sk::dyn_v(move || {
+        if ctx.app.incognito.get() {
+            return sk::empty();
+        }
         let Some(target) = ctx.delete_target.get() else {
             return sk::empty();
         };
@@ -4659,11 +4672,8 @@ fn render_delete_confirm_modal(ctx: ProfilesCtx) -> AnyView {
                 })
                 .count();
             impact_note = format!(" Referenced in {scored_in} loaded quality profile(s).");
-        } else if target.kind == DeleteKind::QualityProfile {
-            impact_note = format!(
-                " {} alternative profile(s) available for reassignment.",
-                target.reassign_options.len()
-            );
+        } else if target.kind == DeleteKind::QualityProfile && target.reassign_options.is_empty() {
+            impact_note = " If this profile is in use, create a replacement first.".to_string();
         }
         let mut kids: Vec<AnyView> = vec![crate::components::dom::el1(
             "banner warn",
@@ -4683,26 +4693,27 @@ fn render_delete_confirm_modal(ctx: ProfilesCtx) -> AnyView {
         if target.kind == DeleteKind::QualityProfile && !target.reassign_options.is_empty() {
             let mut opts = vec![(
                 "".to_string(),
-                "Do not reassign (fail if in use)".to_string(),
+                "Delete only if unused".to_string(),
             )];
             opts.extend(target.reassign_options.clone());
             kids.push(crate::components::dom::el3(
                 "field",
-                sk::label_for(
-                    "qp-del-reassign",
-                    "Reassign In-Use Library Items To".to_string(),
-                ),
+                sk::label_for("qp-del-reassign", "Replacement profile".to_string()),
                 sk::select_ex(
                     "qp-del-reassign",
                     "",
-                    "Reassign in-use library items to",
+                    "Replacement profile",
                     Box::new(move || ctx.delete_reassign.get()),
-                    Box::new(move |v| ctx.delete_reassign.set(v)),
+                    Box::new(move |v| {
+                        ctx.delete_reassign.set(v);
+                        ctx.delete_ack.set(false);
+                        ctx.delete_err.set(String::new());
+                    }),
                     Box::new(move || opts.clone()),
                 ),
                 crate::components::dom::div_s(
                     "field-hint",
-                    "Select a fallback quality profile if any series/movies reference this one",
+                    "Choose a replacement to move affected titles and collections before deletion.",
                 ),
             ));
         }
@@ -4716,16 +4727,16 @@ fn render_delete_confirm_modal(ctx: ProfilesCtx) -> AnyView {
             }
         }));
         kids.push(sig_check(
-            "Phase-2 Confirm: permanently delete this entry",
+            "I understand that this deletion is permanent.",
             ctx.delete_ack,
         ));
 
         let foot = crate::components::dom::el2(
             "flex wrap",
-            sk::btn_dis(
-                "btn",
-                "Cancel".to_string(),
-                ctx.delete_busy.get_untracked(),
+            sk::btn_dyn(
+                || "btn",
+                move || ctx.delete_busy.get(),
+                || "Cancel".to_string(),
                 move || {
                     if !ctx.delete_busy.get_untracked() {
                         ctx.delete_target.set(None);
@@ -4743,6 +4754,12 @@ fn render_delete_confirm_modal(ctx: ProfilesCtx) -> AnyView {
                     }
                 },
                 move || {
+                    if !ctx.app.can_review_change()
+                        || ctx.delete_busy.get_untracked()
+                        || !ctx.delete_ack.get_untracked()
+                    {
+                        return;
+                    }
                     let Some(cur) = ctx.delete_target.get_untracked() else {
                         return;
                     };

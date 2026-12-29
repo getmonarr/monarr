@@ -259,7 +259,11 @@ pub(super) fn card(
                 "btn sm",
                 "Remove",
                 "Review and remove this transfer",
-                move || app.transfer_remove_target.set(Some(target.clone())),
+                move || {
+                    if app.can_review_change() {
+                        app.transfer_remove_target.set(Some(target.clone()));
+                    }
+                },
             ));
         }
         (
@@ -469,7 +473,11 @@ fn peer_actions(
                     class,
                     "Remove",
                     "Review and remove this transfer",
-                    move || app.transfer_remove_target.set(Some(target.clone())),
+                    move || {
+                        if app.can_review_change() {
+                            app.transfer_remove_target.set(Some(target.clone()));
+                        }
+                    },
                 )
             })
         };
