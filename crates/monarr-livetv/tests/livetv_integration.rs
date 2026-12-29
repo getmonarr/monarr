@@ -4116,24 +4116,34 @@ async fn vod_filtered_catalog_and_sequential_queue_download() {
     let part = dir.path().join(format!("staging/vod/{failed_id}.part"));
     assert!(row.error_msg.unwrap().contains("publication failed"));
     assert_eq!(std::fs::read(&part).unwrap(), b"MOVIEBYTES!");
-    assert!(engine
-        .livetv_vod_delete_download(failed_id, true)
-        .await
-        .is_err());
-    assert!(engine
-        .db()
-        .get_livetv_vod_download(failed_id)
-        .await
-        .unwrap()
-        .is_some());
-    engine
-        .livetv_vod_delete_download(failed_id, false)
-        .await
-        .unwrap();
-    assert_eq!(std::fs::read(&part).unwrap(), b"MOVIEBYTES!");
+    for delete_file in [true, false] {
+        assert!(matches!(
+            engine
+                .livetv_vod_delete_download(failed_id, delete_file)
+                .await,
+            Err(monarr_core::MonarrError::Policy(_))
+        ));
+        assert!(engine
+            .db()
+            .get_livetv_vod_download(failed_id)
+            .await
+            .unwrap()
+            .is_some());
+        assert_eq!(std::fs::read(&part).unwrap(), b"MOVIEBYTES!");
+    }
     assert_eq!(std::fs::read(parent).unwrap(), b"other");
 
     srv.abort();
+    // Once the destination is available, retry recovers those bytes offline.
+    std::fs::remove_file(parent).unwrap();
+    let recovered = engine
+        .livetv_vod_queue_download(json!({ "vod_id": "vod-q-1" }))
+        .await
+        .unwrap();
+    assert_eq!(recovered["id"], failed_id);
+    assert_eq!(recovered["status"], "completed");
+    assert_eq!(std::fs::read(&dest).unwrap(), b"MOVIEBYTES!");
+    assert!(!part.exists());
 }
 
 #[cfg(unix)]

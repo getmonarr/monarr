@@ -17,6 +17,7 @@ use monarr_db::MediaFileEntry;
 use monarr_kernel::{send_with_ssrf_redirects_with_policy, IpScopePolicy, MAX_SSRF_REDIRECT_HOPS};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -29,6 +30,27 @@ use uuid::Uuid;
 
 static ACTIVE_VOD_DOWNLOADS: LazyLock<Mutex<HashMap<String, (String, CancellationToken)>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+
+// One daemon owns the queue. A fixed set of locks keeps simultaneous saves
+// of the same movie or episode together without storing a lock per title.
+static VOD_QUEUE_LOCKS: [tokio::sync::Mutex<()>; 64] =
+    [const { tokio::sync::Mutex::const_new(()) }; 64];
+
+fn vod_queue_lock(mapping_id: &str, external_id: &str) -> &'static tokio::sync::Mutex<()> {
+    let mut key = DefaultHasher::new();
+    (mapping_id, external_id).hash(&mut key);
+    &VOD_QUEUE_LOCKS[key.finish() as usize % VOD_QUEUE_LOCKS.len()]
+}
+
+async fn require_missing_vod_output(path: &Path) -> Result<()> {
+    match tokio::fs::symlink_metadata(path).await {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
+        Ok(_) => Err(MonarrError::Policy(
+            "This entry is needed for recovery. Check the saved file before removing it.".into(),
+        )),
+    }
+}
 
 struct ActiveVodDownloadGuard(String);
 
@@ -97,8 +119,10 @@ async fn verify_vod_registration_intact(
     if file.path != final_path {
         return Ok(false);
     }
-    let Ok(meta) = tokio::fs::symlink_metadata(final_path).await else {
-        return Ok(false);
+    let meta = match tokio::fs::symlink_metadata(final_path).await {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e.into()),
     };
     Ok(matches_vod_file_identity(&meta, file))
 }
@@ -210,8 +234,7 @@ impl LiveTvEngine {
         let downloads = self
             .db
             .list_livetv_vod_downloads_for_mappings(std::slice::from_ref(&mapping.id))
-            .await
-            .unwrap_or_default();
+            .await?;
 
         Ok(json!({
             "vod": mapping,
@@ -231,25 +254,23 @@ impl LiveTvEngine {
         let resolved = resolve_vod_media(self, &vod_id, episode_id.as_deref()).await?;
 
         let external_id = episode_id
-            .clone()
+            .filter(|_| resolved.mapping.vod_kind.eq_ignore_ascii_case("series"))
             .unwrap_or_else(|| resolved.mapping.external_id.clone());
         let title = opt_nonempty_str(req.get("title")).unwrap_or(resolved.title);
         let season_num = req.get("season_num").and_then(Value::as_i64);
         let episode_num = req.get("episode_num").and_then(Value::as_i64);
 
+        let queue_lock = vod_queue_lock(&resolved.mapping.id, &external_id)
+            .lock()
+            .await;
         let existing = self
             .db
             .list_livetv_vod_downloads_for_item(&resolved.mapping.id, &external_id)
             .await?;
         let mut retry_failed_row: Option<LiveTvVodDownloadRow> = None;
         for dup in existing {
-            if matches!(dup.status.as_str(), "queued" | "downloading") {
-                return serde_json::to_value(dup).map_err(|e| MonarrError::Internal(e.to_string()));
-            }
-            if dup.status == "completed"
-                && verify_vod_registration_intact(self, &dup)
-                    .await
-                    .unwrap_or(false)
+            if matches!(dup.status.as_str(), "queued" | "downloading" | "importing")
+                || (dup.status == "completed" && verify_vod_registration_intact(self, &dup).await?)
             {
                 return serde_json::to_value(dup).map_err(|e| MonarrError::Internal(e.to_string()));
             }
@@ -258,24 +279,39 @@ impl LiveTvEngine {
             }
         }
 
-        let job_id = if let Some(failed) = retry_failed_row {
-            if failed.output_path.is_some() {
-                if let Ok(recovered) = self.livetv_vod_recover_download(&failed.id).await {
-                    return Ok(recovered);
-                }
-            }
+        let job_id = if let Some(ref failed) = retry_failed_row {
             let active = ACTIVE_VOD_DOWNLOADS
                 .lock()
-                .ok()
-                .is_some_and(|g| g.contains_key(&failed.id));
+                .map_err(|_| MonarrError::Internal("active VOD lock poisoned".into()))?
+                .contains_key(&failed.id);
             if active {
                 return serde_json::to_value(failed)
                     .map_err(|e| MonarrError::Internal(e.to_string()));
             }
-            let stale_part = staging_vod_dir(self).join(format!("{}.part", failed.id));
-            let _ = tokio::fs::remove_file(&stale_part).await;
-            let _ = self.db.delete_livetv_vod_download(&failed.id).await?;
-            failed.id
+            if failed.output_path.is_some() {
+                return self.livetv_vod_recover_download(&failed.id).await;
+            }
+            // A failed publication can leave the entire movie in staging.
+            // Retry is never permission to discard or publish unknown bytes.
+            let part = staging_vod_dir(self).join(format!("{}.part", failed.id));
+            match tokio::fs::symlink_metadata(&part).await {
+                Ok(meta) if meta.is_file()
+                    && failed.bytes_downloaded > 0
+                    && failed.total_bytes.map_or_else(
+                        || failed.error_msg.as_deref().is_some_and(|msg| msg.starts_with("VOD publication failed,")),
+                        |total| total == failed.bytes_downloaded,
+                    )
+                    && u64::try_from(failed.bytes_downloaded) == Ok(meta.len()) =>
+                {
+                    return self.livetv_vod_recover_download(&failed.id).await;
+                }
+                Ok(_) => return Err(MonarrError::Policy(
+                    "The saved download could not be verified. Check the staged file before trying again.".into(),
+                )),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+            failed.id.clone()
         } else {
             format!("vdl-{}", &Uuid::new_v4().simple().to_string()[..12])
         };
@@ -299,7 +335,44 @@ impl LiveTvEngine {
             created_at: now.clone(),
             updated_at: now,
         };
-        self.db.insert_livetv_vod_download(&row).await?;
+        if let Some(failed) = retry_failed_row {
+            // Keep the original row if another action changed it or the
+            // retry fails. A delete followed by an insert can lose it.
+            let retry = row.clone();
+            self.db
+                .with_conn(move |conn| {
+                    let updated = conn
+                        .execute(
+                            "UPDATE livetv_vod_downloads
+                     SET status='queued', bytes_downloaded=0, total_bytes=NULL, error_msg=NULL,
+                         title=?2, season_num=?3, episode_num=?4, container_ext=?5,
+                         created_at=?6, updated_at=?6
+                     WHERE id=?1 AND status='failed' AND output_path IS NULL
+                       AND updated_at=?7 AND source_id=?8",
+                            monarr_db::rusqlite::params![
+                                retry.id,
+                                retry.title,
+                                retry.season_num,
+                                retry.episode_num,
+                                retry.container_ext,
+                                retry.created_at,
+                                failed.updated_at,
+                                retry.source_id,
+                            ],
+                        )
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    if updated != 1 {
+                        return Err(MonarrError::Policy(
+                            "This download changed. Refresh the list before trying again.".into(),
+                        ));
+                    }
+                    Ok(())
+                })
+                .await?;
+        } else {
+            self.db.insert_livetv_vod_download(&row).await?;
+        }
+        drop(queue_lock);
 
         let dummy = CancellationToken::new();
         self.run_vod_download_tick(&dummy).await;
@@ -319,34 +392,50 @@ impl LiveTvEngine {
     }
 
     pub async fn livetv_vod_cancel_download(&self, id: &str) -> Result<Value> {
+        let before = self
+            .db
+            .get_livetv_vod_download(id)
+            .await?
+            .ok_or_else(|| MonarrError::NotFound(format!("VOD download '{id}' not found")))?;
+        let _queue_lock = vod_queue_lock(&before.mapping_id, &before.external_id)
+            .lock()
+            .await;
         let dl = self
             .db
             .get_livetv_vod_download(id)
             .await?
             .ok_or_else(|| MonarrError::NotFound(format!("VOD download '{id}' not found")))?;
 
+        if !matches!(dl.status.as_str(), "queued" | "downloading")
+            || dl.mapping_id != before.mapping_id
+            || dl.external_id != before.external_id
+        {
+            return Ok(json!({ "cancelled": false, "id": id, "status": dl.status }));
+        }
         let tok_opt = ACTIVE_VOD_DOWNLOADS
             .lock()
-            .ok()
-            .and_then(|g| g.get(id).map(|(_, t)| t.clone()));
+            .map_err(|_| MonarrError::Internal("active VOD lock poisoned".into()))?
+            .get(id)
+            .map(|(_, t)| t.clone());
         if let Some(tok) = tok_opt {
             tok.cancel();
             return Ok(json!({ "cancelled": true, "id": id, "was_active": true }));
         }
-        if matches!(dl.status.as_str(), "queued" | "downloading") {
-            self.db
-                .update_livetv_vod_download_progress(
-                    id,
-                    "cancelled",
-                    dl.bytes_downloaded,
-                    dl.total_bytes,
-                    None,
-                    None,
-                )
-                .await?;
-            return Ok(json!({ "cancelled": true, "id": id, "was_active": false }));
-        }
-        Ok(json!({ "cancelled": false, "id": id, "status": dl.status }))
+        // A worker might have finished after the read and before the active
+        // registry check. Never overwrite its terminal result.
+        let id = id.to_owned();
+        let cancelled = self
+            .db
+            .with_conn(move |conn| {
+                let count = conn.execute(
+                "UPDATE livetv_vod_downloads SET status='cancelled', error_msg=NULL, updated_at=?2
+                 WHERE id=?1 AND status IN ('queued', 'downloading') AND updated_at=?3",
+                monarr_db::rusqlite::params![dl.id, Utc::now().to_rfc3339(), dl.updated_at],
+            ).map_err(|e| MonarrError::Database(e.to_string()))?;
+                Ok(count == 1)
+            })
+            .await?;
+        Ok(json!({ "cancelled": cancelled, "id": id, "was_active": false }))
     }
 
     pub async fn livetv_vod_delete_download(&self, id: &str, delete_file: bool) -> Result<Value> {
@@ -360,18 +449,45 @@ impl LiveTvEngine {
         delete_file: bool,
         discard_partial: bool,
     ) -> Result<Value> {
-        let dl = self
+        let before = self
             .db
             .get_livetv_vod_download(id)
             .await?
             .ok_or_else(|| MonarrError::NotFound(format!("VOD download '{id}' not found")))?;
+        // A retry can reuse this ID while deletion is waiting for the lock.
+        let _queue_lock = vod_queue_lock(&before.mapping_id, &before.external_id)
+            .lock()
+            .await;
+        let dl = self
+            .db
+            .get_livetv_vod_download(id)
+            .await?
+            .filter(|current| {
+                current.status == before.status
+                    && current.updated_at == before.updated_at
+                    && current.mapping_id == before.mapping_id
+                    && current.external_id == before.external_id
+            })
+            .ok_or_else(|| {
+                MonarrError::Policy(
+                    "This download changed. Refresh the list before trying again.".into(),
+                )
+            })?;
 
         if ACTIVE_VOD_DOWNLOADS
             .lock()
-            .is_ok_and(|g| g.contains_key(id))
+            .map_err(|_| MonarrError::Internal("active VOD lock poisoned".into()))?
+            .contains_key(id)
         {
             return Err(MonarrError::Policy(
                 "cancel the download and wait for it to stop before deleting it".into(),
+            ));
+        }
+
+        // Removing the only record for an unregistered file would orphan it.
+        if !delete_file && dl.status != "completed" && dl.output_path.is_some() {
+            return Err(MonarrError::Policy(
+                "This file still needs recovery. Check the destination drive and retry the download.".into(),
             ));
         }
 
@@ -394,13 +510,12 @@ impl LiveTvEngine {
             } else {
                 false
             }
-        } else if delete_file && tokio::fs::try_exists(&part_path).await? {
-            return Err(MonarrError::Policy(
-                "VOD staging retained for recovery".into(),
-            ));
         } else {
             false
         };
+        if !deleted_file && dl.status != "completed" {
+            require_missing_vod_output(&part_path).await?;
+        }
         let deleted = self.db.delete_livetv_vod_download(id).await?;
         Ok(json!({ "deleted": deleted, "deleted_file": deleted_file }))
     }
@@ -577,6 +692,25 @@ impl LiveTvEngine {
         serde_json::to_value(&updated).map_err(|e| MonarrError::Internal(e.to_string()))
     }
 
+    // A snapshot from a previous tick can outlive a cancel, deletion, retry or completion.
+    async fn claim_queued_download(&self, dl: &LiveTvVodDownloadRow) -> Result<bool> {
+        let id = dl.id.clone();
+        let seen = dl.updated_at.clone();
+        self.db
+            .with_conn(move |conn| {
+                let count = conn
+                    .execute(
+                        "UPDATE livetv_vod_downloads
+                 SET status='downloading', bytes_downloaded=0, error_msg=NULL, updated_at=?2
+                 WHERE id=?1 AND status='queued' AND updated_at=?3",
+                        monarr_db::rusqlite::params![id, Utc::now().to_rfc3339(), seen],
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                Ok(count == 1)
+            })
+            .await
+    }
+
     /// Periodic 5-second worker: runs at most 1 active VOD download per `source_id`.
     pub(crate) async fn run_vod_download_tick(&self, app_cancel: &CancellationToken) {
         let Ok(queued) = self.db.list_queued_livetv_vod_downloads().await else {
@@ -591,6 +725,7 @@ impl LiveTvEngine {
             if started_this_tick.contains(&dl.source_id) {
                 continue;
             }
+            let _queue_lock = vod_queue_lock(&dl.mapping_id, &dl.external_id).lock().await;
             let user_cancel = {
                 let Ok(mut g) = ACTIVE_VOD_DOWNLOADS.lock() else {
                     continue;
@@ -602,23 +737,22 @@ impl LiveTvEngine {
                 g.insert(dl.id.clone(), (dl.source_id.clone(), tok.clone()));
                 tok
             };
+            // Reserve the source only while a claim or transfer actually owns it.
+            let active = ActiveVodDownloadGuard(dl.id.clone());
+            match self.claim_queued_download(&dl).await {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(e) => {
+                    warn!(download_id = %dl.id, error = %e, "could not claim queued VOD download");
+                    continue;
+                }
+            }
             started_this_tick.insert(dl.source_id.clone());
-
-            let _ = self
-                .db
-                .update_livetv_vod_download_progress(
-                    &dl.id,
-                    "downloading",
-                    0,
-                    dl.total_bytes,
-                    None,
-                    None,
-                )
-                .await;
 
             let eng = self.clone();
             let app_tok = app_cancel.child_token();
             tokio::spawn(async move {
+                let _guard = active;
                 execute_vod_download(eng, dl, user_cancel, app_tok).await;
             });
         }
@@ -631,7 +765,6 @@ async fn execute_vod_download(
     user_cancel: CancellationToken,
     app_cancel: CancellationToken,
 ) {
-    let _guard = ActiveVodDownloadGuard(row.id.clone());
     let part_path = staging_vod_dir(&engine).join(format!("{}.part", row.id));
 
     let res = run_vod_download_transfer(&engine, &row, &part_path, &user_cancel, &app_cancel).await;
@@ -995,7 +1128,8 @@ async fn run_vod_download_transfer_with_limits(
                     part_path.display()
                 ),
                 bytes_downloaded,
-                total_bytes,
+                // A clean EOF and sync establish the final size even for a chunked stream.
+                Some(bytes_downloaded),
             )
         })?;
 
@@ -1202,11 +1336,11 @@ mod tests {
             .await
             .unwrap();
 
-        let first = engine
-            .livetv_vod_queue_download(json!({ "vod_id": "vod-rep-1" }))
-            .await
-            .unwrap();
+        let save = || engine.livetv_vod_queue_download(json!({ "vod_id": "vod-rep-1" }));
+        let (first, simultaneous) = tokio::join!(save(), save());
+        let first = first.unwrap();
         let first_id = first["id"].as_str().unwrap().to_string();
+        assert_eq!(simultaneous.unwrap()["id"], first_id);
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 if matches!(
@@ -1236,6 +1370,45 @@ mod tests {
                 .unwrap()
                 .len(),
             1
+        );
+
+        // A second client can arrive while a completed transfer is being registered.
+        engine
+            .db()
+            .update_livetv_vod_download_progress(&first_id, "importing", 11, Some(11), None, None)
+            .await
+            .unwrap();
+        let importing = engine
+            .livetv_vod_queue_download(json!({
+                "vod_id": "vod-rep-1", "episode_id": "ignored-for-movies"
+            }))
+            .await
+            .unwrap();
+        assert_eq!(importing["id"], first_id);
+        assert_eq!(importing["status"], "importing");
+
+        // A registration retry must keep its saved file and row on a byte mismatch.
+        engine
+            .db()
+            .update_livetv_vod_download_progress(&first_id, "failed", 11, Some(12), None, None)
+            .await
+            .unwrap();
+        assert!(matches!(save().await, Err(MonarrError::Storage(_))));
+        assert!(matches!(
+            engine.livetv_vod_delete_download(&first_id, false).await,
+            Err(MonarrError::Policy(_))
+        ));
+        let retained = engine
+            .db()
+            .get_livetv_vod_download(&first_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(retained.status, "failed");
+        assert!(!engine.claim_queued_download(&retained).await.unwrap());
+        assert_eq!(
+            std::fs::read(retained.output_path.unwrap()).unwrap(),
+            b"VODBYTES123"
         );
 
         // Partial .part file must be rejected on recovery and retained on disk.
@@ -1406,12 +1579,19 @@ mod tests {
         .expect("expected failed first VOD download");
         assert!(engine.db().list_media_files(None).await.unwrap().is_empty());
 
-        // Retrying the failed download reuses the same download ID and completes once cleanly.
-        let retried = engine
-            .livetv_vod_queue_download(json!({ "vod_id": "vod-retry-1" }))
-            .await
-            .unwrap();
-        assert_eq!(retried["id"], job_id);
+        // Retry cannot discard unknown bytes left in staging.
+        let save = || engine.livetv_vod_queue_download(json!({ "vod_id": "vod-retry-1" }));
+        let part = staging.join("vod").join(format!("{job_id}.part"));
+        std::fs::create_dir_all(part.parent().unwrap()).unwrap();
+        std::fs::write(&part, b"PART").unwrap();
+        assert!(matches!(save().await, Err(MonarrError::Policy(_))));
+        assert_eq!(std::fs::read(&part).unwrap(), b"PART");
+        std::fs::remove_file(part).unwrap();
+
+        // Concurrent clean retries reuse the same row and transfer only once.
+        let (retried, simultaneous) = tokio::join!(save(), save());
+        assert_eq!(retried.unwrap()["id"], job_id);
+        assert_eq!(simultaneous.unwrap()["id"], job_id);
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 if matches!(
@@ -1424,6 +1604,7 @@ mod tests {
         })
         .await
         .expect("retried VOD download timed out");
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
 
         let repeated = engine
             .livetv_vod_queue_download(json!({ "vod_id": "vod-retry-1" }))
