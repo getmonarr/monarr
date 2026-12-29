@@ -650,28 +650,25 @@ fn tool_runs_ok(bin: &str, args: &[&str]) -> bool {
 }
 
 fn sandbox_launcher_present() -> bool {
-    if cfg!(target_os = "macos") {
-        Path::new("/usr/bin/sandbox-exec").is_file()
-    } else if cfg!(target_os = "linux") {
-        Path::new("/usr/bin/bwrap").is_file()
-    } else {
-        false
-    }
+    #[cfg(unix)]
+    return super::archive_worker::binary().is_some();
+    #[cfg(not(unix))]
+    false
 }
 
-/// Opt-in integration test exercising genuine CPU HLS playback (`libx264`),
-/// offline FFmpeg conversion, and `par2` repair (when `par2` + OS sandbox are
-/// present, or required via `MONARR_REQUIRE_PAR2=1`) on a single
-/// `MonarrRuntime` and `SharedAdmissionController`.
+/// Exercise CPU HLS playback and offline conversion on a single
+/// `MonarrRuntime` and `SharedAdmissionController`. Include Rust PAR2 repair
+/// when the fixture generator, MONARR_TEST_WORKER_BIN and platform isolation
+/// are present, or require it with `MONARR_REQUIRE_PAR2=1`.
 ///
 /// Guarded by `MONARR_TEST_EXTERNAL_TOOLS=1` so default `cargo test` runs do
-/// not fail when `ffmpeg`, `ffprobe`, or `par2` are absent.
+/// not fail when the `ffmpeg` or `par2` fixture generators are absent.
 #[tokio::test]
 async fn external_tools_overlap_cpu_hls_offline_transcode_and_par2_repair() {
     if std::env::var_os("MONARR_TEST_EXTERNAL_TOOLS").is_none() {
         return;
     }
-    if !tool_runs_ok("ffmpeg", &["-version"]) || !tool_runs_ok("ffprobe", &["-version"]) {
+    if !tool_runs_ok("ffmpeg", &["-version"]) {
         return;
     }
     let require_par2 = std::env::var_os("MONARR_REQUIRE_PAR2").is_some_and(|v| v == "1");
@@ -679,7 +676,7 @@ async fn external_tools_overlap_cpu_hls_offline_transcode_and_par2_repair() {
     if require_par2 {
         assert!(
             par2_available,
-            "MONARR_REQUIRE_PAR2=1 requires par2 and an OS sandbox launcher"
+            "requires par2 fixture generator, MONARR_TEST_WORKER_BIN and platform isolation"
         );
     }
 
@@ -798,14 +795,24 @@ async fn external_tools_overlap_cpu_hls_offline_transcode_and_par2_repair() {
     cfg.web.auth_token = Some(SecretString::new("pressure-ext-secret"));
     cfg.mediaserver.hw_accel = HwAccelMode::None;
     cfg.mediaserver.ffmpeg_bin = "ffmpeg".to_string();
-    cfg.media.ffprobe_bin = "ffprobe".to_string();
+    cfg.media.ffprobe_bin = "native".to_string();
     cfg.storage.media_roots = vec![media_root.clone()];
     cfg.media.movie_root = media_root.clone();
     cfg.usenet.download_dir = usenet_dir.clone();
     cfg.usenet.verify_par2 = par2_available;
     cfg.usenet.processing.enabled = par2_available;
     cfg.usenet.processing.repair = par2_available;
-    cfg.usenet.processing.par2_bin = "par2".to_string();
+    cfg.usenet.processing.par2_bin = "monarr-par2".to_string();
+    #[cfg(unix)]
+    let _archive_worker = if par2_available {
+        Some(
+            super::archive_worker::attach(&mut cfg.usenet)
+                .await
+                .expect("attach native worker"),
+        )
+    } else {
+        None
+    };
     cfg.usenet.servers = vec![NntpServerConfig {
         name: "loopback".to_string(),
         host: "127.0.0.1".to_string(),
@@ -1173,7 +1180,7 @@ async fn par2_copy_on_write_repair_publishes_verified_manifest_and_preserves_raw
     if require_par2 {
         assert!(
             par2_available,
-            "MONARR_REQUIRE_PAR2=1 requires par2 and an OS sandbox launcher"
+            "requires par2 fixture generator, MONARR_TEST_WORKER_BIN and platform isolation"
         );
     } else if !par2_available {
         return;
@@ -1242,7 +1249,17 @@ async fn par2_copy_on_write_repair_publishes_verified_manifest_and_preserves_raw
     cfg.usenet.verify_par2 = true;
     cfg.usenet.processing.enabled = true;
     cfg.usenet.processing.repair = true;
-    cfg.usenet.processing.par2_bin = "par2".to_string();
+    cfg.usenet.processing.par2_bin = "monarr-par2".to_string();
+    #[cfg(unix)]
+    let _archive_worker = if par2_available {
+        Some(
+            super::archive_worker::attach(&mut cfg.usenet)
+                .await
+                .expect("attach native worker"),
+        )
+    } else {
+        None
+    };
     cfg.usenet.servers = vec![NntpServerConfig {
         name: "loopback".to_string(),
         host: "127.0.0.1".to_string(),
@@ -1346,12 +1363,11 @@ async fn unified_postprocess_stages_recover_across_two_restarts_and_drain_permit
     let media_root = root.join("media");
     std::fs::create_dir_all(&media_root).expect("create media root");
 
-    let movie_file = media_root.join("Unified.Stage.Movie.2026.mkv");
-    // Valid Matroska EBML magic header + non-zero payload so offline header/tail check succeeds
-    // even when external ffprobe is omitted via use_ffprobe=false.
-    let mut mkv_payload = vec![0x1A, 0x45, 0xDF, 0xA3];
-    mkv_payload.extend_from_slice(&vec![0x42u8; 4092]);
-    std::fs::write(&movie_file, &mkv_payload).expect("write test mkv");
+    let movie_file = media_root.join("Unified.Stage.Movie.2026.mp4");
+    // Both tracks must decode successfully on every boot without helper tools.
+    let mp4_payload =
+        include_bytes!("../../../../../crates/monarr-probe/tests/fixtures/gray-silence.mp4");
+    std::fs::write(&movie_file, mp4_payload).expect("write test MP4");
 
     let missing_ffprobe = root.join("missing-ffprobe-offline");
     let make_cfg = || {
@@ -1361,6 +1377,7 @@ async fn unified_postprocess_stages_recover_across_two_restarts_and_drain_permit
         cfg.storage.media_roots = vec![media_root.clone()];
         cfg.media.movie_root = media_root.clone();
         cfg.media.ffprobe_bin = missing_ffprobe.to_string_lossy().to_string();
+        cfg.mediaserver.ffmpeg_bin = root.join("missing-ffmpeg").to_string_lossy().to_string();
         cfg.modules.transcode = true;
         cfg.modules.integrity = true;
         cfg.modules.web = false;
@@ -1636,7 +1653,7 @@ async fn unified_postprocess_stages_recover_across_two_restarts_and_drain_permit
     }
     assert_eq!(
         std::fs::read(&movie_file).expect("source movie intact"),
-        mkv_payload
+        mp4_payload.as_slice()
     );
 
     let snap = rt3.admission.snapshot();

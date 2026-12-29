@@ -298,7 +298,11 @@ impl EdgeCache {
         format!("{normalized_host}|{route_name}|{path_and_query}|{PLAIN_CACHE_BUCKET}")
     }
 
-    pub fn get(&self, key: &str, fallback_no_vary_key: Option<&str>) -> Option<Arc<CachedResponse>> {
+    pub fn get(
+        &self,
+        key: &str,
+        fallback_no_vary_key: Option<&str>,
+    ) -> Option<Arc<CachedResponse>> {
         if !self.enabled {
             return None;
         }
@@ -458,9 +462,7 @@ impl EdgeCache {
             }
         }
 
-        if resp_codings.is_empty()
-            || (resp_codings.len() == 1 && resp_codings[0] == "identity")
-        {
+        if resp_codings.is_empty() || (resp_codings.len() == 1 && resp_codings[0] == "identity") {
             return !parsed_ae.identity_rejected;
         }
 
@@ -835,8 +837,20 @@ mod tests {
         assert!(cache.is_request_cacheable(&Method::GET, "/assets/app.js", None, &h, true));
         assert!(!cache.is_request_cacheable(&Method::GET, "/assets/app.js", None, &h, false));
         assert!(!cache.is_request_cacheable(&Method::POST, "/assets/app.js", None, &h, true));
-        assert!(!cache.is_request_cacheable(&Method::GET, "/media/hls/a/index.m3u8", None, &h, true));
-        assert!(!cache.is_request_cacheable(&Method::GET, "/media/hls/a/index.M3U8", None, &h, true));
+        assert!(!cache.is_request_cacheable(
+            &Method::GET,
+            "/media/hls/a/index.m3u8",
+            None,
+            &h,
+            true
+        ));
+        assert!(!cache.is_request_cacheable(
+            &Method::GET,
+            "/media/hls/a/index.M3U8",
+            None,
+            &h,
+            true
+        ));
         assert!(!cache.is_request_cacheable(&Method::GET, "/api/v1/status", None, &h, true));
         assert!(!cache.is_request_cacheable(
             &Method::GET,
@@ -1036,7 +1050,10 @@ mod tests {
     fn get_returns_shared_arc_on_repeat_hits_and_supports_fallback() {
         let cache = EdgeCache::new(&EdgeCacheConfig::default());
         let mut headers = HeaderMap::new();
-        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("public, max-age=60"));
+        headers.insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("public, max-age=60"),
+        );
         assert!(cache.insert(
             "host|route|/a.js|__plain__".to_string(),
             StatusCode::OK,
@@ -1072,7 +1089,9 @@ mod tests {
                         cache_clone
                             .wait_inflight(key, notify, Duration::from_secs(2))
                             .await;
-                        cache_clone.get(key, None).expect("cache populated by leader")
+                        cache_clone
+                            .get(key, None)
+                            .expect("cache populated by leader")
                     }
                     InflightAcquire::Leader(_) => panic!("concurrent acquirer must wait"),
                 }

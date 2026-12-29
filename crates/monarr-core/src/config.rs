@@ -44,6 +44,8 @@ impl MonarrConfig {
             None => MonarrError::Config("failed to parse TOML configuration".to_string()),
         })?;
         cfg.rebase_default_data_paths();
+        cfg.web.validate_builtin_diagnosis()?;
+        cfg.validate_mycelium_client_id()?;
         if cfg.modules.usenet {
             cfg.usenet.validate_native_only()?;
         }
@@ -52,6 +54,32 @@ impl MonarrConfig {
 
     pub fn from_toml_str(raw: &str) -> Result<Self> {
         Self::parse_toml_with_context(raw, None)
+    }
+
+    // The internal client has one fixed instance ID. Keep old external names
+    // usable on standalone installations, but never let registration order
+    // decide ownership when Mycelium starts.
+    fn validate_mycelium_client_id(&self) -> Result<()> {
+        if self.modules.swarm
+            && self
+                .clients
+                .qbittorrent
+                .iter()
+                .chain(&self.clients.qbittorrent_instances)
+                .filter_map(|client| client.id.as_deref())
+                .chain(
+                    self.clients
+                        .transmission_instances
+                        .iter()
+                        .map(|client| client.id.as_str()),
+                )
+                .any(|id| id.trim().eq_ignore_ascii_case("monarr_swarm"))
+        {
+            return Err(MonarrError::Config(
+                "Mycelium requires the monarr_swarm instance ID. Choose another external client ID before enabling Mycelium.".into(),
+            ));
+        }
+        Ok(())
     }
 
     pub fn load_from_path(path: &Path) -> Result<Self> {
@@ -219,6 +247,7 @@ impl MonarrConfig {
                 "Plex history grants must be edited offline in the configuration file".into(),
             ));
         }
+        updated.web.validate_builtin_diagnosis()?;
         updated.validate_transmission_instances()?;
         if updated.modules.usenet {
             updated.usenet.validate_native_only()?;
@@ -240,6 +269,9 @@ pub fn normalize_config_patch_module_aliases(patch: &serde_json::Value) -> serde
                 modules.entry(canonical.to_string()).or_insert(val);
             }
         }
+    }
+    if let Some(subtitles) = out.pointer_mut("/arr/subtitles") {
+        normalize_subtitle_sync(subtitles);
     }
     out
 }
@@ -268,8 +300,7 @@ const RESTART_CONFIG_KEYS: &[&str] = &[
     "arr.live_tv",
     "arr.policy_sync.sync_interval_secs",
     "arr.postprocess",
-    "arr.subtitles.alass_bin",
-    "arr.subtitles.allow_ffsubsync",
+    "arr.subtitles.allow_audio_sync",
     "arr.subtitles.sync_max_offset_secs",
     "arr.subtitles.sync_mode",
     "arr.subtitles.sync_timeout_secs",
@@ -1081,7 +1112,7 @@ pub struct NzbgetExportConfig {
 }
 
 /// Opt-in diagnostics only. The model has no tools, repository or repair privileges.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LocalDiagnostics {
     pub address: std::net::SocketAddr,
@@ -1128,11 +1159,14 @@ pub struct WebConfig {
     /// Direct read-only diagnosis on an explicitly configured local Ollama instance.
     pub assistant_ollama: Option<LocalDiagnostics>,
     /// Route incident tracking and automatic diagnosis to the local runtime.
-    /// Requires assistant_ollama and disabled automatic repair.
+    /// Requires a local diagnosis backend and disabled automatic repair.
     pub assistant_native_incidents: bool,
+    /// Use deterministic in-process rules for diagnosis and local incidents.
+    /// No sidecar, model, network access, repairs or repository operations.
+    pub assistant_builtin_diagnosis: bool,
     /// Optional URL of the living-room TV gateway alert queue (disabled by default).
     pub tv_gateway_url: Option<String>,
-    /// Automatically dispatch warnings/faults from the live EventBus to the AGY assistant sidecar.
+    /// Automatically dispatch eligible warnings to the selected incident handler.
     #[serde(default)]
     pub assistant_auto_triage: bool,
     /// Allow AGY to prepare automated worktree/PR code fixes for safe root-cause remediations.
@@ -1220,6 +1254,20 @@ fn default_web_auth_ban_secs() -> u64 {
 }
 
 impl WebConfig {
+    pub fn validate_builtin_diagnosis(&self) -> Result<()> {
+        if self.assistant_builtin_diagnosis
+            && (!self.assistant_native_incidents
+                || self.assistant_ollama.is_some()
+                || self.assistant_auto_repair
+                || self.assistant_allow_ui_merge)
+        {
+            return Err(MonarrError::Config(
+                "web.assistant_builtin_diagnosis requires assistant_native_incidents = true, no assistant_ollama, assistant_auto_repair = false and assistant_allow_ui_merge = false".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Only a resolved, dedicated credential authorizes queue access or delivery.
     pub fn usenet_queue_key(&self) -> Option<&SecretString> {
         self.usenet_compat.api_key.as_ref().filter(|secret| {
@@ -1265,6 +1313,7 @@ impl Default for WebConfig {
             assistant_url: None,
             assistant_ollama: None,
             assistant_native_incidents: false,
+            assistant_builtin_diagnosis: false,
             tv_gateway_url: None,
             assistant_auto_triage: false,
             assistant_auto_repair: false,
@@ -1381,8 +1430,8 @@ impl Default for StorageConfig {
 #[serde(default)]
 pub struct ExternalClientsConfig {
     pub default_backend: TransferBackendKind,
-    /// Route specific tracker domains (substring or exact match) to a specific backend:
-    /// e.g. `"passthepopcorn.me" = "qbittorrent"`.
+    /// Route tracker hosts and their subdomains to a backend kind. The longest
+    /// matching domain wins, e.g. `"passthepopcorn.me" = "qbittorrent"`.
     pub tracker_routes: BTreeMap<String, TransferBackendKind>,
     pub qbittorrent: Option<QbittorrentConfig>,
     /// Additional named qBittorrent instances for multi-seedbox / multi-client setups.
@@ -1985,7 +2034,7 @@ pub struct MediaConfig {
     /// Optional TMDB API v3 base URL override (defaults to `https://api.themoviedb.org/3`).
     #[serde(default)]
     pub tmdb_base_url: Option<String>,
-    /// Path or binary name for `ffprobe` used by the shared MediaInfo probe cache.
+    /// Legacy compatibility field. Media inspection runs in Rust.
     #[serde(default = "default_ffprobe_bin")]
     pub ffprobe_bin: String,
     /// Not used: accepted so older files load. The shared admission controller limits probes.
@@ -1997,7 +2046,7 @@ pub struct MediaConfig {
 }
 
 fn default_ffprobe_bin() -> String {
-    "ffprobe".to_string()
+    "native".to_string()
 }
 fn default_mediainfo_probe_concurrency() -> usize {
     2
@@ -2745,7 +2794,11 @@ pub struct UsenetProcessingConfig {
     pub repair: bool,
     /// Resolve one vault slot per native NZB for authenticated ZIP members.
     pub encrypted_zip: bool,
+    /// Compatibility selector. No external PAR2 executable is consulted.
+    #[serde(deserialize_with = "native_par2_selector")]
     pub par2_bin: String,
+    /// Compatibility selector. No external archive executable is consulted.
+    #[serde(deserialize_with = "native_archive_selector")]
     pub archive_bin: String,
     pub worker_dir: Option<PathBuf>,
     pub max_output_bytes: u64,
@@ -2757,14 +2810,49 @@ pub struct UsenetProcessingConfig {
     pub completion_hook: Option<UsenetCompletionHookConfig>,
 }
 
+// Preserve older installations' enabled/repair/worker choices, but never
+// interpret a legacy binary name or absolute path as a command to execute.
+fn native_par2_selector<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<String, D::Error> {
+    let _legacy = String::deserialize(d)?;
+    Ok("monarr-par2".into())
+}
+
+fn native_archive_selector<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<String, D::Error> {
+    let _legacy = String::deserialize(d)?;
+    Ok("monarr-archive".into())
+}
+
+#[cfg(test)]
+#[test]
+fn legacy_usenet_binary_settings_migrate_to_native_workers() {
+    let cfg: UsenetProcessingConfig = toml::from_str(
+        r#"enabled = true
+repair = true
+archive_bin = "/usr/bin/bsdtar"
+par2_bin = "par2"
+worker_dir = "/jobs""#,
+    )
+    .unwrap();
+    assert!(cfg.enabled && cfg.repair);
+    assert_eq!(cfg.worker_dir, Some(PathBuf::from("/jobs")));
+    assert_eq!(cfg.archive_bin, "monarr-archive");
+    assert_eq!(cfg.par2_bin, "monarr-par2");
+    let saved = toml::to_string(&cfg).unwrap();
+    assert!(!saved.contains("bsdtar") && !saved.contains("\"par2\""));
+}
+
 impl Default for UsenetProcessingConfig {
     fn default() -> Self {
         Self {
             enabled: false,
             repair: false,
             encrypted_zip: false,
-            par2_bin: "par2".into(),
-            archive_bin: "bsdtar".into(),
+            par2_bin: "monarr-par2".into(),
+            archive_bin: "monarr-archive".into(),
             worker_dir: None,
             max_output_bytes: 64 * 1024 * 1024 * 1024,
             max_files: 1024,
@@ -2981,6 +3069,7 @@ pub struct ArrEcosystemConfig {
     pub live_tv: LiveTvModuleConfig,
     pub feeds: FeedsDomainConfig,
     pub postprocess: PostProcessWorkerConfig,
+    #[serde(deserialize_with = "deserialize_subtitles")]
     pub subtitles: SubtitlesModuleConfig,
 }
 
@@ -3031,8 +3120,9 @@ pub struct SubtitlesModuleConfig {
     pub upgrade_interval_hours: u64,
     pub providers: Vec<SubtitleProviderConfig>,
     pub sync_mode: String,
-    pub alass_bin: Option<String>,
-    pub allow_ffsubsync: bool,
+    /// Permit audio matching if automatic sync has no usable text reference.
+    #[serde(alias = "allow_ffsubsync")]
+    pub allow_audio_sync: bool,
     pub sync_timeout_secs: u64,
     pub sync_max_offset_secs: i64,
     /// Not used: accepted so older files load. A subtitle download does not refresh Plex.
@@ -3048,13 +3138,60 @@ impl Default for SubtitlesModuleConfig {
             upgrade_interval_hours: 24,
             providers: Vec::new(),
             sync_mode: "auto".to_string(),
-            alass_bin: None,
-            allow_ffsubsync: false,
+            allow_audio_sync: false,
             sync_timeout_secs: 120,
             sync_max_offset_secs: 60,
             plex_refresh_on_download: true,
         }
     }
+}
+
+// Migrate both TOML and live JSON overlays. Discard paths before serialization
+// and never turn a disabled legacy audio-only request into an enabled one.
+fn normalize_subtitle_sync(value: &mut serde_json::Value) {
+    let Some(fields) = value.as_object_mut() else {
+        return;
+    };
+    let has_path = fields
+        .remove("alass_bin")
+        .and_then(|path| path.as_str().map(|s| !s.trim().is_empty()))
+        .unwrap_or(false);
+    let mode = fields
+        .get("sync_mode")
+        .and_then(|v| v.as_str())
+        .unwrap_or("auto")
+        .trim()
+        .to_ascii_lowercase();
+    let legacy_auto = matches!(mode.as_str(), "alass" | "alass_only");
+    let allow = fields.remove("allow_ffsubsync");
+    if legacy_auto {
+        fields.insert("sync_mode".into(), "auto".into());
+    }
+    if legacy_auto || (has_path && mode == "auto") {
+        fields.entry("allow_audio_sync").or_insert(true.into());
+    } else if let Some(allow) = allow {
+        fields.entry("allow_audio_sync").or_insert(allow);
+    }
+}
+
+fn deserialize_subtitles<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<SubtitlesModuleConfig, D::Error> {
+    let mut value = serde_json::Value::deserialize(deserializer)?;
+    normalize_subtitle_sync(&mut value);
+    let mut cfg = SubtitlesModuleConfig::deserialize(value).map_err(serde::de::Error::custom)?;
+    if matches!(
+        cfg.sync_mode.trim().to_ascii_lowercase().as_str(),
+        "ffsubsync" | "ffsubsync_opt_in"
+    ) {
+        cfg.sync_mode = if cfg.allow_audio_sync {
+            "rust_audio"
+        } else {
+            "disabled"
+        }
+        .into();
+    }
+    Ok(cfg)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -3520,6 +3657,7 @@ pub struct FeedsDomainConfig {
     pub poll_interval_secs: u64,
     pub subscription_sync_interval_secs: u64,
     pub retention_days: u32,
+    /// Legacy compatibility field. Feed downloads use the built-in Rust client.
     pub yt_dlp_bin: String,
     pub ffmpeg_bin: String,
     pub max_concurrent_downloads: usize,
@@ -3554,16 +3692,16 @@ impl Default for FeedsDomainConfig {
             poll_interval_secs: 3600,
             subscription_sync_interval_secs: 21600,
             retention_days: 90,
-            yt_dlp_bin: "yt-dlp".to_string(),
+            yt_dlp_bin: "native".to_string(),
             ffmpeg_bin: "ffmpeg".to_string(),
             max_concurrent_downloads: 1,
             default_quality: "1080p".to_string(),
-            container_format: "mkv".to_string(),
-            embed_subtitles: true,
+            container_format: "mp4".to_string(),
+            embed_subtitles: false,
             subtitle_languages: vec!["en".to_string()],
-            embed_thumbnail: true,
-            embed_chapters: true,
-            sponsorblock_mode: "mark".to_string(),
+            embed_thumbnail: false,
+            embed_chapters: false,
+            sponsorblock_mode: "off".to_string(),
             sponsorblock_categories: vec!["sponsor".to_string()],
             write_nfo: true,
             skip_shorts_default: true,
@@ -3651,7 +3789,7 @@ impl Default for HorizonSourcesConfig {
 #[serde(default)]
 pub struct HorizonCuratorConfig {
     pub enabled: bool,
-    /// Curator backend: "disabled" | "agy" | "claude" | "codex" | "ollama" | "cli" | "http"
+    /// Curator backend: "disabled" | "native" | "agy" | "claude" | "codex" | "ollama" | "cli" | "http"
     pub backend: String,
     pub auto_curate_interval_secs: u64,
     pub min_confidence_to_apply: f32,
@@ -3934,6 +4072,36 @@ impl Default for PlexConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn subtitle_sync_migrates_legacy_modes_and_overlay_without_executable_paths() {
+        for (mode, allow, migrated, audio) in [
+            ("alass_only", false, "auto", true),
+            ("auto", false, "auto", true),
+            ("ffsubsync", false, "disabled", false),
+            ("ffsubsync_opt_in", true, "rust_audio", true),
+            ("off", false, "off", false),
+        ] {
+            let cfg: ArrEcosystemConfig = toml::from_str(&format!(
+                "[subtitles]\nsync_mode='{mode}'\nalass_bin='/obsolete/tool'\nallow_ffsubsync={allow}"
+            ))
+            .unwrap();
+            assert_eq!(cfg.subtitles.sync_mode, migrated);
+            assert_eq!(cfg.subtitles.allow_audio_sync, audio);
+            let saved = serde_json::to_value(cfg.subtitles).unwrap();
+            assert!(saved.get("alass_bin").is_none());
+            assert!(saved.get("allow_ffsubsync").is_none());
+        }
+        let mut cfg = MonarrConfig::default();
+        cfg.apply_json_patch(&serde_json::json!({"arr":{"subtitles":{"allow_ffsubsync":true}}}))
+            .unwrap();
+        assert!(cfg.arr.subtitles.allow_audio_sync);
+        cfg.apply_json_patch(&serde_json::json!({"arr":{"subtitles":{
+            "allow_audio_sync":false, "alass_bin":"/obsolete/tool", "allow_ffsubsync":true
+        }}}))
+        .unwrap();
+        assert!(!cfg.arr.subtitles.allow_audio_sync);
+    }
 
     #[test]
     fn config_patch_preserves_redacted_secrets() {
@@ -5164,6 +5332,29 @@ movie_root = "/mnt/fast/movies"
             cfg.web.auth_token.as_ref().unwrap().expose_secret(),
             "web-secret-a"
         );
+    }
+
+    #[test]
+    fn builtin_diagnosis_is_explicit_local_and_read_only() {
+        let defaults = WebConfig::default();
+        assert!(!defaults.assistant_builtin_diagnosis);
+        let mut cfg = MonarrConfig::from_toml_str(
+            "[web]\nassistant_builtin_diagnosis = true\nassistant_native_incidents = true",
+        )
+        .unwrap();
+        assert!(cfg.web.assistant_builtin_diagnosis);
+        for patch in [
+            serde_json::json!({"assistant_native_incidents":false}),
+            serde_json::json!({"assistant_ollama":{"address":"127.0.0.1:11434","model":"fixture"}}),
+            serde_json::json!({"assistant_auto_repair":true}),
+            serde_json::json!({"assistant_allow_ui_merge":true}),
+        ] {
+            assert!(cfg
+                .apply_json_patch(&serde_json::json!({"web":patch}))
+                .is_err());
+            assert!(cfg.web.validate_builtin_diagnosis().is_ok());
+        }
+        assert!(MonarrConfig::from_toml_str("[web]\nassistant_builtin_diagnosis = true").is_err());
     }
 
     #[test]

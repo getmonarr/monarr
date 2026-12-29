@@ -123,8 +123,8 @@ jobs:
 
       - name: Verify docs, CSP, toolchain, license & script permission parity
         run: |
-          python3 scripts/ci/check_docs_parity.py --self-test
-          python3 scripts/ci/check_docs_parity.py
+          cargo test --locked -p xtask docs_parity::
+          cargo run --locked -p xtask -- docs-parity
           bash -n scripts/build_ui_wasm.sh scripts/release/*.sh scripts/verify_native_archive_pair.sh scripts/monarr_nightly_chaos.sh
 
       - name: Install & run pinned gitleaks (v8.30.1) + private-tracker leak check
@@ -489,7 +489,7 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
 
-      - name: Build & verify local linux/amd64 OCI image (setpriv, zero gosu, embedded SHA)
+      - name: Build & verify local linux/amd64 OCI image (native container-init, zero gosu, embedded SHA)
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
@@ -504,7 +504,7 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-      - name: Smoke-test built OCI container (gosu absent, setpriv present, --version)
+      - name: Smoke-test built OCI container (gosu absent, --version)
         shell: bash
         env:
           VERIFY_TAG: ghcr.io/getmonarr/monarr:verify-${{ needs.preflight-and-ui-dist.outputs.git_sha }}
@@ -512,7 +512,6 @@ jobs:
           set -euo pipefail
           docker run --rm --network none --entrypoint /bin/sh "$VERIFY_TAG" -ec '
             ! command -v gosu >/dev/null 2>&1
-            setpriv --version >/dev/null
             test -s /usr/local/share/monarr.sha256
             /usr/local/bin/monarr --version
           '

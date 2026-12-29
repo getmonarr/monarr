@@ -24,7 +24,7 @@ use tokio::sync::{mpsc, oneshot};
 use tracing::{info, warn};
 
 /// Current `PRAGMA user_version` for `swarm.db`.
-pub const SWARM_DB_SCHEMA_VERSION: i64 = 5;
+pub const SWARM_DB_SCHEMA_VERSION: i64 = 6;
 /// Current `PRAGMA user_version` for `swarm_catalog.db`.
 pub const SWARM_CATALOG_SCHEMA_VERSION: i64 = 1;
 
@@ -991,6 +991,12 @@ pub(crate) fn migrate_swarm_db(
              END;"
         ).map_err(|e| MonarrError::Database(format!("swarm.db v5 migration failed: {e}")))?;
         conn.execute("INSERT INTO swarm_schema_migrations VALUES(5, ?1)", [&now])
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+    }
+    if from_version < 6 && target_version >= 6 {
+        conn.execute_batch("ALTER TABLE swarm_staged_torrents ADD COLUMN submission_marker TEXT;")
+            .map_err(|e| MonarrError::Database(format!("swarm.db v6 migration failed: {e}")))?;
+        conn.execute("INSERT INTO swarm_schema_migrations VALUES(6, ?1)", [&now])
             .map_err(|e| MonarrError::Database(e.to_string()))?;
     }
     Ok(())

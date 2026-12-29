@@ -6947,7 +6947,7 @@ fn summarize_probe(root: &Value, source: &str) -> MediaInfoSummary {
     summary
 }
 
-/// Pure-Rust container header fallback probe used when `ffprobe` is absent in minimal containers.
+/// Keep a partial summary when the native inventory cannot establish every stream.
 pub fn probe_container_header(path: &Path) -> Result<MediaInfoSummary> {
     let header = monarr_probe::probe_header(path).map_err(|e| {
         MonarrError::Storage(format!(
@@ -7023,8 +7023,8 @@ pub fn probe_container_header(path: &Path) -> Result<MediaInfoSummary> {
 }
 
 /// Use the native projection for PCM/WAVE and RF64, FLAC, Ogg Opus or
-/// Vorbis, MP3 and AAC-LC MP4. Other media and
-/// ambiguous input retain FFprobe validation and the bounded header fallback.
+/// Vorbis, MP3 and AAC-LC MP4. Other media use the shared container inventory
+/// with a bounded header fallback for summary display only.
 pub async fn probe_mediainfo_file(
     path: &Path,
     ffprobe_bin: &str,
@@ -7053,7 +7053,7 @@ pub async fn probe_mediainfo_file(
     };
     if let Some((format, source)) = native {
         let p = path.to_path_buf();
-        let timing = if source == "native_m4a" {
+        let timing = if source == "native_m4a" && ffprobe_bin != "native" {
             monarr_probe::Mp4Timing::for_ffprobe(Path::new(ffprobe_bin)).await
         } else {
             monarr_probe::Mp4Timing::default()
@@ -7075,24 +7075,17 @@ pub async fn probe_mediainfo_file(
         }
     }
 
-    match monarr_probe::ffprobe(
+    if let Ok(out) = monarr_probe::ffprobe(
         Path::new(ffprobe_bin),
         path,
         monarr_probe::Profile::Metadata,
     )
     .await
     {
-        Ok(out) if out.status.success() => {
-            if let Ok(summary) = parse_ffprobe_json(&out.stdout) {
-                return Ok(summary);
-            }
+        if let Ok(mut summary) = parse_ffprobe_json(&out.stdout) {
+            summary.probe_source = "native_container".into();
+            return Ok(summary);
         }
-        Err(monarr_probe::ProbeError::Launch(e)) if e.kind() != std::io::ErrorKind::NotFound => {
-            return Err(MonarrError::Storage(format!(
-                "failed to spawn '{ffprobe_bin}': {e}"
-            )));
-        }
-        _ => {}
     }
     let p = path.to_path_buf();
     tokio::task::spawn_blocking(move || probe_container_header(&p))
@@ -12644,6 +12637,22 @@ impl MediaManager {
                         hit_limit = true;
                         break;
                     }
+                    // Some imports have episode rows without a parent season.
+                    // Keep the pack scope for search and scoring. Only real episode
+                    // IDs from prep.nodes may be bound to the resulting transfer.
+                    let season_scope;
+                    let target_node = if matches!(target, TvHuntTarget::SeasonPack { .. })
+                        && target_node.node_kind == CatalogNodeKind::Episode
+                    {
+                        season_scope = CatalogNode {
+                            node_kind: CatalogNodeKind::Season,
+                            secondary_index: None,
+                            ..target_node.clone()
+                        };
+                        &season_scope
+                    } else {
+                        target_node
+                    };
                     let target_node_ref = Some(target_node);
                     targets_considered += 1;
 

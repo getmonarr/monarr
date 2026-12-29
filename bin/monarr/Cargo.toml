@@ -9,6 +9,20 @@ license.workspace = true
 workspace = true
 
 [features]
+native-speech = [
+    "monarr-arr?/native-speech",
+    "media-subtitles",
+    "monarr-postprocess/native-speech",
+    "dep:whisper-apr",
+    "dep:aprender-core",
+    "dep:bytemuck",
+    "dep:hound",
+    "dep:half",
+    "dep:ndarray",
+    "dep:rayon",
+    "dep:sysinfo",
+    "dep:wgpu",
+]
 default = ["full"]
 full = [
     "indexers",
@@ -17,6 +31,7 @@ full = [
     "media-tv",
     "media-movies",
     "media-subtitles",
+    "native-speech",
     "media-feeds",
     "media-music",
     "media-books",
@@ -49,6 +64,7 @@ nas-mediacenter = [
     "media-tv",
     "media-movies",
     "media-subtitles",
+    "native-speech",
     "media-feeds",
     "media-music",
     "media-books",
@@ -114,6 +130,15 @@ edge = ["dep:monarr-edge"]
 reader-check = ["dep:monarr-arr", "archive"]
 
 [dependencies]
+toml.workspace = true
+tempfile.workspace = true
+monarr-probe.workspace = true
+hound = {version = "3.5", optional = true}
+half = { version = "2.7.1", optional = true }
+aprender-core = { version = "0.63", default-features = false, features = ["audio"], optional = true }
+bytemuck = { version = "1.25", optional = true }
+rayon = { version = "1.12", optional = true }
+whisper-apr = { version = "0.3.3", default-features = false, features = ["std", "simd", "parallel"], optional = true }
 anyhow.workspace = true
 async-trait.workspace = true
 base64.workspace = true
@@ -165,12 +190,29 @@ monarr-swarm = { workspace = true, optional = true }
 monarr-usenet = { workspace = true, optional = true }
 monarr-web = { workspace = true, optional = true }
 
+# No GPU runtime is added to Linux or Intel builds. On Apple Silicon the
+# caption worker can use the system Metal device without an extra executable.
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+wgpu = { version = "31.0.1", default-features = false, features = ["std", "metal", "wgsl"], optional = true }
+sysinfo = { version = "0.40.5", default-features = false, features = ["system"], optional = true }
+
+# The Apple SDK ships a matrix accelerator. Other platforms, including the
+# static Linux images, use ndarray's Rust matrix multiplication kernels.
+[target.'cfg(target_os = "macos")'.dependencies]
+ndarray = { version = "0.17.2", default-features = false, features = ["std", "blas"], optional = true }
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+ndarray = { version = "0.17.2", default-features = false, features = ["std"], optional = true }
+
 [target.'cfg(unix)'.dependencies]
-rustix.workspace = true
-tempfile.workspace = true
+signal-hook = "0.3"
+nix = { version = "0.29", features = ["user", "signal", "process"] }
+rustix = { workspace = true, features = ["termios", "process"] }
 
 [target.'cfg(target_env = "musl")'.dependencies]
 mimalloc = { version = "0.1", default-features = false }
 
 [dev-dependencies]
+axum.workspace = true
+monarr-swarm-crypto.workspace = true
 monarr-clients = { workspace = true, features = ["protocol-fixture"] }

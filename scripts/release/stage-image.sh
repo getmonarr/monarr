@@ -8,7 +8,7 @@
 #      `len .RootFS.Layers == 1` — eliminating QNAP/ZFS BuildKit `COPY --from` zeroing
 #      bugs and unbounded layer growth.
 #   2. Candidate staging (default):
-#      Stages a minimal 2-layer candidate image (`FROM ${MONARR_RUNTIME_BASE:-monarr:runtime-20261223}`
+#      Stages a minimal 2-layer candidate image (`FROM ${MONARR_RUNTIME_BASE:-monarr:runtime-20261228}`
 #      + `COPY monarr /monarr`) locally or over an SSH tar stream, checks `>= 1024 MiB` free disk
 #      headroom before and after build, asserts `len .RootFS.Layers == 2` and base-layer parity,
 #      and verifies `/monarr` SHA-256 + runtime tool health inside an airgapped
@@ -20,13 +20,12 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 
 BUILD_RUNTIME_BASE=0
-RUNTIME_BASE="${MONARR_RUNTIME_BASE:-monarr:runtime-20261223}"
+RUNTIME_BASE="${MONARR_RUNTIME_BASE:-monarr:runtime-20261228}"
 RUNTIME_BUNDLE_DIR=""
-YTDLP_VERSION="${YTDLP_VERSION:-2026.12.12}"
-YTDLP_SHA256="${YTDLP_SHA256:-}"
-DENO_VERSION="${DENO_VERSION:-2.7.4}"
-DENO_SHA256="${DENO_SHA256:-}"
-MONARR_USENET_TOOLS="${MONARR_USENET_TOOLS:-false}"
+MONARR_USENET_SANDBOX="${MONARR_USENET_SANDBOX:-false}"
+case "$MONARR_USENET_SANDBOX" in true|false) ;; *) echo "MONARR_USENET_SANDBOX must be true or false" >&2; exit 1 ;; esac
+MONARR_FFMPEG="${MONARR_FFMPEG:-true}"
+case "$MONARR_FFMPEG" in true|false) ;; *) echo "MONARR_FFMPEG must be true or false" >&2; exit 1 ;; esac
 
 BUNDLE_DIR=""
 BINARY_PATH=""
@@ -43,20 +42,18 @@ Usage:
 
   # Build and flatten a 1-layer monarr:runtime-YYYYMMDD base image:
   scripts/release/stage-image.sh --build-runtime-base --runtime-base monarr:runtime-YYYYMMDD \
-    [--runtime-bundle <dir>] [--ytdlp-sha256 <hex>] [--deno-sha256 <hex>] [--host <ssh-host>]
+    [--runtime-bundle <dir>] [--host <ssh-host>]
 
 Options:
   --bundle-dir <dir>         Release bundle directory emitted by scripts/release/build.sh
   --binary <path>            Explicit static musl binary path (if --bundle-dir is omitted)
   --version <sha12>          Release version label (read from manifest.json when --bundle-dir is used)
-  --runtime-base <tag>       Base runtime image tag (default: monarr:runtime-20261223)
+  --runtime-base <tag>       Base runtime image tag (default: monarr:runtime-20261228)
   --host <ssh-host>          Stage remotely over SSH (omit to stage on local Docker daemon)
   --deploy-root <dir>        Remote Monarr private directory (default: /var/lib/monarr)
   --min-free-mb <mib>        Minimum required Docker filesystem free space in MiB (default: 1024)
   --build-runtime-base       Build and single-layer-flatten docker/mediacenter/Dockerfile.runtime
-  --runtime-bundle <dir>     Optional directory with pre-verified whisper-cli/models/SHA256SUMS for --build-runtime-base
-  --ytdlp-sha256 <hex>       Expected SHA-256 of yt-dlp release binary for --build-runtime-base
-  --deno-sha256 <hex>        Expected SHA-256 of deno release zip for --build-runtime-base
+  --runtime-bundle <dir>     Optional directory with APR or GGML models and SHA256SUMS
   -h, --help                 Show this help text
 EOF
 }
@@ -99,14 +96,6 @@ while [ "$#" -gt 0 ]; do
       RUNTIME_BUNDLE_DIR="$2"
       shift 2
       ;;
-    --ytdlp-sha256)
-      YTDLP_SHA256="$2"
-      shift 2
-      ;;
-    --deno-sha256)
-      DENO_SHA256="$2"
-      shift 2
-      ;;
     -h|--help)
       usage
       exit 0
@@ -129,7 +118,7 @@ if [ "$BUILD_RUNTIME_BASE" -eq 1 ]; then
   cp "${REPO_ROOT}/docker/mediacenter/Dockerfile.runtime" "${TMP_CTX}/Dockerfile"
   mkdir -p "${TMP_CTX}/runtime-bundle"
   if [ -n "$RUNTIME_BUNDLE_DIR" ]; then
-    cp -p "${RUNTIME_BUNDLE_DIR}"/* "${TMP_CTX}/runtime-bundle/"
+    cp -pR "${RUNTIME_BUNDLE_DIR}/." "${TMP_CTX}/runtime-bundle/"
   fi
 
   FLATTEN_SCRIPT='
@@ -142,21 +131,15 @@ if command -v getcfg >/dev/null 2>&1; then
   fi
 fi
 runtime_tag="$1"
-ytdlp_ver="$2"
-ytdlp_sha="$3"
-deno_ver="$4"
-deno_sha="$5"
-usenet_tools="$6"
+usenet_sandbox="$2"
+ffmpeg="$3"
 work="$(mktemp -d)"
 trap '\''rm -rf "$work"'\'' EXIT
 tar -xzf - -C "$work"
 raw_tag="${runtime_tag}-unflattened-$$"
 DOCKER_BUILDKIT=1 docker build \
-  --build-arg "YTDLP_VERSION=${ytdlp_ver}" \
-  --build-arg "YTDLP_SHA256=${ytdlp_sha}" \
-  --build-arg "DENO_VERSION=${deno_ver}" \
-  --build-arg "DENO_SHA256=${deno_sha}" \
-  --build-arg "MONARR_USENET_TOOLS=${usenet_tools}" \
+  --build-arg "MONARR_FFMPEG=${ffmpeg}" \
+  --build-arg "MONARR_USENET_SANDBOX=${usenet_sandbox}" \
   -t "$raw_tag" "$work"
 cid="$(docker create "$raw_tag" /monarr)"
 cleanup_raw() {
@@ -167,7 +150,7 @@ trap '\''cleanup_raw; rm -rf "$work"'\'' EXIT
 # Single-layer flatten via docker export | docker import to eliminate multi-layer BuildKit
 # COPY --from zeroing on ZFS zvols and guarantee len .RootFS.Layers == 1.
 docker export "$cid" | docker import \
-  --change "ENV MONARR_WHISPER_MODELS=/opt/monarr-models MIMALLOC_PURGE_DELAY=0 MIMALLOC_PURGE_DECOMMITS=1 MIMALLOC_ARENA_EAGER_COMMIT=0" \
+  --change "ENV MONARR_FFMPEG=${ffmpeg} MONARR_WHISPER_MODELS=/opt/monarr-models MIMALLOC_PURGE_DELAY=0 MIMALLOC_PURGE_DECOMMITS=1 MIMALLOC_ARENA_EAGER_COMMIT=0" \
   --change "EXPOSE 8787" \
   --change "STOPSIGNAL SIGTERM" \
   --change '\''ENTRYPOINT ["/monarr"]'\'' \
@@ -181,10 +164,10 @@ echo "RUNTIME_BASE_READY tag=${runtime_tag} id=${runtime_id} layers=1"
   if [ -n "$SSH_HOST" ]; then
     COPYFILE_DISABLE=1 tar -czf - -C "$TMP_CTX" Dockerfile runtime-bundle | \
       ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=10 "$SSH_HOST" \
-        "sh -ec $(printf '%q' "$FLATTEN_SCRIPT") -- $(printf '%q ' "$RUNTIME_BASE" "$YTDLP_VERSION" "$YTDLP_SHA256" "$DENO_VERSION" "$DENO_SHA256" "$MONARR_USENET_TOOLS")"
+        "sh -ec $(printf '%q' "$FLATTEN_SCRIPT") -- $(printf '%q ' "$RUNTIME_BASE" "$MONARR_USENET_SANDBOX" "$MONARR_FFMPEG")"
   else
     COPYFILE_DISABLE=1 tar -czf - -C "$TMP_CTX" Dockerfile runtime-bundle | \
-      sh -ec "$FLATTEN_SCRIPT" -- "$RUNTIME_BASE" "$YTDLP_VERSION" "$YTDLP_SHA256" "$DENO_VERSION" "$DENO_SHA256" "$MONARR_USENET_TOOLS"
+      sh -ec "$FLATTEN_SCRIPT" -- "$RUNTIME_BASE" "$MONARR_USENET_SANDBOX" "$MONARR_FFMPEG"
   fi
   exit 0
 fi
@@ -306,15 +289,22 @@ actual_bin_sha="$(docker run --rm --network none --pull=never --read-only --cap-
 test "$actual_bin_sha" = "$bin_sha"
 
 docker run --rm --network none --pull=never --read-only --cap-drop ALL --security-opt no-new-privileges --tmpfs /tmp:rw,exec,size=192m --entrypoint /bin/sh "$image_id" -ec '\''
-  command -v ffmpeg >/dev/null
-  command -v ffprobe >/dev/null
+  if [ "${MONARR_FFMPEG:-true}" = true ]; then
+    command -v ffmpeg >/dev/null
+  elif command -v ffmpeg >/dev/null 2>&1; then
+    echo "FFmpeg present in a native-only image" >&2
+    exit 1
+  fi
   if [ -n "${MONARR_WHISPER_MODELS:-}" ] && [ -f "${MONARR_WHISPER_MODELS}/SHA256SUMS" ]; then
     cd "$MONARR_WHISPER_MODELS"
-    sed "s|  whisper-cli$|  /usr/local/bin/whisper-cli|;s|  yt-dlp$|  /usr/local/bin/yt-dlp|;s|  deno$|  /usr/local/bin/deno|" SHA256SUMS | sha256sum -c - >/dev/null
+    sha256sum -c SHA256SUMS >/dev/null
   fi
-  if command -v yt-dlp >/dev/null 2>&1; then yt-dlp --version >/dev/null; fi
-  if command -v deno >/dev/null 2>&1; then deno --version >/dev/null; fi
-  if command -v whisper-cli >/dev/null 2>&1; then whisper-cli --help >/dev/null 2>&1; fi
+  for retired in ffprobe yt-dlp deno whisper-cli alass alass-cli ffsubsync calibredb bsdtar par2; do
+    if command -v "$retired" >/dev/null 2>&1; then
+      echo "Stale Monarr runtime base contains $retired. Rebuild the base." >&2
+      exit 1
+    fi
+  done
   /monarr --version >/dev/null
 '\''
 

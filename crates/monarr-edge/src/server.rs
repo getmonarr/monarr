@@ -264,7 +264,14 @@ async fn serve_http<I>(
         async move {
             Ok::<_, Infallible>(
                 proxy
-                    .handle_with_conn(req, peer_ip, is_tls, Some(permit_slot), Some(tracker), cancel)
+                    .handle_with_conn(
+                        req,
+                        peer_ip,
+                        is_tls,
+                        Some(permit_slot),
+                        Some(tracker),
+                        cancel,
+                    )
                     .await,
             )
         }

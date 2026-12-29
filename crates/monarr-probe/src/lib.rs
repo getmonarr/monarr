@@ -1,31 +1,53 @@
 //! Local file metadata shared by library scans, integrity and transcode checks.
 //! Only the strict native projection can satisfy a metadata request by itself.
-//! Destructive workflows always require the external validator.
+//! Container inventory requires a complete structural walk. Decoding is separate.
 use serde_json::Value;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
-use std::process::{Output, Stdio};
+use std::process::Output;
+#[cfg(any(test, feature = "reference-tools"))]
+use std::process::Stdio;
 use std::time::Duration;
+#[cfg(any(test, feature = "reference-tools"))]
 use tokio::io::{AsyncRead, AsyncReadExt};
+#[cfg(any(test, feature = "reference-tools"))]
 use tokio::process::Command;
 
+pub mod audio;
 pub mod audio_part;
+pub mod clock;
 mod comments;
+pub mod decode;
+mod encode;
+pub mod evidence;
 mod flac;
+pub mod fragmented;
+mod input;
 mod matroska;
 pub mod middle_frame;
 mod mp3;
 mod mp4;
 mod ogg;
 mod opus;
+pub mod publish;
+mod standalone;
+pub mod transcode;
+pub mod transport;
+pub mod verify;
+mod video;
 mod vorbis;
 mod wave;
+
+pub use input::positioned_reader;
+pub use matroska::matroska_declared_truncation;
+pub use mp4::mp4_declared_truncation;
 
 pub use middle_frame::{
     verify_audio_middle_frame, MiddleFrameCodec, MiddleFrameError, MiddleFrameProof,
 };
 
+#[cfg(any(test, feature = "reference-tools"))]
 const SAFE_CHILD_ENV_KEYS: &[&str] = &[
     "PATH",
     "LANG",
@@ -35,8 +57,10 @@ const SAFE_CHILD_ENV_KEYS: &[&str] = &[
     "DYLD_FALLBACK_LIBRARY_PATH",
 ];
 
+#[cfg(any(test, feature = "reference-tools"))]
 const SAFE_FFPROBE_FORMAT_WHITELIST: &str = "matroska,webm,mov,mp4,m4a,3gp,3g2,mj2,avi,asf,mpeg,mpegts,mpegps,flv,ogg,flac,mp3,wav,aac,ac3,eac3,dts,truehd,aiff,ape,wv,tta,mxf,rm,ogv";
 
+#[cfg(any(test, feature = "reference-tools"))]
 /// Build a `tokio::process::Command` for external media tools with the daemon environment
 /// cleared and only minimal non-secret runtime variables forwarded (`LC_ALL=C`, plus `PATH`,
 /// `LANG`, `TMPDIR`, and dynamic-loader library paths when set).
@@ -52,6 +76,7 @@ pub(crate) fn sanitized_command(bin: &Path) -> Command {
     cmd
 }
 
+#[cfg(any(test, feature = "reference-tools"))]
 /// Explicitly terminate and reap a child process on timeout, pipe-limit overflow, or read error.
 pub(crate) async fn kill_and_reap(child: &mut tokio::process::Child) {
     let _ = child.kill().await;
@@ -86,7 +111,7 @@ fn regular_file(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
-fn regular_file_nofollow(path: &Path) -> io::Result<Option<File>> {
+pub fn regular_file_nofollow(path: &Path) -> io::Result<Option<File>> {
     if std::fs::symlink_metadata(path)?.file_type().is_symlink() {
         return Ok(None);
     }
@@ -136,7 +161,7 @@ pub fn flac_track_tags(path: &Path) -> io::Result<Option<FlacTrackTags>> {
 }
 
 /// Return only fields used by Monarr in FFprobe's JSON shape. Unsupported or
-/// ambiguous metadata returns None so the caller can consult the reference.
+/// ambiguous audio metadata returns None.
 /// Run on a blocking thread when called from an async task.
 pub fn probe(path: &Path) -> io::Result<Option<Value>> {
     probe_with_mp4_timing(path, Mp4Timing::default())
@@ -160,6 +185,13 @@ impl Default for Mp4Timing {
     }
 }
 
+impl Mp4Timing {
+    pub async fn for_ffprobe(_bin: &Path) -> Self {
+        Self::default()
+    }
+}
+
+#[cfg(test)]
 impl Mp4Timing {
     fn from_banner(stdout: &[u8]) -> Option<Self> {
         let banner = std::str::from_utf8(stdout).ok()?.lines().next()?;
@@ -206,7 +238,7 @@ impl Mp4Timing {
     /// Cache even unavailable helpers. A path change selects a separate profile,
     /// and a restart picks up an in-place tool upgrade. Concurrent scans share
     /// the first bounded lookup instead of launching one process per file.
-    pub async fn for_ffprobe(bin: &Path) -> Self {
+    async fn reference_timing(bin: &Path) -> Self {
         use std::path::PathBuf;
         use tokio::sync::Mutex;
         static CACHE: Mutex<Vec<(PathBuf, Mp4Timing)>> = Mutex::const_new(Vec::new());
@@ -232,13 +264,22 @@ impl Mp4Timing {
 
 /// Native projection with a preselected reference clock. No helper is run here.
 pub fn probe_with_mp4_timing(path: &Path, timing: Mp4Timing) -> io::Result<Option<Value>> {
-    let mut file = regular_file(path)?;
+    audio_report(regular_file(path)?, timing)
+}
+
+fn audio_report(mut file: File, timing: Mp4Timing) -> io::Result<Option<Value>> {
     let len = file.metadata()?.len();
     if len < 12 {
         return Ok(None);
     }
     let mut head = [0; 12];
     file.read_exact(&mut head)?;
+    if head.starts_with(b"FORM") && &head[8..] == b"AIFF" {
+        return standalone::aiff(&mut file, len, &head);
+    }
+    if head[0] == 0xff && head[1] & 0xf6 == 0xf0 {
+        return standalone::adts(&mut file, len);
+    }
     if head.starts_with(b"fLaC") {
         return flac::metadata(&mut file, len);
     }
@@ -318,14 +359,15 @@ pub enum Profile {
 pub enum ProbeError {
     #[error("failed to launch ffprobe: {0}")]
     Launch(io::Error),
-    #[error("ffprobe I/O failed: {0}")]
+    #[error("native media inspection failed: {0}")]
     Io(#[from] io::Error),
-    #[error("ffprobe {0} exceeded {1} bytes")]
+    #[error("media inspection {0} exceeded {1} bytes")]
     Limit(&'static str, u64),
-    #[error("ffprobe timed out after {0}s")]
+    #[error("media inspection timed out after {0}s")]
     Timeout(u64),
 }
 
+#[cfg(any(test, feature = "reference-tools"))]
 async fn bounded_read(
     input: impl AsyncRead + Unpin,
     name: &'static str,
@@ -339,85 +381,119 @@ async fn bounded_read(
     Ok(bytes)
 }
 
-/// Hash the compressed packets of the first audio stream, without decoding,
-/// transcoding or including container metadata. The caller must independently
-/// check stream count, codec, file revision and the identity of the episode.
-pub async fn single_audio_sha256(ffmpeg_bin: &Path, path: &Path) -> Option<String> {
-    // Bind the verified descriptor as a seekable local file. Fail closed
-    // on platforms without that facility instead of reopening a mutable path.
-    if !cfg!(unix) {
-        return None;
-    }
-    let source = regular_file_nofollow(path).ok()??;
-    if source.metadata().ok()?.len() == 0 {
-        return None;
-    }
-    let mut child = sanitized_command(ffmpeg_bin)
-        .args([
-            "-nostdin",
-            "-v",
-            "error",
-            "-xerror",
-            "-protocol_whitelist",
-            "file",
-            "-f",
-            "matroska",
-            "-i",
-            "/dev/fd/0",
-            "-map",
-            "0:a:0",
-            "-c:a",
-            "copy",
-            "-f",
-            "hash",
-            "-hash",
-            "SHA256",
-            "pipe:1",
-        ])
-        .stdin(Stdio::from(source))
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .ok()?;
-    let result = tokio::time::timeout(Duration::from_secs(90), async {
-        let stdout = child.stdout.take()?;
-        let stderr = child.stderr.take()?;
-        let (digest, errors) = tokio::try_join!(
-            bounded_read(stdout, "stdout", 80),
-            bounded_read(stderr, "stderr", 4096)
-        )
-        .ok()?;
-        let success = child.wait().await.ok()?.success();
-        Some((success, digest, errors))
-    })
-    .await;
-    let Ok(Some((success, bytes, errors))) = result else {
-        kill_and_reap(&mut child).await;
-        return None;
-    };
-    if !success || !errors.is_empty() {
-        return None;
-    }
-    // The hash muxer writes one line. An empty audio track must never
-    // establish equality between unrelated releases.
-    let line = std::str::from_utf8(&bytes).ok()?;
-    let line = line
-        .strip_suffix("\r\n")
-        .or_else(|| line.strip_suffix('\n'))
-        .unwrap_or(line);
-    let digest = line.strip_prefix("SHA256=")?.to_ascii_lowercase();
+/// Read complete, unambiguous Matroska audio on a pinned file descriptor.
+pub async fn matroska_audio_sha256(path: &Path) -> Option<String> {
+    let value = evidence::collect(path, "mkv").await.ok()?;
+    let digest = value.as_str()?;
     (digest.len() == 64
         && digest.bytes().all(|b| b.is_ascii_hexdigit())
         && digest != "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
-        .then_some(digest)
+        .then(|| digest.to_owned())
 }
 
+/// Compatibility adapter. The supplied executable path is ignored.
+pub async fn single_audio_sha256(_ffmpeg_bin: &Path, path: &Path) -> Option<String> {
+    matroska_audio_sha256(path).await
+}
+
+fn color_field(stream: &mut Value, name: &str, code: u64) {
+    let value = match (name, code) {
+        ("color_transfer", 16) => "smpte2084",
+        ("color_transfer", 18) => "arib-std-b67",
+        ("color_primaries", 9) => "bt2020",
+        ("color_space", 9) => "bt2020nc",
+        ("color_space", 10) => "bt2020c",
+        ("color_transfer" | "color_space" | "color_primaries", 1) => "bt709",
+        _ => return,
+    };
+    stream[name] = Value::from(value);
+}
+
+fn metadata_report(mut file: File) -> Result<Value, ProbeError> {
+    file.rewind()?;
+    let len = file.metadata()?.len();
+    let mut report = match audio_report(file.try_clone()?, Mp4Timing::default())? {
+        Some(report) => report,
+        None => {
+            let mut header = probe_verified_header(&mut file)?;
+            let complete = header.partial.is_some()
+                && if header.prefix.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]) {
+                    header
+                        .partial
+                        .as_mut()
+                        .is_some_and(|doc| matroska::inventory(&mut file, &header.prefix, len, doc))
+                } else {
+                    mp4::inventory(&mut file, len)
+                };
+            header.partial.filter(|_| complete).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "incomplete or unsupported media inventory",
+                )
+            })?
+        }
+    };
+    if file.metadata()?.len() != len {
+        return Err(io::Error::other("media changed during inspection").into());
+    }
+    let streams = report["streams"]
+        .as_array()
+        .filter(|rows| !rows.is_empty())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "empty media inventory"))?;
+    report["format"]["nb_streams"] = Value::from(streams.len());
+    report["format"]["size"] = Value::String(len.to_string());
+    if report["format"].get("bit_rate").is_none() {
+        if let Some(seconds) = report["format"]["duration"]
+            .as_str()
+            .and_then(|s| s.parse::<f64>().ok())
+            .filter(|d| d.is_finite() && *d > 0.0)
+        {
+            report["format"]["bit_rate"] =
+                Value::String(((len as f64 * 8.0 / seconds) as u64).to_string());
+        }
+    }
+    Ok(report)
+}
+
+/// Compatibility boundary for existing JSON consumers. No executable is launched.
+pub async fn ffprobe(_bin: &Path, path: &Path, profile: Profile) -> Result<Output, ProbeError> {
+    let path = path.to_owned();
+    let seconds = match profile {
+        Profile::Metadata => 10,
+        Profile::Integrity => 15,
+        Profile::Transcode => 30,
+    };
+    let task = tokio::task::spawn_blocking(move || {
+        let file = regular_file_nofollow(&path)?.ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "refusing symlink media path")
+        })?;
+        let report = metadata_report(file)?;
+        let stdout = serde_json::to_vec(&report).map_err(io::Error::other)?;
+        if stdout.len() > 512 * 1024 {
+            return Err(ProbeError::Limit("metadata", 512 * 1024));
+        }
+        Ok(Output {
+            status: Default::default(),
+            stdout,
+            stderr: Vec::new(),
+        })
+    });
+    tokio::time::timeout(Duration::from_secs(seconds), task)
+        .await
+        .map_err(|_| ProbeError::Timeout(seconds))?
+        .map_err(io::Error::other)?
+}
+
+#[cfg(any(test, feature = "reference-tools"))]
 /// Drain both pipes concurrently under a single deadline, using a cleared minimal child
 /// environment (`sanitized_command`), pre-spawn non-symlink regular-file verification
 /// (rejecting FIFOs/devices/symlinks immediately), `-format_whitelist` (excluding `hls`,
 /// `dash`, `concat`, `image2`, etc.), and explicit kill+reap on timeout or output overflow.
-pub async fn ffprobe(bin: &Path, path: &Path, profile: Profile) -> Result<Output, ProbeError> {
+pub async fn reference_probe(
+    bin: &Path,
+    path: &Path,
+    profile: Profile,
+) -> Result<Output, ProbeError> {
     let checked = regular_file_nofollow(path)?.ok_or_else(|| {
         ProbeError::Io(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -502,41 +578,41 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn single_audio_hash_requires_a_clean_nonempty_stream_on_bound_input() {
-        use std::os::unix::fs::{symlink, PermissionsExt};
+        use std::os::unix::fs::symlink;
         let dir = tempfile::tempdir().unwrap();
-        let bin = dir.path().join("ffmpeg");
         let media = dir.path().join("sample.mkv");
         let link = dir.path().join("link.mkv");
-        std::fs::write(&media, b"fixture").unwrap();
+        let clip = Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/gray-silence.mp4"
+        ));
+        let mut dest = File::create(&media).unwrap();
+        transcode::convert(
+            File::open(clip).unwrap(),
+            &mut dest,
+            &transcode::Options::new("copy", "mkv").unwrap(),
+            || false,
+        )
+        .unwrap();
+        drop(dest);
         symlink(&media, &link).unwrap();
-        let good = "A".repeat(64);
-        let empty = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
-        for (line, finish, expected) in [
-            (
-                format!("SHA256={good}"),
-                "exit 0",
-                Some(good.to_ascii_lowercase()),
-            ),
-            (format!("SHA256={empty}"), "exit 0", None),
-            (format!("SHA256={good}"), "exit 1", None),
-            (format!("SHA256={good}"), "echo corrupt >&2", None),
-            (format!("SHA256={good}\nextra"), "exit 0", None),
-            (format!("SHA256={good}{good}"), "exit 0", None),
-            (format!("SHA256={}", "z".repeat(64)), "exit 0", None),
-        ] {
-            std::fs::write(&bin,format!(r#"#!/bin/sh
-[ "$(cat /dev/fd/0)" = fixture ] || exit 2
-case "$*" in
-    *"-protocol_whitelist file -f matroska -i /dev/fd/0 -map 0:a:0 -c:a copy -f hash -hash SHA256 pipe:1") ;;
-    *) exit 3 ;;
-esac
-echo '{line}'
-{finish}
-"#)).unwrap();
-            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
-            assert_eq!(single_audio_sha256(&bin, &media).await, expected);
-            assert_eq!(single_audio_sha256(&bin, &link).await, None);
-        }
+        // Independently measured on the AAC payload of the original MP4.
+        assert_eq!(
+            single_audio_sha256(&dir.path().join("missing-ffmpeg"), &media)
+                .await
+                .as_deref(),
+            Some("62d46a9b934be32ac9460ee0406e7cde7718f0b476160c7a2854269a86d3f801")
+        );
+        assert_eq!(matroska_audio_sha256(&link).await, None);
+        assert_eq!(matroska_audio_sha256(clip).await, None);
+        let len = std::fs::metadata(&media).unwrap().len();
+        OpenOptions::new()
+            .write(true)
+            .open(&media)
+            .unwrap()
+            .set_len(len / 2)
+            .unwrap();
+        assert_eq!(matroska_audio_sha256(&media).await, None);
     }
 
     #[cfg(unix)]
@@ -555,7 +631,10 @@ echo '{line}'
                 "#!/bin/sh\n[ \"$*\" = -version ] || exit 1\necho x >> \"$0.calls\"\necho 'ffprobe version {version} Copyright'\n"
             )).unwrap();
             std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
-            let profiles = tokio::join!(Mp4Timing::for_ffprobe(&bin), Mp4Timing::for_ffprobe(&bin));
+            let profiles = tokio::join!(
+                Mp4Timing::reference_timing(&bin),
+                Mp4Timing::reference_timing(&bin)
+            );
             let calls = bin.with_extension("calls");
             if cfg!(feature = "ffprobe4-mp4-timing") {
                 assert_eq!(profiles, (Mp4Timing::MovieHeader, Mp4Timing::MovieHeader));
@@ -566,7 +645,7 @@ echo '{line}'
             }
         }
         assert_eq!(
-            Mp4Timing::for_ffprobe(&dir.path().join("missing")).await,
+            Mp4Timing::reference_timing(&dir.path().join("missing")).await,
             Mp4Timing::default()
         );
     }
@@ -616,7 +695,9 @@ echo '{line}'
         .unwrap();
         std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o700)).unwrap();
 
-        let out = ffprobe(&stub, &media, Profile::Metadata).await.unwrap();
+        let out = reference_probe(&stub, &media, Profile::Metadata)
+            .await
+            .unwrap();
         assert!(out.status.success());
         let env_dump = std::fs::read_to_string(stub.with_extension("env")).unwrap();
         assert!(
@@ -634,7 +715,7 @@ echo '{line}'
         let sym = dir.path().join("link.mp3");
         std::os::unix::fs::symlink(&media, &sym).unwrap();
         assert!(matches!(
-            ffprobe(&stub, &sym, Profile::Metadata).await,
+            reference_probe(&stub, &sym, Profile::Metadata).await,
             Err(ProbeError::Io(ref e)) if e.kind() == io::ErrorKind::InvalidInput
         ));
 
@@ -646,35 +727,42 @@ echo '{line}'
             .unwrap();
         assert!(status.success(), "mkfifo failed");
         assert!(matches!(
-            ffprobe(&stub, &fifo, Profile::Metadata).await,
+            reference_probe(&stub, &fifo, Profile::Metadata).await,
             Err(ProbeError::Io(ref e)) if e.kind() == io::ErrorKind::InvalidInput
         ));
 
-        // Verify audio_part::inspect_audio_part also strips MONARR_VAULT_KEY from both tools.
-        let ffmpeg_stub = dir.path().join("stub_ffmpeg");
-        std::fs::write(
-            &ffmpeg_stub,
-            "#!/bin/sh\nenv > \"$0.env\"\nhead -c 16000 /dev/zero\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&ffmpeg_stub, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let _ = audio_part::inspect_audio_part(&stub, &ffmpeg_stub, &media)
+        // A forged helper cannot certify malformed native audio.
+        let never = dir.path().join("no-helper");
+        assert!(audio_part::inspect_audio_part(&never, &never, &media)
             .await
-            .unwrap();
-        let ff_env = std::fs::read_to_string(ffmpeg_stub.with_extension("env")).unwrap();
-        assert!(
-            !ff_env.contains("MONARR_VAULT_KEY")
-                && !ff_env.contains("probe-secret-sentinel")
-                && !ff_env.contains("MONARR_AUTH_TOKEN")
-                && !ff_env.contains("auth-secret-sentinel"),
-            "secret leaked into ffmpeg child env: {ff_env}"
-        );
+            .is_err());
     }
 }
 
 #[cfg(test)]
 mod wave_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn native_profiles_ignore_helper_and_reject_truncation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sample.wav");
+        let wave = b"RIFF\x28\0\0\0WAVEfmt \x10\0\0\0\x01\0\x02\0\x80\xbb\0\0\0\xee\x02\0\x04\0\x10\0data\x04\0\0\0\0\0\0\0";
+        std::fs::write(&path, wave).unwrap();
+        for profile in [Profile::Metadata, Profile::Integrity, Profile::Transcode] {
+            let out = ffprobe(Path::new("/missing"), &path, profile)
+                .await
+                .unwrap();
+            assert!(out.status.success());
+            let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(report["format"]["nb_streams"], 1);
+            assert_eq!(report["streams"][0]["channels"], 2);
+        }
+        std::fs::write(&path, &wave[..wave.len() - 1]).unwrap();
+        assert!(ffprobe(Path::new("/missing"), &path, Profile::Integrity)
+            .await
+            .is_err());
+    }
 
     #[test]
     fn unsupported_or_inconsistent_wave_headers_defer_to_reference() {
@@ -820,7 +908,7 @@ mod wave_tests {
                 .await
                 .unwrap()
                 .success());
-            let output = ffprobe(Path::new("ffprobe"), &path, Profile::Metadata)
+            let output = reference_probe(Path::new("ffprobe"), &path, Profile::Metadata)
                 .await
                 .unwrap();
             assert!(output.status.success());
@@ -1045,7 +1133,7 @@ mod header_tests {
     }
 
     async fn compare_ogg(path: &Path, label: &str) -> Value {
-        let output = ffprobe(Path::new("ffprobe"), path, Profile::Metadata)
+        let output = reference_probe(Path::new("ffprobe"), path, Profile::Metadata)
             .await
             .unwrap();
         assert!(output.status.success());
@@ -1225,7 +1313,7 @@ mod header_tests {
                 .await
                 .unwrap()
                 .success());
-            let out = ffprobe(Path::new("ffprobe"), &path, Profile::Metadata)
+            let out = reference_probe(Path::new("ffprobe"), &path, Profile::Metadata)
                 .await
                 .unwrap();
             assert!(out.status.success());
@@ -1327,7 +1415,7 @@ mod header_tests {
                 cmd.args(["-write_id3v1", "1"]);
             }
             assert!(cmd.arg(&path).status().await.unwrap().success());
-            let output = ffprobe(Path::new("ffprobe"), &path, Profile::Metadata)
+            let output = reference_probe(Path::new("ffprobe"), &path, Profile::Metadata)
                 .await
                 .unwrap();
             assert!(output.status.success());
@@ -1370,7 +1458,7 @@ mod header_tests {
     #[tokio::test]
     #[ignore = "generated AAC fixtures require ffmpeg and ffprobe on PATH"]
     async fn m4a_metadata_matches_reference_and_refuses_inconsistent_tables() {
-        let timing = Mp4Timing::for_ffprobe(Path::new("ffprobe")).await;
+        let timing = Mp4Timing::reference_timing(Path::new("ffprobe")).await;
         let tmp = tempfile::tempdir().unwrap();
         for (i, (ext, rate, duration, channels, fast, edits)) in [
             ("m4a", 44100, "1.23456", "2", false, true),
@@ -1431,7 +1519,7 @@ mod header_tests {
                 cmd.args(["-use_editlist", "0"]);
             }
             assert!(cmd.arg(&path).status().await.unwrap().success());
-            let reference = ffprobe(Path::new("ffprobe"), &path, Profile::Metadata)
+            let reference = reference_probe(Path::new("ffprobe"), &path, Profile::Metadata)
                 .await
                 .unwrap();
             assert!(reference.status.success());
@@ -1457,7 +1545,7 @@ mod header_tests {
                 };
                 word.copy_from_slice(&alternate.to_be_bytes());
                 std::fs::write(&path, other_clock).unwrap();
-                let other = ffprobe(Path::new("ffprobe"), &path, Profile::Metadata)
+                let other = reference_probe(Path::new("ffprobe"), &path, Profile::Metadata)
                     .await
                     .unwrap();
                 assert!(other.status.success());
@@ -1503,7 +1591,7 @@ mod header_tests {
     #[tokio::test]
     #[ignore = "generated local fixtures require ffmpeg and ffprobe on PATH"]
     async fn m4a_uniform_and_compact_sample_tables_match_reference() {
-        let timing = Mp4Timing::for_ffprobe(Path::new("ffprobe")).await;
+        let timing = Mp4Timing::reference_timing(Path::new("ffprobe")).await;
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("silence.m4a");
         // Bitexact mode suppresses the encoder tag in the first AAC packet,
@@ -1560,7 +1648,7 @@ mod header_tests {
                 bytes.splice(sizes + 16..sizes + 16, packed);
             }
             std::fs::write(&path, bytes).unwrap();
-            let reference = ffprobe(Path::new("ffprobe"), &path, Profile::Metadata)
+            let reference = reference_probe(Path::new("ffprobe"), &path, Profile::Metadata)
                 .await
                 .unwrap();
             assert!(reference.status.success());
@@ -1581,7 +1669,7 @@ mod header_tests {
     #[tokio::test]
     #[ignore = "generated local fixtures require ffmpeg and ffprobe on PATH"]
     async fn m4a_multiple_chunks_extents_and_album_tags_match_reference() {
-        let timing = Mp4Timing::for_ffprobe(Path::new("ffprobe")).await;
+        let timing = Mp4Timing::reference_timing(Path::new("ffprobe")).await;
         use std::fs;
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("album.m4a");
@@ -1679,7 +1767,7 @@ mod header_tests {
         );
         for (name, bytes) in [("stco", &data), ("co64", &wide), ("split", &split)] {
             fs::write(&path, bytes).unwrap();
-            let reference = ffprobe(Path::new("ffprobe"), &path, Profile::Metadata)
+            let reference = reference_probe(Path::new("ffprobe"), &path, Profile::Metadata)
                 .await
                 .unwrap();
             assert!(reference.status.success());
@@ -1744,7 +1832,7 @@ mod header_tests {
                 .await
                 .unwrap()
                 .success());
-            let out = ffprobe(Path::new("ffprobe"), &path, Profile::Metadata)
+            let out = reference_probe(Path::new("ffprobe"), &path, Profile::Metadata)
                 .await
                 .unwrap();
             assert!(out.status.success());

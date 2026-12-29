@@ -177,9 +177,16 @@ WORKER_SOCK = "/scratch/worker.sock"
 
 
 def worker_ready(sock_path: str = WORKER_SOCK) -> bool:
-    """Return True once the isolated usenet-worker Unix socket exists."""
+    """Match Monarr's private directory, socket type and owner requirements."""
     try:
-        return stat.S_ISSOCK(os.lstat(sock_path).st_mode)
+        root = os.lstat(os.path.dirname(sock_path))
+        sock = os.lstat(sock_path)
+        return (
+            stat.S_ISDIR(root.st_mode)
+            and stat.S_ISSOCK(sock.st_mode)
+            and root.st_uid == sock.st_uid == os.geteuid()
+            and (root.st_mode | sock.st_mode) & 0o077 == 0
+        )
     except OSError:
         return False
 

@@ -9,6 +9,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+containr = { version = "0.2", features = ["mp4", "mkv"] }
 async-trait.workspace = true
 axum.workspace = true
 chrono.workspace = true

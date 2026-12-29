@@ -501,7 +501,9 @@ impl NntpClient {
         max_wire_bytes: u64,
         deadline: Instant,
     ) -> std::result::Result<Vec<u8>, NntpError> {
-        let mut out = Vec::new();
+        // Pre-allocate for typical Usenet article sizes (~256-750 KiB) to avoid
+        // repeated doublings from 0 on every fetched segment.
+        let mut out = Vec::with_capacity(256 * 1024);
         let mut line_buf = Vec::with_capacity(256);
 
         let timed_out = || {

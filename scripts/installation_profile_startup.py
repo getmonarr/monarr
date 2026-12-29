@@ -2,15 +2,11 @@
 """Isolated local service startup and PATH helper evidence check for Monarr.
 
 Stdlib-only harness that:
-1. Discovers actual helper executables in PATH (ffmpeg, ffprobe, par2) and
-   derives real SHA-256 digests and version strings without leaking local paths
-   into redacted installation manifests.
-2. Compares two local installation profiles via `xtask check-installation`:
-   - Baseline profile with discovered PATH helpers enabled.
-   - Comparison profile with one discovered helper disabled/absent, asserting
-     that exact dependent workflows are held (`disabled_helper:<name>`) with
-     explicit no-automatic-fallback policy (`fallback_policy == "hold"`), while
-     unaffected workflows remain `ready`.
+1. Records optional FFmpeg evidence without leaking local paths. The old
+   FFprobe and PAR2 report slots stay disabled, even with those programs in PATH.
+2. Compares a native Usenet installation with an old evidence manifest that
+   explicitly requires a disabled PAR2 helper. Only the stale dependency should
+   put a workflow on hold. The daemon accepts both old and current selectors.
 3. Launches the actual disposable `monarr` service binary in a private 0700
    TemporaryDirectory (isolated HOME, XDG_CONFIG_HOME, XDG_DATA_HOME, config,
    vault/secrets/data dir, and library roots; loopback 127.0.0.1 only; no
@@ -35,8 +31,8 @@ Limitations:
       verified by `xtask check-installation` using real binary and PATH helper
       evidence, while the daemon endpoints verify actual isolated startup and
       that unaffected modules (`media-tv`) remain `running`.
-    - At least one of `ffmpeg`, `ffprobe`, or `par2` must exist in `PATH` to
-      produce real helper executable evidence; missing helpers are never faked.
+    - The stale dependency belongs only to the comparison manifest. Neither
+      daemon profile needs external PAR2, FFprobe, or FFmpeg installed.
 """
 
 from __future__ import annotations
@@ -59,7 +55,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-REQUIRED_PATH_HELPERS = ("ffmpeg", "ffprobe", "par2")
+HELPER_REPORT_SLOTS = ("ffmpeg", "ffprobe", "par2")
 
 UI_ASSET_CANDIDATES = (
     "index.html",
@@ -75,7 +71,7 @@ UI_ASSET_CANDIDATES = (
 KNOWN_LIMITATIONS = [
     "Daemon /readyz, /api/v1/status, and /api/v1/modules verify database and module readiness only; they do not expose per-helper hold status.",
     "Helper-level workflow holds and explicit no-automatic-fallback enforcement are verified via `xtask check-installation` using real binary and PATH helper evidence.",
-    "At least one actual helper executable (ffmpeg, ffprobe, or par2) must be present in PATH; absent helpers are recorded as disabled/unverified rather than fabricated.",
+    "Only the stale evidence manifest requires external PAR2. The daemon migrates legacy selectors to native workers.",
 ]
 
 _SECRET_PATTERNS = (
@@ -189,10 +185,9 @@ def _derive_offline_digests(repo_root: Path, binary_path: Path) -> dict[str, obj
     }
 
 
-def _probe_helper_version(name: str, executable: Path) -> str:
+def _probe_ffmpeg_version(executable: Path) -> str:
     """Probe a concise version line for a PATH helper without exposing paths."""
-    flag_sets = (["-version"], ["--version"]) if name != "par2" else (["--version"], ["-V"])
-    for flags in flag_sets:
+    for flags in (["-version"], ["--version"]):
         try:
             proc = subprocess.run(
                 [str(executable), *flags],
@@ -214,12 +209,13 @@ def _probe_helper_version(name: str, executable: Path) -> str:
 
 
 def discover_path_helpers(
-    names: tuple[str, ...] = REQUIRED_PATH_HELPERS,
+    names: tuple[str, ...] = HELPER_REPORT_SLOTS,
 ) -> dict[str, dict[str, object]]:
     """Discover actual helper executables in PATH and record real digests."""
     discovered: dict[str, dict[str, object]] = {}
     for name in names:
-        located = shutil.which(name)
+        # Preserve the disabled legacy slots without looking up retired tools.
+        located = shutil.which(name) if name == "ffmpeg" else None
         if not located:
             discovered[name] = {
                 "name": name,
@@ -241,7 +237,7 @@ def discover_path_helpers(
             "name": name,
             "found_in_path": True,
             "sha256": _sha256_file(resolved),
-            "version": _probe_helper_version(name, resolved),
+            "version": _probe_ffmpeg_version(resolved),
         }
     return discovered
 
@@ -250,7 +246,7 @@ def build_helper_manifest(
     digests: dict[str, object],
     canonical_ids: set[str],
     helpers_info: dict[str, dict[str, object]],
-    disabled_helper: str | None = None,
+    stale_par2_dependency: bool = False,
 ) -> dict[str, object]:
     """Build a redacted installation manifest backed by real binary/helper digests."""
     required_ids = ("sonarr.monitor", "sabnzbd.native", "tdarr.convert")
@@ -259,9 +255,9 @@ def build_helper_manifest(
         raise ValueError(f"canonical workflows.csv missing expected IDs: {missing}")
 
     helpers_list: list[dict[str, object]] = []
-    for name in REQUIRED_PATH_HELPERS:
+    for name in HELPER_REPORT_SLOTS:
         info = helpers_info[name]
-        is_enabled = bool(info["found_in_path"]) and name != disabled_helper
+        is_enabled = name == "ffmpeg" and bool(info["found_in_path"])
         entry: dict[str, object] = {
             "name": name,
             "enabled": is_enabled,
@@ -353,7 +349,7 @@ def build_helper_manifest(
                 "ownership": "native",
                 "fallback_policy": "hold",
                 "depends_on_modules": ["usenet"],
-                "depends_on_helpers": ["par2"],
+                "depends_on_helpers": ["par2"] if stale_par2_dependency else [],
                 "requires_ui": False,
                 "verified": True,
             },
@@ -362,22 +358,12 @@ def build_helper_manifest(
                 "ownership": "native",
                 "fallback_policy": "hold",
                 "depends_on_modules": ["transcode"],
-                "depends_on_helpers": ["ffmpeg", "ffprobe"],
+                "depends_on_helpers": ["ffmpeg"] if helpers_info["ffmpeg"]["found_in_path"] else [],
                 "requires_ui": False,
                 "verified": True,
             },
         ],
     }
-
-
-def select_comparison_helper(helpers_info: dict[str, dict[str, object]]) -> str:
-    """Choose one discovered PATH helper to disable in the comparison profile."""
-    for candidate in ("par2", "ffmpeg", "ffprobe"):
-        if helpers_info.get(candidate, {}).get("found_in_path"):
-            return candidate
-    raise RuntimeError(
-        "none of required PATH helpers (ffmpeg, ffprobe, par2) were found in PATH"
-    )
 
 
 def _write_private_file(path: Path, content: str) -> Path:
@@ -471,7 +457,7 @@ def write_isolated_config(
     data_dir: Path,
     library_dir: Path,
     port: int,
-    usenet_enabled: bool,
+    legacy_usenet_selectors: bool,
     transcode_enabled: bool,
 ) -> Path:
     """Write an isolated, loopback-only monarr.toml with no external integrations."""
@@ -502,7 +488,7 @@ def write_isolated_config(
             "[modules]",
             "indexers = false",
             "bt_external = false",
-            f"usenet = {'true' if usenet_enabled else 'false'}",
+            "usenet = true",
             "media_tv = true",
             "media_movies = false",
             "media_subtitles = false",
@@ -547,7 +533,8 @@ def write_isolated_config(
             "metadata_backfill_enabled = false",
             "",
             "[usenet.processing]",
-            f"enabled = {'true' if usenet_enabled else 'false'}",
+            "enabled = true",
+            *(['par2_bin = "par2"', 'archive_bin = "bsdtar"'] if legacy_usenet_selectors else []),
             "repair = false",
             "",
             "[arr.transcode]",
@@ -605,7 +592,7 @@ def probe_disposable_service(
     profile_label: str,
     instance_name: str,
     profile_dir: Path,
-    usenet_enabled: bool,
+    legacy_usenet_selectors: bool,
     transcode_enabled: bool,
     timeout_secs: float,
     temp_paths: tuple[Path, ...],
@@ -626,7 +613,7 @@ def probe_disposable_service(
         data_dir=data_dir,
         library_dir=library_dir,
         port=port,
-        usenet_enabled=usenet_enabled,
+        legacy_usenet_selectors=legacy_usenet_selectors,
         transcode_enabled=transcode_enabled,
     )
     env = _isolated_env(home_dir, config_dir, data_dir, config_path)
@@ -783,23 +770,12 @@ def run_isolated_startup_check(
             raise RuntimeError(f"failed to enforce 0700 perms on temp dir: {oct(mode)}")
         temp_paths = (tmpdir, Path(raw_dir))
 
-        try:
-            target_helper = select_comparison_helper(helpers_info)
-        except RuntimeError as exc:
-            err = redact_text(str(exc), temp_paths)
-            return False, {
-                "schema": "monarr.installation_startup_check.v1",
-                "passed": False,
-                "helpers_discovered": helpers_info,
-                "error": err,
-                "limitations": KNOWN_LIMITATIONS,
-            }
-
-        manifest_a = build_helper_manifest(
-            digests, canonical_ids, helpers_info, disabled_helper=None
-        )
+        # Historical evidence may still explicitly require the retired executable.
+        # This is a hold for that manifest only, even when PATH is empty.
+        target_helper = "par2"
+        manifest_a = build_helper_manifest(digests, canonical_ids, helpers_info)
         manifest_b = build_helper_manifest(
-            digests, canonical_ids, helpers_info, disabled_helper=target_helper
+            digests, canonical_ids, helpers_info, stale_par2_dependency=True
         )
 
         p_a = _write_private_file(
@@ -816,9 +792,7 @@ def run_isolated_startup_check(
         wf_a = _workflow_map(out_a) if out_a else {}
         wf_b = _workflow_map(out_b) if out_b else {}
 
-        expected_blocked = (
-            "sabnzbd.native" if target_helper == "par2" else "tdarr.convert"
-        )
+        expected_blocked = "sabnzbd.native"
         expected_hold = f"disabled_helper:{target_helper}"
 
         blocked_wf = wf_b.get(expected_blocked) or {}
@@ -844,17 +818,7 @@ def run_isolated_startup_check(
             unaffected_wf.get("status") == "ready"
             and (unaffected_wf.get("holds") or []) == []
         )
-        baseline_dep_ok = (
-            baseline_dep_wf.get("status") == "ready"
-            if (
-                target_helper == "par2"
-                or (
-                    helpers_info["ffmpeg"]["found_in_path"]
-                    and helpers_info["ffprobe"]["found_in_path"]
-                )
-            )
-            else True
-        )
+        baseline_dep_ok = baseline_dep_wf.get("status") == "ready"
 
         xtask_comparison_ok = (
             rc_a == 0
@@ -867,17 +831,13 @@ def run_isolated_startup_check(
         )
 
         # Launch isolated disposable service binary for both profiles.
-        par2_usable = bool(helpers_info["par2"]["found_in_path"])
-        media_helpers_usable = bool(
-            helpers_info["ffmpeg"]["found_in_path"]
-            and helpers_info["ffprobe"]["found_in_path"]
-        )
+        media_helpers_usable = bool(helpers_info["ffmpeg"]["found_in_path"])
         svc_a = probe_disposable_service(
             monarr_bin,
-            profile_label="baseline_helpers_enabled",
+            profile_label="baseline_native",
             instance_name="monarr-isolated-baseline",
             profile_dir=tmpdir / "svc_a",
-            usenet_enabled=par2_usable,
+            legacy_usenet_selectors=False,
             transcode_enabled=media_helpers_usable,
             timeout_secs=timeout_secs,
             temp_paths=temp_paths,
@@ -887,9 +847,8 @@ def run_isolated_startup_check(
             profile_label=f"helper_disabled_{target_helper}",
             instance_name="monarr-isolated-helper-disabled",
             profile_dir=tmpdir / "svc_b",
-            usenet_enabled=par2_usable and target_helper != "par2",
-            transcode_enabled=media_helpers_usable
-            and target_helper not in ("ffmpeg", "ffprobe"),
+            legacy_usenet_selectors=True,
+            transcode_enabled=media_helpers_usable,
             timeout_secs=timeout_secs,
             temp_paths=temp_paths,
         )
@@ -910,6 +869,7 @@ def run_isolated_startup_check(
                 "disabled_exit_code": rc_b,
                 "blocked_dependent_workflow": expected_blocked,
                 "expected_hold": expected_hold,
+                "baseline_native_status": baseline_dep_wf.get("status"),
                 "actual_blocked_status": blocked_wf.get("status"),
                 "actual_blocked_holds": blocked_wf.get("holds"),
                 "explicit_no_automatic_fallback_policy": blocked_wf.get("fallback_policy"),
@@ -942,6 +902,19 @@ class InstallationProfileStartupTests(unittest.TestCase):
             self.assertNotIn("user:pass@", redacted)
             self.assertIn("<TEMP_DIR>", redacted)
             self.assertIn("[REDACTED]", redacted)
+
+    def test_native_software_needs_no_path_helpers(self) -> None:
+        from unittest.mock import patch
+        with patch("shutil.which", return_value=None) as lookup:
+            helpers = discover_path_helpers()
+        lookup.assert_called_once_with("ffmpeg")
+        digests = {
+            "cargo_lock_sha256": "0" * 64, "binary_sha256": "1" * 64,
+            "ui_lock_sha256": "2" * 64, "ui_bundle_sha256": "3" * 64, "ui_assets": [],
+        }
+        ids = {"sonarr.monitor", "sabnzbd.native", "tdarr.convert"}
+        report = build_helper_manifest(digests, ids, helpers)
+        self.assertTrue(all(not w["depends_on_helpers"] for w in report["required_workflows"]))
 
     def test_isolated_startup_check_compares_profiles_and_verifies_loopback_readback(
         self,
@@ -991,6 +964,9 @@ class InstallationProfileStartupTests(unittest.TestCase):
             "m = re.search(r'instance_name\\s*=\\s*\"([^\"]+)\"', cfg_text)\n"
             "inst = m.group(1) if m else 'unknown'\n"
             "assert os.environ.get('MONARR_CONFIG') == args.config\n"
+            "assert 'usenet = true' in cfg_text\n"
+            "assert ('par2_bin' in cfg_text) == ('helper-disabled' in inst)\n"
+            "assert ('archive_bin' in cfg_text) == ('helper-disabled' in inst)\n"
             "host, port_s = args.bind.rsplit(':', 1)\n"
             "assert host == '127.0.0.1'\n"
             "class Handler(http.server.BaseHTTPRequestHandler):\n"
@@ -1017,7 +993,7 @@ class InstallationProfileStartupTests(unittest.TestCase):
             tmp = Path(raw_dir)
             bin_dir = tmp / "path_helpers"
             bin_dir.mkdir(mode=0o700)
-            for name in REQUIRED_PATH_HELPERS:
+            for name in HELPER_REPORT_SLOTS:
                 helper = bin_dir / name
                 helper.write_text(
                     f"#!/usr/bin/env python3\nprint('{name} 1.0.0-test')\n",
@@ -1044,8 +1020,11 @@ class InstallationProfileStartupTests(unittest.TestCase):
 
             self.assertTrue(ok, msg=json.dumps(summary, indent=2))
             self.assertEqual(summary["disabled_helper_compared"], "par2")
+            for retired in ("par2", "ffprobe"):
+                self.assertFalse(summary["helpers_discovered"][retired]["found_in_path"])
             cmp_info = summary["xtask_profile_comparison"]
             self.assertEqual(cmp_info["blocked_dependent_workflow"], "sabnzbd.native")
+            self.assertEqual(cmp_info["baseline_native_status"], "ready")
             self.assertEqual(cmp_info["actual_blocked_status"], "held")
             self.assertEqual(
                 cmp_info["explicit_no_automatic_fallback_policy"], "hold"

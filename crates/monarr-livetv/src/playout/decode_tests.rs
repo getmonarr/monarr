@@ -180,7 +180,7 @@ fn decode_pcm_sha256_from_path(
     (Sha256::digest(&output.stdout).to_vec(), output.stdout.len())
 }
 
-async fn register_fixture(
+pub(crate) async fn register_fixture(
     db: &Database,
     root: &Path,
     item_id: &str,

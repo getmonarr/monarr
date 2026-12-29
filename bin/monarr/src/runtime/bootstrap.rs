@@ -269,6 +269,7 @@ impl MonarrRuntime {
         let background = matches!(mode, RuntimeBuildMode::Serve);
         let local_secrets = mode == RuntimeBuildMode::LocalSecrets;
         cfg.rebase_default_data_paths();
+        cfg.web.validate_builtin_diagnosis()?;
         if !local_secrets && cfg.modules.is_enabled(ModuleId::Usenet) {
             cfg.usenet.validate_native_only()?;
         }
@@ -375,6 +376,13 @@ impl MonarrRuntime {
         }
         if !local_secrets && cfg.modules.is_enabled(ModuleId::Usenet) {
             cfg.usenet.validate_native_only()?;
+        }
+        #[cfg(not(feature = "web"))]
+        if serving && cfg.web.assistant_builtin_diagnosis {
+            return Err(MonarrError::Policy(
+                "web.assistant_builtin_diagnosis requires a Monarr build with the web feature"
+                    .into(),
+            ));
         }
         if let Some(ref addr) = bind_override {
             let trimmed = addr.trim();
@@ -614,6 +622,10 @@ impl MonarrRuntime {
                 .collect();
             let mut safe_indexers = Vec::with_capacity(cfg.indexers.len());
             for idx in &cfg.indexers {
+                if idx.kind == monarr_core::config::IndexerKind::MonarrSwarm {
+                    safe_indexers.push(idx.clone());
+                    continue;
+                }
                 if let Err(err) = super::control_core::validate_indexer_target_url_for_bind(
                     &idx.url,
                     &idx.id,
@@ -629,6 +641,16 @@ impl MonarrRuntime {
                     continue;
                 }
                 safe_indexers.push(idx.clone());
+            }
+            #[cfg(all(feature = "indexers", feature = "swarm"))]
+            if !local_secrets
+                && cfg.modules.is_enabled(ModuleId::Swarm)
+                && !cfg.indexers.iter().any(|i| {
+                    i.kind == monarr_core::config::IndexerKind::MonarrSwarm
+                        || i.id.eq_ignore_ascii_case("monarr_swarm")
+                })
+            {
+                safe_indexers.push(serde_json::from_value(json!({"id":"monarr_swarm","name":"Mycelium","kind":"monarr_swarm","url":"monarr-swarm+https://swarm.local/","categories":[2000,5000],"hunt_enabled":true})).map_err(|e|MonarrError::Config(e.to_string()))?);
             }
             let hub = IndexerHub::from_configs_and_arr_with_proxy(
                 &safe_indexers,
@@ -710,10 +732,8 @@ impl MonarrRuntime {
                 qbit_backends.push(Arc::clone(&qb));
                 ext_backends.push(qb);
             }
-            let transmissions = Self::configured_transmissions(&cfg)?;
+            let transmissions = Self::transmission_backends(&cfg, &db, &events)?;
             for client in &transmissions {
-                client.attach_checkpoint_db(db.clone());
-                client.attach_completion_events(events.clone());
                 ext_backends.push(client.clone());
             }
             let enabled = cfg.modules.is_enabled(ModuleId::BtExternal);
@@ -875,11 +895,7 @@ impl MonarrRuntime {
             m.set_storage_media_roots(cfg.storage.media_roots.clone());
             m.set_storage_download_roots(configured_download_roots_for_config(&cfg));
             m.set_admission(admission.clone());
-            m.set_audio_validation_tools(
-                cfg.media.ffprobe_bin.clone().into(),
-                cfg.mediaserver.ffmpeg_bin.clone().into(),
-                root_cancel.clone(),
-            );
+            m.enable_audio_validation(root_cancel.clone());
             m.set_reader_proof_validator(Arc::new(|source: &std::path::Path| {
                 validate_reader_source_with_child(source)
             }));
@@ -1718,16 +1734,13 @@ impl MonarrRuntime {
                     admission.clone(),
                     memory_budget.clone(),
                     &cfg.arr.subtitles,
-                    &cfg.mediaserver.ffmpeg_bin,
-                )
-                .with_ffprobe_bin(&cfg.media.ffprobe_bin);
+                );
                 let subtitle_cfg = Arc::clone(&shared_cfg);
                 let sub_handler = monarr_postprocess::SubtitlePostProcessHandler::new(
                     db.clone(),
                     providers,
                     sync_eng,
                     admission.clone(),
-                    &cfg.mediaserver.ffmpeg_bin,
                 )
                 .with_auto_live_check(Arc::new(move || {
                     subtitle_cfg
@@ -1788,6 +1801,8 @@ impl MonarrRuntime {
         let globe_inputs_cache = Arc::new(GlobeInputsCache::new());
         #[cfg(feature = "media-subtitles")]
         let wanted_subtitles_cache = Arc::new(WantedSubtitlesCache::new());
+        #[cfg(feature = "swarm")]
+        let (backfill, backfill_rx) = swarm_bridge::backfill::Backfill::new();
         let runtime = Arc::new(Self {
             base_config,
             config: shared_cfg,
@@ -1850,6 +1865,8 @@ impl MonarrRuntime {
             usenet,
             #[cfg(feature = "swarm")]
             swarm,
+            #[cfg(feature = "swarm")]
+            backfill,
             #[cfg(feature = "media-library")]
             media,
             #[cfg(feature = "crossseed")]
@@ -2183,6 +2200,44 @@ impl MonarrRuntime {
                 runtime.spawn_globe_collector_task(local_secrets, &mut core_tasks);
                 #[cfg(feature = "swarm")]
                 if !local_secrets {
+                    swarm_bridge::try_start_swarm_live_services(
+                        &runtime.swarm,
+                        &runtime.db,
+                        &runtime.vault,
+                        runtime.core_cancel.child_token(),
+                    )
+                    .await;
+                    let worker = runtime.backfill.clone();
+                    let owner = Arc::downgrade(&runtime);
+                    let module = runtime.swarm.clone();
+                    let library = runtime.db.clone();
+                    let secrets = runtime.vault.clone();
+                    let cancel = runtime.core_cancel.child_token();
+                    core_tasks.push((
+                        "swarm_backfill",
+                        tokio::spawn(async move {
+                            worker
+                                .worker(backfill_rx, module, library, secrets, cancel, move || {
+                                    let owner = owner.clone();
+                                    async move {
+                                        let rt = owner.upgrade().ok_or_else(|| {
+                                            MonarrError::ModuleDisabled(ModuleId::Swarm)
+                                        })?;
+                                        rt.gate(ModuleId::Swarm)?;
+                                        let guard = rt
+                                            .transition_mutation_gate
+                                            .clone()
+                                            .try_read_owned()
+                                            .map_err(|_| {
+                                                MonarrError::Policy("Transition in progress".into())
+                                            })?;
+                                        rt.ensure_mutations_allowed("mycelium").await?;
+                                        Ok(guard)
+                                    }
+                                })
+                                .await;
+                        }),
+                    ));
                     let handle = swarm_bridge::spawn_auto_ingest_listener(
                         Arc::clone(&runtime.swarm),
                         runtime.db.clone(),
@@ -2191,13 +2246,6 @@ impl MonarrRuntime {
                         runtime.core_cancel.child_token(),
                     );
                     core_tasks.push(("swarm_auto_ingest", handle));
-                    swarm_bridge::try_start_swarm_live_services(
-                        &runtime.swarm,
-                        &runtime.db,
-                        &runtime.vault,
-                        runtime.core_cancel.child_token(),
-                    )
-                    .await;
                 }
             }
         }
@@ -6377,6 +6425,9 @@ mod w06_tests {
                 "quiet initial Transmission snapshot must emit 0 completions"
             );
 
+            // A live client configuration update replaces adapter handles.
+            // Preserve the first poll's incomplete state across that change.
+            rt.reconcile_external_transfer_backends(&make_cfg()).await?;
             {
                 let mut g = st.lock().unwrap();
                 g.session_id = "tx-runtime-sid-2".into();

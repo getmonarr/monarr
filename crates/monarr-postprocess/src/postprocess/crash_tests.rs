@@ -720,7 +720,6 @@ Unalignable distant reference cue
         admission,
         budget,
         &monarr_core::config::SubtitlesModuleConfig::default(),
-        "ffmpeg",
     )
     .with_mode(SyncMode::RustRefOnly);
 
@@ -738,34 +737,23 @@ Unalignable distant reference cue
 #[cfg(unix)]
 #[tokio::test]
 async fn subtitle_handler_claim_fenced_delete_track_and_paths_sync() {
+    use crate::audio_sync::tests::{write_sync_fixture, SRT};
     use crate::providers::{get_subtitle_track, list_subtitle_history};
     use monarr_core::config::SubtitlesModuleConfig;
-    use std::os::unix::fs::PermissionsExt;
 
     let dir = tempdir().unwrap();
     let db = Database::open(&dir.path().join("delete_and_paths.db")).unwrap();
     let now = Utc::now();
 
-    let video_path = dir.path().join("PathsOps.2026.mkv");
-    std::fs::write(&video_path, b"synthetic-video-for-delete-and-paths").unwrap();
+    let video_path = dir.path().join("PathsOps.2026.wav");
+    write_sync_fixture(&video_path);
     let tracked_srt = dir.path().join("PathsOps.2026.en.srt");
     let untracked_srt = dir.path().join("PathsOps.2026.es.srt");
     let orig_en =
         "1\n00:00:01,000 --> 00:00:03,000\nLine 1\n\n2\n00:00:05,000 --> 00:00:07,000\nLine 2\n";
-    let orig_es =
-        "1\n00:00:01,000 --> 00:00:03,000\nLinea 1\n\n2\n00:00:05,000 --> 00:00:07,000\nLinea 2\n";
+    let orig_es = SRT;
     std::fs::write(&tracked_srt, orig_en).unwrap();
     std::fs::write(&untracked_srt, orig_es).unwrap();
-
-    let stub = dir.path().join("stub_alass_paths.sh");
-    std::fs::write(
-        &stub,
-        "#!/bin/sh\nout=\"$3\"\nprintf '1\\n00:00:02,500 --> 00:00:04,500\\nLinea 1\\n\\n2\\n00:00:06,500 --> 00:00:08,500\\nLinea 2\\n' > \"$out\"\n",
-    )
-    .unwrap();
-    let mut perms = std::fs::metadata(&stub).unwrap().permissions();
-    perms.set_mode(0o755);
-    std::fs::set_permissions(&stub, perms).unwrap();
 
     let item = CatalogItem {
         id: "mov-paths-ops".into(),
@@ -832,17 +820,10 @@ async fn subtitle_handler_claim_fenced_delete_track_and_paths_sync() {
         admission.clone(),
         budget.clone(),
         &SubtitlesModuleConfig::default(),
-        "ffmpeg",
     )
-    .with_mode(SyncMode::AlassOnly)
-    .with_bins(stub.to_string_lossy().to_string(), "ffsubsync");
-    let handler = SubtitlePostProcessHandler::new(
-        db.clone(),
-        Vec::new(),
-        sync_engine,
-        admission.clone(),
-        "ffmpeg",
-    );
+    .with_mode(SyncMode::RustAudioOnly);
+    let handler =
+        SubtitlePostProcessHandler::new(db.clone(), Vec::new(), sync_engine, admission.clone());
     let worker = PostProcessWorker::new(
         db.clone(),
         PostProcessWorkerConfig::default(),
@@ -862,7 +843,7 @@ async fn subtitle_handler_claim_fenced_delete_track_and_paths_sync() {
     stale_paths_sync.catalog_item_id = Some("mov-paths-ops".into());
     stale_paths_sync.media_file_id = Some("mf-paths-ops".into());
     stale_paths_sync.detail_json = json!({
-        "video_path": untracked_srt.with_file_name("PathsOps.2026.mkv"),
+        "video_path": untracked_srt.with_file_name("PathsOps.2026.wav"),
         "sidecar_path": untracked_srt,
         "expected_media_sha256": media_sha,
         "expected_sidecar_revision": "stale-rev",
@@ -905,7 +886,7 @@ async fn subtitle_handler_claim_fenced_delete_track_and_paths_sync() {
     assert_eq!(done_ok_sync.result_json["sync_offset_ms"], 1500);
     assert!(std::fs::read_to_string(&untracked_srt)
         .unwrap()
-        .contains("00:00:02,500"));
+        .contains("00:00:04,500"));
 
     // 3. delete_track respects manual-lock check (explicit lock and respect_manual_lock).
     let lock_key = format!("subtitle.manual_lock.v1.{track_id}");

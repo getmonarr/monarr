@@ -12,21 +12,15 @@
 #      `docker run --rm --network none --read-only --cap-drop ALL ... sha256sum /monarr`.
 #
 # Build & flatten via:
-#   ./scripts/release/stage-image.sh --build-runtime-base --runtime-tag monarr:runtime-YYYYMMDD ...
+#   ./scripts/release/stage-image.sh --build-runtime-base --runtime-base monarr:runtime-YYYYMMDD ...
 #
-# License note:
-#   The `/monarr` binary layered onto this runtime base is 100% MIT OR Apache-2.0 pure Rust
-#   with zero GPLv3+ linked code. Out-of-process tools (`ffmpeg`, `ffprobe`, `yt-dlp`,
-#   `deno`, `whisper-cli`, `setpriv`, `tini`) are invoked strictly via `std::process::Command`
-#   across process boundaries; GPL-3.0 `gosu` and `qbittorrent-nox` are omitted.
+# See THIRD_PARTY_NOTICES.md for the Rust libraries. The optional FFmpeg
+# package is invoked as a separate process. Both torrent clients run separately.
 
 FROM debian:bookworm-slim AS rootfs
 
-ARG MONARR_USENET_TOOLS=false
-ARG YTDLP_VERSION=2026.12.12
-ARG YTDLP_SHA256=
-ARG DENO_VERSION=2.7.4
-ARG DENO_SHA256=
+ARG MONARR_USENET_SANDBOX=false
+ARG MONARR_FFMPEG=true
 
 ENV DEBIAN_FRONTEND=noninteractive \
     MONARR_WHISPER_MODELS=/opt/monarr-models \
@@ -36,17 +30,18 @@ ENV DEBIAN_FRONTEND=noninteractive \
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
-    curl \
-    ffmpeg \
-    python3-minimal \
-    tini \
     tzdata \
-    unzip \
-    util-linux \
-    && if [ "$MONARR_USENET_TOOLS" = "true" ]; then \
-         apt-get install -y --no-install-recommends bubblewrap libarchive-tools par2; \
-       fi \
-    && apt-get purge -y --auto-remove \
+    && case "$MONARR_FFMPEG" in \
+         true) apt-get install -y --no-install-recommends ffmpeg ;; \
+         false) : ;; \
+         *) echo "MONARR_FFMPEG must be true or false" >&2; exit 1 ;; \
+       esac \
+    && case "$MONARR_USENET_SANDBOX" in \
+         true) apt-get install -y --no-install-recommends bubblewrap ;; \
+         false) : ;; \
+         *) echo "MONARR_USENET_SANDBOX must be true or false" >&2; exit 1 ;; \
+       esac \
+    && rm -f /usr/bin/ffprobe \
     && rm -rf /var/lib/apt/lists/*
 
 # Create unprivileged runtime account, runtime directories, and /usr/local/bin/monarr -> /monarr
@@ -59,78 +54,34 @@ RUN groupadd -g 1000 monarr \
     && chown -R 1000:1000 /config /var/lib/monarr \
     && ln -snf /monarr /usr/local/bin/monarr
 
-# Copy optional pre-verified runtime bundle (`SHA256SUMS`, `whisper-cli`, `yt-dlp`, `deno`,
-# and Whisper GGML models). Create an empty directory in the staging build context when
-# building solely from upstream SHA-256-pinned URLs.
+# Optional Whisper bundle. Supply an empty directory for a base install.
 COPY runtime-bundle/ /tmp/runtime-bundle/
 
-# Install SHA-256-verified yt-dlp, deno, whisper-cli, and /opt/monarr-models/SHA256SUMS.
-# Every downloaded or bundled binary MUST pass cryptographic SHA-256 verification fail-closed.
 RUN set -eux; \
-    arch="$(uname -m)"; \
-    case "$arch" in \
-      x86_64) deno_arch="x86_64-unknown-linux-gnu"; ytdlp_asset="yt-dlp" ;; \
-      aarch64|arm64) deno_arch="aarch64-unknown-linux-gnu"; ytdlp_asset="yt-dlp_linux_aarch64" ;; \
-      *) echo "ERROR: unsupported architecture: $arch" >&2; exit 1 ;; \
-    esac; \
-    if [ -f /tmp/runtime-bundle/yt-dlp ]; then \
-      install -m 0755 /tmp/runtime-bundle/yt-dlp /usr/local/bin/yt-dlp; \
-      if [ -n "$YTDLP_SHA256" ]; then \
-        echo "${YTDLP_SHA256}  /usr/local/bin/yt-dlp" | sha256sum -c -; \
-      fi; \
-    else \
-      if [ -z "$YTDLP_SHA256" ]; then \
-        echo "ERROR: YTDLP_SHA256 build-arg is required when runtime-bundle/yt-dlp is not provided" >&2; \
-        exit 1; \
-      fi; \
-      curl -fsSL "https://github.com/yt-dlp/yt-dlp/releases/download/${YTDLP_VERSION}/${ytdlp_asset}" -o /usr/local/bin/yt-dlp; \
-      echo "${YTDLP_SHA256}  /usr/local/bin/yt-dlp" | sha256sum -c -; \
-      chmod 0755 /usr/local/bin/yt-dlp; \
-    fi; \
-    if [ -f /tmp/runtime-bundle/deno ]; then \
-      install -m 0755 /tmp/runtime-bundle/deno /usr/local/bin/deno; \
-      if [ -n "$DENO_SHA256" ]; then \
-        echo "${DENO_SHA256}  /usr/local/bin/deno" | sha256sum -c -; \
-      fi; \
-    else \
-      if [ -z "$DENO_SHA256" ]; then \
-        echo "ERROR: DENO_SHA256 build-arg is required when runtime-bundle/deno is not provided" >&2; \
-        exit 1; \
-      fi; \
-      curl -fsSL "https://github.com/denoland/deno/releases/download/v${DENO_VERSION}/deno-${deno_arch}.zip" -o /tmp/deno.zip; \
-      echo "${DENO_SHA256}  /tmp/deno.zip" | sha256sum -c -; \
-      unzip -q /tmp/deno.zip deno -d /usr/local/bin; \
-      chmod 0755 /usr/local/bin/deno; \
-      rm -f /tmp/deno.zip; \
-    fi; \
-    if [ -f /tmp/runtime-bundle/whisper-cli ]; then \
-      install -m 0755 /tmp/runtime-bundle/whisper-cli /usr/local/bin/whisper-cli; \
-      whisper-cli --help >/dev/null 2>&1; \
-    fi; \
-    for model_file in /tmp/runtime-bundle/*.bin /tmp/runtime-bundle/*.gguf; do \
-      if [ -f "$model_file" ]; then \
-        install -m 0644 "$model_file" /opt/monarr-models/; \
-      fi; \
+    cd /tmp/runtime-bundle; \
+    for asset in * .[!.]* ..?*; do \
+      [ -e "$asset" ] || [ -L "$asset" ] || continue; \
+      test -f "$asset" && test ! -L "$asset" || exit 1; \
+      case "$asset" in \
+        *[!A-Za-z0-9._-]*) echo "Invalid model filename" >&2; exit 1 ;; \
+        SHA256SUMS) continue ;; \
+        base.apr|small.apr|ggml-*.bin) ;; \
+        *) echo "Expected only native APR or GGML weights and SHA256SUMS" >&2; exit 1 ;; \
+      esac; \
+      printf '%s\n' "$asset" | grep -Ex '(base|small)\.apr|ggml-(tiny|base|small|medium|large-v[123]|large-v3-turbo)(-q(4_[01]|5_[01]|8_0))?\.bin' >/dev/null; \
+      test -f SHA256SUMS && test ! -L SHA256SUMS || exit 1; \
+      line="$(sha256sum "$asset")"; \
+      grep -Fx -- "$line" SHA256SUMS >/dev/null; \
+      install -m 0644 "$asset" /opt/monarr-models/; \
+      printf '%s\n' "$line" >> /opt/monarr-models/SHA256SUMS; \
     done; \
-    if [ -f /tmp/runtime-bundle/SHA256SUMS ]; then \
-      install -m 0644 /tmp/runtime-bundle/SHA256SUMS /opt/monarr-models/SHA256SUMS; \
-      ( \
-        cd /opt/monarr-models && \
-        sed "s|  whisper-cli$|  /usr/local/bin/whisper-cli|;s|  yt-dlp$|  /usr/local/bin/yt-dlp|;s|  deno$|  /usr/local/bin/deno|" SHA256SUMS | sha256sum -c - \
-      ); \
-    else \
-      ( \
-        cd /opt/monarr-models && \
-        sha256sum /usr/local/bin/yt-dlp /usr/local/bin/deno | sed 's|  /usr/local/bin/|  |' > SHA256SUMS \
-      ); \
-    fi; \
+    cd /; \
     rm -rf /tmp/runtime-bundle; \
-    apt-get purge -y --auto-remove unzip && rm -rf /var/lib/apt/lists/*; \
-    command -v ffmpeg; \
-    command -v ffprobe; \
-    command -v setpriv; \
-    test "$(yt-dlp --version)" = "${YTDLP_VERSION}"; \
-    deno --version | grep -F "deno ${DENO_VERSION}"
+    if [ "$MONARR_FFMPEG" = true ]; then \
+      command -v ffmpeg >/dev/null; \
+    elif command -v ffmpeg >/dev/null 2>&1; then \
+      echo "FFmpeg present in a runtime built with MONARR_FFMPEG=false" >&2; exit 1; \
+    fi
 
 STOPSIGNAL SIGTERM
 EXPOSE 8787

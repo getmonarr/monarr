@@ -251,6 +251,67 @@ fn is_supported_language_tag(raw: &str) -> Option<String> {
     Some(norm)
 }
 
+pub(super) async fn stage_captions(
+    id: &str,
+    languages: &[String],
+    staging: &Path,
+    cancel: &tokio_util::sync::CancellationToken,
+    watch: Option<&serde_json::Value>,
+    embed: bool,
+) -> Result<Vec<monarr_probe::publish::Captions>> {
+    use tokio::io::AsyncWriteExt;
+    if !super::is_valid_youtube_video_id(id) || languages.is_empty() || languages.len() > 16 {
+        return Err(MonarrError::Policy(
+            "Select a video and 1 to 16 subtitle languages.".into(),
+        ));
+    }
+    let mut captions = Vec::new();
+    let (client, tracks) =
+        match watch.and_then(|player| monarr_kernel::youtube::tracks_from_player(id, player)) {
+            Some(tracks) => (
+                reqwest::Client::builder()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .timeout(std::time::Duration::from_secs(20))
+                    .build()
+                    .map_err(|_| MonarrError::Network("Caption client unavailable".into()))?,
+                tracks,
+            ),
+            None => monarr_kernel::youtube::native_tracks(id)
+                .await
+                .ok_or_else(|| MonarrError::Network("No readable caption tracks".into()))?,
+        };
+    let mut seen = HashSet::new();
+    for requested in languages {
+        let language = is_supported_language_tag(requested)
+            .ok_or_else(|| MonarrError::Policy("Unsupported subtitle language.".into()))?;
+        if !seen.insert(language.clone()) {
+            continue;
+        }
+        let bytes = tokio::select! {
+            _ = cancel.cancelled() => return Err(MonarrError::Policy("Caption download cancelled.".into())),
+            body = monarr_kernel::youtube::read_caption(&client,&tracks,&language,false) =>
+                body.ok_or_else(|| MonarrError::Network(format!("No readable {language} creator captions.")))?,
+        };
+        if embed {
+            let code = super::wanted::audio_codes(language.split('-').next().unwrap_or_default())
+                .and_then(|codes| codes.split(':').next_back())
+                .and_then(|iso| iso.as_bytes().try_into().ok())
+                .ok_or_else(|| MonarrError::Policy("Unknown caption language".into()))?;
+            captions.push(monarr_probe::publish::Captions {
+                language: code,
+                webvtt: String::from_utf8(bytes)
+                    .map_err(|_| MonarrError::Parse("Invalid caption encoding".into()))?,
+            });
+            continue;
+        }
+        let mut file =
+            tokio::fs::File::create_new(staging.join(format!("{id}.{language}.vtt"))).await?;
+        file.write_all(&bytes).await?;
+        file.flush().await?;
+    }
+    Ok(captions)
+}
+
 fn parse_exact_sidecar_language(path: &Path) -> Result<(String, String)> {
     let ext = path
         .extension()

@@ -339,7 +339,6 @@ def verify_audiobookshelf_cli_self_check() -> None:
 def run_verification(binary: str, keep_temp: bool) -> None:
     verify_audiobookshelf_cli_self_check()
     ffmpeg_bin = os.path.abspath(vac.resolve_binary("ffmpeg", "ffmpeg"))
-    ffprobe_bin = os.path.abspath(vac.resolve_binary("ffprobe", "ffprobe"))
 
     tmp_root = Path(tempfile.mkdtemp(prefix="monarr-audiobook-delivery-")).resolve()
     os.chmod(tmp_root, 0o700)
@@ -360,6 +359,9 @@ def run_verification(binary: str, keep_temp: bool) -> None:
         auth_token = secrets.token_hex(32)
         abs_token = f"abs-secret-{secrets.token_hex(16)}"
         env = vab.private_env(tmp_dir, home_dir)
+        # The fixture generator runs in Python's environment. The daemon
+        # and all its children get no external media tools.
+        env["PATH"] = str(Path(env["HOME"]) / "no-helpers")
 
         cfg_path, (audiobook_root, dl_root, _staging_dir, _book_root) = (
             vaa.write_audiobook_acquisition_config(
@@ -367,8 +369,6 @@ def run_verification(binary: str, keep_temp: bool) -> None:
                 port=port,
                 auth_token=auth_token,
                 db_path=db_path,
-                ffmpeg_bin=ffmpeg_bin,
-                ffprobe_bin=ffprobe_bin,
                 fixture_port=0,
                 book_catalog=True,
                 acquisition_enabled=False,
@@ -658,6 +658,7 @@ def run_verification(binary: str, keep_temp: bool) -> None:
             "FROM reader_deliveries WHERE state != 'confirmed'",
             (),
             confined_root=data_dir,
+            stopped_fixture=True,
         )
         if (
             len(claimed_rows) != 1
@@ -713,6 +714,7 @@ def run_verification(binary: str, keep_temp: bool) -> None:
             "FROM reader_deliveries WHERE state != 'confirmed'",
             (),
             confined_root=data_dir,
+            stopped_fixture=True,
         )
         if retry_rows != claimed_rows:
             raise AssertionError(

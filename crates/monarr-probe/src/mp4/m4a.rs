@@ -1,5 +1,5 @@
-//! Single-track AAC-LC in a non-fragmented, self-contained MP4. Consult
-//! FFprobe on unsupported structures. Only read atom headers and the movie
+//! Single-track AAC-LC in a non-fragmented, self-contained MP4. Defer other
+//! structures to the full MP4 inventory. Only read atom headers and the movie
 //! table, never allocate by an unchecked sample count or media-data size.
 use super::{aac, atoms, header, single, u32_at, Atom, MAX_MOOV};
 use crate::Mp4Timing;

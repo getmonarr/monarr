@@ -766,6 +766,9 @@ pub struct CatalogQuery {
     pub season: Option<u32>,
     #[serde(default)]
     pub episode: Option<u32>,
+    /// Rank whole seasons before individual episodes for grouped backlog hunts.
+    #[serde(default)]
+    pub prefer_season_pack: bool,
     #[serde(default)]
     pub category: Option<u32>,
     #[serde(default)]
@@ -1291,7 +1294,11 @@ impl SwarmCatalogEngine {
             } else {
                 format!("WHERE {}", clauses.join(" AND "))
             };
-            let order_sql = if use_fts {
+            let order_sql = if q.prefer_season_pack && q.episode.is_none() {
+                // Apply before LIMIT so recent singles cannot hide an older pack.
+                // Retain singles as fallback when the catalog has no pack.
+                "ORDER BY (r.season IS NOT NULL AND r.episode IS NULL) DESC, r.log_seq DESC"
+            } else if use_fts {
                 // FTS5 natively scans rowids in DESC order with zero temp B-tree sort,
                 // returning the newest 50 matching releases immediately.
                 if q.rescue_only {

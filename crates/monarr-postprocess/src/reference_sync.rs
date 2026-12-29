@@ -167,7 +167,14 @@ pub fn align_srt_to_reference(
     let times = timestamps(target_srt)?;
     let target = activity(&times)?;
     let reference = activity(&timestamps(reference_srt)?)?;
+    let observed: Vec<_> = reference.iter().map(|cue| (cue.start, cue.end)).collect();
+    if let Some(aligned) =
+        crate::sync_timeline::align_sections(target_srt, &times, &observed, max_offset_ms)?
+    {
+        return Ok(aligned);
+    }
     let fit = choose_fit(&target, &reference)?;
+    crate::sync_timeline::guard_global(&times, &observed, fit)?;
     render(target_srt, &times, fit, max_offset_ms)
 }
 
@@ -259,14 +266,42 @@ mod tests {
     }
 
     #[test]
-    fn rejects_step_changes_and_excessive_clock_drift() {
-        let source = track(STARTS, 2000, 1.0, 0);
+    fn subtitle_sync_applies_cuts_only_when_both_sides_have_evidence() {
+        let source = format!(
+            "{}{}",
+            track(&STARTS[..5], 2000, 1., 0),
+            track(&STARTS[5..], 2000, 1., 0)
+        );
         let edited = format!(
             "{}{}",
             track(&STARTS[..5], 2000, 1.0, 1000),
             track(&STARTS[5..], 2000, 1.0, 10_000)
         );
-        assert!(align_srt_to_reference(&source, &edited, 60_000).is_err());
+        let (result, offset, score) = align_srt_to_reference(&source, &edited, 60_000).unwrap();
+        assert_eq!(offset, 1000);
+        assert_eq!(score, 1.);
+        assert_eq!(result, edited);
+        assert!(align_srt_to_reference(&source, &edited, 9_999).is_err());
+        let inserted = track(&[470_000], 1_000, 1., 0);
+        let reference = format!(
+            "{}{}{}",
+            track(&STARTS[..5], 2000, 1., 1000),
+            inserted,
+            track(&STARTS[5..], 2000, 1., 10_000)
+        );
+        assert_eq!(
+            align_srt_to_reference(&source, &reference, 60_000)
+                .unwrap()
+                .0,
+            edited
+        );
+
+        let short_tail = format!(
+            "{}{}",
+            track(&STARTS[..8], 2000, 1., 1000),
+            track(&STARTS[8..], 2000, 1., 10_000)
+        );
+        assert!(align_srt_to_reference(&source, &short_tail, 60_000).is_err());
         let excessive = track(STARTS, 2000, 0.945, 0);
         assert!(align_srt_to_reference(&source, &excessive, 60_000).is_err());
 
@@ -329,7 +364,6 @@ mod tests {
             SharedAdmissionController::new(&budget),
             budget,
             &SubtitlesModuleConfig::default(),
-            "ffmpeg",
         )
         .with_mode(SyncMode::RustRefOnly);
         let vtt = |srt: &str| {
@@ -356,20 +390,14 @@ mod tests {
                 .0,
             reference
         );
-        for mode in [
-            SyncMode::Auto,
-            SyncMode::AlassOnly,
-            SyncMode::FfsubsyncOptIn,
-        ] {
-            fs::write(&sidecar, &target).unwrap();
-            let outcome = engine
-                .clone()
-                .with_mode(mode)
-                .sync_sidecar(&video, &sidecar, Some(&reference))
-                .await;
-            assert_eq!(outcome.sync_engine, "none");
-            assert_eq!(fs::read_to_string(&sidecar).unwrap(), target);
-        }
+        fs::write(&sidecar, &target).unwrap();
+        let outcome = engine
+            .clone()
+            .with_mode(SyncMode::Auto)
+            .sync_sidecar(&video, &sidecar, Some(&reference))
+            .await;
+        assert_eq!(outcome.sync_engine, "rust_ref");
+        assert_eq!(fs::read_to_string(&sidecar).unwrap(), expected);
         for reference in [&reference, &expected] {
             fs::write(&sidecar, &target).unwrap();
             let outcome = engine.sync_sidecar(&video, &sidecar, Some(reference)).await;
@@ -418,7 +446,6 @@ mod tests {
             SharedAdmissionController::new(&budget),
             budget,
             &SubtitlesModuleConfig::default(),
-            "ffmpeg",
         )
         .with_mode(SyncMode::RustRefOnly);
         let reference = track(STARTS, 1750, 24.0 / 25.0, 1500);
@@ -477,6 +504,46 @@ mod tests {
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn subtitle_sync_checks_media_and_preserves_private_permissions_on_direct_paths() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let dir = tempdir().unwrap();
+        let video = dir.path().join("Film.mkv");
+        let sidecar = dir.path().join("Film.es.srt");
+        let source = track(STARTS, 1750, 1., 0);
+        let reference = track(STARTS, 1750, 1., 1500);
+        fs::write(&sidecar, &source).unwrap();
+        fs::set_permissions(&sidecar, fs::Permissions::from_mode(0o600)).unwrap();
+        let budget = ContainerMemoryBudget::from_cgroup_limit(None);
+        let engine = SubtitleSyncEngine::new(
+            SharedAdmissionController::new(&budget),
+            budget,
+            &SubtitlesModuleConfig::default(),
+        );
+        symlink(&sidecar, &video).unwrap();
+        assert!(
+            !engine
+                .sync_sidecar(&video, &sidecar, Some(&reference))
+                .await
+                .synced
+        );
+        assert_eq!(fs::read_to_string(&sidecar).unwrap(), source);
+        fs::remove_file(&video).unwrap();
+        fs::write(&video, b"fixture").unwrap();
+        assert!(
+            engine
+                .sync_sidecar(&video, &sidecar, Some(&reference))
+                .await
+                .synced
+        );
+        assert_eq!(fs::read_to_string(&sidecar).unwrap(), reference);
+        assert_eq!(
+            sidecar.metadata().unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
     #[tokio::test]
     async fn engine_falls_back_to_native_and_refuses_concurrent_byte_edits() {
         let dir = tempdir().unwrap();
@@ -489,14 +556,9 @@ mod tests {
         fs::write(&sidecar, &source).unwrap();
         let budget = ContainerMemoryBudget::from_cgroup_limit(None);
         let admission = SharedAdmissionController::new(&budget);
-        let engine = SubtitleSyncEngine::new(
-            admission.clone(),
-            budget,
-            &SubtitlesModuleConfig::default(),
-            "ffmpeg",
-        )
-        .with_mode(SyncMode::Auto)
-        .with_bins("nonexistent-alass-bin-monarr", "nonexistent-ffsubsync-bin");
+        let engine =
+            SubtitleSyncEngine::new(admission.clone(), budget, &SubtitlesModuleConfig::default())
+                .with_mode(SyncMode::Auto);
         let out = engine
             .sync_sidecar(&video, &sidecar, Some(&reference))
             .await;

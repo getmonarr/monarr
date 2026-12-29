@@ -1,3 +1,4 @@
+use super::native::Conversion;
 use crate::{compute_safety_verdict, ArrEcosystemRegistry};
 use async_trait::async_trait;
 use chrono::{SecondsFormat, Utc};
@@ -53,6 +54,8 @@ pub struct TranscodeExecOutcome {
     pub executed: bool,
     pub status: String,
     pub ffmpeg_bin: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversion_engine: Option<String>,
     pub command_args: Vec<String>,
     pub output_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -699,6 +702,7 @@ impl TranscodeEngine {
                     executed: true,
                     status,
                     ffmpeg_bin: ffmpeg_bin_str,
+                    conversion_engine: None,
                     command_args: Vec::new(),
                     output_bytes: Some(recovered.size_bytes),
                     publication_id: pub_id,
@@ -815,6 +819,7 @@ impl TranscodeEngine {
                     "mode": mode,
                     "execution_mode": mode,
                     "preview": true,
+                    "native_eligible": Conversion::new(&output_path, codec_lib).is_some(),
                     "output_path": output_path,
                     "ffmpeg_bin": ffmpeg_bin_str,
                     "command_args": command_args,
@@ -834,6 +839,7 @@ impl TranscodeEngine {
                 executed: false,
                 status,
                 ffmpeg_bin: ffmpeg_bin_str,
+                conversion_engine: None,
                 command_args,
                 output_bytes: None,
                 publication_id: None,
@@ -843,7 +849,7 @@ impl TranscodeEngine {
         self.persist_pre_exec_checkpoint(&file.id, &job.id, None, &output_path, mode)
             .await?;
 
-        let result: Result<(u64, String)> = async {
+        let result: Result<(u64, String, &str)> = async {
             if self.current_cfg().dry_run {
                 return Err(MonarrError::Policy(
                     "transcode aborted (cancelled): dry_run enabled".into(),
@@ -862,7 +868,16 @@ impl TranscodeEngine {
                     "transcode aborted (cancelled): dry_run enabled".into(),
                 ));
             }
-            run_ffmpeg_cancellable(ffmpeg_path, &command_args, &encode_cancel).await?;
+            let engine = self
+                .run_conversion(
+                    None,
+                    Conversion::new(&staged.path, codec_lib).as_ref(),
+                    &source,
+                    &staged.path,
+                    (ffmpeg_path, &command_args),
+                    &encode_cancel,
+                )
+                .await?;
             let meta = tokio::fs::symlink_metadata(&staged.path).await?;
             if !meta.is_file() || meta.len() == 0 {
                 return Err(MonarrError::Storage(
@@ -890,10 +905,10 @@ impl TranscodeEngine {
             let pub_id = self
                 .publish_transcode(staged, file.clone(), source, inspected, mode)
                 .await?;
-            Ok((meta.len(), pub_id))
+            Ok((meta.len(), pub_id, engine))
         }
         .await;
-        let (output_bytes, publication_id) = match result {
+        let (output_bytes, publication_id, engine) = match result {
             Ok(ok) => ok,
             Err(err) => {
                 let err_msg = err.to_string();
@@ -935,6 +950,7 @@ impl TranscodeEngine {
                 "execution_mode": mode,
                 "output_path": output_path,
                 "output_bytes": output_bytes,
+                "conversion_engine": engine,
                 "publication_id": publication_id,
                 "reversible": true,
                 "safety": safety,
@@ -966,11 +982,49 @@ impl TranscodeEngine {
             dry_run: false,
             executed: true,
             status,
-            ffmpeg_bin: ffmpeg_bin_str,
-            command_args,
+            ffmpeg_bin: if engine == "ffmpeg" {
+                ffmpeg_bin_str
+            } else {
+                String::new()
+            },
+            conversion_engine: Some(engine.into()),
+            command_args: if engine == "ffmpeg" {
+                command_args
+            } else {
+                Vec::new()
+            },
             output_bytes: Some(output_bytes),
             publication_id: Some(publication_id),
         })
+    }
+
+    /// Run a CPU plan in the isolated native worker first. Explicit hardware
+    /// choices never get replaced with software. Revalidate the lease and
+    /// policy before starting a second process after a native refusal.
+    async fn run_conversion(
+        &self,
+        job: Option<&PostprocessJobV2Row>,
+        native: Option<&Conversion>,
+        source: &Path,
+        target: &Path,
+        compatibility: (&Path, &[String]),
+        cancel: &CancellationToken,
+    ) -> Result<&'static str> {
+        if let Some(plan) = native {
+            if plan.run(source, target, cancel).await? {
+                return Ok(plan.engine());
+            }
+            if let Some(job) = job {
+                self.ensure_job_lease_active(job).await?;
+            }
+        }
+        if self.current_cfg().dry_run || cancel.is_cancelled() {
+            return Err(MonarrError::Policy(
+                "transcode cancelled before conversion".into(),
+            ));
+        }
+        run_ffmpeg_cancellable(compatibility.0, compatibility.1, cancel).await?;
+        Ok("ffmpeg")
     }
 
     /// Execute a worker-claimed `postprocess_jobs` v2 row without mutating
@@ -1284,6 +1338,7 @@ impl TranscodeEngine {
                     }));
                 }
                 RecipePlanOutcome::Ready(plan) => {
+                    let native_engine = plan.native.as_ref().map(Conversion::engine);
                     if effective_dry_run {
                         return Ok(json!({
                             "job_id": job.id,
@@ -1296,6 +1351,8 @@ impl TranscodeEngine {
                             "outcome": "dry_run",
                             "safety": safety,
                             "ffmpeg_bin": ffmpeg_path.to_string_lossy(),
+                            "native_copy_eligible": native_engine == Some("rust_packet_copy"),
+                            "native_engine": native_engine,
                             "command_args": plan.command_args,
                             "conversion_recipe": rec,
                             "dry_run": true,
@@ -1328,7 +1385,16 @@ impl TranscodeEngine {
                             "transcode aborted (cancelled): dry_run enabled".into(),
                         ));
                     }
-                    run_ffmpeg_cancellable(ffmpeg_path, &plan.command_args, cancel).await?;
+                    let engine = self
+                        .run_conversion(
+                            Some(job),
+                            plan.native.as_ref(),
+                            &source,
+                            &staged.path,
+                            (ffmpeg_path, &plan.command_args),
+                            cancel,
+                        )
+                        .await?;
                     let meta = tokio::fs::symlink_metadata(&staged.path).await?;
                     if !meta.is_file() || meta.len() == 0 {
                         return Err(MonarrError::Storage(
@@ -1384,8 +1450,9 @@ impl TranscodeEngine {
                         "installed_in_claim": true,
                         "safety": safety,
                         "recipe_version": rec.version,
-                        "ffmpeg_bin": ffmpeg_path.to_string_lossy(),
-                        "command_args": plan.command_args,
+                        "ffmpeg_bin": (engine == "ffmpeg").then(|| ffmpeg_path.to_string_lossy()),
+                        "conversion_engine": engine,
+                        "command_args": if engine == "ffmpeg" { plan.command_args } else { Vec::new() },
                         "dry_run": false,
                         "executed": true,
                     }));
@@ -1465,7 +1532,16 @@ impl TranscodeEngine {
                 "transcode aborted (cancelled): dry_run enabled".into(),
             ));
         }
-        run_ffmpeg_cancellable(ffmpeg_path, &command_args, cancel).await?;
+        let engine = self
+            .run_conversion(
+                Some(job),
+                Conversion::new(&staged.path, codec_lib).as_ref(),
+                &source,
+                &staged.path,
+                (ffmpeg_path, &command_args),
+                cancel,
+            )
+            .await?;
         let meta = tokio::fs::symlink_metadata(&staged.path).await?;
         if !meta.is_file() || meta.len() == 0 {
             return Err(MonarrError::Storage(
@@ -1515,8 +1591,9 @@ impl TranscodeEngine {
             "replayed": false,
             "installed_in_claim": true,
             "safety": safety,
-            "ffmpeg_bin": ffmpeg_path.to_string_lossy(),
-            "command_args": command_args,
+            "ffmpeg_bin": (engine == "ffmpeg").then(|| ffmpeg_path.to_string_lossy()),
+            "conversion_engine": engine,
+            "command_args": if engine == "ffmpeg" { command_args } else { Vec::new() },
             "dry_run": false,
             "executed": true,
         }))
@@ -2048,6 +2125,11 @@ async fn validate_decoded_media_cancellable(
         .ok()
         .filter(|d| d.is_finite() && *d > 0.0);
     let limit = decode_time_limit(expected_duration);
+    if expected_duration.is_some()
+        && super::native::verify(path, expected_duration, limit, cancel).await?
+    {
+        return Ok(());
+    }
     let timed_out = |_| {
         MonarrError::Storage(format!(
             "inconclusive: ffmpeg decode validation timed out after {}s",
@@ -2224,20 +2306,7 @@ fn configure_clean_tdarr_ffmpeg_command(cmd: &mut Command) {
 async fn kill_and_reap_tdarr_ffmpeg(child: &mut tokio::process::Child) {
     #[cfg(unix)]
     if let Some(pid) = child.id().filter(|&p| p > 1) {
-        let pgid_arg = format!("-{pid}");
-        for kill_bin in ["/bin/kill", "/usr/bin/kill"] {
-            if Path::new(kill_bin).exists() {
-                let _ = Command::new(kill_bin)
-                    .env_clear()
-                    .args(["-KILL", "--", &pgid_arg])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status()
-                    .await;
-                break;
-            }
-        }
+        monarr_core::process::kill_child_group(pid);
     }
     let _ = child.kill().await;
     let _ = tokio::time::timeout(Duration::from_secs(3), child.wait()).await;
@@ -2571,6 +2640,7 @@ enum RecipePlanOutcome {
 }
 
 struct RecipeExecutionPlan {
+    native: Option<Conversion>,
     command_args: Vec<String>,
     expected_video_codec: Option<String>,
     expected_stream_indices: Vec<usize>,
@@ -3110,7 +3180,23 @@ fn build_recipe_ffmpeg_plan(
     }
     command_args.push(target.to_string_lossy().into_owned());
 
+    let mut native = Conversion::new(target, expected_video_codec.as_deref().unwrap_or("copy"));
+    if let Some((_, hw, crf, preset)) = encode_step {
+        if !matches!(hw, HardwareEncodeDescriptor::Cpu { .. }) {
+            native = None;
+        } else if let Some(plan) = &mut native {
+            plan.quality = crf.map(|value| value.min(51));
+            plan.preset = preset
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+        }
+    }
+    if let Some(plan) = &mut native {
+        plan.streams = selected_indices.clone();
+    }
     Ok(RecipePlanOutcome::Ready(RecipeExecutionPlan {
+        native,
         command_args,
         expected_video_codec,
         expected_stream_indices: selected_indices,
@@ -4547,6 +4633,107 @@ mod audit_regression_tests {
             created_at: now,
             updated_at: now,
         }
+    }
+
+    #[tokio::test]
+    async fn native_conversion_publishes_and_reverses_without_external_tools() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let db = Database::open(&root.join("library.db")).unwrap();
+        let source = root.join("Movie.mp4");
+        let original = include_bytes!("../../../monarr-probe/tests/fixtures/gray-silence.mp4");
+        std::fs::write(&source, original).unwrap();
+        let ident = StorageEngine::inspect_file(&source).unwrap();
+        let item = sample_catalog_item("native-movie", root.clone());
+        let file = MediaFileEntry {
+            id: "native-file".into(),
+            catalog_item_id: item.id.clone(),
+            path: source.clone(),
+            size_bytes: ident.size_bytes,
+            dev: ident.dev,
+            ino: ident.ino,
+            quality_label: "SD".into(),
+            score: 100,
+            source_info_hash: None,
+            imported_at: Utc::now(),
+        };
+        db.register_verified_media(std::slice::from_ref(&item), vec![file.clone()])
+            .await
+            .unwrap();
+        let now = Utc::now();
+        let job = PostprocessJobV2Row {
+            id: "native-conversion".into(),
+            module_id: "transcode".into(),
+            catalog_item_id: Some(item.id.clone()),
+            media_file_id: Some(file.id.clone()),
+            job_kind: "transcode".into(),
+            status: "running".into(),
+            priority: 50,
+            attempts: 1,
+            max_attempts: 3,
+            next_run_at: now,
+            started_at: Some(now),
+            finished_at: None,
+            lease_owner: Some("worker".into()),
+            lease_expires_at: Some(now + chrono::Duration::minutes(5)),
+            last_error: None,
+            inode_lock_checked: true,
+            dry_run: false,
+            detail_json: json!({"conversion_recipe": {
+                "version": 1, "name": "Native MP4", "source_kind": "local",
+                "steps": [
+                    {"op":"encode_video", "id":"encode", "codec":"h264", "crf":23,
+                     "preset":"veryfast", "hardware":{"backend":"cpu","threads":1}}
+                ]
+            }}),
+            result_json: json!({}),
+            created_at: now,
+            updated_at: now,
+        };
+        db.insert_postprocess_job_v2(&job).await.unwrap();
+        let engine = TranscodeEngine::new(
+            TranscodeModuleConfig {
+                dry_run: false,
+                target_codec: "h264".into(),
+                copy_on_write_on_hardlink: true,
+                respect_hnr_lock: true,
+            },
+            db.clone(),
+            EventBus::new(8),
+        );
+        let roots = Some(std::slice::from_ref(&root));
+        let out = engine
+            .execute_claimed_postprocess_job_with_tools(
+                &job,
+                &root.join("no-ffmpeg"),
+                &root.join("no-ffprobe"),
+                roots,
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(out["conversion_engine"], "rust_video");
+        assert_eq!(out["command_args"], json!([]));
+        assert_eq!(out["installed_in_claim"], true);
+        assert_ne!(std::fs::read(&source).unwrap(), original);
+        let report =
+            monarr_probe::verify::verify(std::fs::File::open(&source).unwrap(), || false).unwrap();
+        assert_eq!(report["video_frames"], 20);
+        assert_eq!(report["audio_tracks"], 1);
+        engine
+            .reverse_publication(ReverseTranscodePublicationRequest {
+                publication_id: out["publication_id"].as_str().unwrap(),
+                expected_catalog_item_id: &item.id,
+                expected_media_file_id: &file.id,
+                expected_job_id: Some(&job.id),
+                expected_lease_owner: job.lease_owner.as_deref(),
+                active_reverse_lease: None,
+                allowed_media_roots: roots,
+                dry_run: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&source).unwrap(), original);
     }
 
     #[tokio::test]

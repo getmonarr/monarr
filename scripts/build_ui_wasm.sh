@@ -18,6 +18,34 @@ FINAL_DIST="$ROOT_DIR/crates/monarr-web/src/ui/dist"
 GLOBE_JS="$ROOT_DIR/crates/monarr-web/src/ui/globe.js"
 WASM_TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT_DIR/target-wasm}"
 
+sha256_stream() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum | cut -d' ' -f1
+  else
+    shasum -a 256 | cut -d' ' -f1
+  fi
+}
+
+build_cached_helper() {
+  local name="$1" src="$2"
+  local cache_dir="$WASM_TARGET_DIR/helper-bin"
+  mkdir -p "$cache_dir"
+  local key bin tmp
+  key="$({ rustc --version; cat "$src"; } | sha256_stream | cut -c1-24)"
+  bin="$cache_dir/${name}-${key}"
+  if [[ ! -x "$bin" ]]; then
+    tmp="$(mktemp "$cache_dir/.${name}.XXXXXXXX")"
+    if rustc --edition=2021 "$src" -o "$tmp" >&2; then
+      chmod +x "$tmp"
+      mv -f "$tmp" "$bin"
+    else
+      rm -f "$tmp"
+      return 1
+    fi
+  fi
+  printf '%s\n' "$bin"
+}
+
 for tool in wasm-opt wasm-split; do
   if ! command -v "$tool" >/dev/null 2>&1; then
     echo "ERROR: $tool is required to package the on-demand views. Install Binaryen." >&2
@@ -98,9 +126,7 @@ package_wasm_module monarr-swarm monarr_swarm
 # Split only closures owned by pages gated in main.rs. Shared functions,
 # shell actions and the reusable Setup module controls stay in the primary.
 echo "==> Packaging the on-demand Operations and Settings views"
-JS_TOOL="$(mktemp "$WASM_TARGET_DIR/monarr-js.XXXXXXXX")"
-trap 'rm -rf "$DIST_DIR"; rm -f "$JS_TOOL"' EXIT
-rustc --edition=2021 "$ROOT_DIR/scripts/monarr_js.rs" -o "$JS_TOOL"
+JS_TOOL="$(build_cached_helper monarr-js "$ROOT_DIR/scripts/monarr_js.rs")"
 "$JS_TOOL" --split-functions "$DIST_DIR"
 {
   printf 'monarr_admin\n'
@@ -145,30 +171,26 @@ else
 fi
 
 echo "==> Concatenating & minifying CSS token stylesheets"
-(
-  CSS_TOOL="$(mktemp "$WASM_TARGET_DIR/monarr-css.XXXXXXXX")"
-  trap 'if [[ -e "$CSS_TOOL" ]]; then unlink "$CSS_TOOL"; fi' EXIT
-  rustc --edition=2021 "$ROOT_DIR/scripts/monarr_css.rs" -o "$CSS_TOOL"
-  "$CSS_TOOL" \
-    "$UI_CRATE/styles/00-tokens.css" \
-    "$UI_CRATE/styles/01-reset.css" \
-    "$UI_CRATE/styles/02-layout.css" \
-    "$UI_CRATE/styles/03-components.css" \
-    "$UI_CRATE/styles/04-views.css" \
-    "$UI_CRATE/styles/05-globe.css" \
-    "$UI_CRATE/styles/06-portal.css" \
-    "$UI_CRATE/styles/08-workspaces.css" \
-    "$UI_CRATE/styles/09-overview-ops.css" \
-    "$UI_CRATE/styles/10-library-requests.css" \
-    "$UI_CRATE/styles/11-pipeline.css" \
-    "$UI_CRATE/styles/12-sheet.css" \
-    "$UI_CRATE/styles/13-livetv.css" \
-    "$UI_CRATE/styles/07-responsive.css" \
-    "$DIST_DIR/monarr_ui.css"
-  "$CSS_TOOL" \
-    "$UI_CRATE/styles/13-swarm.css" \
-    "$DIST_DIR/monarr_swarm.css"
-)
+CSS_TOOL="$(build_cached_helper monarr-css "$ROOT_DIR/scripts/monarr_css.rs")"
+"$CSS_TOOL" \
+  "$UI_CRATE/styles/00-tokens.css" \
+  "$UI_CRATE/styles/01-reset.css" \
+  "$UI_CRATE/styles/02-layout.css" \
+  "$UI_CRATE/styles/03-components.css" \
+  "$UI_CRATE/styles/04-views.css" \
+  "$UI_CRATE/styles/05-globe.css" \
+  "$UI_CRATE/styles/06-portal.css" \
+  "$UI_CRATE/styles/08-workspaces.css" \
+  "$UI_CRATE/styles/09-overview-ops.css" \
+  "$UI_CRATE/styles/10-library-requests.css" \
+  "$UI_CRATE/styles/11-pipeline.css" \
+  "$UI_CRATE/styles/12-sheet.css" \
+  "$UI_CRATE/styles/13-livetv.css" \
+  "$UI_CRATE/styles/07-responsive.css" \
+  "$DIST_DIR/monarr_ui.css"
+"$CSS_TOOL" \
+  "$UI_CRATE/styles/13-swarm.css" \
+  "$DIST_DIR/monarr_swarm.css"
 
 cat > "$DIST_DIR/monarr_boot.js" << 'EOF'
 import init from '/assets/monarr-ui.js?v=__WASM_JS_V__';

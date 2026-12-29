@@ -1514,6 +1514,15 @@ def trial():
             if native_archive
             else first_library_torrent_archive.worker_socket_ready
         )
+        sp.run(
+            ["/work/monarr", "usenet-worker", "--healthcheck"],
+            env={"MONARR_USENET_WORKER_DIR": "/scratch"},
+            stdin=sp.DEVNULL,
+            stdout=sp.DEVNULL,
+            stderr=sp.DEVNULL,
+            check=True,
+            timeout=5,
+        )
     phase = "configuration"
     configure(hold=native)
     daemon = boot()

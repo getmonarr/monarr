@@ -760,22 +760,46 @@ impl SubtitleModule {
         let now = Utc::now();
         let probe_started = Instant::now();
         let mut truncated_embedded_probes = false;
-        let mut scanned = Vec::with_capacity(video_files.len());
+        let active_video_files: Vec<_> = video_files
+            .into_iter()
+            .filter(|mf| {
+                indexed
+                    .get(&mf.id)
+                    .is_some_and(|active| same_scan_target(mf, active))
+            })
+            .collect();
+        let sidecar_paths: Vec<PathBuf> = active_video_files
+            .iter()
+            .map(|mf| mf.path.clone())
+            .collect();
+        let sidecar_batches = tokio::task::spawn_blocking(move || {
+            sidecar_paths
+                .into_iter()
+                .map(|p| discover_all_sidecars(&p))
+                .collect::<Vec<_>>()
+        })
+        .await
+        .map_err(|e| MonarrError::Internal(format!("sidecar discovery failed: {e}")))?;
+        let mut profile_cache: HashMap<String, Option<SubtitleLanguageProfile>> = HashMap::new();
+        let mut scanned = Vec::with_capacity(active_video_files.len());
 
-        for mf in video_files {
-            if !indexed
-                .get(&mf.id)
-                .is_some_and(|active| same_scan_target(&mf, active))
-            {
-                continue;
-            }
-            let sidecars = discover_all_sidecars(&mf.path);
+        for (mf, sidecars) in active_video_files
+            .into_iter()
+            .zip(sidecar_batches.into_iter())
+        {
             let mut present: Vec<SubtitleTrackState> = sidecars
                 .iter()
                 .map(|sc| sidecar_to_track_state(&mf.id, sc))
                 .collect();
 
-            let Some(profile) = self.resolve_scan_profile(&mf.catalog_item_id).await? else {
+            let profile = if let Some(cached) = profile_cache.get(&mf.catalog_item_id) {
+                cached.clone()
+            } else {
+                let resolved = self.resolve_scan_profile(&mf.catalog_item_id).await?;
+                profile_cache.insert(mf.catalog_item_id.clone(), resolved.clone());
+                resolved
+            };
+            let Some(profile) = profile else {
                 scanned.push((mf, present, Vec::new(), Vec::new(), HashMap::new()));
                 continue;
             };
@@ -3278,7 +3302,7 @@ mod tests {
                 "blocked",
                 1,
                 5,
-                Some("audio exclusion requires current, unambiguous FFprobe languages"),
+                Some("audio exclusion requires current, unambiguous audio track languages"),
                 now - chrono::Duration::days(5),
                 PostProcessJobStatus::Blocked,
             ),

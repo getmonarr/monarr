@@ -1462,12 +1462,7 @@ impl GuardianEngine {
             extra_skips.push(q.clone());
         }
 
-        let active_inodes: HashSet<(u64, u64)> = active_paths
-            .iter()
-            .filter_map(|p| StorageEngine::inspect_file(p).ok())
-            .filter(|id| id.ino != 0)
-            .map(|id| (id.dev, id.ino))
-            .collect();
+        let mut active_inodes: Option<HashSet<(u64, u64)>> = None;
 
         let mut orphans = Vec::new();
         for root in &self.download_roots {
@@ -1493,8 +1488,18 @@ impl GuardianEngine {
                     if id.nlink > 1 {
                         continue;
                     }
-                    if id.ino != 0 && active_inodes.contains(&(id.dev, id.ino)) {
-                        continue;
+                    if id.ino != 0 {
+                        let inodes = active_inodes.get_or_insert_with(|| {
+                            active_paths
+                                .iter()
+                                .filter_map(|ap| StorageEngine::inspect_file(ap).ok())
+                                .filter(|aid| aid.ino != 0)
+                                .map(|aid| (aid.dev, aid.ino))
+                                .collect()
+                        });
+                        if inodes.contains(&(id.dev, id.ino)) {
+                            continue;
+                        }
                     }
                 }
                 orphans.push(p);
@@ -1747,17 +1752,27 @@ impl GuardianEngine {
                 .await
                 {
                     Ok(Ok(())) => {
-                        for hydrated in need_files {
-                            for (tr, _) in &mut decisions {
-                                if tr.info_hash.eq_ignore_ascii_case(&hydrated.info_hash)
-                                    && tr.instance_id.eq_ignore_ascii_case(&hydrated.instance_id)
+                        let hydrated_by_key: HashMap<(String, String), TransferInfo> = need_files
+                            .into_iter()
+                            .map(|h| {
+                                let key = (
+                                    h.instance_id.to_ascii_lowercase(),
+                                    h.info_hash.to_ascii_lowercase(),
+                                );
+                                (key, h)
+                            })
+                            .collect();
+                        for (tr, _) in &mut decisions {
+                            let key = (
+                                tr.instance_id.to_ascii_lowercase(),
+                                tr.info_hash.to_ascii_lowercase(),
+                            );
+                            if let Some(hydrated) = hydrated_by_key.get(&key) {
+                                tr.files = hydrated.files.clone();
+                                if tr.save_path.as_os_str().is_empty()
+                                    && !hydrated.save_path.as_os_str().is_empty()
                                 {
-                                    tr.files = hydrated.files.clone();
-                                    if tr.save_path.as_os_str().is_empty()
-                                        && !hydrated.save_path.as_os_str().is_empty()
-                                    {
-                                        tr.save_path = hydrated.save_path.clone();
-                                    }
+                                    tr.save_path = hydrated.save_path.clone();
                                 }
                             }
                         }

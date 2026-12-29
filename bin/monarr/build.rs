@@ -67,6 +67,12 @@ fn utc_build_timestamp() -> String {
 }
 
 fn main() {
+    // Test the target, since a macOS host may be building a static Linux image.
+    if std::env::var_os("CARGO_FEATURE_NATIVE_SPEECH").is_some()
+        && std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos")
+    {
+        println!("cargo:rustc-link-lib=framework=Accelerate");
+    }
     println!("cargo:rerun-if-env-changed=MONARR_GIT_SHA");
     println!("cargo:rerun-if-env-changed=MONARR_BUILD_UTC");
     println!("cargo:rerun-if-env-changed=SOURCE_DATE_EPOCH");

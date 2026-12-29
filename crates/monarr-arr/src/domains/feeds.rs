@@ -4032,11 +4032,11 @@ impl Module for FeedsMediaModule {
     }
 
     fn display_name(&self) -> &'static str {
-        "YouTube & Channel Feeds (yt-dlp / OAuth)"
+        "YouTube & Channel Feeds"
     }
 
     fn description(&self) -> &'static str {
-        "YouTube OAuth subscription sync, selectable channel RSS polling, podcast enclosures, and first-class yt-dlp acquisition"
+        "Sync YouTube subscriptions with OAuth, poll selected RSS channels, and download supported videos and podcast enclosures in Rust"
     }
 
     async fn run(&self, cancel: CancellationToken) -> Result<()> {

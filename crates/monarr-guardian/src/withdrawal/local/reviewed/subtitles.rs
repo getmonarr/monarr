@@ -3,8 +3,9 @@
 //! keeps the original in place.
 use super::*;
 use crate::withdrawal::preference::tagged_language;
-use monarr_core::mediainfo::MediaSubtitleTrack;
+use monarr_core::mediainfo::{mediainfo_fingerprint, MediaInfoSummary, MediaSubtitleTrack};
 use monarr_storage::VerifiedCompanion;
+use std::collections::HashSet;
 
 pub(super) const FOREIGN: Held =
     Cow::Borrowed("Other files share its name that Monarr did not add.");
@@ -31,7 +32,100 @@ pub(super) struct Subtitle {
 pub(super) struct Subtitles {
     pub(super) own: Vec<Subtitle>,
     kept: Vec<Subtitle>,
-    embedded: Vec<MediaSubtitleTrack>,
+    embedded: Embedded,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Embedded {
+    tracks: Vec<MediaSubtitleTrack>,
+    fingerprint: Option<String>,
+}
+
+impl Embedded {
+    fn read(raw: &str, fingerprint: Option<String>) -> Option<Self> {
+        let mut v: Value = serde_json::from_str(raw).ok()?;
+        if v["probe_source"] == "ffprobe" {
+            // Legacy inventories predate the file fingerprint and explicit flags.
+            return Some(Self {
+                tracks: serde_json::from_value(v["subtitle_tracks"].take()).ok()?,
+                fingerprint: None,
+            });
+        }
+
+        // Only the full video container reader establishes embedded coverage.
+        // The general cache decoder defaults missing flags to false, which could
+        // otherwise turn a partial record into proof of a full subtitle.
+        let fingerprint = fingerprint?;
+        if v["probe_source"] != "native_container"
+            || v["schema_version"] != 1
+            || !v["audio_tracks"]
+                .as_array()?
+                .iter()
+                .all(|row| row.get("stream_index").is_some() && row.get("language").is_some())
+            || !v["subtitle_tracks"].as_array()?.iter().all(|row| {
+                [
+                    "stream_index",
+                    "title",
+                    "default",
+                    "forced",
+                    "hearing_impaired",
+                ]
+                .iter()
+                .all(|key| row.get(key).is_some())
+            })
+        {
+            return None;
+        }
+        let info: MediaInfoSummary = serde_json::from_value(v).ok()?;
+        if !matches!(
+            info.container.as_deref()?.split(',').next()?,
+            "matroska" | "webm" | "mov" | "mp4"
+        ) || info.video_width? == 0
+            || info.video_height? == 0
+            || info.video_codec.as_deref()?.is_empty()
+            || info.audio_tracks.is_empty()
+            || info.subtitle_tracks.is_empty()
+        {
+            return None;
+        }
+        let mut streams = HashSet::new();
+        for audio in &info.audio_tracks {
+            if audio.codec.is_empty() || !streams.insert(audio.stream_index) {
+                return None;
+            }
+        }
+        let mut languages = HashSet::new();
+        for track in &info.subtitle_tracks {
+            let language = track.language.as_deref()?;
+            if !streams.insert(track.stream_index) || track.codec.is_empty() || language.is_empty()
+            {
+                return None;
+            }
+            languages.insert(language);
+        }
+        if languages != info.subtitle_languages.iter().map(String::as_str).collect() {
+            return None;
+        }
+        Some(Self {
+            tracks: info.subtitle_tracks,
+            fingerprint: Some(fingerprint),
+        })
+    }
+
+    fn tracks_for(&self, kept: &FileIdentity) -> &[MediaSubtitleTrack] {
+        if let Some(expected) = &self.fingerprint {
+            let current = mediainfo_fingerprint(
+                kept.dev,
+                kept.ino,
+                kept.size_bytes,
+                kept.modified_at.timestamp(),
+            );
+            if *expected != current {
+                return &[];
+            }
+        }
+        &self.tracks
+    }
 }
 
 fn saved(c: &Connection, id: &str) -> Result<Vec<Subtitle>> {
@@ -60,20 +154,20 @@ pub(super) fn load(c: &Connection, old: &str, new: &str) -> Result<Subtitles> {
     if own.is_empty() {
         return Ok(Subtitles::default());
     }
-    let info = c
-        .prepare_cached("SELECT mediainfo_json FROM media_file_details WHERE media_file_id=?1")
-        .and_then(|mut q| q.query_row([new], |r| r.get::<_, Option<String>>(0)))
+    let embedded = c
+        .prepare_cached(
+            "SELECT mediainfo_json,mediainfo_fingerprint FROM media_file_details
+             WHERE media_file_id=?1",
+        )
+        .and_then(|mut q| q.query_row([new], |r| Ok((r.get::<_, Option<String>>(0)?, r.get(1)?))))
         .optional()
         .map_err(db_error)?
-        .flatten()
-        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-        .filter(|v| v["probe_source"] == "ffprobe");
+        .and_then(|(raw, fingerprint)| Embedded::read(&raw?, fingerprint))
+        .unwrap_or_default();
     Ok(Subtitles {
         own,
         kept: saved(c, new)?,
-        embedded: info
-            .and_then(|mut v| serde_json::from_value(v["subtitle_tracks"].take()).ok())
-            .unwrap_or_default(),
+        embedded,
     })
 }
 
@@ -197,6 +291,7 @@ impl Subtitles {
     pub(super) fn inspect(
         &self,
         pair: &LocalPair,
+        kept: &FileIdentity,
         mut checks: Option<&mut Vec<VerifiedSubtitle>>,
     ) -> std::result::Result<Vec<FileIdentity>, Held> {
         let found = companions(&pair.original).ok_or(FOREIGN)?;
@@ -210,11 +305,12 @@ impl Subtitles {
             return Ok(Vec::new());
         }
         let beside = companions(&pair.kept).unwrap_or_default();
+        let tracks = self.embedded.tracks_for(kept);
         let mut ids = Vec::with_capacity(self.own.len());
         let read = checks.is_some();
         for s in &self.own {
             let (id, original) = s.on_disk(&pair.root, read)?;
-            let kept = if self.embedded.iter().any(|t| s.embedded_in(t)) {
+            let kept = if tracks.iter().any(|t| s.embedded_in(t)) {
                 None
             } else {
                 self.kept
@@ -238,4 +334,77 @@ impl Subtitles {
         }
         Ok(ids)
     }
+}
+
+#[test]
+fn native_subtitle_proof_requires_complete_current_inventory() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(file.path(), b"kept").unwrap();
+    let id = StorageEngine::inspect_file(file.path()).unwrap();
+    let fingerprint =
+        mediainfo_fingerprint(id.dev, id.ino, id.size_bytes, id.modified_at.timestamp());
+    let c = Connection::open_in_memory().unwrap();
+    c.execute_batch(
+        "CREATE TABLE subtitle_tracks(media_file_id,path,language,forced,hearing_impaired,sha256,size_bytes);
+         INSERT INTO subtitle_tracks VALUES('old','old.fr.srt','fr',0,0,NULL,5);
+         CREATE TABLE media_file_details(media_file_id,mediainfo_json,mediainfo_fingerprint);
+         INSERT INTO media_file_details VALUES('kept',NULL,NULL);",
+    )
+    .unwrap();
+    let covers = |info: &Value, stamp: Option<&str>| {
+        c.execute(
+            "UPDATE media_file_details SET mediainfo_json=?1,mediainfo_fingerprint=?2",
+            params![info.to_string(), stamp],
+        )
+        .unwrap();
+        let subs = load(&c, "old", "kept").unwrap();
+        subs.embedded
+            .tracks_for(&id)
+            .iter()
+            .any(|t| subs.own[0].embedded_in(t))
+    };
+    let full = serde_json::json!({
+        "schema_version":1,"probe_source":"native_container","container":"matroska,webm",
+        "video_width":1280,"video_height":720,"video_codec":"x264",
+        "audio_tracks":[{"stream_index":1,"codec":"aac","language":"eng"}],
+        "audio_languages":["eng"],"subtitle_languages":["fre"],
+        "subtitle_tracks":[{"stream_index":2,"codec":"subrip","language":"fre",
+            "title":null,"default":false,"forced":false,"hearing_impaired":false}]
+    });
+    let current = Some(fingerprint.as_str());
+    assert!(covers(&full, current));
+    assert!(!covers(&full, None));
+    assert!(!covers(&full, Some("different-file")));
+    for (field, value) in [
+        ("probe_source", serde_json::json!("container_header")),
+        ("probe_source", serde_json::json!("native_m4a")),
+        ("audio_tracks", serde_json::json!([{}])),
+        ("subtitle_languages", serde_json::json!(["eng"])),
+        ("video_width", serde_json::json!(0)),
+    ] {
+        let mut bad = full.clone();
+        bad[field] = value;
+        assert!(!covers(&bad, current));
+    }
+    for (field, value) in [
+        ("stream_index", serde_json::json!(1)),
+        ("title", serde_json::json!("Signs & Songs")),
+        ("codec", serde_json::json!("hdmv_pgs_subtitle")),
+        ("forced", serde_json::json!(true)),
+        ("hearing_impaired", serde_json::json!(true)),
+    ] {
+        let mut bad = full.clone();
+        bad["subtitle_tracks"][0][field] = value;
+        assert!(!covers(&bad, current));
+    }
+    let mut partial = full.clone();
+    partial["subtitle_tracks"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("forced");
+    assert!(!covers(&partial, current));
+    let legacy = serde_json::json!({
+        "probe_source":"ffprobe","subtitle_tracks":[{"codec":"subrip","language":"fre"}]
+    });
+    assert!(covers(&legacy, None));
 }

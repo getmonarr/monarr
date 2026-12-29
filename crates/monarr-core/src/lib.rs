@@ -10,6 +10,7 @@ pub mod movie_owner;
 pub mod net;
 pub mod passkey;
 pub mod policy;
+pub mod process;
 pub mod qbit;
 pub mod queue_control;
 pub mod reader_proof;

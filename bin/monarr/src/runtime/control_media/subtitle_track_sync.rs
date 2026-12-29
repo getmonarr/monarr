@@ -483,25 +483,15 @@ impl MonarrRuntime {
         &self,
         audio_stream_index: Option<u32>,
     ) -> monarr_postprocess::SubtitleSyncEngine {
-        let (sub_cfg, ffmpeg_bin, ffprobe_bin) = {
-            let cfg = self.config.read().await;
-            (
-                cfg.arr.subtitles.clone(),
-                cfg.arr.feeds.ffmpeg_bin.clone(),
-                cfg.media.ffprobe_bin.clone(),
-            )
-        };
+        let sub_cfg = self.config.read().await.arr.subtitles.clone();
         let mut eng = monarr_postprocess::SubtitleSyncEngine::new(
             self.admission.clone(),
             self.memory_budget.clone(),
             &sub_cfg,
-            &ffmpeg_bin,
         )
-        .with_ffprobe_bin(ffprobe_bin)
         .with_embedded_extractor(monarr_postprocess::EmbeddedTrackExtractor::new(
             self.db.clone(),
             self.admission.clone(),
-            ffmpeg_bin,
         ));
         if let Some(index) = audio_stream_index {
             eng = eng.with_audio_stream_index(index);

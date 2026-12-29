@@ -796,10 +796,13 @@ struct V2FileHash {
     piece_layer: Option<Vec<[u8; 32]>>,
 }
 
-fn hash_file_bep52_checked(
+/// Stream a single file once, feeding both BEP-52 SHA-256 Merkle piece hashes and (for hybrid
+/// torrents) the optional BEP-3 SHA-1 piece hasher without re-reading the file.
+fn hash_file_bep52_and_v1_checked(
     path: &Path,
     expected_len: u64,
     piece_length: u64,
+    mut v1_state: Option<(&mut Sha1, &mut usize, &mut Vec<u8>)>,
 ) -> Result<V2FileHash> {
     if expected_len == 0 {
         let actual = std::fs::metadata(path)?.len();
@@ -841,6 +844,19 @@ fn hash_file_bep52_checked(
                     expected_len
                 )));
             }
+            if let Some((ref mut hasher, ref mut in_p, ref mut pieces_bytes)) = v1_state {
+                let mut slice = &chunk[..n];
+                while !slice.is_empty() {
+                    let take = slice.len().min(piece_len_usize - **in_p);
+                    hasher.update(&slice[..take]);
+                    **in_p += take;
+                    slice = &slice[take..];
+                    if **in_p == piece_len_usize {
+                        pieces_bytes.extend_from_slice(&hasher.finalize_reset());
+                        **in_p = 0;
+                    }
+                }
+            }
             data.extend_from_slice(&chunk[..n]);
         }
         if file_read != expected_len {
@@ -877,6 +893,19 @@ fn hash_file_bep52_checked(
                 expected_len
             )));
         }
+        if let Some((ref mut hasher, ref mut v1_in_p, ref mut pieces_bytes)) = v1_state {
+            let mut slice = &piece_buf[in_piece..in_piece + n];
+            while !slice.is_empty() {
+                let take = slice.len().min(piece_len_usize - **v1_in_p);
+                hasher.update(&slice[..take]);
+                **v1_in_p += take;
+                slice = &slice[take..];
+                if **v1_in_p == piece_len_usize {
+                    pieces_bytes.extend_from_slice(&hasher.finalize_reset());
+                    **v1_in_p = 0;
+                }
+            }
+        }
         in_piece += n;
         if in_piece == piece_len_usize {
             piece_hashes.push(compute_piece_merkle_root(&piece_buf, piece_len_usize));
@@ -904,90 +933,33 @@ fn hash_file_bep52_checked(
     })
 }
 
-enum HybridStreamEntry {
-    File {
-        path: PathBuf,
-        components: Vec<String>,
-        len: u64,
-    },
-    Padding {
-        len: u64,
-    },
-}
-
-fn hash_hybrid_v1_checked(entries: &[HybridStreamEntry], piece_length: u64) -> Result<Vec<u8>> {
-    let mut pieces_bytes = Vec::new();
-    let mut hasher = Sha1::new();
-    let mut in_piece = 0usize;
-    let piece_len_usize = usize::try_from(piece_length)
-        .map_err(|_| MonarrError::Config("piece_length exceeds addressable usize".into()))?;
-    let mut buf = vec![0u8; 64 * 1024];
+fn feed_v1_padding(
+    hasher: &mut Sha1,
+    v1_in_piece: &mut usize,
+    pieces_bytes: &mut Vec<u8>,
+    piece_len_usize: usize,
+    pad_len: u64,
+) {
     static ZERO_BUF: [u8; 64 * 1024] = [0u8; 64 * 1024];
-
-    for entry in entries {
-        match entry {
-            HybridStreamEntry::Padding { len } => {
-                let mut remaining = *len;
-                while remaining > 0 {
-                    let feed = ZERO_BUF
-                        .len()
-                        .min(usize::try_from(remaining).unwrap_or(ZERO_BUF.len()))
-                        .min(piece_len_usize - in_piece);
-                    hasher.update(&ZERO_BUF[..feed]);
-                    in_piece += feed;
-                    remaining -= feed as u64;
-                    if in_piece == piece_len_usize {
-                        pieces_bytes.extend_from_slice(&hasher.finalize_reset());
-                        in_piece = 0;
-                    }
-                }
-            }
-            HybridStreamEntry::File {
-                path,
-                len: expected_len,
-                ..
-            } => {
-                let mut f = File::open(path)?;
-                let mut file_read: u64 = 0;
-                loop {
-                    let max_read = buf.len().min(piece_len_usize - in_piece);
-                    let n = f.read(&mut buf[..max_read])?;
-                    if n == 0 {
-                        break;
-                    }
-                    file_read = file_read
-                        .checked_add(n as u64)
-                        .ok_or_else(|| MonarrError::Storage("hashed byte count overflow".into()))?;
-                    if file_read > *expected_len {
-                        return Err(MonarrError::Storage(format!(
-                            "file '{}' grew during hashing (expected {} bytes, read > {})",
-                            path.display(),
-                            expected_len,
-                            expected_len
-                        )));
-                    }
-                    hasher.update(&buf[..n]);
-                    in_piece += n;
-                    if in_piece == piece_len_usize {
-                        pieces_bytes.extend_from_slice(&hasher.finalize_reset());
-                        in_piece = 0;
-                    }
-                }
-                if file_read != *expected_len {
-                    return Err(MonarrError::Storage(format!(
-                        "file '{}' changed size during hashing (expected {} bytes, read {} bytes)",
-                        path.display(),
-                        expected_len,
-                        file_read
-                    )));
-                }
-            }
+    let mut remaining = pad_len;
+    while remaining > 0 {
+        let feed = ZERO_BUF
+            .len()
+            .min(usize::try_from(remaining).unwrap_or(ZERO_BUF.len()))
+            .min(piece_len_usize - *v1_in_piece);
+        hasher.update(&ZERO_BUF[..feed]);
+        *v1_in_piece += feed;
+        remaining -= feed as u64;
+        if *v1_in_piece == piece_len_usize {
+            pieces_bytes.extend_from_slice(&hasher.finalize_reset());
+            *v1_in_piece = 0;
         }
     }
-    if in_piece > 0 {
-        pieces_bytes.extend_from_slice(&hasher.finalize());
-    }
-    Ok(pieces_bytes)
+}
+
+enum HybridStreamEntry {
+    File { components: Vec<String>, len: u64 },
+    Padding { len: u64 },
 }
 
 fn validate_swarm_v2_opts(opts: &MakeTorrentV2Options) -> Result<()> {
@@ -1034,6 +1006,22 @@ fn validate_swarm_v2_opts(opts: &MakeTorrentV2Options) -> Result<()> {
 /// Build a BitTorrent v1, pure BEP-52 v2, or Hybrid (v1+v2 with BEP-47 piece-aligned padding)
 /// `.torrent` with explicit BEP-52 opt-in gating and deterministic piece + Merkle verification.
 pub fn build_torrent_v2(opts: &MakeTorrentV2Options) -> Result<BuiltTorrent> {
+    build_named_v2(opts, None)
+}
+
+/// A new single-file Mycelium torrent must never publish the local release filename.
+pub fn build_mycelium_file(opts: &MakeTorrentV2Options, public_name: &str) -> Result<BuiltTorrent> {
+    if !opts.base.source_tag.as_deref().is_some_and(is_swarm_source)
+        || opts.protocol_version != TorrentVersion::Hybrid
+    {
+        return Err(MonarrError::Policy(
+            "expected a Mycelium hybrid preset".into(),
+        ));
+    }
+    monarr_metainfo::metainfo::validate_path_component(public_name, "Mycelium filename")?;
+    build_named_v2(opts, Some(public_name))
+}
+fn build_named_v2(opts: &MakeTorrentV2Options, public_name: Option<&str>) -> Result<BuiltTorrent> {
     validate_swarm_v2_opts(opts)?;
     if opts.protocol_version == TorrentVersion::V1 {
         let built = build_torrent(&opts.base)?;
@@ -1061,7 +1049,16 @@ pub fn build_torrent_v2(opts: &MakeTorrentV2Options) -> Result<BuiltTorrent> {
         ));
     }
 
-    let (name, is_dir, files, total_bytes) = collect_input_files(&opts.base.input_path)?;
+    let (mut name, is_dir, mut files, total_bytes) = collect_input_files(&opts.base.input_path)?;
+    if let Some(alias) = public_name {
+        if is_dir || files.len() != 1 {
+            return Err(MonarrError::Policy(
+                "expected a single imported file".into(),
+            ));
+        }
+        name = alias.to_string();
+        files[0].1 = vec![name.clone()];
+    }
     let piece_length = opts
         .base
         .piece_length
@@ -1074,11 +1071,29 @@ pub fn build_torrent_v2(opts: &MakeTorrentV2Options) -> Result<BuiltTorrent> {
         )));
     }
 
-    // Build deterministic BEP-52 file tree and piece layers via `monarr-metainfo::merkle`.
+    // Build deterministic BEP-52 file tree and piece layers via `monarr-metainfo::merkle`,
+    // streaming each file once to feed both BEP-52 SHA-256 and (for Hybrid) BEP-3 SHA-1.
+    let piece_len_usize = usize::try_from(piece_length)
+        .map_err(|_| MonarrError::Config("piece_length exceeds addressable usize".into()))?;
+    let is_hybrid = opts.protocol_version == TorrentVersion::Hybrid;
+    let mut v1_hasher = Sha1::new();
+    let mut v1_in_piece = 0usize;
+    let mut pieces_v1 = Vec::new();
+    let mut hybrid_entries = if is_hybrid && is_dir {
+        Vec::with_capacity(files.len() * 2)
+    } else {
+        Vec::new()
+    };
+
     let mut file_tree: BTreeMap<Vec<u8>, BencodeValue> = BTreeMap::new();
     let mut piece_layers: BTreeMap<Vec<u8>, BencodeValue> = BTreeMap::new();
-    for (path, components, len) in &files {
-        let hashed = hash_file_bep52_checked(path, *len, piece_length)?;
+    for (idx, (path, components, len)) in files.iter().enumerate() {
+        let v1_state = if is_hybrid {
+            Some((&mut v1_hasher, &mut v1_in_piece, &mut pieces_v1))
+        } else {
+            None
+        };
+        let hashed = hash_file_bep52_and_v1_checked(path, *len, piece_length, v1_state)?;
         insert_v2_file_tree_entry(&mut file_tree, components, *len, hashed.pieces_root)?;
         if let (Some(root), Some(layer_hashes)) = (hashed.pieces_root, hashed.piece_layer) {
             let mut raw_layer = Vec::with_capacity(layer_hashes.len() * 32);
@@ -1087,6 +1102,28 @@ pub fn build_torrent_v2(opts: &MakeTorrentV2Options) -> Result<BuiltTorrent> {
             }
             piece_layers.insert(root.to_vec(), BencodeValue::Bytes(raw_layer));
         }
+        if is_hybrid && is_dir {
+            hybrid_entries.push(HybridStreamEntry::File {
+                components: components.clone(),
+                len: *len,
+            });
+            let is_last = idx + 1 == files.len();
+            let rem = *len % piece_length;
+            if !is_last && *len > 0 && rem != 0 {
+                let pad_len = piece_length - rem;
+                feed_v1_padding(
+                    &mut v1_hasher,
+                    &mut v1_in_piece,
+                    &mut pieces_v1,
+                    piece_len_usize,
+                    pad_len,
+                );
+                hybrid_entries.push(HybridStreamEntry::Padding { len: pad_len });
+            }
+        }
+    }
+    if is_hybrid && v1_in_piece > 0 {
+        pieces_v1.extend_from_slice(&v1_hasher.finalize());
     }
 
     let mut info = BTreeMap::new();
@@ -1119,30 +1156,12 @@ pub fn build_torrent_v2(opts: &MakeTorrentV2Options) -> Result<BuiltTorrent> {
         info.insert(b"entropy".to_vec(), BencodeValue::Int(ev));
     }
 
-    if opts.protocol_version == TorrentVersion::Hybrid {
+    if is_hybrid {
         if is_dir {
-            let mut hybrid_entries = Vec::with_capacity(files.len() * 2);
-            for (idx, (path, components, len)) in files.iter().enumerate() {
-                hybrid_entries.push(HybridStreamEntry::File {
-                    path: path.clone(),
-                    components: components.clone(),
-                    len: *len,
-                });
-                let is_last = idx + 1 == files.len();
-                let rem = *len % piece_length;
-                if !is_last && *len > 0 && rem != 0 {
-                    hybrid_entries.push(HybridStreamEntry::Padding {
-                        len: piece_length - rem,
-                    });
-                }
-            }
-            let pieces_v1 = hash_hybrid_v1_checked(&hybrid_entries, piece_length)?;
             let v1_file_entries = hybrid_entries
                 .iter()
                 .map(|entry| match entry {
-                    HybridStreamEntry::File {
-                        components, len, ..
-                    } => {
+                    HybridStreamEntry::File { components, len } => {
                         let mut d = BTreeMap::new();
                         d.insert(b"length".to_vec(), BencodeValue::Int(*len as i64));
                         d.insert(
@@ -1174,7 +1193,6 @@ pub fn build_torrent_v2(opts: &MakeTorrentV2Options) -> Result<BuiltTorrent> {
             info.insert(b"files".to_vec(), BencodeValue::List(v1_file_entries));
             info.insert(b"pieces".to_vec(), BencodeValue::Bytes(pieces_v1));
         } else {
-            let pieces_v1 = hash_files_checked(&files, piece_length)?;
             info.insert(b"length".to_vec(), BencodeValue::Int(total_bytes as i64));
             info.insert(b"pieces".to_vec(), BencodeValue::Bytes(pieces_v1));
         }
@@ -3142,5 +3160,61 @@ mod tests {
             verify_after_build: true,
         };
         assert!(build_torrent_v2(&lower_prefix).is_err());
+    }
+
+    #[test]
+    fn single_pass_hybrid_matches_independent_v1_and_v2_hashes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("pack");
+        std::fs::create_dir_all(&root).unwrap();
+        let piece_len: u64 = 16_384;
+        // File 0 spans multiple pieces with a partial tail (exercises BEP-47 padding).
+        let f0: Vec<u8> = (0..(piece_len as usize * 2 + 1234))
+            .map(|i| (i % 251) as u8)
+            .collect();
+        // File 1 is empty (0 bytes).
+        let f1: Vec<u8> = Vec::new();
+        // File 2 is smaller than one piece (exercises single-piece v2 root + v1 feeding).
+        let f2: Vec<u8> = (0..5000).map(|i| ((i * 7) % 241) as u8).collect();
+        std::fs::write(root.join("a.bin"), &f0).unwrap();
+        std::fs::write(root.join("b.empty"), &f1).unwrap();
+        std::fs::write(root.join("c.bin"), &f2).unwrap();
+
+        let opts = MakeTorrentV2Options {
+            base: MakeTorrentOptions {
+                input_path: root.clone(),
+                announce_urls: vec!["https://example.org/announce".into()],
+                private: true,
+                piece_length: Some(piece_len),
+                source_tag: None,
+                entropy: Some(42),
+                randomize_entropy: false,
+                comment: None,
+                created_by: "monarr-test/1.0".into(),
+            },
+            protocol_version: TorrentVersion::Hybrid,
+            allow_bep52_experimental: true,
+            verify_after_build: true,
+        };
+        let built = build_torrent_v2(&opts).unwrap();
+        let paths = vec![root.join("a.bin"), root.join("b.empty"), root.join("c.bin")];
+        let (v1_ok, v1_total) = built.metainfo.verify_pieces_against_paths(&paths).unwrap();
+        assert_eq!(v1_ok, v1_total);
+        let (v2_ok, v2_total) = built
+            .metainfo
+            .verify_v2_merkle_against_paths(&paths)
+            .unwrap();
+        assert_eq!(v2_ok, v2_total);
+
+        // Also verify expected v1 SHA-1 piece stream with explicit zero padding for f0 tail.
+        let mut expected_v1 = Vec::new();
+        let mut padded_f0 = f0.clone();
+        let pad = piece_len as usize - (f0.len() % piece_len as usize);
+        padded_f0.resize(f0.len() + pad, 0);
+        for chunk in padded_f0.chunks(piece_len as usize) {
+            expected_v1.push(<[u8; 20]>::from(Sha1::digest(chunk)));
+        }
+        expected_v1.push(<[u8; 20]>::from(Sha1::digest(&f2)));
+        assert_eq!(built.metainfo.pieces_v1, expected_v1);
     }
 }

@@ -3,7 +3,7 @@ use monarr_db::horizon::normalize_title_key;
 use monarr_db::Database;
 use quick_xml::events::Event;
 use quick_xml::Reader;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 const REDDIT_TV_RSS: &str = "https://www.reddit.com/r/television/hot.rss?limit=50";
 const REDDIT_MOVIES_RSS: &str = "https://www.reddit.com/r/movies/hot.rss?limit=50";
@@ -105,19 +105,100 @@ pub fn match_reddit_mentions(
     posts: &[BuzzPost],
     titles: &[(String, String, String)],
 ) -> HashMap<String, u32> {
+    let mut indexed_by_kind: HashMap<&str, HashSet<&str>> = HashMap::new();
+    let mut word_lens_by_kind: HashMap<&str, BTreeSet<usize>> = HashMap::new();
+    let mut fallback_titles: Vec<(&str, &str, &str)> = Vec::new();
+
+    for (title_id, kind, norm_title) in titles {
+        if norm_title.len() < 4 {
+            continue;
+        }
+        let words = norm_title.split(' ');
+        let mut count = 0usize;
+        let mut canonical = true;
+        for w in words {
+            if w.is_empty() {
+                canonical = false;
+                break;
+            }
+            count += 1;
+        }
+        if canonical && count > 0 {
+            indexed_by_kind
+                .entry(kind.as_str())
+                .or_default()
+                .insert(norm_title.as_str());
+            word_lens_by_kind
+                .entry(kind.as_str())
+                .or_default()
+                .insert(count);
+        } else {
+            fallback_titles.push((title_id.as_str(), kind.as_str(), norm_title.as_str()));
+        }
+    }
+
+    let mut phrase_hits: HashMap<(&str, &str), u32> = HashMap::new();
+    let mut token_spans: Vec<(usize, usize)> = Vec::new();
+    let mut seen_in_post: HashSet<&str> = HashSet::new();
+
+    for post in posts {
+        let kind = post.kind.as_str();
+        let Some(candidates) = indexed_by_kind.get(kind) else {
+            continue;
+        };
+        let Some(word_lens) = word_lens_by_kind.get(kind) else {
+            continue;
+        };
+        let hay = post.normalized_title.as_str();
+        token_spans.clear();
+        let mut byte_idx = 0usize;
+        for part in hay.split(' ') {
+            let start = byte_idx;
+            let end = start + part.len();
+            if !part.is_empty() {
+                token_spans.push((start, end));
+            }
+            byte_idx = end + 1;
+        }
+        if token_spans.is_empty() {
+            continue;
+        }
+        seen_in_post.clear();
+        for &w in word_lens {
+            if w > token_spans.len() {
+                break;
+            }
+            for i in 0..=(token_spans.len() - w) {
+                let start = token_spans[i].0;
+                let end = token_spans[i + w - 1].1;
+                let slice = &hay[start..end];
+                if candidates.contains(slice) && seen_in_post.insert(slice) {
+                    *phrase_hits.entry((kind, slice)).or_insert(0) += 1;
+                }
+            }
+        }
+    }
+
     let mut counts: HashMap<String, u32> = HashMap::new();
     for (title_id, kind, norm_title) in titles {
         if norm_title.len() < 4 {
             continue;
         }
+        if let Some(&hits) = phrase_hits.get(&(kind.as_str(), norm_title.as_str())) {
+            if hits > 0 {
+                counts.insert(title_id.clone(), hits);
+            }
+        }
+    }
+    for (title_id, kind, norm_title) in fallback_titles {
         let mut hits = 0u32;
         for post in posts {
-            if post.kind == *kind && contains_whole_phrase(&post.normalized_title, norm_title) {
+            if post.kind == kind && contains_whole_phrase(&post.normalized_title, norm_title) {
                 hits += 1;
             }
         }
         if hits > 0 {
-            counts.insert(title_id.clone(), hits);
+            counts.insert(title_id.to_string(), hits);
         }
     }
     counts
@@ -185,5 +266,50 @@ mod tests {
         assert_eq!(matched.get("tv:5").copied(), Some(1));
         assert!(!matched.contains_key("tv:3")); // < 4 chars rejected
         assert!(!matched.contains_key("mv:1")); // wrong kind
+    }
+
+    #[test]
+    fn indexed_match_matches_reference_scan_for_duplicates_phrases_and_edge_cases() {
+        let posts = vec![
+            BuzzPost {
+                kind: "tv".into(),
+                normalized_title: "severance severance season 2 law order".into(),
+            },
+            BuzzPost {
+                kind: "tv".into(),
+                normalized_title: "the severance  show law order".into(),
+            },
+            BuzzPost {
+                kind: "movie".into(),
+                normalized_title: "dune part two and dune part two again".into(),
+            },
+        ];
+        let titles: Vec<(String, String, String)> = vec![
+            ("tv:dup".into(), "tv".into(), "severance".into()),
+            ("tv:phrase".into(), "tv".into(), "law order".into()),
+            ("tv:missing".into(), "tv".into(), "nonexistent show".into()),
+            ("tv:short".into(), "tv".into(), "law".into()),
+            ("tv:double_sp".into(), "tv".into(), "severance  show".into()),
+            ("mv:dune".into(), "movie".into(), "dune part two".into()),
+            ("tv:dup_id2".into(), "tv".into(), "severance".into()),
+        ];
+
+        let mut expected = HashMap::new();
+        for (title_id, kind, norm_title) in &titles {
+            if norm_title.len() < 4 {
+                continue;
+            }
+            let hits = posts
+                .iter()
+                .filter(|p| {
+                    p.kind == *kind && contains_whole_phrase(&p.normalized_title, norm_title)
+                })
+                .count() as u32;
+            if hits > 0 {
+                expected.insert(title_id.clone(), hits);
+            }
+        }
+
+        assert_eq!(match_reddit_mentions(&posts, &titles), expected);
     }
 }

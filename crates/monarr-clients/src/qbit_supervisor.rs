@@ -2,9 +2,9 @@
 //! unmodified `qbittorrent-nox` `v5.3.1` (`WebAPI 2.16.2`).
 //!
 //! Key safety invariants:
-//! - **Zero `unsafe` blocks**: uses `setsid` executable wrapper (when available) or direct
-//!   `std::process::Command` with detached stdio + PID/cmdline adoption lockfile so active
-//!   seeding survives `monarr` restarts cleanly.
+//! - Linux (glibc/musl) and macOS launch the client directly in a new OS
+//!   session through safe Rust bindings. Stdio stays detached, the launcher
+//!   collects exited children, and the next Monarr process adopts live ones.
 //! - **Single-`SIGTERM`-only shutdown**: `qbittorrent`'s `src/app/signalhandler.cpp:95-129`
 //!   resets `SIGTERM` to `SIG_DFL` immediately after the first signal; sending a second `SIGTERM`
 //!   abruptly terminates the process mid-`torrents.db` flush! [`SingleSigtermTracker`] guarantees
@@ -809,50 +809,6 @@ fn cmdline_bytes_matches_marker(bytes: &[u8], marker: &str) -> bool {
         .any(|tok| String::from_utf8_lossy(tok) == marker)
 }
 
-fn ps_command_line_matches_marker(cmdline: &str, marker: &str) -> bool {
-    if marker.is_empty() || cmdline.trim().is_empty() {
-        return false;
-    }
-    let mut offset = 0usize;
-    while let Some(rel) = cmdline[offset..].find(marker) {
-        let start = offset + rel;
-        let end = start + marker.len();
-        let left_ok = start == 0
-            || cmdline[..start]
-                .chars()
-                .next_back()
-                .is_some_and(|c| c.is_ascii_whitespace());
-        let right_ok = end == cmdline.len()
-            || cmdline[end..]
-                .chars()
-                .next()
-                .is_some_and(|c| c.is_ascii_whitespace());
-        if left_ok && right_ok {
-            return true;
-        }
-        offset = start.saturating_add(1);
-    }
-    false
-}
-
-fn find_system_binary(candidates: &[&str]) -> Option<PathBuf> {
-    for candidate in candidates {
-        let p = Path::new(candidate);
-        if p.is_file() {
-            return Some(p.to_path_buf());
-        }
-    }
-    None
-}
-
-fn is_setsid_wrapper_cmdline(cmdline: &str) -> bool {
-    let first = cmdline.split_whitespace().next().unwrap_or("");
-    Path::new(first)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .is_some_and(|n| n == "setsid")
-}
-
 /// Safe (`#![forbid(unsafe_code)]`) check whether `pid` is alive and its cmdline contains `marker`
 /// as an exact token (never prefix-matching `--profile=/a/foo` against `--profile=/a/foobar`).
 pub fn is_pid_matching_process(pid: u32, marker: &str) -> bool {
@@ -863,23 +819,9 @@ pub fn is_pid_matching_process(pid: u32, marker: &str) -> bool {
     if let Ok(bytes) = fs::read(&proc_cmdline) {
         return cmdline_bytes_matches_marker(&bytes, marker);
     }
-    #[cfg(unix)]
-    {
-        if let Some(ps_bin) = find_system_binary(&["/bin/ps", "/usr/bin/ps"]) {
-            if let Ok(out) = Command::new(ps_bin)
-                .env_clear()
-                .args(["-p", &pid.to_string(), "-o", "command="])
-                .stdin(Stdio::null())
-                .stderr(Stdio::null())
-                .output()
-            {
-                if out.status.success() {
-                    let text = String::from_utf8_lossy(&out.stdout);
-                    return ps_command_line_matches_marker(text.trim(), marker);
-                }
-            }
-        }
-    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    return monarr_core::process::find_by_argument(Some(pid), marker) == Some(pid);
+    #[cfg(any(not(unix), target_os = "linux"))]
     false
 }
 
@@ -897,63 +839,115 @@ fn find_pid_by_cmdline_marker(marker: &str) -> Option<u32> {
                 continue;
             }
             if let Ok(bytes) = fs::read(entry.path().join("cmdline")) {
-                if !cmdline_bytes_matches_marker(&bytes, marker) {
+                // Do not adopt a transient launcher from an older install.
+                let launcher = bytes
+                    .split(|&b| b == 0)
+                    .next()
+                    .and_then(|exe| exe.rsplit(|&b| b == b'/').next());
+                if !cmdline_bytes_matches_marker(&bytes, marker) || launcher == Some(b"setsid") {
                     continue;
                 }
-                let joined = bytes
-                    .split(|&b| b == 0)
-                    .map(|t| String::from_utf8_lossy(t))
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                if !is_setsid_wrapper_cmdline(&joined) {
-                    return Some(pid);
-                }
+                return Some(pid);
             }
         }
         return None;
     }
-    #[cfg(unix)]
-    {
-        if let Some(ps_bin) = find_system_binary(&["/bin/ps", "/usr/bin/ps"]) {
-            if let Ok(out) = Command::new(ps_bin)
-                .env_clear()
-                .args(["-ax", "-o", "pid=,command="])
-                .stdin(Stdio::null())
-                .stderr(Stdio::null())
-                .output()
-            {
-                if out.status.success() {
-                    let text = String::from_utf8_lossy(&out.stdout);
-                    for line in text.lines() {
-                        let trimmed = line.trim();
-                        let Some((pid_s, cmd)) = trimmed.split_once(char::is_whitespace) else {
-                            continue;
-                        };
-                        let Ok(pid) = pid_s.trim().parse::<u32>() else {
-                            continue;
-                        };
-                        let cmd = cmd.trim();
-                        if pid > 0
-                            && !is_setsid_wrapper_cmdline(cmd)
-                            && ps_command_line_matches_marker(cmd, marker)
-                        {
-                            return Some(pid);
-                        }
-                    }
-                }
-            }
-        }
-    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    return monarr_core::process::find_by_argument(None, marker);
+    #[cfg(any(not(unix), target_os = "linux"))]
     None
 }
 
-fn find_setsid_binary() -> Option<PathBuf> {
-    find_system_binary(&["/usr/bin/setsid", "/bin/setsid", "/usr/local/bin/setsid"])
+// Ask the operating system to start a new session before executing the
+// verified binary. The returned PID belongs to qBittorrent, including on
+// systems where the older executable wrapper would have forked.
+#[cfg(any(
+    target_os = "macos",
+    all(target_os = "linux", any(target_env = "gnu", target_env = "musl"))
+))]
+fn managed_child(binary: &Path, args: &[String]) -> std::io::Result<(u32, impl FnOnce())> {
+    use nix::fcntl::OFlag;
+    use nix::spawn::{posix_spawn, PosixSpawnAttr, PosixSpawnFileActions, PosixSpawnFlags};
+    use nix::sys::{
+        signal::{SigSet, Signal},
+        stat::Mode,
+        wait::waitpid,
+    };
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+
+    let mut actions = PosixSpawnFileActions::init()?;
+    actions.add_open(0, "/dev/null", OFlag::O_RDONLY, Mode::empty())?;
+    for fd in [1, 2] {
+        actions.add_open(fd, "/dev/null", OFlag::O_WRONLY, Mode::empty())?;
+    }
+    let mut attr = PosixSpawnAttr::init()?;
+    // Match std::process::Command's default SIGPIPE handling.
+    let mut defaults = SigSet::empty();
+    defaults.add(Signal::SIGPIPE);
+    attr.set_sigdefault(&defaults)?;
+    // nix does not name this extension in its POSIX flags. Retain the
+    // platform bit, and fail the launch if the host rejects the request.
+    #[cfg(target_os = "linux")]
+    let session = i32::from(nix::libc::POSIX_SPAWN_SETSID);
+    #[cfg(target_os = "macos")]
+    let session = 0x0400; // Darwin <sys/spawn.h>, POSIX_SPAWN_SETSID
+    attr.set_flags(
+        PosixSpawnFlags::from_bits_retain(session) | PosixSpawnFlags::POSIX_SPAWN_SETSIGDEF,
+    )?;
+
+    let mut argv = vec![CString::new(binary.as_os_str().as_bytes())?];
+    for arg in args {
+        argv.push(CString::new(arg.as_bytes())?);
+    }
+    let mut envp = Vec::new();
+    for (mut key, value) in std::env::vars_os() {
+        key.push("=");
+        key.push(value);
+        envp.push(CString::new(key.as_bytes())?);
+    }
+    let pid = posix_spawn(binary, &actions, &attr, &argv, &envp)?;
+    Ok((pid.as_raw() as u32, move || {
+        while let Err(nix::errno::Errno::EINTR) = waitpid(pid, None) {}
+    }))
 }
 
-/// Adopt an already-running `qbittorrent-nox` for `profile_dir` if its PID file (or live process
-/// cmdline scan) matches an alive process, otherwise launch a detached instance using the safe
-/// `setsid` executable wrapper (when available) or direct `std::process::Command` with null stdio.
+#[cfg(not(any(
+    target_os = "macos",
+    all(target_os = "linux", any(target_env = "gnu", target_env = "musl"))
+)))]
+fn managed_child(binary: &Path, args: &[String]) -> std::io::Result<(u32, impl FnOnce())> {
+    let mut child = Command::new(binary)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    Ok((child.id(), move || {
+        let _ = child.wait();
+    }))
+}
+
+// Create the waiter before the client. A failed thread allocation leaves no
+// untracked process. Exiting Monarr does not send anything to the child.
+fn spawn_managed(binary: &Path, args: Vec<String>) -> std::io::Result<u32> {
+    let executable = binary.to_path_buf();
+    let (ready, result) = std::sync::mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name("qbit-wait".into())
+        .spawn(move || match managed_child(&executable, &args) {
+            Ok((pid, reap)) => {
+                let _ = ready.send(Ok(pid));
+                reap();
+            }
+            Err(error) => {
+                let _ = ready.send(Err(error));
+            }
+        })?;
+    result.recv().map_err(std::io::Error::other)?
+}
+
+/// Adopt the process matching this profile or start the configured
+/// qBittorrent executable with detached standard streams.
 pub fn start_or_adopt_managed(
     binary_path: &Path,
     profile_dir: &Path,
@@ -994,40 +988,7 @@ pub fn start_or_adopt_managed(
     let _ = fs::remove_file(sigterm_marker_path(profile_dir));
 
     let args = build_launch_args(profile_dir, webui_port, torrenting_port, true);
-    let used_setsid = find_setsid_binary();
-    let mut cmd = if let Some(ref setsid_bin) = used_setsid {
-        let mut c = Command::new(setsid_bin);
-        c.arg(binary_path);
-        c.args(&args);
-        c
-    } else {
-        let mut c = Command::new(binary_path);
-        c.args(&args);
-        c
-    };
-    let mut child = cmd
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()?;
-
-    let tracked_pid = if used_setsid.is_some() {
-        // `setsid` forks and exits immediately when the parent is a process group leader.
-        // Reap the wrapper if exited and resolve the actual child PID matching `--profile=`.
-        let mut resolved = None;
-        for _ in 0..30 {
-            let _ = child.try_wait();
-            if let Some(real_pid) = find_pid_by_cmdline_marker(&marker) {
-                resolved = Some(real_pid);
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
-        resolved.unwrap_or_else(|| child.id())
-    } else {
-        child.id()
-    };
-
+    let tracked_pid = spawn_managed(binary_path, args)?;
     let record = QbitPidRecord {
         pid: tracked_pid,
         binary_path: binary_path.to_path_buf(),
@@ -1038,7 +999,6 @@ pub fn start_or_adopt_managed(
         cmdline_marker: marker,
     };
     write_pid_record(profile_dir, &record)?;
-    // Deliberately drop `Child` without killing so seeding survives `monarr` restarts.
     Ok(record)
 }
 
@@ -1261,7 +1221,7 @@ impl SingleSigtermTracker {
         }
     }
 
-    /// Send at most ONE `SIGTERM` to a running managed qBittorrent PID via safe `kill -TERM`.
+    /// Send at most ONE `SIGTERM` to a running managed qBittorrent PID.
     pub fn send_graceful_sigterm(&self, pid: u32, cmdline_marker: &str) -> Result<QbitStopOutcome> {
         if !is_pid_matching_process(pid, cmdline_marker) {
             self.clear_pid_for_marker(pid, cmdline_marker);
@@ -1272,23 +1232,10 @@ impl SingleSigtermTracker {
         }
         #[cfg(unix)]
         {
-            let Some(kill_bin) = find_system_binary(&["/bin/kill", "/usr/bin/kill"]) else {
-                self.clear_pid_for_marker(pid, cmdline_marker);
-                return Err(MonarrError::Internal(
-                    "system kill binary not found at /bin/kill or /usr/bin/kill".into(),
-                ));
-            };
-            let status = Command::new(kill_bin)
-                .env_clear()
-                .args(["-TERM", &pid.to_string()])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()?;
-            if !status.success() {
+            if let Err(error) = monarr_core::process::terminate_managed_process(pid) {
                 self.clear_pid_for_marker(pid, cmdline_marker);
                 return Err(MonarrError::Internal(format!(
-                    "failed to deliver SIGTERM to qBittorrent pid {pid} (kill exit {status})"
+                    "failed to deliver SIGTERM to qBittorrent pid {pid} ({error})"
                 )));
             }
             Ok(QbitStopOutcome::SentSigterm { pid })
@@ -1371,6 +1318,38 @@ pub fn inspect_managed_status(
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[cfg(any(
+        target_os = "macos",
+        all(target_os = "linux", any(target_env = "gnu", target_env = "musl"))
+    ))]
+    #[test]
+    fn managed_launch_is_a_new_session_and_reaps_the_exact_child() {
+        use nix::errno::Errno;
+        use nix::sys::signal::kill;
+        use nix::unistd::{getpgid, getsid, Pid};
+        // Re-run this one test as a short-lived stand-in. The extra skip
+        // string is a private marker understood by the Rust test harness.
+        const CHILD: &str = "__monarr_qbit_session_fixture__";
+        if std::env::args_os().any(|arg| arg == CHILD) {
+            std::thread::sleep(Duration::from_millis(300));
+            return;
+        }
+        let name = std::thread::current().name().unwrap().to_string();
+        let executable = std::env::current_exe().unwrap();
+        let args = vec!["--exact".into(), name, "--skip".into(), CHILD.into()];
+        let pid = Pid::from_raw(spawn_managed(&executable, args).unwrap() as i32);
+        assert_eq!(getsid(Some(pid)).unwrap(), pid);
+        assert_eq!(getpgid(Some(pid)).unwrap(), pid);
+        assert_ne!(getsid(None).unwrap(), pid);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        // Signal zero probes existence without sending a signal. A zombie
+        // remains observable until the dedicated waiter has collected it.
+        while kill(pid, None) != Err(Errno::ESRCH) {
+            assert!(Instant::now() < deadline, "child was not reaped");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
 
     #[test]
     fn pinned_manifest_contains_verified_v531_digests() {
@@ -1471,29 +1450,9 @@ mod tests {
             "--profile=/a/foobar"
         ));
 
-        // ps -o command= space-delimited token boundary matching
-        let ps_line = "qbittorrent-nox --profile=/a/foobar --webui-port=8080";
-        assert!(!ps_command_line_matches_marker(ps_line, "--profile=/a/foo"));
-        assert!(ps_command_line_matches_marker(
-            ps_line,
-            "--profile=/a/foobar"
-        ));
-        assert!(ps_command_line_matches_marker(
-            "qbittorrent-nox --profile=/a/foo",
-            "--profile=/a/foo"
-        ));
-        assert!(!ps_command_line_matches_marker(
-            "qbittorrent-nox x--profile=/a/foo",
-            "--profile=/a/foo"
-        ));
-        assert!(ps_command_line_matches_marker(
-            "qbittorrent-nox --profile=/a/my dir --webui-port=8080",
-            "--profile=/a/my dir"
-        ));
-        assert!(!ps_command_line_matches_marker(
-            "qbittorrent-nox --profile=/a/my dir2 --webui-port=8080",
-            "--profile=/a/my dir"
-        ));
+        let spaced = b"qbittorrent-nox\0--profile=/a/my dir\0--webui-port=8080\0";
+        assert!(cmdline_bytes_matches_marker(spaced, "--profile=/a/my dir"));
+        assert!(!cmdline_bytes_matches_marker(spaced, "--profile=/a/my"));
     }
 
     #[test]

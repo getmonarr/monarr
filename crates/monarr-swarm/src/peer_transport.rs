@@ -11,11 +11,11 @@ use crate::backend::{
     open_seed_nofollow, strict_swarm_bt_config, validate_swarm_metainfo, SwarmConfig, SwarmPaths,
 };
 use crate::db::{ensure_dir_0700, set_permissions_mode, SwarmCatalogDb, SwarmDb};
-use crate::pos::{
-    build_bep52_block_proof, SwapReceiptRecord, SwapReceiptVerifier, POS_WAKE_BUDGET_MS,
-};
+use crate::pos::{SwapReceiptRecord, SwapReceiptVerifier, POS_WAKE_BUDGET_MS};
 use base64::{engine::general_purpose::STANDARD as B64_STD, Engine as _};
 use chrono::Utc;
+pub use monarr_bt::mycelium::verify_piece_bytes;
+use monarr_bt::mycelium::{expected_piece_len, sha1_bytes, Bitfield};
 use monarr_bt::swarm_noise::{
     accept_swarm_noise, connect_swarm_noise, PeerRevocationState, PosBlockProof,
     ProtocolSunsetPolicy, SwarmEpochPskSchedule, SwarmNoiseConfig, SwarmTrustVerifier,
@@ -32,7 +32,6 @@ use monarr_swarm_crypto::{
     canonical_json_bytes, validate_ed25519_pubkey, verify_ed25519_b64, SwarmSigningKey,
 };
 use monarr_swarm_econ::SubnetPrefix;
-use ring::digest::{digest, SHA1_FOR_LEGACY_USE_ONLY};
 use ring::rand::{SecureRandom, SystemRandom};
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
@@ -121,11 +120,6 @@ fn random_bytes_32() -> Result<[u8; 32]> {
         .fill(&mut out)
         .map_err(|_| MonarrError::Internal("CSPRNG failure".into()))?;
     Ok(out)
-}
-
-fn sha1_bytes(data: &[u8]) -> [u8; 20] {
-    let d = digest(&SHA1_FOR_LEGACY_USE_ONLY, data);
-    d.as_ref().try_into().expect("SHA-1 digest is 20 bytes")
 }
 
 /// Local node cryptographic identity and dual-PSK configuration for `SwarmPeerTransport`.
@@ -1286,11 +1280,10 @@ impl SwarmPeerTransport {
                 .unwrap_or(false);
                 if sizes_ok {
                     let total = u32::try_from(meta.pieces_v1.len()).unwrap_or(0);
-                    let mut bits = vec![0u8; (total as usize).div_ceil(8)];
-                    for idx in 0..total {
-                        set_bit(&mut bits, idx);
-                    }
-                    return Ok((total, B64_STD.encode(bits)));
+                    return Ok((
+                        total,
+                        B64_STD.encode(Bitfield::full(total as usize).as_bytes()),
+                    ));
                 }
             }
         }
@@ -1544,7 +1537,11 @@ impl SwarmPeerTransport {
                         let mut fd = open_seed_nofollow(&seeds, &rel)?;
                         let mut bytes = Vec::with_capacity(f.length as usize);
                         fd.read_to_end(&mut bytes)?;
-                        Some(bytes)
+                        let pl_u32 = u32::try_from(meta.piece_length)
+                            .map_err(|_| MonarrError::Policy("piece_length exceeds u32".into()))?;
+                        let tree = crate::pos::Bep52MerkleTree::from_bytes(&bytes, pl_u32)
+                            .map_err(|e| MonarrError::Policy(e.to_string()))?;
+                        Some((bytes, tree))
                     } else {
                         None
                     }
@@ -1554,16 +1551,14 @@ impl SwarmPeerTransport {
                 for &idx in &indices {
                     let piece = read_piece_nofollow(&seeds, &ih_read, &meta, idx)?;
                     digests.push(hex::encode(sha1_bytes(&piece)));
-                    if let Some(ref file_bytes) = single_file {
-                        let pl_u32 = u32::try_from(meta.piece_length)
-                            .map_err(|_| MonarrError::Policy("piece_length exceeds u32".into()))?;
+                    if let Some((ref file_bytes, ref tree)) = single_file {
                         let block_idx = u64::from(idx)
                             .checked_mul(meta.piece_length)
                             .map(|off| off / u64::from(MERKLE_BLOCK_SIZE))
                             .and_then(|b| u32::try_from(b).ok())
                             .ok_or_else(|| MonarrError::Policy("block_index overflow".into()))?;
                         proofs.push(
-                            build_bep52_block_proof(file_bytes, pl_u32, block_idx)
+                            tree.proof(file_bytes, block_idx)
                                 .map_err(|e| MonarrError::Policy(e.to_string()))?,
                         );
                     }
@@ -1782,16 +1777,18 @@ impl SwarmPeerTransport {
         let seeds_local = self.paths.seeds_dir();
         let ih_local = ih.clone();
         let meta_local = meta.clone();
-        let (mut local_bits, _) = tokio::task::spawn_blocking(move || {
+        let peer_bits = Bitfield::from_wire_bytes(&peer_bits, total_pieces as usize)?;
+        let (local_bits, _) = tokio::task::spawn_blocking(move || {
             compute_local_bitfield(&seeds_local, &ih_local, &meta_local)
         })
         .await
         .map_err(|_| transport_err("local bitfield scan aborted"))??;
 
-        let mut verified_count = count_set_bits(&local_bits, total_pieces);
+        let mut local_bits = Bitfield::from_wire_bytes(&local_bits, total_pieces as usize)?;
+        let mut verified_count = local_bits.count_ones() as u32;
         let mut downloaded_bytes: u64 = 0;
         for idx in 0..total_pieces {
-            if has_bit(&local_bits, idx) {
+            if local_bits.has(idx) {
                 downloaded_bytes = downloaded_bytes.saturating_add(expected_piece_len(&meta, idx));
             }
         }
@@ -1802,7 +1799,7 @@ impl SwarmPeerTransport {
         let mut since_progress_flush: u32 = 0;
         let mut flushed_first = false;
         for idx in 0..total_pieces {
-            if has_bit(&local_bits, idx) {
+            if local_bits.has(idx) {
                 continue;
             }
             if cancel.is_cancelled() || !self.is_current_download(&ih, generation).await? {
@@ -1812,7 +1809,7 @@ impl SwarmPeerTransport {
                     total_pieces,
                     downloaded_bytes,
                     generation,
-                    &local_bits,
+                    local_bits.as_bytes(),
                 )
                 .await?;
                 return Ok(DownloadReport {
@@ -1825,7 +1822,7 @@ impl SwarmPeerTransport {
                     state: "paused".into(),
                 });
             }
-            if !has_bit(&peer_bits, idx) {
+            if !peer_bits.has(idx) {
                 continue;
             }
             if let Err(e) = write_transport_frame_bounded(
@@ -1846,7 +1843,7 @@ impl SwarmPeerTransport {
                         total_pieces,
                         downloaded_bytes,
                         generation,
-                        &local_bits,
+                        local_bits.as_bytes(),
                     )
                     .await;
                 if is_cancelled_err(&e) {
@@ -1878,7 +1875,7 @@ impl SwarmPeerTransport {
                             total_pieces,
                             downloaded_bytes,
                             generation,
-                            &local_bits,
+                            local_bits.as_bytes(),
                         )
                         .await;
                     if is_cancelled_err(&e) {
@@ -1929,7 +1926,7 @@ impl SwarmPeerTransport {
                 .await
                 .map_err(|_| transport_err("piece write task aborted"))??;
 
-            set_bit(&mut local_bits, idx);
+            local_bits.set(idx);
             verified_count += 1;
             downloaded_bytes = downloaded_bytes.saturating_add(piece_len);
             session_bytes = session_bytes.saturating_add(piece_len);
@@ -1947,7 +1944,7 @@ impl SwarmPeerTransport {
                     total_pieces,
                     downloaded_bytes,
                     generation,
-                    &local_bits,
+                    local_bits.as_bytes(),
                 )
                 .await?;
                 flushed_first = true;
@@ -2468,76 +2465,6 @@ fn pos_response_signing_bytes(
     .map_err(|e| MonarrError::Parse(format!("serialize PosResponse transcript: {e}")))
 }
 
-/// Strictly verify SHA-1 piece hash and BEP-52 v2 piece layer (when applicable) before writing.
-pub fn verify_piece_bytes(meta: &TorrentMetainfo, piece_index: u32, data: &[u8]) -> Result<()> {
-    let total_pieces = u32::try_from(meta.pieces_v1.len())
-        .map_err(|_| MonarrError::Policy("piece count overflow".into()))?;
-    if piece_index >= total_pieces {
-        return Err(MonarrError::Policy("piece_index out of range".into()));
-    }
-    let expected_len = expected_piece_len(meta, piece_index);
-    if data.len() as u64 != expected_len {
-        return Err(MonarrError::Policy(format!(
-            "piece {piece_index} length mismatch: got {}, expected {expected_len}",
-            data.len()
-        )));
-    }
-    let expected_sha1 = meta.pieces_v1[piece_index as usize];
-    if sha1_bytes(data) != expected_sha1 {
-        return Err(MonarrError::Policy(format!(
-            "piece {piece_index} SHA-1 mismatch"
-        )));
-    }
-    // Check BEP-52 v2 piece-layer hash whenever the piece lies cleanly within a single file.
-    if let Some((file_idx, local_piece_idx)) = single_file_piece_mapping(meta, piece_index) {
-        let f = &meta.files[file_idx];
-        if let Some(root) = f.pieces_root {
-            let pl = meta.piece_length as usize;
-            if f.length <= meta.piece_length {
-                let got_root = compute_single_piece_file_merkle_root(data);
-                if got_root != root {
-                    return Err(MonarrError::Policy(format!(
-                        "piece {piece_index} BEP-52 single-piece Merkle root mismatch"
-                    )));
-                }
-            } else if let Some(layer) = meta.piece_layers.get(&root) {
-                if let Some(expected_layer_hash) = layer.get(local_piece_idx) {
-                    let got_layer = compute_piece_merkle_root(data, pl);
-                    if got_layer != *expected_layer_hash {
-                        return Err(MonarrError::Policy(format!(
-                            "piece {piece_index} BEP-52 piece layer mismatch"
-                        )));
-                    }
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-fn single_file_piece_mapping(meta: &TorrentMetainfo, piece_index: u32) -> Option<(usize, usize)> {
-    let start = u64::from(piece_index).checked_mul(meta.piece_length)?;
-    let end = start.saturating_add(expected_piece_len(meta, piece_index));
-    let mut cursor = 0u64;
-    for (idx, f) in meta.files.iter().enumerate() {
-        let f_end = cursor.saturating_add(f.length);
-        if start >= cursor && end <= f_end && !f.is_padding {
-            let local_off = start - cursor;
-            if local_off.is_multiple_of(meta.piece_length) {
-                return Some((idx, (local_off / meta.piece_length) as usize));
-            }
-            return None;
-        }
-        cursor = f_end;
-    }
-    None
-}
-
-fn expected_piece_len(meta: &TorrentMetainfo, piece_index: u32) -> u64 {
-    let start = u64::from(piece_index).saturating_mul(meta.piece_length);
-    meta.total_size.saturating_sub(start).min(meta.piece_length)
-}
-
 pub(crate) fn has_bit(bits: &[u8], idx: u32) -> bool {
     let byte = (idx / 8) as usize;
     let mask = 1u8 << (7 - (idx % 8));
@@ -2743,7 +2670,7 @@ fn write_part_piece_0600(
     write_atomic_0600(&parts_dir, &format!("{piece_index}.part"), data)
 }
 
-fn torrent_raw_info_sha256(bytes: &[u8]) -> Result<String> {
+pub(crate) fn torrent_raw_info_sha256(bytes: &[u8]) -> Result<String> {
     let (_, raw_info_opt) = monarr_metainfo::bencode::decode_with_raw_info(bytes)
         .map_err(|_| MonarrError::Policy("invalid torrent bencode".into()))?;
     let raw_info = raw_info_opt.ok_or_else(|| MonarrError::Policy("missing info dict".into()))?;
@@ -2752,7 +2679,7 @@ fn torrent_raw_info_sha256(bytes: &[u8]) -> Result<String> {
 
 // Complete piece coverage can come entirely from .parts. Only the final
 // paths, exact lengths and file roots establish a usable seed.
-fn verify_assembled_seed_files(
+pub(crate) fn verify_assembled_seed_files(
     seeds_dir: &Path,
     info_hash_v1: &str,
     meta: &TorrentMetainfo,

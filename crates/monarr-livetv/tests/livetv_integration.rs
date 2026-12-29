@@ -1352,14 +1352,14 @@ async fn xtream_client_sync_emits_expiry_alert_and_stores_zero_url_ciphertext() 
 
 #[tokio::test]
 async fn hdhr_lan_unauthed_enforces_direct_lan_and_rejects_proxy_headers_and_hls_escalates() {
-    // 1. HLS follower escalates encrypted & fMP4 (.m4s) playlists to ffmpeg_remux.
+    // 1. Encrypted or uninitialized fMP4 playlists need the compatibility path.
     let base = url::Url::parse("https://cdn.example.test/live/index.m3u8").unwrap();
     let enc_m3u8 = "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\"\n#EXTINF:4.0,\nseg1.ts\n";
     assert!(matches!(
         monarr_livetv::proxy::hls_follower::parse_media_playlist(&base, enc_m3u8),
         Err(monarr_livetv::proxy::hls_follower::HlsFollowError::EscalationRequired(_))
     ));
-    let m4s_m3u8 = "#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:4.0,\nchunk1.m4s\n";
+    let m4s_m3u8 = "#EXTM3U\n#EXTINF:4.0,\nchunk1.m4s\n";
     assert!(matches!(
         monarr_livetv::proxy::hls_follower::parse_media_playlist(&base, m4s_m3u8),
         Err(monarr_livetv::proxy::hls_follower::HlsFollowError::EscalationRequired(_))

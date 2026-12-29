@@ -168,7 +168,10 @@ fn change_method(path: &str, field: &Value) -> &'static str {
         || inside(path, "web.assistant_ollama")
         || matches!(
             path,
-            "mcp.http_path" | "web.assistant_url" | "web.assistant_native_incidents"
+            "mcp.http_path"
+                | "web.assistant_url"
+                | "web.assistant_native_incidents"
+                | "web.assistant_builtin_diagnosis"
         )
     {
         "edit_file_and_restart"

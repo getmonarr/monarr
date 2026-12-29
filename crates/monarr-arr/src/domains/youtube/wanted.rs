@@ -28,7 +28,7 @@ ur:urd uz:uzb ve:ven vi:vie vo:vol wa:wln wo:wol xh:xho yi:yid yo:yor za:zha zh:
 zu:zul
 ";
 
-fn audio_codes(code: &str) -> Option<&'static str> {
+pub(super) fn audio_codes(code: &str) -> Option<&'static str> {
     LANGUAGE_CODES.split_ascii_whitespace().find(|entry| {
         entry
             .split(':')
@@ -165,6 +165,7 @@ pub(super) fn required_audio<'a>(
 /// Preserve the existing quality and codec filters. Each alternative
 /// must end in an audio-only stream or a muxed stream. An arbitrary
 /// custom expression could bind the language filter to the wrong track.
+#[cfg(test)]
 pub(super) fn require_audio(args: &mut Vec<String>, code: &str) -> Result<()> {
     select_audio(args, code, false)
 }
@@ -172,6 +173,7 @@ pub(super) fn require_audio(args: &mut Vec<String>, code: &str) -> Result<()> {
 /// Some legacy uploads expose exactly the wrong language tag. The normal
 /// selector always wins. Staging another rendition is only useful if speech
 /// will be verified independently before the file can enter the library.
+#[cfg(test)]
 pub(super) fn select_audio(args: &mut Vec<String>, code: &str, verify_speech: bool) -> Result<()> {
     let unsupported = || {
         MonarrError::Policy(
@@ -232,8 +234,7 @@ pub(super) fn matching_audio_only(probe: &Value, code: &str) -> bool {
 
 pub(super) async fn verify_audio(ffmpeg: &str, path: &Path, code: &str) -> Result<()> {
     let bin = Path::new(ffmpeg).with_file_name("ffprobe");
-    let unavailable =
-        || MonarrError::Policy(format!("Could not verify {code} audio with ffprobe."));
+    let unavailable = || MonarrError::Policy(format!("Could not verify the {code} audio track."));
     let output = monarr_probe::ffprobe(&bin, path, monarr_probe::Profile::Metadata)
         .await
         .map_err(|_| unavailable())?;

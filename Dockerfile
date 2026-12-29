@@ -81,6 +81,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     curl \
     file \
     musl-tools \
+    tzdata \
     && rm -rf /var/lib/apt/lists/*
 
 RUN case "${TARGETARCH:-$(dpkg --print-architecture)}" in \
@@ -184,69 +185,80 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     '
 
 # The networkless NAS worker reuses the exact same binary as the daemon.
-# Keep the reference tools here for explicitly configured legacy requests.
-FROM debian:bookworm-slim AS usenet-worker
-RUN apt-get update && apt-get install -y --no-install-recommends libarchive-tools par2 tini \
-    && rm -rf /var/lib/apt/lists/*
+# Its statically linked worker and health check need no shell or helper programs.
+FROM scratch AS usenet-worker
 COPY --from=builder --chmod=0755 /out/monarr /usr/local/bin/monarr
-ENV TOKIO_WORKER_THREADS=1
+ENV TOKIO_WORKER_THREADS=1 TMPDIR=/jobs
 USER 1000:1000
 WORKDIR /jobs
-ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/monarr", "usenet-worker"]
+ENTRYPOINT ["/usr/local/bin/monarr", "usenet-worker"]
+
+# Only public trust roots, time-zone data and empty writable directories
+# cross this stage. No builder package or interpreter is copied wholesale.
+# Keep a fresh /data root-owned so container-init can set a custom PUID.
+# The entrypoint preserves the ownership of non-root bind mounts.
+FROM toolchain AS native-layout
+RUN install -d /rootfs/etc/ssl/certs /rootfs/usr/share /rootfs/opt/monarr-models \
+    && install -d -m 1777 /rootfs/tmp \
+    && install -d -o 1000 -g 1000 -m 0700 /rootfs/config /rootfs/config/staging \
+    && install -d -o 0 -g 0 -m 0755 /rootfs/data \
+    && cp /etc/ssl/certs/ca-certificates.crt /rootfs/etc/ssl/certs/ \
+    && cp -a /usr/share/zoneinfo /rootfs/usr/share/ \
+    && cp -L /usr/share/zoneinfo/UTC /rootfs/etc/localtime
+
+# Opt in with --target runtime-native. The normal runtime remains the last
+# stage for hardware encoders, optional host integrations and older kernels.
+FROM scratch AS runtime-native
+ARG MONARR_VERSION=0.1.3
+ARG MONARR_GIT_SHA=""
+LABEL org.opencontainers.image.title="Monarr" \
+      org.opencontainers.image.description="Static Monarr with built-in media workers" \
+      org.opencontainers.image.source="https://github.com/getmonarr/monarr" \
+      org.opencontainers.image.licenses="MIT OR Apache-2.0" \
+      org.opencontainers.image.version="${MONARR_VERSION}" \
+      org.opencontainers.image.revision="${MONARR_GIT_SHA}"
+COPY --from=native-layout /rootfs/ /
+COPY --from=builder --chmod=0755 /out/monarr /usr/local/bin/monarr
+COPY --from=builder --chmod=0444 /out/monarr.sha256 /usr/local/share/monarr.sha256
+ENV PUID=1000 PGID=1000 UMASK=077 TZ=UTC HOME=/config \
+    PATH=/usr/local/bin TMPDIR=/tmp \
+    MONARR_DATA_DIR=/config MONARR_CONFIG=/config/monarr.toml \
+    MONARR_BIND=0.0.0.0:8787 MONARR_ENABLE_MCP_HTTP=false \
+    MONARR_WHISPER_MODELS=/opt/monarr-models MONARR_VAULT_KEY_FILE=/config/vault.key \
+    MIMALLOC_PURGE_DELAY=0 MIMALLOC_PURGE_DECOMMITS=1 MIMALLOC_ARENA_EAGER_COMMIT=0
+WORKDIR /config
+EXPOSE 8787
+VOLUME ["/config", "/data"]
+STOPSIGNAL SIGTERM
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+  CMD ["/usr/local/bin/monarr", "healthcheck"]
+ENTRYPOINT ["/usr/local/bin/monarr", "container-init"]
+CMD ["serve"]
 
 FROM debian:bookworm-slim AS runtime-base
 
 # Optional native post-processing. Runtime activation also needs explicit
 # [usenet.processing] settings and an available isolation mechanism.
-ARG MONARR_USENET_TOOLS=false
-# Optional SHA-256-pinned feed/YouTube & media helpers (yt-dlp 2026.12.12 + deno v2.7.4),
-# codifying the runtime helper layer used by production media-feeds deployments.
-ARG MONARR_MEDIA_TOOLS=false
-
+ARG MONARR_USENET_SANDBOX=false
+ARG MONARR_FFMPEG=true
 ENV DEBIAN_FRONTEND=noninteractive
 
 RUN set -eux; \
     apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates \
-      curl \
-      ffmpeg \
-      tini \
       tzdata \
-      util-linux \
-    && if [ "$MONARR_USENET_TOOLS" = true ]; then \
-         apt-get install -y --no-install-recommends bubblewrap libarchive-tools par2; \
-       fi \
-    && if [ "$MONARR_MEDIA_TOOLS" = true ]; then \
-         apt-get install -y --no-install-recommends unzip; \
-         arch="$(uname -m)"; \
-         case "$arch" in \
-           x86_64) \
-             ytdlp_asset="yt-dlp_linux"; \
-             ytdlp_sha="57fb976d662123be366065e364f0f4a8924007c2988c7b1ca3b309201333cc7a"; \
-             deno_asset="deno-x86_64-unknown-linux-gnu.zip"; \
-             deno_sha="aef56590931e785af10bdab2077a2a01344b620c78b7086b88ebca73962ef25d"; \
-             ;; \
-           aarch64|arm64) \
-             ytdlp_asset="yt-dlp_linux_aarch64"; \
-             ytdlp_sha="13bfe554bc33a4c476a57f95484ddc3003a67d57381002ce2193005b84cbb81a"; \
-             deno_asset="deno-aarch64-unknown-linux-gnu.zip"; \
-             deno_sha="d2b99d1c072cab6ec8ececda1a1bd5889a9ea5217fafd9a9a9f5b0e56ef5e9cd"; \
-             ;; \
-           *) echo "Unsupported runtime arch for MONARR_MEDIA_TOOLS: $arch" >&2; exit 1 ;; \
-         esac; \
-         curl -fsSL "https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.12/${ytdlp_asset}" -o /tmp/yt-dlp; \
-         echo "${ytdlp_sha}  /tmp/yt-dlp" | sha256sum -c -; \
-         install -m 0755 /tmp/yt-dlp /usr/local/bin/yt-dlp; \
-         curl -fsSL "https://github.com/denoland/deno/releases/download/v2.7.4/${deno_asset}" -o /tmp/deno.zip; \
-         echo "${deno_sha}  /tmp/deno.zip" | sha256sum -c -; \
-         unzip -q /tmp/deno.zip deno -d /usr/local/bin; \
-         chmod 0755 /usr/local/bin/deno; \
-         rm -f /tmp/yt-dlp /tmp/deno.zip; \
-         apt-get purge -y --auto-remove unzip; \
-         mkdir -p -m 0755 /opt/monarr-models; \
-         test "$(/usr/local/bin/yt-dlp --version)" = "2026.12.12"; \
-         /usr/local/bin/deno --version | grep -F "deno 2.7.4"; \
-       fi \
+    && case "$MONARR_FFMPEG" in \
+         true) apt-get install -y --no-install-recommends ffmpeg ;; \
+         false) : ;; \
+         *) echo "MONARR_FFMPEG must be true or false" >&2; exit 1 ;; \
+       esac \
+    && case "$MONARR_USENET_SANDBOX" in \
+         true) apt-get install -y --no-install-recommends bubblewrap ;; \
+         false) : ;; \
+         *) echo "MONARR_USENET_SANDBOX must be true or false" >&2; exit 1 ;; \
+       esac \
+    && rm -f /usr/bin/ffprobe \
+    && mkdir -p -m 0755 /opt/monarr-models \
     && rm -rf /var/lib/apt/lists/*
 
 RUN groupadd -g 1000 monarr \
@@ -254,325 +266,6 @@ RUN groupadd -g 1000 monarr \
     && mkdir -p /config /config/staging /data \
     && chmod 0700 /config /config/staging \
     && chown -R 1000:1000 /config /data
-
-RUN cat <<'EOF' > /usr/local/bin/docker-entrypoint.sh
-#!/usr/bin/env sh
-set -eu
-
-PUID="${PUID:-1000}"
-PGID="${PGID:-1000}"
-UMASK="${UMASK:-077}"
-TZ="${TZ:-UTC}"
-
-MONARR_DATA_DIR="${MONARR_DATA_DIR:-/config}"
-MONARR_CONFIG="${MONARR_CONFIG:-/config/monarr.toml}"
-MONARR_BIND="${MONARR_BIND:-0.0.0.0:8787}"
-MONARR_MEDIA_ROOT="${MONARR_MEDIA_ROOT:-/data}"
-
-export HOME="$MONARR_DATA_DIR"
-export MONARR_DATA_DIR
-export MONARR_CONFIG
-export MONARR_BIND
-
-# Enforce strict umask 077 during bootstrap so secret & config files are never created world-readable.
-umask 077
-
-reject_symlink() {
-  for p in "$@"; do
-    if [ -n "$p" ] && [ -L "$p" ]; then
-      echo "ERROR: refusing symlink at '$p'" >&2
-      exit 1
-    fi
-  done
-}
-
-toml_escape() {
-  printf '%s' "$1" | awk '{
-    gsub(/\\/, "\\\\")
-    gsub(/"/, "\\\"")
-    gsub(/\r/, "\\r")
-    if (NR > 1) printf "\\n"
-    printf "%s", $0
-  }'
-}
-
-RUN_USER="root"
-if [ "$(id -u)" = "0" ]; then
-  if [ -n "$TZ" ] && [ -e "/usr/share/zoneinfo/$TZ" ]; then
-    ln -snf "/usr/share/zoneinfo/$TZ" /etc/localtime
-    printf '%s\n' "$TZ" > /etc/timezone
-  fi
-
-  if [ "$PUID" = "0" ] && [ "$PGID" = "0" ]; then
-    RUN_USER="root"
-  else
-    RUN_USER="monarr"
-    if [ "$(id -g monarr)" != "$PGID" ]; then
-      groupmod -o -g "$PGID" monarr
-    fi
-    if [ "$(id -u monarr)" != "$PUID" ]; then
-      usermod -o -u "$PUID" -g "$PGID" monarr
-    fi
-    for sock in /var/run/docker.sock /run/docker.sock; do
-      if [ -S "$sock" ]; then
-        SOCK_GID="$(stat -c '%g' "$sock" 2>/dev/null || true)"
-        if [ -n "$SOCK_GID" ] && [ "$SOCK_GID" != "0" ] && [ "$SOCK_GID" != "$PGID" ]; then
-          if ! getent group "$SOCK_GID" >/dev/null 2>&1; then
-            groupadd -o -g "$SOCK_GID" docker_sock >/dev/null 2>&1 || true
-          fi
-          SOCK_GRP="$(getent group "$SOCK_GID" | cut -d: -f1 || true)"
-          if [ -n "$SOCK_GRP" ]; then
-            usermod -aG "$SOCK_GRP" monarr >/dev/null 2>&1 || true
-          fi
-        fi
-      fi
-    done
-  fi
-
-  CFG_PARENT="$(dirname "$MONARR_CONFIG")"
-  reject_symlink "$MONARR_DATA_DIR" "$MONARR_DATA_DIR/staging" "$CFG_PARENT" "$MONARR_CONFIG" "${MONARR_DATA_DIR}/bootstrap.token"
-  mkdir -p -m 0700 "$MONARR_DATA_DIR" "$MONARR_DATA_DIR/staging" "$CFG_PARENT"
-  reject_symlink "$MONARR_DATA_DIR" "$MONARR_DATA_DIR/staging" "$CFG_PARENT"
-  chmod 0700 "$MONARR_DATA_DIR" "$MONARR_DATA_DIR/staging" 2>/dev/null || true
-  chown -h "$PUID:$PGID" "$MONARR_DATA_DIR" "$MONARR_DATA_DIR/staging" "$CFG_PARENT" 2>/dev/null || true
-  for db_file in "$MONARR_DATA_DIR"/monarr.db* "$MONARR_DATA_DIR"/telemetry.db*; do
-    reject_symlink "$db_file"
-    if [ -e "$db_file" ]; then
-      chown -h "$PUID:$PGID" "$db_file" 2>/dev/null || true
-    fi
-  done
-  reject_symlink /data
-  if [ -d /data ] && [ "$(stat -c '%u:%g' /data 2>/dev/null || echo '')" = "0:0" ]; then
-    chown -h "$PUID:$PGID" /data 2>/dev/null || true
-  fi
-fi
-
-for db_file in "$MONARR_DATA_DIR"/monarr.db* "$MONARR_DATA_DIR"/telemetry.db*; do
-  reject_symlink "$db_file"
-done
-
-if [ "$#" -eq 0 ]; then
-  set -- serve
-fi
-
-if [ "$1" = "monarr" ]; then
-  shift
-  if [ "$#" -eq 0 ]; then
-    set -- serve
-  fi
-fi
-
-IS_MONARR_CMD=0
-SKIP_BOOTSTRAP=0
-case "$1" in
-  -h|--help|-V|--version)
-    IS_MONARR_CMD=1
-    SKIP_BOOTSTRAP=1
-    ;;
-  init-config|explain-release|help|usenet-compat|usenet-worker|usenet-archive|usenet-par2|mcp-remote|review-video|transfer-check|helper-check|music-preview|readarr-preview|reader-check|reader-worker|worker-render-overlay)
-    IS_MONARR_CMD=1
-    SKIP_BOOTSTRAP=1
-    ;;
-  -*)
-    IS_MONARR_CMD=1
-    ;;
-  serve|drain|mcp|check|status|transfers|guardian-audit|modules|import-arr|migrate-video|make-torrent|edit-torrent|horizon|plex|metadata|bt-route|bt-migrate|qbit|qbit-hook|secrets|unlock-mutations|cross-seed-btn-hashes|db|transition|feeds|collections|policy|cross-seed|guardian|tv-check|movie-check|external-library|reader-delivery)
-    IS_MONARR_CMD=1
-    ;;
-esac
-
-if [ "$IS_MONARR_CMD" -eq 1 ] && [ "$SKIP_BOOTSTRAP" -eq 0 ]; then
-  if [ -n "${MONARR_VAULT_KEY_FILE:-}" ]; then
-    if [ -L "$MONARR_VAULT_KEY_FILE" ]; then
-      case "$MONARR_VAULT_KEY_FILE" in
-        "$MONARR_DATA_DIR"/*|/config/*)
-          echo "ERROR: refusing symlink at MONARR_VAULT_KEY_FILE='$MONARR_VAULT_KEY_FILE'" >&2
-          exit 1
-          ;;
-      esac
-      if [ ! -e "$MONARR_VAULT_KEY_FILE" ]; then
-        echo "ERROR: dangling symlink at MONARR_VAULT_KEY_FILE='$MONARR_VAULT_KEY_FILE'" >&2
-        exit 1
-      fi
-    elif [ ! -e "$MONARR_VAULT_KEY_FILE" ]; then
-      case "$MONARR_VAULT_KEY_FILE" in
-        "$MONARR_DATA_DIR"/*|/config/*)
-          KEY_DIR="$(dirname "$MONARR_VAULT_KEY_FILE")"
-          reject_symlink "$KEY_DIR" "$MONARR_VAULT_KEY_FILE"
-          mkdir -p -m 0700 "$KEY_DIR"
-          reject_symlink "$KEY_DIR" "$MONARR_VAULT_KEY_FILE"
-          (
-            umask 0077
-            set -C
-            od -An -tx1 -N32 /dev/urandom | tr -d ' \n' > "$MONARR_VAULT_KEY_FILE"
-          )
-          reject_symlink "$MONARR_VAULT_KEY_FILE"
-          chmod 0600 "$MONARR_VAULT_KEY_FILE"
-          if [ "$(id -u)" = "0" ]; then
-            chown -h "$PUID:$PGID" "$MONARR_VAULT_KEY_FILE" 2>/dev/null || true
-          fi
-          ;;
-        *)
-          echo "ERROR: MONARR_VAULT_KEY_FILE='$MONARR_VAULT_KEY_FILE' does not exist; mount the key file or clear MONARR_VAULT_KEY_FILE" >&2
-          exit 1
-          ;;
-      esac
-    fi
-  fi
-
-  HAS_CLI_CONFIG=0
-  for arg in "$@"; do
-    case "$arg" in
-      -c|--config|--config=*) HAS_CLI_CONFIG=1; break ;;
-    esac
-  done
-
-  if [ "$HAS_CLI_CONFIG" -eq 0 ]; then
-    CFG_DIR="$(dirname "$MONARR_CONFIG")"
-    reject_symlink "$CFG_DIR" "$MONARR_CONFIG"
-  fi
-
-  if [ "$HAS_CLI_CONFIG" -eq 0 ] && [ ! -e "$MONARR_CONFIG" ]; then
-    if [ ! -w "$CFG_DIR" ]; then
-      BOOTSTRAP_TMP_DIR="$(umask 0077 && mktemp -d /tmp/monarr-bootstrap.XXXXXX)"
-      if [ "$(id -u)" = "0" ] && [ "$RUN_USER" != "root" ]; then
-        chown -h "$PUID:$PGID" "$BOOTSTRAP_TMP_DIR" 2>/dev/null || true
-      fi
-      BOOTSTRAP_CFG="${BOOTSTRAP_TMP_DIR}/monarr.toml"
-      BOOTSTRAP_TOKEN_FILE="${BOOTSTRAP_TMP_DIR}/bootstrap.token"
-      export MONARR_CONFIG="$BOOTSTRAP_CFG"
-    else
-      BOOTSTRAP_CFG="$MONARR_CONFIG"
-      BOOTSTRAP_TOKEN_FILE="${MONARR_DATA_DIR}/bootstrap.token"
-      reject_symlink "$BOOTSTRAP_TOKEN_FILE"
-    fi
-
-    ESC_DATA_DIR="$(toml_escape "$MONARR_DATA_DIR")"
-    ESC_BIND="$(toml_escape "$MONARR_BIND")"
-    ESC_MEDIA_ROOT="$(toml_escape "$MONARR_MEDIA_ROOT")"
-
-    case "${MONARR_ENABLE_MCP_HTTP:-false}" in
-      1|true|TRUE|yes|YES) MCP_HTTP_ENABLED="true" ;;
-      *) MCP_HTTP_ENABLED="false" ;;
-    esac
-
-    if [ -n "${MONARR_AUTH_TOKEN:-}" ]; then
-      ESC_TOKEN="$(toml_escape "$MONARR_AUTH_TOKEN")"
-      AUTH_LINE="auth_token = \"${ESC_TOKEN}\""
-    elif [ "${MONARR_ALLOW_UNAUTH_NON_LOOPBACK:-0}" = "1" ] || [ "${MONARR_ALLOW_UNAUTH_NON_LOOPBACK:-0}" = "true" ]; then
-      AUTH_LINE="allow_unauthenticated_non_loopback = true"
-      echo "SECURITY WARNING: MONARR_ALLOW_UNAUTH_NON_LOOPBACK=1 enabled; Monarr is running without WebUI/API authentication." >&2
-    else
-      reject_symlink "$BOOTSTRAP_TOKEN_FILE"
-      if [ -f "$BOOTSTRAP_TOKEN_FILE" ] && [ -s "$BOOTSTRAP_TOKEN_FILE" ]; then
-        GEN_TOKEN="$(tr -d '\r\n' < "$BOOTSTRAP_TOKEN_FILE")"
-      else
-        GEN_TOKEN="$(od -An -tx1 -N32 /dev/urandom | tr -d ' \n')"
-        (
-          umask 0077
-          set -C
-          printf '%s\n' "$GEN_TOKEN" > "$BOOTSTRAP_TOKEN_FILE"
-        )
-        reject_symlink "$BOOTSTRAP_TOKEN_FILE"
-        chmod 0600 "$BOOTSTRAP_TOKEN_FILE"
-        if [ "$(id -u)" = "0" ]; then
-          chown -h "$PUID:$PGID" "$BOOTSTRAP_TOKEN_FILE" 2>/dev/null || true
-        fi
-        echo "NOTICE: Generated first-boot Monarr auth token at ${BOOTSTRAP_TOKEN_FILE} (mode 0600). Use it to sign in or set MONARR_AUTH_TOKEN." >&2
-      fi
-      ESC_TOKEN="$(toml_escape "$GEN_TOKEN")"
-      AUTH_LINE="auth_token = \"${ESC_TOKEN}\""
-    fi
-
-    reject_symlink "$BOOTSTRAP_CFG"
-    (
-      umask 0077
-      set -C
-      cat > "$BOOTSTRAP_CFG" <<TOML
-# Auto-generated zero-config Monarr configuration (safe fail-closed defaults).
-# Edit freely or export updated configuration from Settings -> Transition Studio.
-# Note: MONARR_BIND overrides [web].bind_addr for \`monarr serve\` when set.
-
-[general]
-data_dir = "${ESC_DATA_DIR}"
-shutdown_timeout_secs = 15
-
-[web]
-bind_addr = "${ESC_BIND}"
-enable_ui = true
-enable_mcp_http = ${MCP_HTTP_ENABLED}
-auth_bypass_local_lan = false
-${AUTH_LINE}
-
-[storage]
-download_roots = ["${ESC_MEDIA_ROOT}/downloads"]
-media_roots = ["${ESC_MEDIA_ROOT}/media"]
-staging_dir = "${ESC_DATA_DIR}/staging"
-
-[clients]
-default_backend = "qbittorrent"
-
-[usenet]
-download_dir = "${ESC_MEDIA_ROOT}/downloads/usenet"
-
-[usenet.processing]
-enabled = false
-repair = false
-
-[crossseed]
-link_dir = "${ESC_MEDIA_ROOT}/cross-seeds"
-
-[media]
-tv_root = "${ESC_MEDIA_ROOT}/media/tv"
-movie_root = "${ESC_MEDIA_ROOT}/media/movies"
-music_root = "${ESC_MEDIA_ROOT}/media/music"
-book_root = "${ESC_MEDIA_ROOT}/media/books"
-
-[arr.feeds]
-root_path = "${ESC_MEDIA_ROOT}/media/feeds"
-TOML
-    )
-    reject_symlink "$BOOTSTRAP_CFG"
-    chmod 0600 "$BOOTSTRAP_CFG"
-    if [ "$(id -u)" = "0" ]; then
-      chown -h "$PUID:$PGID" "$BOOTSTRAP_CFG" 2>/dev/null || true
-    fi
-  fi
-
-  umask "$UMASK"
-
-  if [ "$1" = "serve" ] && [ -n "${MONARR_BIND:-}" ]; then
-    HAS_BIND=0
-    for arg in "$@"; do
-      case "$arg" in
-        --bind|--bind=*) HAS_BIND=1; break ;;
-      esac
-    done
-    if [ "$HAS_BIND" -eq 0 ]; then
-      set -- "$@" --bind "$MONARR_BIND"
-    fi
-  fi
-
-  if [ "$(id -u)" = "0" ] && [ "$RUN_USER" != "root" ]; then
-    exec setpriv --reuid="$RUN_USER" --regid="$RUN_USER" --init-groups -- /usr/local/bin/monarr "$@"
-  fi
-  exec /usr/local/bin/monarr "$@"
-fi
-
-if [ "$IS_MONARR_CMD" -eq 1 ]; then
-  umask "$UMASK"
-  if [ "$(id -u)" = "0" ] && [ "$RUN_USER" != "root" ]; then
-    exec setpriv --reuid="$RUN_USER" --regid="$RUN_USER" --init-groups -- /usr/local/bin/monarr "$@"
-  fi
-  exec /usr/local/bin/monarr "$@"
-fi
-
-if [ "$(id -u)" = "0" ] && [ "$RUN_USER" != "root" ]; then
-  exec setpriv --reuid="$RUN_USER" --regid="$RUN_USER" --init-groups -- "$@"
-fi
-exec "$@"
-EOF
-RUN chmod 0755 /usr/local/bin/docker-entrypoint.sh
 
 ENV PUID=1000 \
     PGID=1000 \
@@ -583,6 +276,7 @@ ENV PUID=1000 \
     MONARR_CONFIG=/config/monarr.toml \
     MONARR_BIND=0.0.0.0:8787 \
     MONARR_ENABLE_MCP_HTTP=false \
+    MONARR_WHISPER_MODELS=/opt/monarr-models \
     MONARR_VAULT_KEY_FILE=/config/vault.key \
     MIMALLOC_PURGE_DELAY=0 \
     MIMALLOC_PURGE_DECOMMITS=1 \
@@ -595,9 +289,9 @@ VOLUME ["/config", "/data"]
 STOPSIGNAL SIGTERM
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-  CMD sh -c 'case "${MONARR_BIND:-}" in *:*) port="${MONARR_BIND##*:}" ;; *) port=8787 ;; esac; curl -fsS "http://127.0.0.1:${port:-8787}/readyz" >/dev/null || exit 1'
+  CMD ["/usr/local/bin/monarr", "healthcheck"]
 
-ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/docker-entrypoint.sh"]
+ENTRYPOINT ["/usr/local/bin/monarr", "container-init"]
 CMD ["serve"]
 
 FROM runtime-base AS runtime-prebuilt

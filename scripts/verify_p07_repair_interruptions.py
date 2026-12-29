@@ -45,6 +45,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+from first_library_news import _build_par2_set
+
 HOST = "127.0.0.1"
 SQLITE_MAGIC = b"SQLite format 3\x00"
 SQLITE_SIDECAR_SUFFIXES = ("-wal", "-shm", "-journal")
@@ -72,7 +74,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--par2",
         default=None,
-        help="Optional path to local par2 binary (defaults to PATH).",
+        help="Optional absolute path to a reference PAR2 fixture generator. The default uses stdlib only.",
     )
     parser.add_argument(
         "--worker-dir",
@@ -90,7 +92,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return args
 
 
-def validate_environment(binary_arg: str, par2_arg: str | None) -> tuple[str, str]:
+def validate_environment(binary_arg: str, par2_arg: str | None) -> tuple[str, str | None]:
     if not __debug__ or sys.flags.optimize != 0:
         raise SystemExit("refusing to run with -O (assertions disabled)")
     if not hasattr(os, "geteuid"):
@@ -108,33 +110,11 @@ def validate_environment(binary_arg: str, par2_arg: str | None) -> tuple[str, st
     if not os.access(binary, os.X_OK):
         raise SystemExit("--binary must be executable")
 
-    par2_path = resolve_par2_binary(par2_arg)
-    return str(binary), par2_path
-
-
-def resolve_par2_binary(par2_arg: str | None) -> str:
-    candidates: list[str] = []
-    if par2_arg:
-        candidates.append(par2_arg)
-    else:
-        on_path = shutil.which("par2")
-        if on_path:
-            candidates.append(on_path)
-
-    for cand in candidates:
-        p = Path(cand)
-        if p.exists() and p.is_file() and os.access(p, os.X_OK):
-            res = sp.run(
-                [str(p), "--version"],
-                stdout=sp.DEVNULL,
-                stderr=sp.DEVNULL,
-                check=False,
-            )
-            if res.returncode in (0, 1):
-                return str(p)
-    raise SystemExit(
-        f"usable `par2` binary not found (checked {candidates}); pass --par2 /abs/path/to/par2"
-    )
+    if par2_arg is not None:
+        p = Path(par2_arg)
+        if not (p.is_absolute() and p.is_file() and os.access(p, os.X_OK)):
+            raise SystemExit("--par2 must be an absolute path to an executable fixture generator")
+    return str(binary), par2_arg
 
 
 def private_env(tmp_dir: Path, home_dir: Path, extra: dict[str, str] | None = None) -> dict[str, str]:
@@ -510,46 +490,46 @@ def nzb_file_xml(subject: str, parts: list[tuple[int, int, str]]) -> str:
 
 
 def build_irreparable_par2_nzb(
-    par2_bin: str, media_name: str, corrupt_slices: int = 4
+    par2_bin: str | None, media_name: str, corrupt_slices: int = 4
 ) -> tuple[bytes, dict[str, bytes]]:
     payload = bytes(((i * 3 + 1) & 0xFF) for i in range(128))
-    with tempfile.TemporaryDirectory(prefix="monarr-par2-fix-") as tmp_dir:
-        fix_dir = Path(tmp_dir)
-        os.chmod(fix_dir, 0o700)
-        media_path = fix_dir / media_name
-        media_path.write_bytes(payload)
-        res = sp.run(
-            [par2_bin, "create", "-q", "-s32", "-c1", "release.par2", media_name],
-            cwd=str(fix_dir),
-            stdout=sp.PIPE,
-            stderr=sp.PIPE,
-            check=False,
-        )
-        assert res.returncode == 0, f"par2 create failed: {res.stderr.decode('utf-8', 'replace')}"
+    if par2_bin is None:
+        index, recovery = _build_par2_set(media_name, payload, 32)
+        par_files = [("release.par2", index), ("release.vol0+1.par2", recovery)]
+    else:
+        with tempfile.TemporaryDirectory(prefix="monarr-par2-fix-") as tmp_dir:
+            fix_dir = Path(tmp_dir)
+            os.chmod(fix_dir, 0o700)
+            (fix_dir / media_name).write_bytes(payload)
+            res = sp.run(
+                [par2_bin, "create", "-q", "-s32", "-c1", "release.par2", media_name],
+                cwd=str(fix_dir),
+                stdin=sp.DEVNULL,
+                stdout=sp.PIPE,
+                stderr=sp.PIPE,
+                timeout=30,
+                check=False,
+            )
+            assert res.returncode == 0, f"par2 create failed: {res.stderr.decode('utf-8', 'replace')}"
+            par_files = [(p.name, p.read_bytes()) for p in sorted(fix_dir.glob("*.par2"))]
+            assert len(par_files) >= 2, "expected index and recovery .par2 files"
 
-        damaged = bytearray(payload)
-        for s in range(min(corrupt_slices, 4)):
-            damaged[s * 32] ^= 0xFF
-        damaged_bytes = bytes(damaged)
+    damaged = bytearray(payload)
+    for s in range(min(corrupt_slices, 4)):
+        damaged[s * 32] ^= 0xFF
+    damaged_bytes = bytes(damaged)
+    articles = {"bad-media@fixture": yenc_article("bad-media@fixture", media_name, damaged_bytes)}
+    parts_xml = [nzb_file_xml(media_name, [(1, len(damaged_bytes), "bad-media@fixture")])]
+    for idx, (name, data) in enumerate(par_files):
+        mid = f"par-{idx}@fixture"
+        articles[mid] = yenc_article(mid, name, data)
+        parts_xml.append(nzb_file_xml(name, [(1, len(data), mid)]))
 
-        articles: dict[str, bytes] = {
-            "bad-media@fixture": yenc_article("bad-media@fixture", media_name, damaged_bytes)
-        }
-        parts_xml = [nzb_file_xml(media_name, [(1, len(damaged_bytes), "bad-media@fixture")])]
-
-        par_files = sorted(p for p in fix_dir.iterdir() if p.name.endswith(".par2"))
-        assert len(par_files) >= 2, "expected index and recovery .par2 files"
-        for idx, p in enumerate(par_files):
-            p_bytes = p.read_bytes()
-            mid = f"par-{idx}@fixture"
-            articles[mid] = yenc_article(mid, p.name, p_bytes)
-            parts_xml.append(nzb_file_xml(p.name, [(1, len(p_bytes), mid)]))
-
-        nzb_xml = (
-            '<?xml version="1.0" encoding="UTF-8"?>'
-            "<nzb>" + "".join(parts_xml) + "</nzb>"
-        ).encode("utf-8")
-        return nzb_xml, articles
+    nzb_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        "<nzb>" + "".join(parts_xml) + "</nzb>"
+    ).encode("utf-8")
+    return nzb_xml, articles
 
 
 def build_single_file_nzb(media_name: str, payload: bytes, msg_id: str) -> tuple[bytes, dict[str, bytes]]:
@@ -1458,7 +1438,7 @@ def setup_trial_dirs(prefix: str) -> dict[str, Path]:
 
 def run_window1_sigkill_trial(
     binary: str,
-    par2_bin: str,
+    par2_bin: str | None,
     *,
     kind: str,
     hijack_worker_env: bool,
@@ -1821,7 +1801,7 @@ def run_window1_sigkill_trial(
 
 
 def run_movie_window2_lost_ack_trial(
-    binary: str, par2_bin: str, *, startup_lease_cleared: bool
+    binary: str, par2_bin: str | None, *, startup_lease_cleared: bool
 ) -> dict[str, Any]:
     """Trial 2: Single-version Movie, NNTP exhaustion -> Loopback qBittorrent v5.3.1 lost-ack SIGKILL."""
     dirs = setup_trial_dirs("monarr-p07-w2-movie-")
@@ -2253,21 +2233,15 @@ def run_self_test() -> dict[str, Any]:
         assert read_failed_window_count(db_file, "mv-1", None, allow_wal_copy=True) == 1
         assert_no_shm_sidecar(db_file, context="self-test after WAL RO query")
 
-    # 6. PAR2 fixture generation if par2 is discoverable
-    par2_tested = False
-    try:
-        par2_bin = resolve_par2_binary(None)
-        nzb_bytes, arts = build_irreparable_par2_nzb(par2_bin, TV_BAD_MEDIA_NAME, 4)
-        assert len(usenet_job_id(nzb_bytes)) == 40
-        assert "bad-media@fixture" in arts and "par-0@fixture" in arts
-        par2_tested = True
-    except SystemExit:
-        pass
+    # 6. Exercise independent fixture generation even with an empty PATH.
+    nzb_bytes, arts = build_irreparable_par2_nzb(None, TV_BAD_MEDIA_NAME, 4)
+    assert len(usenet_job_id(nzb_bytes)) == 40
+    assert set(arts) == {"bad-media@fixture", "par-0@fixture", "par-1@fixture"}
 
     return {
         "status": "PASS",
         "mode": "self_test",
-        "par2_fixture_checked": par2_tested,
+        "par2_fixture_checked": True,
     }
 
 
@@ -2280,13 +2254,25 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(summary, indent=2), flush=True)
         return 0
 
-    if args.worker_dir:
-        wd = Path(args.worker_dir)
+    binary, par2_bin = validate_environment(args.binary, args.par2)
+    worker_dir = args.worker_dir or os.environ.get("MONARR_VERIFY_WORKER_DIR", "").strip()
+    if worker_dir:
+        wd = Path(worker_dir)
         if not wd.is_absolute() or not wd.is_dir():
             raise SystemExit("--worker-dir must be an existing absolute directory")
+        check = sp.run(
+            [binary, "usenet-worker", "--healthcheck"],
+            env={"MONARR_USENET_WORKER_DIR": str(wd)},
+            stdin=sp.DEVNULL,
+            stdout=sp.DEVNULL,
+            stderr=sp.DEVNULL,
+            timeout=5,
+            check=False,
+        )
+        if check.returncode:
+            raise SystemExit("private worker health check failed in --worker-dir")
         os.environ["MONARR_VERIFY_WORKER_DIR"] = str(wd)
 
-    binary, par2_bin = validate_environment(args.binary, args.par2)
     trial1 = run_window1_sigkill_trial(
         binary, par2_bin, kind="tv", hijack_worker_env=True
     )

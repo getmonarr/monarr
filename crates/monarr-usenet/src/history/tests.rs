@@ -69,6 +69,11 @@ async fn usenet_history_process_retries_finalized_zip_without_refetch() {
         .tempdir_in("/tmp")
         .unwrap();
     let listener = UnixListener::bind(scratch.path().join("worker.sock")).unwrap();
+    fs::set_permissions(
+        scratch.path().join("worker.sock"),
+        fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
     let mut cfg = UsenetConfig {
         servers: vec![NntpServerConfig {
             name: "local".into(),
@@ -772,6 +777,11 @@ async fn usenet_history_refuses_unsupported_scripts_handoff_and_non_owners() {
         .tempdir_in("/tmp")
         .unwrap();
     let listener = UnixListener::bind(scratch.path().join("worker.sock")).unwrap();
+    fs::set_permissions(
+        scratch.path().join("worker.sock"),
+        fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
     let worker = tokio::spawn({
         let scratch = scratch.path().to_owned();
         let zip = zip.clone();

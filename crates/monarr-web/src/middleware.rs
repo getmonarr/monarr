@@ -524,11 +524,14 @@ pub(crate) async fn local_lan_auth_middleware(
     req.headers_mut().remove(INTERNAL_AUTH_FAILED_HEADER);
     req.headers_mut().remove(auth::INTERNAL_SESSION_AUTH_HEADER);
 
-    let eff_cfg: Arc<WebConfig> = if let Some(ref live) = live_web_cfg {
-        Arc::new(live.read().await.clone())
-    } else {
-        Arc::new(st.cfg.clone())
-    };
+    let eff_cfg: Arc<WebConfig> =
+        if let Some(existing) = req.extensions().get::<EffectiveWebConfig>() {
+            Arc::clone(&existing.0)
+        } else if let Some(ref live) = live_web_cfg {
+            Arc::new(live.read().await.clone())
+        } else {
+            Arc::new(st.cfg.clone())
+        };
     req.extensions_mut()
         .insert(EffectiveWebConfig(Arc::clone(&eff_cfg)));
 

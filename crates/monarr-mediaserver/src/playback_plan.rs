@@ -93,13 +93,13 @@ impl ClientCapabilities {
             .any(|c| c.trim().eq_ignore_ascii_case(normalized))
     }
 
-    fn supports_video_codec(&self, codec: &str) -> bool {
+    pub(super) fn supports_video_codec(&self, codec: &str) -> bool {
         self.video_codecs
             .iter()
             .any(|c| c.trim().eq_ignore_ascii_case(codec))
     }
 
-    fn supports_audio_codec(&self, codec: &str) -> bool {
+    pub(super) fn supports_audio_codec(&self, codec: &str) -> bool {
         self.audio_codecs
             .iter()
             .any(|c| c.trim().eq_ignore_ascii_case(codec))
@@ -118,6 +118,7 @@ pub struct NegotiatedPlayback {
     pub container: &'static str,
     pub reason: &'static str,
     pub supported: bool,
+    pub has_audio: bool,
     pub audio_stream_index: usize,
     pub audio_ordinal: usize,
 }
@@ -146,8 +147,8 @@ impl NegotiatedPlayback {
             "direct_mp4": self.direct_mp4,
             "container": self.container,
             "reason": self.reason,
-            "audio_stream_index": self.audio_stream_index,
-            "audio_ordinal": self.audio_ordinal,
+            "audio_stream_index": self.has_audio.then_some(self.audio_stream_index),
+            "audio_ordinal": self.has_audio.then_some(self.audio_ordinal),
         })
     }
 }
@@ -348,6 +349,10 @@ impl Plan {
         preferred_audio_ordinal: Option<usize>,
         strict_stream_index: bool,
     ) -> NegotiatedPlayback {
+        let has_audio = header
+            .and_then(|h| h["streams"].as_array())
+            .is_none_or(|streams| streams.iter().any(|s| s["codec_type"] == "audio"));
+        let audio_target_ok = !has_audio || caps.supports_audio_codec("aac");
         let transcode_mode = |prefer_fmp4: bool| -> (PlaybackMode, &'static str) {
             if !caps.supports_hls() {
                 (PlaybackMode::ProgressiveMp4Transcode, "mp4")
@@ -365,13 +370,13 @@ impl Plan {
             if !caps.supports_hls() {
                 if !caps.supports_progressive_mp4
                     || !caps.supports_video_codec("h264")
-                    || !caps.supports_audio_codec("aac")
+                    || !audio_target_ok
                 {
                     return (false, "unsupported_client_codec_and_container_combination");
                 }
                 return (true, "hls_unavailable_progressive_fallback");
             }
-            if !caps.supports_video_codec("h264") || !caps.supports_audio_codec("aac") {
+            if !caps.supports_video_codec("h264") || !audio_target_ok {
                 return (false, "unsupported_client_codec_combination");
             }
             (true, reason)
@@ -388,6 +393,7 @@ impl Plan {
                     container,
                     reason: eff_reason,
                     supported,
+                    has_audio,
                     audio_stream_index: audio_idx,
                     audio_ordinal: audio_ord,
                 }
@@ -421,6 +427,7 @@ impl Plan {
                     container: "mp4",
                     reason: "requested_audio_stream_not_found",
                     supported: false,
+                    has_audio,
                     audio_stream_index: 0,
                     audio_ordinal: 0,
                 };
@@ -438,20 +445,22 @@ impl Plan {
         let Some(v_codec) = video.get("codec_name").and_then(Value::as_str) else {
             return fallback("video_codec_unsupported", audio_stream_index, audio_ordinal);
         };
-        let Some(a_codec) = audio.get("codec_name").and_then(Value::as_str) else {
+        let a_codec = audio.and_then(|a| a["codec_name"].as_str());
+        if has_audio && a_codec.is_none() {
             return fallback("audio_codec_unsupported", audio_stream_index, audio_ordinal);
         };
         let width = video.get("width").and_then(Value::as_u64).unwrap_or(0);
         let height = video.get("height").and_then(Value::as_u64).unwrap_or(0);
-        let raw_channels = audio.get("channels").and_then(Value::as_u64);
+        let raw_channels = audio.and_then(|a| a["channels"].as_u64());
         // `monarr-probe` omits `channels` on non-AAC MP4 audio tracks (AC3/EAC3/Opus/FLAC/ALAC).
         // Avoid forcing full VideoTranscode when video is valid; gate DirectPlay safely via channels_ok.
-        let channels_unknown_non_aac_mp4 =
-            src_container == "mp4" && a_codec != "aac" && matches!(raw_channels, None | Some(0));
+        let channels_unknown_non_aac_mp4 = src_container == "mp4"
+            && a_codec != Some("aac")
+            && matches!(raw_channels, None | Some(0));
         let channels = raw_channels.unwrap_or(0);
         if width == 0
             || height == 0
-            || (!channels_unknown_non_aac_mp4 && (channels == 0 || channels > 8))
+            || (has_audio && !channels_unknown_non_aac_mp4 && (channels == 0 || channels > 8))
         {
             return fallback(
                 "invalid_stream_dimensions_or_channels",
@@ -472,7 +481,7 @@ impl Plan {
         } else {
             caps.max_audio_channels.is_none_or(|mc| channels <= mc)
         };
-        let audio_ok = caps.supports_audio_codec(a_codec) && channels_ok;
+        let audio_ok = a_codec.is_none_or(|codec| caps.supports_audio_codec(codec) && channels_ok);
         let bitrate_ok = match (caps.max_bitrate_bps, bitrate_bps) {
             (Some(max_bps), Some(actual_bps)) => actual_bps <= max_bps,
             (Some(_), None) => false,
@@ -488,6 +497,7 @@ impl Plan {
                 container: src_container,
                 reason: "direct_play_supported",
                 supported: true,
+                has_audio,
                 audio_stream_index,
                 audio_ordinal,
             };
@@ -495,6 +505,11 @@ impl Plan {
 
         let budget_ok =
             duration.is_some_and(|d| within_session_budget(file_size, session_bytes, d));
+        // A browser can advertise Opus in WebM or FLAC in an audio element
+        // without supporting that audio in an HLS or MP4 source buffer.
+        // Keep direct playback unchanged. Prefer AAC when repackaging.
+        let mux_audio_ok =
+            audio_ok && (!has_audio || a_codec == Some("aac") || !caps.supports_audio_codec("aac"));
         let hls_copyable_video = matches!(v_codec, "h264")
             || (matches!(v_codec, "hevc" | "av1") && caps.supports_hls_fmp4);
         let prefers_fmp4 = caps.supports_hls_fmp4
@@ -503,7 +518,7 @@ impl Plan {
         // DirectStream: codecs, resolution, channels, and bitrate are all client-compatible; container remux or alternate audio isolation.
         if (!container_ok || !default_audio_selected)
             && video_ok
-            && audio_ok
+            && mux_audio_ok
             && res_ok
             && bitrate_ok
             && caps.allow_stream_copy
@@ -523,6 +538,7 @@ impl Plan {
                     container: "mp4",
                     reason,
                     supported,
+                    has_audio,
                     audio_stream_index,
                     audio_ordinal,
                 };
@@ -539,6 +555,7 @@ impl Plan {
                 container,
                 reason: "container_remux_direct_stream",
                 supported: true,
+                has_audio,
                 audio_stream_index,
                 audio_ordinal,
             };
@@ -548,7 +565,7 @@ impl Plan {
         if video_ok
             && res_ok
             && bitrate_ok
-            && !audio_ok
+            && !mux_audio_ok
             && caps.allow_stream_copy
             && budget_ok
             && hls_copyable_video
@@ -562,6 +579,8 @@ impl Plan {
                 }
             } else if !caps.supports_audio_codec("aac") {
                 (false, "unsupported_client_audio_codec_combination")
+            } else if audio_ok {
+                (true, "audio_conversion_for_delivery_container")
             } else {
                 (true, "audio_codec_or_channels_exceed_client")
             };
@@ -572,6 +591,7 @@ impl Plan {
                 container,
                 reason: eff_reason,
                 supported,
+                has_audio,
                 audio_stream_index,
                 audio_ordinal,
             };
@@ -599,6 +619,7 @@ impl Plan {
             container,
             reason: eff_reason,
             supported,
+            has_audio,
             audio_stream_index,
             audio_ordinal,
         }
@@ -651,7 +672,7 @@ fn select_video_and_audio_with_mode(
     preferred_audio_index: Option<usize>,
     preferred_audio_ordinal: Option<usize>,
     strict_stream_index: bool,
-) -> Option<(&Value, &Value, usize, usize, bool)> {
+) -> Option<(&Value, Option<&Value>, usize, usize, bool)> {
     let mut video = None;
     let mut audio_streams: Vec<(usize, usize, &Value)> = Vec::new();
     for (fallback_idx, stream) in streams.iter().enumerate() {
@@ -686,6 +707,12 @@ fn select_video_and_audio_with_mode(
             _ => return None,
         }
     }
+    if audio_streams.is_empty()
+        && preferred_audio_index.is_none()
+        && preferred_audio_ordinal.is_none()
+    {
+        return Some((video?, None, 0, 0, false));
+    }
     let multi_audio = audio_streams.len() > 1;
     let chosen = if let Some(ord) = preferred_audio_ordinal {
         if let Some(pref_idx) = preferred_audio_index {
@@ -712,10 +739,10 @@ fn select_video_and_audio_with_mode(
     } else {
         audio_streams.first().copied()
     }?;
-    Some((video?, chosen.2, chosen.0, chosen.1, multi_audio))
+    Some((video?, Some(chosen.2), chosen.0, chosen.1, multi_audio))
 }
 
-fn classify_streams(streams: &[Value]) -> Option<(&Value, &Value)> {
+fn classify_streams(streams: &[Value]) -> Option<(&Value, Option<&Value>)> {
     let mut video = None;
     let mut audio = None;
     for stream in streams {
@@ -731,7 +758,7 @@ fn classify_streams(streams: &[Value]) -> Option<(&Value, &Value)> {
             _ => return None,
         }
     }
-    Some((video?, audio?))
+    Some((video?, audio))
 }
 
 fn parse_duration(format: &Value) -> Option<f64> {
@@ -751,13 +778,16 @@ fn within_session_budget(file_size: u64, session_bytes: u64, duration_secs: f64)
     projected.is_finite() && projected <= session_bytes as f64
 }
 
-fn is_valid_mp4_direct(video: &Value, audio: &Value) -> bool {
+fn is_valid_mp4_direct(video: &Value, audio: Option<&Value>) -> bool {
     let v_codec = video.get("codec_name").and_then(Value::as_str);
     let width = video.get("width").and_then(Value::as_u64).unwrap_or(0);
     let height = video.get("height").and_then(Value::as_u64).unwrap_or(0);
     if v_codec != Some("h264") || width == 0 || height == 0 {
         return false;
     }
+    let Some(audio) = audio else {
+        return true;
+    };
     let a_codec = audio.get("codec_name").and_then(Value::as_str);
     let channels = audio.get("channels").and_then(Value::as_u64).unwrap_or(0);
     let sample_rate = audio
@@ -768,7 +798,7 @@ fn is_valid_mp4_direct(video: &Value, audio: &Value) -> bool {
     a_codec == Some("aac") && (1..=8).contains(&channels) && sample_rate > 0
 }
 
-fn mkv_delivery(video: &Value, audio: &Value) -> Delivery {
+fn mkv_delivery(video: &Value, audio: Option<&Value>) -> Delivery {
     let v_codec = video.get("codec_name").and_then(Value::as_str);
     let width = video.get("width").and_then(Value::as_u64).unwrap_or(0);
     let height = video.get("height").and_then(Value::as_u64).unwrap_or(0);
@@ -780,6 +810,9 @@ fn mkv_delivery(video: &Value, audio: &Value) -> Delivery {
     {
         return Delivery::VideoTranscode;
     }
+    let Some(audio) = audio else {
+        return Delivery::Remux;
+    };
     let a_codec = audio.get("codec_name").and_then(Value::as_str);
     let channels = audio.get("channels").and_then(Value::as_u64).unwrap_or(0);
     if channels == 0 || channels > 8 {

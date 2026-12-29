@@ -243,7 +243,7 @@ fn streams(doc: &Value, size: u64, mut info: MediaInfoSummary) -> Option<MediaIn
     {
         return None;
     }
-    info.probe_source = "ffprobe".into();
+    info.probe_source = "native_container".into();
     info.container = Some(format["format_name"].as_str()?.to_string());
     info.audio_languages.clear();
     info.audio_tracks.clear();
@@ -257,7 +257,14 @@ fn streams(doc: &Value, size: u64, mut info: MediaInfoSummary) -> Option<MediaIn
         }
         let kind = st["codec_type"].as_str()?;
         let flag = |key: &str| st["disposition"][key].as_i64() == Some(1);
-        if kind == "video" && !flag("attached_pic") {
+        if kind == "video" && !flag("attached_pic") && !video {
+            // A missing legacy revision has no trusted video metadata to carry
+            // forward. Record the inventory's main video with its track proof.
+            let dimension = |key: &str| u32::try_from(st[key].as_u64()?).ok().filter(|n| *n > 0);
+            info.video_width = Some(dimension("width")?);
+            info.video_height = Some(dimension("height")?);
+            let codec = st["codec_name"].as_str().filter(|c| !c.is_empty())?;
+            info.video_codec.get_or_insert_with(|| codec.to_owned());
             video = true;
         }
         if !matches!(kind, "audio" | "subtitle") {
@@ -304,6 +311,7 @@ fn streams(doc: &Value, size: u64, mut info: MediaInfoSummary) -> Option<MediaIn
 }
 
 /// Refresh existing revisions only. No provider or worker is started.
+/// The legacy probe path is retained for API compatibility and never executed.
 pub async fn refresh(
     db: &Database,
     batch: &[Selection],
@@ -352,7 +360,7 @@ async fn process(
     db: &Database,
     batch: &[Selection],
     library: &Path,
-    ffprobe: &Path,
+    _ffprobe: &Path,
     policy: &Policy,
     trusted: bool,
     gate: Gate,
@@ -420,12 +428,16 @@ async fn process(
             .transpose()
             .map_err(|_| MonarrError::Parse("invalid media cache".into()))?
             .unwrap_or_default();
-        let summary = monarr_probe::ffprobe(ffprobe, &mf.path, monarr_probe::Profile::Metadata)
-            .await
-            .ok()
-            .filter(|p| p.status.success() && p.stderr.is_empty())
-            .and_then(|p| serde_json::from_slice::<Value>(&p.stdout).ok())
-            .and_then(|doc| streams(&doc, mf.size_bytes, cached));
+        let summary = monarr_probe::ffprobe(
+            Path::new("native"),
+            &mf.path,
+            monarr_probe::Profile::Metadata,
+        )
+        .await
+        .ok()
+        .filter(|p| p.status.success() && p.stderr.is_empty())
+        .and_then(|p| serde_json::from_slice::<Value>(&p.stdout).ok())
+        .and_then(|doc| streams(&doc, mf.size_bytes, cached));
         let Some(info) = summary else {
             report.probe_deferred += 1;
             continue;

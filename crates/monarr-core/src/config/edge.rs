@@ -384,7 +384,10 @@ fn validate_acme_domain(raw: &str) -> Result<()> {
             "invalid [edge.tls.acme].domains entry '{raw}': must be 1..=253 characters"
         )));
     }
-    if raw.chars().any(|c| c.is_whitespace() || matches!(c, '*' | '/' | '?' | '\\' | ':')) {
+    if raw
+        .chars()
+        .any(|c| c.is_whitespace() || matches!(c, '*' | '/' | '?' | '\\' | ':'))
+    {
         return Err(MonarrError::Config(format!(
             "invalid [edge.tls.acme].domains entry '{raw}': wildcards, paths, colons, and whitespace are not permitted"
         )));
@@ -405,7 +408,10 @@ fn validate_acme_domain(raw: &str) -> Result<()> {
                 "invalid [edge.tls.acme].domains entry '{raw}': DNS label cannot start or end with '-'"
             )));
         }
-        if !label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+        if !label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
             return Err(MonarrError::Config(format!(
                 "invalid [edge.tls.acme].domains entry '{raw}': DNS label contains invalid characters"
             )));
@@ -557,7 +563,10 @@ impl EdgeConfig {
                     upstream.name, upstream.path_prefix
                 )));
             }
-            validate_http_url(&format!("upstreams.{}", upstream.name), &upstream.target_url)?;
+            validate_http_url(
+                &format!("upstreams.{}", upstream.name),
+                &upstream.target_url,
+            )?;
             if let Some(ref hp) = upstream.health_path {
                 if !hp.starts_with('/') {
                     return Err(MonarrError::Config(format!(
@@ -594,8 +603,7 @@ impl EdgeConfig {
             && (self.rate_limit.requests_per_sec == 0 || self.rate_limit.burst == 0)
         {
             return Err(MonarrError::Config(
-                "[edge.rate_limit].requests_per_sec and burst must be > 0 when enabled"
-                    .to_string(),
+                "[edge.rate_limit].requests_per_sec and burst must be > 0 when enabled".to_string(),
             ));
         }
 

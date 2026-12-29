@@ -35,6 +35,15 @@ pub fn is_bzip_tar(name: &str) -> bool {
     })
 }
 
+/// Zstandard is also used for individual files. Only an explicit TAR
+/// suffix selects the TAR inventory and extraction policies.
+pub fn is_zstd_tar(name: &str) -> bool {
+    [".tar.zst", ".tar.zstd", ".tzst"].iter().any(|suffix| {
+        name.get(name.len().saturating_sub(suffix.len())..)
+            .is_some_and(|tail| tail.eq_ignore_ascii_case(suffix))
+    })
+}
+
 /// Refuse to deliver keys to unrelated operations, including extraction by name.
 pub fn aes_input(args: &[&str]) -> Option<usize> {
     let [action, op, file, rest @ ..] = args else {

@@ -26,7 +26,7 @@ pub(super) fn swaps(set: &Set, dir: &Path, block: &mut [u8], allowance: &mut u64
     let mut changed = 0;
     let mut excess = 0;
     for (index, member) in set.files.iter().enumerate() {
-        let len = match dir.join(&member.name).symlink_metadata() {
+        let len = match super::checked_metadata(&dir.join(&member.name)) {
             Ok(meta) if meta.is_file() => meta.len(),
             Ok(_) => anyhow::bail!("non-regular PAR2 input"),
             Err(e) if e.kind() == ErrorKind::NotFound => continue,

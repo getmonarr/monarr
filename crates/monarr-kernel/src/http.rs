@@ -576,18 +576,19 @@ impl HostRateLimiter {
     }
 
     pub async fn acquire_for_url(&self, url: &Url) {
-        let host = url.host_str().unwrap_or("unknown").to_ascii_lowercase();
-        self.acquire_for_host(&host).await;
+        let host = url.host_str().unwrap_or("unknown");
+        self.acquire_for_host(host).await;
     }
 
     pub async fn acquire_for_host(&self, host: &str) {
+        let key = host.to_ascii_lowercase();
         let bucket = {
             let mut guard = lock_recover(&self.buckets, "host rate limiter lock");
-            if let Some(existing) = guard.get(&host.to_ascii_lowercase()) {
+            if let Some(existing) = guard.get(&key) {
                 existing.clone()
             } else {
                 let b = TokenBucket::new(self.requests_per_minute, self.burst);
-                guard.insert(host.to_ascii_lowercase(), b.clone());
+                guard.insert(key, b.clone());
                 b
             }
         };

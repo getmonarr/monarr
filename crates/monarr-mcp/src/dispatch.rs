@@ -4051,11 +4051,23 @@ impl McpServer {
                 let sidecar_path = req_str(&args, "sidecar_path")?.to_string();
                 validate_mcp_safe_path(&video_path, "video_path")?;
                 validate_mcp_safe_path(&sidecar_path, "sidecar_path")?;
-                let action_desc = format!(
+                let mut payload = json!({
+                    "video_path": video_path,
+                    "sidecar_path": sidecar_path,
+                });
+                let mut action_desc = format!(
                     "subtitles_sync:{}:{}",
                     monarr_core::compute_policy_digest(&video_path, None),
                     monarr_core::compute_policy_digest(&sidecar_path, None)
                 );
+                if let Some(value) = args.get("audio_stream_index").filter(|v| !v.is_null()) {
+                    let index = value
+                        .as_u64()
+                        .and_then(|v| u32::try_from(v).ok())
+                        .ok_or_else(|| MonarrError::Parse("invalid audio_stream_index".into()))?;
+                    payload["audio_stream_index"] = json!(index);
+                    action_desc.push_str(&format!(":audio={index}"));
+                }
                 if let Some(preview) = self
                     .guard_live_mutation(
                         name,
@@ -4067,13 +4079,7 @@ impl McpServer {
                 {
                     return Ok(preview);
                 }
-                let res = self
-                    .control
-                    .subtitles_sync(json!({
-                        "video_path": video_path,
-                        "sidecar_path": sidecar_path,
-                    }))
-                    .await;
+                let res = self.control.subtitles_sync(payload).await;
                 self.audit_and_fence(name, &action_desc, false, true, &sidecar_path, res)
                     .await
             }

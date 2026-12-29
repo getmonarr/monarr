@@ -96,25 +96,27 @@ async fn spawn_mock_monarr() -> (SocketAddr, MockUpstream) {
         )
         .route(
             "/assets/app.js",
-            get(|State(st): State<MockUpstream>, headers: HeaderMap| async move {
-                let count = st.asset_hits.fetch_add(1, Ordering::SeqCst) + 1;
-                let enc = headers
-                    .get(header::ACCEPT_ENCODING)
-                    .and_then(|v| v.to_str().ok())
-                    .unwrap_or("");
-                let body = if enc.contains("gzip") {
-                    format!("gz-asset-{count}")
-                } else {
-                    format!("plain-asset-{count}")
-                };
-                Response::builder()
-                    .status(StatusCode::OK)
-                    .header(header::CONTENT_TYPE, "application/javascript")
-                    .header(header::CACHE_CONTROL, "public, max-age=120")
-                    .header(header::VARY, "Accept-Encoding")
-                    .body(Body::from(body))
-                    .unwrap()
-            }),
+            get(
+                |State(st): State<MockUpstream>, headers: HeaderMap| async move {
+                    let count = st.asset_hits.fetch_add(1, Ordering::SeqCst) + 1;
+                    let enc = headers
+                        .get(header::ACCEPT_ENCODING)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    let body = if enc.contains("gzip") {
+                        format!("gz-asset-{count}")
+                    } else {
+                        format!("plain-asset-{count}")
+                    };
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, "application/javascript")
+                        .header(header::CACHE_CONTROL, "public, max-age=120")
+                        .header(header::VARY, "Accept-Encoding")
+                        .body(Body::from(body))
+                        .unwrap()
+                },
+            ),
         )
         .route(
             "/assets/vary-star.js",
@@ -275,9 +277,7 @@ async fn spawn_mock_monarr() -> (SocketAddr, MockUpstream) {
                 ws.on_upgrade(|mut socket: WebSocket| async move {
                     while let Some(Ok(msg)) = socket.recv().await {
                         if let Message::Text(t) = msg {
-                            let _ = socket
-                                .send(Message::Text(format!("echo:{t}").into()))
-                                .await;
+                            let _ = socket.send(Message::Text(format!("echo:{t}").into())).await;
                         }
                     }
                 })
@@ -476,9 +476,19 @@ async fn e2e_proxy_headers_drain_cache_streaming_ratelimit_and_multi_upstream() 
     for bad_host in ["evil.example.org", "evil.com/x.local", "203.0.113.66"] {
         let (st, _, _) =
             send_http_request(edge, http::Method::GET, "/livez", Some(bad_host), &[]).await;
-        assert_eq!(st, StatusCode::BAD_REQUEST, "host {bad_host} must be rejected");
-        let (hz_st, _, _) =
-            send_http_request(edge, http::Method::GET, "/_edge/healthz", Some(bad_host), &[]).await;
+        assert_eq!(
+            st,
+            StatusCode::BAD_REQUEST,
+            "host {bad_host} must be rejected"
+        );
+        let (hz_st, _, _) = send_http_request(
+            edge,
+            http::Method::GET,
+            "/_edge/healthz",
+            Some(bad_host),
+            &[],
+        )
+        .await;
         assert_eq!(
             hz_st,
             StatusCode::BAD_REQUEST,
@@ -492,8 +502,7 @@ async fn e2e_proxy_headers_drain_cache_streaming_ratelimit_and_multi_upstream() 
     assert_eq!(&body[..], b"v5.3.1-extra");
 
     // 4. Edge cache MISS -> HIT with Vary: Accept-Encoding + Cookie BYPASS.
-    let (st1, h1, b1) =
-        send_http_get(edge, "/assets/app.js", &[("accept-encoding", "gzip")]).await;
+    let (st1, h1, b1) = send_http_get(edge, "/assets/app.js", &[("accept-encoding", "gzip")]).await;
     assert_eq!(st1, StatusCode::OK);
     assert_eq!(
         h1.get("x-edge-cache").and_then(|v| v.to_str().ok()),
@@ -501,8 +510,7 @@ async fn e2e_proxy_headers_drain_cache_streaming_ratelimit_and_multi_upstream() 
     );
     assert_eq!(&b1[..], b"gz-asset-1");
 
-    let (st2, h2, b2) =
-        send_http_get(edge, "/assets/app.js", &[("accept-encoding", "gzip")]).await;
+    let (st2, h2, b2) = send_http_get(edge, "/assets/app.js", &[("accept-encoding", "gzip")]).await;
     assert_eq!(st2, StatusCode::OK);
     assert_eq!(
         h2.get("x-edge-cache").and_then(|v| v.to_str().ok()),
@@ -748,12 +756,7 @@ async fn e2e_capmail_auth_attenuation_parent_revocation_cross_plane_destructive_
 
     // Cross-plane scap1.* rejected even on passthrough route AND even when preceded by
     // a benign Authorization: Bearer x header alongside X-Api-Key: scap1.secret!
-    let (st, _, _) = send_http_get(
-        edge,
-        "/livez",
-        &[("authorization", "Bearer scap1.abc")],
-    )
-    .await;
+    let (st, _, _) = send_http_get(edge, "/livez", &[("authorization", "Bearer scap1.abc")]).await;
     assert_eq!(st, StatusCode::UNAUTHORIZED);
 
     let (st_combo, _, body_combo) = send_http_get(
@@ -943,12 +946,8 @@ async fn e2e_cache_hardening_chunked_streaming_etag_head_and_max_entries() {
     );
     assert!(h_head.contains_key(header::AGE));
 
-    let (st_304, h_304, b_304) = send_http_get(
-        edge,
-        "/assets/etag.js",
-        &[("if-none-match", "\"v1-etag\"")],
-    )
-    .await;
+    let (st_304, h_304, b_304) =
+        send_http_get(edge, "/assets/etag.js", &[("if-none-match", "\"v1-etag\"")]).await;
     assert_eq!(st_304, StatusCode::NOT_MODIFIED);
     assert!(b_304.is_empty());
     assert_eq!(
@@ -1021,12 +1020,8 @@ async fn e2e_trusted_downstream_proxies_and_rate_limit_isolation() {
     .await;
     assert_eq!(st_rl, StatusCode::TOO_MANY_REQUESTS);
 
-    let (st_other, _, _) = send_http_get(
-        edge,
-        "/livez",
-        &[("x-forwarded-for", "198.51.100.99")],
-    )
-    .await;
+    let (st_other, _, _) =
+        send_http_get(edge, "/livez", &[("x-forwarded-for", "198.51.100.99")]).await;
     assert_eq!(st_other, StatusCode::OK);
 
     cancel.cancel();
@@ -1072,13 +1067,10 @@ async fn e2e_fast_graceful_shutdown_with_open_keepalive_and_custom_filter() {
     };
 
     let cancel = CancellationToken::new();
-    let handle = start_edge_server_with_filters(
-        cfg,
-        vec![Arc::new(HeaderInjectFilter)],
-        cancel.clone(),
-    )
-    .await
-    .unwrap();
+    let handle =
+        start_edge_server_with_filters(cfg, vec![Arc::new(HeaderInjectFilter)], cancel.clone())
+            .await
+            .unwrap();
     let edge = handle.listen_addr;
     tokio::time::sleep(Duration::from_millis(100)).await;
 
@@ -1179,7 +1171,14 @@ fn build_tls_client_trusting(cert_path: &std::path::Path) -> TlsConnector {
 fn generate_self_signed_cert(cert: &std::path::Path, key: &std::path::Path) -> bool {
     let raw_key = key.with_extension("raw.pem");
     let k_status = std::process::Command::new("openssl")
-        .args(["ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out"])
+        .args([
+            "ecparam",
+            "-name",
+            "prime256v1",
+            "-genkey",
+            "-noout",
+            "-out",
+        ])
         .arg(&raw_key)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -1300,7 +1299,10 @@ async fn e2e_tls_handshake_live_hot_reload_mismatch_rejection_and_http_redirect(
         .send_request(
             http::Request::builder()
                 .uri("/echo-headers")
-                .header(header::HOST, format!("localhost:{}", handle.listen_addr.port()))
+                .header(
+                    header::HOST,
+                    format!("localhost:{}", handle.listen_addr.port()),
+                )
                 .body(Empty::<Bytes>::new())
                 .unwrap(),
         )
@@ -1356,7 +1358,10 @@ async fn e2e_tls_handshake_live_hot_reload_mismatch_rejection_and_http_redirect(
         }
         tokio::time::sleep(Duration::from_millis(150)).await;
     }
-    assert!(reloaded, "live TLS cert hot-reload did not serve cert2 within 5s");
+    assert!(
+        reloaded,
+        "live TLS cert hot-reload did not serve cert2 within 5s"
+    );
 
     cancel.cancel();
     let _ = handle.task.await;

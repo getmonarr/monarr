@@ -92,9 +92,10 @@ const MIGRATION_0077: &str = include_str!("../migrations/0077_notification_retry
 const MIGRATION_0078: &str = include_str!("../migrations/0078_catalog_revision.sql");
 const MIGRATION_0079: &str = include_str!("../migrations/0079_pending_reviewed_cleanup.sql");
 const MIGRATION_0080: &str = include_str!("../migrations/0080_unresolved_cleanup_records.sql");
+const MIGRATION_0081: &str = include_str!("../migrations/0081_transfer_hash_lookup_indexes.sql");
 
 /// Latest schema migration version applied by [`Database::open`].
-pub const LATEST_SCHEMA_VERSION: i64 = 80;
+pub const LATEST_SCHEMA_VERSION: i64 = 81;
 
 /// SQLite `PRAGMA application_id` stamped on `monarr.db` (`"MNRD"` = `0x4d4e5244`).
 pub const MONARR_DB_APPLICATION_ID: i32 = 0x4D4E_5244;
@@ -920,7 +921,7 @@ impl Database {
         } else {
             OpenMode::Maintenance
         };
-        conn.set_prepared_statement_cache_capacity(128);
+        conn.set_prepared_statement_cache_capacity(512);
         Self::register_policy_functions(&conn)?;
 
         if matches!(mode, OpenMode::ReadOnly) {
@@ -978,9 +979,12 @@ impl Database {
             } else {
                 // Size the long-lived writer's page cache to 32 MiB (-32768 KiB) and defer
                 // inline WAL autocheckpoints to 16 MiB (4096 pages, bounded by a 32 MiB journal cap).
+                // WAL mode with synchronous=NORMAL avoids per-commit fsyncs while staying crash-safe
+                // against DB corruption (matching telemetry_db.rs); power loss may roll back the
+                // latest uncheckpointed commit(s).
                 conn.execute_batch(
                     "PRAGMA journal_mode = WAL;
-                     PRAGMA synchronous = FULL;
+                     PRAGMA synchronous = NORMAL;
                      PRAGMA foreign_keys = ON;
                      PRAGMA temp_store = MEMORY;
                      PRAGMA cache_size = -32768;
@@ -1039,7 +1043,7 @@ impl Database {
                     MonarrError::Database(format!("claim_revision_clock sync failed: {e}"))
                 })?;
                 let _ = conn.execute_batch(
-                    "PRAGMA analysis_limit = 0; PRAGMA optimize(0x10002); ANALYZE postprocess_jobs;",
+                    "PRAGMA analysis_limit = 400; PRAGMA optimize(0x10002); ANALYZE postprocess_jobs;",
                 );
                 setup_inode_stats_cache_triggers(&conn)?;
                 if is_file_backed {
@@ -2061,6 +2065,9 @@ impl Database {
         if max_version >= 80 {
             apply_sql_migration_tx(conn, 80, "migration 0080", MIGRATION_0080)?;
         }
+        if max_version >= 81 {
+            apply_sql_migration_tx(conn, 81, "migration 0081", MIGRATION_0081)?;
+        }
         Ok(())
     }
 }
@@ -2678,7 +2685,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn writer_pragmas_preserve_exclusive_full_and_apply_32m_cache_16m_wal_caps() {
+    async fn writer_pragmas_preserve_exclusive_normal_and_apply_32m_cache_16m_wal_caps() {
         let dir = tempdir().unwrap();
         let db_path = dir.path().join("pragma-speedup.db");
         let shm_path = dir.path().join("pragma-speedup.db-shm");
@@ -2700,16 +2707,63 @@ mod tests {
             let journal_limit: i64 = conn
                 .query_row("PRAGMA journal_size_limit;", [], |r| r.get(0))
                 .map_err(db_err)?;
+            let analysis_limit: i64 = conn
+                .query_row("PRAGMA analysis_limit;", [], |r| r.get(0))
+                .map_err(db_err)?;
             assert_eq!(locking_mode.to_ascii_lowercase(), "exclusive");
-            assert_eq!(synchronous, 2);
+            assert_eq!(synchronous, 1);
             assert_eq!(cache_size, -32768);
             assert_eq!(wal_auto, 4096);
             assert_eq!(journal_limit, 33_554_432);
+            assert_eq!(analysis_limit, 400);
             Ok(())
         })
         .await
         .unwrap();
         assert!(!shm_path.exists());
+    }
+
+    #[test]
+    fn migration_0081_indexes_engage_for_lower_trim_hash_lookups() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        Database::run_migrations_up_to(&mut conn, 80).unwrap();
+        for _ in 0..2 {
+            Database::run_migrations_up_to(&mut conn, 81).unwrap();
+            assert!(migration_applied(&conn, 81).unwrap());
+        }
+
+        let explain = |sql: &str| -> String {
+            let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            stmt.query_map([], |r| r.get::<_, String>(3))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect::<Vec<_>>()
+                .join(" | ")
+        };
+
+        let tb_plan = explain(
+            "SELECT catalog_item_id FROM transfer_bindings WHERE LOWER(TRIM(info_hash)) = 'abc'",
+        );
+        assert!(
+            tb_plan.contains("idx_transfer_bindings_lower_trim_hash"),
+            "unexpected transfer_bindings plan: {tb_plan}"
+        );
+
+        let tfb_plan = explain(
+            "SELECT catalog_item_id FROM transfer_file_bindings WHERE LOWER(TRIM(info_hash)) = 'abc'",
+        );
+        assert!(
+            tfb_plan.contains("idx_tfb_lower_trim_hash"),
+            "unexpected transfer_file_bindings plan: {tfb_plan}"
+        );
+
+        let bl_plan = explain(
+            "SELECT id FROM blocklist_entries WHERE info_hash IS NOT NULL AND LOWER(info_hash) = 'abc'",
+        );
+        assert!(
+            bl_plan.contains("idx_blocklist_entries_lower_hash"),
+            "unexpected blocklist_entries plan: {bl_plan}"
+        );
     }
 
     #[test]

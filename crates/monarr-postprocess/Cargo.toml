@@ -9,6 +9,7 @@ license.workspace = true
 workspace = true
 
 [features]
+native-speech = ["subtitles", "dep:whisper-apr"]
 default = ["subtitles"]
 subtitles-core = ["dep:encoding_rs"]
 subtitles = [
@@ -39,6 +40,7 @@ futures = { workspace = true, optional = true }
 reqwest = { workspace = true, optional = true }
 tempfile = { workspace = true, optional = true }
 uuid = { workspace = true, optional = true }
+whisper-apr = { version = "0.3.3", default-features = false, features = ["std"], optional = true }
 zip = { workspace = true, optional = true }
 
 [dev-dependencies]

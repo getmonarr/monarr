@@ -262,7 +262,8 @@ impl CapmailEdgeAuthenticator {
 
         let revocations = match &cfg.revocation_file {
             Some(path) => {
-                let (store, initial_fp) = HotReloadRevocationStore::from_file_with_fingerprint(path);
+                let (store, initial_fp) =
+                    HotReloadRevocationStore::from_file_with_fingerprint(path);
                 if !store.is_healthy() {
                     warn!(
                         path = %path.display(),
@@ -482,8 +483,8 @@ impl CapmailEdgeAuthenticator {
         for pk in &self.trusted_pubkeys {
             match decode_and_verify_cap_token(pk, raw_token, self.revocations.as_ref()) {
                 Ok((signed, scope)) => {
-                    let max_issued_at =
-                        chrono::Utc::now() + chrono::Duration::seconds(MAX_ISSUED_AT_CLOCK_SKEW_SECS);
+                    let max_issued_at = chrono::Utc::now()
+                        + chrono::Duration::seconds(MAX_ISSUED_AT_CLOCK_SKEW_SECS);
                     if signed.claims.issued_at > max_issued_at {
                         return Err(EdgeAuthRejection::unauthorized(
                             "capability_not_yet_valid",
@@ -730,8 +731,8 @@ pub fn validate_capmail_auth_config(cfg: &EdgeCapmailAuthConfig) -> Result<()> {
         })?;
     }
     if let Some(ref rev_path) = cfg.revocation_file {
-        let (bytes, _) = read_revocation_file_checked(rev_path)
-            .map_err(|e| EdgeError::Config(e.to_string()))?;
+        let (bytes, _) =
+            read_revocation_file_checked(rev_path).map_err(|e| EdgeError::Config(e.to_string()))?;
         std::str::from_utf8(&bytes).map_err(|e| {
             EdgeError::Config(format!(
                 "CAPMail revocation file '{}' is not valid UTF-8: {e}",
@@ -798,7 +799,9 @@ pub fn redact_edge_log(input: &str) -> String {
 mod tests {
     use super::*;
     use chrono::Utc;
-    use monarr_capmail::{encode_cap_token, mint_capability, ControlCapabilityClaims, DaemonEd25519Key};
+    use monarr_capmail::{
+        encode_cap_token, mint_capability, ControlCapabilityClaims, DaemonEd25519Key,
+    };
 
     #[allow(clippy::too_many_arguments)]
     fn make_token_opts(
@@ -881,7 +884,13 @@ mod tests {
             );
             h_combo.insert("x-api-key", HeaderValue::from_str(tok).unwrap());
             let err_combo = auth
-                .evaluate(&Method::GET, &root_uri, &h_combo, EdgeAuthMode::Public, None)
+                .evaluate(
+                    &Method::GET,
+                    &root_uri,
+                    &h_combo,
+                    EdgeAuthMode::Public,
+                    None,
+                )
                 .unwrap_err();
             assert_eq!(err_combo.code, "cross_plane_token_rejected");
 
@@ -896,7 +905,13 @@ mod tests {
                 HeaderValue::from_str(&format!("Bearer {tok}")).unwrap(),
             );
             let err_dup = auth
-                .evaluate(&Method::GET, &root_uri, &h_dup, EdgeAuthMode::Passthrough, None)
+                .evaluate(
+                    &Method::GET,
+                    &root_uri,
+                    &h_dup,
+                    EdgeAuthMode::Passthrough,
+                    None,
+                )
                 .unwrap_err();
             assert_eq!(err_dup.code, "cross_plane_token_rejected");
 
@@ -910,7 +925,13 @@ mod tests {
                 .unwrap(),
             );
             let err_mb = auth
-                .evaluate(&Method::GET, &root_uri, &h_mb, EdgeAuthMode::Passthrough, None)
+                .evaluate(
+                    &Method::GET,
+                    &root_uri,
+                    &h_mb,
+                    EdgeAuthMode::Passthrough,
+                    None,
+                )
                 .unwrap_err();
             assert_eq!(err_mb.code, "cross_plane_token_rejected");
 
@@ -972,7 +993,13 @@ mod tests {
             HeaderValue::from_str(&format!("Bearer {ok_tok}")).unwrap(),
         );
         let p = auth
-            .evaluate(&Method::GET, &uri, &h_ok, EdgeAuthMode::RequireCap1, Some("edge:mcp"))
+            .evaluate(
+                &Method::GET,
+                &uri,
+                &h_ok,
+                EdgeAuthMode::RequireCap1,
+                Some("edge:mcp"),
+            )
             .unwrap()
             .unwrap();
         assert_eq!(p.subject, "agent-1");
@@ -980,7 +1007,10 @@ mod tests {
 
         // strip_cap1_authorization removes cap1.* Bearer but preserves non-cap1 Authorization
         let mut h_strip = h_ok.clone();
-        h_strip.append(header::AUTHORIZATION, HeaderValue::from_static("Basic dXNlcjpwYXNz"));
+        h_strip.append(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Basic dXNlcjpwYXNz"),
+        );
         CapmailEdgeAuthenticator::strip_cap1_authorization(&mut h_strip);
         let remaining: Vec<&str> = h_strip
             .get_all(header::AUTHORIZATION)
@@ -1102,7 +1132,13 @@ mod tests {
             HeaderValue::from_str(&format!("Bearer {fut_tok}")).unwrap(),
         );
         let err_fut = auth
-            .evaluate(&Method::GET, &uri, &h_fut, EdgeAuthMode::RequireCap1, Some("edge:mcp"))
+            .evaluate(
+                &Method::GET,
+                &uri,
+                &h_fut,
+                EdgeAuthMode::RequireCap1,
+                Some("edge:mcp"),
+            )
             .unwrap_err();
         assert_eq!(err_fut.status, StatusCode::UNAUTHORIZED);
         assert_eq!(err_fut.code, "capability_not_yet_valid");
@@ -1120,14 +1156,26 @@ mod tests {
         assert_eq!(err_scope.status, StatusCode::FORBIDDEN);
 
         // Revoked -> 401
-        let rev_tok = make_token(&issuer, "tok-revoked", "monarr.local", vec!["edge:mcp"], 300);
+        let rev_tok = make_token(
+            &issuer,
+            "tok-revoked",
+            "monarr.local",
+            vec!["edge:mcp"],
+            300,
+        );
         let mut h_rev = HeaderMap::new();
         h_rev.insert(
             header::AUTHORIZATION,
             HeaderValue::from_str(&format!("Bearer {rev_tok}")).unwrap(),
         );
         let err_rev = auth
-            .evaluate(&Method::GET, &uri, &h_rev, EdgeAuthMode::RequireCap1, Some("edge:mcp"))
+            .evaluate(
+                &Method::GET,
+                &uri,
+                &h_rev,
+                EdgeAuthMode::RequireCap1,
+                Some("edge:mcp"),
+            )
             .unwrap_err();
         assert_eq!(err_rev.status, StatusCode::UNAUTHORIZED);
         assert_eq!(err_rev.code, "capability_revoked");
@@ -1140,7 +1188,13 @@ mod tests {
             HeaderValue::from_str(&format!("Bearer {exp_tok}")).unwrap(),
         );
         let err_exp = auth
-            .evaluate(&Method::GET, &uri, &h_exp, EdgeAuthMode::RequireCap1, Some("edge:mcp"))
+            .evaluate(
+                &Method::GET,
+                &uri,
+                &h_exp,
+                EdgeAuthMode::RequireCap1,
+                Some("edge:mcp"),
+            )
             .unwrap_err();
         assert_eq!(err_exp.status, StatusCode::UNAUTHORIZED);
         assert_eq!(err_exp.code, "capability_expired");
@@ -1152,7 +1206,13 @@ mod tests {
         };
         let bad_auth = CapmailEdgeAuthenticator::new(&bad_cfg, CancellationToken::new()).unwrap();
         let err_fc = bad_auth
-            .evaluate(&Method::GET, &uri, &h_ok, EdgeAuthMode::RequireCap1, Some("edge:mcp"))
+            .evaluate(
+                &Method::GET,
+                &uri,
+                &h_ok,
+                EdgeAuthMode::RequireCap1,
+                Some("edge:mcp"),
+            )
             .unwrap_err();
         assert_eq!(err_fc.status, StatusCode::UNAUTHORIZED);
     }
@@ -1181,7 +1241,11 @@ mod tests {
 
         // > 1 MiB file rejected
         let big_path = dir.path().join("big.txt");
-        std::fs::write(&big_path, vec![b'a'; (MAX_REVOCATION_FILE_BYTES as usize) + 1]).unwrap();
+        std::fs::write(
+            &big_path,
+            vec![b'a'; (MAX_REVOCATION_FILE_BYTES as usize) + 1],
+        )
+        .unwrap();
         assert!(store.reload_from_file(&big_path).is_err());
         assert!(!store.is_healthy());
 
@@ -1258,7 +1322,10 @@ mod tests {
         let json = redact_edge_log(r#"{"t":"cap1.a.b+c/d=e","l":"SCAP1.head.tail_99"}"#);
         assert!(!json.contains("a.b"));
         assert!(!json.contains("tail_99"));
-        assert_eq!(json, r#"{"t":"[REDACTED_CAP_TOKEN]","l":"[REDACTED_CAP_TOKEN]"}"#);
+        assert_eq!(
+            json,
+            r#"{"t":"[REDACTED_CAP_TOKEN]","l":"[REDACTED_CAP_TOKEN]"}"#
+        );
 
         let query = redact_edge_log("GET /x?token=svch1.foo.bar&ok=1 (CAP1.seg1.seg2)");
         assert!(!query.contains("foo.bar"));

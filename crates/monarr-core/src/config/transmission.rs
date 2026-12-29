@@ -158,6 +158,7 @@ impl ExternalClientsConfig {
 impl MonarrConfig {
     /// A routing name selects a single client across both protocols.
     pub fn validate_transmission_instances(&self) -> Result<()> {
+        self.validate_mycelium_client_id()?;
         if self.clients.transmission_instances.is_empty() {
             return Ok(());
         }
@@ -397,6 +398,35 @@ mod tests {
         let (reassigned_url, _, password) = primary(&config).unwrap();
         assert_eq!(reassigned_url, rpc(9091));
         assert!(password.is_none_or(|p| p.is_empty()));
+    }
+
+    #[test]
+    fn mycelium_instance_id_cannot_shadow_an_external_client() {
+        for section in [
+            "[clients.qbittorrent]",
+            "[[clients.qbittorrent_instances]]",
+            "[[clients.transmission_instances]]",
+        ] {
+            let raw = format!("{section}\nid='MoNaRr_SwArM'\nurl='http://localhost:9091/rpc'");
+            let mut cfg = MonarrConfig::from_toml_str(&raw).unwrap();
+            let before = cfg.to_redacted_json().unwrap();
+            assert!(cfg
+                .apply_json_patch(&json!({"modules":{"swarm":true}}))
+                .is_err());
+            assert_eq!(cfg.to_redacted_json().unwrap(), before);
+            let combined = format!("[modules]\nswarm=true\n{raw}");
+            let error = MonarrConfig::from_toml_str(&combined).unwrap_err();
+            assert!(error.to_string().contains("monarr_swarm"));
+            // These are backend type aliases, not the internal instance ID.
+            for other in ["swarm", "monarr-swarm", "archive"] {
+                MonarrConfig::from_toml_str(&combined.replace("MoNaRr_SwArM", other)).unwrap();
+            }
+        }
+        let mut cfg = MonarrConfig::from_toml_str("[modules]\nswarm=true").unwrap();
+        let patch =
+            json!({"clients":{"qbittorrent":{"id":" monarr_swarm ","url":"http://localhost"}}});
+        assert!(cfg.apply_json_patch(&patch).is_err());
+        assert!(cfg.clients.qbittorrent.is_none());
     }
 
     #[test]

@@ -2,7 +2,7 @@
 //! Reports identify fixture and reference by hash and omit paths and tags.
 use anyhow::{bail, ensure, Context, Result};
 use clap::{Parser, Subcommand};
-use monarr_probe::{ffprobe, probe, probe_header, Profile};
+use monarr_probe::{probe, probe_header, reference_probe, Profile};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::fs::File;
@@ -12,8 +12,10 @@ use std::time::Instant;
 
 mod bundle;
 mod coverage;
+mod docs_parity;
 mod installation_profile;
 mod verify;
+mod website;
 
 #[derive(Parser)]
 struct Cli {
@@ -23,6 +25,13 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Task {
+    /// Check documentation and packaging invariants.
+    DocsParity {
+        #[arg(long)]
+        repo_root: Option<PathBuf>,
+    },
+    /// Stage and validate the public static website.
+    Website,
     /// Enforce gzip budgets of 2 MiB at startup and 64 KiB for the on-demand globe module.
     Bundle {
         /// Validate a staged dist before replacing the served assets.
@@ -144,7 +153,7 @@ async fn measure(path: &Path, reference: &Path, runs: u8) -> Result<Value> {
         };
         native_us.push(start.elapsed().as_micros() as u64);
         let start = Instant::now();
-        let output = ffprobe(reference, path, Profile::Metadata).await?;
+        let output = reference_probe(reference, path, Profile::Metadata).await?;
         reference_us.push(start.elapsed().as_micros() as u64);
         ensure!(
             output.status.success() && output.stderr.is_empty(),
@@ -203,6 +212,10 @@ fn report(path: &Path) -> Result<Value> {
 async fn main() -> Result<()> {
     match Cli::parse().task {
         Task::Verify { files, run } => verify::run(&files, run)?,
+        Task::DocsParity { repo_root } => docs_parity::run(
+            &repo_root.unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")),
+        )?,
+        Task::Website => website::run()?,
         Task::Bundle { staged_dist } => bundle::run(staged_dist.as_deref())?,
         Task::Chaos { run } => verify::chaos(run)?,
         Task::Coverage {

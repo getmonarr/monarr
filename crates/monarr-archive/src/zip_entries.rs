@@ -8,7 +8,8 @@ mod tests;
 mod winzip;
 
 use super::{
-    bzip, checked_copy, deflate, parts::Parts, stream, xz, Listing, Operation, MAX_ENTRIES,
+    bzip, checked_copy, deflate, parts::Parts, stream, xz, zstandard, Listing, Operation,
+    MAX_ENTRIES,
 };
 use anyhow::{ensure, Context, Result};
 use directory::{Directory, Disks};
@@ -171,7 +172,7 @@ impl Member {
         ensure!(
             matches!(codec, 0 | 8)
                 || (codec == 14 && flags & 6 == 2)
-                || (matches!(codec, 12 | 95) && flags & 6 == 0),
+                || (matches!(codec, 12 | 20 | 93 | 95) && flags & 6 == 0),
             "unsupported ZIP method or flags"
         );
         if let Some(aes) = resolved.aes {
@@ -361,6 +362,7 @@ fn copy_stream(
         8 => deflate::decode(raw, packed, copy)?,
         12 => bzip::decode(raw, packed, copy)?,
         14 => copy_lzma(raw, packed, out)?,
+        20 | 93 => zstandard::decode(raw, packed, size, zstandard::Container::Zip, copy)?,
         95 => checked_copy(&mut xz::reader(raw, packed, size)?, out, size)?,
         _ => anyhow::bail!("unsupported ZIP method"),
     }

@@ -101,7 +101,7 @@ def verify_sanitized_classifier_self_check() -> None:
         ("audiobook album metadata conflicts with expected title or edition", "album_mismatch"),
         ("audiobook language metadata conflicts with expected catalog language", "language_mismatch"),
         ("audiobook inspection failed: chapter ends after audio stream", "chapter_out_of_bounds"),
-        ("audiobook inspection failed: ffprobe exited with error", "inspection_failed"),
+        ("audiobook inspection failed: native media verification declined", "inspection_failed"),
         ("audiobook inspection failed: decoded duration mismatches probed duration", "inspection_failed"),
     )
     for raw_err, expected_cat in cases:
@@ -167,8 +167,6 @@ def write_audiobook_import_config(
     movie_root: Path,
     music_root: Path,
     staging_dir: Path,
-    ffmpeg_bin: str,
-    ffprobe_bin: str,
     port: int,
     auth_token: str,
     media_tv: bool = False,
@@ -225,10 +223,6 @@ movie_root = {json.dumps(str(movie_root))}
 music_root = {json.dumps(str(music_root))}
 book_root = {json.dumps(str(book_root))}
 auto_import_on_complete = false
-ffprobe_bin = {json.dumps(ffprobe_bin)}
-
-[mediaserver]
-ffmpeg_bin = {json.dumps(ffmpeg_bin)}
 
 [web]
 bind_addr = "{vab.HOST}:{port}"
@@ -740,9 +734,6 @@ def assert_refused(
 def run_verification(binary: str, keep_temp: bool) -> None:
     verify_sanitized_classifier_self_check()
     ffmpeg_bin = os.path.abspath(vac.resolve_binary("ffmpeg", "ffmpeg"))
-    ffprobe_bin = os.path.abspath(vac.resolve_binary("ffprobe", "ffprobe"))
-    if not Path(ffmpeg_bin).is_absolute() or not Path(ffprobe_bin).is_absolute():
-        raise AssertionError("ffmpeg and ffprobe paths must be absolute")
 
     tmp_root = Path(tempfile.mkdtemp(prefix="monarr-audiobook-import-")).resolve()
     os.chmod(tmp_root, 0o700)
@@ -785,6 +776,9 @@ def run_verification(binary: str, keep_temp: bool) -> None:
         secrets_and_paths = [auth_token, str(db_path), str(home_dir), str(cfg_path)]
         leak_checks = [auth_token, str(tmp_root), str(db_path)]
         env = vab.private_env(tmp_dir, home_dir)
+        # The fixture generator runs in Python's environment. The daemon
+        # and all its children get no external media tools.
+        env["PATH"] = str(Path(env["HOME"]) / "no-helpers")
 
         cfg_kwargs: dict[str, Any] = {
             "data_dir": data_dir,
@@ -795,8 +789,6 @@ def run_verification(binary: str, keep_temp: bool) -> None:
             "movie_root": movie_root,
             "music_root": music_root,
             "staging_dir": staging_dir,
-            "ffmpeg_bin": ffmpeg_bin,
-            "ffprobe_bin": ffprobe_bin,
             "port": port,
             "auth_token": auth_token,
         }

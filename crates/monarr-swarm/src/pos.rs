@@ -467,55 +467,81 @@ fn select_distinct_piece_blocks(
     Ok(selected_blocks)
 }
 
+/// Prebuilt BEP-52 layer-0 Merkle tree supporting O(log N) inclusion proofs for multiple blocks.
+pub struct Bep52MerkleTree {
+    levels: Vec<Vec<[u8; 32]>>,
+    total_blocks: usize,
+}
+
+impl Bep52MerkleTree {
+    /// Build a BEP-52 layer-0 Merkle tree once from `file_bytes`.
+    pub fn from_bytes(file_bytes: &[u8], piece_length: u32) -> Result<Self, PosError> {
+        let block_size = MERKLE_BLOCK_SIZE as usize;
+        let pl = piece_length as usize;
+        if file_bytes.is_empty() || pl < block_size || !piece_length.is_power_of_two() {
+            return Err(PosError::InvalidManifest(
+                "invalid file_bytes or piece_length".into(),
+            ));
+        }
+        let total_blocks = file_bytes.len().div_ceil(block_size);
+        let target_leaves = total_blocks.next_power_of_two();
+        let mut layer: Vec<[u8; 32]> = Vec::with_capacity(target_leaves);
+        for chunk in file_bytes.chunks(block_size) {
+            layer.push(Sha256::digest(chunk).into());
+        }
+        while layer.len() < target_leaves {
+            layer.push(zero_hash_at_layer(0));
+        }
+
+        let mut levels = Vec::new();
+        while layer.len() > 1 {
+            let pairs = layer.len() / 2;
+            let mut next = Vec::with_capacity(pairs);
+            for i in 0..pairs {
+                let mut hasher = Sha256::new();
+                hasher.update(layer[i * 2]);
+                hasher.update(layer[i * 2 + 1]);
+                next.push(hasher.finalize().into());
+            }
+            levels.push(layer);
+            layer = next;
+        }
+        Ok(Self {
+            levels,
+            total_blocks,
+        })
+    }
+
+    /// Extract a `PosBlockProof` for `block_index` in O(log N) without recomputing leaves.
+    pub fn proof(&self, file_bytes: &[u8], block_index: u32) -> Result<PosBlockProof, PosError> {
+        let idx = block_index as usize;
+        if idx >= self.total_blocks {
+            return Err(PosError::InvalidManifest("block_index out of range".into()));
+        }
+        let block_size = MERKLE_BLOCK_SIZE as usize;
+        let mut uncles = Vec::with_capacity(self.levels.len());
+        let mut pos = idx;
+        for level in &self.levels {
+            uncles.push(level[pos ^ 1]);
+            pos >>= 1;
+        }
+        let start = idx * block_size;
+        let end = (start + block_size).min(file_bytes.len());
+        Ok(PosBlockProof {
+            block_index,
+            data: file_bytes[start..end].to_vec(),
+            merkle_proof: uncles,
+        })
+    }
+}
+
 /// Build a BEP-52 layer-0 `PosBlockProof` for a file byte slice (used by seeders & tests).
 pub fn build_bep52_block_proof(
     file_bytes: &[u8],
     piece_length: u32,
     block_index: u32,
 ) -> Result<PosBlockProof, PosError> {
-    let block_size = MERKLE_BLOCK_SIZE as usize;
-    let pl = piece_length as usize;
-    if file_bytes.is_empty() || pl < block_size || !piece_length.is_power_of_two() {
-        return Err(PosError::InvalidManifest(
-            "invalid file_bytes or piece_length".into(),
-        ));
-    }
-    let total_blocks = file_bytes.len().div_ceil(block_size);
-    let idx = block_index as usize;
-    if idx >= total_blocks {
-        return Err(PosError::InvalidManifest("block_index out of range".into()));
-    }
-    let target_leaves = total_blocks.next_power_of_two();
-    let mut layer: Vec<[u8; 32]> = Vec::with_capacity(target_leaves);
-    for chunk in file_bytes.chunks(block_size) {
-        layer.push(Sha256::digest(chunk).into());
-    }
-    while layer.len() < target_leaves {
-        layer.push(zero_hash_at_layer(0));
-    }
-
-    let mut uncles = Vec::new();
-    let mut pos = idx;
-    while layer.len() > 1 {
-        uncles.push(layer[pos ^ 1]);
-        let pairs = layer.len() / 2;
-        for i in 0..pairs {
-            let mut hasher = Sha256::new();
-            hasher.update(layer[i * 2]);
-            hasher.update(layer[i * 2 + 1]);
-            layer[i].copy_from_slice(&hasher.finalize());
-        }
-        layer.truncate(pairs);
-        pos >>= 1;
-    }
-
-    let start = idx * block_size;
-    let end = (start + block_size).min(file_bytes.len());
-    Ok(PosBlockProof {
-        block_index,
-        data: file_bytes[start..end].to_vec(),
-        merkle_proof: uncles,
-    })
+    Bep52MerkleTree::from_bytes(file_bytes, piece_length)?.proof(file_bytes, block_index)
 }
 
 /// Signed bilateral `SwapReceipt` matching wire opcode `0x84`.
@@ -1684,5 +1710,23 @@ mod tests {
             .witness_sigs
             .iter()
             .all(|ws| !invalid_ids.contains(&ws.signer_cert_id)));
+    }
+
+    #[test]
+    fn bep52_merkle_tree_reuses_tree_with_bit_identical_proofs() {
+        let piece_len = 32_768u32;
+        // 5 full 16 KiB blocks + 1 partial tail block (6 blocks -> 8 leaves).
+        let file_bytes: Vec<u8> = (0..(5 * MERKLE_BLOCK_SIZE as usize + 1234))
+            .map(|i| ((i * 13) % 251) as u8)
+            .collect();
+        let tree = Bep52MerkleTree::from_bytes(&file_bytes, piece_len).unwrap();
+        for block_idx in 0u32..6 {
+            let from_tree = tree.proof(&file_bytes, block_idx).unwrap();
+            let standalone = build_bep52_block_proof(&file_bytes, piece_len, block_idx).unwrap();
+            assert_eq!(from_tree.block_index, standalone.block_index);
+            assert_eq!(from_tree.data, standalone.data);
+            assert_eq!(from_tree.merkle_proof, standalone.merkle_proof);
+        }
+        assert!(tree.proof(&file_bytes, 6).is_err());
     }
 }

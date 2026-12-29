@@ -5,6 +5,7 @@ use monarr_core::Result;
 use monarr_db::Database;
 use regex::Regex;
 use serde_json::Value;
+use std::sync::OnceLock;
 
 pub async fn collect(http: &PoliteHttpClient, db: &Database) -> Result<SourceBatchResult> {
     let year = Utc::now().year();
@@ -111,13 +112,23 @@ pub(crate) fn select_wikipedia_quarter_sections(
 }
 
 pub fn parse_wikipedia_films_wikitext(wikitext: &str, year: i32) -> Vec<RawSighting> {
-    let month_re = Regex::new(r#"data-sort-value="(\d{2})""#).expect("valid month regex");
-    let day_re =
+    static MONTH_RE: OnceLock<Regex> = OnceLock::new();
+    static DAY_RE: OnceLock<Regex> = OnceLock::new();
+    static ROW_TITLE_RE: OnceLock<Regex> = OnceLock::new();
+    static LINK_RE: OnceLock<Regex> = OnceLock::new();
+
+    let month_re = MONTH_RE
+        .get_or_init(|| Regex::new(r#"data-sort-value="(\d{2})""#).expect("valid month regex"));
+    let day_re = DAY_RE.get_or_init(|| {
         Regex::new(r#"\|\s*(?:rowspan="[^"]*"[^|]*\|)?\s*(?:'''(\d{1,2})'''|(\d{1,2}))\s*$"#)
-            .expect("valid day regex");
-    let row_title_re = Regex::new(r#"''\[\[([^\]|]+)(?:\|([^\]]+))?\]\]''\s*\|\|\s*(.+)"#)
-        .expect("valid wiki title regex");
-    let link_re = Regex::new(r"\[\[([^\]|]+)(?:\|([^\]]+))?\]\]").expect("valid link regex");
+            .expect("valid day regex")
+    });
+    let row_title_re = ROW_TITLE_RE.get_or_init(|| {
+        Regex::new(r#"''\[\[([^\]|]+)(?:\|([^\]]+))?\]\]''\s*\|\|\s*(.+)"#)
+            .expect("valid wiki title regex")
+    });
+    let link_re = LINK_RE
+        .get_or_init(|| Regex::new(r"\[\[([^\]|]+)(?:\|([^\]]+))?\]\]").expect("valid link regex"));
 
     let mut out = Vec::new();
     let mut cur_month: Option<u32> = None;

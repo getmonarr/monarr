@@ -9,11 +9,33 @@ license.workspace = true
 workspace = true
 
 [features]
+# Developer-only reference checks and the media and speech benchmark examples.
+reference-tools = []
 # Match the legacy MOV mux duration in deployments pinned to FFprobe 4.4.
 ffprobe4-mp4-timing = []
 
 [dependencies]
+anyhow.workspace = true
+oxideav-core = "0.3.0"
+oxideav-aac = "0.2.1"
+oxideav-ac3 = "0.0.15"
+oxideav-dts = "0.0.5"
+oxideav-h264 = "0.2.3"
+oxideav-h265 = "0.0.23"
+rusty_vp9 = "0.4.0"
+fabric_av1 = "0.1.3"
+rav1e = { version = "0.8.1", default-features = false }
+symphonia = { version = "0.5.5", features = ["aac", "isomp4", "mp3", "aiff"] }
+hound = "3.5"
+rust_h264 = "0.6.1"
+rust_h265 = "0.5.0"
+opus1 = { version = "0.3.0", default-features = false, features = ["std", "heap"] }
+less-avc = "=0.1.5"
+mp4-atom = "0.17.1"
+containr = { version = "0.2", features = ["mp4", "mkv"] }
+serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 
@@ -22,3 +44,11 @@ rustix.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+
+[[example]]
+name = "media_benchmark"
+required-features = ["reference-tools"]
+
+[[example]]
+name = "speech_benchmark"
+required-features = ["reference-tools"]

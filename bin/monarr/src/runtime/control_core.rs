@@ -267,7 +267,8 @@ fn validate_assistant_backend_patch(current: &WebConfig, candidate: &WebConfig) 
             .as_ref()
             .map(|backend| (backend.address, backend.model.as_str()))
     }
-    if current.assistant_native_incidents != candidate.assistant_native_incidents
+    if current.assistant_builtin_diagnosis != candidate.assistant_builtin_diagnosis
+        || current.assistant_native_incidents != candidate.assistant_native_incidents
         || current.assistant_url != candidate.assistant_url
         || ollama(current) != ollama(candidate)
     {
@@ -597,6 +598,11 @@ impl MonarrRuntime {
             }
         }
         let mut overlay_patch = sanitize_config_patch_for_overlay(&patch);
+        // A form can submit unchanged values. Persisting them would pin
+        // today's provider over a future change in monarr.toml.
+        if let Some(web) = overlay_patch.get_mut("web").and_then(Value::as_object_mut) {
+            super::helpers::remove_assistant_backend_fields(web);
+        }
         let prev_cfg = Box::new(self.config.read().await.clone());
         let (
             mut redacted,
@@ -2183,32 +2189,42 @@ impl MonarrRuntime {
                 .as_ref()
                 .is_some_and(|s| !s.expose_secret().is_empty());
 
-        let assistant_url = cfg
-            .web
-            .assistant_url
-            .clone()
-            .unwrap_or_else(|| "http://127.0.0.1:8788".into());
-        let assistant_health_url = format!("{}/health", assistant_url.trim_end_matches('/'));
-        let assistant_health = match monarr_kernel::validate_http_url_with_policy(
-            &assistant_health_url,
-            monarr_kernel::IpScopePolicy::AllowPrivateButBlockMetadata,
-        ) {
-            Ok(validated_url) => match crate::auto_triage::apply_assistant_auth(
-                self.http_pool
-                    .no_redirect_lan_safe()
-                    .get(validated_url)
-                    .timeout(std::time::Duration::from_secs(3)),
+        let (assistant_url, assistant_health) = if cfg.web.assistant_builtin_diagnosis {
+            // Setup is polled automatically. Do not send a health request or
+            // expose a dormant sidecar URL when the rules run in this process.
+            (
+                None,
+                json!({"ok":cfg!(feature="web"),"backend":"builtin","read_only":true}),
             )
-            .send()
-            .await
-            {
-                Ok(resp) => resp
-                    .json::<Value>()
-                    .await
-                    .unwrap_or_else(|e| json!({ "ok": false, "error": e.to_string() })),
+        } else {
+            let assistant_url = cfg
+                .web
+                .assistant_url
+                .clone()
+                .unwrap_or_else(|| "http://127.0.0.1:8788".into());
+            let assistant_health_url = format!("{}/health", assistant_url.trim_end_matches('/'));
+            let assistant_health = match monarr_kernel::validate_http_url_with_policy(
+                &assistant_health_url,
+                monarr_kernel::IpScopePolicy::AllowPrivateButBlockMetadata,
+            ) {
+                Ok(validated_url) => match crate::auto_triage::apply_assistant_auth(
+                    self.http_pool
+                        .no_redirect_lan_safe()
+                        .get(validated_url)
+                        .timeout(std::time::Duration::from_secs(3)),
+                )
+                .send()
+                .await
+                {
+                    Ok(resp) => resp
+                        .json::<Value>()
+                        .await
+                        .unwrap_or_else(|e| json!({ "ok": false, "error": e.to_string() })),
+                    Err(e) => json!({ "ok": false, "error": e.to_string() }),
+                },
                 Err(e) => json!({ "ok": false, "error": e.to_string() }),
-            },
-            Err(e) => json!({ "ok": false, "error": e.to_string() }),
+            };
+            (Some(assistant_url), assistant_health)
         };
         let assistant_ready = assistant_health.get("ok").and_then(Value::as_bool) == Some(true);
 
@@ -2639,6 +2655,13 @@ impl MonarrRuntime {
 
     pub(super) async fn cp_onboarding_test_summary(&self) -> Result<Value> {
         let cfg = self.config.read().await.clone();
+        if cfg.web.assistant_builtin_diagnosis {
+            return Ok(json!({
+                "ok": false,
+                "auth_required": false,
+                "error": "Built-in diagnosis does not send IRC messages to an assistant for summarization."
+            }));
+        }
         let assistant_url = cfg
             .web
             .assistant_url
@@ -2722,7 +2745,7 @@ fn describe_dynamic_vault_slot(key: &str) -> (&'static str, &'static str) {
         ),
         k if k.starts_with("clients.transmission.") => (
             "RPC password for a primary or named Transmission download client instance.",
-            "Manage in Settings -> Setup (download clients) or paste here to rotate; must match Transmission's rpc-password.",
+            "Configure the RPC endpoint and username in monarr.toml. Set the primary password with monarr secrets set clients.transmission.password. Use the named client's configuration to rotate its bound password.",
         ),
         k if k.starts_with("clients.nzbget.") => (
             "Control password for a primary or named NZBGet download client instance.",
@@ -5369,6 +5392,14 @@ impl MonarrRuntime {
 
 #[test]
 fn assistant_backend_changes_require_restart() -> Result<()> {
+    let builtin = WebConfig {
+        assistant_builtin_diagnosis: true,
+        assistant_native_incidents: true,
+        ..Default::default()
+    };
+    let mut previous = builtin.clone();
+    previous.assistant_builtin_diagnosis = false;
+    assert!(validate_assistant_backend_patch(&previous, &builtin).is_err());
     let mut current = MonarrConfig::default();
     current.apply_json_patch(&json!({"web":{
         "assistant_native_incidents":true,

@@ -6,6 +6,8 @@
 //! --apply-trusted matches --check-trusted for independently verified manifests.
 //! stdin is a JSON array of 1..100 {media_file_id,catalog_item_id,sha256,stat_token}.
 //! No worker, provider, publication or automatic library scan is started.
+//! Media inspection runs in Rust. Older --ffprobe-bin arguments are accepted
+//! and ignored, as is the MONARR_REFRESH_FFPROBE_BIN environment variable.
 use monarr_db::{
     rusqlite::{Connection, OpenFlags},
     Database, LATEST_SCHEMA_VERSION,
@@ -60,7 +62,6 @@ fn detached(source: &Path) -> Result<()> {
 async fn run(
     source: &Path,
     library: &Path,
-    ffprobe: &Path,
     policy: &Policy,
     batch: &[Selection],
     mode: &str,
@@ -85,11 +86,12 @@ async fn run(
         source.to_owned()
     };
     let db = Database::open(&path)?;
+    let native = Path::new("native");
     let mut report = match mode {
         "--check-trusted" | "--apply-trusted" => {
-            refresh_trusted(&db, batch, library, ffprobe, policy).await?
+            refresh_trusted(&db, batch, library, native, policy).await?
         }
-        "--check" | "--apply" => refresh(&db, batch, library, ffprobe, policy).await?,
+        "--check" | "--apply" => refresh(&db, batch, library, native, policy).await?,
         _ => {
             return Err(
                 "explicit --check, --check-trusted, --apply, or --apply-trusted required".into(),
@@ -119,11 +121,6 @@ async fn cli() -> Result<()> {
         .ok()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "/policy/subtitles.json".to_string());
-    let mut ffprobe_bin = std::env::var("MONARR_REFRESH_FFPROBE_BIN")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "/usr/bin/ffprobe".to_string());
-
     let mut idx = 0usize;
     while idx < args.len() {
         match args[idx].as_str() {
@@ -146,7 +143,7 @@ async fn cli() -> Result<()> {
                 idx += 2;
             }
             "--ffprobe-bin" if idx + 1 < args.len() => {
-                ffprobe_bin.clone_from(&args[idx + 1]);
+                // Compatibility only. Never resolve or execute the supplied path.
                 idx += 2;
             }
             _ => {
@@ -167,7 +164,6 @@ async fn cli() -> Result<()> {
     let report = run(
         Path::new(&queue_db),
         Path::new(&library_root),
-        Path::new(&ffprobe_bin),
         &policy,
         &batch,
         &mode,
@@ -194,6 +190,7 @@ mod tests {
     use monarr_postprocess::{
         legacy_subtitles::{recovery_languages, refresh_trusted_guarded},
         providers::resolve_effective_profile_for_item,
+        subtitles::file_mediainfo_fingerprint,
     };
     use serde_json::{json, Value};
     use std::{os::unix::fs::PermissionsExt, sync::Arc};
@@ -205,18 +202,57 @@ mod tests {
             providers_enabled: 2,
         }
     }
-    fn probe(path: &Path, audio: &[&str]) -> Result<()> {
-        let mut streams = vec![json!({"index":0,"codec_type":"video"})];
-        for lang in audio {
-            streams.push(json!({"index":streams.len(),"codec_type":"audio","codec_name":"aac","tags":{"language":lang}}));
+    // Build the actual track table before capturing the stat token and SHA.
+    // The native metadata reader needs one complete finite segment and cluster.
+    fn matroska(audio: &[&str]) -> Vec<u8> {
+        fn element(id: u32, body: &[u8]) -> Vec<u8> {
+            assert!(body.len() < 0x3fff);
+            let mut out: Vec<_> = id
+                .to_be_bytes()
+                .into_iter()
+                .skip_while(|b| *b == 0)
+                .collect();
+            out.extend((0x4000 | body.len() as u16).to_be_bytes());
+            out.extend(body);
+            out
         }
-        streams.push(json!({"index":streams.len(),"codec_type":"subtitle","codec_name":"subrip","tags":{"language":"spa"}}));
-        let doc = json!({"format":{"format_name":"matroska","size":"5","nb_streams":streams.len()},"streams":streams});
-        fs::write(path, format!("#!/bin/sh\necho '{doc}'\n"))?;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
-        Ok(())
+        let mut tracks = Vec::new();
+        let mut number = 0u8;
+        let mut track = |kind, codec: &str, language: &str, settings: Vec<u8>| {
+            number += 1;
+            let fields = [
+                element(0xd7, &[number]),
+                element(0x73c5, &[number]),
+                element(0x83, &[kind]),
+                element(0x86, codec.as_bytes()),
+                element(0x22b59d, language.as_bytes()),
+                settings,
+            ]
+            .concat();
+            tracks.extend(element(0xae, &fields));
+        };
+        let size = [
+            element(0xb0, &1280u16.to_be_bytes()),
+            element(0xba, &720u16.to_be_bytes()),
+        ]
+        .concat();
+        track(1, "V_VP9", "und", element(0xe0, &size));
+        for language in audio {
+            track(2, "A_AAC", language, element(0xe1, &element(0x9f, &[2])));
+        }
+        track(17, "S_TEXT/UTF8", "spa", vec![]);
+        let mut cue = vec![0x80 | number, 0, 0, 0x80];
+        cue.extend(b"hola");
+        let cluster = [element(0xe7, &[0]), element(0xa3, &cue)].concat();
+        let segment = [element(0x1654ae6b, &tracks), element(0x1f43b675, &cluster)].concat();
+        [
+            element(0x1a45dfa3, &element(0x4282, b"matroska")),
+            element(0x18538067, &segment),
+        ]
+        .concat()
     }
-    async fn fixture() -> Result<(tempfile::TempDir, Vec<Selection>)> {
+
+    async fn fixture(audio: &[&str]) -> Result<(tempfile::TempDir, Vec<Selection>)> {
         let d = tempfile::tempdir()?;
         let root = d.path().canonicalize()?;
         fs::set_permissions(&root, fs::Permissions::from_mode(0o700))?;
@@ -234,12 +270,13 @@ mod tests {
             "UPDATE subtitle_language_profiles SET cutoff_lang=NULL,items_json=?1",
             [json!(langs).to_string()],
         )?;
+        let video = matroska(audio);
         for id in [
             "good", "held", "active", "retry", "disabled", "wrong", "leased", "planned", "manual",
             "other",
         ] {
             let path = root.join(format!("{id}.mkv"));
-            fs::write(&path, b"video")?;
+            fs::write(&path, &video)?;
             let m = path.metadata()?;
             let item = MediaFileEntry {
                 id: id.to_owned(),
@@ -255,7 +292,7 @@ mod tests {
             };
             let rev = Database::capture_media_revision(&item).await?;
             c.execute("INSERT INTO catalog_items(id,kind,title,root_path,created_at,updated_at) VALUES(?1,'movie','m',?2,'now','now')",params![id,root.to_str()])?;
-            c.execute("INSERT INTO media_files(id,catalog_item_id,path,size_bytes,dev,ino,imported_at) VALUES(?1,?1,?2,5,?3,?4,'now')",params![id,path.to_str(),m.dev(),m.ino()])?;
+            c.execute("INSERT INTO media_files(id,catalog_item_id,path,size_bytes,dev,ino,imported_at) VALUES(?1,?1,?2,?3,?4,?5,'now')",params![id,path.to_str(),m.len(),m.dev(),m.ino()])?;
             c.execute("INSERT INTO postprocess_jobs(id,module_id,catalog_item_id,media_file_id,job_kind,status,dry_run,last_error,detail_json,created_at,updated_at)
               VALUES('bazarr:fetch:'||?1,'subtitles',?1,?1,'subtitle_fetch','blocked',0,'media file revision unavailable before processing',?2,'now','now')",
               params![id,json!({"missing_languages":["es","ru"]}).to_string()])?;
@@ -290,18 +327,17 @@ mod tests {
             UPDATE postprocess_jobs SET status='retry_wait' WHERE media_file_id='retry';
             UPDATE postprocess_jobs SET detail_json=json_object('action','delete_track') WHERE media_file_id='manual';
             INSERT INTO kv_settings VALUES('publication.subtitle.v1.test',json_object('state','held','media_file_id','held'),'now');")?;
-        probe(&root.join("probe"), &["eng"])?;
         Ok((d, batch))
     }
 
     #[tokio::test]
     async fn trusted_rehearsal_and_single_requeue_preserve_other_jobs() -> Result<()> {
-        let (d, batch) = fixture().await?;
+        let (d, batch) = fixture(&["eng"]).await?;
         let root = d.path().canonicalize()?;
         let file = root.join("monarr.db");
-        let ff = root.join("probe");
+        let ff = root.join("absent-legacy-probe");
         let before = fs::read(&file)?;
-        let r = run(&file, &root, &ff, &policy(), &batch, "--check-trusted").await?;
+        let r = run(&file, &root, &policy(), &batch, "--check-trusted").await?;
         assert_eq!((r.would_queue, r.reverified, r.ineligible), (1, 1, 8));
         assert_eq!(before, fs::read(&file)?);
         let db = Database::open(&file)?;
@@ -318,19 +354,36 @@ mod tests {
         assert_eq!(detail["missing_languages"], json!(["fr", "ru"]));
         assert_eq!(detail["media_fingerprint"]["sha256"], batch[0].sha256);
         assert!(detail["file_revision"].is_string());
+        let (snapshot, fingerprint): (String, String) = c.query_row(
+            "SELECT mediainfo_json,mediainfo_fingerprint FROM media_file_details WHERE media_file_id='good'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert_eq!(
+            Some(fingerprint),
+            file_mediainfo_fingerprint(&root.join("good.mkv"))
+        );
+        let info: Value = serde_json::from_str(&snapshot)?;
+        assert_eq!(info["schema_version"], 1);
+        assert_eq!(info["probe_source"], "native_container");
+        assert_eq!(info["video_codec"], "vp9");
+        assert_eq!(info["video_width"], 1280);
+        assert_eq!(info["video_height"], 720);
+        assert_eq!(info["audio_languages"], json!(["en"]));
+        assert_eq!(info["subtitle_languages"], json!(["es"]));
+        assert_eq!(info["subtitle_tracks"][0]["stream_index"], 2);
         assert!(c.query_row("SELECT (SELECT count(*) FROM postprocess_jobs)=12 AND (SELECT count(*) FROM media_file_revisions)=1 AND EXISTS(SELECT 1 FROM postprocess_jobs WHERE id='plan:good' AND dry_run=1 AND status='planned')",[],|r|r.get::<_,bool>(0))?);
         Ok(())
     }
     #[tokio::test]
     async fn french_audio_on_any_track_satisfies_french_without_fetching() -> Result<()> {
         for french in ["fre", "fra", "fr-CA"] {
-            let (d, batch) = fixture().await?;
+            let (d, batch) = fixture(&["eng", "rus", french]).await?;
             let root = d.path().canonicalize()?;
             let file = root.join("monarr.db");
-            let ff = root.join("probe");
+            let ff = root.join("absent-legacy-probe");
             let db = Database::open(&file)?;
             // Spanish is embedded. All three other languages have audio.
-            probe(&ff, &["eng", "rus", french])?;
             let r = refresh_trusted(&db, &batch[..1], &root, &ff, &policy()).await?;
             assert_eq!((r.satisfied, r.queued, r.probe_deferred), (1, 0, 0));
             drop(db);
@@ -353,14 +406,13 @@ mod tests {
 
     #[tokio::test]
     async fn requires_valid_language_set_and_matching_profile() -> Result<()> {
-        let (d, batch) = fixture().await?;
+        let (d, batch) = fixture(&["eng"]).await?;
         let root = d.path().canonicalize()?;
         let file = root.join("monarr.db");
-        let ff = root.join("probe");
         let mut p = policy();
         p.languages = ["rus", "fra", "spa", "eng"].map(str::to_owned).into();
         validate(&p, &batch)?;
-        let r = run(&file, &root, &ff, &p, &batch[..1], "--check-trusted").await?;
+        let r = run(&file, &root, &p, &batch[..1], "--check-trusted").await?;
         assert_eq!(r.would_queue, 1);
         for invalid in [
             vec![],
@@ -383,7 +435,7 @@ mod tests {
         }
         for mismatch in [vec!["en", "es", "ru"], vec!["en", "es", "ru", "de"]] {
             p.languages = mismatch.into_iter().map(str::to_owned).collect();
-            let r = run(&file, &root, &ff, &p, &batch[..1], "--check-trusted").await?;
+            let r = run(&file, &root, &p, &batch[..1], "--check-trusted").await?;
             assert_eq!((r.profile_deferred, r.reverified, r.would_queue), (1, 0, 0));
         }
         for edit in [
@@ -391,7 +443,7 @@ mod tests {
             "UPDATE subtitle_language_profiles SET items_json=json_remove(items_json,'$[2]')",
         ] {
             Connection::open(&file)?.execute(edit,[])?;
-            let r=run(&file,&root,&ff,&policy(),&batch[..1],"--check-trusted").await?;
+            let r=run(&file,&root,&policy(),&batch[..1],"--check-trusted").await?;
             assert_eq!((r.profile_deferred,r.reverified,r.would_queue),(1,0,0));
         }
         Ok(())
@@ -399,11 +451,10 @@ mod tests {
 
     #[tokio::test]
     async fn selected_item_profile_controls_languages_order_and_audio_exclusion() -> Result<()> {
-        let (d, batch) = fixture().await?;
+        let (d, batch) = fixture(&["eng", "jpn"]).await?;
         let root = d.path().canonicalize()?;
         let file = root.join("monarr.db");
-        let ff = root.join("probe");
-        probe(&ff, &["eng", "jpn"])?;
+        let ff = root.join("absent-legacy-probe");
         let items = ["ja", "ben", "ar"].map(|lang| json!({"lang":lang, "audio_exclude":true}));
         let c = Connection::open(&file)?;
         c.execute(
@@ -451,10 +502,10 @@ mod tests {
     #[tokio::test]
     async fn restricted_alias_and_revoked_live_gate_fail_closed() -> Result<()> {
         use std::sync::atomic::{AtomicUsize, Ordering};
-        let (d, batch) = fixture().await?;
+        let (d, batch) = fixture(&["eng"]).await?;
         let root = d.path().canonicalize()?;
         let file = root.join("monarr.db");
-        let ff = root.join("probe");
+        let ff = root.join("absent-legacy-probe");
         Connection::open(&file)?.execute_batch("UPDATE catalog_items SET kind='adult',root_path='/restricted' WHERE id='other';
             UPDATE media_files SET ino=(SELECT ino FROM media_files WHERE id='good') WHERE id='other';")?;
         let db = Database::open(&file)?;
@@ -480,15 +531,13 @@ mod tests {
     }
     #[tokio::test]
     async fn audio_and_policy_block_before_revision() -> Result<()> {
-        let (d, batch) = fixture().await?;
+        let (d, batch) = fixture(&["eng", "und"]).await?;
         let root = d.path().canonicalize()?;
         let file = root.join("monarr.db");
-        let ff = root.join("probe");
+        let ff = root.join("absent-legacy-probe");
         let db = Database::open(&file)?;
-        probe(&ff, &["eng", "und"])?;
         let r = refresh_trusted(&db, &batch[..1], &root, &ff, &policy()).await?;
         assert_eq!((r.probe_deferred, r.reverified), (1, 0));
-        probe(&ff, &["eng"])?;
         assert!(refresh_trusted_guarded(
             &db,
             &batch[..1],
@@ -502,7 +551,7 @@ mod tests {
         drop(db);
         Connection::open(&file)?
             .execute("UPDATE subtitle_language_profiles SET cutoff_lang='en'", [])?;
-        let r = run(&file, &root, &ff, &policy(), &batch[..1], "--check-trusted").await?;
+        let r = run(&file, &root, &policy(), &batch[..1], "--check-trusted").await?;
         assert_eq!((r.profile_deferred, r.reverified), (1, 0));
         Ok(())
     }

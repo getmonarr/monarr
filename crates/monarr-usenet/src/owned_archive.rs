@@ -103,24 +103,6 @@ fn is_valid_sha256_hex(digest: &str) -> bool {
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
 
-fn is_native_monarr_archive(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    if [".zip", ".tar", ".tar.gz", ".tgz", ".tar.xz", ".rar", ".7z"]
-        .iter()
-        .any(|s| lower.ends_with(s))
-        || monarr_archive::stream::is_bzip_tar(name)
-    {
-        return true;
-    }
-    let Some((stem, ext)) = lower.rsplit_once('.') else {
-        return false;
-    };
-    (ext.starts_with('z') && ext.len() >= 2 && ext[1..].bytes().all(|b| b.is_ascii_digit()))
-        || (ext.len() == 3
-            && ext.bytes().all(|b| b.is_ascii_digit())
-            && (stem.ends_with(".zip") || stem.ends_with(".7z")))
-        || processing::rar_continuation(ext)
-}
 fn has_traversal_components(path: &Path) -> bool {
     path.components()
         .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
@@ -309,7 +291,7 @@ async fn validate_request<'a>(
         if !processing::archive(&entry.name) {
             return Err(policy("selected entry is not a supported archive"));
         }
-        if !is_native_monarr_archive(&entry.name) {
+        if !monarr_archive::confinement::is_supported_native_archive(&entry.name) {
             return Err(policy(
                 "selected archive format is not supported by native monarr-archive",
             ));

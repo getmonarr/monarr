@@ -400,7 +400,7 @@ impl JobContext {
         recipe::validate_output_manifest_value(val).map(Some)
     }
 
-    /// Acquire the process-wide heavy subprocess permit (`alass`, `ffsubsync`, `ffmpeg`, `yt-dlp`).
+    /// Acquire the process-wide permit for heavy media work.
     pub async fn acquire_heavy_subprocess_permit(&self) -> Result<OwnedSemaphorePermit> {
         Arc::clone(&self.heavy_subprocess_sem)
             .acquire_owned()

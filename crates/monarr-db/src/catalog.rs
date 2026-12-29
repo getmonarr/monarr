@@ -1911,35 +1911,84 @@ impl Database {
         Ok(all)
     }
 
-    /// Read-only preview input. Unknown, private, and ambiguous transfer origins
+    /// Read-only preview input. Unknown, restricted, and ambiguous transfer origins
     /// are excluded from eligibility even if a client supplies a different label.
     pub async fn ingest_preview_candidates(
         &self,
         file_id: Option<String>,
     ) -> Result<Vec<serde_json::Value>> {
+        self.ingest_page(file_id, None).await
+    }
+
+    /// Visit the entire qBittorrent import history by primary key. Discard
+    /// ambiguous origins even when another instance has the same hash.
+    pub async fn qbittorrent_import_page(&self, after: String) -> Result<Vec<serde_json::Value>> {
+        self.ingest_page(None, Some(after)).await
+    }
+
+    async fn ingest_page(
+        &self,
+        file_id: Option<String>,
+        after: Option<String>,
+    ) -> Result<Vec<serde_json::Value>> {
+        let (suffix, param) = match (file_id, after) {
+            (_, Some(cursor)) => (
+                "AND f.id>?1 AND t.backend='qbittorrent'
+                AND (SELECT count(*) FROM transfers s WHERE s.info_hash=lower(f.source_info_hash))=1
+                ORDER BY f.id LIMIT 128",
+                Some(cursor),
+            ),
+            (Some(id), _) => ("AND f.id=?1 LIMIT 50", Some(id)),
+            _ => ("AND ?1 IS NULL ORDER BY f.imported_at DESC LIMIT 50", None),
+        };
         self.with_conn(move |c|{
-            let mut stmt=c.prepare_cached(
+            let mut stmt=c.prepare_cached(&format!(
                 "SELECT f.id,f.catalog_item_id,f.path,f.size_bytes,i.kind,i.title,
                     t.backend,t.tracker_domain,t.is_private,t.tags_json,
                     (SELECT json_group_array(label) FROM tags g JOIN catalog_tags ct ON ct.tag_id=g.id WHERE ct.catalog_item_id=i.id),
-                    (SELECT count(*) FROM transfers s WHERE s.info_hash=lower(f.source_info_hash))
+                    (SELECT count(*) FROM transfers s WHERE s.info_hash=lower(f.source_info_hash)),
+                    f.source_info_hash,t.info_hash_v2,lower(t.state),i.year,
+                    (SELECT min(value) FROM external_ids WHERE catalog_item_id=i.id AND scheme='imdb' HAVING count(*)=1),
+                    (SELECT min(value) FROM external_ids WHERE catalog_item_id=i.id AND scheme='tmdb' HAVING count(*)=1),
+                    (SELECT min(value) FROM external_ids WHERE catalog_item_id=i.id AND scheme='tvdb' HAVING count(*)=1),
+                    n.index_number,n.secondary_index
                  FROM media_files f JOIN catalog_items i ON i.id=f.catalog_item_id
                  LEFT JOIN transfers t ON t.info_hash=lower(f.source_info_hash)
+                 LEFT JOIN media_file_details d ON d.media_file_id=f.id
+                 LEFT JOIN catalog_nodes n ON n.catalog_item_id=i.id AND n.node_kind='episode'
+                    AND json_array_length(d.node_ids_json)=1 AND n.id=json_extract(d.node_ids_json,'$[0]')
                  WHERE f.superseded=0 AND NOT monarr_restricted_kind(i.kind) AND i.kind IN ('movie','tv')
-                   AND (?1 IS NULL OR f.id=?1)
-                 ORDER BY f.imported_at DESC LIMIT 50"
-            ).map_err(|e|MonarrError::Database(e.to_string()))?;
-            let rows=stmt.query_map([file_id],|r|{
+                   {suffix}"
+            )).map_err(|e|MonarrError::Database(e.to_string()))?;
+            let rows=stmt.query_map([param],|r|{
                 let mut tags=serde_json::from_str::<Vec<String>>(&r.get::<_,String>(10)?).unwrap_or_else(|_|vec!["no-swarm".into()]);
                 if let Some(raw)=r.get::<_,Option<String>>(9)? {
                     tags.extend(serde_json::from_str::<Vec<String>>(&raw).unwrap_or_else(|_|vec!["no-swarm".into()]));
                 }
                 let backend=r.get::<_,Option<String>>(6)?.unwrap_or_default();
-                let exclusive=backend!="usenet" || r.get::<_,Option<bool>>(8)?.unwrap_or(true)||r.get::<_,i64>(11)?!=1;
+                let private=r.get::<_,Option<bool>>(8)?;
+                let domain=r.get::<_,Option<String>>(7)?;
+                let qbit=backend=="qbittorrent" && private==Some(true)
+                    && domain.as_deref().is_some_and(|d| {
+                        let host=d.trim().trim_end_matches('.');
+                        host.contains('.') && host.len()<=253 && host.split('.').all(|part|
+                            !part.is_empty() && part.len()<=63 && part.bytes().all(|b|b.is_ascii_alphanumeric() || b==b'-'))
+                            && !monarr_core::policy::is_strict_whitelist_tracker_domain(host)
+                    })
+                    && matches!(r.get::<_,Option<String>>(14)?.as_deref(),Some("seeding"|"completed"));
+                // Private describes the torrent protocol. Exclusivity is a separate
+                // policy check applied by Mycelium before hashing any media.
+                let exclusive=r.get::<_,i64>(11)?!=1 || !(qbit || (backend=="usenet" && private==Some(false)));
+                let numeric_id=|idx:usize|->rusqlite::Result<Option<u64>>{Ok(r.get::<_,Option<String>>(idx)?.and_then(|s|s.parse().ok()))};
+                let imdb=r.get::<_,Option<String>>(16)?.filter(|s|s.strip_prefix("tt").is_some_and(|id|(7..=12).contains(&id.len())&&id.bytes().all(|b|b.is_ascii_digit())));
                 Ok(serde_json::json!({"media_file_id":r.get::<_,String>(0)?,"catalog_item_id":r.get::<_,String>(1)?,
                     "library_path":r.get::<_,String>(2)?,"length_bytes":r.get::<_,u64>(3)?,
                     "media_kind":r.get::<_,String>(4)?,"title":r.get::<_,String>(5)?,
-                    "source_backend":backend,"source_tracker_domain":r.get::<_,Option<String>>(7)?,
+                    "source_backend":backend,"source_tracker_domain":domain,
+                    "external_info_hash_v1":r.get::<_,Option<String>>(12)?,"external_info_hash_v2":r.get::<_,Option<String>>(13)?,
+                    "year":r.get::<_,Option<u16>>(15)?,"imdb_id":imdb,"tmdb_id":numeric_id(17)?,"tvdb_id":numeric_id(18)?,
+                    "season":r.get::<_,Option<u32>>(19)?,"episode":r.get::<_,Option<u32>>(20)?,
+                    "verify_container_magic":qbit,
                     "exclusive":exclusive,"tags":tags}))
             }).map_err(|e|MonarrError::Database(e.to_string()))?;
             rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|e|MonarrError::Database(e.to_string()))
@@ -2397,7 +2446,7 @@ impl Database {
             loop {
                 let cur = cursor;
                 let rows = self
-                    .with_conn(move |conn| {
+                    .with_conn_background(move |conn| {
                         let mut stmt = if cur.is_some() {
                             conn.prepare_cached(
                                 "SELECT dev, ino, nlink, size_bytes, path, rowid
@@ -2796,10 +2845,10 @@ impl Database {
         if kind.is_restricted() {
             return Ok(Vec::new());
         }
-        const ITEM_CHUNK: usize = 4;
+        const ITEM_CHUNK: usize = 64;
         let kind_s = kind.as_str().to_string();
         let item_ids: Vec<String> = self
-            .with_conn(move |conn| {
+            .with_conn_background(move |conn| {
                 let mut stmt = conn
                     .prepare_cached("SELECT id FROM catalog_items WHERE kind = ?1 ORDER BY id ASC")
                     .map_err(|e| MonarrError::Database(e.to_string()))?;
@@ -2813,30 +2862,22 @@ impl Database {
 
         let mut all = Vec::new();
         for chunk in item_ids.chunks(ITEM_CHUNK) {
-            let chunk_ids = chunk.to_vec();
-            let placeholders = (1..=chunk_ids.len())
-                .map(|i| format!("?{i}"))
-                .collect::<Vec<_>>()
-                .join(",");
-            let sql = format!(
-                "SELECT n.id, n.catalog_item_id, n.parent_node_id, n.node_kind, n.index_number,
-                        n.secondary_index, n.title, n.monitored, n.air_or_release_at, n.status,
-                        n.cutoff_met, n.domain_meta_json, n.created_at, n.updated_at
-                 FROM catalog_nodes n
-                 WHERE n.catalog_item_id IN ({placeholders})
-                 ORDER BY n.catalog_item_id ASC, COALESCE(n.index_number, 0) ASC, COALESCE(n.secondary_index, 0) ASC"
-            );
+            let chunk_json =
+                serde_json::to_string(chunk).map_err(|e| MonarrError::Database(e.to_string()))?;
             let nodes = self
-                .with_conn_map(
+                .with_conn_background_map(
                     move |conn| {
                         let mut stmt = conn
-                            .prepare_cached(&sql)
+                            .prepare_cached(
+                                "SELECT n.id, n.catalog_item_id, n.parent_node_id, n.node_kind, n.index_number,
+                                        n.secondary_index, n.title, n.monitored, n.air_or_release_at, n.status,
+                                        n.cutoff_met, n.domain_meta_json, n.created_at, n.updated_at
+                                 FROM catalog_nodes n
+                                 WHERE n.catalog_item_id IN (SELECT value FROM json_each(?1))
+                                 ORDER BY n.catalog_item_id ASC, COALESCE(n.index_number, 0) ASC, COALESCE(n.secondary_index, 0) ASC",
+                            )
                             .map_err(|e| MonarrError::Database(e.to_string()))?;
-                        collect_rows(
-                            &mut stmt,
-                            rusqlite::params_from_iter(chunk_ids.iter()),
-                            map_raw_catalog_node,
-                        )
+                        collect_rows(&mut stmt, params![chunk_json], map_raw_catalog_node)
                     },
                     |raw| Ok(raw.into_iter().map(build_catalog_node).collect::<Vec<_>>()),
                 )
@@ -3209,9 +3250,30 @@ impl Database {
     }
 
     async fn query_wanted_tv_nodes(&self, require_air_date: bool) -> Result<Vec<WantedTvNodeRow>> {
-        const ITEM_CHUNK: usize = 10;
+        const ITEM_CHUNK: usize = 64;
+        const SQL_REQUIRE_AIR: &str =
+            "SELECT n.id, n.catalog_item_id, c.title, c.quality_profile,
+                    n.index_number, n.secondary_index, n.title, n.air_or_release_at
+             FROM catalog_nodes n
+             INNER JOIN catalog_items c ON c.id = n.catalog_item_id
+             WHERE n.catalog_item_id IN (SELECT value FROM json_each(?1))
+               AND c.kind = 'tv' AND c.monitored = 1
+               AND n.node_kind = 'episode' AND n.monitored = 1
+               AND n.status != 'available' AND n.air_or_release_at IS NOT NULL
+             ORDER BY n.catalog_item_id ASC, COALESCE(n.index_number, 0) ASC, COALESCE(n.secondary_index, 0) ASC";
+        const SQL_ANY_AIR: &str =
+            "SELECT n.id, n.catalog_item_id, c.title, c.quality_profile,
+                    n.index_number, n.secondary_index, n.title, n.air_or_release_at
+             FROM catalog_nodes n
+             INNER JOIN catalog_items c ON c.id = n.catalog_item_id
+             WHERE n.catalog_item_id IN (SELECT value FROM json_each(?1))
+               AND c.kind = 'tv' AND c.monitored = 1
+               AND n.node_kind = 'episode' AND n.monitored = 1
+               AND n.status != 'available'
+             ORDER BY n.catalog_item_id ASC, COALESCE(n.index_number, 0) ASC, COALESCE(n.secondary_index, 0) ASC";
+
         let item_ids: Vec<String> = self
-            .with_conn(|conn| {
+            .with_conn_background(|conn| {
                 let mut stmt = conn
                     .prepare_cached(
                         "SELECT id FROM catalog_items
@@ -3227,51 +3289,33 @@ impl Database {
             return Ok(Vec::new());
         }
 
+        let sql = if require_air_date {
+            SQL_REQUIRE_AIR
+        } else {
+            SQL_ANY_AIR
+        };
         let mut all = Vec::new();
         for chunk in item_ids.chunks(ITEM_CHUNK) {
-            let chunk_ids = chunk.to_vec();
-            let placeholders = (1..=chunk_ids.len())
-                .map(|i| format!("?{i}"))
-                .collect::<Vec<_>>()
-                .join(",");
-            let air_filter = if require_air_date {
-                " AND n.air_or_release_at IS NOT NULL"
-            } else {
-                ""
-            };
-            let sql = format!(
-                "SELECT n.id, n.catalog_item_id, c.title, c.quality_profile,
-                        n.index_number, n.secondary_index, n.title, n.air_or_release_at
-                 FROM catalog_nodes n
-                 INNER JOIN catalog_items c ON c.id = n.catalog_item_id
-                 WHERE n.catalog_item_id IN ({placeholders})
-                   AND c.kind = 'tv' AND c.monitored = 1
-                   AND n.node_kind = 'episode' AND n.monitored = 1
-                   AND n.status != 'available'{air_filter}
-                 ORDER BY n.catalog_item_id ASC, COALESCE(n.index_number, 0) ASC, COALESCE(n.secondary_index, 0) ASC"
-            );
+            let chunk_json =
+                serde_json::to_string(chunk).map_err(|e| MonarrError::Database(e.to_string()))?;
             let rows = self
-                .with_conn_map(
+                .with_conn_background_map(
                     move |conn| {
                         let mut stmt = conn
-                            .prepare_cached(&sql)
+                            .prepare_cached(sql)
                             .map_err(|e| MonarrError::Database(e.to_string()))?;
-                        collect_rows(
-                            &mut stmt,
-                            rusqlite::params_from_iter(chunk_ids.iter()),
-                            |row| {
-                                Ok((
-                                    row.get::<_, String>(0)?,
-                                    row.get::<_, String>(1)?,
-                                    row.get::<_, String>(2)?,
-                                    row.get::<_, String>(3)?,
-                                    row.get::<_, Option<i64>>(4)?,
-                                    row.get::<_, Option<i64>>(5)?,
-                                    row.get::<_, String>(6)?,
-                                    row.get::<_, Option<String>>(7)?,
-                                ))
-                            },
-                        )
+                        collect_rows(&mut stmt, params![chunk_json], |row| {
+                            Ok((
+                                row.get::<_, String>(0)?,
+                                row.get::<_, String>(1)?,
+                                row.get::<_, String>(2)?,
+                                row.get::<_, String>(3)?,
+                                row.get::<_, Option<i64>>(4)?,
+                                row.get::<_, Option<i64>>(5)?,
+                                row.get::<_, String>(6)?,
+                                row.get::<_, Option<String>>(7)?,
+                            ))
+                        })
                     },
                     |raw| {
                         Ok(raw
@@ -3305,9 +3349,23 @@ impl Database {
     }
 
     pub async fn list_wanted_cutoff_tv_nodes(&self) -> Result<Vec<WantedCutoffTvNodeRow>> {
-        const ITEM_CHUNK: usize = 10;
+        const ITEM_CHUNK: usize = 64;
+        const SQL: &str =
+            "SELECT n.id, n.catalog_item_id, c.title, c.quality_profile,
+                    n.index_number, n.secondary_index, n.title, n.air_or_release_at,
+                    CASE WHEN json_valid(n.domain_meta_json)
+                              AND json_type(n.domain_meta_json, '$.episode_file_id') = 'text'
+                         THEN json_extract(n.domain_meta_json, '$.episode_file_id') END
+             FROM catalog_nodes n
+             INNER JOIN catalog_items c ON c.id = n.catalog_item_id
+             WHERE n.catalog_item_id IN (SELECT value FROM json_each(?1))
+               AND c.kind = 'tv' AND c.monitored = 1
+               AND n.node_kind = 'episode' AND n.monitored = 1
+               AND n.status = 'available' AND n.cutoff_met = 0
+             ORDER BY n.catalog_item_id ASC, COALESCE(n.index_number, 0) ASC, COALESCE(n.secondary_index, 0) ASC";
+
         let item_ids: Vec<String> = self
-            .with_conn(|conn| {
+            .with_conn_background(|conn| {
                 let mut stmt = conn
                     .prepare_cached(
                         "SELECT id FROM catalog_items
@@ -3325,48 +3383,27 @@ impl Database {
 
         let mut all = Vec::new();
         for chunk in item_ids.chunks(ITEM_CHUNK) {
-            let chunk_ids = chunk.to_vec();
-            let placeholders = (1..=chunk_ids.len())
-                .map(|i| format!("?{i}"))
-                .collect::<Vec<_>>()
-                .join(",");
-            let sql = format!(
-                "SELECT n.id, n.catalog_item_id, c.title, c.quality_profile,
-                        n.index_number, n.secondary_index, n.title, n.air_or_release_at,
-                        CASE WHEN json_valid(n.domain_meta_json)
-                                  AND json_type(n.domain_meta_json, '$.episode_file_id') = 'text'
-                             THEN json_extract(n.domain_meta_json, '$.episode_file_id') END
-                 FROM catalog_nodes n
-                 INNER JOIN catalog_items c ON c.id = n.catalog_item_id
-                 WHERE n.catalog_item_id IN ({placeholders})
-                   AND c.kind = 'tv' AND c.monitored = 1
-                   AND n.node_kind = 'episode' AND n.monitored = 1
-                   AND n.status = 'available' AND n.cutoff_met = 0
-                 ORDER BY n.catalog_item_id ASC, COALESCE(n.index_number, 0) ASC, COALESCE(n.secondary_index, 0) ASC"
-            );
+            let chunk_json =
+                serde_json::to_string(chunk).map_err(|e| MonarrError::Database(e.to_string()))?;
             let rows = self
-                .with_conn_map(
+                .with_conn_background_map(
                     move |conn| {
                         let mut stmt = conn
-                            .prepare_cached(&sql)
+                            .prepare_cached(SQL)
                             .map_err(|e| MonarrError::Database(e.to_string()))?;
-                        let raw = collect_rows(
-                            &mut stmt,
-                            rusqlite::params_from_iter(chunk_ids.iter()),
-                            |row| {
-                                Ok((
-                                    row.get::<_, String>(0)?,
-                                    row.get::<_, String>(1)?,
-                                    row.get::<_, String>(2)?,
-                                    row.get::<_, String>(3)?,
-                                    row.get::<_, Option<i64>>(4)?,
-                                    row.get::<_, Option<i64>>(5)?,
-                                    row.get::<_, String>(6)?,
-                                    row.get::<_, Option<String>>(7)?,
-                                    row.get::<_, Option<String>>(8)?,
-                                ))
-                            },
-                        )?;
+                        let raw = collect_rows(&mut stmt, params![chunk_json], |row| {
+                            Ok((
+                                row.get::<_, String>(0)?,
+                                row.get::<_, String>(1)?,
+                                row.get::<_, String>(2)?,
+                                row.get::<_, String>(3)?,
+                                row.get::<_, Option<i64>>(4)?,
+                                row.get::<_, Option<i64>>(5)?,
+                                row.get::<_, String>(6)?,
+                                row.get::<_, Option<String>>(7)?,
+                                row.get::<_, Option<String>>(8)?,
+                            ))
+                        })?;
                         let item_ids = unique_item_ids(raw.iter().map(|r| r.1.as_str()));
                         let resolver = TvActiveFileResolver::load_for_items(conn, &item_ids)?;
                         Ok(raw
@@ -3432,7 +3469,7 @@ impl Database {
         loop {
             let cur = cursor.clone();
             let (rows, last_key) = self
-                .with_conn_map(
+                .with_conn_background_map(
                     move |conn| {
                         let mf_filter = if one_per_movie {
                             "AND mf.id = (
@@ -4046,20 +4083,18 @@ impl TvActiveFileResolver {
             return Ok(Self { by_item });
         }
         for chunk in item_ids.chunks(ITEM_BATCH) {
-            let placeholders = (1..=chunk.len())
-                .map(|i| format!("?{i}"))
-                .collect::<Vec<_>>()
-                .join(",");
-            let sql = format!(
-                "SELECT f.catalog_item_id, f.id, f.quality_label, f.score, d.node_ids_json
-                 FROM media_files f
-                 LEFT JOIN media_file_details d ON d.media_file_id = f.id
-                 WHERE f.catalog_item_id IN ({placeholders}) AND f.superseded = 0"
-            );
+            let chunk_json =
+                serde_json::to_string(chunk).map_err(|e| MonarrError::Database(e.to_string()))?;
             let mut stmt = conn
-                .prepare_cached(&sql)
+                .prepare_cached(
+                    "SELECT f.catalog_item_id, f.id, f.quality_label, f.score, d.node_ids_json
+                     FROM media_files f
+                     LEFT JOIN media_file_details d ON d.media_file_id = f.id
+                     WHERE f.catalog_item_id IN (SELECT value FROM json_each(?1))
+                       AND f.superseded = 0",
+                )
                 .map_err(|e| MonarrError::Database(e.to_string()))?;
-            let rows = collect_rows(&mut stmt, rusqlite::params_from_iter(chunk.iter()), |r| {
+            let rows = collect_rows(&mut stmt, params![chunk_json], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,

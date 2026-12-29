@@ -29,9 +29,9 @@ pub struct NativeGroupSchedule {
 }
 
 pub(super) fn validate(cfg: &UsenetConfig) -> Result<()> {
-    if cfg.processing.encrypted_zip && cfg.processing.archive_bin != "monarr-archive" {
+    if cfg.processing.archive_bin != "monarr-archive" || cfg.processing.par2_bin != "monarr-par2" {
         return Err(MonarrError::Config(
-            "encrypted ZIP requires the native archive worker".into(),
+            "Usenet requires the built-in archive and PAR2 workers".into(),
         ));
     }
     if cfg.speed_limit_bytes_per_second == Some(0)
@@ -569,9 +569,6 @@ impl JobRecord {
             let mut work = cap;
             if cfg.verify_par2 && cfg.processing.repair {
                 work = work.checked_add(cap)?;
-            }
-            if cfg.processing.archive_bin != "monarr-archive" {
-                work = work.checked_mul(2)?;
             }
             plan.request(raw, cap)?;
             plan.request(scratch, work)?;

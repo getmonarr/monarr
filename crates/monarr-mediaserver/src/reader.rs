@@ -1030,7 +1030,7 @@ mod tests {
         let admission = SharedAdmissionController::new(&ContainerMemoryBudget {
             limit_bytes: None,
             constrained_256m: false,
-            allow_ffsubsync: true,
+            allow_audio_sync: true,
             soft_rss_bytes: u64::MAX / 2,
             hard_rss_bytes: u64::MAX,
             heavy_slot_permits: 1,
@@ -1102,7 +1102,7 @@ mod tests {
         let admission = SharedAdmissionController::new(&ContainerMemoryBudget {
             limit_bytes: None,
             constrained_256m: false,
-            allow_ffsubsync: true,
+            allow_audio_sync: true,
             soft_rss_bytes: u64::MAX / 2,
             hard_rss_bytes: u64::MAX,
             heavy_slot_permits: 1,

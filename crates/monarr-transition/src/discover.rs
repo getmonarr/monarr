@@ -465,7 +465,7 @@ async fn discover_docker_http(
             Vec::new(),
         );
     };
-    let mut apps = Vec::new();
+    let mut pending: Vec<(usize, Value, String)> = Vec::new();
     for c in containers {
         let Some(cid) = c.get("Id").and_then(Value::as_str) else {
             continue;
@@ -473,19 +473,47 @@ async fn discover_docker_http(
         if !is_valid_docker_cid(cid) {
             continue;
         }
-        let detail = client
-            .get(format!("{base}/containers/{cid}/json"))
-            .timeout(DOCKER_TIMEOUT)
-            .send()
-            .await
-            .ok();
-        let inspect = if let Some(r) = detail {
-            read_bounded_json::<Value>(r, MAX_DOCKER_HTTP_BYTES)
+        let idx = pending.len();
+        let cid = cid.to_string();
+        pending.push((idx, c, cid));
+    }
+
+    let mut inspected: Vec<(usize, Value, Option<Value>)> = Vec::with_capacity(pending.len());
+    let mut set = JoinSet::new();
+    for (idx, c, cid) in pending {
+        if set.len() >= MAX_PARALLEL_PROBES {
+            if let Some(Ok(item)) = set.join_next().await {
+                inspected.push(item);
+            }
+        }
+        let client = client.clone();
+        let base = base.clone();
+        set.spawn(async move {
+            let detail = client
+                .get(format!("{base}/containers/{cid}/json"))
+                .timeout(DOCKER_TIMEOUT)
+                .send()
                 .await
-                .ok()
-        } else {
-            None
-        };
+                .ok();
+            let inspect = if let Some(r) = detail {
+                read_bounded_json::<Value>(r, MAX_DOCKER_HTTP_BYTES)
+                    .await
+                    .ok()
+            } else {
+                None
+            };
+            (idx, c, inspect)
+        });
+    }
+    while let Some(res) = set.join_next().await {
+        if let Ok(item) = res {
+            inspected.push(item);
+        }
+    }
+    inspected.sort_by_key(|(idx, _, _)| *idx);
+
+    let mut apps = Vec::new();
+    for (_, c, inspect) in inspected {
         if let Some(app) = parse_docker_container(&c, inspect.as_ref(), preserved) {
             apps.push(app);
         }
@@ -509,7 +537,7 @@ async fn discover_docker_unix(
             Vec::new(),
         );
     };
-    let mut apps = Vec::new();
+    let mut pending: Vec<(usize, Value, String)> = Vec::new();
     for c in containers {
         let Some(cid) = c.get("Id").and_then(Value::as_str) else {
             continue;
@@ -517,10 +545,36 @@ async fn discover_docker_unix(
         if !is_valid_docker_cid(cid) {
             continue;
         }
-        let inspect = docker_unix_get_json(sock_path, &format!("/containers/{cid}/json"))
-            .await
-            .ok();
-        if let Some(app) = parse_docker_container(c, inspect.as_ref(), preserved) {
+        let idx = pending.len();
+        pending.push((idx, c.clone(), cid.to_string()));
+    }
+
+    let mut inspected: Vec<(usize, Value, Option<Value>)> = Vec::with_capacity(pending.len());
+    let mut set = JoinSet::new();
+    for (idx, c, cid) in pending {
+        if set.len() >= MAX_PARALLEL_PROBES {
+            if let Some(Ok(item)) = set.join_next().await {
+                inspected.push(item);
+            }
+        }
+        let sock = sock_path.to_path_buf();
+        set.spawn(async move {
+            let inspect = docker_unix_get_json(&sock, &format!("/containers/{cid}/json"))
+                .await
+                .ok();
+            (idx, c, inspect)
+        });
+    }
+    while let Some(res) = set.join_next().await {
+        if let Ok(item) = res {
+            inspected.push(item);
+        }
+    }
+    inspected.sort_by_key(|(idx, _, _)| *idx);
+
+    let mut apps = Vec::new();
+    for (_, c, inspect) in inspected {
+        if let Some(app) = parse_docker_container(&c, inspect.as_ref(), preserved) {
             apps.push(app);
         }
     }

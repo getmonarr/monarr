@@ -1,4 +1,6 @@
 //! P07 regression: native PAR2 repair exhaustion -> restart recovery -> single alternative grab & import.
+#[cfg(unix)]
+use super::super::archive_worker::{spawn_mock_worker_socket, MockWorkerBehavior};
 use super::*;
 use monarr_core::{
     config::{IndexerConfig, IndexerKind, MediaConfig},
@@ -386,123 +388,8 @@ struct Par2ExhaustionOutcome {
     exhausted_listed: bool,
 }
 
-async fn run_par2_helper_exhaustion_check(
-    bad_doc: &str,
-    bad_articles: &BTreeMap<String, Vec<u8>>,
-    par2_tool: &'static str,
-) -> Result<Par2ExhaustionOutcome> {
-    let tmp = TempDirGuard::new("monarr-par2-compare");
-    let root = tmp.0.canonicalize()?;
-
-    let mut cfg = native_queue_config_at(&root);
-    cfg.usenet.processing.enabled = true;
-    cfg.usenet.processing.repair = true;
-    cfg.usenet.verify_par2 = true;
-    cfg.usenet.processing.par2_bin = par2_tool.into();
-    cfg.usenet.processing.archive_bin = "monarr-archive".into();
-    let nntp_listener = queue_test_provider(&mut cfg).await;
-    let nntp_stop = CancellationToken::new();
-    let nntp_task = tokio::spawn(serve_nntp_articles(
-        nntp_listener,
-        bad_articles.clone(),
-        nntp_stop.clone(),
-    ));
-
-    let (db, manager, engine, _) = native_importer_with_indexers(&root, &cfg.usenet, &[]).await?;
-    configure_tv_automation(&manager, &root, &cfg.usenet.download_dir);
-
-    let item = manager
-        .add_item(AddCatalogRequest {
-            kind: MediaKind::Tv,
-            title: "Night Ferry".into(),
-            year: Some(2024),
-            external_id: None,
-            quality_profile: None,
-            monitored: true,
-            root_path: None,
-        })
-        .await?;
-    fs::create_dir_all(&item.root_path)?;
-
-    let now = chrono::Utc::now();
-    let episode = CatalogNode {
-        id: "episode-1".into(),
-        catalog_item_id: item.id.clone(),
-        parent_node_id: None,
-        node_kind: CatalogNodeKind::Episode,
-        index_number: Some(1),
-        secondary_index: Some(1),
-        title: "Episode 1".into(),
-        monitored: true,
-        air_or_release_at: Some(now - chrono::Duration::days(1)),
-        status: NodeStatus::Wanted,
-        cutoff_met: false,
-        domain_meta: json!({}),
-        created_at: now,
-        updated_at: now,
-    };
-    db.upsert_catalog_node(&episode).await?;
-
-    let hash = monarr_core::usenet_job_id("usenet", bad_doc.as_bytes());
-    let mut binding = snatched_binding(&item, std::slice::from_ref(&episode), &hash);
-    binding.indexer_id = Some("loopback".into());
-    binding.release_title = BAD_RELEASE_TITLE.into();
-    db.bind_usenet_intent("usenet", &binding).await?;
-
-    let mut req =
-        AddTransferRequest::from_source(TransferSource::NzbBytes(bad_doc.as_bytes().to_vec()));
-    req.category = Some("tv".into());
-    req.usenet_binding_id = Some(binding.id.clone());
-    assert_eq!(engine.add_transfer(req).await?.info_hash, hash);
-
-    let usenet_stop = CancellationToken::new();
-    let usenet_task = tokio::spawn({
-        let run_engine = engine.clone();
-        let run_stop = usenet_stop.clone();
-        async move { run_engine.run(run_stop).await }
-    });
-    let err_info = tokio::time::timeout(Duration::from_secs(20), async {
-        loop {
-            if let Some(info) = engine.get_transfer(&hash).await.unwrap() {
-                if info.state == TransferState::Error {
-                    break info;
-                }
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-    })
-    .await
-    .expect("par2 comparison queue did not reach TransferState::Error");
-
-    let media_files_count = db.list_media_files(None).await?.len();
-    let import_pending = matches!(
-        db.usenet_import(&hash).await?,
-        monarr_db::UsenetImport::Pending
-    );
-    let exhausted_listed = db
-        .list_exhausted_video_repairs()
-        .await?
-        .iter()
-        .any(|(_, b)| b.id == binding.id);
-
-    usenet_stop.cancel();
-    usenet_task.await.unwrap()?;
-    nntp_stop.cancel();
-    let _ = nntp_task.await;
-
-    Ok(Par2ExhaustionOutcome {
-        tool: par2_tool,
-        state: err_info.state,
-        client_state: err_info.client_state,
-        tracker_status: err_info.tracker_status,
-        media_files_count,
-        import_pending,
-        exhausted_listed,
-    })
-}
-
 #[tokio::test]
-#[ignore = "requires local par2, MONARR_TEST_WORKER_BIN, and platform process isolation"]
+#[ignore = "requires a par2 fixture generator, MONARR_TEST_WORKER_BIN, and platform process isolation"]
 async fn native_repair_exhaustion_reopens_and_imports_one_alternative() -> Result<()> {
     let worker_bin = require_native_par2_tools();
 
@@ -512,23 +399,6 @@ async fn native_repair_exhaustion_reopens_and_imports_one_alternative() -> Resul
     let fixture_dir = fixture_tmp.0.canonicalize()?;
 
     let (bad_doc, bad_articles) = build_irreparable_par2_nzb(&fixture_dir)?;
-
-    // External "par2" helper comparison check on the same irreparable PAR2 NZB.
-    let external_outcome =
-        run_par2_helper_exhaustion_check(&bad_doc, &bad_articles, "par2").await?;
-    assert_eq!(external_outcome.tool, "par2");
-    assert_eq!(external_outcome.state, TransferState::Error);
-    assert_eq!(
-        external_outcome.client_state.as_deref(),
-        Some("repair_exhausted")
-    );
-    assert_eq!(
-        external_outcome.tracker_status.as_deref(),
-        Some(EXPECTED_EXHAUSTION_REASON)
-    );
-    assert_eq!(external_outcome.media_files_count, 0);
-    assert!(external_outcome.import_pending);
-    assert!(external_outcome.exhausted_listed);
 
     // Phase 1: Built-in native `monarr-par2` worker downloads damaged data + insufficient PAR2
     // via a confined worker_dir (invoking `worker_bin usenet-par2`) and persists TransferState::Error
@@ -547,8 +417,15 @@ async fn native_repair_exhaustion_reopens_and_imports_one_alternative() -> Resul
     cfg1.usenet.processing.enabled = true;
     cfg1.usenet.processing.repair = true;
     cfg1.usenet.verify_par2 = true;
-    cfg1.usenet.processing.par2_bin = "monarr-par2".into();
-    cfg1.usenet.processing.archive_bin = "monarr-archive".into();
+    // An upgraded installation must reach the same native exhaustion path.
+    let mut legacy = serde_json::to_value(&cfg1.usenet.processing)
+        .expect("serialize the Usenet processing fixture");
+    legacy["par2_bin"] = "par2".into();
+    legacy["archive_bin"] = "bsdtar".into();
+    cfg1.usenet.processing =
+        serde_json::from_value(legacy).expect("load the legacy Usenet processing fixture");
+    assert_eq!(cfg1.usenet.processing.par2_bin, "monarr-par2");
+    assert_eq!(cfg1.usenet.processing.archive_bin, "monarr-archive");
     cfg1.usenet.processing.worker_dir = Some(worker_dir);
     let nntp1_listener = queue_test_provider(&mut cfg1).await;
     let nntp1_stop = CancellationToken::new();
@@ -643,37 +520,20 @@ async fn native_repair_exhaustion_reopens_and_imports_one_alternative() -> Resul
             .any(|(_, b)| b.id == binding1.id),
     };
     assert_eq!(native_outcome.tool, "monarr-par2");
-    assert_eq!(native_outcome.state, external_outcome.state);
+    assert_eq!(native_outcome.state, TransferState::Error);
     assert_eq!(
         native_outcome.client_state.as_deref(),
         Some("repair_exhausted"),
         "unexpected client_state; tracker_status={:?}",
         native_outcome.tracker_status
     );
-    assert_eq!(native_outcome.client_state, external_outcome.client_state);
     assert_eq!(
         native_outcome.tracker_status.as_deref(),
         Some(EXPECTED_EXHAUSTION_REASON)
     );
-    assert_eq!(
-        native_outcome.tracker_status,
-        external_outcome.tracker_status
-    );
     assert_eq!(native_outcome.media_files_count, 0);
-    assert_eq!(
-        native_outcome.media_files_count,
-        external_outcome.media_files_count
-    );
     assert!(native_outcome.import_pending);
-    assert_eq!(
-        native_outcome.import_pending,
-        external_outcome.import_pending
-    );
     assert!(native_outcome.exhausted_listed);
-    assert_eq!(
-        native_outcome.exhausted_listed,
-        external_outcome.exhausted_listed
-    );
 
     usenet1_stop.cancel();
     usenet1_task.await.unwrap()?;
@@ -957,7 +817,7 @@ async fn native_repair_exhaustion_reopens_and_imports_one_alternative() -> Resul
 
 #[cfg(feature = "media-movies")]
 #[tokio::test]
-#[ignore = "requires local par2, MONARR_TEST_WORKER_BIN, and platform process isolation"]
+#[ignore = "requires a par2 fixture generator, MONARR_TEST_WORKER_BIN, and platform process isolation"]
 async fn native_movie_repair_exhaustion_reopens_and_imports_one_alternative() -> Result<()> {
     let worker_bin = require_native_par2_tools();
 
@@ -1418,7 +1278,7 @@ requests_per_minute = 120
 }
 
 #[tokio::test]
-#[ignore = "requires local par2, MONARR_TEST_WORKER_BIN, and platform process isolation"]
+#[ignore = "requires a par2 fixture generator, MONARR_TEST_WORKER_BIN, and platform process isolation"]
 async fn built_daemon_native_par2_helper_recovers_via_own_current_exe() -> Result<()> {
     let worker_bin = require_native_par2_tools();
 
@@ -1848,114 +1708,8 @@ async fn serve_nntp_with_fault(
 }
 
 #[cfg(unix)]
-enum MockWorkerBehavior {
-    HangForTimeout,
-    ExitCode(u8),
-    RealNative(PathBuf),
-}
-
-#[cfg(unix)]
-async fn spawn_mock_worker_socket(
-    worker_dir: &Path,
-    behavior: MockWorkerBehavior,
-    stop: CancellationToken,
-) -> Result<tokio::task::JoinHandle<()>> {
-    use std::os::unix::fs::PermissionsExt;
-    use tokio::io::AsyncReadExt;
-
-    fs::create_dir_all(worker_dir)?;
-    fs::set_permissions(worker_dir, fs::Permissions::from_mode(0o700))?;
-    let listener = tokio::net::UnixListener::bind(worker_dir.join("worker.sock"))?;
-    let root = worker_dir.to_path_buf();
-    Ok(tokio::spawn(async move {
-        loop {
-            let (mut stream, _) = tokio::select! {
-                res = listener.accept() => match res {
-                    Ok(pair) => pair,
-                    Err(_) => break,
-                },
-                _ = stop.cancelled() => break,
-            };
-            let mut reader = BufReader::new(&mut stream);
-            let mut line = String::new();
-            let _ = reader.read_line(&mut line).await;
-            match &behavior {
-                MockWorkerBehavior::HangForTimeout => {
-                    tokio::select! {
-                        _ = stop.cancelled() => {}
-                        _ = tokio::time::sleep(Duration::from_secs(5)) => {}
-                    }
-                }
-                MockWorkerBehavior::ExitCode(code) => {
-                    let _ = stream.write_all(&[0, 0, 0, 0, *code]).await;
-                    let _ = stream.flush().await;
-                }
-                MockWorkerBehavior::RealNative(worker_bin) => {
-                    let req: Value =
-                        serde_json::from_str(line.trim()).expect("worker request JSON");
-                    let dir = req["dir"].as_str().expect("worker request dir");
-                    assert!(
-                        dir.starts_with(".processing-") && !dir.contains(['/', '\\']),
-                        "unexpected worker dir {dir}"
-                    );
-                    let tool = req["tool"].as_str().expect("worker request tool");
-                    let args: Vec<String> = req["args"]
-                        .as_array()
-                        .expect("worker request args")
-                        .iter()
-                        .map(|v| v.as_str().expect("worker arg str").to_owned())
-                        .collect();
-                    let sub = match tool {
-                        "monarr-par2" => Some("usenet-par2"),
-                        "monarr-archive" => Some("usenet-archive"),
-                        _ => None,
-                    };
-                    let mut cmd = if let Some(sub) = sub {
-                        let mut c = tokio::process::Command::new(worker_bin);
-                        c.arg(sub);
-                        c
-                    } else {
-                        tokio::process::Command::new(tool)
-                    };
-                    let mut child = cmd
-                        .env_clear()
-                        .env("LC_ALL", "C")
-                        .env("OMP_NUM_THREADS", "1")
-                        .env("TOKIO_WORKER_THREADS", "1")
-                        .env("MIMALLOC_DISALLOW_ARENA_ALLOC", "1")
-                        .args(&args)
-                        .current_dir(root.join(dir))
-                        .stdin(std::process::Stdio::null())
-                        .stdout(std::process::Stdio::piped())
-                        .stderr(std::process::Stdio::null())
-                        .kill_on_drop(true)
-                        .spawn()
-                        .expect("spawn native worker helper");
-                    let mut stdout = child.stdout.take().expect("helper stdout");
-                    let mut frame = vec![0u8; 4 + 16 * 1024];
-                    loop {
-                        let n = stdout.read(&mut frame[4..]).await.unwrap_or(0);
-                        if n == 0 {
-                            let status = child.wait().await.expect("wait native worker helper");
-                            let code = status.code().unwrap_or(255) as u8;
-                            let _ = stream.write_all(&[0, 0, 0, 0, code]).await;
-                            let _ = stream.flush().await;
-                            break;
-                        }
-                        frame[..4].copy_from_slice(&(n as u32).to_be_bytes());
-                        if stream.write_all(&frame[..4 + n]).await.is_err() {
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-    }))
-}
-
-#[cfg(unix)]
 #[tokio::test]
-#[ignore = "requires local par2, MONARR_TEST_WORKER_BIN, and platform process isolation"]
+#[ignore = "requires a par2 fixture generator, MONARR_TEST_WORKER_BIN, and platform process isolation"]
 async fn par2_operational_faults_hold_without_exhaustion_or_replacement() -> Result<()> {
     let worker_bin = require_native_par2_tools();
     enum FaultCase {

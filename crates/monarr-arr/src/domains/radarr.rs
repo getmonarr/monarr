@@ -920,10 +920,14 @@ impl RadarrDomain {
         if !template.contains("MediaInfo") && !template.contains("mediainfo") {
             return template.to_string();
         }
-        let re_split_pair = regex::Regex::new(r"\{\[([^}\]]+)\}\{([^{}\]]+)\]\}").ok();
-        let re_bracket_suffix = regex::Regex::new(r"\{\[([^}\]]+)\]([A-Za-z0-9]+)\}").ok();
-        let step1 = if let Some(ref re) = re_split_pair {
-            re.replace_all(template, |caps: &regex::Captures<'_>| {
+        static RE_SPLIT_PAIR: OnceLock<Regex> = OnceLock::new();
+        static RE_BRACKET_SUFFIX: OnceLock<Regex> = OnceLock::new();
+        let re_split_pair = RE_SPLIT_PAIR
+            .get_or_init(|| Regex::new(r"\{\[([^}\]]+)\}\{([^{}\]]+)\]\}").expect("valid regex"));
+        let re_bracket_suffix = RE_BRACKET_SUFFIX
+            .get_or_init(|| Regex::new(r"\{\[([^}\]]+)\]([A-Za-z0-9]+)\}").expect("valid regex"));
+        let step1 = re_split_pair
+            .replace_all(template, |caps: &regex::Captures<'_>| {
                 let k1 = caps[1].trim();
                 let raw_k2 = &caps[2];
                 let sep = if raw_k2.starts_with(char::is_whitespace) {
@@ -941,12 +945,9 @@ impl RadarrDomain {
                     (true, true) => String::new(),
                 }
             })
-            .into_owned()
-        } else {
-            template.to_string()
-        };
-        let step2 = if let Some(ref re) = re_bracket_suffix {
-            re.replace_all(&step1, |caps: &regex::Captures<'_>| {
+            .into_owned();
+        let step2 = re_bracket_suffix
+            .replace_all(&step1, |caps: &regex::Captures<'_>| {
                 let key = caps[1].trim();
                 let suffix = &caps[2];
                 let val = lookup_mediainfo_token_value(key, mediainfo, is_3d);
@@ -961,10 +962,7 @@ impl RadarrDomain {
                     format!("[{val}{suffix}]")
                 }
             })
-            .into_owned()
-        } else {
-            step1
-        };
+            .into_owned();
         let mut out = String::with_capacity(step2.len() + 32);
         let mut last = 0usize;
         for cap in re_mediainfo_tokens().captures_iter(&step2) {

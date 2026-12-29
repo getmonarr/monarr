@@ -362,14 +362,14 @@ pub(super) fn validate_audio_part_evidence(
     Ok(())
 }
 
-/// Inspect an audiobook file using bounded FFprobe/FFmpeg decode and source-identity checks.
+/// Inspect an audiobook file using bounded native decode and source-identity checks.
 pub(super) async fn inspect_audio_part_bounded(
     mgr: &MediaManager,
     kind: MediaKind,
     source: &Path,
     source_hash: Option<&str>,
 ) -> Result<Option<(monarr_probe::audio_part::AudioPartProof, FileIdentity)>> {
-    let Some((ffprobe, ffmpeg, cancel)) = mgr.audio_validation_tools() else {
+    let Some(cancel) = mgr.audio_validation() else {
         if mgr.requires_reader_validator() || source_hash.is_some() {
             return Err(MonarrError::Policy(
                 "audiobook validation tools unavailable; holding import".into(),
@@ -410,7 +410,7 @@ pub(super) async fn inspect_audio_part_bounded(
                 "audiobook validation cancelled".into(),
             ));
         }
-        res = monarr_probe::audio_part::inspect_audio_part(&ffprobe, &ffmpeg, source) => {
+        res = monarr_probe::audio_part::inspect_native_audio_part(source) => {
             res.map_err(|e| MonarrError::Policy(format!("audiobook inspection failed: {e}")))?
         }
     };
@@ -590,7 +590,7 @@ pub(super) async fn verify_audiobook_part_proof(
         ));
     }
 
-    if mgr.audio_validation_tools().is_some() && !is_supported_audiobook_path(source) {
+    if mgr.audio_validation().is_some() && !is_supported_audiobook_path(source) {
         return Err(MonarrError::Policy(
             "audiobook proof only supports MP3 and M4B files".into(),
         ));

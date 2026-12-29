@@ -1,7 +1,9 @@
 pub mod external;
+mod fragmented;
 pub mod hls;
 pub mod playback_plan;
 mod reader;
+mod text_tracks;
 
 pub use playback_plan::{
     AudioTrackInfo, ClientCapabilities, Delivery, NegotiatedPlayback, Plan, PlaybackMode,
@@ -22,9 +24,6 @@ use monarr_core::{CatalogItem, Module, ModuleId, MonarrError, Result};
 use monarr_db::{Database, MediaFileEntry, WatchProgressRow};
 use monarr_kernel::admission::SharedAdmissionController;
 use monarr_kernel::{validate_http_url_with_policy, HttpClientPool, IpScopePolicy};
-use monarr_postprocess::subtitles::{
-    discover_subtitles, load_subtitle_as_vtt, SubtitleTrack, SubtitleTrackInfo,
-};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::SeekFrom;
@@ -335,6 +334,8 @@ struct HlsStartRequest {
     #[serde(default)]
     audio_stream_index: Option<usize>,
     #[serde(default)]
+    audio_ordinal: Option<usize>,
+    #[serde(default)]
     capabilities: Option<ClientCapabilitiesInput>,
 }
 
@@ -456,7 +457,7 @@ impl MediaServerEngine {
         self.bump_policy_epoch();
     }
 
-    /// Enable automatic single retry from hardware acceleration to software `libx264`
+    /// Enable one retry from hardware acceleration to software video encoding
     /// when FFmpeg fails with a device/init error before emitting any output.
     pub fn with_hw_sw_fallback(mut self, enabled: bool) -> Self {
         self.hw_sw_fallback = enabled;
@@ -2858,18 +2859,6 @@ async fn jellyfin_playing_progress_handler(
     }
 }
 
-fn subtitle_track_infos(id: &str, tracks: &[SubtitleTrack]) -> Vec<SubtitleTrackInfo> {
-    tracks
-        .iter()
-        .map(|t| SubtitleTrackInfo {
-            index: t.index,
-            language: t.language.clone(),
-            format: t.format,
-            url: format!("/media/Videos/{id}/subtitles/{}", t.index),
-        })
-        .collect()
-}
-
 pub(crate) fn build_response(builder: axum::http::response::Builder, body: Body) -> Response {
     builder.body(body).unwrap_or_else(|e| {
         (
@@ -2897,10 +2886,7 @@ async fn list_subtitles_handler(
         Err(resp) => return resp,
     };
     let rev = playback_revision_token(&entry, &handle);
-    let tracks = tokio::task::spawn_blocking(move || discover_subtitles(&path))
-        .await
-        .unwrap_or_default();
-    let infos = subtitle_track_infos(&id, &tracks);
+    let infos = text_tracks::list(&id, path, handle).await;
     let badges = display_file_badges(&srv.db, std::slice::from_ref(&entry.id)).await;
     build_response(
         Response::builder()
@@ -2941,13 +2927,7 @@ async fn serve_subtitle_handler(
         Ok(pair) => pair,
         Err(resp) => return resp,
     };
-    let tracks = tokio::task::spawn_blocking(move || discover_subtitles(&path))
-        .await
-        .unwrap_or_default();
-    let Some(track) = tracks.into_iter().nth(index) else {
-        return (StatusCode::NOT_FOUND, "subtitle track not found").into_response();
-    };
-    let loaded = tokio::task::spawn_blocking(move || load_subtitle_as_vtt(&track)).await;
+    let loaded = tokio::task::spawn_blocking(move || text_tracks::load(index, &path, handle)).await;
     // Re-verify ownership and file revision after disk I/O so file substitution or
     // revocation mid-read never delivers stale/unintended subtitle bytes.
     let (post_entry, _, post_handle) = match open_playback_source(&srv, &id).await {
@@ -3030,6 +3010,7 @@ async fn plan_and_negotiate_from_verified_handle_with_mode(
         NegotiatedPlayback,
         Vec<AudioTrackInfo>,
         Option<String>,
+        Vec<text_tracks::Embedded>,
     ),
     Response,
 > {
@@ -3061,7 +3042,8 @@ async fn plan_and_negotiate_from_verified_handle_with_mode(
         };
         let audio_tracks = playback_plan::extract_audio_tracks(partial);
         let video_codec = extract_primary_video_codec(partial);
-        Ok((handle, plan, negotiated, audio_tracks, video_codec))
+        let embedded = text_tracks::embedded(partial);
+        Ok((handle, plan, negotiated, audio_tracks, video_codec, embedded))
     })
     .await
     .unwrap_or_else(|e| {
@@ -3071,6 +3053,67 @@ async fn plan_and_negotiate_from_verified_handle_with_mode(
         )
             .into_response())
     })
+}
+
+// Keep the same track and client limits if a client follows this URL directly
+// without rebuilding the request from the negotiation response.
+fn progressive_play_url(
+    id: &str,
+    caps: &ClientCapabilities,
+    negotiated: NegotiatedPlayback,
+    start: f64,
+) -> String {
+    use std::fmt::Write;
+    let mut url = format!("/media/Videos/{id}/stream?mode=transcode");
+    if start > 0.0 {
+        let _ = write!(url, "&start={start}");
+    }
+    if negotiated.has_audio
+        && (caps.preferred_audio_index.is_some() || caps.preferred_audio_ordinal.is_some())
+    {
+        let _ = write!(
+            url,
+            "&audio_stream_index={}&audio_ordinal={}",
+            negotiated.audio_stream_index, negotiated.audio_ordinal
+        );
+    }
+    let defaults = ClientCapabilities::default_browser(true);
+    for (name, value, default) in [
+        ("max_width", caps.max_width, defaults.max_width),
+        ("max_height", caps.max_height, defaults.max_height),
+        (
+            "max_bitrate_bps",
+            caps.max_bitrate_bps,
+            defaults.max_bitrate_bps,
+        ),
+        (
+            "max_audio_channels",
+            caps.max_audio_channels,
+            defaults.max_audio_channels,
+        ),
+    ] {
+        if let Some(value) = value.filter(|v| Some(*v) != default) {
+            let _ = write!(url, "&{name}={value}");
+        }
+    }
+    // Both capability parsers restrict each token to letters, digits, dot,
+    // underscore and hyphen. The query parser expects comma-separated tokens.
+    for (name, actual, default) in [
+        ("containers", &caps.containers, &defaults.containers),
+        ("video_codecs", &caps.video_codecs, &defaults.video_codecs),
+        ("audio_codecs", &caps.audio_codecs, &defaults.audio_codecs),
+    ] {
+        if actual != default {
+            let _ = write!(url, "&{name}={}", actual.join(","));
+        }
+    }
+    if !caps.allow_video_transcode {
+        url.push_str("&allow_video_transcode=false");
+    }
+    if caps.supports_hls_fmp4 {
+        url.push_str("&hls_fmp4=true");
+    }
+    url
 }
 
 async fn media_info_handler(
@@ -3097,13 +3140,13 @@ async fn media_info_handler(
     let session_bytes = srv.hls.max_session_bytes();
     let strict_audio = q.has_strict_audio_selector();
     let client_caps = q.to_capabilities(allow_stream_copy);
-    let (_, plan, negotiated, audio_tracks, _) =
+    let (_, plan, negotiated, audio_tracks, _, embedded) =
         match plan_and_negotiate_from_verified_handle_with_mode(
             handle,
             file_entry.size_bytes,
             session_bytes,
             allow_stream_copy,
-            client_caps,
+            client_caps.clone(),
             strict_audio,
         )
         .await
@@ -3117,10 +3160,11 @@ async fn media_info_handler(
         .await
         .ok()
         .flatten();
-    let tracks = tokio::task::spawn_blocking(move || discover_subtitles(&path))
-        .await
-        .unwrap_or_default();
-    let subtitles = subtitle_track_infos(&id, &tracks);
+    let subtitle_id = id.clone();
+    let subtitles =
+        tokio::task::spawn_blocking(move || text_tracks::infos(&subtitle_id, &path, embedded))
+            .await
+            .unwrap_or_default();
     let container = file_entry
         .path
         .extension()
@@ -3149,7 +3193,7 @@ async fn media_info_handler(
                 "size_bytes": file_entry.size_bytes,
                 "quality_label": file_entry.quality_label,
                 "direct_play_url": format!("/media/Videos/{id}/stream"),
-                "progressive_play_url": format!("/media/Videos/{id}/stream?mode=transcode"),
+                "progressive_play_url": progressive_play_url(&id, &client_caps, negotiated, 0.0),
                 "hls_start_url": format!("/media/Videos/{id}/hls/start"),
                 "playback": plan.summary(),
                 "negotiation": negotiated.summary(),
@@ -3222,7 +3266,7 @@ async fn hls_start_handler(
     let allow_stream_copy = true;
     let session_bytes = srv.hls.max_session_bytes();
     let audio_pref = req.audio_stream_index;
-    let caps = req
+    let mut caps = req
         .capabilities
         .map(|c| c.into_capabilities(allow_stream_copy, audio_pref))
         .unwrap_or_else(|| {
@@ -3230,14 +3274,15 @@ async fn hls_start_handler(
             d.preferred_audio_index = audio_pref;
             d
         });
-    let (handle, plan, negotiated, _, video_codec) =
+    caps.preferred_audio_ordinal = req.audio_ordinal;
+    let (handle, plan, negotiated, _, video_codec, _) =
         match plan_and_negotiate_from_verified_handle_with_mode(
             handle,
             entry.size_bytes,
             session_bytes,
             allow_stream_copy,
             caps.clone(),
-            audio_pref.is_some(),
+            audio_pref.is_some() || req.audio_ordinal.is_some(),
         )
         .await
         {
@@ -3280,7 +3325,7 @@ async fn hls_start_handler(
                     "code": "progressive_only",
                     "failure_kind": "unsupported",
                     "reason": negotiated.reason,
-                    "progressive_play_url": format!("/media/Videos/{id}/stream?mode=transcode"),
+                    "progressive_play_url": progressive_play_url(&id, &caps, negotiated, position_secs),
                     "negotiation": negotiated.summary(),
                 }))
                 .unwrap_or_else(|_| b"{}".to_vec()),
@@ -3292,7 +3337,18 @@ async fn hls_start_handler(
             && negotiated.container == "fmp4")
         || (matches!(negotiated.mode, PlaybackMode::DirectPlay) && caps.supports_hls_fmp4);
     let audio_ordinal = negotiated.audio_ordinal;
+    // The Rust writer checks the actual rolling window against the disk quota,
+    // so compatible direct-play tracks can also be packaged for HLS. Keep the
+    // encoder's original conservative plan when native setup declines.
     let effective_delivery = negotiated.hls_delivery(plan);
+    let native_delivery = if negotiated.mode == PlaybackMode::DirectPlay
+        && caps.allow_stream_copy
+        && (fmp4 || video_codec.as_deref() == Some("h264"))
+    {
+        negotiated.delivery
+    } else {
+        effective_delivery
+    };
     let copy_hevc =
         fmp4 && matches!(
             effective_delivery,
@@ -3324,13 +3380,21 @@ async fn hls_start_handler(
 
     match srv
         .hls
-        .start_or_reuse_verified_variant_at_for_user(
+        .start_session_with_variant(
             &uid,
             &id,
             position_secs,
-            &revision,
+            Some(&revision),
             Some(&variant_key),
-            input,
+            Some(input),
+            fragmented::Request::for_delivery(
+                native_delivery,
+                negotiated.has_audio.then_some(audio_ordinal),
+                &caps,
+                matches!(srv.current_config().hw_accel, HwAccelMode::None),
+                !fmp4,
+                session_bytes,
+            ),
             |out_m3u8| {
                 srv.build_hls_delivery_args_with_codec(
                     input_path,
@@ -3361,7 +3425,7 @@ async fn hls_start_handler(
                     "reused": outcome.reused,
                     "position_secs": outcome.position_secs,
                     "container": if fmp4 { "fmp4" } else { "mpegts" },
-                    "audio_ordinal": audio_ordinal,
+                    "audio_ordinal": negotiated.has_audio.then_some(audio_ordinal),
                     "negotiation": negotiated.summary(),
                 }))
                 .unwrap_or_else(|_| b"{}".to_vec()),
@@ -3938,12 +4002,12 @@ async fn serve_progressive_transcode(
     let session_bytes = srv.hls.max_session_bytes();
     let strict_audio = q.has_strict_audio_selector();
     let caps = q.to_capabilities(allow_stream_copy);
-    let (handle, _, negotiated, _, _) = match plan_and_negotiate_from_verified_handle_with_mode(
+    let (handle, _, negotiated, _, _, _) = match plan_and_negotiate_from_verified_handle_with_mode(
         handle,
         entry.size_bytes,
         session_bytes,
         allow_stream_copy,
-        caps,
+        caps.clone(),
         strict_audio,
     )
     .await
@@ -3982,8 +4046,9 @@ async fn serve_progressive_transcode(
 
     let mut last_err = None;
     let mut started = None;
+    let mut tried_native = false;
     for (attempt_idx, mode) in attempt_modes.iter().copied().enumerate() {
-        let attempt_input = match input.try_clone() {
+        let mut attempt_input = match input.try_clone() {
             Ok(mut f) => {
                 let _ = std::io::Seek::rewind(&mut f);
                 f
@@ -3996,6 +4061,32 @@ async fn serve_progressive_transcode(
         };
         let lease = srv.begin_playback();
         let (bin, prefix) = srv.hls.ffmpeg_bin_and_prefix();
+        if !tried_native && prefix.is_empty() {
+            if let Some(req) = fragmented::Request::for_delivery(
+                negotiated.delivery,
+                negotiated.has_audio.then_some(negotiated.audio_ordinal),
+                &caps,
+                matches!(mode, HwAccelMode::None),
+                false,
+                session_bytes,
+            ) {
+                tried_native = true;
+                match fragmented::prepare(&mut attempt_input, req, start_secs, None).await {
+                    Ok(Some(native)) => {
+                        return progressive_response(
+                            srv,
+                            id,
+                            expected_revision,
+                            native.progressive(permit),
+                            Some(lease),
+                            None,
+                        )
+                    }
+                    Ok(None) => {}
+                    Err(e) => return hls_err_response(HlsError::Io(e.to_string())),
+                }
+            }
+        }
         let args = srv.build_progressive_mp4_args_for_mode(
             mode,
             input_path,
@@ -4059,7 +4150,7 @@ async fn serve_progressive_transcode(
                 let msg = format!("progressive encoder failed ({status}){tail}");
                 drop(guard);
                 if attempt_idx + 1 < attempt_modes.len() && is_hw_device_or_init_error(&tail) {
-                    warn!(error = %msg, "hardware transcode failed before first output; retrying with libx264");
+                    warn!(error = %msg, "hardware transcode failed before first output, trying configured software fallback");
                     last_err = Some(msg);
                     continue;
                 }
@@ -4079,14 +4170,29 @@ async fn serve_progressive_transcode(
         ));
     };
 
-    let timed_inner = IdleTimeoutReader::new(
+    progressive_response(
+        srv,
+        id,
+        expected_revision,
         tokio::io::AsyncReadExt::chain(std::io::Cursor::new(head_buf), stdout),
-        PROGRESSIVE_CHUNK_IDLE_TIMEOUT,
-    );
+        None,
+        Some(guard),
+    )
+}
+
+fn progressive_response(
+    srv: &MediaServerEngine,
+    id: &str,
+    expected_revision: String,
+    inner: impl tokio::io::AsyncRead + Unpin + Send + 'static,
+    lease: Option<PlaybackLease>,
+    guard: Option<ProgressiveChildGuard>,
+) -> Response {
+    let timed_inner = IdleTimeoutReader::new(inner, PROGRESSIVE_CHUNK_IDLE_TIMEOUT);
     let reader = PlaybackReader {
         inner: timed_inner,
-        _lease: None,
-        _progressive: Some(guard),
+        _lease: lease,
+        _progressive: guard,
         authority: Some(PlaybackAuthority {
             srv: srv.clone(),
             media_file_id: id.to_string(),

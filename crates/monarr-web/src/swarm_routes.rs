@@ -326,6 +326,14 @@ async fn handle_two_phase_write(
             Err(e) => return swarm_err_response(&e),
         };
         let exp = chrono::Utc::now().timestamp() + CONFIRM_TTL_SECS;
+        // Bind consent to the exact server-side library snapshot or job to stop.
+        let digest = if action == "ingest_backfill" {
+            let mut scoped = body.clone();
+            scoped["plan_id"] = preview["plan_id"].clone();
+            payload_digest_hex(&scoped)
+        } else {
+            digest
+        };
         let confirm_token = sign_confirm_token(action, &actor, &digest, exp);
         return Json(json!({
             "dry_run": true,
@@ -408,6 +416,7 @@ swarm_post_handler!(post_bounties_fill, "bounty_fill");
 swarm_post_handler!(post_flags, "flag_submit");
 swarm_post_handler!(post_retract, "retract");
 swarm_post_handler!(post_ingest_policy, "ingest_policy_set");
+swarm_post_handler!(post_ingest_backfill, "ingest_backfill");
 swarm_post_handler!(post_ingest_preview, "ingest_preview");
 swarm_post_handler!(post_vouchers_redeem, "voucher_redeem");
 swarm_post_handler!(post_vouchers_reconcile, "voucher_reconcile");
@@ -441,6 +450,7 @@ pub(crate) fn router(state: WebAppState) -> Router<WebAppState> {
             "/api/v1/swarm/ingest/policy",
             get(get_ingest_policy).post(post_ingest_policy),
         )
+        .route("/api/v1/swarm/ingest/backfill", post(post_ingest_backfill))
         .route("/api/v1/swarm/ingest/preview", post(post_ingest_preview))
         .route("/api/v1/swarm/diagnostics", get(get_diagnostics))
         .route("/api/v1/swarm/ignition", get(get_ignition))

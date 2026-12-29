@@ -4,6 +4,7 @@ use chrono::{Datelike, NaiveDate, TimeZone, Utc};
 use monarr_core::Result;
 use monarr_db::Database;
 use regex::Regex;
+use std::sync::OnceLock;
 
 pub async fn collect(http: &PoliteHttpClient, db: &Database) -> Result<SourceBatchResult> {
     let year = Utc::now().year();
@@ -90,9 +91,11 @@ pub async fn collect(http: &PoliteHttpClient, db: &Database) -> Result<SourceBat
 
 pub(crate) fn extract_next_month_link(html: &str) -> Option<String> {
     // e.g. <a class='monthlink' href='/digital-releases/2027/1/digital-hd-releases-january-2027' >Jan 2027 &gt;</a>
-    let re =
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
         Regex::new(r#"<a[^>]*class=['"]monthlink['"][^>]*href=['"]([^'"]+)['"][^>]*>[^<]*&gt;"#)
-            .ok()?;
+            .expect("valid monthlink regex")
+    });
     let cap = re.captures(html)?;
     let href = cap[1].trim();
     let base = url::Url::parse("https://www.dvdsreleasedates.com/").ok()?;
@@ -114,17 +117,29 @@ pub fn parse_dvdsreleasedates_page(
     milestone: &str,
     _base_url: &str,
 ) -> Vec<RawSighting> {
-    let date_re =
+    static DATE_RE: OnceLock<Regex> = OnceLock::new();
+    static CELL_RE: OnceLock<Regex> = OnceLock::new();
+    static LINK_TITLE_RE: OnceLock<Regex> = OnceLock::new();
+    static POSTER_RE: OnceLock<Regex> = OnceLock::new();
+    static IMDB_RE: OnceLock<Regex> = OnceLock::new();
+
+    let date_re = DATE_RE.get_or_init(|| {
         Regex::new(r#"(?s)<td[^>]*class=['"]reldate[^'"]*['"][^>]*>(?:<a[^>]*></a>)?\s*([^<]+)"#)
-            .expect("valid reldate regex");
-    let cell_re =
+            .expect("valid reldate regex")
+    });
+    let cell_re = CELL_RE.get_or_init(|| {
         Regex::new(r#"(?s)<td class=['"]dvdcell['"]>(.*?)</td>\s*</tr>\s*</table>\s*</td>"#)
-            .expect("valid dvdcell regex");
-    let link_title_re =
+            .expect("valid dvdcell regex")
+    });
+    let link_title_re = LINK_TITLE_RE.get_or_init(|| {
         Regex::new(r#"<a[^>]*href=['"](/movies/(\d+)/[^'"]+)['"][^>]*>([^<]+)</a>"#)
-            .expect("valid link title regex");
-    let poster_re = Regex::new(r#"<img[^>]*src=['"]([^'"]+)['"]"#).expect("valid poster regex");
-    let imdb_re = Regex::new(r#"imdb\.com/title/(tt\d+)"#).expect("valid imdb regex");
+            .expect("valid link title regex")
+    });
+    let poster_re = POSTER_RE.get_or_init(|| {
+        Regex::new(r#"<img[^>]*src=['"]([^'"]+)['"]"#).expect("valid poster regex")
+    });
+    let imdb_re =
+        IMDB_RE.get_or_init(|| Regex::new(r#"imdb\.com/title/(tt\d+)"#).expect("valid imdb regex"));
 
     let mut date_spans: Vec<(usize, NaiveDate)> = Vec::new();
     for m in date_re.captures_iter(html) {

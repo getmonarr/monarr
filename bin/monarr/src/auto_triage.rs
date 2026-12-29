@@ -840,22 +840,8 @@ fn read_process_rss_bytes() -> u64 {
     }
     #[cfg(target_os = "macos")]
     {
-        let pid = std::process::id().to_string();
-        let ps_bin = if std::path::Path::new("/bin/ps").is_file() {
-            "/bin/ps"
-        } else {
-            "/usr/bin/ps"
-        };
-        if let Ok(out) = std::process::Command::new(ps_bin)
-            .env_clear()
-            .args(["-o", "rss=", "-p", &pid])
-            .output()
-        {
-            if out.status.success() {
-                if let Ok(kb) = String::from_utf8_lossy(&out.stdout).trim().parse::<u64>() {
-                    return kb.saturating_mul(1024);
-                }
-            }
+        if let Some(bytes) = monarr_core::process::rss_bytes() {
+            return bytes;
         }
     }
     0

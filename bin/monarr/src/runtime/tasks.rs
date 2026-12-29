@@ -347,22 +347,26 @@ impl MonarrRuntime {
             let mut alert_gate = EmailAlertGate::load_from_db(&email_db).await;
             let import_wake = tokio::sync::Notify::new();
             let fallback_imports = async {
-                let mut poll = tokio::time::interval(std::time::Duration::from_secs(5));
-                poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                let mut idle_step = 0u32;
+                let mut jitter_seq = 0u64;
                 loop {
                     #[cfg(feature = "notifications")]
                     if email_registry.is_enabled_sync(ModuleId::Notifications) {
-                        tokio::select! {
-                            _ = import_wake.notified() => {},
-                            _ = poll.tick() => {},
+                        jitter_seq = jitter_seq.wrapping_add(1);
+                        if wait_import_wake_or_delay(&import_wake, idle_step, jitter_seq).await {
+                            idle_step = 0;
+                        } else {
+                            idle_step = idle_step.saturating_add(1).min(4);
                         }
                         continue;
                     }
                     let Ok(ids) = email_db.due_import_effects().await else {
                         warn!("could not load pending import emails");
-                        tokio::select! {
-                            _ = import_wake.notified() => {},
-                            _ = poll.tick() => {},
+                        jitter_seq = jitter_seq.wrapping_add(1);
+                        if wait_import_wake_or_delay(&import_wake, idle_step, jitter_seq).await {
+                            idle_step = 0;
+                        } else {
+                            idle_step = idle_step.saturating_add(1).min(4);
                         }
                         continue;
                     };
@@ -386,10 +390,14 @@ impl MonarrRuntime {
                     }
                     let _ = email_db.reconcilable_import_effects().await;
                     if ids.is_empty() || had_defer_err {
-                        tokio::select! {
-                            _ = import_wake.notified() => {},
-                            _ = poll.tick() => {},
+                        jitter_seq = jitter_seq.wrapping_add(1);
+                        if wait_import_wake_or_delay(&import_wake, idle_step, jitter_seq).await {
+                            idle_step = 0;
+                        } else {
+                            idle_step = idle_step.saturating_add(1).min(4);
                         }
+                    } else {
+                        idle_step = 0;
                     }
                 }
             };
@@ -452,6 +460,8 @@ impl MonarrRuntime {
                                     {
                                         if !recipients.is_empty() {
                                             let db_clone = email_db.clone();
+                                            let summarize = bcfg.summarize_with_assistant
+                                                && !cfg_snapshot.web.assistant_builtin_diagnosis;
                                             let assistant_url = cfg_snapshot
                                                 .web
                                                 .assistant_url
@@ -490,7 +500,7 @@ impl MonarrRuntime {
                                                 let slice_start =
                                                     context_lines.len().saturating_sub(keep_n);
                                                 let tail_ctx = &context_lines[slice_start..];
-                                                let ai_summary = if bcfg.summarize_with_assistant {
+                                                let ai_summary = if summarize {
                                                     crate::email::summarize_irc_context_via_assistant(
                                                         &assistant_url,
                                                         &json!({
@@ -1062,6 +1072,37 @@ async fn send_import_email(
     )
 ))]
 const STREAM_DEFERRAL_REFRESH: std::time::Duration = std::time::Duration::from_secs(30);
+const FALLBACK_IMPORT_BASE_SECS: u64 = 5;
+const FALLBACK_IMPORT_MAX_SECS: u64 = 60;
+
+fn fallback_import_poll_delay(idle_step: u32, jitter_seq: u64) -> std::time::Duration {
+    let shift = idle_step.min(4);
+    let base_secs = FALLBACK_IMPORT_BASE_SECS
+        .saturating_mul(1u64 << shift)
+        .min(FALLBACK_IMPORT_MAX_SECS);
+    let jitter_max_ms = (base_secs * 1000) / 5; // up to +20% deterministic jitter
+    let jitter_ms = if jitter_max_ms == 0 {
+        0
+    } else {
+        jitter_seq
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(u64::from(idle_step))
+            % (jitter_max_ms + 1)
+    };
+    std::time::Duration::from_millis(base_secs * 1000 + jitter_ms)
+}
+
+async fn wait_import_wake_or_delay(
+    import_wake: &tokio::sync::Notify,
+    idle_step: u32,
+    jitter_seq: u64,
+) -> bool {
+    let delay = fallback_import_poll_delay(idle_step, jitter_seq);
+    tokio::select! {
+        _ = import_wake.notified() => true,
+        _ = tokio::time::sleep(delay) => false,
+    }
+}
 
 /// Keep the shared "Plex is streaming" flag current. Plex sends no event when it becomes
 /// unreachable, so the engine's own view, which expires, is also read every `refresh`.
@@ -1825,5 +1866,19 @@ mod tests {
 
         cancel.cancel();
         task.await.expect("task ends on cancel");
+    }
+
+    #[test]
+    fn fallback_import_poll_delay_backs_off_with_bounded_jitter() {
+        let d0 = fallback_import_poll_delay(0, 0);
+        let d1 = fallback_import_poll_delay(1, 0);
+        let d2 = fallback_import_poll_delay(2, 0);
+        let d4 = fallback_import_poll_delay(4, 0);
+        let d9 = fallback_import_poll_delay(9, 12345);
+        assert!(d0.as_secs() >= 5 && d0.as_secs() <= 6);
+        assert!(d1.as_secs() >= 10 && d1.as_secs() <= 12);
+        assert!(d2.as_secs() >= 20 && d2.as_secs() <= 24);
+        assert!(d4.as_secs() >= 60 && d4.as_secs() <= 72);
+        assert!(d9.as_secs() >= 60 && d9.as_secs() <= 72);
     }
 }

@@ -3440,9 +3440,40 @@ fn harvest_crossseed(app: &mut DiscoveredApp, out: &mut HarvestOutput) {
     }
 }
 
-fn extract_js_string_prop(js: &str, key: &str) -> Option<String> {
+fn cached_js_prop_regex(key: &str) -> Option<Regex> {
+    static CACHE: OnceLock<std::sync::Mutex<HashMap<String, Option<Regex>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(re) = guard.get(key) {
+        return re.clone();
+    }
+    if guard.len() >= 128 {
+        guard.clear();
+    }
     let pat = format!(r#"(?m)\b{}\s*:\s*["']([^"']+)["']"#, regex::escape(key));
-    let re = Regex::new(&pat).ok()?;
+    let compiled = Regex::new(&pat).ok();
+    guard.insert(key.to_string(), compiled.clone());
+    compiled
+}
+
+fn cached_js_array_regex(key: &str) -> Option<Regex> {
+    static CACHE: OnceLock<std::sync::Mutex<HashMap<String, Option<Regex>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(re) = guard.get(key) {
+        return re.clone();
+    }
+    if guard.len() >= 128 {
+        guard.clear();
+    }
+    let pat = format!(r#"(?s)\b{}\s*:\s*\[(.*?)\]"#, regex::escape(key));
+    let compiled = Regex::new(&pat).ok();
+    guard.insert(key.to_string(), compiled.clone());
+    compiled
+}
+
+fn extract_js_string_prop(js: &str, key: &str) -> Option<String> {
+    let re = cached_js_prop_regex(key)?;
     re.captures(js)
         .and_then(|c| c.get(1))
         .map(|m| m.as_str().trim().to_string())
@@ -3450,8 +3481,7 @@ fn extract_js_string_prop(js: &str, key: &str) -> Option<String> {
 }
 
 fn extract_js_string_array(js: &str, key: &str) -> Vec<String> {
-    let pat = format!(r#"(?s)\b{}\s*:\s*\[(.*?)\]"#, regex::escape(key));
-    let Ok(re) = Regex::new(&pat) else {
+    let Some(re) = cached_js_array_regex(key) else {
         return Vec::new();
     };
     let Some(body) = re.captures(js).and_then(|c| c.get(1)).map(|m| m.as_str()) else {

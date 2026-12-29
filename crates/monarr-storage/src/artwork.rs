@@ -4,7 +4,7 @@ use ring::hmac;
 use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 use tokio::sync::{Notify, Semaphore};
@@ -298,6 +298,7 @@ pub struct ArtworkStore {
     in_flight: Arc<Mutex<HashMap<String, Arc<Notify>>>>,
     writes_since_prune: Arc<AtomicU64>,
     bytes_since_prune: Arc<AtomicU64>,
+    prune_in_flight: Arc<AtomicBool>,
 }
 
 struct InFlightGuard {
@@ -338,6 +339,7 @@ impl ArtworkStore {
             in_flight: Arc::new(Mutex::new(HashMap::new())),
             writes_since_prune: Arc::new(AtomicU64::new(0)),
             bytes_since_prune: Arc::new(AtomicU64::new(0)),
+            prune_in_flight: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -557,6 +559,21 @@ impl ArtworkStore {
     }
 
     pub fn prune_if_over_quota(&self) -> Result<usize> {
+        if self
+            .prune_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Ok(0);
+        }
+        struct PruneGuard<'a>(&'a AtomicBool);
+        impl Drop for PruneGuard<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let _prune_guard = PruneGuard(&self.prune_in_flight);
+
         self.writes_since_prune.store(0, Ordering::Relaxed);
         self.bytes_since_prune.store(0, Ordering::Relaxed);
         let entries = std::fs::read_dir(&self.dir)?;

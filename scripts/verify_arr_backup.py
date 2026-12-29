@@ -281,6 +281,7 @@ def query_sqlite_ro(db_path, sql, params=()):
     uri = f"{path.as_uri()}?mode=ro&immutable=1"
     conn = sqlite3.connect(uri, uri=True)
     try:
+        conn.execute("PRAGMA query_only=ON")
         rows = conn.execute(sql, params).fetchall()
     finally:
         conn.close()

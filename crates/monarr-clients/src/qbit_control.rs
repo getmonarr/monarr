@@ -1376,6 +1376,9 @@ impl QbittorrentBackend {
             }
         }
 
+        if patch.force_start == Some(true) {
+            self.ensure_vpn_preflight("transfer force-start").await?;
+        }
         let need_existing_flags = patch.ratio_limit.is_some()
             || patch.seeding_time_limit_mins.is_some()
             || patch.inactive_seeding_time_limit_mins.is_some()
@@ -2959,6 +2962,9 @@ impl QbittorrentBackend {
                 .await?;
             }
             QbitBatchTransferAction::Reannounce => {
+                if self.vpn_policy().0 {
+                    self.ensure_vpn_preflight("batch reannounce").await?;
+                }
                 self.post_form_with_retry_checked(
                     "/api/v2/torrents/reannounce",
                     &[("hashes", joined.as_str())],
@@ -3293,7 +3299,7 @@ impl QbittorrentBackend {
         Ok(updated)
     }
 
-    pub async fn network_interfaces(&self) -> Result<Vec<QbitNetworkInterface>> {
+    async fn network_interface_names(&self) -> Result<Vec<QbitNetworkInterface>> {
         self.ensure_auth().await?;
         let body = self
             .get_json_or_text_with_retry("/api/v2/app/networkInterfaceList")
@@ -3303,56 +3309,58 @@ impl QbittorrentBackend {
                 backend: "qbittorrent".into(),
                 message: format!("invalid /app/networkInterfaceList JSON: {e}"),
             })?;
-        let results: Vec<QbitNetworkInterface> = stream::iter(raw)
-            .map(|iface| async move {
-                let effective_id = if iface.id.trim().is_empty() {
-                    iface.name.trim().to_string()
-                } else {
-                    iface.id.trim().to_string()
-                };
-                let effective_name = if iface.name.trim().is_empty() {
-                    effective_id.clone()
-                } else {
-                    iface.name.trim().to_string()
-                };
-                let encoded = url::form_urlencoded::byte_serialize(effective_id.as_bytes())
-                    .collect::<String>();
-                let path = format!("/api/v2/app/networkInterfaceAddressList?iface={encoded}");
-                let addresses = match self.get_json_or_text_with_retry(&path).await {
-                    Ok(ab) => serde_json::from_str::<Vec<String>>(&ab).unwrap_or_default(),
-                    Err(_) => Vec::new(),
-                };
+        Ok(raw
+            .into_iter()
+            .map(|iface| {
+                let name = iface.name.trim();
+                let id = iface.id.trim();
                 QbitNetworkInterface {
-                    id: effective_id,
-                    name: effective_name,
-                    addresses,
+                    id: if id.is_empty() { name } else { id }.to_owned(),
+                    name: if name.is_empty() { id } else { name }.to_owned(),
+                    addresses: Vec::new(),
                 }
+            })
+            .collect())
+    }
+
+    pub async fn network_interfaces(&self) -> Result<Vec<QbitNetworkInterface>> {
+        let interfaces = self.network_interface_names().await?;
+        Ok(stream::iter(interfaces)
+            .map(|mut iface| async move {
+                let encoded =
+                    url::form_urlencoded::byte_serialize(iface.id.as_bytes()).collect::<String>();
+                let path = format!("/api/v2/app/networkInterfaceAddressList?iface={encoded}");
+                if let Ok(body) = self.get_json_or_text_with_retry(&path).await {
+                    iface.addresses = serde_json::from_str(&body).unwrap_or_default();
+                }
+                iface
             })
             .buffer_unordered(4)
             .collect()
-            .await;
-        Ok(results)
+            .await)
     }
 
     pub async fn vpn_status(&self) -> Result<QbitVpnStatus> {
-        self.vpn_status_inner(true).await
+        if let Some((at, status)) = self.vpn_cache.read().await.as_ref() {
+            if at.elapsed() < QBIT_VPN_CACHE_TTL {
+                return Ok(status.clone());
+            }
+        }
+        Ok(self.vpn_snapshot(true).await?.0)
     }
 
     pub async fn vpn_status_uncached(&self) -> Result<QbitVpnStatus> {
-        self.vpn_status_inner(false).await
+        Ok(self.vpn_snapshot(false).await?.0)
     }
 
-    async fn vpn_status_inner(&self, use_cache: bool) -> Result<QbitVpnStatus> {
-        if use_cache {
-            let guard = self.vpn_cache.read().await;
-            if let Some((at, status)) = guard.as_ref() {
-                if at.elapsed() < QBIT_VPN_CACHE_TTL {
-                    return Ok(self.apply_vpn_policy_warnings(status.clone(), &[]));
-                }
-            }
-        }
+    // Display may reuse the last sync. Admission must use a live status and
+    // the same interface list for both presence and the required name/ID.
+    async fn vpn_snapshot(
+        &self,
+        use_cache: bool,
+    ) -> Result<(QbitVpnStatus, Vec<QbitNetworkInterface>)> {
         let prefs = self.get_safe_preferences().await?;
-        let ifaces = self.network_interfaces().await.unwrap_or_default();
+        let ifaces = self.network_interface_names().await.unwrap_or_default();
         let cached_srv = self.cached_server_state().await;
 
         let conn_status = if use_cache && !cached_srv.connection_status.is_empty() {
@@ -3370,8 +3378,8 @@ impl QbittorrentBackend {
                             .map(str::to_string)
                     })
                     .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| cached_srv.connection_status.clone()),
-                Err(_) => cached_srv.connection_status.clone(),
+                    .unwrap_or_default(),
+                Err(_) => String::new(),
             }
         };
 
@@ -3389,15 +3397,17 @@ impl QbittorrentBackend {
             .to_string();
 
         let iface_present = !configured_iface.is_empty()
-            && ifaces.iter().any(|i| {
-                i.id.eq_ignore_ascii_case(&configured_iface)
-                    || i.name.eq_ignore_ascii_case(&configured_iface)
-            });
+            && ifaces
+                .iter()
+                .any(|i| i.id == configured_iface || i.name == configured_iface);
 
         let mut warnings = Vec::new();
         let health = if configured_iface.is_empty() || configured_iface.eq_ignore_ascii_case("any")
         {
             QbitVpnHealth::Unbound
+        } else if ifaces.is_empty() && self.vpn_policy().0 {
+            warnings.push("qBittorrent did not report its network interfaces".into());
+            QbitVpnHealth::Unknown
         } else if !ifaces.is_empty() && !iface_present {
             warnings.push(format!(
                 "Bound network interface '{configured_iface}' is missing from qBittorrent host — VPN tunnel may be down"
@@ -3455,7 +3465,7 @@ impl QbittorrentBackend {
         };
         let status = self.apply_vpn_policy_warnings(base_status, &ifaces);
         *self.vpn_cache.write().await = Some((Instant::now(), status.clone()));
-        Ok(status)
+        Ok((status, ifaces))
     }
 
     fn configured_iface_matches_expected(
@@ -3463,13 +3473,11 @@ impl QbittorrentBackend {
         expected: &str,
         ifaces: &[QbitNetworkInterface],
     ) -> bool {
-        if configured_iface.eq_ignore_ascii_case(expected) {
-            return true;
-        }
+        // Compare names exactly. Unix may have two interfaces that differ
+        // only in case. A friendly name is valid only on the same entry.
         ifaces.iter().any(|i| {
-            (i.id.eq_ignore_ascii_case(configured_iface)
-                || i.name.eq_ignore_ascii_case(configured_iface))
-                && (i.id.eq_ignore_ascii_case(expected) || i.name.eq_ignore_ascii_case(expected))
+            (i.id == configured_iface || i.name == configured_iface)
+                && (i.id == expected || i.name == expected)
         })
     }
 
@@ -3514,10 +3522,10 @@ impl QbittorrentBackend {
     ///   interface mismatches, and failed `/app/preferences` verification (fail-closed).
     pub(crate) async fn ensure_vpn_preflight(&self, op: &str) -> Result<()> {
         let (require_vpn_bound, expected_iface) = self.vpn_policy();
-        let status = match self.vpn_status_uncached().await {
+        let (status, ifaces) = match self.vpn_snapshot(false).await {
             Ok(s) => s,
             Err(err) => {
-                if require_vpn_bound {
+                if require_vpn_bound || self.vpn_policy().0 {
                     return Err(MonarrError::Policy(format!(
                         "refusing qBittorrent {op} on '{}': required VPN binding could not be verified ({err})",
                         self.instance_id()
@@ -3539,6 +3547,12 @@ impl QbittorrentBackend {
             }
         };
 
+        let current_policy = self.vpn_policy();
+        if current_policy.0 != require_vpn_bound || current_policy.1 != expected_iface {
+            return Err(MonarrError::Policy(format!(
+                "refusing qBittorrent {op} because the VPN policy changed during verification"
+            )));
+        }
         match status.health {
             QbitVpnHealth::InterfaceMissing => {
                 return Err(MonarrError::Policy(format!(
@@ -3570,7 +3584,6 @@ impl QbittorrentBackend {
         }
 
         if let Some(ref exp) = expected_iface {
-            let ifaces = self.network_interfaces().await.unwrap_or_default();
             if !Self::configured_iface_matches_expected(&status.configured_interface, exp, &ifaces)
             {
                 return Err(MonarrError::Policy(format!(
@@ -3869,8 +3882,24 @@ impl QbittorrentBackend {
         let freshness = self.sync_freshness().await;
         let server_state = self.cached_server_state().await;
         let caps = self.ensure_capabilities().await.ok();
-        let vpn = self.vpn_status().await.ok();
+        let (require_vpn, expected_iface) = self.vpn_policy();
+        let (vpn, interfaces) = if require_vpn {
+            self.vpn_snapshot(false)
+                .await
+                .map(|(status, ifaces)| (Some(status), ifaces))
+                .unwrap_or_default()
+        } else {
+            (self.vpn_status().await.ok(), Vec::new())
+        };
         let mut issues = Vec::new();
+        if require_vpn && vpn.is_none() {
+            issues.push(QbitDiagnosticIssue {
+                code: "vpn_unknown".into(),
+                severity: "critical".into(),
+                summary: "Monarr could not read the required qBittorrent VPN binding".into(),
+                suggested_action: "Check qBittorrent connectivity and Web API permissions".into(),
+            });
+        }
 
         match freshness.state {
             QbitSyncStateKind::Offline => issues.push(QbitDiagnosticIssue {
@@ -4007,10 +4036,13 @@ impl QbittorrentBackend {
                 }
                 QbitVpnHealth::BoundConnected => {}
             }
-            if let Some(ref exp) = self.vpn_policy().1 {
-                if !v.configured_interface.is_empty()
-                    && !v.configured_interface.eq_ignore_ascii_case("any")
-                    && !v.configured_interface.eq_ignore_ascii_case(exp)
+            if let Some(ref exp) = expected_iface {
+                if v.interface_present
+                    && !Self::configured_iface_matches_expected(
+                        &v.configured_interface,
+                        exp,
+                        &interfaces,
+                    )
                 {
                     issues.push(QbitDiagnosticIssue {
                         code: "vpn_interface_mismatch".into(),
@@ -4282,6 +4314,9 @@ impl QbittorrentBackend {
 
     /// Resume the paused libtorrent session (`WebAPI >= 2.16.2`).
     pub async fn resume_session(&self) -> Result<()> {
+        if self.vpn_policy().0 {
+            self.ensure_vpn_preflight("session resume").await?;
+        }
         self.post_form_with_retry("/api/v2/transfer/resumeSession", &[])
             .await?;
         self.sync_state
@@ -4694,6 +4729,9 @@ impl QbittorrentBackend {
         self.ensure_hash_mutation_allowed(info_hash).await?;
         if trackers.is_empty() {
             return self.reannounce_transfer(info_hash).await;
+        }
+        if self.vpn_policy().0 {
+            self.ensure_vpn_preflight("tracker reannounce").await?;
         }
         let joined = trackers
             .iter()

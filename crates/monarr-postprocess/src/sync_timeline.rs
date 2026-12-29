@@ -7,7 +7,10 @@ use crate::subtitles::{
 use monarr_core::{MonarrError, Result};
 use std::ops::Range;
 
+mod cuts;
 mod webvtt;
+
+pub(super) use cuts::{align_sections, guard_global};
 
 pub(super) const MAX_CUES: usize = 4096;
 pub(super) const MAX_TIME: i64 = 6 * 3_600_000;
@@ -272,60 +275,6 @@ pub(super) fn render(
     Ok((out, fit.offset, fit.score))
 }
 
-/// ALASS 2.0 rejects position settings after the end timestamp. Remove
-/// them only from the helper's private copy, never from the original cues.
-pub(super) fn alass_input(srt: &str) -> Result<String> {
-    let times = parse_timestamps(srt)?;
-    let mut cleaned = String::with_capacity(srt.len());
-    let mut cursor = 0;
-    for end in times.iter().skip(1).step_by(2) {
-        cleaned.push_str(&srt[cursor..end.span.end]);
-        let tail = &srt[end.span.end..];
-        cursor = end.span.end + tail.find(['\r', '\n']).ok_or_else(invalid)?;
-    }
-    cleaned.push_str(&srt[cursor..]);
-    Ok(cleaned)
-}
-
-/// A helper may rewrap lines or change encoding. Accept only the timings
-/// for a complete, ordered set of corresponding cues, never its text.
-pub(super) fn align_external(
-    target: &str,
-    candidate: &str,
-    max_offset_ms: i64,
-) -> Result<(String, i64)> {
-    fn words<'a>(srt: &'a str, end: &Timestamp) -> impl Iterator<Item = &'a str> {
-        srt[end.span.end..]
-            .lines()
-            .skip(1)
-            .take_while(|line| !line.trim().is_empty())
-            .flat_map(str::split_whitespace)
-    }
-    let times = parse_timestamps(target)?;
-    let proposed = parse_timestamps(candidate)?;
-    if times.len() != proposed.len()
-        || times
-            .iter()
-            .zip(&proposed)
-            .skip(1)
-            .step_by(2)
-            .any(|(a, b)| words(target, a).ne(words(candidate, b)))
-    {
-        return Err(MonarrError::Policy(
-            "sync tool changed subtitle cues".into(),
-        ));
-    }
-    let out = replace_times(target, &times, max_offset_ms, |i, _| proposed[i].ms)?;
-    let mut offsets: Vec<_> = times
-        .iter()
-        .zip(proposed)
-        .step_by(2)
-        .map(|(a, b)| b.ms - a.ms)
-        .collect();
-    offsets.sort_unstable();
-    Ok((out, offsets[offsets.len() / 2]))
-}
-
 fn replace_times(
     target_srt: &str,
     times: &[Timestamp],
@@ -361,11 +310,9 @@ fn replace_times(
             "aligned subtitle exceeds size limit".into(),
         ));
     }
-    if vtt {
-        // Expanding a short timestamp past an hour or shrinking a short cue
-        // can violate line or duration bounds even with a valid input.
-        webvtt::parse(&out)?;
-    }
+    // Validate the final order and cue durations even when a segment
+    // boundary or a short timestamp crosses a formatting boundary.
+    timestamps(&out)?;
     Ok(out)
 }
 

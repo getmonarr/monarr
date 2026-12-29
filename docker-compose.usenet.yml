@@ -15,7 +15,7 @@ services:
 
   usenet-worker:
     # BuildKit shares the binary builder with the main service. The feature
-    # list must include usenet. The old docker/usenet image remains a reference.
+    # list must include usenet. The static Rust worker has no shell or package manager.
     build:
       context: .
       dockerfile: Dockerfile
@@ -26,13 +26,13 @@ services:
     network_mode: none
     read_only: true
     cap_drop: [ALL]
-    security_opt: [no-new-privileges:true]
+    security_opt: ["no-new-privileges:true"]
     restart: unless-stopped
     mem_limit: 768m
     pids_limit: 32
     cpus: 1.0
     healthcheck:
-      test: ["CMD", "test", "-S", "/jobs/worker.sock"]
+      test: ["CMD", "/usr/local/bin/monarr", "usenet-worker", "--healthcheck"]
       interval: 5s
       timeout: 2s
       retries: 3

@@ -45,8 +45,10 @@ fn sql_rows(conn: &rusqlite::Connection, query: &str, now: i64) -> Result<Vec<Va
 
 #[derive(Deserialize, Default)]
 struct PolicyUpdate {
+    allow_qbittorrent: Option<bool>,
     auto_publish_enabled: Option<bool>,
     auto_cross_seed_enabled: Option<bool>,
+    auto_backfill_enabled: Option<bool>,
     max_auto_publishes_per_hour: Option<u32>,
     require_probe_ok: Option<bool>,
     min_height_px: Option<u32>,
@@ -75,12 +77,28 @@ impl SwarmDb {
                 .unwrap_or_default();
             let write = update.is_some() || cryo.is_some();
             if let Some(patch) = update {
+                if let Some(allow) = patch.allow_qbittorrent {
+                    p.allowed_source_backends
+                        .retain(|b| !b.eq_ignore_ascii_case("qbittorrent"));
+                    if allow {
+                        p.allowed_source_backends.push("qbittorrent".into());
+                    }
+                }
                 if let Some(v) = patch.auto_publish_enabled {
                     p.auto_publish_enabled = v;
                 }
                 if let Some(v) = patch.auto_cross_seed_enabled {
                     p.auto_cross_seed_enabled = v;
                 }
+                if let Some(v) = patch.auto_backfill_enabled {
+                    p.auto_backfill_enabled = v;
+                }
+                let supported = p.auto_cross_seed_enabled
+                    && p.allowed_source_backends.iter().any(|b| b == "qbittorrent");
+                if !supported && patch.auto_backfill_enabled == Some(true) {
+                    return Err(policy("Automatic backfill requires matching files and eligible qBittorrent imports"));
+                }
+                p.auto_backfill_enabled &= supported;
                 if let Some(v) = patch.min_height_px {
                     p.min_height_px = (v > 0).then_some(v);
                 }
@@ -768,6 +786,14 @@ impl SwarmModule {
             .get_cached_torrent(key.clone(), None)
             .await?
         {
+            let meta = crate::backend::validate_swarm_metainfo(&cached, backend.bt_config())?;
+            if meta.info_hash_v1_hex != info_hash_v1
+                || meta.info_hash_v2_hex.as_deref() != Some(key.as_str())
+            {
+                return Err(policy(
+                    "Cached Mycelium torrent does not match the active release",
+                ));
+            }
             return Ok(cached);
         }
         if let Some(transport) = backend.live_transport_arc() {
@@ -782,22 +808,132 @@ impl SwarmModule {
 
     /// Runtime bridge facade: evaluate an imported media candidate against the persisted
     /// `SwarmIngestPolicy` and `cryo` state. Returns `Ok(None)` when disabled, unopened,
-    /// `auto_publish_enabled == false`, or `cryo == true`; returns `Err(...)` when the
+    /// both automatic actions are off, or `cryo == true`; returns `Err(...)` when the
     /// auto-ingest circuit breaker is tripped so callers can emit `SwarmAlert`.
     pub async fn auto_ingest_candidate(
         &self,
         candidate_json: Value,
         node_key: Option<&SecretString>,
     ) -> Result<Option<String>> {
+        Ok(self
+            .ingest_with_policy(candidate_json, node_key, None)
+            .await?
+            .1)
+    }
+
+    pub async fn backfill_policy(&self, node_key: &SecretString) -> Result<SwarmIngestPolicy> {
+        let backend = self
+            .backend_if_open()
+            .await
+            .ok_or_else(|| policy("Mycelium is unavailable"))?;
+        let db = backend.swarm_db();
+        let (frozen, p) = db.controls(None, None, true).await?;
+        if frozen
+            || p.circuit_breaker_paused_reason.is_some()
+            || !p.auto_cross_seed_enabled
+            || !p.allowed_source_backends.iter().any(|b| b == "qbittorrent")
+        {
+            return Err(policy(
+                "Enable eligible qBittorrent imports and matching files, and resume Mycelium first",
+            ));
+        }
+        let member = db
+            .member()
+            .await?
+            .filter(|m| m.active && !m.cryo)
+            .ok_or_else(|| policy("Active membership required"))?;
+        if ingest::query_circuit_breaker_reason(db, &member.id)
+            .await?
+            .is_some()
+            || ingest::query_active_auto_publish_flag_reason(db)
+                .await?
+                .is_some()
+        {
+            return Err(policy("Automatic sharing paused"));
+        }
+        member.signer(Some(node_key))?;
+        Ok(p)
+    }
+
+    /// Size is only a cheap prefilter. Ingest still verifies exact content.
+    pub async fn active_release_sizes(&self) -> Result<std::collections::HashSet<u64>> {
+        let backend = self
+            .backend_if_open()
+            .await
+            .ok_or_else(|| policy("Mycelium is unavailable"))?;
+        backend
+            .catalog_db()
+            .call_conn(|c| {
+                let mut q = c
+                    .prepare(
+                        "SELECT DISTINCT total_bytes FROM catalog_releases WHERE quarantined_state='active'",
+                    )
+                    .map_err(db_err)?;
+                let rows = q.query_map([], |r| r.get(0)).map_err(db_err)?;
+                rows.collect::<rusqlite::Result<_>>().map_err(db_err)
+            })
+            .await
+    }
+
+    pub async fn seeded_imports(&self) -> Result<std::collections::HashSet<String>> {
+        let backend = self
+            .backend_if_open()
+            .await
+            .ok_or_else(|| policy("Mycelium is unavailable"))?;
+        backend.swarm_db().call_conn(|c|{
+            let mut q=c.prepare("SELECT q.media_file_id FROM swarm_ingest_queue q JOIN swarm_staged_torrents t
+                ON q.published_info_hash=t.info_hash_v1 WHERE q.decision IN ('publish','cross_seed')").map_err(db_err)?;
+            let rows=q.query_map([],|r|r.get(0)).map_err(db_err)?;
+            rows.collect::<rusqlite::Result<_>>().map_err(db_err)
+        }).await
+    }
+
+    pub async fn publication_slot_available(&self, limit: u32) -> Result<bool> {
+        let backend = self
+            .backend_if_open()
+            .await
+            .ok_or_else(|| policy("Mycelium is unavailable"))?;
+        Ok(ingest::count_recent_auto_publishes(backend.swarm_db(), Utc::now()).await? < limit)
+    }
+
+    pub async fn backfill_import(
+        &self,
+        input: Value,
+        key: &SecretString,
+        expected: &SwarmIngestPolicy,
+    ) -> Result<ingest::IngestDisposition> {
+        Ok(self
+            .ingest_with_policy(input, Some(key), Some(expected))
+            .await?
+            .0)
+    }
+
+    async fn ingest_with_policy(
+        &self,
+        candidate_json: Value,
+        node_key: Option<&SecretString>,
+        expected: Option<&SwarmIngestPolicy>,
+    ) -> Result<(ingest::IngestDisposition, Option<String>)> {
+        // Serialize release lookup, signing and staging with new import events.
+        let _writer = self.ingest_lock.lock().await;
         if !self.config().enabled {
-            return Ok(None);
+            return Ok((ingest::IngestDisposition::SkippedDisabled, None));
         }
         let backend = self.ensure_opened().await?;
         let db = backend.swarm_db();
         let catalog = backend.catalog_db();
         let (cryo, policy_cfg) = db.controls(None, None, true).await?;
-        if !policy_cfg.auto_publish_enabled || cryo {
-            return Ok(None);
+        if let Some(expected) = expected {
+            if cryo
+                || expected != &policy_cfg
+                || candidate_json["source_backend"] != "qbittorrent"
+                || candidate_json["exclusive"] != false
+            {
+                return Err(policy("Backfill scope or sharing settings changed"));
+            }
+        }
+        if (!policy_cfg.auto_publish_enabled && !policy_cfg.auto_cross_seed_enabled) || cryo {
+            return Ok((ingest::IngestDisposition::SkippedDisabled, None));
         }
         let member = db
             .member()
@@ -809,8 +945,57 @@ impl SwarmModule {
             ));
         }
         let signer = member.signer(node_key)?;
-        let candidate: ingest::IngestCandidate = serde_json::from_value(candidate_json)
+        let mut candidate: ingest::IngestCandidate = serde_json::from_value(candidate_json)
             .map_err(|_| policy("invalid auto-ingest candidate payload"))?;
+        if candidate.source_backend == "qbittorrent" {
+            // The import event and the background scan may see the same file.
+            // Decide under ingest_lock so only the first one stages it.
+            let id = candidate.media_file_id.clone();
+            let staged: bool = db
+                .call_conn(move |c| {
+                    c.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM swarm_ingest_queue q
+                    JOIN swarm_staged_torrents t ON q.published_info_hash=t.info_hash_v1
+                    WHERE q.media_file_id=?1 AND q.decision IN ('publish','cross_seed'))",
+                        [id],
+                        |r| r.get(0),
+                    )
+                    .map_err(db_err)
+                })
+                .await?;
+            if staged {
+                return Ok((ingest::IngestDisposition::SkippedDisabled, None));
+            }
+            // Only the library's catalog title may be published, never the source release string.
+            let title = candidate.title.trim();
+            let low = title.to_ascii_lowercase();
+            if title.is_empty()
+                || title.len() > 220
+                || title.chars().any(char::is_control)
+                || title.contains(['/', '\\', '@', '?', '#', '=', '%'])
+                || low.contains("passkey")
+                || candidate
+                    .source_tracker_domain
+                    .as_ref()
+                    .is_some_and(|d| low.contains(&d.to_ascii_lowercase()))
+                || title
+                    .split(|c: char| !c.is_ascii_alphanumeric())
+                    .any(|t| t.len() >= 24)
+            {
+                return Err(policy("unsafe Mycelium catalog title"));
+            }
+            candidate.verify_container_magic = true;
+            if let (Some(season), Some(episode)) = (candidate.season, candidate.episode) {
+                candidate.title = format!("{title} S{season:02}E{episode:02}");
+            } else if !candidate.season_files.is_empty() {
+                let season = candidate
+                    .season
+                    .ok_or_else(|| policy("missing pack season"))?;
+                candidate.title = format!("{title} S{season:02}");
+            } else if let Some(year) = candidate.year {
+                candidate.title = format!("{title} ({year})");
+            }
+        }
         let short_len = member.swarm.len().min(16);
         let swarm_id_short = member.swarm[..short_len].to_string();
         let svc = ingest::SwarmIngestService::new(
@@ -843,24 +1028,71 @@ impl SwarmModule {
             .await?;
         match outcome.disposition {
             ingest::IngestDisposition::BlockedCircuitBreaker => Err(policy(&outcome.reason)),
-            ingest::IngestDisposition::Publish => {
-                if let (Some(manifest), Some(torrent_path)) =
-                    (&outcome.manifest, &outcome.torrent_path)
-                {
-                    if let Ok(bytes) = tokio::fs::read(torrent_path).await {
-                        let _ = catalog
-                            .put_cached_torrent(
-                                manifest.payload().raw_info_sha256.clone(),
-                                bytes,
-                                None,
-                            )
-                            .await;
+            ingest::IngestDisposition::Publish | ingest::IngestDisposition::CrossSeed => {
+                let hash = outcome
+                    .matched_info_hash
+                    .ok_or_else(|| policy("missing seed identity"))?;
+                let lookup = hash.clone();
+                let raw:String=catalog.call_conn(move|c|c.query_row(
+                    "SELECT raw_info_sha256 FROM catalog_releases WHERE info_hash_v1=?1 AND quarantined_state='active'",
+                    [lookup],|r|r.get(0)).map_err(db_err)).await?;
+                let bytes = if let Some(path) = outcome.torrent_path {
+                    tokio::fs::read(path).await?
+                } else {
+                    self.fetch_active_torrent(&raw).await?
+                };
+                let paths = self.paths().clone();
+                let cfg = backend.bt_config().clone();
+                let expected = hash.clone();
+                let digest = raw.clone();
+                let (meta, bytes) = tokio::task::spawn_blocking(move || -> Result<_> {
+                    let meta = crate::backend::validate_swarm_metainfo(&bytes, &cfg)?;
+                    if meta.info_hash_v1_hex != expected
+                        || crate::peer_transport::torrent_raw_info_sha256(&bytes)? != digest
+                    {
+                        return Err(policy("Mycelium release identity mismatch"));
+                    }
+                    crate::peer_transport::verify_assembled_seed_files(
+                        &paths.seeds_dir(),
+                        &expected,
+                        &meta,
+                    )?;
+                    ingest::persist_swarm_torrent_0600(&paths.torrents_dir(), &expected, &bytes)?;
+                    Ok((meta, bytes))
+                })
+                .await
+                .map_err(|_| policy("Mycelium seed verification interrupted"))??;
+                catalog.put_cached_torrent(raw, bytes, None).await?;
+                let count = meta.pieces_v1.len();
+                let bits = monarr_bt::mycelium::Bitfield::full(count);
+                db.call_conn(move|c|{
+                    let inserted=c.execute("INSERT INTO swarm_staged_torrents
+                        (info_hash_v1,info_hash_v2,total_bytes,added_at,state,total_pieces,verified_pieces,verified_map,generation)
+                        SELECT ?1,?2,?3,unixepoch(),'seeding',?4,?4,?5,lower(hex(randomblob(16)))
+                        FROM swarm_controls WHERE singleton=1 AND cryo=0 ON CONFLICT DO NOTHING",
+                        params![meta.info_hash_v1_hex,meta.info_hash_v2_hex,meta.total_size,count,bits.as_bytes()]).map_err(db_err)?;
+                    if inserted==0 && !c.query_row("SELECT EXISTS(SELECT 1 FROM swarm_staged_torrents WHERE info_hash_v1=?1 AND state='seeding')",[meta.info_hash_v1_hex],|r|r.get::<_,bool>(0)).map_err(db_err)?{
+                        return Err(policy("Mycelium frozen or transfer already staged"));
+                    }
+                    Ok(())
+                }).await?;
+                // Only the original publisher may announce this signed manifest.
+                if outcome.disposition == ingest::IngestDisposition::Publish {
+                    if let Some(bridge) = self.capmail_bridge_if_open().await {
+                        let (frozen, current) = db.controls(None, None, true).await?;
+                        if !frozen
+                            && current.auto_publish_enabled
+                            && current
+                                .allowed_source_backends
+                                .contains(&candidate.source_backend)
+                        {
+                            bridge.announce_release(&hash).await?;
+                        }
                     }
                 }
-                Ok(outcome.matched_info_hash)
+                Ok((outcome.disposition, Some(hash)))
             }
-            ingest::IngestDisposition::CrossSeed => Ok(outcome.matched_info_hash),
-            _ => Ok(None),
+            _ => Ok((outcome.disposition, None)),
         }
     }
 }

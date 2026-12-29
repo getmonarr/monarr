@@ -536,7 +536,7 @@ impl MonarrSwarmBackend {
                     .prepare(
                         "SELECT info_hash_v1, info_hash_v2, total_bytes, added_at,
                                 state, downloaded_bytes, uploaded_bytes,
-                                verified_pieces, total_pieces, last_error, verified_map
+                                verified_pieces, total_pieces, last_error, verified_map, submission_marker
                          FROM swarm_staged_torrents WHERE ?1 IS NULL OR info_hash_v1=?1
                          ORDER BY added_at, info_hash_v1",
                     )
@@ -604,6 +604,7 @@ impl MonarrSwarmBackend {
 
                                 backend: TransferBackendKind::MonarrSwarm,
                                 instance_id: "monarr_swarm".into(),
+                                tags: row.get::<_,Option<String>>(11)?.into_iter().collect(),
                                 state,
                                 client_state,
                                 error_message,
@@ -827,11 +828,44 @@ impl TransferBackend for MonarrSwarmBackend {
             .pop())
     }
 
+    async fn piece_states(&self, info_hash: &str) -> Result<Vec<u8>> {
+        use monarr_bt::mycelium::Bitfield;
+        let key = info_hash.trim().to_ascii_lowercase();
+        self.swarm_db.call_conn(move |conn|{
+            let (n,have,map):(usize,usize,Option<Vec<u8>>)=conn.query_row(
+                "SELECT total_pieces,verified_pieces,verified_map FROM swarm_staged_torrents WHERE info_hash_v1=?1",
+                [key], |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))
+            ).map_err(|e|match e{rusqlite::Error::QueryReturnedNoRows=>MonarrError::NotFound("Mycelium transfer not found".into()),other=>stage_db_error(other)})?;
+            if n>monarr_metainfo::metainfo::MAX_TORRENT_PIECES || have>n{return Err(MonarrError::Policy("invalid Mycelium piece counts".into()));}
+            let bits=match map {
+                Some(bytes) if !bytes.is_empty()=>Bitfield::from_wire_bytes(&bytes,n)?,
+                _ if have==0=>Bitfield::new(n),
+                _ if have==n=>Bitfield::full(n),
+                _=>return Err(MonarrError::Policy("Recheck to rebuild the Mycelium piece map".into())),
+            };
+            if bits.count_ones()!=have{return Err(MonarrError::Policy("inconsistent Mycelium piece map".into()));}
+            Ok((0..n).map(|i|if bits.has(i as u32){2}else{0}).collect())
+        }).await
+    }
+
     async fn inspect_transfer(&self, info_hash: &str) -> Result<monarr_core::TransferDetailView> {
         let info = self
             .get_transfer(info_hash)
             .await?
             .ok_or_else(|| MonarrError::NotFound("staged swarm torrent not found".into()))?;
+        // A completed catalog grab needs the verified, absolute file inventory
+        // for import. Keep ordinary listings and unbound seeds display-only.
+        let info = if !info.tags.is_empty()
+            && info.progress == 1.0
+            && info.state == TransferState::Seeding
+        {
+            self.staged(Some(info.info_hash), true)
+                .await?
+                .pop()
+                .ok_or_else(|| MonarrError::NotFound("staged swarm torrent not found".into()))?
+        } else {
+            info
+        };
         Ok(monarr_core::TransferDetailView {
             infohash_v1: Some(info.info_hash.clone()),
             info_hash_v2: info.info_hash_v2.clone(),
@@ -863,6 +897,17 @@ impl TransferBackend for MonarrSwarmBackend {
         let key = hash.clone();
         let generation = uuid::Uuid::new_v4().simple().to_string();
         let initial_generation = generation.clone();
+        // Preserve only the local submission receipt across polls and restarts.
+        // Never copy arbitrary indexer tags into swarm metadata.
+        let marker = req
+            .tags
+            .iter()
+            .rev()
+            .find(|tag| {
+                tag.strip_prefix("monarr-")
+                    .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
+            })
+            .cloned();
         self.swarm_db
             .call_conn(move |conn| {
                 let tx = conn.transaction().map_err(stage_db_error)?;
@@ -870,9 +915,9 @@ impl TransferBackend for MonarrSwarmBackend {
                     .execute(
                         "INSERT INTO swarm_staged_torrents(
                             info_hash_v1, info_hash_v2, total_bytes, added_at,
-                            state, total_pieces, generation
+                            state, total_pieces, generation, submission_marker
                          )
-                         SELECT ?1,?2,?3,?4,?5,?6,?7 FROM swarm_controls WHERE singleton=1 AND cryo=0
+                         SELECT ?1,?2,?3,?4,?5,?6,?7,?8 FROM swarm_controls WHERE singleton=1 AND cryo=0
                          ON CONFLICT DO NOTHING",
                         params![
                             key,
@@ -880,7 +925,7 @@ impl TransferBackend for MonarrSwarmBackend {
                             meta.total_size,
                             Utc::now().timestamp(),
                             initial_state,
-                            total_pieces, initial_generation,
+                            total_pieces, initial_generation, marker,
                         ],
                     )
                     .map_err(stage_db_error)?;
@@ -905,12 +950,27 @@ impl TransferBackend for MonarrSwarmBackend {
 
     async fn add_bound_transfer(
         &self,
-        _req: AddTransferRequest,
+        req: AddTransferRequest,
     ) -> std::result::Result<TransferInfo, monarr_core::traits::TransferSubmissionError> {
-        // An automatic grab must never treat local metadata staging as a transfer receipt.
-        Err(monarr_core::traits::TransferSubmissionError::Rejected(
-            transport_unavailable(),
-        ))
+        use monarr_core::traits::TransferSubmissionError::Rejected;
+        // A paused staging row alone is never a receipt for an automated grab.
+        if req.paused || self.current_transport().is_none() {
+            return Err(Rejected(transport_unavailable()));
+        }
+        let meta = validate_swarm_request(&req, &self.bt_cfg)
+            .map_err(Rejected)?
+            .ok_or_else(|| Rejected(transport_unavailable()))?;
+        let TransferSource::TorrentBytes(raw) = &req.source else {
+            return Err(Rejected(transport_unavailable()));
+        };
+        let manifest:String=self.catalog_db.call_conn(move|c|{
+            c.query_row("SELECT manifest_json FROM catalog_releases WHERE info_hash_v1=?1 AND info_hash_v2=?2 AND quarantined_state='active'",
+              params![meta.info_hash_v1_hex,meta.info_hash_v2_hex],|r|r.get(0)).map_err(stage_db_error)
+        }).await.map_err(Rejected)?;
+        let release = crate::catalog::ReleaseManifest::from_bounded_json(manifest.as_bytes())
+            .map_err(Rejected)?;
+        crate::catalog::verify_torrent_for_manifest(release.payload(), raw).map_err(Rejected)?;
+        self.add_transfer(req).await.map_err(Into::into)
     }
 
     async fn reannounce_transfer(&self, _info_hash: &str) -> Result<()> {

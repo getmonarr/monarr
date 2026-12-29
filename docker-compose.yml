@@ -7,8 +7,8 @@ services:
       dockerfile: Dockerfile
       args:
         MONARR_FEATURES: ${MONARR_FEATURES:-full}
-        MONARR_USENET_TOOLS: ${MONARR_USENET_TOOLS:-false}
-        MONARR_MEDIA_TOOLS: ${MONARR_MEDIA_TOOLS:-false}
+        MONARR_FFMPEG: ${MONARR_FFMPEG:-true}
+        MONARR_USENET_SANDBOX: ${MONARR_USENET_SANDBOX:-false}
         MONARR_GIT_SHA: ${MONARR_GIT_SHA:-}
         MONARR_BUILD_UTC: ${MONARR_BUILD_UTC:-}
         SOURCE_DATE_EPOCH: ${SOURCE_DATE_EPOCH:-}
@@ -18,8 +18,8 @@ services:
     stop_grace_period: 25s
     cap_drop:
       - ALL
-    # Minimal caps required for entrypoint volume ownership fixups and setpriv privilege drop to PUID:PGID.
-    # KILL lets root tini forward SIGTERM to Monarr after it drops to PUID; without it `docker stop`
+    # Minimal caps required for entrypoint volume ownership fixups and Rust privilege drop to PUID:PGID.
+    # KILL lets the root Rust supervisor forward SIGTERM to Monarr after it drops to PUID; without it `docker stop`
     # ends in SIGKILL and the shutdown path (WAL truncation) never runs.
     cap_add:
       - CHOWN
@@ -75,7 +75,7 @@ services:
       # Only uncomment temporarily for Transition Studio discovery or route through a read-only socket proxy:
       # - /var/run/docker.sock:/var/run/docker.sock:ro
     healthcheck:
-      test: ["CMD-SHELL", "PORT=\"$${MONARR_BIND##*:}\"; curl -fsS \"http://127.0.0.1:$${PORT:-8787}/readyz\" >/dev/null || exit 1"]
+      test: ["CMD", "/usr/local/bin/monarr", "healthcheck"]
       interval: 30s
       timeout: 5s
       retries: 3
@@ -85,9 +85,9 @@ services:
   # Mode B (Default Docker Sidecar): Unmodified qBittorrent-nox v5.3.1 (WebAPI 2.16.2)
   # Enable with: docker compose --profile qbit up -d
   #
-  # License boundary: the Monarr binary is 100% MIT/Apache-2.0 pure Rust with zero GPLv3+
-  # binaries; the official container image aggregates unmodified Debian `ffmpeg` (and optional
-  # `par2`) out-of-process and omits `qbittorrent-nox`. This profile pulls upstream qBittorrent directly.
+  # Both qBittorrent and Transmission are permanent independent integrations.
+  # This profile pulls upstream qBittorrent for the private tracker route.
+  # Mycelium transfers run on MonarrBT inside Monarr.
   #
   # Connect from Monarr via: http://qbittorrent:8080 (same Compose bridge network).
   # Pre-create & chown host dirs before first start when running non-root (`user:` below):

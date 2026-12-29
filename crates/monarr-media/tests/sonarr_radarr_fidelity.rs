@@ -765,6 +765,7 @@ async fn public_tv_import_retains_shared_episode_file_when_only_one_episode_upgr
             roots: Some(vec![tv_root.clone()]),
             sync_arr: Some(false),
             dry_run: Some(false),
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -961,6 +962,7 @@ async fn assert_movie_dual_versions_durable(
             roots: Some(vec![movie_root.to_path_buf()]),
             sync_arr: Some(false),
             dry_run: Some(false),
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -1585,6 +1587,7 @@ async fn season_pack_import_and_inode_hnr_safety_on_upgrade_and_rename() {
             roots: Some(vec![tv_root.clone()]),
             sync_arr: Some(false),
             dry_run: Some(false),
+            ..Default::default()
         })
         .await
         .unwrap();

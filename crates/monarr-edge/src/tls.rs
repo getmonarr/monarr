@@ -437,10 +437,8 @@ mod tests {
 
     #[test]
     fn redirect_blocks_open_redirect_public_ip_and_non_slash_targets() {
-        let allowed = normalize_allowed_hosts(&[
-            "monarr.example.com".to_string(),
-            "*.home.arpa".to_string(),
-        ]);
+        let allowed =
+            normalize_allowed_hosts(&["monarr.example.com".to_string(), "*.home.arpa".to_string()]);
 
         // Open-redirect host smuggling attempts must return 400
         for bad_host in [
@@ -453,7 +451,8 @@ mod tests {
             "169.254.169.254",
             "",
         ] {
-            let resp = build_redirect_response(&Method::GET, bad_host, "/app", 8443, &allowed, None);
+            let resp =
+                build_redirect_response(&Method::GET, bad_host, "/app", 8443, &allowed, None);
             assert_eq!(
                 resp.status(),
                 StatusCode::BAD_REQUEST,
@@ -506,7 +505,10 @@ mod tests {
     fn redirect_serves_acme_http01_before_308_and_validates_tokens() {
         let allowed = normalize_allowed_hosts(&["monarr.example.com".to_string()]);
         let store = crate::acme::AcmeChallengeStore::new();
-        store.insert("Tok_123-abc".to_string(), "Tok_123-abc.thumbprint".to_string());
+        store.insert(
+            "Tok_123-abc".to_string(),
+            "Tok_123-abc.thumbprint".to_string(),
+        );
 
         let resp = build_redirect_response(
             &Method::GET,
@@ -560,7 +562,14 @@ mod tests {
         let gen = |cert: &Path, key: &Path| {
             let raw_key = key.with_extension("raw.pem");
             let k = std::process::Command::new("openssl")
-                .args(["ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out"])
+                .args([
+                    "ecparam",
+                    "-name",
+                    "prime256v1",
+                    "-genkey",
+                    "-noout",
+                    "-out",
+                ])
                 .arg(&raw_key)
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())

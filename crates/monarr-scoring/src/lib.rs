@@ -78,7 +78,56 @@ pub use trash_sync::{
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use std::sync::OnceLock;
+use std::collections::{HashMap, VecDeque};
+use std::sync::{LazyLock, Mutex, OnceLock};
+
+struct BoundedExactRegexCache {
+    map: HashMap<String, Option<Regex>>,
+    order: VecDeque<String>,
+}
+
+impl Default for BoundedExactRegexCache {
+    fn default() -> Self {
+        Self {
+            map: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+}
+
+impl BoundedExactRegexCache {
+    fn get_or_compile(&mut self, pat: &str) -> Option<Regex> {
+        if let Some(cached) = self.map.get(pat) {
+            return cached.clone();
+        }
+        let compiled = Regex::new(pat).ok();
+        while self.map.len() >= MAX_REGEX_CACHE_ENTRIES {
+            if let Some(oldest) = self.order.pop_front() {
+                self.map.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        self.order.push_back(pat.to_string());
+        self.map.insert(pat.to_string(), compiled.clone());
+        compiled
+    }
+}
+
+static EXACT_REGEX_CACHE: LazyLock<Mutex<BoundedExactRegexCache>> =
+    LazyLock::new(|| Mutex::new(BoundedExactRegexCache::default()));
+
+fn cached_exact_regex(pat: &str) -> Option<Regex> {
+    if let Ok(mut guard) = EXACT_REGEX_CACHE.lock() {
+        return guard.get_or_compile(pat);
+    }
+    Regex::new(pat).ok()
+}
+
+#[cfg(test)]
+fn exact_regex_cache_len() -> usize {
+    EXACT_REGEX_CACHE.lock().map(|g| g.map.len()).unwrap_or(0)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -880,14 +929,13 @@ pub fn parse_release(raw_title: &str) -> ParsedRelease {
     );
 
     let mut clean = raw_title.replace(['.', '_'], " ");
+    let mut clean_lower = clean.to_ascii_lowercase();
     for marker in [
-        "2160p", "1080p", "720p", "480p", "REMUX", "BluRay", "WEB-DL", "FLAC",
+        "2160p", "1080p", "720p", "480p", "remux", "bluray", "web-dl", "flac",
     ] {
-        if let Some(pos) = clean
-            .to_ascii_lowercase()
-            .find(&marker.to_ascii_lowercase())
-        {
+        if let Some(pos) = clean_lower.find(marker) {
             clean.truncate(pos);
+            clean_lower.truncate(pos);
         }
     }
     if let Some(cap) = re_se().find(&clean) {
@@ -1001,7 +1049,7 @@ pub fn evaluate_release(raw_title: &str, profile: &QualityProfile) -> ScoreExpla
     let mut custom_format_score = 0i32;
     let mut hits = Vec::new();
     for rule in &profile.custom_formats {
-        let Ok(re) = Regex::new(&rule.pattern) else {
+        let Some(re) = cached_exact_regex(&rule.pattern) else {
             continue;
         };
         if re.is_match(raw_title) {
@@ -1251,5 +1299,22 @@ mod tests {
         );
         assert!(m4b_hit.accepted);
         assert!(m4b_hit.meets_cutoff);
+    }
+
+    #[test]
+    fn evaluate_release_reuses_exact_regex_cache_and_preserves_clean_title() {
+        let profile = QualityProfile::preset("audiobook-mp3");
+        let _ = evaluate_release("Title.One.Unabridged.MP3-GRP", &profile);
+        let len_after_first = exact_regex_cache_len();
+        assert!(len_after_first >= profile.custom_formats.len());
+        for _ in 0..50 {
+            let res = evaluate_release("Title.Two.Unabridged.MP3-GRP", &profile);
+            assert!(res.accepted);
+            assert!(res.meets_cutoff);
+        }
+        assert_eq!(exact_regex_cache_len(), len_after_first);
+
+        let parsed = parse_release("Some.Movie.2024.1080p.BluRay.x264-GRP");
+        assert_eq!(parsed.clean_title, "Some Movie 2024");
     }
 }

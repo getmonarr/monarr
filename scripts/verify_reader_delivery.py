@@ -32,6 +32,7 @@ import http.server
 import json
 import os
 import secrets
+import shutil
 import socketserver
 import sqlite3
 import subprocess
@@ -277,9 +278,28 @@ def query_sqlite_ro_wal(
     params: tuple[Any, ...] = (),
     *,
     confined_root: Path | None = None,
+    stopped_fixture: bool = False,
 ) -> list[tuple[Any, ...]]:
     """Query an existing SQLite DB in WAL-aware read-only mode (`PRAGMA query_only=ON`)."""
     path = _validate_confined_sqlite_path(db_path, confined_root=confined_root)
+    # macOS SQLite can fail to read a checkpointed WAL-mode file without its
+    # sidecars. Only a stopped, confined fixture may use the immutable reader.
+    if stopped_fixture and confined_root is not None and not any(
+        os.path.lexists(f"{path}{suffix}") for suffix in ("-wal", "-journal")
+    ):
+        if os.path.lexists(f"{path}-shm"):
+            # The last CLI can leave just the shared-memory index. Keep it
+            # untouched and read a private copy of the checkpointed database.
+            with tempfile.TemporaryDirectory(dir=confined_root) as temp:
+                snapshot = Path(temp) / "snapshot.db"
+                shutil.copyfile(path, snapshot)
+                rows = vab.query_sqlite_ro(snapshot, sql, params)
+            if any(os.path.lexists(f"{path}{suffix}") for suffix in ("-wal", "-journal")):
+                raise AssertionError("SQLite journal appeared during a stopped fixture read")
+        else:
+            rows = vab.query_sqlite_ro(path, sql, params)
+        _validate_confined_sqlite_path(path, confined_root=confined_root)
+        return rows
     uri = f"{path.as_uri()}?mode=ro"
     conn = sqlite3.connect(uri, uri=True)
     try:
@@ -317,12 +337,13 @@ def assert_receipt_count(
     *,
     confined_root: Path | None = None,
 ) -> None:
-    """Assert `reader_deliveries` row count using the WAL-aware read-only verifier."""
+    """Check receipt count after the fixture's daemon and CLI have exited."""
     rows = query_sqlite_ro_wal(
         db_path,
         "SELECT COUNT(*) FROM reader_deliveries",
         (),
         confined_root=confined_root,
+        stopped_fixture=True,
     )
     if rows != [(expected_receipt_count,)]:
         raise AssertionError(
@@ -340,25 +361,47 @@ def verify_wal_ro_verifier_regression(tmp_root: Path) -> None:
     conn = sqlite3.connect(db_file)
     try:
         conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA wal_autocheckpoint=0")
         conn.execute("CREATE TABLE reader_deliveries (id INTEGER PRIMARY KEY)")
+        conn.execute("INSERT INTO reader_deliveries DEFAULT VALUES")
         conn.commit()
+        pending = fingerprint_sqlite_state(db_file, confined_root=selftest_dir)
+        if pending[1] is None:
+            raise AssertionError("wal-regression: expected a pending WAL")
+        assert_receipt_count(db_file, 1, "wal-regression-pending", confined_root=selftest_dir)
+        if fingerprint_sqlite_state(db_file, confined_root=selftest_dir) != pending:
+            raise AssertionError("wal-regression: query modified the pending WAL or database")
+        conn.execute("DELETE FROM reader_deliveries")
+        conn.commit()
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
     finally:
         conn.close()
 
     wal_file = Path(f"{os.fspath(db_file)}-wal")
     shm_file = Path(f"{os.fspath(db_file)}-shm")
     if os.path.lexists(wal_file):
+        if wal_file.stat().st_size:
+            raise AssertionError("wal-regression: checkpoint left a nonempty WAL")
         wal_file.unlink()
     if os.path.lexists(shm_file):
         shm_file.unlink()
 
     fp_before = fingerprint_sqlite_state(db_file, confined_root=selftest_dir)
+    assert_receipt_count(db_file, 0, "wal-regression-checkpointed", confined_root=selftest_dir)
+    vab.assert_no_sqlite_sidecars(db_file, context="checkpointed delivery fixture")
+    if fingerprint_sqlite_state(db_file, confined_root=selftest_dir) != fp_before:
+        raise AssertionError("wal-regression: query modified the checkpointed database")
+
+    # A leftover index alone must not require creating a WAL in the fixture.
+    shm_file.write_bytes(b"\x00" * 32)
+    os.chmod(shm_file, 0o600)
+    assert_receipt_count(db_file, 0, "wal-regression-index-only", confined_root=selftest_dir)
+    if os.path.lexists(wal_file) or shm_file.read_bytes() != b"\x00" * 32:
+        raise AssertionError("wal-regression: query modified the index-only fixture")
 
     # Empty -wal (length 0) and -shm must be allowed and fingerprint identically to absent -wal.
     wal_file.write_bytes(b"")
-    shm_file.write_bytes(b"\x00" * 32)
     os.chmod(wal_file, 0o600)
-    os.chmod(shm_file, 0o600)
     fp_empty_wal = fingerprint_sqlite_state(db_file, confined_root=selftest_dir)
     if fp_empty_wal != fp_before:
         raise AssertionError("wal-regression: empty WAL and -shm changed persistent fingerprint")
@@ -1114,6 +1157,7 @@ def run_verification(binary: str, keep_temp: bool) -> None:
             "FROM reader_deliveries WHERE state != 'confirmed'",
             (),
             confined_root=data_dir,
+            stopped_fixture=True,
         )
         if (
             len(claimed_rows) != 1
@@ -1145,6 +1189,7 @@ def run_verification(binary: str, keep_temp: bool) -> None:
             "FROM reader_deliveries WHERE state != 'confirmed'",
             (),
             confined_root=data_dir,
+            stopped_fixture=True,
         )
         if status_rows != claimed_rows:
             raise AssertionError(
@@ -1181,6 +1226,7 @@ def run_verification(binary: str, keep_temp: bool) -> None:
             "FROM reader_deliveries WHERE state != 'confirmed'",
             (),
             confined_root=data_dir,
+            stopped_fixture=True,
         )
         if retry_rows != claimed_rows:
             raise AssertionError(

@@ -16,6 +16,11 @@ docker/assistant/agy-guard
 docker/assistant/__pycache__/
 *.pyc
 monarr-data/
+# Default Compose mounts contain credentials, client state and private media.
+/config/
+/data/
+/qbit-config/
+/gluetun/
 docs/plans/
 .env
 .env.*

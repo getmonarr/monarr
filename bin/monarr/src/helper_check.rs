@@ -18,23 +18,24 @@ const BENIGN_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HelperKind {
     Ffmpeg,
+    #[cfg(test)]
     Ffprobe,
-    Par2,
 }
 
 impl HelperKind {
     const fn name(self) -> &'static str {
         match self {
             Self::Ffmpeg => "ffmpeg",
+            #[cfg(test)]
             Self::Ffprobe => "ffprobe",
-            Self::Par2 => "par2",
         }
     }
 
     const fn version_arg(self) -> &'static str {
         match self {
-            Self::Ffmpeg | Self::Ffprobe => "-version",
-            Self::Par2 => "-V",
+            Self::Ffmpeg => "-version",
+            #[cfg(test)]
+            Self::Ffprobe => "-version",
         }
     }
 }
@@ -76,6 +77,76 @@ impl HelperCheckEntry {
 #[derive(Debug, Clone, Serialize)]
 struct HelperCheckReport {
     helpers: Vec<HelperCheckEntry>,
+    runtime: serde_json::Value,
+}
+
+/// Report build and file-config facts separately. This command deliberately
+/// does not start a fleet, open the live database, load a model, run a hook
+/// or contact an operator-configured provider. Never reflect free-form config.
+fn runtime_dependencies(cfg: &MonarrConfig) -> serde_json::Value {
+    let clients = &cfg.clients;
+    let qbit = clients
+        .qbittorrent
+        .iter()
+        .chain(&clients.qbittorrent_instances);
+    let transmission =
+        usize::from(clients.transmission.is_some()) + clients.transmission_instances.len();
+    let processing = &cfg.usenet.processing;
+    let curator = &cfg.horizon.curator;
+    let schedule = match curator.backend.trim().to_ascii_lowercase().as_str() {
+        _ if !curator.enabled => "off",
+        "disabled" => "off",
+        "native" => "built_in",
+        "agy" | "codex" | "claude" | "cli" => "external_cli",
+        "ollama" | "http" => "external_service",
+        _ => "unknown",
+    };
+    serde_json::json!({
+        "compiled": {
+            "external_clients": cfg!(feature = "bt-external"),
+            "monarrbt": cfg!(feature = "swarm"),
+            "archive": cfg!(feature = "archive"),
+            "usenet": cfg!(feature = "usenet"),
+            "subtitle_sync": cfg!(feature = "media-subtitles"),
+            "speech": cfg!(feature = "native-speech"),
+            "speech_metal": cfg!(all(feature = "native-speech", target_os = "macos", target_arch = "aarch64")),
+            "calibre": cfg!(feature = "media-books"),
+            "playback": cfg!(feature = "mediaserver"),
+            "live_tv": cfg!(feature = "live-tv"),
+            "media_feeds": cfg!(feature = "media-feeds"),
+            "integrity": cfg!(feature = "integrity"),
+            "transcode_jobs": cfg!(feature = "transcode"),
+            "indexers": cfg!(feature = "indexers"),
+            "diagnosis": cfg!(feature = "web"),
+            "curator": cfg!(feature = "horizon")
+        },
+        "file_config": {
+            "external_clients_enabled": cfg.modules.is_enabled(ModuleId::BtExternal),
+            "qbittorrent_instances": qbit.clone().count(),
+            "qbittorrent_vpn_guard_instances": qbit.filter(|c| c.require_vpn_bound || c.require_vpn_interface.is_some()).count(),
+            "transmission_instances": transmission,
+            "mycelium_enabled": cfg.modules.is_enabled(ModuleId::Swarm),
+            "usenet_processing_enabled": cfg.modules.is_enabled(ModuleId::Usenet) && processing.enabled,
+            "usenet_worker_configured": processing.worker_dir.is_some(),
+            "external_completion_hook_configured": processing.completion_hook.is_some(),
+            "browser_service_configured": cfg.indexers_proxy.flaresolverr_url.is_some(),
+            "browser_opt_in_indexers": cfg.indexers.iter().filter(|i| i.enabled && i.flaresolverr_enabled).count(),
+            "builtin_diagnosis": cfg.web.assistant_builtin_diagnosis,
+            "schedule_review": schedule
+        },
+        // Expose only fixed choices and override flags. Checking a path or
+        // running a program supplied by the environment is outside this probe.
+        "environment": {
+            "caption_ffmpeg_override_set": std::env::var_os("MONARR_CAPTION_FFMPEG").is_some(),
+            "speech_backend": monarr_probe::decode::speech_backend().unwrap_or("invalid"),
+            "speech_models_override_set": std::env::var_os("MONARR_WHISPER_MODELS").is_some(),
+            "retired_whisper_cli_override_set": std::env::var_os("MONARR_WHISPER_CLI").is_some()
+        },
+        "retired_executables": [
+            "ffprobe", "yt-dlp", "deno", "whisper-cli", "alass", "ffsubsync",
+            "calibredb", "bsdtar", "par2", "setsid"
+        ]
+    })
 }
 
 fn resolve_gate(consumers: &[(bool, bool)]) -> (bool, bool) {
@@ -84,10 +155,10 @@ fn resolve_gate(consumers: &[(bool, bool)]) -> (bool, bool) {
     (enabled, compiled)
 }
 
-/// Explicitly check configured, enabled external `ffmpeg`, `ffprobe`, and `par2` helpers
-/// using read-only `-version` / `-V` probes and before/after SHA-256 verification.
-pub(crate) async fn run(cfg: &MonarrConfig) -> Result<serde_json::Value> {
-    let (ffmpeg_enabled, ffmpeg_compiled) = resolve_gate(&[
+/// These three settings can name different programs. Never probe a disabled
+/// consumer's path, and only run a shared version probe once per invocation.
+async fn ffmpeg_checks(cfg: &MonarrConfig) -> (HelperCheckEntry, serde_json::Value) {
+    let shared = resolve_gate(&[
         (
             cfg.modules.is_enabled(ModuleId::Transcode),
             cfg!(feature = "transcode"),
@@ -96,80 +167,79 @@ pub(crate) async fn run(cfg: &MonarrConfig) -> Result<serde_json::Value> {
             cfg.modules.is_enabled(ModuleId::MediaServer),
             cfg!(feature = "mediaserver"),
         ),
-    ]);
-    let ffprobe_same_bin_for_integrity = cfg.media.ffprobe_bin.trim() == "ffprobe";
-    let (ffprobe_enabled, ffprobe_compiled) = resolve_gate(&[
         (
-            cfg.modules.is_enabled(ModuleId::MediaTv),
-            cfg!(feature = "media-tv"),
-        ),
-        (
-            cfg.modules.is_enabled(ModuleId::MediaMovies),
-            cfg!(feature = "media-movies"),
-        ),
-        (
-            cfg.modules.is_enabled(ModuleId::MediaMusic),
-            cfg!(feature = "media-music"),
-        ),
-        (
-            cfg.modules.is_enabled(ModuleId::MediaBooks),
-            cfg!(feature = "media-books"),
-        ),
-        (
-            cfg.modules.is_enabled(ModuleId::MediaIllustrated),
-            cfg!(feature = "media-illustrated"),
-        ),
-        (
-            cfg.modules.is_enabled(ModuleId::Transcode),
-            cfg!(feature = "transcode"),
-        ),
-        (
-            cfg.modules.is_enabled(ModuleId::Integrity) && ffprobe_same_bin_for_integrity,
+            cfg.modules.is_enabled(ModuleId::Integrity),
             cfg!(feature = "integrity"),
         ),
     ]);
+    let consumers = [
+        ("mediaserver", shared, &cfg.mediaserver.ffmpeg_bin),
+        (
+            "live_tv",
+            (
+                cfg.modules.is_enabled(ModuleId::LiveTv),
+                cfg!(feature = "live-tv"),
+            ),
+            &cfg.arr.live_tv.ffmpeg_bin,
+        ),
+        (
+            "media_feeds",
+            (
+                cfg.modules.is_enabled(ModuleId::MediaFeeds),
+                cfg!(feature = "media-feeds"),
+            ),
+            &cfg.arr.feeds.ffmpeg_bin,
+        ),
+    ];
+    let mut previous = std::collections::BTreeMap::<&str, HelperCheckEntry>::new();
+    let mut details = serde_json::Map::new();
+    let mut primary = None;
+    for (name, (enabled, compiled), bin) in consumers {
+        let entry = if let Some(known) = previous.get(bin.as_str()).filter(|_| enabled && compiled)
+        {
+            known.clone()
+        } else {
+            let result =
+                check_helper(HelperKind::Ffmpeg, enabled, compiled, bin, CHECK_TIMEOUT).await;
+            if enabled && compiled {
+                previous.insert(bin, result.clone());
+            }
+            result
+        };
+        details.insert(name.into(), serde_json::json!(&entry));
+        if enabled && primary.is_none() {
+            primary = Some(entry);
+        }
+    }
+    (
+        primary.unwrap_or_else(|| HelperCheckEntry::unverified("ffmpeg", false, "disabled")),
+        serde_json::Value::Object(details),
+    )
+}
+
+/// Keep the legacy report slots for compatibility without searching for PAR2
+/// or FFprobe executables.
+pub(crate) async fn run(cfg: &MonarrConfig) -> Result<serde_json::Value> {
+    let (ffmpeg, consumers) = ffmpeg_checks(cfg).await;
+    let mut runtime = runtime_dependencies(cfg);
+    runtime["ffmpeg"] = consumers;
     let par2_enabled = cfg.modules.is_enabled(ModuleId::Usenet)
         && cfg.usenet.verify_par2
         && cfg.usenet.processing.enabled;
 
-    let ffmpeg = check_helper(
-        HelperKind::Ffmpeg,
-        ffmpeg_enabled,
-        ffmpeg_compiled,
-        &cfg.mediaserver.ffmpeg_bin,
-        CHECK_TIMEOUT,
-    )
-    .await;
+    let ffprobe = HelperCheckEntry::unverified("ffprobe", false, "disabled");
 
-    let ffprobe = check_helper(
-        HelperKind::Ffprobe,
-        ffprobe_enabled,
-        ffprobe_compiled,
-        &cfg.media.ffprobe_bin,
-        CHECK_TIMEOUT,
-    )
-    .await;
-
-    let par2 =
-        if par2_enabled && cfg!(feature = "usenet") && cfg.usenet.processing.worker_dir.is_some() {
-            HelperCheckEntry::unverified(
-                HelperKind::Par2.name(),
-                true,
-                "held: dedicated external worker_dir configured",
-            )
-        } else {
-            check_helper(
-                HelperKind::Par2,
-                par2_enabled,
-                cfg!(feature = "usenet"),
-                &cfg.usenet.processing.par2_bin,
-                CHECK_TIMEOUT,
-            )
-            .await
-        };
+    let par2 = if !par2_enabled {
+        HelperCheckEntry::unverified("par2", false, "disabled")
+    } else if !cfg!(feature = "usenet") {
+        HelperCheckEntry::unverified("par2", false, "feature not compiled")
+    } else {
+        HelperCheckEntry::unverified("par2", false, "built-in monarr-par2 selected")
+    };
 
     Ok(serde_json::to_value(HelperCheckReport {
         helpers: vec![ffmpeg, ffprobe, par2],
+        runtime,
     })?)
 }
 
@@ -186,13 +256,6 @@ async fn check_helper(
     }
     if !feature_compiled {
         return HelperCheckEntry::unverified(name, true, "held: feature not compiled");
-    }
-    if kind == HelperKind::Par2 && configured_bin.trim() == "monarr-par2" {
-        return HelperCheckEntry::unverified(
-            name,
-            true,
-            "held: built-in monarr-par2 is unavailable for external proof",
-        );
     }
     if matches!(configured_bin.trim(), "monarr-archive" | "monarr-par2") {
         return HelperCheckEntry::unverified(name, true, "held: invalid helper executable");
@@ -422,22 +485,12 @@ async fn run_version_probe(
     }
 }
 
-fn parse_tool_version(kind: HelperKind, stdout: &[u8], stderr: &[u8]) -> Option<String> {
+fn parse_tool_version(kind: HelperKind, stdout: &[u8], _stderr: &[u8]) -> Option<String> {
     let out_str = std::str::from_utf8(stdout).ok()?;
     match kind {
         HelperKind::Ffmpeg => parse_prefixed_version(out_str, &["ffmpeg version "]),
+        #[cfg(test)]
         HelperKind::Ffprobe => parse_prefixed_version(out_str, &["ffprobe version "]),
-        HelperKind::Par2 => {
-            let prefixes = [
-                "par2cmdline-turbo version ",
-                "par2cmdline version ",
-                "par2 version ",
-            ];
-            parse_prefixed_version(out_str, &prefixes).or_else(|| {
-                let err_str = std::str::from_utf8(stderr).ok()?;
-                parse_prefixed_version(err_str, &prefixes)
-            })
-        }
     }
 }
 
@@ -492,12 +545,43 @@ mod tests {
         (canonical, digest)
     }
 
+    #[test]
+    fn helper_check_inventory_distinguishes_config_from_build_without_exposing_values() {
+        let cfg = MonarrConfig::from_toml_str(
+            r#"
+            [clients.qbittorrent]
+            url = "https://private-host.invalid"
+            require_vpn_bound = true
+            require_vpn_interface = "private-vpn"
+            [clients.transmission]
+            url = "https://private-client.invalid/transmission/rpc"
+            [[clients.transmission_instances]]
+            id = "other"
+            url = "https://private-backup.invalid/transmission/rpc"
+            [horizon.curator]
+            enabled = true
+            backend = "native"
+        "#,
+        )
+        .unwrap();
+        let info = runtime_dependencies(&cfg);
+        let file = &info["file_config"];
+        assert_eq!(file["transmission_instances"], 2);
+        assert_eq!(file["qbittorrent_instances"], 1);
+        assert_eq!(file["qbittorrent_vpn_guard_instances"], 1);
+        assert_eq!(file["schedule_review"], "built_in");
+        assert_eq!(info["compiled"]["speech"], cfg!(feature = "native-speech"));
+        assert!(!info.to_string().contains("private-"));
+    }
+
     #[tokio::test]
     async fn helper_check_disabled_skips_execution_and_reports_three_helpers() {
         let mut cfg = MonarrConfig::default();
         cfg.modules.transcode = false;
         cfg.modules.mediaserver = false;
         cfg.modules.integrity = false;
+        cfg.modules.live_tv = false;
+        cfg.modules.media_feeds = false;
         cfg.modules.media_tv = false;
         cfg.modules.media_movies = false;
         cfg.modules.music_catalog = false;
@@ -522,6 +606,50 @@ mod tests {
         }
     }
 
+    #[cfg(all(
+        unix,
+        feature = "live-tv",
+        feature = "media-feeds",
+        feature = "integrity"
+    ))]
+    #[tokio::test]
+    async fn helper_check_reports_separate_live_and_feed_programs_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let seen = dir.path().join("calls");
+        let (live, sha) = write_executable_script(
+            dir.path(),
+            "live-private-tool",
+            &format!(
+                "#!/bin/sh\necho call >> '{}'\necho 'ffmpeg version 7.1'\n",
+                seen.display()
+            ),
+        );
+        let mut cfg = MonarrConfig::default();
+        cfg.modules.mediaserver = false;
+        cfg.modules.transcode = false;
+        cfg.modules.integrity = false;
+        cfg.modules.media_feeds = false;
+        cfg.modules.live_tv = true;
+        cfg.mediaserver.ffmpeg_bin = "/missing/shared-private-tool".into();
+        cfg.arr.live_tv.ffmpeg_bin = live.to_str().unwrap().into();
+        cfg.arr.feeds.ffmpeg_bin = cfg.arr.live_tv.ffmpeg_bin.clone();
+        let report = run(&cfg).await.unwrap();
+        assert_eq!(report["helpers"][0]["sha256"], sha);
+        assert_eq!(report["runtime"]["ffmpeg"]["live_tv"]["verified"], true);
+        assert_eq!(report["runtime"]["ffmpeg"]["media_feeds"]["enabled"], false);
+        assert_eq!(fs::read_to_string(&seen).unwrap(), "call\n");
+
+        cfg.modules.integrity = true;
+        cfg.modules.media_feeds = true;
+        let report = run(&cfg).await.unwrap();
+        assert_eq!(report["helpers"][0]["enabled"], true);
+        assert_eq!(report["helpers"][0]["verified"], false);
+        assert_eq!(report["runtime"]["ffmpeg"]["media_feeds"]["sha256"], sha);
+        assert_eq!(report["runtime"]["ffmpeg"]["live_tv"]["sha256"], sha);
+        assert!(!report.to_string().contains("private-tool"));
+        assert_eq!(fs::read_to_string(&seen).unwrap(), "call\ncall\n");
+    }
+
     #[tokio::test]
     async fn helper_check_builtin_par2_and_unsupported_held() {
         let mut cfg = MonarrConfig::default();
@@ -539,7 +667,7 @@ mod tests {
         let helpers = report["helpers"].as_array().expect("helpers array");
         let par2 = helpers.iter().find(|h| h["name"] == "par2").expect("par2");
         if cfg!(feature = "usenet") {
-            assert_eq!(par2["enabled"], true);
+            assert_eq!(par2["enabled"], false);
             assert_eq!(par2["verified"], false);
             assert!(par2["version"].is_null());
             assert!(par2["sha256"].is_null());
@@ -613,11 +741,11 @@ mod tests {
 
         let (nonzero_bin, _) = write_executable_script(
             dir.path(),
-            "fake-par2-fail",
-            "#!/bin/sh\necho 'par2cmdline version 0.8.1'\nexit 2\n",
+            "fake-ffmpeg-fail",
+            "#!/bin/sh\necho 'ffmpeg version 0.8.1'\nexit 2\n",
         );
         let entry = check_helper(
-            HelperKind::Par2,
+            HelperKind::Ffmpeg,
             true,
             true,
             nonzero_bin.to_str().expect("utf8 path"),
@@ -692,12 +820,6 @@ mod tests {
             "ffprobe",
             "#!/bin/sh\n[ \"$1\" = \"-version\" ] || exit 1\necho 'ffprobe version 7.1.1 Copyright (c) FFmpeg'\n",
         );
-        let (par2_bin, par2_sha) = write_executable_script(
-            dir.path(),
-            "par2",
-            "#!/bin/sh\n[ \"$1\" = \"-V\" ] || exit 1\necho 'par2cmdline version 0.8.1'\n",
-        );
-
         let ffmpeg = check_helper(
             HelperKind::Ffmpeg,
             true,
@@ -723,19 +845,6 @@ mod tests {
         assert_eq!(ffprobe.version.as_deref(), Some("7.1.1"));
         assert_eq!(ffprobe.sha256.as_deref(), Some(ffprobe_sha.as_str()));
         assert!(ffprobe.reason.is_none());
-
-        let par2 = check_helper(
-            HelperKind::Par2,
-            true,
-            true,
-            par2_bin.to_str().expect("utf8"),
-            CHECK_TIMEOUT,
-        )
-        .await;
-        assert!(par2.verified);
-        assert_eq!(par2.version.as_deref(), Some("0.8.1"));
-        assert_eq!(par2.sha256.as_deref(), Some(par2_sha.as_str()));
-        assert!(par2.reason.is_none());
     }
 
     #[cfg(unix)]
@@ -796,11 +905,6 @@ mod tests {
             .as_deref(),
             Some("4.4.1")
         );
-        assert_eq!(
-            parse_tool_version(HelperKind::Par2, b"par2cmdline version 2.0.0\n", b"").as_deref(),
-            Some("2.0.0")
-        );
-
         for raw in [
             b"4.4.1\n".as_slice(),
             b"n4.4.1\n".as_slice(),
@@ -875,7 +979,7 @@ mod tests {
             .iter()
             .find(|h| h["name"] == "ffprobe")
             .expect("ffprobe");
-        assert_eq!(ffprobe["enabled"], true);
+        assert_eq!(ffprobe["enabled"], false);
 
         let mut integrity_same_bin = base.clone();
         integrity_same_bin.modules.integrity = true;
@@ -886,7 +990,7 @@ mod tests {
             .iter()
             .find(|h| h["name"] == "ffprobe")
             .expect("ffprobe");
-        assert_eq!(ffprobe["enabled"], true);
+        assert_eq!(ffprobe["enabled"], false);
 
         let mut integrity_custom_bin = base;
         integrity_custom_bin.modules.integrity = true;
@@ -902,7 +1006,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn helper_check_par2_held_for_external_worker_dir() {
+    async fn helper_check_par2_never_executes_a_configured_path() {
         let mut cfg = MonarrConfig::default();
         cfg.modules.transcode = false;
         cfg.modules.mediaserver = false;
@@ -919,13 +1023,13 @@ mod tests {
         let helpers = report["helpers"].as_array().expect("helpers array");
         let par2 = helpers.iter().find(|h| h["name"] == "par2").expect("par2");
         if cfg!(feature = "usenet") {
-            assert_eq!(par2["enabled"], true);
+            assert_eq!(par2["enabled"], false);
             assert_eq!(par2["verified"], false);
             assert!(par2["version"].is_null());
             assert!(par2["sha256"].is_null());
             assert!(par2["reason"]
                 .as_str()
-                .is_some_and(|r| r.contains("worker_dir")));
+                .is_some_and(|r| r.contains("monarr-par2")));
             let serialized = serde_json::to_string(&report).expect("serialize");
             assert!(!serialized.contains("secret-worker-dir"));
             assert!(!serialized.contains("should-not-probe-par2"));

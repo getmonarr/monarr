@@ -69,7 +69,7 @@ fn inventory(mut data: serde_json::Value) -> Result<Vec<Stream>> {
     Ok(streams)
 }
 
-async fn inspect(video: &Path, ffprobe: &Path) -> Result<Vec<Stream>> {
+async fn inspect(video: &Path) -> Result<Vec<Stream>> {
     let path = video.to_owned();
     let native = tokio::task::spawn_blocking(move || {
         if let Some(data) = monarr_probe::probe(&path)? {
@@ -88,7 +88,8 @@ async fn inspect(video: &Path, ffprobe: &Path) -> Result<Vec<Stream>> {
     if let Some(data) = native {
         return inventory(data);
     }
-    let output = monarr_probe::ffprobe(ffprobe, video, monarr_probe::Profile::Metadata)
+    // The compatibility API returns a native inventory and never starts a process.
+    let output = monarr_probe::ffprobe(Path::new(""), video, monarr_probe::Profile::Metadata)
         .await
         .map_err(|_| invalid())?;
     if !output.status.success() {
@@ -178,20 +179,18 @@ fn choose<'a>(
 // with all I/O inside the sync timeout and shared transcode admission.
 pub(super) struct Selection<'a> {
     video: &'a Path,
-    ffprobe: &'a Path,
     sidecar: Option<ParsedSidecarMetadata>,
     streams: OnceCell<Vec<Stream>>,
 }
 
 impl<'a> Selection<'a> {
-    pub(super) fn new(video: &'a Path, sidecar: &Path, ffprobe: &'a Path) -> Self {
+    pub(super) fn new(video: &'a Path, sidecar: &Path) -> Self {
         let metadata = video
             .file_stem()
             .and_then(|s| s.to_str())
             .and_then(|stem| parse_sidecar_filename(stem, sidecar.file_name()?.to_str()?));
         Self {
             video,
-            ffprobe,
             sidecar: metadata,
             streams: OnceCell::new(),
         }
@@ -199,7 +198,7 @@ impl<'a> Selection<'a> {
 
     async fn streams(&self) -> Result<&[Stream]> {
         self.streams
-            .get_or_try_init(|| inspect(self.video, self.ffprobe))
+            .get_or_try_init(|| inspect(self.video))
             .await
             .map(Vec::as_slice)
     }

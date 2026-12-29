@@ -351,17 +351,24 @@ fn validate_endpoint_url(provider: Provider, raw: &str) -> Result<Url> {
 }
 
 fn build_http_client() -> Result<reqwest::Client> {
-    let resolver =
-        Arc::new(monarr_kernel::http::SsrfValidatingResolver::allow_private_block_metadata());
-    reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .dns_resolver(resolver)
-        .connect_timeout(CONNECT_TIMEOUT)
-        .timeout(REQUEST_TIMEOUT)
-        .user_agent("Monarr/0.1.0")
-        .build()
-        .map_err(|_| held())
+    static SHARED_CLIENT: std::sync::OnceLock<std::result::Result<reqwest::Client, ()>> =
+        std::sync::OnceLock::new();
+    match SHARED_CLIENT.get_or_init(|| {
+        let resolver =
+            Arc::new(monarr_kernel::http::SsrfValidatingResolver::allow_private_block_metadata());
+        reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .dns_resolver(resolver)
+            .connect_timeout(CONNECT_TIMEOUT)
+            .timeout(REQUEST_TIMEOUT)
+            .user_agent("Monarr/0.1.0")
+            .build()
+            .map_err(|_| ())
+    }) {
+        Ok(client) => Ok(client.clone()),
+        Err(()) => Err(held()),
+    }
 }
 
 async fn dispatch_inspect(

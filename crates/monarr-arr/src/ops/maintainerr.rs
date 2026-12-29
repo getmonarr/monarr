@@ -773,6 +773,22 @@ impl RetentionEngine {
         let mut eligible_count = 0usize;
         let mut blocked_by_safety_count = 0usize;
 
+        // Hoist guardian availability check once per evaluation pass instead of once per item.
+        let guardian_check_ok = !self
+            .guardian_available_check
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|chk| !chk());
+        let guardian_checker_online = match &self.safety_checker {
+            Some(checker) if guardian_check_ok => Some(checker.guardian_available().await),
+            Some(_) => Some(false),
+            None => None,
+        };
+
+        // Pre-filter items needing disk inspection and stat them in one batched spawn_blocking task.
+        let mut pending_items = Vec::new();
+        let mut stat_inputs = Vec::new();
         for item in available_items {
             // AS-57: Use max(latest_watch, item.updated_at) so freshly upgraded/re-imported
             // items are not immediately pruned based on an ancient pre-upgrade watch event.
@@ -786,14 +802,32 @@ impl RetentionEngine {
             if unwatched_days < threshold_days {
                 continue;
             }
-
             let paths = files_by_item.remove(&item.id).unwrap_or_default();
             if paths.is_empty() {
                 continue;
             }
-            let root_path_check = item.root_path.clone();
-            let recycle_check = cfg.recycle_dir.clone();
-            let file_check_res = tokio::task::spawn_blocking(move || {
+            stat_inputs.push((item.root_path.clone(), paths));
+            pending_items.push((item, unwatched_days));
+        }
+
+        let recycle_check = cfg.recycle_dir.clone();
+        let (staging_dev, stat_results) = tokio::task::spawn_blocking(move || {
+            let staging_dev = recycle_check
+                .as_ref()
+                .filter(|p| p.exists())
+                .and_then(|p| std::fs::symlink_metadata(p).ok())
+                .map(|_m| {
+                    #[cfg(unix)]
+                    {
+                        _m.dev()
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        0u64
+                    }
+                });
+            let mut results = Vec::with_capacity(stat_inputs.len());
+            for (root_path_check, paths) in stat_inputs {
                 let mut observed = Vec::with_capacity(paths.len());
                 let mut total_bytes = 0u64;
                 let root_dev = std::fs::symlink_metadata(&root_path_check).ok().map(|_m| {
@@ -806,20 +840,6 @@ impl RetentionEngine {
                         0u64
                     }
                 });
-                let staging_dev = recycle_check
-                    .as_ref()
-                    .filter(|p| p.exists())
-                    .and_then(|p| std::fs::symlink_metadata(p).ok())
-                    .map(|_m| {
-                        #[cfg(unix)]
-                        {
-                            _m.dev()
-                        }
-                        #[cfg(not(unix))]
-                        {
-                            0u64
-                        }
-                    });
                 for path in paths {
                     match StorageEngine::inspect_file(&path) {
                         Ok(id) => {
@@ -868,17 +888,22 @@ impl RetentionEngine {
                         }
                     }
                 }
-                (observed, total_bytes, root_dev, staging_dev)
-            })
-            .await
-            .map_err(|e| MonarrError::Internal(format!("retention stat failed: {e}")))?;
-            let (observed_files, total_bytes, root_dev, staging_dev) = file_check_res;
+                results.push((observed, total_bytes, root_dev));
+            }
+            (staging_dev, results)
+        })
+        .await
+        .map_err(|e| MonarrError::Internal(format!("retention stat failed: {e}")))?;
 
+        for ((item, unwatched_days), (observed_files, total_bytes, root_dev)) in
+            pending_items.into_iter().zip(stat_results.into_iter())
+        {
             let bindings = bindings_by_item.get(&item.id);
             let has_bindings = bindings.is_some_and(|bs| !bs.is_empty());
             let legacy_hnr_protected = bindings
                 .is_some_and(|bs| bs.iter().any(|b| b.hnr_protected || b.info_hash.is_empty()));
-            let guardian_online = self.is_guardian_online(has_bindings).await;
+            let guardian_online =
+                guardian_checker_online.unwrap_or(guardian_check_ok && !has_bindings);
             let (checker_ok, checker_protected) = match &self.safety_checker {
                 Some(checker) if has_bindings => match checker.is_hnr_protected(&item.id).await {
                     Ok(protected) => (true, protected),
@@ -1190,6 +1215,24 @@ impl RetentionEngine {
         let catalog = self.db.list_catalog_items(Some(rule.media_kind)).await?;
         let items: HashMap<_, _> = catalog.into_iter().map(|c| (c.id.clone(), c)).collect();
         let existing = self.db.list_retention_queue(None).await?;
+        let active_queued_ids: HashSet<String> = existing
+            .into_iter()
+            .filter(|q| {
+                matches!(
+                    q.status.as_str(),
+                    "queued" | "staging" | "restoring" | "exempt"
+                )
+            })
+            .map(|q| q.catalog_item_id)
+            .collect();
+        let all_media = self.db.list_media_files(None).await?;
+        let mut media_by_item: HashMap<String, Vec<_>> = HashMap::new();
+        for mf in all_media {
+            media_by_item
+                .entry(mf.catalog_item_id.clone())
+                .or_default()
+                .push(mf);
+        }
         let now = Utc::now();
         let eligible_at = now
             .checked_add_signed(ChronoDuration::days(i64::from(rule.grace_days)))
@@ -1202,16 +1245,12 @@ impl RetentionEngine {
             if !cand.eligible || opted_out(item) || item.kind.is_restricted() {
                 continue;
             }
-            if existing.iter().any(|q| {
-                q.catalog_item_id == cand.catalog_item_id
-                    && matches!(
-                        q.status.as_str(),
-                        "queued" | "staging" | "restoring" | "exempt"
-                    )
-            }) {
+            if active_queued_ids.contains(&cand.catalog_item_id) {
                 continue;
             }
-            let media = self.db.list_media_files(Some(item.id.clone())).await?;
+            let Some(media) = media_by_item.remove(&item.id) else {
+                continue;
+            };
             if media.is_empty() {
                 continue;
             }

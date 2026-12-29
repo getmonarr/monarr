@@ -2,6 +2,7 @@
 //! container tags cannot establish which dub is actually in the selected stream.
 use super::publication::ReviewedFile;
 use super::*;
+use monarr_probe::decode::{speech_checkpoint, speech_directory};
 use monarr_storage::{FileIdentity, StorageEngine};
 use tokio::io::AsyncReadExt;
 
@@ -13,7 +14,6 @@ const STARTS: [u32; 6] = [103, 148, 200, 244, 293, 333];
 // cannot turn the same line of dialogue into two independent votes.
 const EXTRA: [u32; 9] = [40, 71, 123, 166, 184, 222, 265, 311, 359];
 const WINDOW: u32 = 30;
-static ONE_MODEL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn uncertain() -> MonarrError {
     MonarrError::Policy("Could not confirm spoken Russian on the episode's audio track.".into())
@@ -67,35 +67,23 @@ fn next_cut(samples: &[(u32, Evidence)], duration: f64) -> Option<u32> {
     adjacent.chain(EXTRA).find(fresh)
 }
 
-// Require exactly one result per invocation. An invalid result is a failed
-// check, not a low-confidence vote that can be discarded.
-fn detection(log: &[u8]) -> Result<(&str, f64)> {
-    let mut lines = std::str::from_utf8(log)
-        .map_err(|_| uncertain())?
-        .lines()
-        .filter(|line| line.contains("auto-detected language"));
-    let (lang, probability) = lines
-        .next()
-        .and_then(|line| {
-            line.trim()
-                .strip_prefix("whisper_full_with_state: auto-detected language: ")
-        })
-        .and_then(|line| line.strip_suffix(')'))
-        .and_then(|line| line.split_once(" (p = "))
+// One bounded worker response per complete window.
+fn evidence(line: &str) -> Result<Evidence> {
+    let (lang, p) = line
+        .strip_suffix('\n')
+        .filter(|_| line.len() <= 64)
+        .and_then(|s| s.split_once(' '))
         .ok_or_else(uncertain)?;
-    let p = probability.parse::<f64>().map_err(|_| uncertain())?;
-    if lines.next().is_some()
-        || !(2..=3).contains(&lang.len())
+    classify(lang, p.parse().map_err(|_| uncertain())?)
+}
+
+fn classify(lang: &str, p: f64) -> Result<Evidence> {
+    if !(2..=3).contains(&lang.len())
         || !lang.bytes().all(|c| c.is_ascii_lowercase())
         || !(0.0..=1.0).contains(&p)
     {
         return Err(uncertain());
     }
-    Ok((lang, p))
-}
-
-fn evidence(log: &[u8]) -> Result<Evidence> {
-    let (lang, p) = detection(log)?;
     Ok(match lang {
         "ru" if p >= 0.90 => Evidence::Russian,
         "ru" => Evidence::Inconclusive,
@@ -137,8 +125,8 @@ fn disputed_window(samples: &[(u32, Evidence)]) -> Result<Option<u32>> {
 
 // Only accept an independently transcribed, high-confidence Russian result
 // on the same cut. Do not force a language or record the transcript.
-fn reviewed(log: &[u8], transcript: &[u8]) -> Result<Evidence> {
-    let (lang, p) = detection(log)?;
+fn reviewed_text(lang: &str, p: f64, transcript: &[u8]) -> Result<Evidence> {
+    classify(lang, p)?;
     if lang != "ru" || p < 0.98 {
         return Ok(Evidence::Other);
     }
@@ -224,81 +212,93 @@ fn decoder(ffmpeg: &Path) -> Command {
     cmd
 }
 
-async fn sample(
-    ffmpeg: &Path,
-    path: &Path,
-    model: &Path,
-    start: u32,
-    review: bool,
-) -> Result<Evidence> {
-    // Bound both the audio pipe and diagnostic stream. A partial final clip
-    // cannot supply an independent vote.
-    const PCM_BYTES: u64 = 30 * 16_000 * 2;
-    const WAV_LIMIT: u64 = PCM_BYTES + 4096;
-    let mut audio = decoder(ffmpeg)
-        .arg("-ss")
-        .arg(start.to_string())
-        .arg("-i")
-        .arg(path)
-        .args([
-            "-map",
-            "0:a:0",
-            "-vn",
-            "-ac",
-            "1",
-            "-ar",
-            "16000",
-            "-t",
-            "30",
-            "-c:a",
-            "pcm_s16le",
-            "-f",
-            "wav",
-            "pipe:1",
-        ])
-        .stdout(Stdio::piped())
-        .spawn()?;
-    let cli = std::env::var_os("MONARR_WHISPER_CLI").unwrap_or_else(|| "whisper-cli".into());
-    let mut cmd = local_tool(Path::new(&cli));
-    cmd.args(["-t", "2", "-m"]).arg(model).args(["-l", "auto"]);
-    if review {
-        // With stdin as input, whisper-cli inherits "-" as its output
-        // basename and suppresses the console transcript. Supply a basename
-        // without enabling any file output. Only the bounded pipe is read.
-        cmd.args(["-nt", "-of", "review", "-bs", "1", "-bo", "1"]);
+fn window(samples: &[i16], start: u32) -> Result<&[i16]> {
+    let lo = (start as usize).checked_mul(16_000).ok_or_else(uncertain)?;
+    samples
+        .get(lo..)
+        .and_then(|tail| tail.get(..WINDOW as usize * 16_000))
+        .ok_or_else(uncertain)
+}
+
+// A missing preferred precision can select another installed representation
+// of the same model family. Never skip an invalid installed checkpoint.
+fn verifier(dir: &Path, independent: bool) -> Result<PathBuf> {
+    let keys: &[&str] = if independent {
+        &[
+            "large-v3-turbo-q5_0",
+            "large-v3-turbo",
+            "large-v3-turbo-q8_0",
+            "large-v3-turbo-q5_1",
+        ]
     } else {
-        cmd.arg("-dl");
+        &["base", "base-q5_1", "base-q8_0", "base-q5_0"]
+    };
+    for key in keys {
+        if (*key == "base" && dir.join("base.apr").symlink_metadata().is_ok())
+            || dir
+                .join(format!("ggml-{key}.bin"))
+                .symlink_metadata()
+                .is_ok()
+        {
+            return speech_checkpoint(dir, key)
+                .map_err(|why| MonarrError::Config(format!("{key}: {why}")));
+        }
     }
-    let mut whisper = cmd
-        .args(["-f", "-"])
-        .stdout(Stdio::piped())
+    let family = if independent {
+        "Large v3 Turbo"
+    } else {
+        "Base"
+    };
+    Err(MonarrError::Config(format!(
+        "Russian speech verification requires multilingual {family} weights in MONARR_WHISPER_MODELS."
+    )))
+}
+
+fn native_worker(model: &Path, mode: &str) -> Result<tokio::process::Child> {
+    Ok(Command::new(std::env::current_exe()?)
+        .env_clear()
+        .env("RAYON_NUM_THREADS", "2")
+        .env("VECLIB_MAXIMUM_THREADS", "1")
+        .env(
+            "MONARR_SPEECH_BACKEND",
+            monarr_probe::decode::speech_backend()
+                .map_err(|why| MonarrError::Config(why.into()))?,
+        )
+        .arg("speech-worker")
+        .arg(model)
+        .arg(mode)
         .stdin(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    let mut wav = audio.stdout.take().ok_or_else(uncertain)?.take(WAV_LIMIT);
-    let mut input = whisper.stdin.take().ok_or_else(uncertain)?;
-    let mut diagnostics = whisper.stderr.take().ok_or_else(uncertain)?.take(65537);
-    let mut output = whisper.stdout.take().ok_or_else(uncertain)?.take(8193);
-    let mut transcript = Vec::new();
-    let mut log = Vec::new();
-    let (bytes, size, length) = tokio::try_join!(
-        async move { tokio::io::copy(&mut wav, &mut input).await },
-        diagnostics.read_to_end(&mut log),
-        output.read_to_end(&mut transcript)
-    )?;
-    if !(PCM_BYTES..WAV_LIMIT).contains(&bytes)
-        || size > 65536
-        || length > 8192
-        || !audio.wait().await?.success()
-        || !whisper.wait().await?.success()
-    {
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()?)
+}
+
+async fn native_review(cut: &[i16], model: &Path) -> Result<Evidence> {
+    use tokio::io::AsyncWriteExt;
+    monarr_kernel::memory::check_model_headroom(monarr_probe::decode::TURBO_SPEECH_MIB)?;
+    let mut worker = native_worker(model, "review")?;
+    let mut input = worker.stdin.take().ok_or_else(uncertain)?;
+    let bytes = cut.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>();
+    input.write_all(&bytes).await?;
+    drop(input);
+    let mut response = Vec::new();
+    let len = worker
+        .stdout
+        .take()
+        .ok_or_else(uncertain)?
+        .take(16385)
+        .read_to_end(&mut response)
+        .await?;
+    if len > 16384 || !worker.wait().await?.success() {
         return Err(uncertain());
     }
-    if review {
-        reviewed(&log, &transcript)
-    } else {
-        evidence(&log)
+    let (language, p, transcript): (String, f64, String) =
+        serde_json::from_slice(&response).map_err(|_| uncertain())?;
+    if transcript.len() > 8192 {
+        return Err(uncertain());
     }
+    reviewed_text(&language, p, transcript.as_bytes())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -368,6 +368,29 @@ async fn pcm_digest(ffmpeg: &Path, path: &Path, info: &Probe, expected: u64) -> 
     const MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
     let format = info.audio.ok_or_else(uncertain)?;
     tokio::time::timeout(Duration::from_secs(120), async {
+        let file = path.to_owned();
+        let stop = tokio_util::sync::CancellationToken::new();
+        let _guard = stop.clone().drop_guard();
+        let native = tokio::task::spawn_blocking(move || {
+            let mut hash = Sha256::new();
+            monarr_probe::decode::original_s32(
+                &file,
+                format.rate,
+                format.channels,
+                MAX_BYTES,
+                |block| hash.update(block),
+                || stop.is_cancelled(),
+            )
+            .map(|bytes| (bytes, hash.finalize()))
+        })
+        .await
+        .map_err(|_| uncertain())?;
+        if let Ok((bytes, digest)) = native {
+            if !format.complete(bytes, expected, info.duration) {
+                return Err(uncertain());
+            }
+            return Ok(hex::encode(digest));
+        }
         let mut decoder = decoder(ffmpeg)
             .arg("-i")
             .arg(path)
@@ -415,6 +438,114 @@ impl Drop for PartialRemux {
     }
 }
 
+// Reuse one model process and at most 390 seconds of PCM for all short cuts.
+// An unsuccessful worker or invalid response always fails the verification.
+struct Detector {
+    samples: Vec<i16>,
+    worker: tokio::process::Child,
+    input: tokio::process::ChildStdin,
+    output: tokio::io::BufReader<tokio::process::ChildStdout>,
+}
+
+impl Detector {
+    async fn open(ffmpeg: &Path, path: &Path, model: &Path) -> Result<Self> {
+        monarr_kernel::memory::check_model_headroom(monarr_probe::decode::BASE_SPEECH_MIB)?;
+        let file = path.to_owned();
+        let stop = tokio_util::sync::CancellationToken::new();
+        let _guard = stop.clone().drop_guard();
+        let samples = tokio::task::spawn_blocking(move || {
+            monarr_probe::decode::speech_prefix(&file, 390, || stop.is_cancelled())
+        })
+        .await
+        .map_err(|_| uncertain())?;
+        let samples = match samples {
+            Ok(data) => data,
+            Err(_) => {
+                // Unsupported inputs still use the local decoder fallback.
+                let mut child = decoder(ffmpeg)
+                    .arg("-i")
+                    .arg(path)
+                    .args([
+                        "-map",
+                        "0:a:0",
+                        "-vn",
+                        "-ac",
+                        "1",
+                        "-ar",
+                        "16000",
+                        "-t",
+                        "390",
+                        "-c:a",
+                        "pcm_s16le",
+                        "-f",
+                        "s16le",
+                        "pipe:1",
+                    ])
+                    .stdout(Stdio::piped())
+                    .spawn()?;
+                let mut bytes = Vec::new();
+                const LIMIT: u64 = 390 * 16000 * 2;
+                let length = child
+                    .stdout
+                    .take()
+                    .ok_or_else(uncertain)?
+                    .take(LIMIT + 1)
+                    .read_to_end(&mut bytes)
+                    .await?;
+                if length == 0
+                    || length as u64 > LIMIT
+                    || !length.is_multiple_of(2)
+                    || !child.wait().await?.success()
+                {
+                    return Err(uncertain());
+                }
+                bytes
+                    .chunks_exact(2)
+                    .map(|v| i16::from_le_bytes([v[0], v[1]]))
+                    .collect()
+            }
+        };
+        monarr_kernel::memory::check_model_headroom(monarr_probe::decode::BASE_SPEECH_MIB)?;
+        let mut worker = native_worker(model, "detect")?;
+        let input = worker.stdin.take().ok_or_else(uncertain)?;
+        let output = tokio::io::BufReader::new(worker.stdout.take().ok_or_else(uncertain)?);
+        Ok(Self {
+            samples,
+            worker,
+            input,
+            output,
+        })
+    }
+
+    async fn vote(&mut self, start: u32) -> Result<Evidence> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let cut = window(&self.samples, start)?;
+        let bytes = cut.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>();
+        // The first vote also waits for the model to load. A contended CPU
+        // can take over two minutes. The whole job still has a hard deadline.
+        tokio::time::timeout(Duration::from_secs(240), async {
+            self.input.write_all(&bytes).await?;
+            let mut line = String::new();
+            (&mut self.output).take(65).read_line(&mut line).await?;
+            evidence(&line)
+        })
+        .await
+        .map_err(|_| uncertain())?
+    }
+
+    async fn finish(mut self) -> Result<Vec<i16>> {
+        drop(self.input);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            if self.output.read(&mut [0]).await? != 0 || !self.worker.wait().await?.success() {
+                return Err(uncertain());
+            }
+            Ok(self.samples)
+        })
+        .await
+        .map_err(|_| uncertain())?
+    }
+}
+
 async fn automatic(
     ffmpeg: &Path,
     path: &Path,
@@ -422,24 +553,21 @@ async fn automatic(
     duration: f64,
     original: &FileIdentity,
 ) -> Result<()> {
+    let mut classifier = Detector::open(ffmpeg, path, model).await?;
     let mut samples = Vec::with_capacity(STARTS.len() + EXTRA.len());
     while let Some(start) = next_cut(&samples, duration) {
-        let result = tokio::time::timeout(
-            Duration::from_secs(20),
-            sample(ffmpeg, path, model, start, false),
-        )
-        .await
-        .map_err(|_| uncertain())??;
+        let result = classifier.vote(start).await?;
         samples.push((start, result));
     }
+    let pcm = classifier.finish().await?;
     if let Some(start) = disputed_window(&samples)? {
-        let large = model.with_file_name("ggml-large-v3-turbo-q5_0.bin");
-        if !large.is_file() || StorageEngine::inspect_file(path)? != *original {
+        let large = verifier(model.parent().ok_or_else(uncertain)?, true)?;
+        if StorageEngine::inspect_file(path)? != *original {
             return Err(uncertain());
         }
         let decision = tokio::time::timeout(
             Duration::from_secs(240),
-            sample(ffmpeg, path, &large, start, true),
+            native_review(window(&pcm, start)?, &large),
         )
         .await
         .map_err(|_| uncertain())??;
@@ -503,19 +631,10 @@ async fn checked_pcm(
 async fn verify(
     ffmpeg: &Path,
     path: &Path,
+    model: &Path,
     review: Option<&super::SpeechReview>,
 ) -> Result<Option<ReviewedFile>> {
-    let guard = ONE_MODEL.lock().await;
-    let model = std::env::var_os("MONARR_WHISPER_MODELS")
-        .map(PathBuf::from)
-        .map(|dir| dir.join("ggml-base.bin"))
-        .filter(|p| p.is_absolute() && p.is_file())
-        .ok_or_else(|| {
-            MonarrError::Config(
-                "Russian speech verification requires ggml-base.bin in MONARR_WHISPER_MODELS."
-                    .into(),
-            )
-        })?;
+    let guard = monarr_probe::decode::SPEECH_WORKER.lock().await;
     let original = StorageEngine::inspect_file(path)?;
     let info = probe(ffmpeg, path).await?;
     let listened = if let Some(review) = review {
@@ -526,21 +645,18 @@ async fn verify(
         }
         // A listener must hear every flagged passage, even if an earlier cut
         // would have stopped automatic verification. A failed cut is fatal.
+        let mut classifier = Detector::open(ffmpeg, path, model).await?;
         let mut conflicts = Vec::new();
         for start in STARTS.into_iter().chain(EXTRA) {
             if f64::from(start + WINDOW) > info.duration {
                 return Err(uncertain());
             }
-            let result = tokio::time::timeout(
-                Duration::from_secs(20),
-                sample(ffmpeg, path, &model, start, false),
-            )
-            .await
-            .map_err(|_| uncertain())??;
+            let result = classifier.vote(start).await?;
             if result == Evidence::Other {
                 conflicts.push(start);
             }
         }
+        drop(classifier.finish().await?);
         drop(guard);
         conflicts.sort_unstable();
         let digest = pcm_digest(ffmpeg, path, &info, expected).await?;
@@ -557,7 +673,7 @@ async fn verify(
         }
         Some((expected, digest))
     } else {
-        automatic(ffmpeg, path, &model, info.duration, &original).await?;
+        automatic(ffmpeg, path, model, info.duration, &original).await?;
         None
     };
     if StorageEngine::inspect_file(path)? != original {
@@ -574,27 +690,49 @@ async fn verify(
         _ => return Err(uncertain()),
     };
     let temp = PartialRemux(dir.join(format!(".speech-{}.part", Uuid::new_v4())));
-    let mut remux_cmd = decoder(ffmpeg);
-    remux_cmd
-        .args(["-n", "-i"])
-        .arg(path)
-        .args([
-            "-map",
-            "0",
-            "-c",
-            "copy",
-            "-metadata:s:a:0",
-            "language=rus",
-            "-f",
-            format,
-        ])
-        .arg(&temp.0)
-        .kill_on_drop(true);
-    let status = tokio::time::timeout(Duration::from_secs(120), remux_cmd.status())
+    let (temp, native) = {
+        let input = path.to_owned();
+        let stop = tokio_util::sync::CancellationToken::new();
+        let _guard = stop.clone().drop_guard();
+        tokio::time::timeout(
+            Duration::from_secs(120),
+            tokio::task::spawn_blocking(move || {
+                let copied = monarr_probe::decode::copy_with_audio_language(
+                    &input,
+                    &temp.0,
+                    *b"rus",
+                    || stop.is_cancelled(),
+                )?;
+                Ok::<_, std::io::Error>((temp, copied))
+            }),
+        )
         .await
-        .map_err(|_| uncertain())??;
-    if !status.success() {
-        return Err(uncertain());
+        .map_err(|_| uncertain())?
+        .map_err(|_| uncertain())??
+    };
+    if !native {
+        let mut remux_cmd = decoder(ffmpeg);
+        remux_cmd
+            .args(["-n", "-i"])
+            .arg(path)
+            .args([
+                "-map",
+                "0",
+                "-c",
+                "copy",
+                "-metadata:s:a:0",
+                "language=rus",
+                "-f",
+                format,
+            ])
+            .arg(&temp.0)
+            .kill_on_drop(true);
+        let status = tokio::time::timeout(Duration::from_secs(120), remux_cmd.status())
+            .await
+            .map_err(|_| uncertain())??;
+        if !status.success() {
+            return Err(uncertain());
+        }
     }
     let remux = probe(ffmpeg, &temp.0).await?;
     if !remux.tagged || (remux.duration - info.duration).abs() > 1.0 {
@@ -630,8 +768,12 @@ pub(super) async fn verify_russian(
     review: Option<&super::SpeechReview>,
 ) -> Result<Option<ReviewedFile>> {
     let file = std::path::absolute(path)?;
-    let timeout = Duration::from_secs(if review.is_some() { 1200 } else { 420 });
-    tokio::time::timeout(timeout, verify(ffmpeg, &file, review))
+    let directory = speech_directory(cfg!(feature = "native-speech"))
+        .map_err(|why| MonarrError::Config(why.into()))?;
+    let model = verifier(&directory, false)?;
+    // Include waiting for the model queue in the overall review timeout.
+    let timeout = Duration::from_secs(1200);
+    tokio::time::timeout(timeout, verify(ffmpeg, &file, &model, review))
         .await
         .map_err(|_| uncertain())?
 }
@@ -656,28 +798,20 @@ mod tests {
 
     #[test]
     fn only_confident_russian_votes_and_other_confident_speech_vetoes() {
-        let detect = |result: &str| {
-            evidence(
-                format!(
-                    "model loaded\nwhisper_full_with_state: auto-detected language: {result}\n"
-                )
-                .as_bytes(),
-            )
-            .unwrap()
-        };
+        let detect = |result: &str| evidence(&format!("{result}\n")).unwrap();
         let mut samples = vec![
-            (103, detect("ru (p = 0.984082)")),
-            (148, detect("ru (p = 0.899999)")),
-            (200, detect("zh (p = 0.32)")),
+            (103, detect("ru 0.984082")),
+            (148, detect("ru 0.899999")),
+            (200, detect("zh 0.32")),
         ];
         assert!(!confirmed(&samples));
-        samples.push((123, detect("ru (p = 0.998000)")));
+        samples.push((123, detect("ru 0.998000")));
         assert!(!confirmed(&samples));
-        samples.push((40, detect("ru (p = 0.900000)")));
+        samples.push((40, detect("ru 0.900000")));
         assert!(confirmed(&samples));
-        samples.push((244, detect("en (p = 0.80)")));
+        samples.push((244, detect("en 0.80")));
         assert!(!confirmed(&samples));
-        assert_eq!(detect("ko (p = 0.99)"), Evidence::Other);
+        assert_eq!(detect("ko 0.99"), Evidence::Other);
     }
 
     #[test]
@@ -699,16 +833,10 @@ mod tests {
     }
     #[test]
     fn independent_review_requires_confident_unprompted_dialogue() {
-        let check = |detect: &str, text: &str| {
-            reviewed(
-                format!("whisper_full_with_state: auto-detected language: {detect}\n").as_bytes(),
-                text.as_bytes(),
-            )
-            .unwrap()
-        };
+        let check =
+            |lang: &str, p: f64, text: &str| reviewed_text(lang, p, text.as_bytes()).unwrap();
         let good = "Куда же мы пойдём сегодня?";
-        let ru = "ru (p = 0.998270)";
-        assert_eq!(check(ru, good), Evidence::Russian);
+        assert_eq!(check("ru", 0.998270, good), Evidence::Russian);
         for wrong in [
             "",
             "Ах ах ах ах ах",
@@ -717,11 +845,11 @@ mod tests {
             "Куда же мы пойдём? 歌",
             "Куда же мы пойдём сегодня? Stop",
         ] {
-            assert_eq!(check(ru, wrong), Evidence::Other);
+            assert_eq!(check("ru", 0.998270, wrong), Evidence::Other);
         }
-        assert_eq!(check("ru (p = 0.979999)", good), Evidence::Other);
-        assert_eq!(check("zh (p = 0.998270)", good), Evidence::Other);
-        assert!(reviewed(b"", good.as_bytes()).is_err());
+        assert_eq!(check("ru", 0.979999, good), Evidence::Other);
+        assert_eq!(check("zh", 0.998270, good), Evidence::Other);
+        assert!(reviewed_text("", 1., good.as_bytes()).is_err());
     }
 
     #[test]
@@ -746,11 +874,11 @@ mod tests {
 
     #[test]
     fn missing_malformed_or_duplicate_detections_fail_closed() {
-        let prefix = "whisper_full_with_state: auto-detected language: ru (p = ";
         for p in ["unknown", "-0.01", "NaN", "inf", "1.01"] {
-            assert!(evidence(format!("{prefix}{p})").as_bytes()).is_err());
+            assert!(evidence(&format!("ru {p}\n")).is_err());
         }
-        assert!(evidence(b"").is_err());
-        assert!(evidence(format!("{prefix}1)\n{prefix}1)").as_bytes()).is_err());
+        for line in ["", "ru 1", "ru 1\nru 1\n", "en 1 extra\n"] {
+            assert!(evidence(line).is_err());
+        }
     }
 }

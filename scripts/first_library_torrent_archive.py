@@ -69,6 +69,7 @@ _ARCHIVE_WARNING_RULES: tuple[tuple[str, str, bool], ...] = (
         True,
     ),
     ("isolated worker must use a separate scratch root", "worker_scratch_alias", True),
+    ("private archive worker required", "worker_socket_or_perms_invalid", True),
     ("worker requires a private root and unix socket", "worker_socket_or_perms_invalid", True),
     ("usenet worker directory is busy or cannot be locked", "worker_dir_busy_or_locked", False),
     ("worker has unclaimed scratch, inspect before retrying", "worker_unclaimed_scratch", True),
@@ -207,9 +208,16 @@ def check_fatal_archive_error(lines: list[str] | tuple[str, ...]) -> str | None:
 
 
 def worker_socket_ready(sock_path: str = WORKER_SOCK) -> bool:
-    """Return True once the isolated usenet-worker Unix socket exists."""
+    """Match Monarr's private directory, socket type and owner requirements."""
     try:
-        return stat.S_ISSOCK(os.lstat(sock_path).st_mode)
+        root = os.lstat(os.path.dirname(sock_path))
+        sock = os.lstat(sock_path)
+        return (
+            stat.S_ISDIR(root.st_mode)
+            and stat.S_ISSOCK(sock.st_mode)
+            and root.st_uid == sock.st_uid == os.geteuid()
+            and (root.st_mode | sock.st_mode) & 0o077 == 0
+        )
     except OSError:
         return False
 

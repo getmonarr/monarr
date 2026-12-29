@@ -1360,6 +1360,7 @@ async fn drill_6_ingest_to_swarm_4wall_zero_leak_and_circuit_breaker() {
         exclusive: false,
         tags: vec![],
         library_path: path.to_path_buf(),
+        season_files: Vec::new(),
         length_bytes: 48 * 1024,
         piece_length: Some(16 * 1024),
         probe_passed: Some(true),

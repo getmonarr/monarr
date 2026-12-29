@@ -358,7 +358,7 @@ impl MediaManager {
     /// Rotate through released, missing movies. The cursor is independent of explicit
     /// Wanted previews, but both paths share the atomic 24-hour claim and dispatch lock.
     #[cfg(feature = "movies")]
-    pub(crate) async fn run_movie_backlog_cycle(&self, cancel: &CancellationToken) -> Result<()> {
+    pub async fn run_movie_backlog_cycle(&self, cancel: &CancellationToken) -> Result<()> {
         const CURSOR: &str = "movie.hunt.cursor.v1";
         const SEARCH_LIMIT: usize = 3;
         let kind = MediaKind::Movie;

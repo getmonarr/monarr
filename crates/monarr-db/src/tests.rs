@@ -734,7 +734,7 @@ async fn file_backed_db_enforces_exclusive_full_wal_checks_and_backup() {
         .unwrap();
 
     assert_eq!(locking_mode.to_ascii_lowercase(), "exclusive");
-    assert_eq!(synchronous, 2); // FULL
+    assert_eq!(synchronous, 1); // NORMAL
     assert_eq!(journal_mode.to_ascii_lowercase(), "wal");
     assert!(!shm_path.exists(), "exclusive WAL must not create -shm");
 
@@ -2232,7 +2232,7 @@ async fn count_catalog_items_returns_series_and_movie_counts() {
 }
 
 #[tokio::test]
-async fn exclusive_locking_mode_synchronous_full_and_indexes_present() {
+async fn exclusive_locking_mode_synchronous_normal_and_indexes_present() {
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("monarr.db");
     let shm_path = dir.path().join("monarr.db-shm");
@@ -2254,7 +2254,7 @@ async fn exclusive_locking_mode_synchronous_full_and_indexes_present() {
         .await
         .unwrap();
     assert_eq!(locking_mode.to_ascii_lowercase(), "exclusive");
-    assert_eq!(synchronous, 2); // FULL = 2
+    assert_eq!(synchronous, 1); // NORMAL = 1
     assert_eq!(journal_mode.to_ascii_lowercase(), "wal");
 
     let index_names: std::collections::HashSet<String> = db
@@ -3582,7 +3582,7 @@ async fn caller_attribution_and_chunked_readers_match_across_boundaries() {
         summarize_nodes(&expected_tv_nodes)
     );
 
-    // Verify PRAGMA locking_mode = EXCLUSIVE, PRAGMA synchronous = FULL, and no `-shm`.
+    // Verify PRAGMA locking_mode = EXCLUSIVE, PRAGMA synchronous = NORMAL, and no `-shm`.
     let (locking_mode, synchronous): (String, i64) = db
         .with_conn(|conn| {
             let lm: String = conn
@@ -3596,7 +3596,7 @@ async fn caller_attribution_and_chunked_readers_match_across_boundaries() {
         .await
         .unwrap();
     assert!(locking_mode.eq_ignore_ascii_case("exclusive"));
-    assert_eq!(synchronous, 2);
+    assert_eq!(synchronous, 1);
     assert!(!shm_path.exists());
 }
 
@@ -4172,7 +4172,7 @@ async fn database_open_waits_for_transient_exclusive_lock_via_early_busy_timeout
         .unwrap();
     assert_eq!(busy_ms, 5000);
     assert_eq!(locking.to_ascii_lowercase(), "exclusive");
-    assert_eq!(sync_mode, 2);
+    assert_eq!(sync_mode, 1);
     assert!(!dir.path().join("monarr.db-shm").exists());
 }
 

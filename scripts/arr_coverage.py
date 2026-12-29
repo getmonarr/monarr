@@ -233,9 +233,9 @@ def candidate():
                 "crates/monarr-mcp/operations.txt", "crates/monarr-mcp/workflows.json",
                 "crates/monarr-ui/Cargo.lock", "crates/monarr-web/src/ui/world_land.bin",
                 "crates/monarr-web/src/ui/world_borders.bin", "crates/monarr-web/src/ui/world_fiber.bin"]
-    dirty = bool(git("status", "--porcelain", "--", "crates", "bin", "docker/usenet", *manifest))
+    dirty = bool(git("status", "--porcelain", "--", "crates", "bin", *manifest))
     paths = git("ls-files", "-z", "--cached", "--others", "--exclude-standard",
-                "--", "crates", "bin", "docker/usenet").split("\0")
+                "--", "crates", "bin").split("\0")
     for name in paths:
         path = ROOT / name
         if name and path.is_file() and not path.is_symlink() and (

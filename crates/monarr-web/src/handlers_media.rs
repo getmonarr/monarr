@@ -481,7 +481,7 @@ pub(crate) async fn api_library_list(
     let item_buckets = if p.summary && bucket_filter.is_none() {
         Default::default()
     } else {
-        st.control.catalog_item_buckets().await.unwrap_or_default()
+        cache.get_catalog_item_buckets(&st).await
     };
     let matched = items
         .iter()
@@ -502,12 +502,20 @@ pub(crate) async fn api_library_list(
     }
     let matched: Vec<&CatalogItem> = matched.collect();
     let total = matched.len();
-    let art_enrich = st
-        .control
-        .library_artwork_enrichment()
-        .await
-        .unwrap_or_else(|_| json!({ "artwork_mode": "off", "items": {} }));
-    let tags = crate::LibraryTags::load(&st, kind).await;
+    let (art_enrich, tags) = tokio::join!(
+        cache.get_library_artwork_enrichment(&st),
+        cache.get_library_tags(&st)
+    );
+    let tv_tags = if kind.is_some_and(|k| k != MediaKind::Tv) {
+        Value::Null
+    } else {
+        tags.tv_tags.clone()
+    };
+    let movie_tags = if kind.is_some_and(|k| k != MediaKind::Movie) {
+        Value::Null
+    } else {
+        tags.movie_tags.clone()
+    };
     let clamped_limit = p.limit.map(|lim| lim.clamp(1, 500));
     let offset = p.offset.unwrap_or(0);
     let enriched: Vec<Value> = matched
@@ -534,8 +542,8 @@ pub(crate) async fn api_library_list(
     let mut payload = json!({
         "items": enriched,
         "total": total,
-        "tv_tags": tags.tv_tags,
-        "movie_tags": tags.movie_tags,
+        "tv_tags": tv_tags,
+        "movie_tags": movie_tags,
     });
     if has_paging {
         payload["offset"] = json!(offset);

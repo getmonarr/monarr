@@ -231,12 +231,13 @@ pub fn inspect_cached_certificate(
         ))
     })?;
 
-    let (_, leaf) = x509_parser::parse_x509_certificate(certified.cert[0].as_ref()).map_err(|e| {
-        EdgeError::Tls(format!(
-            "failed to parse X.509 leaf certificate '{}': {e}",
-            cert_path.display()
-        ))
-    })?;
+    let (_, leaf) =
+        x509_parser::parse_x509_certificate(certified.cert[0].as_ref()).map_err(|e| {
+            EdgeError::Tls(format!(
+                "failed to parse X.509 leaf certificate '{}': {e}",
+                cert_path.display()
+            ))
+        })?;
 
     let not_before = leaf.validity().not_before.timestamp();
     let not_after = leaf.validity().not_after.timestamp();
@@ -572,9 +573,10 @@ impl AcmeManager {
                 self.challenges.insert(token.clone(), key_auth);
                 cleanup_guard.track(token);
 
-                challenge.set_ready().await.map_err(|e| {
-                    EdgeError::Tls(format!("ACME challenge.set_ready failed: {e}"))
-                })?;
+                challenge
+                    .set_ready()
+                    .await
+                    .map_err(|e| EdgeError::Tls(format!("ACME challenge.set_ready failed: {e}")))?;
             }
         }
 
@@ -596,9 +598,8 @@ impl AcmeManager {
         let mut params = CertificateParams::new(self.cfg.domains.clone())
             .map_err(|e| EdgeError::Tls(format!("ACME CSR parameter creation failed: {e}")))?;
         params.distinguished_name = DistinguishedName::new();
-        let key_pair = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).map_err(|e| {
-            EdgeError::Tls(format!("ACME ECDSA P-256 key generation failed: {e}"))
-        })?;
+        let key_pair = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)
+            .map_err(|e| EdgeError::Tls(format!("ACME ECDSA P-256 key generation failed: {e}")))?;
         let csr = params
             .serialize_request(&key_pair)
             .map_err(|e| EdgeError::Tls(format!("ACME CSR serialization failed: {e}")))?;
@@ -747,19 +748,13 @@ mod tests {
     #[test]
     fn effective_directory_url_switches_for_staging() {
         let mut cfg = EdgeAcmeConfig::default();
-        assert_eq!(
-            effective_directory_url(&cfg),
-            LetsEncrypt::Production.url()
-        );
+        assert_eq!(effective_directory_url(&cfg), LetsEncrypt::Production.url());
 
         cfg.staging = true;
         assert_eq!(effective_directory_url(&cfg), LetsEncrypt::Staging.url());
 
         cfg.directory_url = "http://127.0.0.1:14000/dir".to_string();
-        assert_eq!(
-            effective_directory_url(&cfg),
-            "http://127.0.0.1:14000/dir"
-        );
+        assert_eq!(effective_directory_url(&cfg), "http://127.0.0.1:14000/dir");
     }
 
     #[test]

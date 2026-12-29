@@ -4,6 +4,9 @@ use std::hash::Hash;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const PRESSURE_CACHE_TTL: Duration = Duration::from_millis(200);
 
 pub const MIB: u64 = 1024 * 1024;
 pub const DEFAULT_SOFT_RSS_BYTES: u64 = 180 * MIB;
@@ -15,7 +18,7 @@ pub const DEFAULT_HARD_RSS_BYTES: u64 = 216 * MIB;
 pub struct ContainerMemoryBudget {
     pub limit_bytes: Option<u64>,
     pub constrained_256m: bool,
-    pub allow_ffsubsync: bool,
+    pub allow_audio_sync: bool,
     pub soft_rss_bytes: u64,
     pub hard_rss_bytes: u64,
     pub heavy_slot_permits: usize,
@@ -182,6 +185,34 @@ pub fn cgroup_diagnostics() -> serde_json::Value {
     result
 }
 
+/// Check the host and container limits before loading a local model.
+pub fn check_model_headroom(required_mib: u64) -> Result<()> {
+    // Keep room for other services. The host and this process's cgroup can have different limits.
+    let cg = cgroup_diagnostics();
+    let container = cg["limit_bytes"]
+        .as_u64()
+        .zip(cg["usage_bytes"].as_u64())
+        .map(|(max, used)| max.saturating_sub(used) / MIB);
+    let host = std::fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|s| {
+            s.lines().find_map(|l| {
+                l.strip_prefix("MemAvailable:")?
+                    .split_whitespace()
+                    .next()?
+                    .parse::<u64>()
+                    .ok()
+            })
+        })
+        .map(|kb| kb / 1024);
+    if let Some(free) = host.into_iter().chain(container).min() {
+        if free < required_mib + 512 {
+            return Err(MonarrError::Policy(format!("Only {free} MiB available. This model needs about {required_mib} MiB plus 512 MiB free. Choose a smaller model or try later.")));
+        }
+    }
+    Ok(())
+}
+
 fn quota_cpus(quota: &str, period: &str) -> Option<usize> {
     let quota = quota.trim().parse::<u64>().ok().filter(|n| *n > 0)?;
     let period = period.trim().parse::<u64>().ok()?;
@@ -299,7 +330,7 @@ impl ContainerMemoryBudget {
 
     pub fn from_cgroup_limit(limit_bytes: Option<u64>) -> Self {
         let constrained_256m = limit_bytes.is_some_and(|b| b <= 384 * MIB);
-        let allow_ffsubsync = limit_bytes.is_none_or(|b| b >= 512 * MIB);
+        let allow_audio_sync = limit_bytes.is_none_or(|b| b >= 512 * MIB);
         let (soft_rss_bytes, hard_rss_bytes) = match limit_bytes {
             Some(limit) if limit <= 384 * MIB => {
                 let soft = (limit.saturating_mul(70) / 100).min(DEFAULT_SOFT_RSS_BYTES);
@@ -318,7 +349,7 @@ impl ContainerMemoryBudget {
             Self {
                 limit_bytes,
                 constrained_256m: true,
-                allow_ffsubsync,
+                allow_audio_sync,
                 soft_rss_bytes,
                 hard_rss_bytes,
                 heavy_slot_permits: 1,
@@ -328,7 +359,7 @@ impl ContainerMemoryBudget {
             Self {
                 limit_bytes,
                 constrained_256m: false,
-                allow_ffsubsync,
+                allow_audio_sync,
                 soft_rss_bytes,
                 hard_rss_bytes,
                 heavy_slot_permits: 1,
@@ -410,6 +441,9 @@ pub struct MemoryPressureMonitor {
     budget: ContainerMemoryBudget,
     cgroup: Option<MemoryCgroup>,
     simulated_rss_bytes: Arc<AtomicU64>,
+    cached_sample: Arc<Mutex<Option<(Instant, MemoryPressureLevel)>>>,
+    #[cfg(test)]
+    sample_count: Arc<AtomicU64>,
 }
 
 impl MemoryPressureMonitor {
@@ -421,6 +455,9 @@ impl MemoryPressureMonitor {
             budget,
             cgroup,
             simulated_rss_bytes: Arc::new(AtomicU64::new(NO_SIMULATED_RSS)),
+            cached_sample: Arc::new(Mutex::new(None)),
+            #[cfg(test)]
+            sample_count: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -438,6 +475,8 @@ impl MemoryPressureMonitor {
     pub fn set_simulated_rss_bytes(&self, rss_bytes: Option<u64>) {
         let encoded = rss_bytes.map_or(NO_SIMULATED_RSS, |b| b.min(NO_SIMULATED_RSS - 1));
         self.simulated_rss_bytes.store(encoded, Ordering::SeqCst);
+        let mut cache = self.cached_sample.lock().unwrap_or_else(|e| e.into_inner());
+        *cache = None;
     }
 
     pub fn simulated_rss_bytes(&self) -> Option<u64> {
@@ -517,8 +556,23 @@ impl MemoryPressureMonitor {
         if let Some(simulated) = self.simulated_rss_bytes() {
             return self.evaluate_rss(Some(simulated));
         }
+        {
+            let cache = self.cached_sample.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((sampled_at, level)) = *cache {
+                if sampled_at.elapsed() < PRESSURE_CACHE_TTL {
+                    return level;
+                }
+            }
+        }
+        #[cfg(test)]
+        self.sample_count.fetch_add(1, Ordering::Relaxed);
         let group = self.cgroup.as_ref().and_then(MemoryCgroup::working_set);
-        self.evaluate_rss(self.sample_rss_bytes().max(group))
+        let level = self.evaluate_rss(self.sample_rss_bytes().max(group));
+        {
+            let mut cache = self.cached_sample.lock().unwrap_or_else(|e| e.into_inner());
+            *cache = Some((Instant::now(), level));
+        }
+        level
     }
 
     pub fn is_under_pressure(&self) -> bool {
@@ -698,7 +752,7 @@ mod tests {
 
         let b256 = ContainerMemoryBudget::from_cgroup_limit(Some(256 * MIB));
         assert!(b256.constrained_256m);
-        assert!(!b256.allow_ffsubsync);
+        assert!(!b256.allow_audio_sync);
         assert_eq!(b256.medium_slot_permits, 1);
         assert_eq!(b256.heavy_slot_permits, 1);
 
@@ -707,7 +761,7 @@ mod tests {
 
         let b1024 = ContainerMemoryBudget::from_cgroup_limit(Some(1024 * MIB));
         assert!(!b1024.constrained_256m);
-        assert!(b1024.allow_ffsubsync);
+        assert!(b1024.allow_audio_sync);
         assert_eq!(b1024.medium_slot_permits, 2);
     }
 
@@ -757,7 +811,7 @@ mod tests {
             ContainerMemoryBudget::from_cgroup_and_host_memory(None, Some(16 * 1024 * MIB));
         assert_eq!(host16g.limit_bytes, Some(2048 * MIB));
         assert!(!host16g.constrained_256m);
-        assert!(host16g.allow_ffsubsync);
+        assert!(host16g.allow_audio_sync);
         assert_eq!(
             host16g.soft_rss_bytes,
             (2048 * MIB).saturating_mul(70) / 100
@@ -807,7 +861,7 @@ mod tests {
         );
         assert_eq!(capped256m.limit_bytes, Some(256 * MIB));
         assert!(capped256m.constrained_256m);
-        assert!(!capped256m.allow_ffsubsync);
+        assert!(!capped256m.allow_audio_sync);
         assert!(capped256m.hard_rss_bytes < 216 * MIB);
         assert_eq!(
             MemoryPressureMonitor::new(capped256m).evaluate_rss(Some(220 * MIB)),
@@ -856,6 +910,20 @@ mod tests {
         mon.set_simulated_rss_bytes(Some(32 * MIB));
         assert_eq!(mon.pressure_level(), MemoryPressureLevel::Normal);
         mon.set_simulated_rss_bytes(None);
+
+        let ttl_mon = MemoryPressureMonitor::new(b256.clone());
+        for _ in 0..1000 {
+            let _ = ttl_mon.pressure_level();
+        }
+        assert_eq!(ttl_mon.sample_count.load(Ordering::Relaxed), 1);
+        // Simulated override bypasses cache immediately without counting as a procfs sample.
+        ttl_mon.set_simulated_rss_bytes(Some(b256.hard_rss_bytes));
+        assert_eq!(ttl_mon.pressure_level(), MemoryPressureLevel::Hard);
+        assert_eq!(ttl_mon.sample_count.load(Ordering::Relaxed), 1);
+        // Clearing simulated override invalidates the cache so the next call re-samples.
+        ttl_mon.set_simulated_rss_bytes(None);
+        let _ = ttl_mon.pressure_level();
+        assert_eq!(ttl_mon.sample_count.load(Ordering::Relaxed), 2);
 
         let mem_pool = MemoryReservationPool::new(64 * MIB);
         let g1 = mem_pool.try_reserve(40 * MIB).unwrap();

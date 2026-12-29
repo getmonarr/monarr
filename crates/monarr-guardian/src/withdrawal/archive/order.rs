@@ -94,15 +94,11 @@ async fn same_story(
         "story streams",
     )?;
     require(!reader(), "reader")?;
-    let digest = monarr_probe::single_audio_sha256(tools.1, old)
+    let digest = monarr_probe::matroska_audio_sha256(old)
         .await
         .ok_or_else(|| policy_error("original audio"))?;
     require(
-        !reader()
-            && monarr_probe::single_audio_sha256(tools.1, new)
-                .await
-                .as_ref()
-                == Some(&digest),
+        !reader() && monarr_probe::matroska_audio_sha256(new).await.as_ref() == Some(&digest),
         "different story audio",
     )?;
     Ok(digest)

@@ -3,7 +3,7 @@
 
 Stdlib-only local black-box verification for:
   - Opt-in replacement search (`arr.integrity.trigger_reacquire_on_corrupt = true`)
-  - Repeated detailed FFprobe + SHA-256 corruption detection (`POST /api/v1/integrity/scan`)
+  - Repeated detailed native inspection and SHA-256 corruption detection (`POST /api/v1/integrity/scan`)
   - No early claim on first probe, single bounded movie search on second probe
   - Idempotency across repeat scans and daemon restarts
   - Disabled (`trigger_reacquire_on_corrupt = false`) and missing-root controls
@@ -20,7 +20,6 @@ import http.server
 import json
 import os
 import secrets
-import shutil
 import sqlite3
 import stat
 import struct
@@ -36,6 +35,10 @@ try:
 except ImportError:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import verify_arr_backup as arr_backup
+
+
+EBML_MISMATCH = "Matroska container missing its mandatory EBML signature"
+EBML_TRUNCATED = "declared EBML header or Matroska Segment extends beyond EOF"
 
 
 def parse_args(argv):
@@ -76,30 +79,14 @@ def validate_environment(binary_arg):
     if not os.access(binary, os.X_OK):
         raise SystemExit("--binary must be executable")
 
-    ffprobe_path = shutil.which("ffprobe")
-    if not ffprobe_path:
-        raise SystemExit("ffprobe must be available on PATH")
-    ffprobe_bin = Path(ffprobe_path)
-    if not ffprobe_bin.is_file() or not os.access(ffprobe_bin, os.X_OK):
-        raise SystemExit("ffprobe on PATH must be an executable regular file")
-
-    ffmpeg_path = shutil.which("ffmpeg")
-    if not ffmpeg_path:
-        raise SystemExit("ffmpeg must be available on PATH")
-    ffmpeg_bin = Path(ffmpeg_path)
-    if not ffmpeg_bin.is_file() or not os.access(ffmpeg_bin, os.X_OK):
-        raise SystemExit("ffmpeg on PATH must be an executable regular file")
-
-    return str(binary), str(ffprobe_bin), str(ffmpeg_bin)
+    return str(binary)
 
 
-def daemon_env(tmp_dir, home_dir, ffprobe_bin, ffmpeg_bin=None):
-    ffprobe_dir = str(Path(ffprobe_bin).parent)
-    ffmpeg_dir = str(Path(ffmpeg_bin).parent) if ffmpeg_bin else ""
-    path_parts = [ffprobe_dir, ffmpeg_dir, "/usr/bin", "/bin"]
-    dedup_path = os.pathsep.join(dict.fromkeys(p for p in path_parts if p))
+def daemon_env(tmp_dir, home_dir):
+    empty_path = Path(tmp_dir) / "no-executables"
+    empty_path.mkdir(mode=0o700)
     return {
-        "PATH": dedup_path,
+        "PATH": str(empty_path),
         "HOME": str(home_dir),
         "TMPDIR": str(tmp_dir),
         "LC_ALL": "C",
@@ -373,6 +360,30 @@ def valid_pcm_wav_bytes(sample_count=160, amplitude=1000):
     return header + bytes(samples)
 
 
+def checkpoint_fixture(db_path):
+    """Checkpoint only a stopped test daemon's disposable SQLite database."""
+    assert db_path.is_file() and not db_path.is_symlink()
+    with contextlib.closing(sqlite3.connect(f"{db_path.as_uri()}?mode=rw", uri=True)) as conn:
+        assert conn.execute("PRAGMA locking_mode=EXCLUSIVE").fetchone()[0] == "exclusive"
+        assert conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0] == 0
+        # The offline verifier refuses stale WAL/SHM sidecars. Let SQLite
+        # close them before a read. Monarr selects WAL again on startup.
+        assert conn.execute("PRAGMA journal_mode=DELETE").fetchone()[0] == "delete"
+    arr_backup.assert_no_sqlite_sidecars(db_path, context="checkpointed test fixture")
+
+
+def assert_offline_evidence(db_path, file_id, status):
+    rows = arr_backup.query_sqlite_ro(
+        db_path, "SELECT value_json FROM kv_settings WHERE key = ?", (f"checkrr.evidence.v1:{file_id}",)
+    )
+    assert len(rows) == 1, "expected persisted integrity evidence"
+    assert json.loads(rows[0][0]).get("status_kind") == status
+    # A direct scan must never replace a worker's job status.
+    assert arr_backup.query_sqlite_ro(
+        db_path, "SELECT status FROM postprocess_jobs WHERE id = ?", (f"checkrr:{file_id}",)
+    ) == []
+
+
 def seed_active_media_file(db_path, file_id, catalog_item_id, file_path):
     st = os.stat(file_path)
     assert stat.S_ISREG(st.st_mode), "seeded media path must be a regular file"
@@ -409,7 +420,7 @@ def assert_detailed_corrupt_scan(
     expected_reacquire_recommended,
     expected_counts,
     label,
-    allowed_probe_methods=("ffprobe",),
+    expected_damage=EBML_MISMATCH,
 ):
     assert isinstance(payload, dict), f"{label}: response must be JSON object"
     assert payload.get("deferred") is not True, f"{label}: scan unexpectedly deferred"
@@ -433,21 +444,13 @@ def assert_detailed_corrupt_scan(
     probe = entries[0].get("probe")
     assert isinstance(probe, dict), f"{label}: missing probe"
     assert probe.get("healthy") is False, f"{label}: probe.healthy must be False"
-    assert probe.get("ffprobe_available") is True, f"{label}: ffprobe must be available"
-    probe_method = probe.get("probe_method")
-    assert probe_method in allowed_probe_methods, (
-        f"{label}: expected probe_method in {allowed_probe_methods!r}, got {probe_method!r}"
+    assert probe.get("probe_method") == "native_header", (
+        f"{label}: expected native_header, got {probe.get('probe_method')!r}"
     )
     assert probe.get("sha256") == expected_sha256, f"{label}: sha256 mismatch"
-    detail = probe.get("detail") or ""
-    if probe_method == "ffprobe":
-        assert "ffprobe failed (exit Some(1)):" in detail, (
-            f"{label}: expected trusted ffprobe exit(1) detail"
-        )
-    elif probe_method == "ffmpeg_decode":
-        assert (
-            "ffmpeg decode failed" in detail or "ffmpeg decode truncated" in detail
-        ), f"{label}: expected trusted ffmpeg_decode detail, got {detail!r}"
+    assert probe.get("detail") == expected_damage, (
+        f"{label}: expected independent evidence of damage, got {probe.get('detail')!r}"
+    )
 
     count_keys = (
         "replacement_search_candidates",
@@ -530,9 +533,8 @@ def assert_detailed_healthy_scan(payload, expected_sha256, label):
     probe = entries[0].get("probe")
     assert isinstance(probe, dict), f"{label}: missing probe"
     assert probe.get("healthy") is True, f"{label}: probe.healthy must be True"
-    assert probe.get("ffprobe_available") is True, f"{label}: ffprobe must be available"
-    assert probe.get("probe_method") == "ffprobe", (
-        f"{label}: expected probe_method=ffprobe, got {probe.get('probe_method')!r}"
+    assert probe.get("probe_method") == "native_decode", (
+        f"{label}: expected probe_method=native_decode, got {probe.get('probe_method')!r}"
     )
     assert probe.get("sha256") == expected_sha256, f"{label}: sha256 mismatch"
     assert isinstance(probe.get("format_name"), str) and probe.get("format_name"), (
@@ -541,8 +543,8 @@ def assert_detailed_healthy_scan(payload, expected_sha256, label):
     assert isinstance(probe.get("stream_count"), int) and probe.get("stream_count") >= 1, (
         f"{label}: expected stream_count >= 1"
     )
-    assert "ffprobe ok" in (probe.get("detail") or ""), (
-        f"{label}: expected ffprobe ok detail"
+    assert probe.get("detail") == "Rust decoded every audio and video track", (
+        f"{label}: expected full native decode detail"
     )
 
     for k in (
@@ -585,7 +587,7 @@ def assert_source_unchanged(media_file, expected_bytes, expected_sha, expected_d
     assert sha256_file(media_file) == expected_sha, "media file sha256 altered"
 
 
-def run_enabled_trial(binary, ffprobe_bin, ffmpeg_bin, root):
+def run_enabled_trial(binary, root):
     trial_dir = root / "enabled"
     home_dir = trial_dir / "home"
     tmp_dir = trial_dir / "tmp"
@@ -594,7 +596,7 @@ def run_enabled_trial(binary, ffprobe_bin, ffmpeg_bin, root):
         d.mkdir(mode=0o700, parents=True, exist_ok=True)
         os.chmod(d, 0o700)
 
-    env = daemon_env(tmp_dir, home_dir, ffprobe_bin, ffmpeg_bin)
+    env = daemon_env(tmp_dir, home_dir)
     db_path = trial_dir / "data" / "monarr.db"
     auth_token = secrets.token_hex(24)
     torznab_apikey = secrets.token_hex(16)
@@ -615,8 +617,8 @@ def run_enabled_trial(binary, ffprobe_bin, ffmpeg_bin, root):
             trigger_reacquire_on_corrupt=True,
         )
 
-        rc, _, _ = run_cli(binary, ["-c", str(cfg_path), "db", "check"], env, work_cwd)
-        assert rc == 0, f"db check failed: rc={rc}"
+        rc, _, _ = run_cli(binary, ["-c", str(cfg_path), "db", "migrate"], env, work_cwd)
+        assert rc == 0, f"db migrate failed: rc={rc}"
 
         movie_dir = movie_root / "Synthetic Corruption Trial (2025)"
         movie_dir.mkdir(mode=0o700)
@@ -634,7 +636,7 @@ def run_enabled_trial(binary, ffprobe_bin, ffmpeg_bin, root):
             daemon.port,
             "POST",
             "/api/v1/integrity/scan",
-            body={"detailed": True, "use_ffprobe": True, "include_sha256": True},
+            body={"detailed": True, "include_sha256": True},
             secrets_and_paths=secret_values,
         )
         assert status_unauth == 401, (
@@ -659,8 +661,7 @@ def run_enabled_trial(binary, ffprobe_bin, ffmpeg_bin, root):
         catalog_item_id = created["id"]
         daemon.stop()
 
-        rc_cp, _, _ = run_cli(binary, ["-c", str(cfg_path), "db", "checkpoint"], env, work_cwd)
-        assert rc_cp == 0, f"db checkpoint failed: rc={rc_cp}"
+        checkpoint_fixture(db_path)
         media_dev, media_ino, _ = seed_active_media_file(
             db_path, "mf-p09d-enabled", catalog_item_id, media_file
         )
@@ -668,7 +669,7 @@ def run_enabled_trial(binary, ffprobe_bin, ffmpeg_bin, root):
         # Start daemon and run scan 1 -> no early claim, zero Torznab queries.
         daemon = MonarrDaemon(binary, cfg_path, env, work_cwd, web_port)
         daemon.start()
-        scan_body = {"detailed": True, "use_ffprobe": True, "include_sha256": True}
+        scan_body = {"detailed": True, "include_sha256": True}
         st1, p1 = http_json(
             daemon.port,
             "POST",
@@ -696,7 +697,7 @@ def run_enabled_trial(binary, ffprobe_bin, ffmpeg_bin, root):
             f"early Torznab query on scan 1: movie_queries={mq} total={total} unexpected={len(unexpected)}"
         )
 
-        # Scan 2 -> repeated detailed FFprobe corruption triggers exactly one claim and one movie search.
+        # Scan 2 -> repeated detailed native corruption evidence triggers exactly one claim and one movie search.
         st2, p2 = http_json(
             daemon.port,
             "POST",
@@ -785,8 +786,7 @@ def run_enabled_trial(binary, ffprobe_bin, ffmpeg_bin, root):
         daemon.stop()
 
         # Verify zero grabs and unchanged source files.
-        rc_cp2, _, _ = run_cli(binary, ["-c", str(cfg_path), "db", "checkpoint"], env, work_cwd)
-        assert rc_cp2 == 0, f"post-run db checkpoint failed: rc={rc_cp2}"
+        checkpoint_fixture(db_path)
         assert arr_backup.query_sqlite_ro(db_path, "SELECT COUNT(*) FROM transfer_bindings") == [(0,)]
         assert arr_backup.query_sqlite_ro(db_path, "SELECT COUNT(*) FROM grab_history") == [(0,)]
         claims = arr_backup.query_sqlite_ro(
@@ -796,14 +796,14 @@ def run_enabled_trial(binary, ffprobe_bin, ffmpeg_bin, root):
         assert len(claims) == 1, f"expected 1 durable claim row, got {len(claims)}"
         assert_source_unchanged(media_file, corrupt_bytes, media_sha, media_dev, media_ino)
         assert sorted(p.name for p in movie_dir.iterdir()) == [media_file.name]
-        print("PASS enabled_repeated_ffprobe_single_search_restart_idempotent", flush=True)
+        print("PASS enabled_repeated_native_probe_single_search_restart_idempotent", flush=True)
     finally:
         if daemon is not None:
             daemon.stop()
         torznab.stop()
 
 
-def run_disabled_control(binary, ffprobe_bin, ffmpeg_bin, root):
+def run_disabled_control(binary, root):
     ctrl_dir = root / "disabled-control"
     home_dir = ctrl_dir / "home"
     tmp_dir = ctrl_dir / "tmp"
@@ -812,7 +812,7 @@ def run_disabled_control(binary, ffprobe_bin, ffmpeg_bin, root):
         d.mkdir(mode=0o700, parents=True, exist_ok=True)
         os.chmod(d, 0o700)
 
-    env = daemon_env(tmp_dir, home_dir, ffprobe_bin, ffmpeg_bin)
+    env = daemon_env(tmp_dir, home_dir)
     db_path = ctrl_dir / "data" / "monarr.db"
     auth_token = secrets.token_hex(24)
     torznab_apikey = secrets.token_hex(16)
@@ -832,8 +832,8 @@ def run_disabled_control(binary, ffprobe_bin, ffmpeg_bin, root):
             torznab_apikey,
             trigger_reacquire_on_corrupt=False,
         )
-        rc, _, _ = run_cli(binary, ["-c", str(cfg_path), "db", "check"], env, work_cwd)
-        assert rc == 0, f"disabled control db check failed: rc={rc}"
+        rc, _, _ = run_cli(binary, ["-c", str(cfg_path), "db", "migrate"], env, work_cwd)
+        assert rc == 0, f"disabled control db migrate failed: rc={rc}"
 
         movie_dir = movie_root / "Disabled Control Movie (2025)"
         movie_dir.mkdir(mode=0o700)
@@ -866,15 +866,14 @@ def run_disabled_control(binary, ffprobe_bin, ffmpeg_bin, root):
         catalog_item_id = created["id"]
         daemon.stop()
 
-        rc_cp, _, _ = run_cli(binary, ["-c", str(cfg_path), "db", "checkpoint"], env, work_cwd)
-        assert rc_cp == 0, f"disabled control checkpoint failed: rc={rc_cp}"
+        checkpoint_fixture(db_path)
         media_dev, media_ino, _ = seed_active_media_file(
             db_path, "mf-p09d-disabled", catalog_item_id, media_file
         )
 
         daemon = MonarrDaemon(binary, cfg_path, env, work_cwd, web_port)
         daemon.start()
-        scan_body = {"detailed": True, "use_ffprobe": True, "include_sha256": True}
+        scan_body = {"detailed": True, "include_sha256": True}
         for idx, rec in ((1, False), (2, True)):
             st, payload = http_json(
                 daemon.port,
@@ -900,8 +899,7 @@ def run_disabled_control(binary, ffprobe_bin, ffmpeg_bin, root):
         )
         daemon.stop()
 
-        rc_cp2, _, _ = run_cli(binary, ["-c", str(cfg_path), "db", "checkpoint"], env, work_cwd)
-        assert rc_cp2 == 0, f"disabled control post-run checkpoint failed: rc={rc_cp2}"
+        checkpoint_fixture(db_path)
         assert arr_backup.query_sqlite_ro(
             db_path,
             "SELECT COUNT(*) FROM kv_settings WHERE key LIKE 'checkrr.replacement_claim.v1:%'",
@@ -916,7 +914,7 @@ def run_disabled_control(binary, ffprobe_bin, ffmpeg_bin, root):
         torznab.stop()
 
 
-def run_missing_root_control(binary, ffprobe_bin, ffmpeg_bin, root):
+def run_missing_root_control(binary, root):
     ctrl_dir = root / "missing-root-control"
     home_dir = ctrl_dir / "home"
     tmp_dir = ctrl_dir / "tmp"
@@ -925,7 +923,7 @@ def run_missing_root_control(binary, ffprobe_bin, ffmpeg_bin, root):
         d.mkdir(mode=0o700, parents=True, exist_ok=True)
         os.chmod(d, 0o700)
 
-    env = daemon_env(tmp_dir, home_dir, ffprobe_bin, ffmpeg_bin)
+    env = daemon_env(tmp_dir, home_dir)
     db_path = ctrl_dir / "data" / "monarr.db"
     auth_token = secrets.token_hex(24)
     torznab_apikey = secrets.token_hex(16)
@@ -945,8 +943,8 @@ def run_missing_root_control(binary, ffprobe_bin, ffmpeg_bin, root):
             torznab_apikey,
             trigger_reacquire_on_corrupt=True,
         )
-        rc, _, _ = run_cli(binary, ["-c", str(cfg_path), "db", "check"], env, work_cwd)
-        assert rc == 0, f"missing-root control db check failed: rc={rc}"
+        rc, _, _ = run_cli(binary, ["-c", str(cfg_path), "db", "migrate"], env, work_cwd)
+        assert rc == 0, f"missing-root control db migrate failed: rc={rc}"
 
         missing_movie_dir = movie_root / "Missing Root Movie (2025)"
         missing_movie_dir.mkdir(mode=0o700)
@@ -979,8 +977,7 @@ def run_missing_root_control(binary, ffprobe_bin, ffmpeg_bin, root):
         catalog_item_id = created["id"]
         daemon.stop()
 
-        rc_cp, _, _ = run_cli(binary, ["-c", str(cfg_path), "db", "checkpoint"], env, work_cwd)
-        assert rc_cp == 0, f"missing-root control checkpoint failed: rc={rc_cp}"
+        checkpoint_fixture(db_path)
         media_dev, media_ino, media_size = seed_active_media_file(
             db_path, "mf-p09d-missing-root", catalog_item_id, media_file
         )
@@ -997,7 +994,7 @@ def run_missing_root_control(binary, ffprobe_bin, ffmpeg_bin, root):
 
         daemon = MonarrDaemon(binary, cfg_path, env, work_cwd, web_port)
         daemon.start()
-        scan_body = {"detailed": True, "use_ffprobe": True, "include_sha256": True}
+        scan_body = {"detailed": True, "include_sha256": True}
         for idx in (1, 2):
             st, payload = http_json(
                 daemon.port,
@@ -1017,8 +1014,7 @@ def run_missing_root_control(binary, ffprobe_bin, ffmpeg_bin, root):
         )
         daemon.stop()
 
-        rc_cp2, _, _ = run_cli(binary, ["-c", str(cfg_path), "db", "checkpoint"], env, work_cwd)
-        assert rc_cp2 == 0, f"missing-root control post-run checkpoint failed: rc={rc_cp2}"
+        checkpoint_fixture(db_path)
         assert arr_backup.query_sqlite_ro(
             db_path,
             "SELECT COUNT(*) FROM kv_settings WHERE key LIKE 'checkrr.replacement_claim.v1:%'",
@@ -1026,11 +1022,7 @@ def run_missing_root_control(binary, ffprobe_bin, ffmpeg_bin, root):
         assert arr_backup.query_sqlite_ro(db_path, "SELECT COUNT(*) FROM transfer_bindings") == [(0,)]
         assert arr_backup.query_sqlite_ro(db_path, "SELECT COUNT(*) FROM grab_history") == [(0,)]
         assert snapshot_library_mapping(db_path, "mf-p09d-missing-root", catalog_item_id) == expected_mapping
-        assert arr_backup.query_sqlite_ro(
-            db_path,
-            "SELECT status FROM postprocess_jobs WHERE id = ?",
-            ("checkrr:mf-p09d-missing-root",),
-        ) == [("unavailable_mount",)]
+        assert_offline_evidence(db_path, "mf-p09d-missing-root", "unavailable_mount")
 
         # Remount exact original via atomic sibling rename, reopen daemon, and rescan clean media.
         os.replace(parked_movie_dir, missing_movie_dir)
@@ -1059,14 +1051,9 @@ def run_missing_root_control(binary, ffprobe_bin, ffmpeg_bin, root):
         )
         daemon.stop()
 
-        rc_cp3, _, _ = run_cli(binary, ["-c", str(cfg_path), "db", "checkpoint"], env, work_cwd)
-        assert rc_cp3 == 0, f"missing-root restored checkpoint failed: rc={rc_cp3}"
+        checkpoint_fixture(db_path)
         assert snapshot_library_mapping(db_path, "mf-p09d-missing-root", catalog_item_id) == expected_mapping
-        assert arr_backup.query_sqlite_ro(
-            db_path,
-            "SELECT status FROM postprocess_jobs WHERE id = ?",
-            ("checkrr:mf-p09d-missing-root",),
-        ) == [("healthy",)]
+        assert_offline_evidence(db_path, "mf-p09d-missing-root", "healthy")
         assert arr_backup.query_sqlite_ro(
             db_path,
             "SELECT COUNT(*) FROM kv_settings WHERE key LIKE 'checkrr.replacement_claim.v1:%'",
@@ -1083,8 +1070,8 @@ def run_missing_root_control(binary, ffprobe_bin, ffmpeg_bin, root):
         torznab.stop()
 
 
-def run_truncated_header_valid_trial(binary, ffprobe_bin, ffmpeg_bin, root):
-    """Truncated MKV with valid EBML/header metadata must be caught via ffmpeg decode."""
+def run_truncated_header_valid_trial(binary, root):
+    """Prove a missing MKV payload while preserving the original EBML header."""
     trial_dir = root / "truncated-valid-header"
     home_dir = trial_dir / "home"
     tmp_dir = trial_dir / "tmp"
@@ -1093,7 +1080,7 @@ def run_truncated_header_valid_trial(binary, ffprobe_bin, ffmpeg_bin, root):
         d.mkdir(mode=0o700, parents=True, exist_ok=True)
         os.chmod(d, 0o700)
 
-    env = daemon_env(tmp_dir, home_dir, ffprobe_bin, ffmpeg_bin)
+    env = daemon_env(tmp_dir, home_dir)
     db_path = trial_dir / "data" / "monarr.db"
     auth_token = secrets.token_hex(24)
     torznab_apikey = secrets.token_hex(16)
@@ -1113,61 +1100,25 @@ def run_truncated_header_valid_trial(binary, ffprobe_bin, ffmpeg_bin, root):
             torznab_apikey,
             trigger_reacquire_on_corrupt=True,
         )
-        rc, _, _ = run_cli(binary, ["-c", str(cfg_path), "db", "check"], env, work_cwd)
-        assert rc == 0, f"truncated trial db check failed: rc={rc}"
+        rc, _, _ = run_cli(binary, ["-c", str(cfg_path), "db", "migrate"], env, work_cwd)
+        assert rc == 0, f"truncated trial db migrate failed: rc={rc}"
 
         movie_dir = movie_root / "Truncated Header Trial (2025)"
         movie_dir.mkdir(mode=0o700)
         os.chmod(movie_dir, 0o700)
         media_file = movie_dir / "Truncated.Header.Trial.2025.1080p.WEB-DL.mkv"
-        raw_full = trial_dir / "full.mkv"
-        gen_proc = sp.run(
-            [
-                ffmpeg_bin,
-                "-v",
-                "error",
-                "-f",
-                "lavfi",
-                "-i",
-                "testsrc2=size=160x90:rate=12",
-                "-f",
-                "lavfi",
-                "-i",
-                "sine=frequency=880:sample_rate=48000",
-                "-t",
-                "5",
-                "-c:v",
-                "mpeg4",
-                "-c:a",
-                "pcm_s16le",
-                str(raw_full),
-            ],
-            env=env,
-            cwd=str(work_cwd),
-            capture_output=True,
-            text=True,
-            timeout=30,
-            check=False,
-        )
-        assert gen_proc.returncode == 0, f"ffmpeg fixture generation failed: rc={gen_proc.returncode}"
-        full_bytes = raw_full.read_bytes()
-        truncated_bytes = full_bytes[: max(4096, (len(full_bytes) * 45) // 100)]
+        # This small local Matroska file declares a finite Segment size at
+        # offset 44. Verify that declaration independently before cutting it.
+        fixture = Path(__file__).resolve().parents[1] / "crates/monarr-probe/tests/fixtures/audio-blocks.mka"
+        full_bytes = fixture.read_bytes()
+        assert full_bytes.startswith(bytes.fromhex("1a45dfa3"))
+        assert full_bytes[40:45] == bytes.fromhex("1853806701")
+        assert int.from_bytes(full_bytes[45:52], "big") + 52 == len(full_bytes)
+        truncated_bytes = full_bytes[:len(full_bytes) // 2]
+        assert len(truncated_bytes) > 4096
         media_file.write_bytes(truncated_bytes)
         os.chmod(media_file, 0o600)
-        raw_full.unlink()
         media_sha = sha256_file(media_file)
-
-        # Confirm ffprobe sees a valid Matroska header while ffmpeg decode catches truncation.
-        probe_check = sp.run(
-            [ffprobe_bin, "-v", "error", "-show_format", "-show_streams", "-of", "json", str(media_file)],
-            env=env,
-            cwd=str(work_cwd),
-            capture_output=True,
-            text=True,
-            timeout=15,
-            check=False,
-        )
-        assert probe_check.returncode == 0, "truncated MKV fixture must still parse in ffprobe"
 
         daemon = MonarrDaemon(binary, cfg_path, env, work_cwd, web_port)
         daemon.start()
@@ -1189,15 +1140,14 @@ def run_truncated_header_valid_trial(binary, ffprobe_bin, ffmpeg_bin, root):
         catalog_item_id = created["id"]
         daemon.stop()
 
-        rc_cp, _, _ = run_cli(binary, ["-c", str(cfg_path), "db", "checkpoint"], env, work_cwd)
-        assert rc_cp == 0, f"truncated trial checkpoint failed: rc={rc_cp}"
+        checkpoint_fixture(db_path)
         media_dev, media_ino, _ = seed_active_media_file(
             db_path, "mf-p09d-trunc-hdr", catalog_item_id, media_file
         )
 
         daemon = MonarrDaemon(binary, cfg_path, env, work_cwd, web_port)
         daemon.start()
-        scan_body = {"detailed": True, "use_ffprobe": True, "include_sha256": True}
+        scan_body = {"detailed": True, "include_sha256": True}
         st1, p1 = http_json(
             daemon.port,
             "POST",
@@ -1219,7 +1169,7 @@ def run_truncated_header_valid_trial(binary, ffprobe_bin, ffmpeg_bin, root):
                 "replacement_searches_failed": 0,
             },
             label="trunc_scan_1",
-            allowed_probe_methods=("ffmpeg_decode",),
+            expected_damage=EBML_TRUNCATED,
         )
         assert torznab.snapshot() == (0, 0, [])
 
@@ -1244,7 +1194,7 @@ def run_truncated_header_valid_trial(binary, ffprobe_bin, ffmpeg_bin, root):
                 "replacement_searches_failed": 0,
             },
             label="trunc_scan_2",
-            allowed_probe_methods=("ffmpeg_decode",),
+            expected_damage=EBML_TRUNCATED,
         )
         assert torznab.snapshot() == (1, 1, [])
 
@@ -1273,13 +1223,12 @@ def run_truncated_header_valid_trial(binary, ffprobe_bin, ffmpeg_bin, root):
                 "replacement_searches_failed": 0,
             },
             label="trunc_scan_3_restart",
-            allowed_probe_methods=("ffmpeg_decode",),
+            expected_damage=EBML_TRUNCATED,
         )
         assert torznab.snapshot() == (1, 1, [])
         daemon.stop()
 
-        rc_cp2, _, _ = run_cli(binary, ["-c", str(cfg_path), "db", "checkpoint"], env, work_cwd)
-        assert rc_cp2 == 0
+        checkpoint_fixture(db_path)
         assert arr_backup.query_sqlite_ro(db_path, "SELECT COUNT(*) FROM transfer_bindings") == [(0,)]
         assert arr_backup.query_sqlite_ro(db_path, "SELECT COUNT(*) FROM grab_history") == [(0,)]
         claims = arr_backup.query_sqlite_ro(
@@ -1288,7 +1237,7 @@ def run_truncated_header_valid_trial(binary, ffprobe_bin, ffmpeg_bin, root):
         )
         assert len(claims) == 1
         assert_source_unchanged(media_file, truncated_bytes, media_sha, media_dev, media_ino)
-        print("PASS truncated_valid_header_ffmpeg_decode_single_search", flush=True)
+        print("PASS truncated_valid_header_native_single_search", flush=True)
     finally:
         if daemon is not None:
             daemon.stop()
@@ -1316,10 +1265,9 @@ def verify_integrity_response_regressions():
             {
                 "probe": {
                     "healthy": False,
-                    "ffprobe_available": True,
-                    "probe_method": "ffprobe",
+                    "probe_method": "native_header",
                     "sha256": sha,
-                    "detail": "ffprobe failed (exit Some(1)): Invalid data found when processing input",
+                    "detail": EBML_MISMATCH,
                 }
             }
         ],
@@ -1334,7 +1282,7 @@ def verify_integrity_response_regressions():
         assert_detailed_corrupt_scan(bad_payload, sha, True, base_counts, "reg_fallback")
     except AssertionError:
         failed = True
-    assert failed, "fallback probe_method must be rejected when ffprobe is required"
+    assert failed, "fallback probe_method must be rejected when structural evidence is required"
 
     deferred_payload = {"deferred": True, "report": valid_payload["report"], "entries": valid_payload["entries"]}
     failed = False
@@ -1363,7 +1311,6 @@ def verify_integrity_response_regressions():
             {
                 "probe": {
                     "healthy": False,
-                    "ffprobe_available": False,
                     "probe_method": "mount_check",
                     "sha256": None,
                     "detail": "unavailable mount: root '/tmp/missing' unreachable",
@@ -1395,12 +1342,11 @@ def verify_integrity_response_regressions():
             {
                 "probe": {
                     "healthy": True,
-                    "ffprobe_available": True,
-                    "probe_method": "ffprobe",
+                    "probe_method": "native_decode",
                     "sha256": sha,
                     "format_name": "wav",
                     "stream_count": 1,
-                    "detail": "ffprobe ok (format=wav, streams=1)",
+                    "detail": "Rust decoded every audio and video track",
                 }
             }
         ],
@@ -1415,20 +1361,17 @@ def verify_integrity_response_regressions():
         assert_detailed_healthy_scan(bad_healthy, sha, "reg_healthy_fallback")
     except AssertionError:
         failed = True
-    assert failed, "healthy scan must require ffprobe probe_method"
+    assert failed, "healthy scan must require native_decode probe_method"
 
-    decode_payload = json.loads(json.dumps(valid_payload))
-    decode_payload["entries"][0]["probe"]["probe_method"] = "ffmpeg_decode"
-    decode_payload["entries"][0]["probe"]["detail"] = (
-        "ffmpeg decode truncated (decoded 2.00s < 5.00s expected)"
-    )
+    truncated_payload = json.loads(json.dumps(valid_payload))
+    truncated_payload["entries"][0]["probe"]["detail"] = EBML_TRUNCATED
     assert_detailed_corrupt_scan(
-        decode_payload,
+        truncated_payload,
         sha,
         True,
         base_counts,
-        "reg_ffmpeg_decode",
-        allowed_probe_methods=("ffmpeg_decode",),
+        "reg_native_segment",
+        expected_damage=EBML_TRUNCATED,
     )
 
     wav = valid_pcm_wav_bytes()
@@ -1492,14 +1435,14 @@ def main(argv=None):
         print("PASS self_test verify_integrity_search", flush=True)
         return 0
 
-    binary, ffprobe_bin, ffmpeg_bin = validate_environment(args.binary)
+    binary = validate_environment(args.binary)
     root = Path(tempfile.mkdtemp(prefix="monarr-p09d-integrity-")).resolve()
     try:
         os.chmod(root, 0o700)
-        run_enabled_trial(binary, ffprobe_bin, ffmpeg_bin, root)
-        run_truncated_header_valid_trial(binary, ffprobe_bin, ffmpeg_bin, root)
-        run_disabled_control(binary, ffprobe_bin, ffmpeg_bin, root)
-        run_missing_root_control(binary, ffprobe_bin, ffmpeg_bin, root)
+        run_enabled_trial(binary, root)
+        run_truncated_header_valid_trial(binary, root)
+        run_disabled_control(binary, root)
+        run_missing_root_control(binary, root)
         print("PASS all p09d_integrity_replacement_search", flush=True)
         return 0
     finally:

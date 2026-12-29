@@ -457,7 +457,7 @@ class TestSafeDeployDefaultsAndReleaseDelegation(unittest.TestCase):
                     "http://127.0.0.1:8787",
                     "secret-api-tok",
                     deploy_root="/host/monarr",
-                    runtime_base="monarr:runtime-20261223",
+                    runtime_base=verifier.DEFAULT_RUNTIME_BASE,
                 )
 
             bash_steps = [cmd for cmd, _ in executed if cmd[0] == "bash"]

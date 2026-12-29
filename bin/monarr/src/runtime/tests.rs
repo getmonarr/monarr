@@ -6982,6 +6982,10 @@ async fn torznab_jackett_filters_empty_selector_is_not_all() -> Result<()> {
     Ok(())
 }
 
+#[cfg(all(unix, feature = "web", feature = "usenet"))]
+#[allow(dead_code)]
+mod archive_worker;
+
 #[cfg(all(feature = "web", feature = "usenet", feature = "media-tv"))]
 mod verified_pack;
 

@@ -4,6 +4,7 @@ pub mod ffmpeg;
 pub mod http;
 pub mod memory;
 pub mod scheduler;
+pub mod youtube;
 
 pub use admission::{
     AdmissionKind, AdmissionPermit, AdmissionSnapshot, AdmissionTier, SharedAdmissionController,

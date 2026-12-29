@@ -167,6 +167,11 @@ pub enum IngestCommands {
         #[arg(long)]
         auto_cross_seed: Option<bool>,
         #[arg(long)]
+        allow_qbittorrent: Option<bool>,
+        /// Recheck existing imports at startup and periodically.
+        #[arg(long)]
+        auto_backfill: Option<bool>,
+        #[arg(long)]
         max_per_hour: Option<u32>,
         #[arg(long)]
         require_probe_ok: Option<bool>,
@@ -357,6 +362,8 @@ fn build_dispatch_request(action: &MyceliumCommands) -> (&'static str, Value) {
             IngestCommands::Set {
                 auto_publish,
                 auto_cross_seed,
+                allow_qbittorrent,
+                auto_backfill,
                 max_per_hour,
                 require_probe_ok,
                 execute,
@@ -365,6 +372,8 @@ fn build_dispatch_request(action: &MyceliumCommands) -> (&'static str, Value) {
                 json!({
                     "auto_publish_enabled": auto_publish,
                     "auto_cross_seed_enabled": auto_cross_seed,
+                    "allow_qbittorrent": allow_qbittorrent,
+                    "auto_backfill_enabled": auto_backfill,
                     "max_auto_publishes_per_hour": max_per_hour,
                     "require_probe_ok": require_probe_ok,
                     "dry_run": !*execute,

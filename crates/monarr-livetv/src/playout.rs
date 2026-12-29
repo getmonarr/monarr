@@ -1459,8 +1459,94 @@ fn build_playout_ffmpeg_args(
     }
 }
 
+/// Prepare the first complete packet group before committing HTTP headers.
+/// The stream retains the existing admission lease and verified descriptor,
+/// produces one group per pull and advances according to its media clock.
+#[cfg(unix)]
+async fn native_playout_body(
+    fd: &File,
+    offset: u64,
+    remaining: u64,
+    transcode: bool,
+    permit: AdmissionPermit,
+) -> std::io::Result<std::result::Result<Body, AdmissionPermit>> {
+    use std::io::{Error, Seek};
+    use std::os::unix::fs::FileExt;
+    use std::time::Duration;
+    use tokio::time::{sleep_until, timeout, Instant};
+    let mut header = [0u8; 8];
+    if fd.read_exact_at(&mut header, 0).is_err()
+        || (&header[4..] != b"ftyp" && header[..4] != [0x1a, 0x45, 0xdf, 0xa3])
+    {
+        return Ok(Err(permit));
+    }
+    let input = fd.try_clone()?;
+    let prepare = tokio::task::spawn_blocking(move || {
+        let start = || {
+            let mut player =
+                crate::transport::playout::Tune::open(input, offset, remaining, transcode).ok()?;
+            let first = player.next_chunk().ok()??;
+            Some((player, first))
+        };
+        (start(), permit)
+    });
+    let (prepared, permit) = timeout(Duration::from_secs(15), prepare)
+        .await
+        .map_err(Error::other)?
+        .map_err(Error::other)?;
+    let Some((player, first)) = prepared else {
+        // try_clone shares the kernel file offset. Reset it for the compatibility path.
+        let mut borrowed = fd;
+        borrowed.rewind()?;
+        return Ok(Err(permit));
+    };
+    let start = Instant::now();
+    let deadline = (remaining != 0).then(|| start + Duration::from_secs(remaining));
+    let stream = futures::stream::try_unfold(
+        (player, Some(first), permit),
+        move |(mut player, first, mut permit)| async move {
+            if deadline.is_some_and(|end| Instant::now() >= end) {
+                return Ok::<_, Error>(None);
+            }
+            let (delay, data) = if let Some(chunk) = first {
+                chunk
+            } else {
+                let read = tokio::task::spawn_blocking(move || {
+                    let next = player.next_chunk();
+                    (player, next, permit)
+                });
+                let idle = Instant::now() + Duration::from_secs(60);
+                let until = deadline.map_or(idle, |end| end.min(idle));
+                let (next_player, next, next_permit) =
+                    match tokio::time::timeout_at(until, read).await {
+                        Err(_) if deadline == Some(until) => return Ok(None),
+                        result => result.map_err(Error::other)?.map_err(Error::other)?,
+                    };
+                player = next_player;
+                permit = next_permit;
+                let Some(chunk) = next.map_err(Error::other)? else {
+                    return Ok::<_, Error>(None);
+                };
+                chunk
+            };
+            // The media clock is relative to the original start, independent
+            // of how long each read, encode or previous sleep actually took.
+            let at = start + delay;
+            if deadline.is_some_and(|end| at >= end) {
+                return Ok(None);
+            }
+            sleep_until(at).await;
+            if deadline.is_some_and(|end| Instant::now() >= end) {
+                return Ok(None);
+            }
+            Ok(Some((Bytes::from(data), (player, None, permit))))
+        },
+    );
+    Ok(Ok(Body::from_stream(stream)))
+}
+
 /// If `channel` has a persisted virtual `tunarr.playout` schedule, resolve its active
-/// revision at current UTC time and stream its verified open descriptor via FFmpeg
+/// revision at current UTC time and stream its verified open descriptor
 /// (or fail closed with `503` when held/disabled). Returns `None` for normal hub channels.
 pub(crate) async fn try_open_playout_stream_response(
     engine: &LiveTvEngine,
@@ -1576,6 +1662,55 @@ pub(crate) async fn try_open_playout_stream_response(
             Err(e) => {
                 return Some((StatusCode::SERVICE_UNAVAILABLE, e.to_string()).into_response());
             }
+        };
+
+        let transcode = matches!(
+            output,
+            PlayoutStreamOutput::WebFmp4 {
+                mode_transcode: true,
+                ..
+            }
+        );
+        let hardware = matches!(output, PlayoutStreamOutput::WebFmp4 { mode_transcode: true, hw_accel } if !matches!(hw_accel, HwAccelMode::None));
+        let permit = if !hardware {
+            match native_playout_body(
+                &fd,
+                handoff.tune.offset_secs,
+                handoff.tune.remaining_secs,
+                transcode,
+                permit,
+            )
+            .await
+            {
+                Ok(Ok(body)) => {
+                    let mut resp = if matches!(output, PlayoutStreamOutput::MpegTs) {
+                        let mut response = Response::new(body);
+                        crate::protocols::hdhr::set_live_stream_headers(response.headers_mut());
+                        response
+                    } else if transcode {
+                        let mut response = Response::new(body);
+                        crate::proxy::web_player::set_fmp4_stream_headers(response.headers_mut());
+                        response
+                    } else {
+                        crate::proxy::web_player::virtual_web_response(
+                            &engine.config().ffmpeg_bin,
+                            body,
+                        )
+                        .await
+                    };
+                    attach_playout_headers(resp.headers_mut(), &handoff.tune);
+                    return Some(resp);
+                }
+                Ok(Err(permit)) => permit,
+                Err(_) => {
+                    return Some(
+                        (StatusCode::BAD_GATEWAY, "unable to prepare local TV stream")
+                            .into_response(),
+                    )
+                }
+            }
+        } else {
+            permit
         };
 
         let args = build_playout_ffmpeg_args(
@@ -1753,7 +1888,7 @@ pub(crate) async fn sanitized_playout_status_json(
 }
 
 #[cfg(test)]
-mod decode_tests;
+pub(crate) mod decode_tests;
 
 #[cfg(test)]
 mod tests {

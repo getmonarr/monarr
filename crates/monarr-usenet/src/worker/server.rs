@@ -52,7 +52,7 @@ impl Request {
             return Ok(&self.args[index]);
         }
         let (file, maximum) = match (self.tool.as_str(), self.args.as_slice()) {
-            ("par2" | "monarr-par2", [op, quiet, memory, file])
+            ("monarr-par2", [op, quiet, memory, file])
                 if matches!(op.as_str(), "verify" | "repair")
                     && quiet == "-q"
                     && memory == "-m256"
@@ -69,22 +69,9 @@ impl Request {
             {
                 (file, MAX_FILE_BYTES + processing::STREAM_OVERHEAD)
             }
-            ("bsdtar" | "monarr-archive", [op, file])
-                if matches!(op.as_str(), "-tf" | "-tvf") && !self.write =>
-            {
-                (file, 4 * 1024 * 1024)
-            }
-            ("bsdtar" | "monarr-archive", [op, file, separator, member])
-                if op == "-xOf" && separator == "--" && !self.write =>
-            {
-                processing::check_relative(member).map_err(|_| rejected())?;
-                (file, MAX_FILE_BYTES)
-            }
             _ => return Err(rejected()),
         };
-        // The daemon joins split volumes into a private, hidden input.
-        let name = file.strip_prefix(".combined-").unwrap_or(file);
-        if self.limit > maximum || file.len() > 255 || processing::checked_name(name).is_err() {
+        if self.limit > maximum || processing::checked_name(file).is_err() {
             return Err(rejected());
         }
         Ok(file)
@@ -102,14 +89,14 @@ impl Request {
         }
         let work = root.join(&self.dir);
         let info = work.symlink_metadata()?;
-        if !info.is_dir() || info.uid() != geteuid().as_raw() {
+        if !info.is_dir() || info.mode() & 0o077 != 0 || info.uid() != geteuid().as_raw() {
             return Err(rejected());
         }
         let mut found = false;
         for entry in fs::read_dir(&work)? {
             let entry = entry?;
             let info = entry.path().symlink_metadata()?;
-            if !info.is_file() || info.nlink() != 1 {
+            if !info.is_file() || info.nlink() != 1 || info.uid() != geteuid().as_raw() {
                 return Err(rejected());
             }
             found |= entry.file_name() == file;
@@ -117,24 +104,14 @@ impl Request {
         if !found {
             return Err(rejected());
         }
-        let mut cmd = match self.tool.as_str() {
-            "par2" => Command::new("/usr/bin/par2"),
-            "bsdtar" => Command::new("/usr/bin/bsdtar"),
-            tool => {
-                let sub = confined::native_subcommand(tool).ok_or_else(rejected)?;
-                #[cfg(test)]
-                let binary = confined::executable(tool)
-                    .or_else(|| std::env::current_exe().and_then(fs::canonicalize).ok())
-                    .ok_or_else(rejected)?;
-                #[cfg(not(test))]
-                let binary = std::env::current_exe()
-                    .and_then(fs::canonicalize)
-                    .map_err(|_| rejected())?;
-                let mut cmd = Command::new(binary);
-                cmd.arg(sub);
-                cmd
-            }
-        };
+        #[cfg(test)]
+        let binary = confined::executable(&self.tool);
+        #[cfg(not(test))]
+        let binary: Option<std::path::PathBuf> = None;
+        let worker =
+            monarr_archive::confinement::dedicated_worker_command(&self.tool, binary.as_deref())
+                .map_err(|_| rejected())?;
+        let mut cmd = Command::from(worker);
         cmd.current_dir(work).args(&self.args);
         Ok(cmd)
     }
@@ -270,7 +247,20 @@ fn cap(resource: Resource, ceiling: u64) -> io::Result<()> {
     Ok(())
 }
 
-fn bind(root: &Path) -> io::Result<(UnixListener, fs::File)> {
+// A child forked by another thread can briefly retain a duplicate of the
+// descriptor before exec. Release the lease as soon as the worker exits,
+// even if a duplicate is still open.
+struct WorkerLease {
+    file: fs::File,
+}
+
+impl Drop for WorkerLease {
+    fn drop(&mut self) {
+        let _ = flock(&self.file, FlockOperation::Unlock);
+    }
+}
+
+fn bind(root: &Path) -> io::Result<(UnixListener, WorkerLease)> {
     let info = root.symlink_metadata()?;
     if !info.is_dir() || info.mode() & 0o077 != 0 || info.uid() != geteuid().as_raw() {
         return Err(io::Error::new(
@@ -287,10 +277,16 @@ fn bind(root: &Path) -> io::Result<(UnixListener, fs::File)> {
         .mode(0o600)
         .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32)
         .open(root.join(".worker.lock"))?;
-    if !lock.metadata()?.is_file() || lock.metadata()?.nlink() != 1 {
+    let info = lock.metadata()?;
+    if !info.is_file()
+        || info.nlink() != 1
+        || info.uid() != geteuid().as_raw()
+        || info.mode() & 0o077 != 0
+    {
         return Err(rejected());
     }
     flock(&lock, FlockOperation::NonBlockingLockExclusive)?;
+    let lease = WorkerLease { file: lock };
     let socket = root.join("worker.sock");
     if let Ok(metadata) = socket.symlink_metadata() {
         if !metadata.file_type().is_socket() || metadata.uid() != geteuid().as_raw() {
@@ -300,7 +296,47 @@ fn bind(root: &Path) -> io::Result<(UnixListener, fs::File)> {
     }
     let listener = UnixListener::bind(&socket)?;
     fs::set_permissions(socket, fs::Permissions::from_mode(0o600))?;
-    Ok((listener, lock))
+    Ok((listener, lease))
+}
+
+fn worker_root() -> std::path::PathBuf {
+    std::env::var_os("MONARR_USENET_WORKER_DIR")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("/jobs"))
+}
+
+/// Check the private endpoint and the server's live lock. Do not enqueue
+/// health requests behind a long-running, single-job PAR2 repair.
+pub fn worker_healthcheck() -> io::Result<()> {
+    worker_healthcheck_in(&worker_root())
+}
+
+fn worker_healthcheck_in(root: &Path) -> io::Result<()> {
+    super::private_endpoint(root)?;
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32)
+        .open(root.join(".worker.lock"))?;
+    let info = lock.metadata()?;
+    if !info.is_file()
+        || info.nlink() != 1
+        || info.uid() != geteuid().as_raw()
+        || info.mode() & 0o077 != 0
+    {
+        return Err(rejected());
+    }
+    match flock(&lock, FlockOperation::NonBlockingLockShared) {
+        Err(rustix::io::Errno::WOULDBLOCK) => Ok(()),
+        Err(err) => Err(err.into()),
+        Ok(()) => {
+            flock(&lock, FlockOperation::Unlock)?;
+            Err(io::Error::new(
+                ErrorKind::NotConnected,
+                "stale worker socket",
+            ))
+        }
+    }
 }
 
 /// Run only in the dedicated worker process. Resource limits and umask apply
@@ -324,10 +360,7 @@ pub async fn serve_worker_with_cancel(
     umask(Mode::from_raw_mode(0o077));
     cap(Resource::Core, 0)?;
     cap(Resource::Fsize, MAX_FILE_BYTES)?;
-    let root_buf = std::env::var_os("MONARR_USENET_WORKER_DIR")
-        .filter(|v| !v.is_empty())
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::PathBuf::from("/jobs"));
+    let root_buf = worker_root();
     let root = root_buf.as_path();
     let (listener, _lock) = bind(root)?;
     loop {
@@ -401,12 +434,7 @@ mod tests {
     fn example() -> Request {
         Request {
             dir: ".processing-x0y1".into(),
-            args: vec![
-                "-xOf".into(),
-                "release.zip".into(),
-                "--".into(),
-                "a/b.mkv".into(),
-            ],
+            args: vec![stream::OP.into(), "release.zip".into()],
             tool: "monarr-archive".into(),
             write: false,
             limit: 1024,
@@ -420,11 +448,15 @@ mod tests {
         let mut req = example();
         let work = root.path().join(&req.dir);
         fs::create_dir(&work).unwrap();
+        fs::set_permissions(&work, fs::Permissions::from_mode(0o700)).unwrap();
         let input = work.join("release.zip");
         fs::write(&input, b"fixture").unwrap();
         assert!(req.command(root.path()).is_ok());
+        fs::set_permissions(&work, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(req.command(root.path()).is_err());
+        fs::set_permissions(&work, fs::Permissions::from_mode(0o700)).unwrap();
         req.tool = "bsdtar".into();
-        assert!(req.command(root.path()).is_ok());
+        assert!(req.command(root.path()).is_err());
         req.tool = "/bin/sh".into();
         assert!(req.command(root.path()).is_err());
         req = example();
@@ -432,7 +464,7 @@ mod tests {
         assert!(req.command(root.path()).is_err());
         req = example();
         for bad in ["../b", "/b", "a//b", "a/--bad", "@file", "a\\b", "a/*"] {
-            req.args[3] = bad.into();
+            req.args[1] = bad.into();
             assert!(req.command(root.path()).is_err(), "{bad}");
         }
         let spare = work.join("spare");
@@ -538,6 +570,7 @@ mod tests {
         let (listener, _lease) = bind(root.path()).unwrap();
         let dir = root.path().join(".processing-a1b2");
         fs::create_dir(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
         fs::write(dir.join("release.zip"), b"fixture").unwrap();
         let args = [stream::AES_OPEN, stream::OP, "release.zip"];
         let fixture = Zeroizing::new(
@@ -554,10 +587,13 @@ mod tests {
             let keys = keys.unwrap();
             assert!(keys.as_slice() == fixture.as_slice());
             let command = req.command(root.path()).unwrap();
-            assert!(command
-                .as_std()
-                .get_args()
-                .eq(["usenet-archive", args[0], args[1], args[2]]));
+            let mut actual = command.as_std().get_args().peekable();
+            assert_eq!(actual.next(), Some(std::ffi::OsStr::new("usenet-archive")));
+            // A Linux worker can enable its in-process sandbox. No other
+            // arguments, in particular no key bytes, belong on this command.
+            #[cfg(target_os = "linux")]
+            let _ = actual.next_if(|arg| *arg == "monarr-landlock-v1");
+            assert!(actual.eq(args));
             // Count synthetic bytes to check EOF without echoing the payload.
             let mut count = Command::new("/usr/bin/wc");
             count.arg("-c");
@@ -793,36 +829,31 @@ mod tests {
         fs::create_dir(&dir).unwrap();
         fs::write(dir.join("show.zip"), b"fixture").unwrap();
 
-        let denied: [(&str, &[&str]); 3] = [
+        let denied: &[(&str, &[&str])] = &[
             ("unzip", &["-p", "show.zip"]),
-            ("bsdtar", &[stream::OP, "show.zip"]),
+            ("bsdtar", &["-tf", "show.zip"]),
+            ("/usr/bin/bsdtar", &[stream::OP, "show.zip"]),
+            ("par2", &["verify", "-q", "-m256", "show.par2"]),
+            ("monarr-archive", &["-tf", "show.zip"]),
+            ("monarr-archive", &["-xOf", "show.zip", "--", "file"]),
             ("monarr-archive", &["-xf", "show.zip"]),
         ];
-        for (tool, args) in denied {
-            let mut out = Vec::new();
-            let cancel = CancellationToken::new();
-            let serve = async {
-                let (socket, _) = listener.accept().await.unwrap();
-                handle(root.path(), socket).await
-            };
-            let client = crate::worker::run(
-                root.path(),
-                tool,
-                &dir,
-                false,
-                args,
-                &mut out,
-                1024,
-                &cancel,
-            );
-            let (server_res, client_res) = timeout(Duration::from_secs(5), async {
-                tokio::join!(serve, client)
-            })
-            .await
-            .unwrap();
-            assert!(server_res.is_err(), "{tool} {args:?}");
-            assert!(client_res.is_err(), "{tool} {args:?}");
-            assert!(out.is_empty());
+        for &(tool, args) in denied {
+            // Simulate an old or hostile client independently of the daemon's own checks.
+            let mut socket = UnixStream::connect(root.path().join("worker.sock"))
+                .await
+                .unwrap();
+            let (peer, _) = listener.accept().await.unwrap();
+            let header = serde_json::json!({
+                "dir": ".processing-a1b2", "tool": tool, "args": args,
+                "write": false, "limit": 1024,
+            });
+            socket
+                .write_all(format!("{header}\n").as_bytes())
+                .await
+                .unwrap();
+            assert!(handle(root.path(), peer).await.is_err(), "{tool} {args:?}");
+            assert!(socket.read_u8().await.is_err());
         }
     }
 
@@ -832,18 +863,18 @@ mod tests {
         req.write = true;
         assert!(req.input().is_err());
         req.args = ["verify", "-q", "-m256", "a.PAR2"].map(String::from).into();
-        for tool in ["monarr-par2", "par2"] {
-            req.tool = tool.into();
-            assert!(req.input().is_err());
-            req.write = false;
-            assert!(req.input().is_ok());
-            req.args[0] = "repair".into();
-            assert!(req.input().is_err());
-            req.write = true;
-            assert!(req.input().is_ok());
-            req.args[0] = "verify".into();
-        }
+        req.tool = "par2".into();
         req.write = false;
+        assert!(req.input().is_err());
+        req.tool = "monarr-par2".into();
+        assert!(req.input().is_ok());
+        req.write = true;
+        assert!(req.input().is_err());
+        req.args[0] = "repair".into();
+        assert!(req.input().is_ok());
+        req.write = false;
+        assert!(req.input().is_err());
+        req.args[0] = "verify".into();
         req.args[2] = "-m999".into();
         assert!(req.input().is_err());
     }
@@ -853,9 +884,17 @@ mod tests {
         let root = fixture();
         let socket = root.path().join("worker.sock");
         let owner = bind(root.path()).unwrap();
+        worker_healthcheck_in(root.path()).unwrap();
         assert!(bind(root.path()).is_err());
+        // Model the short window between a concurrent fork and exec.
+        let inherited = owner.1.file.try_clone().unwrap();
         drop(owner);
+        assert_eq!(
+            worker_healthcheck_in(root.path()).unwrap_err().kind(),
+            ErrorKind::NotConnected
+        );
         drop(bind(root.path()).unwrap());
+        drop(inherited);
         fs::remove_file(&socket).unwrap();
         fs::write(&socket, b"keep").unwrap();
         assert!(bind(root.path()).is_err());
@@ -868,6 +907,7 @@ mod tests {
         let (listener, _lease) = bind(root.path()).unwrap();
         let dir = root.path().join(".processing-a1b2");
         fs::create_dir(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
         let fixture = vec![0x88; 3 * CHUNK + 1];
         fs::write(dir.join("example.zip"), &fixture).unwrap();
         let serve = async {
@@ -886,7 +926,7 @@ mod tests {
             "monarr-archive",
             &dir,
             false,
-            &["-tf", "example.zip"],
+            &[stream::OP, "example.zip"],
             &mut received,
             fixture.len() as u64,
             &cancel,

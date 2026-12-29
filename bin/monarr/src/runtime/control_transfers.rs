@@ -35,6 +35,23 @@ impl MonarrRuntime {
             .collect()
     }
 
+    /// Boot and live fleet changes need the same durable baseline. A fresh
+    /// adapter without its checkpoint treats the first poll as a quiet snapshot
+    /// and can miss a download completed while the clients were being rebuilt.
+    #[cfg(feature = "bt-external")]
+    pub(super) fn transmission_backends(
+        cfg: &MonarrConfig,
+        db: &Database,
+        events: &EventBus,
+    ) -> Result<Vec<Arc<TransmissionBackend>>> {
+        let clients = Self::configured_transmissions(cfg)?;
+        for client in &clients {
+            client.attach_checkpoint_db(db.clone());
+            client.attach_completion_events(events.clone());
+        }
+        Ok(clients)
+    }
+
     #[cfg(feature = "bt-external")]
     pub(crate) async fn reconcile_external_transfer_backends(
         &self,
@@ -95,7 +112,7 @@ impl MonarrRuntime {
             }
         }
 
-        let transmissions = Self::configured_transmissions(cfg)?;
+        let transmissions = Self::transmission_backends(cfg, &self.db, &self.events)?;
 
         let tuner_keys = qbit_cfgs
             .iter()
@@ -1238,72 +1255,172 @@ impl MonarrRuntime {
         Err(MonarrError::ModuleDisabled(ModuleId::BtExternal))
     }
 
-    /// Handles reviewed `TorrentOnly` removal of pure `MonarrSwarm` staging entries
-    /// without requiring `bt-external` or `guardian`, and with zero writes to `monarr.db`.
-    /// Returns `Ok(None)` for non-remove actions or non-swarm / mixed targets so external
-    /// BitTorrent removal stays strictly gated on `ModuleId::BtExternal` and Guardian.
-    #[cfg(feature = "swarm")]
-    pub(super) async fn try_handle_swarm_only_batch_remove(
-        &self,
-        req: &Value,
-    ) -> Result<Option<Value>> {
-        let Some(action_val) = req.get("action").cloned() else {
-            return Ok(None);
+    // Older external installations could use the internal client's instance
+    // name. A disabled Mycelium client does not transfer its jobs to that
+    // namesake. Prove each external owner locally, before any client lookup
+    // involving a hash. Unknown and reused generations stay on hold.
+    #[cfg(feature = "bt-external")]
+    pub(super) async fn check_legacy_swarm_batch_owner(&self, req: &Value) -> Result<()> {
+        let held = || {
+            MonarrError::Policy(
+                "Cannot verify the original external client for this Mycelium instance ID.".into(),
+            )
         };
-        let Ok(monarr_core::QbitBatchTransferAction::Remove { delete_policy }) =
-            serde_json::from_value::<monarr_core::QbitBatchTransferAction>(action_val.clone())
-        else {
-            return Ok(None);
-        };
-        let hashes: Vec<String> = req
-            .get("hashes")
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(Value::as_str)
-                    .map(|s| s.trim().to_ascii_lowercase())
-                    .filter(|s| !s.is_empty())
-                    .collect()
+        if !req["instance_id"]
+            .as_str()
+            .is_some_and(|id| id.trim().eq_ignore_ascii_case("monarr_swarm"))
+        {
+            return Err(held());
+        }
+        let owner = self
+            .transfers
+            .backend_for_instance("monarr_swarm")
+            .await
+            .filter(|b| {
+                matches!(
+                    b.kind(),
+                    TransferBackendKind::Qbittorrent | TransferBackendKind::Transmission
+                )
             })
-            .unwrap_or_default();
-        if hashes.is_empty() {
-            return Ok(None);
+            .ok_or(MonarrError::ModuleDisabled(ModuleId::Swarm))?;
+        let pinned: Option<monarr_core::TransferAttemptRef> =
+            serde_json::from_value(req["attempt"].clone()).map_err(|_| held())?;
+        let hashes = req["hashes"]
+            .as_array()
+            .filter(|h| !h.is_empty())
+            .ok_or_else(held)?;
+        for hash in hashes {
+            let job = self
+                .db
+                .legacy_transfer_write(hash.as_str().ok_or_else(held)?.trim())
+                .await?
+                .filter(|j| {
+                    j.remote_id
+                        .as_deref()
+                        .is_some_and(|id| !id.trim().is_empty())
+                })
+                .ok_or_else(held)?;
+            let reference = job.reference()?;
+            if !owner.owns_attempt(&reference) || pinned.as_ref().is_some_and(|p| p != &reference) {
+                return Err(held());
+            }
         }
-        let instance_id = req
-            .get("instance_id")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let explicit_swarm_instance =
-            instance_id.is_some_and(|id| id.eq_ignore_ascii_case("monarr_swarm"));
-        if instance_id.is_some() && !explicit_swarm_instance {
-            return Ok(None);
-        }
-        let swarm_backend = match self.transfers.backend_for_instance("monarr_swarm").await {
-            Some(b) if b.kind() == TransferBackendKind::MonarrSwarm => b,
-            _ => return Ok(None),
+        Ok(())
+    }
+
+    /// Mycelium owns its own staging records. Never forward a mixed batch to qBittorrent.
+    #[cfg(feature = "swarm")]
+    pub(super) async fn try_swarm_batch(&self, req: &Value) -> Result<Option<Value>> {
+        use monarr_core::{QbitBatchTransferAction as Batch, TransferAction};
+        let instance_id = match req.get("instance_id") {
+            Some(Value::String(s)) => Some(s.trim()).filter(|v| !v.is_empty()),
+            Some(Value::Null) | None => None,
+            _ => return Err(MonarrError::Parse("invalid transfer instance".into())),
         };
-        // Check whether every target hash belongs strictly to MonarrSwarm.
-        let mut unique_hashes = Vec::new();
+        let explicit = instance_id.is_some_and(|s| s.eq_ignore_ascii_case("monarr_swarm"));
+        if instance_id.is_some() && !explicit {
+            return Ok(None);
+        }
+        let Some(swarm_backend) = self
+            .transfers
+            .backend_for_instance("monarr_swarm")
+            .await
+            .filter(|b| b.kind() == TransferBackendKind::MonarrSwarm)
+        else {
+            if explicit
+                && (!cfg!(feature = "bt-external")
+                    || self.registry.is_enabled_sync(ModuleId::Swarm))
+            {
+                return Err(MonarrError::ModuleDisabled(ModuleId::Swarm));
+            }
+            return Ok(None);
+        };
         let mut seen = std::collections::BTreeSet::new();
+        let mut unique_hashes = Vec::new();
         let mut targets = Vec::new();
-        for h in &hashes {
+        let hashes = req["hashes"]
+            .as_array()
+            .filter(|h| !h.is_empty())
+            .ok_or_else(|| MonarrError::Parse("expected transfer hashes".into()))?;
+        for value in hashes {
+            let h = value
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| MonarrError::Parse("invalid transfer hash".into()))?
+                .to_ascii_lowercase();
             if !seen.insert(h.clone()) {
                 continue;
             }
-            unique_hashes.push(h.clone());
-            match swarm_backend.get_transfer(h).await? {
-                Some(info) => targets.push(info),
-                None if explicit_swarm_instance => {
-                    return Err(MonarrError::NotFound(format!(
-                        "transfer '{h}' not found on monarr_swarm"
-                    )));
+            if let Some(info) = swarm_backend.get_transfer(&h).await? {
+                targets.push(info);
+            }
+            unique_hashes.push(h);
+        }
+        if targets.is_empty() && !explicit {
+            return Ok(None);
+        }
+        if targets.len() != unique_hashes.len() {
+            return Err(MonarrError::Policy(
+                "select only Mycelium transfers in this batch".into(),
+            ));
+        }
+        self.gate(ModuleId::Swarm)?;
+        if !explicit {
+            // Compare locally. Do not send a Mycelium hash to an external Web API.
+            for kind in [
+                TransferBackendKind::Qbittorrent,
+                TransferBackendKind::Transmission,
+            ] {
+                for owner in self.transfers.backends_for_kind(kind).await {
+                    if owner
+                        .list_transfers()
+                        .await?
+                        .iter()
+                        .any(|t| seen.contains(&t.info_hash.to_ascii_lowercase()))
+                    {
+                        return Err(MonarrError::Policy(
+                            "ambiguous transfer, specify instance_id".into(),
+                        ));
+                    }
                 }
-                None => return Ok(None),
             }
         }
-        // Pure MonarrSwarm removal: enforce ModuleId::Swarm, reject non-TorrentOnly policies.
-        self.gate(ModuleId::Swarm)?;
+        let action_val = req["action"].clone();
+        let action: Batch = serde_json::from_value(action_val.clone())
+            .map_err(|_| MonarrError::Parse("invalid Mycelium action".into()))?;
+        let delete_policy = match action {
+            Batch::Remove { delete_policy } => delete_policy,
+            other => {
+                let op = match other {
+                    Batch::Pause => TransferAction::Pause,
+                    Batch::Resume => TransferAction::Resume,
+                    Batch::Recheck => TransferAction::Recheck,
+                    _ => {
+                        return Err(MonarrError::Policy(
+                            "unsupported Mycelium batch action".into(),
+                        ))
+                    }
+                };
+                let dry = match req.get("dry_run") {
+                    None => false,
+                    Some(Value::Bool(b)) => *b,
+                    _ => return Err(MonarrError::Parse("invalid dry_run".into())),
+                };
+                if !dry {
+                    self.globe_inputs_cache.invalidate();
+                    for hash in &unique_hashes {
+                        swarm_backend
+                            .control_transfer(hash, op, monarr_core::DeletePolicy::TorrentOnly)
+                            .await?;
+                    }
+                }
+                return Ok(Some(
+                    json!({"ok":true,"dry_run":dry,"action":action_val,"instance_id":"monarr_swarm","affected_transfers":unique_hashes.len(),"hashes":unique_hashes}),
+                ));
+            }
+        };
+
         if delete_policy != DeletePolicy::TorrentOnly {
             return Err(MonarrError::Policy(
                 "only removing a staging entry is supported".into(),
@@ -6693,6 +6810,57 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[tokio::test]
+    async fn legacy_swarm_name_needs_a_unique_external_job_after_restart() -> Result<()> {
+        let tmp = TempDirGuard::new("legacy-swarm-name");
+        let mut cfg = MonarrConfig::default();
+        cfg.general.data_dir = tmp.0.clone();
+        cfg.general.db_path = Some(tmp.0.join("monarr.db"));
+        cfg.modules.swarm = false;
+        cfg.modules.bt_external = true;
+        cfg.apply_json_patch(&json!({"clients":{"transmission_instances":[
+            {"id":"MoNaRr_SwArM","url":"http://127.0.0.1:1/rpc"}
+        ]}}))?;
+        let rt = MonarrRuntime::build(cfg).await?;
+        let hash = "a".repeat(40);
+        let req = json!({"instance_id":"monarr_swarm","hashes":[hash]});
+        assert!(rt.check_legacy_swarm_batch_owner(&req).await.is_err());
+        let add = |driver: &'static str| {
+            let hash = hash.clone();
+            rt.db.with_conn(move |c| {
+                c.execute(
+                    "INSERT INTO torrent_attempts(job_id,driver,instance_id,info_hash,target_json,
+                        remote_id,created_at,accepted_at,generation)
+                     VALUES(?1,?1,'monarr_swarm',?2,'null','1','1','1',1)",
+                    [driver, &hash],
+                )
+                .unwrap();
+                Ok(())
+            })
+        };
+        add("transmission").await?;
+        rt.check_legacy_swarm_batch_owner(&req).await?;
+        let mut stale = req.clone();
+        stale["attempt"] = json!({"job_id":"old","generation":1,"instance_id":"monarr_swarm",
+            "driver":"monarr_swarm","info_hash":hash});
+        assert!(rt.check_legacy_swarm_batch_owner(&stale).await.is_err());
+        add("monarr_swarm").await?;
+        assert!(rt.check_legacy_swarm_batch_owner(&req).await.is_err());
+        rt.db
+            .with_conn(|c| {
+                c.execute(
+                    "DELETE FROM torrent_attempts WHERE driver='transmission'",
+                    [],
+                )
+                .unwrap();
+                Ok(())
+            })
+            .await?;
+        assert!(rt.check_legacy_swarm_batch_owner(&req).await.is_err());
+        rt.shutdown(std::time::Duration::from_secs(2)).await;
+        Ok(())
     }
 
     #[tokio::test]

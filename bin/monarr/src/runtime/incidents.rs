@@ -143,7 +143,10 @@ struct Incident {
     error: Option<String>,
     resolution_reason: Option<String>,
     diagnose_model: String,
-    address: std::net::SocketAddr,
+    // Previous records always carry an Ollama address. A rules-only claim
+    // has no address and is pinned to the built-in ruleset version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    address: Option<std::net::SocketAddr>,
     manual: bool,
     #[serde(default = "default_approved_revision")]
     approved_revision: u64,
@@ -189,7 +192,11 @@ impl Incident {
         item.as_object_mut()
             .expect("incident record")
             .remove("manual");
-        item["backend"] = json!("ollama");
+        item["backend"] = json!(if self.address.is_some() {
+            "ollama"
+        } else {
+            "builtin"
+        });
         item["native_incident"] = json!(true);
         item["auto_repair"] = json!(false);
         item["repo_synced"] = json!(false);
@@ -197,13 +204,41 @@ impl Incident {
     }
 }
 
-fn model(cfg: &WebConfig) -> Result<&monarr_core::config::LocalDiagnostics> {
+#[derive(PartialEq, Eq)]
+enum Backend {
+    Builtin,
+    Ollama(monarr_core::config::LocalDiagnostics),
+}
+
+impl Backend {
+    fn name(&self) -> &str {
+        match self {
+            Self::Builtin => monarr_web::BUILTIN_DIAGNOSIS_VERSION,
+            Self::Ollama(cfg) => &cfg.model,
+        }
+    }
+
+    fn address(&self) -> Option<std::net::SocketAddr> {
+        match self {
+            Self::Builtin => None,
+            Self::Ollama(cfg) => Some(cfg.address),
+        }
+    }
+}
+
+fn model(cfg: &WebConfig) -> Result<Backend> {
+    cfg.validate_builtin_diagnosis()?;
+    if cfg.assistant_builtin_diagnosis {
+        return Ok(Backend::Builtin);
+    }
     cfg.assistant_ollama
         .as_ref()
         .filter(|_| cfg.assistant_native_incidents && !cfg.assistant_auto_repair)
+        .cloned()
+        .map(Backend::Ollama)
         .ok_or_else(|| {
             MonarrError::Policy(
-                "native incidents require local diagnosis and disabled auto-repair".into(),
+                "Native incidents require built-in diagnosis or local Ollama and disabled auto-repair.".into(),
             )
         })
 }
@@ -262,6 +297,25 @@ impl History {
                 if !cfg.assistant_auto_triage && !force {
                     return Ok(json!({"ok":true,"skipped":"disabled"}));
                 }
+                // Only absent fields use defaults. An invalid deadline must
+                // never silently grant an investigation unlimited time.
+                let approved_revision = match req.get("approved_revision") {
+                    None => default_approved_revision(),
+                    Some(value) => value.as_u64().filter(|&r| r > 0).ok_or_else(|| {
+                        MonarrError::Parse("approved_revision must be a positive integer".into())
+                    })?,
+                };
+                let approval_expires_at_epoch = req
+                    .get("approval_expires_at_epoch")
+                    .map(|value| {
+                        value.as_i64().ok_or_else(|| {
+                            MonarrError::Parse(
+                                "approval_expires_at_epoch must be a Unix timestamp in seconds"
+                                    .into(),
+                            )
+                        })
+                    })
+                    .transpose()?;
                 let event_type = field(&req, &["event_type", "source"], "warning", 64)?;
                 let title = field(&req, &["title", "route_or_tab"], &event_type, 160)?;
                 let summary = field(&req, &["summary", "message"], "", 2000)?;
@@ -308,11 +362,6 @@ impl History {
                     "info" => "info",
                     _ => "warning",
                 };
-                let approved_revision = req["approved_revision"]
-                    .as_u64()
-                    .filter(|&r| r > 0)
-                    .unwrap_or(1);
-                let approval_expires_at_epoch = req["approval_expires_at_epoch"].as_i64();
                 let item = Incident {
                     id: format!("inc-{}", Uuid::new_v4().simple()),
                     fingerprint,
@@ -329,8 +378,8 @@ impl History {
                     verdict: None,
                     error: None,
                     resolution_reason: None,
-                    diagnose_model: backend.model.clone(),
-                    address: backend.address,
+                    diagnose_model: backend.name().to_owned(),
+                    address: backend.address(),
                     manual: force,
                     approved_revision,
                     approval_expires_at_epoch,
@@ -403,8 +452,8 @@ impl History {
                 item.verdict = None;
                 item.error = None;
                 item.resolution_reason = None;
-                item.diagnose_model = backend.model.clone();
-                item.address = backend.address;
+                item.diagnose_model = backend.name().to_owned();
+                item.address = backend.address();
                 item.manual = true;
                 item.approved_revision = item.approved_revision.saturating_add(1);
                 item.approval_expires_at_epoch = None;
@@ -526,7 +575,6 @@ impl MonarrRuntime {
                 return Ok(false);
             }
             let automatic = cfg.web.assistant_auto_triage;
-            let backend = backend.clone();
             drop(cfg);
             let mut history = self.incident_history().await?;
             let Some(item) = history
@@ -567,8 +615,8 @@ impl MonarrRuntime {
                 self.db.set_kv(KEY, &json!(history)).await?;
                 return Ok(true);
             }
-            if item.diagnose_model != backend.model
-                || item.address != backend.address
+            if item.diagnose_model != backend.name()
+                || item.address != backend.address()
                 || (!item.manual && !automatic)
             {
                 item.fail("Local diagnosis settings changed. Retry explicitly.");
@@ -583,10 +631,12 @@ impl MonarrRuntime {
             self.db.set_kv(KEY, &json!(history)).await?;
             (id, claimed_revision, input, backend)
         };
-        let timed = tokio::time::timeout(
-            self.incidents.investigation_timeout(),
-            monarr_web::local_assessment(&backend, &input, true),
-        )
+        let timed = tokio::time::timeout(self.incidents.investigation_timeout(), async {
+            match &backend {
+                Backend::Builtin => monarr_web::builtin_assessment(&input),
+                Backend::Ollama(cfg) => monarr_web::local_assessment(cfg, &input, true).await,
+            }
+        })
         .await;
         let _writer = self.incidents.writer.lock().await;
         let mut history = self.incident_history().await?;
@@ -602,8 +652,7 @@ impl MonarrRuntime {
         let cfg = self.config.read().await;
         let valid_cfg = !cfg.general.lock_runtime_mutations
             && (item.manual || cfg.web.assistant_auto_triage)
-            && model(&cfg.web)
-                .is_ok_and(|c| c.address == backend.address && c.model == backend.model);
+            && model(&cfg.web).is_ok_and(|current| current == backend);
         drop(cfg);
         let valid_revision = item.approved_revision == claimed_revision;
         let approval_expired = item
@@ -676,6 +725,26 @@ mod tests {
             assistant_auto_triage: true,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn local_incident_malformed_approval_cannot_enter_the_queue() {
+        let cfg = config();
+        let mut history = History::default();
+        for request in [
+            json!({"title":"disk","approved_revision":0}),
+            json!({"title":"disk","approved_revision":"1"}),
+            json!({"title":"disk","approval_expires_at_epoch":"1"}),
+            json!({"title":"disk","approval_expires_at_epoch":null}),
+            json!({"title":"disk","approval_expires_at_epoch":u64::MAX}),
+        ] {
+            assert!(matches!(
+                history.apply(Submit(request), &cfg),
+                Err(MonarrError::Parse(_))
+            ));
+        }
+        assert!(history.starts.is_empty());
+        assert!(history.items.is_empty());
     }
 
     #[test]
@@ -947,6 +1016,77 @@ mod tests {
             .pause_background_worker
             .store(true, std::sync::atomic::Ordering::SeqCst);
         rt
+    }
+
+    #[tokio::test]
+    async fn builtin_diagnosis_claims_are_local_private_and_require_approval() -> Result<()> {
+        let _guard = TEST_LOCK.lock().await;
+        let tmp = TempDirGuard::new("monarr-builtin-incidents");
+        let mut cfg = MonarrConfig::default();
+        cfg.general.data_dir = tmp.0.clone();
+        cfg.general.db_path = Some(tmp.0.join("monarr.db"));
+        cfg.general.lock_runtime_mutations = false;
+        let sink = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        cfg.web.assistant_url = Some(format!("http://{}", sink.local_addr()?));
+        cfg.web.assistant_native_incidents = true;
+        cfg.web.assistant_builtin_diagnosis = true;
+        cfg.web.assistant_auto_triage = false;
+        cfg.web.assistant_triage_max_per_hour = 8;
+        let rt = MonarrRuntime::build(cfg)
+            .await
+            .expect("build local incident runtime");
+        rt.incidents
+            .pause_background_worker
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let setup = rt.onboarding_status().await?;
+        assert_eq!(setup["assistant"]["health"]["backend"], "builtin");
+        assert_eq!(setup["assistant"]["ready"], true);
+        assert!(setup["assistant"]["url"].is_null());
+        assert_eq!(rt.onboarding_test_summary().await?["ok"], false);
+        let mut input = json!({
+            "title":"Storage alert", "summary":"ENOSPC. Bearer hidden_secret_123", "fingerprint":"disk"
+        });
+        assert_eq!(
+            rt.assistant_incident(Submit(input.clone())).await?["skipped"],
+            "disabled"
+        );
+        input["force"] = json!(true);
+        let submitted = rt.assistant_incident(Submit(input)).await?;
+        assert_eq!(submitted["incident"]["backend"], "builtin");
+        assert!(rt.next_investigation().await?);
+        let listed = rt
+            .assistant_incident(List {
+                include_dismissed: false,
+            })
+            .await?;
+        let inc = &listed["incidents"][0];
+        assert_eq!(inc["status"], "diagnosed");
+        assert_eq!(inc["diagnose_model"], monarr_web::BUILTIN_DIAGNOSIS_VERSION);
+        assert!(inc["verdict"]["root_cause"]
+            .as_str()
+            .unwrap()
+            .contains("free space"));
+        assert_eq!(inc["auto_repair"], false);
+        assert_eq!(inc["repo_synced"], false);
+        let durable = rt.db.get_kv(KEY).await?.unwrap();
+        assert!(!durable.to_string().contains("hidden_secret_123"));
+        assert!(durable["items"][0].get("address").is_none());
+        let expired = json!({"title":"Expired", "fingerprint":"expired","force":true,"approval_expires_at_epoch":1});
+        rt.assistant_incident(Submit(expired)).await?;
+        assert!(rt.next_investigation().await?);
+        let failed = rt
+            .assistant_incident(List {
+                include_dismissed: false,
+            })
+            .await?;
+        assert_eq!(failed["incidents"][0]["status"], "failed");
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(25), sink.accept())
+                .await
+                .is_err()
+        );
+        rt.core_cancel.cancel();
+        Ok(())
     }
 
     #[tokio::test]

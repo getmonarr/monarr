@@ -150,82 +150,39 @@ def worker_socket_ready(worker_dir: Path) -> bool:
     )
 
 
-class WorkerDaemon:
-    """Lifecycle wrapper for an automatic background ``monarr usenet-worker`` process."""
-
-    def __init__(self, binary: str, worker_dir: Path, env: dict[str, str], cwd: Path) -> None:
-        self.binary = binary
-        self.worker_dir = worker_dir
-        self.env = env
-        self.cwd = cwd
-        self.proc: sp.Popen[bytes] | None = None
-
-    def start(self, timeout: float = 10.0) -> None:
-        assert self.proc is None, "usenet-worker already started"
-        self.proc = sp.Popen(
-            [self.binary, "usenet-worker"],
-            env=self.env,
-            cwd=str(self.cwd),
-            stdin=sp.DEVNULL,
-            stdout=sp.DEVNULL,
-            stderr=sp.DEVNULL,
-        )
-
-        def ready() -> bool:
-            if self.proc is not None and self.proc.poll() is not None:
-                raise RuntimeError(f"usenet-worker exited prematurely with status {self.proc.returncode}")
-            return worker_socket_ready(self.worker_dir)
-
-        vab.wait_for(ready, timeout=timeout)
-
-    def stop(self) -> None:
-        if self.proc is None:
-            return
-        proc = self.proc
-        self.proc = None
-        if proc.poll() is None:
-            proc.terminate()
-            try:
-                proc.wait(timeout=5)
-            except sp.TimeoutExpired:
-                proc.kill()
-                proc.wait(timeout=5)
-
-
 def resolve_worker_dir(
     binary: str | None,
     worker_dir_arg: str | None,
     *,
     env: dict[str, str] | None = None,
     cwd: Path | None = None,
-) -> tuple[Path | None, WorkerDaemon | None]:
-    """Resolve optional worker_dir or auto-detect/spawn /jobs worker when bwrap is absent on Linux."""
-    if worker_dir_arg is not None:
-        wdir = _validate_private_worker_dir(Path(worker_dir_arg))
-        if worker_socket_ready(wdir):
-            return wdir, None
-        if wdir == DEFAULT_WORKER_DIR and binary is not None and os.access(wdir, os.W_OK):
-            daemon = WorkerDaemon(binary, wdir, env or dict(os.environ), cwd or wdir)
-            daemon.start()
-            return wdir, daemon
-        raise RuntimeError("worker.sock is not ready in --worker-dir")
+) -> Path | None:
+    """Use a private worker if requested or already active under /jobs on Linux.
 
-    bwrap = Path("/usr/bin/bwrap")
-    needs_worker = sys.platform == "linux" and not (bwrap.is_file() and os.access(bwrap, os.X_OK))
-    if not needs_worker:
-        return None, None
-
-    if DEFAULT_WORKER_DIR.exists():
-        wdir = _validate_private_worker_dir(DEFAULT_WORKER_DIR)
-        if worker_socket_ready(wdir):
-            return wdir, None
-        if binary is not None and os.access(wdir, os.W_OK):
-            daemon = WorkerDaemon(binary, wdir, env or dict(os.environ), cwd or wdir)
-            daemon.start()
-            return wdir, daemon
-    raise RuntimeError(
-        "Linux container lacks /usr/bin/bwrap and private 0700 /jobs worker socket"
-    )
+    Leave local confinement selection to Monarr. Starting a worker in the same
+    environment as the client would bypass the isolated-container requirement.
+    """
+    if worker_dir_arg is None:
+        if sys.platform != "linux" or not worker_socket_ready(DEFAULT_WORKER_DIR):
+            return None
+        worker_dir_arg = str(DEFAULT_WORKER_DIR)
+    wdir = _validate_private_worker_dir(Path(worker_dir_arg))
+    if not worker_socket_ready(wdir):
+        raise RuntimeError("private worker.sock is not ready in --worker-dir")
+    if binary is not None:
+        check = sp.run(
+            [binary, "usenet-worker", "--healthcheck"],
+            cwd=cwd or wdir,
+            env={**(env if env is not None else os.environ), "MONARR_USENET_WORKER_DIR": str(wdir)},
+            stdin=sp.DEVNULL,
+            stdout=sp.DEVNULL,
+            stderr=sp.DEVNULL,
+            timeout=5,
+            check=False,
+        )
+        if check.returncode:
+            raise RuntimeError("private worker health check failed in --worker-dir")
+    return wdir
 
 
 def build_pack_torrent(pack_title: str, files: list[tuple[str, bytes]]) -> tuple[bytes, str]:
@@ -884,6 +841,11 @@ def run_self_tests() -> None:
         cfg_txt = cfg_path.read_text(encoding="utf-8")
         assert f'worker_dir = "{wdir}"' in cfg_txt
 
+        # A Linux host without an external worker can use native confinement.
+        from unittest.mock import patch
+        with patch.object(sys, "platform", "linux"), patch.dict(globals(), DEFAULT_WORKER_DIR=wdir):
+            assert resolve_worker_dir(None, None) is None
+
         # Reject missing worker.sock and permissive worker_dir permissions.
         try:
             resolve_worker_dir(None, str(wdir))
@@ -1003,15 +965,15 @@ def run_trial(binary: str, *, worker_dir_arg: str | None = None) -> None:
             save_path=source_dir,
             file_entries=[(PART1_NAME, len(part1_bytes)), (PART2_NAME, len(part2_bytes))],
         )
-        fixture.start()
         web_port = vab.free_loopback_port()
         env = vab.private_env(tmp_dir, home_dir)
         secrets_and_paths = [auth_token, str(home_dir), str(db_path), str(cfg_path)]
 
-        worker_dir, worker_daemon = resolve_worker_dir(
+        worker_dir = resolve_worker_dir(
             binary, worker_dir_arg, env=env, cwd=root
         )
 
+        fixture.start()
         write_test_config(
             cfg_path,
             data_dir=data_dir,
@@ -1954,11 +1916,7 @@ def run_trial(binary: str, *, worker_dir_arg: str | None = None) -> None:
             try:
                 daemon.stop()
             finally:
-                try:
-                    if worker_daemon is not None:
-                        worker_daemon.stop()
-                finally:
-                    fixture.stop()
+                fixture.stop()
 
 
 def main(argv: list[str] | None = None) -> int:

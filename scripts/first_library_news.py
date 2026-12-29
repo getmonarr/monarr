@@ -3,10 +3,56 @@
 import hashlib
 import io
 import socketserver
+import struct
 import threading
 import zipfile
 import zlib
 from xml.sax.saxutils import escape
+
+
+def _par2_packet(pkt_type: bytes, set_id: bytes, body: bytes) -> bytes:
+    assert len(pkt_type) == 16
+    assert len(set_id) == 16
+    assert len(body) % 4 == 0
+    total_len = 64 + len(body)
+    tail = set_id + pkt_type + body
+    pkt_hash = hashlib.md5(tail).digest()
+    return b"PAR2\x00PKT" + struct.pack("<Q", total_len) + pkt_hash + tail
+
+
+def _build_par2_set(target_name: str, target_bytes: bytes, slice_size: int) -> tuple[bytes, bytes]:
+    """Generate an independent PAR2 fixture with one XOR recovery block."""
+    assert slice_size > 0 and slice_size % 4 == 0
+    pad_name = target_name.encode("utf-8")
+    pad_name += b"\x00" * ((4 - len(pad_name) % 4) % 4)
+    full_md5 = hashlib.md5(target_bytes).digest()
+    head_md5 = hashlib.md5(target_bytes[:16384]).digest()
+    file_id = hashlib.md5(head_md5 + struct.pack("<Q", len(target_bytes)) + target_name.encode("utf-8")).digest()
+
+    main_body = struct.pack("<QI", slice_size, 1) + file_id
+    set_id = hashlib.md5(main_body).digest()
+    main_pkt = _par2_packet(b"PAR 2.0\x00Main\x00\x00\x00\x00", set_id, main_body)
+    desc_body = file_id + full_md5 + head_md5 + struct.pack("<Q", len(target_bytes)) + pad_name
+    desc_pkt = _par2_packet(b"PAR 2.0\x00FileDesc", set_id, desc_body)
+
+    ifsc_entries = bytearray()
+    recv_xor = bytearray(slice_size)
+    offset = 0
+    while offset < len(target_bytes):
+        chunk = target_bytes[offset : offset + slice_size]
+        if len(chunk) < slice_size:
+            chunk = chunk + b"\x00" * (slice_size - len(chunk))
+        ifsc_entries.extend(hashlib.md5(chunk).digest())
+        ifsc_entries.extend(struct.pack("<I", zlib.crc32(chunk) & 0xFFFFFFFF))
+        for i, b in enumerate(chunk):
+            recv_xor[i] ^= b
+        offset += slice_size
+
+    ifsc_pkt = _par2_packet(b"PAR 2.0\x00IFSC\x00\x00\x00\x00", set_id, file_id + bytes(ifsc_entries))
+    recv_pkt = _par2_packet(b"PAR 2.0\x00RecvSlic", set_id, struct.pack("<I", 0) + bytes(recv_xor))
+    index_par2 = main_pkt + desc_pkt + ifsc_pkt
+    vol_par2 = main_pkt + desc_pkt + ifsc_pkt + recv_pkt
+    return index_par2, vol_par2
 
 
 def _yenc_encode_bytes(data):

@@ -36,6 +36,9 @@ static ASSISTANT_SEEN: AtomicBool = AtomicBool::new(false);
 static TV_GATEWAY_SEEN: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn resolved_assistant_url(cfg: &WebConfig) -> String {
+    if cfg.assistant_builtin_diagnosis {
+        return String::new();
+    }
     cfg.assistant_url
         .as_deref()
         .map(str::trim)
@@ -313,6 +316,18 @@ pub(crate) async fn api_assistant_status(
     if !check_auth(eff_cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
+    if eff_cfg.assistant_builtin_diagnosis {
+        // The local help page must not probe either optional service. A user
+        // can inspect their TV gateway separately through the TV endpoints.
+        return Json(json!({
+            "ok": true, "degraded": false, "all_ok": true, "assistant_ok": true,
+            "native_diagnosis_configured": true, "native_incidents": true,
+            "builtin_diagnosis": true,
+            "assistant": {"ok":true, "backend":"builtin", "model":diagnostics::BUILTIN_DIAGNOSIS_VERSION,
+                "active_ready":false, "auto_repair_enabled":false, "allow_ui_merge":false},
+            "tv_alerts_ok": false, "tv_alerts": {"checked":false}
+        })).into_response();
+    }
     let resolved_a = resolved_assistant_url(eff_cfg);
     let resolved_tv = resolved_tv_gateway_url(eff_cfg);
     let a_quiet = resolved_a == DEFAULT_ASSISTANT_URL && !ASSISTANT_SEEN.load(Ordering::Relaxed);
@@ -360,6 +375,11 @@ pub(crate) async fn api_assistant_diagnose(
     if !check_auth(eff_cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
+    if eff_cfg.assistant_builtin_diagnosis {
+        // The local rules only need the reported symptom. Never attach the
+        // event history or fall back to a sidecar on an unknown symptom.
+        return diagnostics::diagnose_builtin(&body);
+    }
     if let Some(obj) = body.as_object_mut() {
         obj.insert("recent_events".to_string(), json!(st.events.recent(15)));
     }
@@ -370,6 +390,13 @@ pub(crate) async fn api_assistant_diagnose(
     let url = format!("{}/v1/diagnose", resolved_assistant_url(eff_cfg));
     let (status, payload) = assistant_json_post(url, body, 110).await;
     (status, Json(payload)).into_response()
+}
+
+fn builtin_read_only() -> Response {
+    json_err(
+        StatusCode::FORBIDDEN,
+        "Built-in diagnosis is read-only. Repair and sidecar operations are disabled.",
+    )
 }
 
 pub(crate) async fn api_assistant_repair(
@@ -384,6 +411,9 @@ pub(crate) async fn api_assistant_repair(
         .unwrap_or(&st.cfg);
     if !check_auth(eff_cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    if eff_cfg.assistant_builtin_diagnosis {
+        return builtin_read_only();
     }
     if let Some(obj) = body.as_object_mut() {
         obj.insert("recent_events".to_string(), json!(st.events.recent(15)));
@@ -403,6 +433,18 @@ async fn assistant_proxy_get(
     if !check_auth(cfg, headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
+    if cfg.assistant_builtin_diagnosis {
+        return if path == "/v1/config" {
+            Json(json!({
+                "ok": true, "backend":"builtin", "read_only":true,
+                "auto_triage_enabled":cfg.assistant_auto_triage,
+                "auto_repair_enabled":false, "allow_ui_merge":false
+            }))
+            .into_response()
+        } else {
+            builtin_read_only()
+        };
+    }
     let url = format!("{}{}", resolved_assistant_url(cfg), path);
     let (status, payload) = assistant_json_get(url, timeout_secs).await;
     (status, Json(payload)).into_response()
@@ -417,6 +459,9 @@ async fn assistant_proxy_post(
 ) -> Response {
     if !check_auth(cfg, headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    if cfg.assistant_builtin_diagnosis {
+        return builtin_read_only();
     }
     let url = format!("{}{}", resolved_assistant_url(cfg), path);
     let (status, payload) = assistant_json_post(url, body, timeout_secs).await;
@@ -448,6 +493,9 @@ pub(crate) async fn api_assistant_config_set(
         .unwrap_or(&st.cfg);
     if !check_auth(eff_cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    if eff_cfg.assistant_builtin_diagnosis {
+        return builtin_read_only();
     }
     if let Err(msg) = validate_config_patch_urls(&body) {
         return json_err(StatusCode::BAD_REQUEST, msg);
@@ -602,7 +650,7 @@ pub(crate) async fn api_assistant_incidents(
     if !check_auth(eff_cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    if eff_cfg.assistant_native_incidents {
+    if eff_cfg.assistant_native_incidents || eff_cfg.assistant_builtin_diagnosis {
         return local_response(
             &st,
             IncidentCommand::List {
@@ -648,7 +696,7 @@ pub(crate) async fn api_assistant_auto_remediate(
     if !check_auth(eff_cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    if eff_cfg.assistant_native_incidents {
+    if eff_cfg.assistant_native_incidents || eff_cfg.assistant_builtin_diagnosis {
         return local_response(&st, IncidentCommand::Submit(body)).await;
     }
     if let Some(obj) = body.as_object_mut() {
@@ -673,7 +721,7 @@ pub(crate) async fn api_assistant_incidents_dismiss(
         .as_ref()
         .map(|Extension(c)| c.0.as_ref())
         .unwrap_or(&st.cfg);
-    if eff_cfg.assistant_native_incidents {
+    if eff_cfg.assistant_native_incidents || eff_cfg.assistant_builtin_diagnosis {
         if !check_auth(eff_cfg, &headers) {
             return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
         }
@@ -711,7 +759,7 @@ pub(crate) async fn api_assistant_incidents_retry(
         .as_ref()
         .map(|Extension(c)| c.0.as_ref())
         .unwrap_or(&st.cfg);
-    if eff_cfg.assistant_native_incidents {
+    if eff_cfg.assistant_native_incidents || eff_cfg.assistant_builtin_diagnosis {
         if !check_auth(eff_cfg, &headers) {
             return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
         }
@@ -752,7 +800,7 @@ pub(crate) async fn api_assistant_incidents_verification(
     if !check_auth(eff_cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    if eff_cfg.assistant_native_incidents {
+    if eff_cfg.assistant_native_incidents || eff_cfg.assistant_builtin_diagnosis {
         return json_err(
             StatusCode::FORBIDDEN,
             "local incidents have no repository operations",
@@ -785,7 +833,7 @@ pub(crate) async fn api_assistant_incidents_merge(
             "UI PR merge is disabled (set web.assistant_allow_ui_merge = true to enable)",
         );
     }
-    if eff_cfg.assistant_native_incidents {
+    if eff_cfg.assistant_native_incidents || eff_cfg.assistant_builtin_diagnosis {
         return json_err(
             StatusCode::FORBIDDEN,
             "local incidents have no repository operations",

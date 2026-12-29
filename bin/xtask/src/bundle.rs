@@ -642,6 +642,15 @@ fn parse_js_string_array<'a>(src: &'a str, marker: &str) -> Result<Vec<&'a str>>
     Ok(items)
 }
 
+/// These Cargo flags add build capabilities without registering a separate
+/// runtime module. The website and bundle checks must use the same list.
+pub(super) fn is_runtime_module(flag: &str) -> bool {
+    !matches!(
+        flag,
+        "archive" | "edge" | "maker" | "media-library" | "native-speech" | "reader-check"
+    )
+}
+
 fn verify_site_and_brand_parity(root: &Path) -> Result<()> {
     let cargo_toml_str = fs::read_to_string(root.join("bin/monarr/Cargo.toml"))
         .context("reading bin/monarr/Cargo.toml")?;
@@ -663,8 +672,8 @@ fn verify_site_and_brand_parity(root: &Path) -> Result<()> {
         .filter_map(|v| v.as_str())
         .collect();
     ensure!(
-        full_flags.len() == 29 && nas_flags.len() == 25,
-        "unexpected Cargo feature counts: full={}, nas-mediacenter={} (expected 29 and 25)",
+        full_flags.len() == 31 && nas_flags.len() == 26,
+        "unexpected Cargo feature counts: full={}, nas-mediacenter={} (expected 31 and 26)",
         full_flags.len(),
         nas_flags.len()
     );
@@ -686,12 +695,12 @@ fn verify_site_and_brand_parity(root: &Path) -> Result<()> {
     let expected_all: BTreeSet<&str> = full_flags
         .iter()
         .copied()
-        .filter(|&f| !matches!(f, "maker" | "reader-check"))
+        .filter(|f| is_runtime_module(f))
         .collect();
     let expected_nas: BTreeSet<&str> = nas_flags
         .iter()
         .copied()
-        .filter(|&f| !matches!(f, "archive" | "maker" | "reader-check"))
+        .filter(|f| is_runtime_module(f))
         .collect();
     ensure!(
         site_all.iter().copied().collect::<BTreeSet<_>>() == expected_all,

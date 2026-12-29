@@ -95,64 +95,16 @@ pub fn resolve_search_node<'a>(
     }
 }
 
-fn resolve_executable_in_path(bin: &str) -> Option<PathBuf> {
-    let trimmed = bin.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let is_exec_file = |cand: &Path| -> bool {
-        let Ok(meta) = std::fs::metadata(cand) else {
-            return false;
-        };
-        if !meta.is_file() {
-            return false;
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            (meta.permissions().mode() & 0o111) != 0
-        }
-        #[cfg(not(unix))]
-        {
-            true
-        }
-    };
-    let direct = Path::new(trimmed);
-    if trimmed.contains(std::path::MAIN_SEPARATOR) || trimmed.contains('/') {
-        return is_exec_file(direct).then(|| direct.to_path_buf());
-    }
-    let path_env = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_env) {
-        let cand = dir.join(trimmed);
-        if is_exec_file(&cand) {
-            return Some(cand);
-        }
-    }
-    None
-}
-
-/// Inspect whether `ffprobe_bin` resolves to an executable binary or whether Monarr
-/// is operating in pure-Rust container-header fallback mode (`MEDIUM-SYS-5`).
-pub fn probe_capability_status_for_bin(ffprobe_bin: &str) -> Value {
-    if let Some(resolved) = resolve_executable_in_path(ffprobe_bin) {
-        serde_json::json!({
-            "ffprobe_bin": ffprobe_bin,
-            "resolved_path": resolved,
-            "available": true,
-            "degraded": false,
-            "mode": "ffprobe",
-            "detail": "ffprobe available (full stream, resolution & dynamic-range probing active)"
-        })
-    } else {
-        serde_json::json!({
-            "ffprobe_bin": ffprobe_bin,
-            "resolved_path": Value::Null,
-            "available": false,
-            "degraded": true,
-            "mode": "header-only fallback",
-            "detail": "ffprobe: missing (header-only fallback; resolution cleanup & embedded subtitle sync inactive)"
-        })
-    }
+/// Kept for API compatibility with older configurations.
+pub fn probe_capability_status_for_bin(_ffprobe_bin: &str) -> Value {
+    serde_json::json!({
+        "ffprobe_bin": "native",
+        "resolved_path": Value::Null,
+        "available": true,
+        "degraded": false,
+        "mode": "native",
+        "detail": "Built-in media inspection. Unsupported files may have partial summaries."
+    })
 }
 
 /// Verify audio container/frame integrity around the file's midpoint in bounded O(1) memory/I/O
@@ -465,7 +417,7 @@ pub struct MediaManager {
     pending_vault: Arc<std::sync::OnceLock<monarr_core::SecretVault>>,
     reader_validator: Arc<std::sync::OnceLock<Arc<ReaderProofValidatorFn>>>,
     torrent_archive_processor: Arc<std::sync::OnceLock<Arc<dyn TorrentArchiveProcessor>>>,
-    audio_validation_tools: Arc<std::sync::OnceLock<(PathBuf, PathBuf, CancellationToken)>>,
+    audio_validation: Arc<std::sync::OnceLock<CancellationToken>>,
     rss_locks: [Arc<tokio::sync::Mutex<()>>; 2],
     music_automation: Arc<music_automation::CatalogAutomationState>,
     reader_automation_states: music_automation::ReaderAutomationStates,
@@ -544,17 +496,22 @@ impl MediaManager {
         self.torrent_archive_processor.get().cloned()
     }
 
-    pub fn set_audio_validation_tools(
-        &self,
-        ffprobe: PathBuf,
-        ffmpeg: PathBuf,
-        cancel: CancellationToken,
-    ) {
-        let _ = self.audio_validation_tools.set((ffprobe, ffmpeg, cancel));
+    pub fn enable_audio_validation(&self, cancel: CancellationToken) {
+        let _ = self.audio_validation.set(cancel);
     }
 
-    pub(crate) fn audio_validation_tools(&self) -> Option<(PathBuf, PathBuf, CancellationToken)> {
-        self.audio_validation_tools.get().cloned()
+    /// Retained for embedders upgrading from external validation.
+    pub fn set_audio_validation_tools(
+        &self,
+        _ffprobe: PathBuf,
+        _ffmpeg: PathBuf,
+        cancel: CancellationToken,
+    ) {
+        self.enable_audio_validation(cancel);
+    }
+
+    pub(crate) fn audio_validation(&self) -> Option<CancellationToken> {
+        self.audio_validation.get().cloned()
     }
 
     pub fn new(
@@ -623,7 +580,7 @@ impl MediaManager {
             pending_vault: Arc::new(std::sync::OnceLock::new()),
             reader_validator: Arc::new(std::sync::OnceLock::new()),
             torrent_archive_processor: Arc::new(std::sync::OnceLock::new()),
-            audio_validation_tools: Arc::new(std::sync::OnceLock::new()),
+            audio_validation: Arc::new(std::sync::OnceLock::new()),
             rss_locks: Default::default(),
             music_automation: Arc::new(music_automation::CatalogAutomationState::default()),
             reader_automation_states: Default::default(),
@@ -942,8 +899,7 @@ impl MediaManager {
             .await
     }
 
-    /// Report whether `ffprobe` is available or Monarr is operating in pure-Rust
-    /// container-header fallback mode (`MEDIUM-SYS-5`).
+    /// Report built-in media inspection capabilities.
     pub fn probe_capability_status(&self) -> serde_json::Value {
         let ffprobe_bin = self.media_cfg().ffprobe_bin;
         probe_capability_status_for_bin(&ffprobe_bin)
@@ -1565,7 +1521,12 @@ impl MediaManager {
         } else {
             None
         };
-        let mut tracker_hint = if is_irc {
+        // Keep the private manifest scheme through route validation. A bare
+        // swarm.local host is not a tracker and loses the isolated route.
+        let swarm_manifest = dl_trimmed.starts_with(monarr_indexers::swarm::SWARM_MANIFEST_SCHEME);
+        let mut tracker_hint = if swarm_manifest {
+            Some(dl_trimmed.to_owned())
+        } else if is_irc {
             irc_locator
                 .as_ref()
                 .and_then(IrcAnnounceLocator::tracker_key)
@@ -4313,8 +4274,12 @@ impl MediaManager {
             .map(|d| d.info.instance_id.as_str())
             .filter(|s| !s.is_empty());
         let raw_save = live_detail.as_ref().map(|d| d.info.save_path.clone());
-        // Verified Usenet paths have already been translated by their owner.
-        let local_save_path = if owner.is_some() {
+        // Native Mycelium inventory is local. External client mappings must
+        // never redirect it to a different file on the same host.
+        let native_swarm = live_detail
+            .as_ref()
+            .is_some_and(|d| d.info.backend == monarr_core::TransferBackendKind::MonarrSwarm);
+        let local_save_path = if owner.is_some() || native_swarm {
             save_path.to_path_buf()
         } else {
             let local_save_path = if save_path.as_os_str().is_empty() {
@@ -8097,22 +8062,23 @@ fn collect_library_roots(
         return;
     }
 
-    let Some(children) = read_dir_sorted(dir) else {
+    let Some(children) = read_dir_entries_sorted(dir) else {
         return;
     };
 
-    for child in children {
+    for (child, file_type) in children {
         let Some(name) = child.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
         if should_skip_dir_name(name) {
             continue;
         }
-        match std::fs::symlink_metadata(&child) {
-            Ok(meta) if meta.is_dir() => {
-                collect_library_roots(&child, depth + 1, out, seen);
-            }
-            _ => continue,
+        let is_dir = match file_type {
+            Some(ft) => !ft.is_symlink() && ft.is_dir(),
+            None => std::fs::symlink_metadata(&child).is_ok_and(|meta| meta.is_dir()),
+        };
+        if is_dir {
+            collect_library_roots(&child, depth + 1, out, seen);
         }
     }
 }
@@ -8131,11 +8097,11 @@ fn scan_media_bounded(
     visited: &mut usize,
     files: &mut Vec<(PathBuf, std::fs::Metadata)>,
 ) {
-    let Some(entries) = read_dir_sorted(dir) else {
+    let Some(entries) = read_dir_entries_sorted(dir) else {
         return;
     };
 
-    for path in entries {
+    for (path, file_type) in entries {
         if *visited >= MAX_DISCOVERY_ENTRIES {
             return;
         }
@@ -8145,6 +8111,20 @@ fn scan_media_bounded(
         };
         if should_skip_dir_name(name) {
             continue;
+        }
+        if let Some(ft) = file_type {
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
+                if depth < MAX_DISCOVERY_DEPTH {
+                    scan_media_bounded(&path, depth + 1, visited, files);
+                }
+                continue;
+            }
+            if !ft.is_file() || !is_media_path(&path) {
+                continue;
+            }
         }
         let meta = match std::fs::symlink_metadata(&path) {
             Ok(m) => m,
@@ -8360,22 +8340,26 @@ fn collect_importable_media_files(save_path: &Path) -> Vec<PathBuf> {
     files
 }
 
-fn read_dir_sorted(dir: &Path) -> Option<Vec<PathBuf>> {
+fn read_dir_entries_sorted(dir: &Path) -> Option<Vec<(PathBuf, Option<std::fs::FileType>)>> {
     let rd = match std::fs::read_dir(dir) {
         Ok(rd) => rd,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
         Err(_) => return None,
     };
-    let mut paths = Vec::new();
+    let mut entries = Vec::new();
     for entry in rd {
         match entry {
-            Ok(e) => paths.push(e.path()),
+            Ok(e) => entries.push((e.path(), e.file_type().ok())),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(_) => continue,
         }
     }
-    paths.sort();
-    Some(paths)
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    Some(entries)
+}
+
+fn read_dir_sorted(dir: &Path) -> Option<Vec<PathBuf>> {
+    read_dir_entries_sorted(dir).map(|entries| entries.into_iter().map(|(p, _)| p).collect())
 }
 
 fn is_windows_reserved_stem(name: &str) -> bool {
@@ -13760,7 +13744,7 @@ mod tests {
     }
 
     #[test]
-    fn audio_validation_tools_once_lock_stores_and_clones_first_value() -> Result<()> {
+    fn audio_validation_keeps_the_first_cancellation_token() -> Result<()> {
         let db = Database::open_in_memory()?;
         let storage = StorageEngine::new(db.clone());
         let events = EventBus::default();
@@ -13776,23 +13760,11 @@ mod tests {
             events,
         );
 
-        assert!(mgr.audio_validation_tools().is_none());
-
+        assert!(mgr.audio_validation().is_none());
         let cancel_first = CancellationToken::new();
-        mgr.set_audio_validation_tools(
-            PathBuf::from("/usr/local/bin/ffprobe"),
-            PathBuf::from("/usr/local/bin/ffmpeg"),
-            cancel_first.clone(),
-        );
-        mgr.set_audio_validation_tools(
-            PathBuf::from("/other/ffprobe"),
-            PathBuf::from("/other/ffmpeg"),
-            CancellationToken::new(),
-        );
-
-        let (ffprobe, ffmpeg, cancel_cloned) = mgr.audio_validation_tools().unwrap();
-        assert_eq!(ffprobe, PathBuf::from("/usr/local/bin/ffprobe"));
-        assert_eq!(ffmpeg, PathBuf::from("/usr/local/bin/ffmpeg"));
+        mgr.enable_audio_validation(cancel_first.clone());
+        mgr.enable_audio_validation(CancellationToken::new());
+        let cancel_cloned = mgr.audio_validation().unwrap();
         assert!(!cancel_cloned.is_cancelled());
         cancel_first.cancel();
         assert!(cancel_cloned.is_cancelled());

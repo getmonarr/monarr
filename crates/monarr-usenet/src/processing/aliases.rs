@@ -134,37 +134,17 @@ impl Plan {
         self,
         work: &Path,
         inputs: &mut Inputs,
-        group_volumes: bool,
         cancel: &CancellationToken,
     ) -> Result<()> {
         if self.aliases.len() != self.needed {
             return Err(policy("damaged inputs are not uniquely covered by PAR2"));
         }
-        // External par2 discovers siblings by their common stem. The native
-        // worker already scans every volume using the packet's recovery ID.
-        let mut volumes = BTreeMap::new();
-        if group_volumes {
-            inputs.parity.clear();
-            for set in inputs.sets.values_mut() {
-                let stem = format!("monarr-{:016x}", rand::random::<u64>());
-                for (position, source) in set.volumes.iter_mut().enumerate() {
-                    let name = if position == 0 {
-                        set.seed = format!("{stem}.par2");
-                        set.seed.clone()
-                    } else {
-                        format!("{stem}.vol{:05}+01.par2", position - 1)
-                    };
-                    inputs.parity.push(name.clone());
-                    volumes.insert(std::mem::replace(source, name.clone()), name);
-                }
-            }
-        }
         let mut aliases = self.aliases;
-        if !aliases.is_empty() || !volumes.is_empty() {
+        if !aliases.is_empty() {
             let dir = work.to_owned();
             let token = cancel.clone();
             aliases = tokio::task::spawn_blocking(move || {
-                for (old, new) in aliases.iter().chain(&volumes) {
+                for (old, new) in &aliases {
                     if token.is_cancelled() {
                         return Err(policy("Usenet processing cancelled"));
                     }

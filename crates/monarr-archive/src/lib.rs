@@ -9,6 +9,39 @@ use std::path::Path;
 mod bzip;
 pub mod confinement;
 mod deflate;
+#[cfg(all(
+    target_os = "linux",
+    target_endian = "little",
+    any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "riscv64"
+    )
+))]
+mod linux_sandbox;
+#[cfg(all(
+    target_os = "linux",
+    not(all(
+        target_endian = "little",
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64"
+        )
+    ))
+))]
+mod linux_sandbox {
+    use super::*;
+    pub(super) fn sidecar_supported() -> Result<bool> {
+        Ok(false)
+    }
+    pub(super) fn restrict(_: &Path, _: bool) -> Result<()> {
+        bail!("native Linux archive sandbox unavailable on this architecture")
+    }
+    pub(super) fn probe(dir: &Path, repair: bool) -> Result<()> {
+        restrict(dir, repair)
+    }
+}
 mod parity;
 pub use parity::{Par2Description, Par2Fingerprint, Par2Hasher};
 mod parts;
@@ -18,6 +51,7 @@ pub mod stream;
 mod tar_entries;
 mod xz;
 mod zip_entries;
+mod zstandard;
 
 use stream::{MAX_BYTES, MAX_ENTRIES};
 const MAX_NAMES: usize = stream::MAX_METADATA as usize;
@@ -78,9 +112,29 @@ fn scratch() -> Result<std::path::PathBuf> {
     Ok(dir)
 }
 
+// Only the self-launching Linux path uses this marker. An older child
+// rejects it as an unknown operation. Bubblewrap, Seatbelt and a private
+// worker container already provide their own outer isolation.
+#[cfg(unix)]
+fn worker_inputs(args: &[String], parity: bool) -> Result<(std::path::PathBuf, &[String])> {
+    let dir = scratch()?;
+    #[cfg(target_os = "linux")]
+    if let Some((marker, tail)) = args.split_first() {
+        if marker == confinement::LINUX_SANDBOX_MARKER {
+            let repair = parity && tail.first().is_some_and(|op| op == "repair");
+            linux_sandbox::restrict(&dir, repair)?;
+            return Ok((dir, tail));
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = parity;
+    Ok((dir, args))
+}
+
 #[cfg(unix)]
 pub fn parity_worker(args: &[String]) -> Result<u8> {
-    parity::run(&scratch()?, args)
+    let (dir, args) = worker_inputs(args, true)?;
+    parity::run(&dir, args)
 }
 
 #[cfg(unix)]
@@ -95,7 +149,7 @@ pub fn archive_worker_with_io(
     input: impl Read,
     out: &mut impl Write,
 ) -> Result<()> {
-    let root = scratch()?;
+    let (root, args) = worker_inputs(args, false)?;
     if matches!(
         args.first().map(String::as_str),
         Some(stream::AES_PLAN | stream::AES_OPEN)
@@ -251,10 +305,7 @@ impl Listing<'_> {
 }
 
 fn open_input(dir: &Path, archive: &str) -> Result<(File, u64)> {
-    ensure!(
-        archive.len() <= 255 && safe_leaf(archive.strip_prefix(".combined-").unwrap_or(archive)),
-        "invalid archive"
-    );
+    ensure!(safe_leaf(archive), "invalid archive");
     let mut opts = File::options();
     opts.read(true);
     #[cfg(unix)]
@@ -285,14 +336,14 @@ fn process(dir: &Path, args: &[String], out: &mut dyn Write) -> Result<()> {
             (file, Operation::Stream, Some(request))
         }
         [op, file] if op == stream::OP => (file, Operation::Stream, None),
-        [op, file] if op == "-tf" || op == "-tvf" => (
+        [op, file] if cfg!(test) && (op == "-tf" || op == "-tvf") => (
             file,
             Operation::List {
                 verbose: op == "-tvf",
             },
             None,
         ),
-        [op, file, sep, name] if op == "-xOf" && sep == "--" => {
+        [op, file, sep, name] if cfg!(test) && op == "-xOf" && sep == "--" => {
             (file, Operation::Extract(name), None)
         }
         _ => bail!("invalid archive operation"),
@@ -329,6 +380,11 @@ fn process(dir: &Path, args: &[String], out: &mut dyn Write) -> Result<()> {
     } else if low.ends_with(".tar.xz") {
         let limit = tar_entries::stream_limit(&list);
         tar_entries::process(xz::reader(&mut file, bytes, limit)?, &mut list)?;
+    } else if stream::is_zstd_tar(&low) {
+        let limit = tar_entries::stream_limit(&list);
+        zstandard::decode(file, bytes, limit, zstandard::Container::Tar, |r| {
+            tar_entries::process(r, &mut list)
+        })?;
     } else if low.ends_with(".rar") {
         rar_entries::process(dir, file, bytes, volumes, &mut list)?;
     } else if low.ends_with(".7z") {
@@ -553,6 +609,58 @@ mod tests {
             assert!(call(dir.path(), &extract).is_err(), "accepted {packed:?}");
             assert!(call(dir.path(), &[stream::OP, "test.zip"]).is_err());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn archive_zstandard_streams_tar_and_zip_and_checks_boundaries() -> Result<()> {
+        use ruzstd::encoding::{compress_to_vec, CompressionLevel};
+        let encode = |plain: &[u8]| compress_to_vec(plain, CompressionLevel::Fastest);
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let data = b"sample video payload".repeat(275);
+        let mut tar = tar::Builder::new(Vec::new());
+        tar_item(&mut tar, b'0', "a.mkv", &data)?;
+        let plain = tar.into_inner()?;
+        fs::write(root.join("a.tar"), &plain)?;
+        let expected = call(root, &[stream::OP, "a.tar"])?;
+        let packed = encode(&plain);
+        let archive = root.join("a.tar.zst");
+        fs::write(&archive, &packed)?;
+        assert_eq!(call(root, &[stream::OP, "a.tar.zst"])?, expected);
+        let mut corrupt = packed.clone();
+        *corrupt.last_mut().unwrap() ^= 1;
+        let mut unchecked = packed[..packed.len() - 4].to_vec();
+        unchecked[4] &= !4;
+        let mut huge = packed.clone();
+        huge[4] = 4;
+        huge[5] = 0x88; // 128 MiB window
+        for bad in [
+            corrupt,
+            unchecked,
+            huge,
+            packed[..packed.len() - 1].to_vec(),
+            packed.repeat(2),
+        ] {
+            fs::write(&archive, bad)?;
+            assert!(call(root, &[stream::OP, "a.tar.zst"]).is_err());
+        }
+
+        let zipped = root.join("a.zip");
+        let member = encode(&data);
+        // ZIP can rely on its own CRC when the frame omits a checksum.
+        let mut unchecked = member[..member.len() - 4].to_vec();
+        unchecked[4] &= !4;
+        for (id, compressed) in [(20, &member), (93, &unchecked)] {
+            fs::write(&zipped, zip_with_payload(id, &data, compressed)?)?;
+            assert_eq!(call(root, &[stream::OP, "a.zip"])?, expected);
+        }
+        let mut other = data.clone();
+        other[0] ^= 1;
+        fs::write(&zipped, zip_with_payload(93, &other, &encode(&data))?)?;
+        assert!(call(root, &[stream::OP, "a.zip"]).is_err());
+        fs::write(&zipped, zip_with_payload(93, &data[..10], &encode(&data))?)?;
+        assert!(call(root, &[stream::OP, "a.zip"]).is_err());
         Ok(())
     }
 

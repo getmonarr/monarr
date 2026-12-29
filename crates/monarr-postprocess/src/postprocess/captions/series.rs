@@ -30,18 +30,26 @@ fn stale() -> MonarrError {
 pub(crate) fn pending(conn: &Connection, item: &str, lang: &str) -> Result<HashSet<String>> {
     let mut stmt = conn
         .prepare_cached(
-            "SELECT media_file_id FROM postprocess_jobs WHERE catalog_item_id=?1
+            "SELECT media_file_id,json_extract(detail_json,'$.language')
+            FROM postprocess_jobs WHERE catalog_item_id=?1
             AND module_id='subtitles' AND dry_run=0 AND media_file_id IS NOT NULL
             AND status IN ('queued','running','retry_wait')
             AND json_extract(detail_json,'$.action') IN ('youtube_captions','transcribe_audio')
-            AND json_extract(detail_json,'$.language')=?2",
+            AND json_type(detail_json,'$.language')='text'",
         )
         .map_err(db_error)?;
-    let rows = stmt
-        .query_map([item, lang], |r| r.get(0))
-        .map_err(db_error)?;
-    rows.collect::<monarr_db::rusqlite::Result<_>>()
-        .map_err(db_error)
+    // Older jobs and remote captions may use a language alias for the
+    // same local sidecar. Keep the provider's code intact in the job.
+    let target = normalize_lang_code(lang);
+    let mut rows = stmt.query([item]).map_err(db_error)?;
+    let mut files = HashSet::new();
+    while let Some(row) = rows.next().map_err(db_error)? {
+        let code: String = row.get(1).map_err(db_error)?;
+        if normalize_lang_code(&code) == target {
+            files.insert(row.get(0).map_err(db_error)?);
+        }
+    }
+    Ok(files)
 }
 
 fn matches(language: Option<&str>, forced: bool, target: &str) -> bool {
@@ -54,9 +62,10 @@ pub(in crate::postprocess) async fn already_covered(
     path: &Path,
     lang: &str,
 ) -> Result<bool> {
+    let lang = normalize_lang_code(lang);
     if discover_all_sidecars(path)
         .iter()
-        .any(|s| matches(s.language.as_deref(), s.forced, lang))
+        .any(|s| matches(s.language.as_deref(), s.forced, &lang))
     {
         return Ok(true);
     }
@@ -65,7 +74,7 @@ pub(in crate::postprocess) async fn already_covered(
     Ok(current
         .tracks
         .iter()
-        .any(|s| matches(s.language.as_deref(), s.forced, lang)))
+        .any(|s| matches(s.language.as_deref(), s.forced, &lang)))
 }
 
 fn destination(path: &Path, lang: &str) -> Option<PathBuf> {
@@ -191,7 +200,7 @@ impl Plan {
 /// the full set or none in a single queue transaction. No per-video hashes
 /// or provider lookups run on the web request.
 pub async fn transcribe_show(db: &Database, item: &str, req: &Value) -> Result<Value> {
-    let options: Options = serde_json::from_value(req.clone()).map_err(|_| {
+    let mut options: Options = serde_json::from_value(req.clone()).map_err(|_| {
         MonarrError::Parse("Choose a language, model, audio track and preview mode.".into())
     })?;
     if req["action"] != "transcribe_show"
@@ -210,8 +219,8 @@ pub async fn transcribe_show(db: &Database, item: &str, req: &Value) -> Result<V
     {
         return Err(MonarrError::NotFound("Show not found.".into()));
     }
-    check_language(&options.language)?;
-    check_whisper(&options.model, options.audio_track)?;
+    options.language = check_language(&options.language)?;
+    check_whisper(&options.model, options.audio_track, &options.language)?;
     let files = list_item_tracks(db, item).await?;
     let ids = files.iter().map(|f| f.file.id.clone()).collect::<Vec<_>>();
     let current = db.monarr_revision_badges(&ids).await?;

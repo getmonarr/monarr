@@ -52,6 +52,7 @@ impl Aes {
                     8 => packed >= 2,
                     12 => packed >= 14, // BZh header and end marker with combined CRC
                     14 => packed >= 10,
+                    20 | 93 => packed >= 9,
                     95 => packed >= 32 && packed % 4 == 0,
                     _ => false,
                 },

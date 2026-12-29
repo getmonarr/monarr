@@ -2,6 +2,11 @@
 //! `monarr-web` Torznab routes, and the `CancellationToken`-scoped `FileImported`
 //! auto-ingest listener.
 
+#[path = "swarm_bridge/backfill.rs"]
+pub(crate) mod backfill;
+#[path = "swarm_bridge/season.rs"]
+mod season;
+
 use chrono::{DateTime, Utc};
 use monarr_core::arr::NotificationSeverity;
 use monarr_core::events::SwarmAlertTier;
@@ -45,6 +50,7 @@ struct ActiveReleaseFilter {
     tvdb_id: Option<u64>,
     season: Option<u32>,
     episode: Option<u32>,
+    prefer_season_pack: bool,
     categories: Vec<u32>,
     limit: usize,
     offset: usize,
@@ -150,6 +156,7 @@ impl SwarmCatalogRuntimeAdapter {
                 tvdb_id: filter.tvdb_id,
                 season: filter.season,
                 episode: filter.episode,
+                prefer_season_pack: filter.prefer_season_pack,
                 category: single_cat,
                 media_kind: None,
                 resolution: None,
@@ -242,6 +249,7 @@ impl monarr_indexers::swarm::SwarmCatalogProvider for SwarmCatalogRuntimeAdapter
                 tvdb_id: query.tvdb_id,
                 season: query.season,
                 episode: query.episode,
+                prefer_season_pack: query.season_pack == Some(true),
                 categories: query.categories.clone(),
                 limit: query.limit.unwrap_or(100),
                 offset: 0,
@@ -324,6 +332,7 @@ impl monarr_web::prowlarr_routes::parity_ext::SwarmTorznabProvider for SwarmCata
                 tvdb_id: query.tvdb_id,
                 season: query.season,
                 episode: query.episode,
+                prefer_season_pack: false,
                 categories: query.categories.clone(),
                 limit: query.limit,
                 offset: query.offset,
@@ -432,6 +441,14 @@ async fn handle_imported_file(
         }
     };
     for candidate in candidates {
+        let candidate = match season::group(db, candidate).await {
+            Ok(Some(row)) => row,
+            Ok(None) => continue,
+            Err(err) => {
+                warn!(error = %err, "Mycelium season lookup deferred");
+                continue;
+            }
+        };
         match swarm
             .auto_ingest_candidate(candidate, node_key.as_ref())
             .await
@@ -547,6 +564,8 @@ pub(crate) async fn try_start_swarm_live_services(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "indexers")]
+    mod library_backfill;
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64URL, Engine as _};
     use chrono::Duration as ChronoDuration;
     use monarr_core::{MediaKind, SearchQuery};
@@ -637,7 +656,7 @@ mod tests {
             .map_err(|e| MonarrError::Database(e.to_string()))?;
             conn.execute(
                 "INSERT INTO transfers(info_hash, name, backend, state, is_private, tracker_domain, save_path, total_bytes, tags_json, added_at, updated_at) \
-                 VALUES (?1, 'Harbor.Drift.2026', ?2, 'seeding', ?3, ?4, ?5, ?6, '[]', ?7, ?7)",
+                 VALUES (?1, 'Harbor.Drift.2026', ?2, 'seeding', ?3, ?4, ?5, ?6, '[\"secret-tag-canary\"]', ?7, ?7)",
                 monarr_db::rusqlite::params![
                     hash_s,
                     backend_s,
@@ -702,7 +721,7 @@ mod tests {
         swarm: &SwarmModule,
         db: &Database,
         vault: &SecretVault,
-    ) {
+    ) -> (Uuid, monarr_swarm_crypto::SwarmSigningKey) {
         let _backend = swarm.ensure_opened().await.unwrap();
         drop(_backend);
         let swarm_id = hex::encode([0x42u8; 32]);
@@ -806,8 +825,8 @@ mod tests {
 
         let policy_json = json!({
             "auto_publish_enabled": true,
-            "auto_cross_seed_enabled": false,
-            "allowed_source_backends": ["usenet"],
+            "auto_cross_seed_enabled": true,
+            "allowed_source_backends": ["usenet","qbittorrent"],
             "allowed_media_kinds": ["movie", "tv"],
             "require_probe_ok": false,
             "min_height_px": null,
@@ -875,6 +894,10 @@ mod tests {
         )
         .await
         .unwrap();
+        (
+            member_id,
+            monarr_swarm_crypto::SwarmSigningKey::from_pkcs8_der(member_der.into()).unwrap(),
+        )
     }
 
     #[cfg(all(feature = "indexers", feature = "web"))]
@@ -973,10 +996,20 @@ mod tests {
             events.clone(),
         ));
         let backend = enabled_mod.ensure_opened().await.unwrap();
-        let (active_in, active_sha) = sample_release(1, 0xA1, "Clean Release 2026 2160p", "active");
+        let (mut active_in, _) = sample_release(1, 0xA1, "Clean Release 2026 2160p", "active");
         let (quar_in, quar_sha) =
             sample_release(2, 0xB2, "Quarantined Release 2026", "soft_quarantined");
         let (tomb_in, _tomb_sha) = sample_release(3, 0xC3, "Tombstoned Release 2026", "tombstoned");
+        let video = tmp.path().join("clean.mkv");
+        std::fs::write(&video, vec![0x77; 32768]).unwrap();
+        let built =
+            monarr_maker::build_swarm_torrent(video, "1234567890abcdef", "Monarr-Swarm/1.0".into())
+                .unwrap();
+        let torrent_bytes = built.bytes;
+        let active_sha = built.metainfo.info_hash_v2_hex.unwrap();
+        active_in.info_hash_v1 = built.metainfo.info_hash_v1_hex;
+        active_in.info_hash_v2 = active_sha.clone();
+        active_in.raw_info_sha256 = active_sha.clone();
         let active_h1 = active_in.info_hash_v1.clone();
         let quar_h1 = quar_in.info_hash_v1.clone();
         let tomb_h1 = tomb_in.info_hash_v1.clone();
@@ -987,7 +1020,7 @@ mod tests {
             .unwrap();
         backend.catalog_db().upsert_release(quar_in).await.unwrap();
         backend.catalog_db().upsert_release(tomb_in).await.unwrap();
-        let torrent_bytes = b"d4:infod4:name5:Cleanee".to_vec();
+
         backend
             .catalog_db()
             .put_cached_torrent(active_sha.clone(), torrent_bytes.clone(), None)
@@ -1181,6 +1214,7 @@ mod tests {
             tvdb_id: None,
             season: None,
             episode: None,
+            prefer_season_pack: false,
             category: None,
             media_kind: None,
             resolution: None,
@@ -1269,6 +1303,7 @@ mod tests {
             tvdb_id: None,
             season: None,
             episode: None,
+            prefer_season_pack: false,
             category: None,
             media_kind: None,
             resolution: None,
@@ -1292,6 +1327,16 @@ mod tests {
 
     #[tokio::test]
     async fn eligible_media_with_policy_on_publishes_and_preserves_original_hardlink() {
+        check_import("usenet").await;
+    }
+
+    #[cfg(feature = "indexers")]
+    #[tokio::test]
+    async fn private_qbit_import_seeds_clean_mycelium_release_and_is_searchable() {
+        check_import("qbittorrent").await;
+    }
+
+    async fn check_import(source: &str) {
         use std::os::unix::fs::MetadataExt;
 
         let tmp = TempDir::new().unwrap();
@@ -1311,8 +1356,9 @@ mod tests {
 
         let lib_dir = tmp.path().join("library");
         std::fs::create_dir_all(&lib_dir).unwrap();
-        let movie = lib_dir.join("harbor-drift.mkv");
-        let payload = vec![0x77u8; 32 * 1024];
+        let movie = lib_dir.join("private-canary.mkv");
+        let mut payload=hex::decode("1a45dfa38b4282886d6174726f736b6118538067ff1654ae6b96ae948381018685565f565039e088b0820500ba8202d0").unwrap();
+        payload.resize(32768, 0);
         std::fs::write(&movie, &payload).unwrap();
         let before_meta = std::fs::metadata(&movie).unwrap();
         let before_ino = before_meta.ino();
@@ -1324,9 +1370,9 @@ mod tests {
             &movie,
             payload.len() as i64,
             &"c".repeat(40),
-            "usenet",
-            false,
-            None,
+            source,
+            source == "qbittorrent",
+            (source == "qbittorrent").then_some("private.example"),
         )
         .await;
 
@@ -1369,6 +1415,7 @@ mod tests {
                 tvdb_id: None,
                 season: None,
                 episode: None,
+                prefer_season_pack: false,
                 category: None,
                 media_kind: None,
                 resolution: None,
@@ -1404,6 +1451,102 @@ mod tests {
             payload,
             "original library file bytes must remain untouched"
         );
+        #[cfg(feature = "indexers")]
+        if source == "qbittorrent" {
+            use monarr_core::{IndexerSearchIntent, TransferBackend};
+            use monarr_indexers::IndexerHub;
+            while backend.list_transfers().await.unwrap().is_empty()
+                && tokio::time::Instant::now() < deadline
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let rows = backend.list_transfers().await.unwrap();
+            assert_eq!(rows.len(), 1);
+            let hash = &rows[0].info_hash;
+            assert_ne!(hash, &"c".repeat(40));
+            let pieces = backend.piece_states(hash).await.unwrap();
+            assert!(!pieces.is_empty() && pieces.iter().all(|n| *n == 2));
+            let cfg=serde_json::from_value(serde_json::json!({"id":"monarr_swarm","name":"Mycelium","kind":"monarr_swarm","url":"monarr-swarm+https://swarm.local/","categories":[2000,5000],"hunt_enabled":true})).unwrap();
+            let hub = IndexerHub::from_configs(&[cfg], db.clone(), events.clone()).unwrap();
+            hub.set_swarm_catalog_provider(Some(Arc::new(SwarmCatalogRuntimeAdapter::new(
+                swarm.clone(),
+                true,
+            ))))
+            .await;
+            let report = hub
+                .search_with_intent(
+                    &SearchQuery {
+                        text: Some("Harbor Drift".into()),
+                        ..Default::default()
+                    },
+                    IndexerSearchIntent::BacklogHunt,
+                )
+                .await;
+            assert_eq!(
+                report.results.len(),
+                1,
+                "{:?} {:?}",
+                report.errors,
+                report.queried_indexers
+            );
+            let hit = &report.results[0];
+            let bytes = hub
+                .download_torrent_bytes(Some("monarr_swarm"), &hit.download_url, 8388608)
+                .await
+                .unwrap();
+            let torrent = String::from_utf8_lossy(&bytes);
+            assert!(torrent.contains("media.mkv"));
+            // A separate import of identical bytes must join the existing release.
+            // The first queue row remains a publish for hourly quota accounting.
+            let copy = lib_dir.join("other-private-name.mkv");
+            std::fs::write(&copy, &payload).unwrap();
+            seed_imported_movie(
+                &db,
+                "cat-match",
+                "mf-match",
+                &copy,
+                payload.len() as i64,
+                &"d".repeat(40),
+                "qbittorrent",
+                true,
+                Some("other.example"),
+            )
+            .await;
+            handle_imported_file(&swarm, &db, &vault, &events, "mf-match").await;
+            assert_eq!(backend.list_transfers().await.unwrap().len(), 1);
+            drop(hub);
+            drop(backend);
+            swarm.shutdown_graceful(Duration::from_secs(2)).await;
+            let manifest: String =
+                monarr_db::rusqlite::Connection::open(swarm.paths().catalog_db_path())
+                    .unwrap()
+                    .query_row("SELECT manifest_json FROM catalog_releases", [], |r| {
+                        r.get(0)
+                    })
+                    .unwrap();
+            for marker in [
+                "private-canary",
+                "secret-tag-canary",
+                "private.example",
+                "announce",
+                "cccccccccccccccccccccccccccccccccccccccc",
+            ] {
+                assert!(
+                    !manifest.contains(marker)
+                        && !torrent.contains(marker)
+                        && !format!("{hit:?}").contains(marker)
+                );
+            }
+            let n: i64 = monarr_db::rusqlite::Connection::open(swarm.paths().swarm_db_path())
+                .unwrap()
+                .query_row(
+                    "SELECT count(*) FROM swarm_ingest_queue WHERE decision='cross_seed'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(n, 1);
+        }
         cancel.cancel();
         let _ = listener.await;
     }

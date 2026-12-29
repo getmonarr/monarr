@@ -767,21 +767,32 @@ pub fn is_destructive_tool(name: &str, args: &Value) -> bool {
     }
 }
 
+static BASE_TOOLS: std::sync::OnceLock<Vec<Value>> = std::sync::OnceLock::new();
+
+fn base_tool_definitions() -> &'static [Value] {
+    BASE_TOOLS.get_or_init(build_all_tool_definitions)
+}
+
 pub fn tool_definitions_for_sets(toolsets: &[String]) -> Value {
-    let mut all = match all_tool_definitions() {
-        Value::Array(arr) => arr,
-        _ => Vec::new(),
-    };
-    all.retain(|t| {
-        t.get("name")
-            .and_then(|v| v.as_str())
-            .is_some_and(|n| is_tool_allowed_for_sets(n, toolsets))
-    });
+    let mut all: Vec<Value> = base_tool_definitions()
+        .iter()
+        .filter(|t| {
+            t.get("name")
+                .and_then(|v| v.as_str())
+                .is_some_and(|n| is_tool_allowed_for_sets(n, toolsets))
+        })
+        .cloned()
+        .collect();
     attach_tool_annotations(&mut all);
     Value::Array(all)
 }
 
+#[cfg(test)]
 pub fn all_tool_definitions() -> Value {
+    Value::Array(base_tool_definitions().to_vec())
+}
+
+fn build_all_tool_definitions() -> Vec<Value> {
     let mut base = match json!([
         {
             "name": "monarr_status",
@@ -1300,7 +1311,7 @@ pub fn all_tool_definitions() -> Value {
         },
         {
             "name": "monarr_transfer_route",
-            "description": "View or update per-tracker BitTorrent backend routing (e.g. route trackers between qBittorrent instances, Transmission, or Usenet). Changes preview by default. Use dry_run=false and confirm the current routes.",
+            "description": "View or update tracker routes between qBittorrent and Transmission. A route selects a backend kind. Use an instance ID on a transfer to select one client. Changes preview by default. Use dry_run=false and confirm the current routes.",
             "inputSchema": {
                 "type": "object", "additionalProperties": false,
                 "properties": {
@@ -2024,7 +2035,7 @@ pub fn all_tool_definitions() -> Value {
         },
         {
             "name": "monarr_horizon_curate",
-            "description": "Run the bounded LLM curator (agy | claude | codex | ollama) over open Horizon conflicts (defaults to dry_run=true).",
+            "description": "Review open Horizon conflicts using native schedule consensus or a configured model. Defaults to dry_run=true.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -2131,7 +2142,7 @@ pub fn all_tool_definitions() -> Value {
         }),
         json!({
             "name": "monarr_youtube_status",
-            "description": "Report YouTube/yt-dlp status, binary availability, OAuth account connection state, and channel/video counts.",
+            "description": "Report the built-in YouTube downloader, media engine availability, OAuth connection state, and channel and video counts.",
             "inputSchema": { "type": "object", "properties": {} }
         }),
         json!({
@@ -2150,7 +2161,7 @@ pub fn all_tool_definitions() -> Value {
         }),
         json!({
             "name": "monarr_youtube_videos",
-            "description": "List discovered, queued, downloading, downloaded, skipped, or failed YouTube/yt-dlp videos.",
+            "description": "List discovered, queued, downloading, downloaded, skipped, or failed YouTube videos.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -2200,7 +2211,7 @@ pub fn all_tool_definitions() -> Value {
         }),
         json!({
             "name": "monarr_youtube_poll",
-            "description": "Poll a specific YouTube channel (optionally with yt-dlp backfill) or all auto-download-enabled channels.",
+            "description": "Poll a YouTube channel, optionally backfilling older videos, or poll all channels with automatic downloads enabled.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -2211,7 +2222,7 @@ pub fn all_tool_definitions() -> Value {
         }),
         json!({
             "name": "monarr_youtube_grab",
-            "description": "Queue a single YouTube/yt-dlp URL or existing discovered video_id for download.",
+            "description": "Queue a YouTube URL or a previously discovered video_id for download.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -2486,13 +2497,14 @@ pub fn all_tool_definitions() -> Value {
         }),
         json!({
             "name": "monarr_subtitles_sync",
-            "description": "Synchronize a sidecar subtitle file against its video audio track using alass/ffmpeg. Requires confirm_token when explicit confirmation is enabled.",
+            "description": "Synchronize an SRT or WebVTT sidecar with an embedded text track or audio in Rust. Ambiguous matches leave the sidecar unchanged. Requires confirm_token when explicit confirmation is enabled.",
             "inputSchema": {
                 "type": "object",
                 "required": ["video_path", "sidecar_path"],
                 "properties": {
                     "video_path": { "type": "string" },
                     "sidecar_path": { "type": "string" },
+                    "audio_stream_index": { "type": "integer", "minimum": 0, "description": "Absolute stream index for rust_audio mode" },
                     "confirm_token": { "type": "string", "description": "Two-phase confirmation token returned by preview" }
                 }
             }
@@ -2899,5 +2911,19 @@ pub fn all_tool_definitions() -> Value {
     base.extend(crate::recovery::definitions());
     base.extend(crate::operations::definitions());
     base.extend(crate::swarm_tools::tool_definitions());
-    Value::Array(base)
+    base
+}
+
+#[cfg(test)]
+mod base_tools_cache_tests {
+    use super::*;
+
+    #[test]
+    fn base_tool_definitions_reuses_static_slice() {
+        let first = base_tool_definitions();
+        let second = base_tool_definitions();
+        assert!(!first.is_empty());
+        assert!(std::ptr::eq(first.as_ptr(), second.as_ptr()));
+        assert_eq!(first.len(), second.len());
+    }
 }

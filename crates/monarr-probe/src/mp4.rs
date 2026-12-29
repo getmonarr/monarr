@@ -6,7 +6,7 @@ use std::io::{Read, Seek, SeekFrom};
 mod m4a;
 pub(super) use m4a::audio_metadata;
 
-const MAX_MOOV: u64 = 2 * 1024 * 1024;
+const MAX_MOOV: u64 = 16 * 1024 * 1024;
 type Atom<'a> = ([u8; 4], &'a [u8]);
 
 fn u32_at(bytes: &[u8], at: usize) -> Option<u32> {
@@ -21,6 +21,36 @@ fn header(bytes: &[u8], remaining: u64) -> Option<([u8; 4], usize, u64)> {
         n => (8, u64::from(n)),
     };
     (size >= prefix as u64 && size <= remaining).then_some((name, prefix, size))
+}
+
+/// Check finite movie and data box lengths in an ISO file with a file type
+/// box. Skip media payloads and decline open-ended or malformed layouts.
+pub fn mp4_declared_truncation(file: &mut File) -> bool {
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
+    let mut pos = 0;
+    for _ in 0..64 {
+        let remaining = meta.len() - pos;
+        let mut bytes = [0; 16];
+        let head = &mut bytes[..remaining.min(16) as usize];
+        if file.seek(SeekFrom::Start(pos)).is_err() || file.read_exact(head).is_err() {
+            return false;
+        }
+        // Pass a separate bound so the parser returns the declared size even
+        // when larger than the disk file. A zero size extends to EOF.
+        let Some((name, prefix, size)) = header(head, u64::MAX) else {
+            return false;
+        };
+        if size == u64::MAX || (pos == 0 && (&name != b"ftyp" || size < prefix as u64 + 8)) {
+            return false;
+        }
+        if size > remaining {
+            return matches!(&name, b"mdat" | b"moov");
+        }
+        pos += size;
+    }
+    false
 }
 
 fn atoms(mut bytes: &[u8]) -> Option<Vec<Atom<'_>>> {
@@ -58,7 +88,7 @@ fn duration(movie: &[u8]) -> Option<f64> {
     Some(ticks as f64 / f64::from(scale))
 }
 
-fn descriptor(bytes: &[u8], tag: u8) -> Option<(&[u8], &[u8])> {
+pub(crate) fn descriptor(bytes: &[u8], tag: u8) -> Option<(&[u8], &[u8])> {
     if *bytes.first()? != tag {
         return None;
     }
@@ -75,7 +105,7 @@ fn descriptor(bytes: &[u8], tag: u8) -> Option<(&[u8], &[u8])> {
 
 // Sample entry channel counts can be placeholders. For AAC-LC, use the
 // AudioSpecificConfig inside esds and decline explicit or extended layouts.
-fn aac(entry: &[u8], strict: bool) -> Option<(u32, u8)> {
+pub(crate) fn aac(entry: &[u8], strict: bool) -> Option<(u32, u8)> {
     let esds = single(&atoms(entry.get(28..)?)?, b"esds")?;
     let (es, trailing) = descriptor(esds.get(4..)?, 3)?;
     if es.get(2)? & 0xe0 != 0 {
@@ -233,8 +263,42 @@ fn stream(track: &[u8], index: usize) -> Option<Value> {
             if entry.len() < 78 || wh >> 16 == 0 || wh & 0xffff == 0 {
                 return None;
             }
-            json!({"codec_type": "video", "codec_name": codec, "width": wh >> 16, "height": wh & 0xffff})
+            let mut video = json!({"codec_type": "video", "codec_name": codec, "width": wh >> 16, "height": wh & 0xffff});
+            for (name, data) in atoms(entry.get(78..)?)? {
+                match &name {
+                    b"colr" if matches!(data.get(..4), Some(b"nclc" | b"nclx")) => {
+                        for (key, offset) in [
+                            ("color_primaries", 4),
+                            ("color_transfer", 6),
+                            ("color_space", 8),
+                        ] {
+                            super::color_field(
+                                &mut video,
+                                key,
+                                u16::from_be_bytes(data.get(offset..offset + 2)?.try_into().ok()?)
+                                    as u64,
+                            );
+                        }
+                    }
+                    b"hvcC" if data.len() >= 19 => {
+                        video["bits_per_raw_sample"] = json!((8 + (data[17] & 7)).to_string());
+                    }
+                    b"dvcC" | b"dvvC" => {
+                        video["side_data_list"] =
+                            json!([{"side_data_type":"DOVI configuration record"}])
+                    }
+                    _ => {}
+                }
+            }
+            video
         }
+        // Remuxing a chaptered M4B can retain a timed metadata track in
+        // addition to its QuickTime text track and Nero chapter list.
+        // Count it in the inventory without treating it as playable audio.
+        b"meta" if id == b"gpmd" && entry.len() >= 8 => {
+            json!({"codec_type":"data","codec_name":"bin_data"})
+        }
+        b"text" if id == b"text" => json!({"codec_type":"data","codec_name":"bin_data"}),
         b"soun" if id == b"mp4a" => {
             let (rate, channels) = aac(entry, false)?;
             json!({"codec_type": "audio", "codec_name": "aac", "channels": channels, "sample_rate": rate.to_string()})
@@ -249,6 +313,22 @@ fn stream(track: &[u8], index: usize) -> Option<Value> {
                 _ => return None,
             };
             let mut obj = json!({"codec_type": "audio", "codec_name": codec});
+            if codec == "opus" {
+                obj["sample_rate"] = json!("48000");
+            } else if matches!(codec, "ac3" | "eac3") {
+                if let Some(boxes) = sample_entry_child_atoms(entry) {
+                    let code = if codec == "ac3" {
+                        single(&boxes, b"dac3").and_then(|b| b.first())
+                    } else {
+                        single(&boxes, b"dec3").and_then(|b| b.get(2))
+                    };
+                    if let Some(rate) =
+                        code.and_then(|v| [48000, 44100, 32000].get(usize::from(v >> 6)))
+                    {
+                        obj["sample_rate"] = json!(rate.to_string());
+                    }
+                }
+            }
             if let Some(channels) = non_aac_audio_channels(id, entry) {
                 obj["channels"] = json!(channels);
             }
@@ -260,6 +340,39 @@ fn stream(track: &[u8], index: usize) -> Option<Value> {
         _ => return None,
     };
     projection["index"] = json!(index);
+    if let Some(mdhd) = single(&media, b"mdhd") {
+        if let Some(seconds) = duration(mdhd) {
+            projection["duration"] = json!(format!("{seconds:.6}"));
+            if let Some(stsz) = single(&stbl, b"stsz") {
+                let size = u32_at(stsz, 4)?;
+                let count = u32_at(stsz, 8)? as u64;
+                let bytes = if size == 0 {
+                    if stsz.len() as u64 != 12 + 4 * count {
+                        return None;
+                    }
+                    stsz[12..]
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|&n| u64::from(u32::from_be_bytes(n)))
+                        .sum()
+                } else {
+                    count * size as u64
+                };
+                if count > 0 {
+                    projection["nb_frames"] = json!(count.to_string());
+                    projection["bit_rate"] =
+                        json!(((bytes as f64 * 8.0 / seconds) as u64).to_string());
+                    if handler == b"vide" {
+                        let scale = u32_at(mdhd, if mdhd[0] == 1 { 20 } else { 12 })?;
+                        let ticks = (seconds * scale as f64).round() as u64;
+                        projection["avg_frame_rate"] =
+                            json!(format!("{}/{}", count * scale as u64, ticks));
+                    }
+                }
+            }
+        }
+    }
     if let Some(mdhd) = single(&media, b"mdhd") {
         let at = match mdhd.first()? {
             0 => 20,
@@ -273,6 +386,102 @@ fn stream(track: &[u8], index: usize) -> Option<Value> {
         }
     }
     Some(projection)
+}
+
+// Nero chapter lists store start times in units of 100 ns. Keep the
+// original bounds for the audiobook decoder to check against actual PCM.
+fn movie_tags(children: &[Atom<'_>], report: &mut Value) -> Option<()> {
+    for (_, user) in children.iter().filter(|(tag, _)| tag == b"udta") {
+        for (tag, bytes) in atoms(user)? {
+            if &tag == b"chpl" {
+                if report.get("chapters").is_some() {
+                    return None;
+                }
+                let mut body = match bytes.first()? {
+                    0 => bytes.get(4..)?,
+                    1 => bytes.get(8..)?,
+                    _ => return None,
+                };
+                let count = *body.first()?;
+                body = &body[1..];
+                let mut starts = Vec::new();
+                for _ in 0..count {
+                    let start =
+                        u64::from_be_bytes(body.get(..8)?.try_into().ok()?) as f64 / 10_000_000.;
+                    body = body.get(9 + usize::from(*body.get(8)?)..)?;
+                    starts.push(start);
+                }
+                if !body.is_empty() {
+                    return None;
+                }
+                let duration = report["format"]["duration"].as_str()?.parse::<f64>().ok()?;
+                let mut chapters = Vec::new();
+                for (i, start) in starts.iter().enumerate() {
+                    let end = starts.get(i + 1).copied().unwrap_or(duration);
+                    if *start >= end {
+                        return None;
+                    }
+                    chapters.push(json!({"start_time": start, "end_time": end}));
+                }
+                report["chapters"] = Value::Array(chapters);
+            } else if &tag == b"meta" {
+                let fields = atoms(bytes.get(4..)?)?;
+                let Some(list) = single(&fields, b"ilst") else {
+                    continue;
+                };
+                for (name, entry) in atoms(list)? {
+                    let key = match &name {
+                        b"trkn" => "track",
+                        b"disk" => "disc",
+                        b"\xa9nam" => "title",
+                        b"\xa9ART" => "artist",
+                        b"\xa9alb" => "album",
+                        b"\xa9wrt" => "composer",
+                        b"\xa9nrt" => "©nrt",
+                        b"----" => {
+                            let children = atoms(entry)?;
+                            let owner = single(&children, b"mean")?.get(4..)?;
+                            let name = single(&children, b"name")?.get(4..)?;
+                            if !owner.eq_ignore_ascii_case(b"com.apple.iTunes")
+                                || !name.eq_ignore_ascii_case(b"narrator")
+                            {
+                                continue;
+                            }
+                            "----:com.apple.itunes:narrator"
+                        }
+                        b"aART" => "album_artist",
+                        _ => continue,
+                    };
+                    let item = single(&atoms(entry)?, b"data")?;
+                    if matches!(key, "©nrt" | "----:com.apple.itunes:narrator")
+                        && u32_at(item, 0)? != 1
+                    {
+                        return None;
+                    }
+                    let data = item.get(8..)?;
+                    if report["format"]["tags"].get(key).is_some() {
+                        return None;
+                    }
+                    let value = if matches!(key, "track" | "disc") {
+                        let n = u16::from_be_bytes(data.get(2..4)?.try_into().ok()?);
+                        let total = u16::from_be_bytes(data.get(4..6)?.try_into().ok()?);
+                        if total == 0 {
+                            n.to_string()
+                        } else {
+                            format!("{n}/{total}")
+                        }
+                    } else {
+                        if data.len() > 16384 {
+                            return None;
+                        }
+                        std::str::from_utf8(data).ok()?.to_owned()
+                    };
+                    report["format"]["tags"][key] = Value::String(value);
+                }
+            }
+        }
+    }
+    Some(())
 }
 
 pub(super) fn metadata(file: &mut File, file_len: u64) -> Option<Value> {
@@ -296,6 +505,7 @@ pub(super) fn metadata(file: &mut File, file_len: u64) -> Option<Value> {
             if let Some(seconds) = single(&children, b"mvhd").and_then(duration) {
                 result["format"]["duration"] = json!(format!("{seconds:.6}"));
             }
+            movie_tags(&children, &mut result)?;
             let mut streams = Vec::new();
             for (tag, body) in children {
                 if &tag == b"trak" {
@@ -314,6 +524,35 @@ pub(super) fn metadata(file: &mut File, file_len: u64) -> Option<Value> {
         pos += size;
     }
     None
+}
+
+// A readable moov alone is insufficient. Walk all top-level boxes, skipping
+// payloads by their declared sizes and rejecting ambiguous movie inventories.
+pub(super) fn inventory(file: &mut File, len: u64) -> bool {
+    let mut pos = 0;
+    let mut movie = false;
+    let mut media = false;
+    for _ in 0..4096 {
+        if pos == len {
+            return movie && media;
+        }
+        let mut bytes = [0; 16];
+        let n = (len - pos).min(16) as usize;
+        if file.seek(SeekFrom::Start(pos)).is_err() || file.read_exact(&mut bytes[..n]).is_err() {
+            return false;
+        }
+        let Some((name, prefix, size)) = header(&bytes[..n], len - pos) else {
+            return false;
+        };
+        match &name {
+            b"moov" if movie => return false,
+            b"moov" => movie = true,
+            b"mdat" if size > prefix as u64 => media = true,
+            _ => {}
+        }
+        pos += size;
+    }
+    false
 }
 
 #[cfg(test)]
@@ -336,6 +575,24 @@ mod tests {
         atom(codec, &payload)
     }
 
+    #[test]
+    fn native_audiobook_reads_only_explicit_narrator_tags() {
+        let data = atom(b"data", b"\0\0\0\x01\0\0\0\0Test Reader");
+        let mut free = atom(b"mean", b"\0\0\0\0com.apple.iTunes");
+        free.extend(atom(b"name", b"\0\0\0\0NARRATOR"));
+        free.extend_from_slice(&data);
+        let mut fields = atom(b"----", &free);
+        fields.extend(atom(b"\xa9nrt", &data));
+        let mut meta = vec![0; 4];
+        meta.extend(atom(b"ilst", &fields));
+        let user = atom(b"meta", &meta);
+        let mut report = json!({"format":{}});
+        movie_tags(&[(*b"udta", &user)], &mut report).unwrap();
+        let tags = &report["format"]["tags"];
+        assert_eq!(tags["----:com.apple.itunes:narrator"], "Test Reader");
+        assert_eq!(tags["©nrt"], "Test Reader");
+    }
+
     fn track_with_audio_entry(entry: Vec<u8>) -> Vec<u8> {
         let mut stsd_payload = vec![0u8; 8];
         stsd_payload[4..8].copy_from_slice(&1u32.to_be_bytes());
@@ -349,6 +606,31 @@ mod tests {
         atom(b"mdia", &mdia_payload)
     }
 
+    #[tokio::test]
+    async fn native_mp4_requires_complete_boxes_and_unique_movie() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let ac3 = audio_sample_entry(b"ac-3", 2, &atom(b"dac3", &[8, 0x3c, 0]));
+        let movie = atom(b"moov", &atom(b"trak", &track_with_audio_entry(ac3)));
+        let mut bytes = atom(b"ftyp", b"mp42");
+        bytes.extend_from_slice(&movie);
+        bytes.extend_from_slice(&atom(b"mdat", &[1, 2, 3]));
+        let inspect = || {
+            crate::ffprobe(
+                std::path::Path::new("/missing"),
+                file.path(),
+                crate::Profile::Integrity,
+            )
+        };
+        std::fs::write(file.path(), &bytes).unwrap();
+        let report: Value = serde_json::from_slice(&inspect().await.unwrap().stdout).unwrap();
+        assert_eq!(report["streams"][0]["channels"], 6);
+        std::fs::write(file.path(), &bytes[..bytes.len() - 1]).unwrap();
+        assert!(inspect().await.is_err());
+        bytes.extend_from_slice(&movie);
+        std::fs::write(file.path(), bytes).unwrap();
+        assert!(inspect().await.is_err());
+    }
+
     #[test]
     fn msv08_non_aac_mp4_audio_populates_channels() {
         // AC-3 5.1: acmod=7 (111), lfeon=1 => b1 = (7 << 3) | (1 << 2) = 0x3c.
@@ -357,6 +639,7 @@ mod tests {
         let ac3 = stream(&ac3_trak, 0).unwrap();
         assert_eq!(ac3["codec_name"], "ac3");
         assert_eq!(ac3["channels"], 6);
+        assert_eq!(ac3["sample_rate"], "48000");
 
         // E-AC-3 5.1 (no dep sub): dec3[3] = (acmod=7 << 1) | lfeon=1 = 0x0f.
         let dec3 = atom(b"dec3", &[0x00, 0x00, 0x00, 0x0f, 0x00]);
@@ -364,13 +647,15 @@ mod tests {
         let eac3 = stream(&eac3_trak, 0).unwrap();
         assert_eq!(eac3["codec_name"], "eac3");
         assert_eq!(eac3["channels"], 6);
+        assert_eq!(eac3["sample_rate"], "48000");
 
         // Opus 2ch via dOps.
-        let dops = atom(b"dOps", &[0, 2, 0x01, 0x38, 0, 0, 0xbb, 0x80]);
+        let dops = atom(b"dOps", &[0, 2, 0x01, 0x38, 0, 0, 0x3e, 0x80, 0, 0, 0]);
         let opus_trak = track_with_audio_entry(audio_sample_entry(b"Opus", 2, &dops));
         let opus = stream(&opus_trak, 0).unwrap();
         assert_eq!(opus["codec_name"], "opus");
         assert_eq!(opus["channels"], 2);
+        assert_eq!(opus["sample_rate"], "48000");
 
         // FLAC 6ch via dfLa (STREAMINFO packed at offset 18..26: channels-1 = 5).
         let mut dfla_payload = vec![0u8; 42];
@@ -392,4 +677,99 @@ mod tests {
         assert_eq!(alac["codec_name"], "alac");
         assert_eq!(alac["channels"], 2);
     }
+}
+
+/// Return the one audio mdhd language field in an ordinary, unambiguous MP4.
+/// Extended tags and fragmented movies need the remux compatibility path.
+pub(super) fn audio_language_offset(file: &mut File, len: u64) -> Option<u64> {
+    let mut pos = 0;
+    let mut language = None;
+    let mut movie = false;
+    let mut media = false;
+    for _ in 0..4096 {
+        if pos == len {
+            return language.filter(|_| media);
+        }
+        let remaining = len.checked_sub(pos)?;
+        file.seek(SeekFrom::Start(pos)).ok()?;
+        let mut bytes = [0; 16];
+        let n = remaining.min(16) as usize;
+        file.read_exact(&mut bytes[..n]).ok()?;
+        let (name, prefix, size) = header(&bytes[..n], remaining)?;
+        match &name {
+            b"moof" => return None,
+            b"mdat" if size > prefix as u64 => media = true,
+            b"moov" => {
+                if movie || size > MAX_MOOV {
+                    return None;
+                }
+                movie = true;
+                let base = pos + prefix as u64;
+                file.seek(SeekFrom::Start(base)).ok()?;
+                let mut moov = vec![0; size as usize - prefix];
+                file.read_exact(&mut moov).ok()?;
+                for (kind, track) in atoms(&moov)? {
+                    if &kind == b"mvex" {
+                        return None;
+                    }
+                    if &kind != b"trak" {
+                        continue;
+                    }
+                    let mdia = atoms(single(&atoms(track)?, b"mdia")?)?;
+                    if single(&mdia, b"hdlr")?.get(8..12)? != b"soun" {
+                        continue;
+                    }
+                    if language.is_some() || mdia.iter().any(|(tag, _)| tag == b"elng") {
+                        return None;
+                    }
+                    let mdhd = single(&mdia, b"mdhd")?;
+                    let at = match (u32_at(mdhd, 0)?, mdhd.len()) {
+                        (0, 24) => 20,
+                        (0x01000000, 36) => 32,
+                        _ => return None,
+                    };
+                    let offset = mdhd.as_ptr() as usize - moov.as_ptr() as usize;
+                    language = Some(base + offset as u64 + at);
+                }
+            }
+            _ => {}
+        }
+        pos += size;
+    }
+    None
+}
+
+#[test]
+fn speech_retag_preserves_original_audio_and_full_track_digest_input() {
+    use super::decode::{copy_with_audio_language, original_s32, speech_prefix};
+    let input =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/gray-silence.mp4");
+    let dir = tempfile::tempdir().unwrap();
+    let output = dir.path().join(".speech.part");
+    assert!(copy_with_audio_language(&input, &output, *b"rus", || false).unwrap());
+    let before = std::fs::read(&input).unwrap();
+    let after = std::fs::read(&output).unwrap();
+    assert_eq!(before.len(), after.len());
+    assert_eq!(before.iter().zip(&after).filter(|(l, r)| l != r).count(), 2);
+    let info = metadata(&mut File::open(&output).unwrap(), after.len() as u64).unwrap();
+    assert_eq!(info["streams"][1]["tags"]["language"], "rus");
+    let channels = info["streams"][1]["channels"].as_u64().unwrap() as u32;
+    let pcm = |path: &std::path::Path| {
+        let mut data = Vec::new();
+        let n = original_s32(
+            path,
+            48_000,
+            channels,
+            2_000_000,
+            |b| data.extend_from_slice(b),
+            || false,
+        )
+        .unwrap();
+        assert_eq!(n, data.len() as u64);
+        assert!(n > 0);
+        data
+    };
+    assert_eq!(pcm(&input), pcm(&output));
+    assert_eq!(speech_prefix(&output, 1, || false).unwrap().len(), 16_000);
+    assert!(original_s32(&input, 48_000, channels, 100, |_| {}, || false).is_err());
 }

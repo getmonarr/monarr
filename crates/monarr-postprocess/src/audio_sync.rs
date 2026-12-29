@@ -7,11 +7,10 @@ use crate::sync_timeline::{
 };
 use monarr_core::{MonarrError, Result};
 use std::path::Path;
-use std::process::Stdio;
-use tokio::io::{AsyncRead, AsyncReadExt, BufReader};
 
 const FRAME_MS: i64 = 50;
 const FRAMES_PER_SECOND: usize = 1000 / FRAME_MS as usize;
+#[cfg(test)]
 const FRAME_BYTES: usize = 8000 * 2 / FRAMES_PER_SECOND;
 
 fn timeline(srt: &str) -> Result<Vec<Timestamp>> {
@@ -52,109 +51,18 @@ fn pauses(times: &[Timestamp]) -> usize {
         .count()
 }
 
-async fn frame_energies(input: impl AsyncRead + Unpin, max_frames: usize) -> Result<Vec<u32>> {
-    let mut reader = BufReader::new(input);
-    let mut energies = Vec::with_capacity(max_frames);
-    let mut buf = [0_u8; FRAME_BYTES];
-    let mut filled = 0;
-    loop {
-        let n = reader.read(&mut buf[filled..]).await?;
-        if n == 0 {
-            if filled % 2 != 0 {
-                return Err(MonarrError::Parse("truncated 16-bit PCM".into()));
-            }
-            return Ok(energies);
-        }
-        if energies.len() >= max_frames {
-            return Err(MonarrError::Policy("audio sync PCM limit exceeded".into()));
-        }
-        filled += n;
-        if filled == buf.len() {
-            let energy: u64 = buf
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|b| {
-                    let sample = i64::from(i16::from_le_bytes([b[0], b[1]]));
-                    (sample * sample) as u64
-                })
-                .sum();
-            energies.push((energy / (FRAME_BYTES / 2) as u64) as u32);
-            filled = 0;
-        }
-    }
-}
-
-async fn decode(bin: &str, video: &Path, seconds: i64, stream_index: u32) -> Result<Vec<u32>> {
-    crate::subprocess::ensure_regular_file_nofollow(video)?;
-    let mut cmd = crate::subprocess::sanitized_command(bin);
-    let mut child = cmd
-        .args([
-            "-v",
-            "error",
-            "-xerror",
-            "-nostdin",
-            "-threads",
-            "1",
-            "-filter_threads",
-            "1",
-            "-protocol_whitelist",
-            "file",
-            "-format_whitelist",
-            crate::subprocess::SAFE_FFPROBE_FORMAT_WHITELIST,
-            "-i",
-        ])
-        .arg(std::path::absolute(video)?)
-        .args([
-            "-map",
-            &format!("0:{stream_index}"),
-            "-vn",
-            "-sn",
-            "-dn",
-            "-af",
-            "aresample=8000:async=1:first_pts=0,highpass=f=100,lowpass=f=3400",
-            "-ac",
-            "1",
-            "-ar",
-            "8000",
-            "-t",
-        ])
-        .arg(seconds.to_string())
-        .args(["-f", "s16le", "pipe:1"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()?;
-    let mut pg_guard = crate::subprocess::ProcessGroupGuard::new(&child);
-    let pcm = child
-        .stdout
-        .take()
-        .ok_or_else(|| MonarrError::Internal("FFmpeg pipe missing".into()))?;
-    let target_frames = seconds as usize * FRAMES_PER_SECOND;
-    // Allow brief FFmpeg aresample buffering slack past `-t <seconds>` before clamping.
-    let mut energies =
-        match frame_energies(pcm, target_frames.saturating_add(2 * FRAMES_PER_SECOND)).await {
-            Ok(e) => e,
-            Err(err) => {
-                crate::subprocess::kill_and_reap_process_group(&mut child, &mut pg_guard).await;
-                return Err(err);
-            }
-        };
-    energies.truncate(target_frames);
-    let status = match child.wait().await {
-        Ok(s) => {
-            pg_guard.disarm();
-            s
-        }
-        Err(err) => {
-            crate::subprocess::kill_and_reap_process_group(&mut child, &mut pg_guard).await;
-            return Err(err.into());
-        }
-    };
-    if !status.success() {
-        return Err(MonarrError::Parse("FFmpeg audio extraction failed".into()));
-    }
-    Ok(energies)
+async fn decode(video: &Path, seconds: i64, stream_index: u32) -> Result<Vec<u32>> {
+    let input = video.to_owned();
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let _guard = cancel.clone().drop_guard();
+    let native = tokio::task::spawn_blocking(move || {
+        monarr_probe::decode::energies(&input, stream_index, seconds as u64, || {
+            cancel.is_cancelled()
+        })
+    })
+    .await
+    .map_err(|e| MonarrError::Internal(e.to_string()))?;
+    native.map_err(|_| MonarrError::Parse("unsupported or invalid sync audio stream".into()))
 }
 
 // Estimate background and foreground levels without a single loud spike
@@ -208,8 +116,34 @@ fn matches(active: &[u32], intervals: &[(i64, i64)], shift: i64) -> i64 {
     )
 }
 
+// Join brief gaps inside a syllable and discard short impulses. The
+// original activity remains available for the global overlap search.
+fn speech_intervals(active: &[u32]) -> Vec<(i64, i64)> {
+    let mut cues: Vec<(i64, i64)> = Vec::new();
+    for (i, pair) in active.windows(2).enumerate() {
+        if pair[1] == pair[0] {
+            continue;
+        }
+        let start = i as i64 * FRAME_MS;
+        if let Some(last) = cues.last_mut().filter(|x| start - x.1 <= 100) {
+            last.1 = start + FRAME_MS;
+        } else {
+            if cues.len() > MAX_CUES * 5 / 4 {
+                return Vec::new();
+            }
+            cues.push((start, start + FRAME_MS));
+        }
+    }
+    cues.retain(|(s, e)| e - s >= 200);
+    cues
+}
+
+#[cfg(test)]
 async fn estimate(times: &[Timestamp], energies: &[u32], max_offset_ms: i64) -> Result<Fit> {
-    let active = active_prefix(energies)?;
+    estimate_active(times, &active_prefix(energies)?, max_offset_ms).await
+}
+
+async fn estimate_active(times: &[Timestamp], active: &[u32], max_offset_ms: i64) -> Result<Fit> {
     let first = times[0].ms;
     let last = times[times.len() - 1].ms;
     let groups = pauses(times) + 1;
@@ -249,7 +183,7 @@ async fn estimate(times: &[Timestamp], energies: &[u32], max_offset_ms: i64) -> 
             }
             candidates.push(Fit {
                 offset: shift * FRAME_MS,
-                score: 2. * matches(&active, &intervals, shift) as f64 / denominator,
+                score: 2. * matches(active, &intervals, shift) as f64 / denominator,
                 ..base
             });
         }
@@ -276,7 +210,7 @@ async fn estimate(times: &[Timestamp], energies: &[u32], max_offset_ms: i64) -> 
         || best.offset.abs() >= limit * FRAME_MS
         || ambiguous
         || best.apply(first) < 0
-        || best.apply(last) > energies.len() as i64 * FRAME_MS
+        || best.apply(last) > (active.len() - 1) as i64 * FRAME_MS
         || [first, last]
             .iter()
             .any(|&t| (best.apply(t) - t).abs() > max_offset_ms)
@@ -292,7 +226,7 @@ async fn estimate(times: &[Timestamp], energies: &[u32], max_offset_ms: i64) -> 
         let intervals = frames(times, best);
         let n = intervals.len() / 3;
         for edge in [&intervals[..n], &intervals[intervals.len() - n..]] {
-            if 3 * matches(&active, edge, 0) < 2 * duration(edge) {
+            if 3 * matches(active, edge, 0) < 2 * duration(edge) {
                 return Err(MonarrError::Policy("inconsistent audio sync drift".into()));
             }
         }
@@ -301,7 +235,6 @@ async fn estimate(times: &[Timestamp], energies: &[u32], max_offset_ms: i64) -> 
 }
 
 pub(crate) async fn align(
-    bin: &str,
     video: &Path,
     srt: &str,
     max_offset_ms: i64,
@@ -310,9 +243,22 @@ pub(crate) async fn align(
     let times = timeline(srt)?;
     let max_offset_ms = max_offset_ms.clamp(0, SEARCH_MS);
     let seconds = (times[times.len() - 1].ms + max_offset_ms + 999).min(MAX_TIME) / 1000;
-    let energies = decode(bin, video, seconds, stream_index).await?;
-    let fit = estimate(&times, &energies, max_offset_ms).await?;
-    let aligned = render(srt, &times, fit, max_offset_ms)?;
+    let energies = decode(video, seconds, stream_index).await?;
+    let active = active_prefix(&energies)?;
+    let speech = speech_intervals(&active);
+    let aligned = if let Some(split) =
+        crate::sync_timeline::align_sections(srt, &times, &speech, max_offset_ms)?
+    {
+        let corrected = timestamps(&split.0)?;
+        if corrected.last().unwrap().ms > energies.len() as i64 * FRAME_MS {
+            return Err(MonarrError::Policy("clipped audio sync section".into()));
+        }
+        split
+    } else {
+        let fit = estimate_active(&times, &active, max_offset_ms).await?;
+        crate::sync_timeline::guard_global(&times, &speech, fit)?;
+        render(srt, &times, fit, max_offset_ms)?
+    };
     if aligned.0.len() > 1024 * 1024 {
         return Err(MonarrError::Policy(
             "aligned audio sync subtitle exceeds size limit".into(),
@@ -322,14 +268,14 @@ pub(crate) async fn align(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{SubtitleSyncEngine, SyncMode};
     use monarr_core::config::SubtitlesModuleConfig;
     use monarr_kernel::{ContainerMemoryBudget, SharedAdmissionController};
     use tokio::process::Command;
 
-    const SRT: &str = "1\n00:00:03,000 --> 00:00:04,000\nHello\n\n2\n00:00:06,000 --> 00:00:08,000\nHow are you?\n\n3\n00:00:10,000 --> 00:00:11,000\nGood.\n\n4\n00:00:15,000 --> 00:00:17,000\nAnd you?\n\n5\n00:00:19,000 --> 00:00:20,000\nFine.\n";
+    pub(crate) const SRT: &str = "1\n00:00:03,000 --> 00:00:04,000\nHello\n\n2\n00:00:06,000 --> 00:00:08,000\nHow are you?\n\n3\n00:00:10,000 --> 00:00:11,000\nGood.\n\n4\n00:00:15,000 --> 00:00:17,000\nAnd you?\n\n5\n00:00:19,000 --> 00:00:20,000\nFine.\n";
 
     fn activity(shift_ms: i64) -> Vec<u32> {
         let mut energies = vec![0; 24 * FRAMES_PER_SECOND];
@@ -464,29 +410,14 @@ mod tests {
     async fn malformed_subtitles_and_pcm_rejected() {
         assert!(timeline(&format!("{SRT}\n6\nbroken\nThis cue must survive\n")).is_err());
         assert!(timeline(&SRT.replace("00:00:03,000", "00:00:05,000")).is_err());
-        assert!(frame_energies(&[1_u8][..], 1).await.is_err());
-        assert!(frame_energies(&[0_u8; FRAME_BYTES + 2][..], 1)
-            .await
-            .is_err());
+        let dir = tempfile::tempdir().unwrap();
+        let audio = dir.path().join("truncated.wav");
+        std::fs::write(&audio, b"RIFF").unwrap();
+        assert!(decode(&audio, 10, 0).await.is_err());
     }
 
-    #[tokio::test]
-    async fn decode_tolerates_small_resampler_slack_and_truncates() {
-        let dir = tempfile::tempdir().unwrap();
-        let video = dir.path().join("slack.mkv");
-        std::fs::write(&video, b"fixture").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let script = dir.path().join("fake-ffmpeg.sh");
-            // Emit 1 second + 4 bytes of PCM silence to simulate resampler overrun.
-            std::fs::write(&script, "#!/bin/sh\nhead -c 16004 /dev/zero\n").unwrap();
-            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
-            let energies = decode(script.to_str().unwrap(), &video, 1, 0)
-                .await
-                .unwrap();
-            assert_eq!(energies.len(), FRAMES_PER_SECOND);
-        }
+    pub(crate) fn write_sync_fixture(path: &Path) {
+        write_bursts(path, &activity(1500));
     }
 
     fn write_bursts(path: &Path, frames: &[u32]) {
@@ -513,6 +444,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn subtitle_sync_recovers_audio_cuts_and_speed_changes_without_external_tools() {
+        let dir = tempfile::tempdir().unwrap();
+        let audio = dir.path().join("cut.wav");
+        let sidecar = dir.path().join("cut.es.srt");
+        let (source, _) = dialogue(24, 1, 1, 0);
+        let (first, mut samples) = dialogue(24, 1, 1, 1250);
+        let (second, tail) = dialogue(24, 24, 25, 16_000);
+        let first = first.split("23\r\n").next().unwrap();
+        let second = second.split_once("23\r\n").unwrap().1;
+        let expected = format!("{first}23\r\n{second}");
+        let boundary = timeline(&source).unwrap()[24].ms as usize / 50;
+        samples.truncate(boundary);
+        samples.extend_from_slice(&tail[boundary..]);
+        write_bursts(&audio, &samples);
+        std::fs::write(&sidecar, &source).unwrap();
+        let budget = ContainerMemoryBudget::from_cgroup_limit(None);
+        let engine = SubtitleSyncEngine::new(
+            SharedAdmissionController::new(&budget),
+            budget,
+            &SubtitlesModuleConfig::default(),
+        )
+        .with_mode(SyncMode::RustAudioOnly);
+        let result = engine.sync_sidecar(&audio, &sidecar, None).await;
+        assert_eq!(result.sync_offset_ms, Some(1250), "{result:?}");
+        let actual = std::fs::read_to_string(&sidecar).unwrap();
+        for (t, want) in timeline(&actual)
+            .unwrap()
+            .iter()
+            .zip(timeline(&expected).unwrap())
+        {
+            assert!(
+                (t.ms - want.ms).abs() <= FRAME_MS,
+                "{} vs {}",
+                t.ms,
+                want.ms
+            );
+        }
+        assert_eq!(actual.matches("¿Qué?").count(), 24);
+    }
+
+    #[tokio::test]
     async fn audio_wait_timeout_preserves_sidecar() {
         let dir = tempfile::tempdir().unwrap();
         let video = dir.path().join("Film.mkv");
@@ -522,22 +494,17 @@ mod tests {
         let budget = ContainerMemoryBudget::from_cgroup_limit(None);
         let admission = SharedAdmissionController::new(&budget);
         let _held = admission.acquire_subtitle_transcode().await.unwrap();
-        let result = SubtitleSyncEngine::new(
-            admission,
-            budget,
-            &SubtitlesModuleConfig::default(),
-            "no-ffmpeg",
-        )
-        .with_mode(SyncMode::RustAudioOnly)
-        .with_timeout(std::time::Duration::from_millis(10))
-        .sync_sidecar(&video, &sidecar, None)
-        .await;
+        let result = SubtitleSyncEngine::new(admission, budget, &SubtitlesModuleConfig::default())
+            .with_mode(SyncMode::RustAudioOnly)
+            .with_timeout(std::time::Duration::from_millis(10))
+            .sync_sidecar(&video, &sidecar, None)
+            .await;
         assert_eq!(result.error.as_deref(), Some("audio sync timed out"));
         assert_eq!(std::fs::read_to_string(&sidecar).unwrap(), SRT);
     }
 
     #[tokio::test]
-    #[ignore = "generated multilingual fixtures require ffmpeg and ffprobe on PATH"]
+    #[ignore = "uses FFmpeg solely to generate a multilingual MKV fixture"]
     async fn selects_language_across_embedded_text_and_audio_without_consuming_a_second_permit() {
         use crate::{shift_srt_timestamps, EmbeddedTrackExtractor};
         use std::fs;
@@ -596,15 +563,10 @@ mod tests {
         let budget = ContainerMemoryBudget::from_cgroup_limit(None);
         let admission = SharedAdmissionController::new(&budget);
         let db = monarr_db::Database::open(&root.join("tracks.db")).unwrap();
-        let engine = SubtitleSyncEngine::new(
-            admission.clone(),
-            budget,
-            &SubtitlesModuleConfig::default(),
-            "ffmpeg",
-        )
-        .with_embedded_extractor(EmbeddedTrackExtractor::new(db, admission, "ffmpeg".into()))
-        .with_ffprobe_bin("no-ffprobe-needed-for-mkv")
-        .with_timeout(std::time::Duration::from_secs(10));
+        let engine =
+            SubtitleSyncEngine::new(admission.clone(), budget, &SubtitlesModuleConfig::default())
+                .with_embedded_extractor(EmbeddedTrackExtractor::new(db, admission))
+                .with_timeout(std::time::Duration::from_secs(10));
         for (mode, index, expected) in [
             (SyncMode::RustRefOnly, None, 1750),
             (SyncMode::RustAudioOnly, None, 1250),
@@ -631,38 +593,10 @@ mod tests {
             .await;
         assert!(!refused.synced);
         assert_eq!(fs::read_to_string(&sidecar).unwrap(), SRT);
-        // The MOV/PCM layout needs the bounded reference inventory.
-        let mov = root.join("Movie.mov");
-        assert!(Command::new("ffmpeg")
-            .current_dir(root)
-            .args([
-                "-v",
-                "error",
-                "-nostdin",
-                "-i",
-                "Movie.mkv",
-                "-map",
-                "0:a",
-                "-c:a",
-                "pcm_s16le",
-                "Movie.mov"
-            ])
-            .status()
-            .await
-            .unwrap()
-            .success());
-        assert!(!audio.sync_sidecar(&mov, &sidecar, None).await.synced);
-        assert_eq!(fs::read_to_string(&sidecar).unwrap(), SRT);
-        let result = audio
-            .with_ffprobe_bin("ffprobe")
-            .sync_sidecar(&mov, &sidecar, None)
-            .await;
-        assert_eq!(result.sync_offset_ms, Some(1250), "{result:?}");
     }
 
     #[tokio::test]
-    #[ignore = "generated audio fixture requires ffmpeg on PATH"]
-    async fn audio_sync_ffmpeg_aligns_bursts_and_preserves_sidecar_on_silence() {
+    async fn native_audio_sync_aligns_bursts_and_preserves_sidecar_on_silence() {
         let dir = tempfile::tempdir().unwrap();
         let audio = dir.path().join("Example.wav");
         let sidecar = dir.path().join("Example.en.srt");
@@ -671,11 +605,11 @@ mod tests {
         let engine = SubtitleSyncEngine::new(
             admission.clone(),
             budget,
-            &SubtitlesModuleConfig::default(),
-            "ffmpeg",
-        )
-        .with_bins("monarr-no-alass", "monarr-no-ffsubsync")
-        .with_ffsubsync_policy(true, false);
+            &SubtitlesModuleConfig {
+                allow_audio_sync: true,
+                ..Default::default()
+            },
+        );
         write_bursts(&audio, &activity(1250));
         std::fs::write(&sidecar, SRT).unwrap();
         let outcome = engine.sync_sidecar(&audio, &sidecar, None).await;
@@ -695,7 +629,6 @@ mod tests {
         let aligned = std::fs::read_to_string(&sidecar).unwrap();
         assert_eq!(aligned, expected);
 
-        let engine = engine.with_mode(SyncMode::parse("rust_audio"));
         let vtt_sidecar = dir.path().join("Example.en.vtt");
         let vtt = |s: &str| {
             s.replace('\u{feff}', "WEBVTT\r\n\r\n")
@@ -709,7 +642,9 @@ mod tests {
             std::fs::read_to_string(&vtt_sidecar).unwrap(),
             vtt(&expected)
         );
+        assert_eq!(outcome.sync_engine, "rust_audio");
         std::fs::remove_file(vtt_sidecar).unwrap();
+        let engine = engine.with_mode(SyncMode::parse("rust_audio"));
 
         // Match the same audio with the exact sidecar in both byte orders.
         for little in [true, false] {

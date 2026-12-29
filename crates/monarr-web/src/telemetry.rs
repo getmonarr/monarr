@@ -558,7 +558,8 @@ fn capture_site_error(
             && cooldown_ok
             && hour_budget_ok
             && entry.remediation_stage != "researching_and_planning";
-        let dispatch = (force_remediate || auto_ok) && !tel.assistant_url.is_empty();
+        let dispatch = (force_remediate || auto_ok)
+            && (tel.native_incidents.get().is_some() || !tel.assistant_url.is_empty());
         let snap = entry.clone();
         (snap.count, dispatch, snap)
     };
@@ -616,15 +617,6 @@ fn spawn_auto_remediate(tel: Arc<WebTelemetryState>, entry: ActiveErrorEntry, fo
 
     tokio::spawn(async move {
         let _permit = permit;
-        let url = format!(
-            "{}/v1/auto-remediate",
-            tel.assistant_url.trim_end_matches('/')
-        );
-        let recent_events = tel
-            .events
-            .as_ref()
-            .map(|b| b.recent(15))
-            .unwrap_or_default();
         let mut body = json!({
             "fingerprint": entry.fingerprint,
             "severity": entry.severity,
@@ -640,19 +632,22 @@ fn spawn_auto_remediate(tel: Arc<WebTelemetryState>, entry: ActiveErrorEntry, fo
             "route_or_tab": entry.route_or_tab,
             "message": entry.message,
             "count": entry.count,
-            "raw_event": {
-                "kind": entry.kind,
-                "source": entry.source,
-                "route_or_tab": entry.route_or_tab,
-                "message": entry.message,
-                "count": entry.count,
-            },
-            "recent_events": recent_events,
             "apply": tel.auto_repair_allowed.load(Ordering::Relaxed),
             "auto_repair": tel.auto_repair_allowed.load(Ordering::Relaxed),
             "force": force,
             "async_mode": true,
         });
+        if tel.native_incidents.get().is_none() {
+            body["raw_event"] = json!({
+                "kind": entry.kind, "source": entry.source, "route_or_tab": entry.route_or_tab,
+                "message": entry.message, "count": entry.count,
+            });
+            body["recent_events"] = json!(tel
+                .events
+                .as_ref()
+                .map(|b| b.recent(15))
+                .unwrap_or_default());
+        }
         monarr_core::secret::redact_json_secrets(&mut body);
         let (status, resp) = if let Some(weak) = tel.native_incidents.get() {
             let Some(control) = weak.upgrade() else {
@@ -664,6 +659,10 @@ fn spawn_auto_remediate(tel: Arc<WebTelemetryState>, entry: ActiveErrorEntry, fo
             )
             .await
         } else {
+            let url = format!(
+                "{}/v1/auto-remediate",
+                tel.assistant_url.trim_end_matches('/')
+            );
             assistant_json_post(url, body, 15).await
         };
         let inc = resp.get("incident").and_then(Value::as_object);
@@ -1414,23 +1413,6 @@ static MACOS_RSS_CACHE: LazyLock<Mutex<Option<(Instant, u64)>>> =
     LazyLock::new(|| Mutex::new(None));
 
 #[cfg(target_os = "macos")]
-fn read_macos_ps_rss_bytes() -> Option<u64> {
-    let pid = std::process::id().to_string();
-    let out = std::process::Command::new("ps")
-        .args(["-o", "rss=", "-p", &pid])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let kb = String::from_utf8_lossy(&out.stdout)
-        .trim()
-        .parse::<u64>()
-        .ok()?;
-    Some(kb.saturating_mul(1024))
-}
-
-#[cfg(target_os = "macos")]
 fn read_macos_rss_cached_only() -> Option<u64> {
     let guard = MACOS_RSS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((at, bytes)) = *guard {
@@ -1451,7 +1433,7 @@ fn read_process_rss_bytes_cached() -> Option<u64> {
         if let Some(cached) = read_macos_rss_cached_only() {
             return Some(cached);
         }
-        let fresh = read_macos_ps_rss_bytes()?;
+        let fresh = monarr_core::process::rss_bytes()?;
         let mut guard = MACOS_RSS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
         *guard = Some((Instant::now(), fresh));
         Some(fresh)
@@ -1463,7 +1445,7 @@ fn read_process_rss_bytes_cached() -> Option<u64> {
 }
 
 /// Async process RSS lookup: reads `/proc` directly on Linux and runs the cached
-/// safe `ps` fallback inside `spawn_blocking` on macOS so async handlers never block.
+/// native memory lookup inside `spawn_blocking` on macOS so async handlers never block.
 async fn read_process_rss_bytes_async() -> Option<u64> {
     #[cfg(target_os = "linux")]
     {
@@ -1491,7 +1473,7 @@ pub(crate) type TelemetryMiddlewareState = (Arc<WebTelemetryState>, WebConfig, L
 
 pub(crate) async fn web_telemetry_middleware(
     State((tel, cfg, live_web_cfg)): State<TelemetryMiddlewareState>,
-    req: axum::extract::Request,
+    mut req: axum::extract::Request,
     next: Next,
 ) -> Response {
     let method = match req.method().as_str() {
@@ -1521,17 +1503,18 @@ pub(crate) async fn web_telemetry_middleware(
         || norm_path == "/requests/icon-512.png"
         || norm_path == "/requests/apple-touch-icon.png"
         || norm_path.starts_with("/assets/");
-    let live_snapshot = if let Some(ref live) = live_web_cfg {
-        Some(live.read().await.clone())
+    let eff_cfg: Arc<WebConfig> = if let Some(ref live) = live_web_cfg {
+        Arc::new(live.read().await.clone())
     } else {
-        None
+        Arc::new(cfg.clone())
     };
-    let eff_cfg = live_snapshot.as_ref().unwrap_or(&cfg);
+    req.extensions_mut()
+        .insert(crate::middleware::EffectiveWebConfig(Arc::clone(&eff_cfg)));
     tel.auto_triage_allowed
         .store(eff_cfg.assistant_auto_triage, Ordering::Relaxed);
     tel.auto_repair_allowed
         .store(eff_cfg.assistant_auto_repair, Ordering::Relaxed);
-    let is_authenticated = is_request_authenticated_for_telemetry(eff_cfg, &req);
+    let is_authenticated = is_request_authenticated_for_telemetry(&eff_cfg, &req);
     let started = Instant::now();
     let _in_flight = InFlightGuard::enter(Arc::clone(&tel));
     let resp = next.run(req).await;
@@ -1650,7 +1633,7 @@ pub(crate) async fn api_web_errors_config(
     }
     tel.auto_remediate_enabled
         .store(body.auto_remediate_enabled, Ordering::Relaxed);
-    if eff_cfg.assistant_native_incidents {
+    if eff_cfg.assistant_native_incidents || eff_cfg.assistant_builtin_diagnosis {
         return Json(tel.errors_snapshot()).into_response();
     }
     let url = format!("{}/v1/config", resolved_assistant_url(eff_cfg));

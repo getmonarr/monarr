@@ -1463,7 +1463,11 @@ pub(crate) fn unambiguous_audio(summary: &monarr_core::MediaInfoSummary) -> bool
             );
         valid.then_some(normalized)
     }
-    if summary.probe_source != "ffprobe" || summary.audio_tracks.is_empty() {
+    if !matches!(
+        summary.probe_source.as_str(),
+        "ffprobe" | "native_container"
+    ) || summary.audio_tracks.is_empty()
+    {
         return false;
     }
     let mut streams = HashSet::new();
@@ -2124,7 +2128,7 @@ pub(crate) fn write_sidecar_checked(
     Ok(safe_target)
 }
 
-fn sync_sidecar_parent_dir(parent: &Path) -> Result<()> {
+pub(crate) fn sync_sidecar_parent_dir(parent: &Path) -> Result<()> {
     #[cfg(unix)]
     {
         let dir = if parent.as_os_str().is_empty() {

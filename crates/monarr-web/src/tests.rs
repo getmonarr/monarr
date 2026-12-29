@@ -85,6 +85,7 @@ struct TestControl {
     native_indexers: RwLock<Vec<Value>>,
     arr_commands: RwLock<Vec<Value>>,
     arr_cmd_seq: AtomicU64,
+    incident_sink: Mutex<Option<tokio::sync::oneshot::Sender<Value>>>,
 }
 
 impl TestControl {
@@ -99,12 +100,26 @@ impl TestControl {
             native_indexers: RwLock::new(Vec::new()),
             arr_commands: RwLock::new(Vec::new()),
             arr_cmd_seq: AtomicU64::new(1),
+            incident_sink: Mutex::new(None),
         }
     }
 }
 
 #[async_trait]
 impl ControlPlane for TestControl {
+    async fn assistant_incident(
+        &self,
+        command: monarr_kernel::control::IncidentCommand,
+    ) -> Result<Value> {
+        if let monarr_kernel::control::IncidentCommand::Submit(body) = command {
+            if let Some(tx) = self.incident_sink.lock().unwrap().take() {
+                tx.send(body).unwrap();
+                return Ok(json!({"ok": true, "queued": true}));
+            }
+        }
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Web))
+    }
+
     async fn require_module_enabled(&self, id: ModuleId) -> Result<()> {
         if self.cfg.read().await.modules.is_enabled(id) {
             Ok(())
@@ -5372,7 +5387,7 @@ async fn web_telemetry_enforces_auth_and_records_http_and_client_errors() {
                 .body(Body::from(
                     serde_json::to_vec(&json!({
                         "kind": "error",
-                        "message": "ReferenceError: /Users/example-private/Film?token=private-fixture",
+                        "message": "ReferenceError: /Users/alice/example-private/Film?token=private-fixture",
                         "source": "https://example-private.invalid/app.js",
                         "line": 42,
                         "col": 7,
@@ -6628,6 +6643,99 @@ async fn web_telemetry_aggregates_artwork_routes_and_reports_host_rss() {
         let rss = body["process_rss_bytes"].as_u64().unwrap_or(0);
         assert!(rss > 0, "expected positive process_rss_bytes, got {rss}");
     }
+}
+
+#[tokio::test]
+async fn builtin_diagnosis_http_is_authenticated_and_never_uses_sidecars() {
+    let sink = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", sink.local_addr().unwrap());
+    let control = Arc::new(TestControl::with_cfg(MonarrConfig::default()));
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    *control.incident_sink.lock().unwrap() = Some(tx);
+    let app = build_router(
+        WebAppState {
+            cfg: WebConfig {
+                auth_token: Some(SecretString::new("asst-secret")),
+                assistant_url: Some(url.clone()),
+                tv_gateway_url: Some(url),
+                assistant_builtin_diagnosis: true,
+                assistant_native_incidents: true,
+                assistant_auto_triage: true,
+                ..Default::default()
+            },
+            control,
+            mcp: None,
+            events: EventBus::default(),
+        },
+        None,
+    );
+    let report = Request::builder()
+        .method("POST")
+        .uri("/api/v1/web/telemetry/client-error")
+        .header(header::AUTHORIZATION, "Bearer asst-secret")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            r#"{"message":"HTTP 429: Bearer secret_not_for_echo"}"#,
+        ))
+        .unwrap();
+    assert_eq!(
+        app.clone().oneshot(report).await.unwrap().status(),
+        StatusCode::OK
+    );
+    let queued = tokio::time::timeout(Duration::from_secs(2), rx)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(queued["summary"], "HTTP 429");
+    assert_eq!(queued["apply"], false);
+    assert!(queued.get("raw_event").is_none());
+    assert!(queued.get("recent_events").is_none());
+    assert!(!queued.to_string().contains("secret_not_for_echo"));
+    for (method, endpoint, code) in [
+        ("GET", "status", StatusCode::OK),
+        ("GET", "config", StatusCode::OK),
+        ("POST", "diagnose", StatusCode::OK),
+        ("POST", "repair", StatusCode::FORBIDDEN),
+        ("POST", "config", StatusCode::FORBIDDEN),
+    ] {
+        let req = Request::builder().method(method)
+            .uri(format!("/api/v1/assistant/{endpoint}"))
+            .header(header::AUTHORIZATION, "Bearer asst-secret")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"error_text":"HTTP 429. Bearer secret_not_for_echo","auto_triage_enabled":true}"#))
+            .unwrap();
+        let reply =
+            tokio::time::timeout(std::time::Duration::from_secs(2), app.clone().oneshot(req))
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(reply.status(), code, "{method} {endpoint}");
+        let bytes = axum::body::to_bytes(reply.into_body(), 16 * 1024)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        if endpoint == "status" {
+            assert_eq!(body["builtin_diagnosis"], true);
+            assert_eq!(body["tv_alerts"]["checked"], false);
+        } else if endpoint == "diagnose" {
+            assert_eq!(body["backend"], "builtin");
+            assert!(body["answer"].as_str().unwrap().contains("cooldown"));
+            assert!(!body.to_string().contains("secret_not_for_echo"));
+        }
+    }
+    let req = Request::builder()
+        .uri("/api/v1/assistant/status")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        app.oneshot(req).await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(25), sink.accept())
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test]

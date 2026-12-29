@@ -126,29 +126,9 @@ fn read_bounded_token_line<R: std::io::BufRead>(mut reader: R) -> Result<SecretS
 
 pub(crate) fn read_token_from_stdin_bounded() -> Result<SecretString> {
     if std::io::stdin().is_terminal() {
-        struct EchoGuard(bool);
-        impl Drop for EchoGuard {
-            fn drop(&mut self) {
-                if self.0 {
-                    let _ = std::process::Command::new("stty")
-                        .arg("echo")
-                        .stdin(std::process::Stdio::inherit())
-                        .status();
-                    eprintln!();
-                }
-            }
-        }
-
-        let stty_ok = std::process::Command::new("stty")
-            .arg("-echo")
-            .stdin(std::process::Stdio::inherit())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
-        if !stty_ok {
-            bail!("hidden TTY echo is unavailable; pipe token to stdin instead");
-        }
-        let _guard = EchoGuard(true);
+        let _guard = crate::terminal::EchoGuard::hide().map_err(|_| {
+            anyhow::anyhow!("hidden TTY echo is unavailable; pipe token to stdin instead")
+        })?;
         eprint!("Enter external media server token (input hidden): ");
         let _ = std::io::stderr().flush();
 

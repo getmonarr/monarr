@@ -174,6 +174,8 @@ def build_synthetic_manifest(
                 "verified": True,
             },
         ],
+        # Synthetic historical profile for the disabled-dependency rehearsal.
+        # Current Monarr repairs in Rust and never requires a PATH entry for PAR2.
         "helpers": [
             {
                 "name": "par2",

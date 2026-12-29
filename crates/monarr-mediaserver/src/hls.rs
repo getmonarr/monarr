@@ -11,7 +11,7 @@ use tokio::process::{Child, Command};
 /// Default maximum number of concurrent active HLS transcode sessions.
 pub const DEFAULT_MAX_HLS_SESSIONS: usize = 2;
 
-/// Default idle timeout before an HLS session is reaped and its ffmpeg child killed.
+/// Default idle timeout before an HLS session is reaped and its producer stopped.
 pub const DEFAULT_HLS_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Default per-session HLS directory disk cap (`128 MiB`).
@@ -32,6 +32,9 @@ pub const fn recommended_hls_session_bytes(memory_budget_bytes: Option<u64>) -> 
 }
 
 static ACTIVE_HLS_DIRS: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+// Managers can share a base directory during a config reload. Session names
+// contain the process ID, so the sequence must also be process-wide.
+static NEXT_HLS_ID: AtomicU64 = AtomicU64::new(1);
 
 fn active_hls_dirs() -> &'static Mutex<HashSet<PathBuf>> {
     ACTIVE_HLS_DIRS.get_or_init(|| Mutex::new(HashSet::new()))
@@ -181,8 +184,51 @@ fn pace_hls_start(args: &mut Vec<String>, re: usize, native_burst: bool) {
     }
 }
 
+enum Producer {
+    External(Child),
+    Native(tokio::task::JoinHandle<std::io::Result<()>>),
+}
+
+impl Producer {
+    fn start_kill(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::External(child) => child.start_kill(),
+            Self::Native(task) => {
+                task.abort();
+                Ok(())
+            }
+        }
+    }
+    async fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        match self {
+            Self::External(child) => child.wait().await,
+            Self::Native(task) => {
+                task.await.map_err(std::io::Error::other)??;
+                Ok(Default::default())
+            }
+        }
+    }
+    fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        use std::future::Future;
+        use std::task::{Context, Poll, Waker};
+        match self {
+            Self::External(child) => child.try_wait(),
+            Self::Native(task) if !task.is_finished() => Ok(None),
+            Self::Native(task) => {
+                match std::pin::Pin::new(task).poll(&mut Context::from_waker(Waker::noop())) {
+                    Poll::Pending => Ok(None),
+                    Poll::Ready(result) => {
+                        result.map_err(std::io::Error::other)??;
+                        Ok(Some(Default::default()))
+                    }
+                }
+            }
+        }
+    }
+}
+
 struct ActiveChild {
-    child: Child,
+    child: Producer,
     stderr_tail: Arc<Mutex<Vec<u8>>>,
     stderr_task: Option<tokio::task::JoinHandle<()>>,
     _permit: Option<AdmissionPermit>,
@@ -190,6 +236,9 @@ struct ActiveChild {
 
 impl Drop for ActiveChild {
     fn drop(&mut self) {
+        if let Producer::Native(task) = &self.child {
+            task.abort();
+        }
         if let Some(handle) = self.stderr_task.take() {
             handle.abort();
         }
@@ -269,6 +318,7 @@ pub(crate) async fn drain_and_format_encoder_stderr_tail(
 }
 
 struct HlsSession {
+    native: Option<crate::fragmented::Request>,
     session_id: String,
     owner_uid: String,
     media_file_id: String,
@@ -313,7 +363,6 @@ struct HlsManagerInner {
     idle_timeout: Duration,
     max_session_bytes: u64,
     base_dir: PathBuf,
-    next_id: AtomicU64,
     admission: Option<SharedAdmissionController>,
     state: Mutex<HlsSessionsState>,
 }
@@ -493,7 +542,7 @@ pub fn is_valid_hls_segment_name(name: &str) -> bool {
     validate_segment_name(name).is_ok()
 }
 
-/// Bounded manager for on-demand `ffmpeg` HLS transcoding sessions.
+/// Bounded manager for on-demand HLS sessions and their native or external producers.
 #[derive(Clone)]
 pub struct HlsSessionManager {
     inner: Arc<HlsManagerInner>,
@@ -559,7 +608,6 @@ impl HlsSessionManager {
                 idle_timeout,
                 max_session_bytes: max_session_bytes.max(1024),
                 base_dir: base_dir.into(),
-                next_id: AtomicU64::new(1),
                 admission: None,
                 state: Mutex::new(HlsSessionsState {
                     sessions: HashMap::new(),
@@ -585,7 +633,6 @@ impl HlsSessionManager {
                 idle_timeout: self.inner.idle_timeout,
                 max_session_bytes: self.inner.max_session_bytes,
                 base_dir: self.inner.base_dir.clone(),
-                next_id: AtomicU64::new(self.inner.next_id.load(Ordering::Relaxed)),
                 admission: Some(admission),
                 state: Mutex::new(HlsSessionsState {
                     sessions: HashMap::new(),
@@ -697,17 +744,50 @@ impl HlsSessionManager {
 
     async fn spawn_session_dir_and_child(
         &self,
-        input: Option<std::fs::File>,
+        mut input: Option<std::fs::File>,
         permit: Option<AdmissionPermit>,
+        native: Option<(crate::fragmented::Request, f64)>,
         build_args: impl FnOnce(&Path) -> Vec<String>,
     ) -> std::result::Result<(String, PathBuf, ActiveChild), HlsError> {
-        let seq = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
+        let prepared = if self.inner.ffmpeg_prefix_args.is_empty() {
+            if let (Some(file), Some((req, start))) = (&mut input, native) {
+                crate::fragmented::prepare(file, req, start, Some(self.inner.max_session_bytes))
+                    .await
+                    .map_err(|e| HlsError::Io(e.to_string()))?
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let seq = NEXT_HLS_ID.fetch_add(1, Ordering::Relaxed);
         let session_id = format!("monarr-hls-{}-{seq}", std::process::id());
         let session_dir = self.inner.base_dir.join(&session_id);
         let dir_guard = ActiveDirGuard::new(session_dir.clone());
-        tokio::fs::create_dir_all(&session_dir)
+        tokio::fs::create_dir_all(&self.inner.base_dir)
             .await
             .map_err(|e| HlsError::Io(e.to_string()))?;
+        tokio::fs::create_dir(&session_dir)
+            .await
+            .map_err(|e| HlsError::Io(e.to_string()))?;
+        if let Some(prepared) = prepared {
+            let task = tokio::spawn(prepared.write_hls(
+                session_dir.clone(),
+                self.inner.max_session_bytes,
+                HLS_HEAD_START_SECS,
+            ));
+            let _ = dir_guard.disarm();
+            return Ok((
+                session_id,
+                session_dir,
+                ActiveChild {
+                    child: Producer::Native(task),
+                    stderr_tail: Default::default(),
+                    stderr_task: None,
+                    _permit: permit,
+                },
+            ));
+        }
         let output_m3u8 = session_dir.join("master.m3u8");
         let mut args = build_args(&output_m3u8);
         // Only probe a real, descriptor-backed FFmpeg launch. Hold the same
@@ -759,7 +839,7 @@ impl HlsSessionManager {
                     session_id,
                     session_dir,
                     ActiveChild {
-                        child,
+                        child: Producer::External(child),
                         stderr_tail,
                         stderr_task,
                         _permit: permit,
@@ -867,6 +947,7 @@ impl HlsSessionManager {
             Some(revision),
             variant_key,
             Some(input),
+            None,
             build_args,
         )
         .await
@@ -888,13 +969,14 @@ impl HlsSessionManager {
             revision,
             None,
             input,
+            None,
             build_args,
         )
         .await
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn start_session_with_variant(
+    pub(crate) async fn start_session_with_variant(
         &self,
         owner_uid: &str,
         media_file_id: &str,
@@ -902,6 +984,7 @@ impl HlsSessionManager {
         revision: Option<&str>,
         variant_key: Option<&str>,
         input: Option<std::fs::File>,
+        native: Option<crate::fragmented::Request>,
         build_args: impl FnOnce(&Path) -> Vec<String>,
     ) -> std::result::Result<HlsStartOutcome, HlsError> {
         if !position_secs.is_finite() || position_secs < 0.0 {
@@ -926,8 +1009,8 @@ impl HlsSessionManager {
                 Self::drain_expired_locked(&mut guard.sessions, now, self.inner.idle_timeout);
 
             if let Some(existing) = guard.sessions.get_mut(&key) {
-                let same_variant =
-                    variant_key.is_none_or(|vk| existing.variant_key.as_deref() == Some(vk));
+                let same_variant = existing.native == native
+                    && variant_key.is_none_or(|vk| existing.variant_key.as_deref() == Some(vk));
                 if existing.seeking && existing.revision.as_deref() == revision && same_variant {
                     (
                         Some(Err(HlsError::CapacityExceeded {
@@ -1007,12 +1090,18 @@ impl HlsSessionManager {
             return outcome;
         }
 
-        // Perform admission, directory creation and ffmpeg spawn outside the sessions mutex.
+        // Perform admission, directory creation and producer startup outside the sessions mutex.
         let permit = self.acquire_ffmpeg_permit().await?;
         let (session_id, session_dir, child) = self
-            .spawn_session_dir_and_child(input, permit, build_args)
+            .spawn_session_dir_and_child(
+                input,
+                permit,
+                native.map(|req| (req, position_secs)),
+                build_args,
+            )
             .await?;
         let candidate = HlsSession {
+            native,
             session_id: session_id.clone(),
             owner_uid: owner_uid.to_string(),
             media_file_id: media_file_id.to_string(),
@@ -1045,8 +1134,8 @@ impl HlsSessionManager {
             );
 
             if let Some(existing) = guard.sessions.get_mut(&key) {
-                let same_variant =
-                    variant_key.is_none_or(|vk| existing.variant_key.as_deref() == Some(vk));
+                let same_variant = existing.native == native
+                    && variant_key.is_none_or(|vk| existing.variant_key.as_deref() == Some(vk));
                 if existing.seeking && existing.revision.as_deref() == revision && same_variant {
                     discarded.push(candidate);
                     (
@@ -1422,7 +1511,8 @@ impl HlsSessionManager {
     }
 
     /// Seek an active HLS session by `session_id` to `position_secs`, enforcing ownership by
-    /// `owner_uid`. Uses atomic spawn-before-evict so active playback stays intact if ffmpeg fails.
+    /// `owner_uid`. A session with a single admission permit retires its producer
+    /// before the replacement starts. The old directory survives until commit.
     pub async fn seek_session_for_user(
         &self,
         owner_uid: &str,
@@ -1525,6 +1615,7 @@ impl HlsSessionManager {
                     // Mark `seeking` uniformly regardless of `has_admission` so concurrent
                     // seeks never race past `max_sessions`. Do not increment `pending_spawns`
                     // because this session already occupies its slot in `guard.sessions`.
+                    let native = guard.sessions.get(&key).and_then(|s| s.native);
                     let retired = if let Some(s) = guard.sessions.get_mut(&key) {
                         s.seeking = true;
                         s.last_accessed = now;
@@ -1543,7 +1634,7 @@ impl HlsSessionManager {
                         armed: true,
                     };
                     (
-                        Ok((key, media_file_id, current)),
+                        Ok((key, media_file_id, current, native)),
                         expired,
                         retired,
                         Some(sg),
@@ -1559,7 +1650,7 @@ impl HlsSessionManager {
             let _ = tokio::time::timeout(ASYNC_CHILD_REAP_TIMEOUT, active.child.wait()).await;
             drop(active);
         }
-        let (key, media_file_id, revision) = target_info?;
+        let (key, media_file_id, revision, native) = target_info?;
 
         let permit = match self.acquire_ffmpeg_permit().await {
             Ok(permit) => permit,
@@ -1572,9 +1663,12 @@ impl HlsSessionManager {
             }
         };
         let (new_sid, new_dir, child) = match self
-            .spawn_session_dir_and_child(input, permit, |out_m3u8| {
-                build_args(&media_file_id, position_secs, out_m3u8)
-            })
+            .spawn_session_dir_and_child(
+                input,
+                permit,
+                native.map(|req| (req, position_secs)),
+                |out_m3u8| build_args(&media_file_id, position_secs, out_m3u8),
+            )
             .await
         {
             Ok(spawned) => spawned,
@@ -1587,6 +1681,7 @@ impl HlsSessionManager {
             }
         };
         let mut candidate = HlsSession {
+            native,
             session_id: new_sid.clone(),
             owner_uid: owner_uid.to_string(),
             media_file_id: media_file_id.clone(),
@@ -1974,19 +2069,7 @@ fn is_pid_alive(pid: u32) -> bool {
     }
     #[cfg(unix)]
     {
-        let kill_bin = if Path::new("/bin/kill").is_file() {
-            "/bin/kill"
-        } else {
-            "/usr/bin/kill"
-        };
-        std::process::Command::new(kill_bin)
-            .env_clear()
-            .args(["-0", &pid.to_string()])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|st| st.success())
+        monarr_core::process::is_alive(pid)
     }
     #[cfg(not(unix))]
     {

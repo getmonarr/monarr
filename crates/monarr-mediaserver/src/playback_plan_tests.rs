@@ -603,3 +603,351 @@ async fn real_ffmpeg_matroska_h264_aac_remux_hls() {
 async fn real_ffmpeg_matroska_h264_ac3_audio_transcode_hls() {
     run_real_ffmpeg_matroska_delivery("ac3", "192k", "audio_transcode").await;
 }
+
+#[tokio::test]
+async fn native_packet_copy_router() {
+    use monarr_kernel::{
+        admission::SharedAdmissionController,
+        memory::{ContainerMemoryBudget, MIB},
+    };
+    async fn fetch(app: &Router, method: &str, url: &str, body: &'static str) -> Vec<u8> {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(url)
+                    .header("x-emby-token", "alice-token")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), 8 * 1024 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "{url}: {}",
+            String::from_utf8_lossy(&bytes)
+        );
+        bytes.to_vec()
+    }
+
+    async fn capture_fragments(app: &Router, id: &str) -> Vec<u8> {
+        let base = format!("/media/Videos/{id}/hls");
+        let list = fetch(app, "GET", &format!("{base}/master.m3u8"), "").await;
+        let playlist = std::str::from_utf8(&list).unwrap();
+        assert!(playlist.contains("#EXT-X-MAP:URI=\"init.m4s\""));
+        assert!(playlist.contains("#EXT-X-ENDLIST"));
+        let mut bytes = fetch(app, "GET", &format!("{base}/init.m4s"), "").await;
+        for name in playlist.lines().filter(|s| s.ends_with(".m4s")) {
+            bytes.extend(fetch(app, "GET", &format!("{base}/{name}"), "").await);
+        }
+        bytes
+    }
+
+    let dir = tempdir().unwrap();
+    let base = tempdir().unwrap();
+    let path = dir.path().join("sample.mp4");
+    std::fs::write(
+        &path,
+        include_bytes!("../../monarr-probe/tests/fixtures/gray-silence.mp4"),
+    )
+    .unwrap();
+    let db = Database::open_in_memory().unwrap();
+    let captioned = dir.path().join("captioned.mp4");
+    monarr_probe::publish::copy_video(
+        &path,
+        &captioned,
+        &[monarr_probe::publish::Captions {
+            language: *b"eng",
+            webvtt: "WEBVTT\n\n00:00.150 --> 00:01.100\nEmbedded text\n".into(),
+        }],
+        false,
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("captioned.fr.ass"), concat!(
+        "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n",
+        "Dialogue: 0,0:00:00.20,0:00:00.80,Default,,0,0,0,,{\\i1}Bonjour,\\Nici{\\i0}\n",
+    )).unwrap();
+    let surround = dir.path().join("surround.mkv");
+    std::fs::write(&surround, include_bytes!("../tests/fixtures/surround.mkv")).unwrap();
+    let silent = dir.path().join("gray-video.mp4");
+    std::fs::write(&silent, include_bytes!("../tests/fixtures/gray-video.mp4")).unwrap();
+    seed_playback_plan_media_item(&db, "film", "Native", "native", path).await;
+    seed_playback_plan_media_item(&db, "film-sub", "Captions", "captioned", captioned).await;
+    seed_playback_plan_media_item(&db, "film-audio", "Surround", "surround", surround).await;
+    seed_playback_plan_media_item(&db, "film-silent", "Silent", "silent", silent).await;
+    let ctrl =
+        SharedAdmissionController::new(&ContainerMemoryBudget::from_cgroup_limit(Some(1024 * MIB)));
+    let manager = Arc::new(
+        HlsSessionManager::with_base_dir(
+            "/missing/ffmpeg",
+            1,
+            Duration::from_secs(120),
+            base.path(),
+        )
+        .with_admission(ctrl.clone()),
+    );
+    let srv = MediaServerEngine::new(
+        MediaServerConfig {
+            hw_accel: HwAccelMode::None,
+            ..Default::default()
+        },
+        db,
+    )
+    .with_hls_manager(manager.clone())
+    .with_user_token("alice", "alice-token")
+    .with_allowed_media_roots(vec![dir.path().to_path_buf()]);
+    let app = Router::new().nest("/media", srv.router());
+    let resp = fetch(
+        &app,
+        "POST",
+        "/media/Videos/native/hls/start",
+        r#"{"capabilities":{"supports_hls_fmp4":true}}"#,
+    )
+    .await;
+    let start: serde_json::Value = serde_json::from_slice(&resp).unwrap();
+    assert_eq!(start["container"], "fmp4");
+    let captured = capture_fragments(&app, "native").await;
+    let demux = containr::mp4::Demuxer::open(std::io::Cursor::new(&captured)).unwrap();
+    assert_eq!(demux.tracks().len(), 2);
+    assert_eq!(demux.tracks()[0].sample_count, 20);
+    assert_eq!(demux.tracks()[1].sample_count, 93);
+    let sid = start["session_id"].as_str().unwrap();
+    fetch(&app, "POST", &format!("/media/hls/sessions/{sid}/stop"), "").await;
+    assert_eq!(ctrl.snapshot().ffmpeg_available, 1);
+    assert_eq!(base.path().read_dir().unwrap().count(), 0);
+
+    let url = "/media/Videos/native/stream?mode=transcode";
+    let opened = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(url)
+                .header("x-emby-token", "alice-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(opened.status(), StatusCode::OK);
+    assert_eq!(ctrl.snapshot().ffmpeg_available, 0);
+    drop(opened);
+    assert_eq!(ctrl.snapshot().ffmpeg_available, 1);
+    let progressive = fetch(&app, "GET", url, "").await;
+    assert_eq!(captured.len(), progressive.len());
+    assert!(captured == progressive);
+
+    let response = fetch(
+        &app,
+        "POST",
+        "/media/Videos/native/hls/start",
+        r#"{"capabilities":{"supports_hls_fmp4":false}}"#,
+    )
+    .await;
+    let ts: serde_json::Value = serde_json::from_slice(&response).unwrap();
+    assert_eq!(ts["container"], "mpegts");
+    let playlist = fetch(&app, "GET", ts["master_url"].as_str().unwrap(), "").await;
+    let playlist = std::str::from_utf8(&playlist).unwrap();
+    assert!(!playlist.contains("#EXT-X-MAP"));
+    let segment = playlist.lines().find(|line| line.ends_with(".ts")).unwrap();
+    let packets = fetch(
+        &app,
+        "GET",
+        &format!("/media/Videos/native/hls/{segment}"),
+        "",
+    )
+    .await;
+    assert!(packets.len() >= 4 * 188 && packets.len() % 188 == 0);
+    assert!(packets.chunks_exact(188).all(|p| p[0] == 0x47));
+    let sid = ts["session_id"].as_str().unwrap();
+    fetch(&app, "POST", &format!("/media/hls/sessions/{sid}/stop"), "").await;
+
+    let response = fetch(
+        &app,
+        "POST",
+        "/media/Videos/silent/hls/start",
+        r#"{"capabilities":{"supports_hls_fmp4":true,"audio_codecs":[]}}"#,
+    )
+    .await;
+    let silent: serde_json::Value = serde_json::from_slice(&response).unwrap();
+    assert!(silent["negotiation"]["audio_stream_index"].is_null());
+    let bytes = capture_fragments(&app, "silent").await;
+    let out = containr::mp4::Demuxer::open(std::io::Cursor::new(bytes)).unwrap();
+    assert_eq!(out.tracks().len(), 1);
+    assert_eq!(out.tracks()[0].sample_count, 20);
+    let sid = silent["session_id"].as_str().unwrap();
+    fetch(&app, "POST", &format!("/media/hls/sessions/{sid}/stop"), "").await;
+
+    let list = fetch(&app, "GET", "/media/Videos/captioned/subtitles", "").await;
+    let list: serde_json::Value = serde_json::from_slice(&list).unwrap();
+    assert_eq!(list["tracks"].as_array().unwrap().len(), 2);
+    for (i, cue) in [
+        "00:00:00.200 --> 00:00:00.800\nBonjour,\nici",
+        "00:00:00.150 --> 00:00:01.100\nEmbedded text",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let body = fetch(&app, "GET", list["tracks"][i]["url"].as_str().unwrap(), "").await;
+        let body = std::str::from_utf8(&body).unwrap();
+        assert!(body.starts_with("WEBVTT") && body.contains(cue), "{body}");
+    }
+
+    // A real E-AC-3 5.1 track must reach both transports as two-channel AAC.
+    // The test encoder is deliberately unavailable, including for a seek.
+    let start = fetch(
+        &app,
+        "POST",
+        "/media/Videos/surround/hls/start",
+        r#"{"capabilities":{"supports_hls_fmp4":true}}"#,
+    )
+    .await;
+    let start: serde_json::Value = serde_json::from_slice(&start).unwrap();
+    assert_eq!(start["negotiation"]["delivery"], "audio_transcode");
+    let sid = start["session_id"].as_str().unwrap();
+    let seek = fetch(
+        &app,
+        "POST",
+        &format!("/media/hls/sessions/{sid}/seek"),
+        r#"{"position_secs":0.4}"#,
+    )
+    .await;
+    let seek: serde_json::Value = serde_json::from_slice(&seek).unwrap();
+    let updated = seek["session_id"].as_str().unwrap();
+    assert_ne!(sid, updated);
+    let after = capture_fragments(&app, "surround").await;
+    fetch(
+        &app,
+        "POST",
+        &format!("/media/hls/sessions/{updated}/stop"),
+        "",
+    )
+    .await;
+    let progressive = fetch(
+        &app,
+        "GET",
+        "/media/Videos/surround/stream?mode=transcode&start=0.4",
+        "",
+    )
+    .await;
+    assert!(after == progressive);
+    let out = containr::mp4::Demuxer::open(std::io::Cursor::new(after)).unwrap();
+    assert_eq!(out.tracks()[0].sample_count, 4);
+    let audio = &out.tracks()[1];
+    assert_eq!(audio.codec().unwrap().bytes(), *b"mp4a");
+    assert_eq!(audio.audio().unwrap().channels, 2);
+    assert_eq!(audio.audio().unwrap().sample_rate, 48000);
+    assert_eq!(audio.sample_count, 19);
+
+    // Stream index 2 is the second audio track. A non-keyframe seek must
+    // retain it while the video path changes from copy to encoding.
+    let alt = fetch(
+        &app,
+        "POST",
+        "/media/Videos/surround/hls/start",
+        r#"{"audio_ordinal":1,"capabilities":{"supports_hls_fmp4":true}}"#,
+    )
+    .await;
+    let alt: serde_json::Value = serde_json::from_slice(&alt).unwrap();
+    assert_eq!(alt["negotiation"]["audio_stream_index"], 2);
+    let sid = alt["session_id"].as_str().unwrap();
+    let moved = fetch(
+        &app,
+        "POST",
+        &format!("/media/hls/sessions/{sid}/seek"),
+        r#"{"position_secs":0.25}"#,
+    )
+    .await;
+    let moved: serde_json::Value = serde_json::from_slice(&moved).unwrap();
+    let updated = moved["session_id"].as_str().unwrap();
+    let bytes = capture_fragments(&app, "surround").await;
+    let out = containr::mp4::Demuxer::open(std::io::Cursor::new(bytes)).unwrap();
+    assert_eq!(out.tracks()[0].sample_count, 6);
+    let audio = out.tracks()[1].audio().unwrap();
+    assert_eq!((audio.channels, audio.sample_rate), (1, 44_100));
+    fetch(
+        &app,
+        "POST",
+        &format!("/media/hls/sessions/{updated}/stop"),
+        "",
+    )
+    .await;
+
+    let info = fetch(
+        &app,
+        "GET",
+        "/media/Videos/surround/media-info?audio_ordinal=1",
+        "",
+    )
+    .await;
+    let info: serde_json::Value = serde_json::from_slice(&info).unwrap();
+    let url = info["progressive_play_url"].as_str().unwrap();
+    let bytes = fetch(&app, "GET", url, "").await;
+    let out = containr::mp4::Demuxer::open(std::io::Cursor::new(bytes)).unwrap();
+    let audio = out.tracks()[1].audio().unwrap();
+    assert_eq!((audio.channels, audio.sample_rate), (1, 44_100));
+
+    // Drop pictures before an in-between seek and resize while converting audio.
+    let scaled = fetch(
+        &app,
+        "GET",
+        "/media/Videos/surround/stream?mode=transcode&start=0.25&max_height=48",
+        "",
+    )
+    .await;
+    let out = containr::mp4::Demuxer::open(std::io::Cursor::new(scaled)).unwrap();
+    let video = out.tracks()[0].video().unwrap();
+    assert_eq!((video.width, video.height), (64, 48));
+    assert_eq!(out.tracks()[0].sample_count, 6);
+    assert_eq!(out.tracks()[1].audio().unwrap().channels, 2);
+    assert_eq!(ctrl.snapshot().ffmpeg_available, 1);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn native_packet_copy_router_fallback_reads_original_descriptor() {
+    let dir = tempdir().unwrap();
+    let source = dir.path().join("unsupported.mp4");
+    std::fs::write(&source, b"bad ftyp, invalid input\n").unwrap();
+    let input = std::fs::File::open(&source).unwrap();
+    std::fs::remove_file(&source).unwrap();
+    let manager =
+        HlsSessionManager::with_base_dir("/bin/sh", 1, Duration::from_secs(30), dir.path());
+    let native = fragmented::Request::for_delivery(
+        playback_plan::Delivery::Remux,
+        Some(0),
+        &playback_plan::ClientCapabilities::default_browser(true),
+        true,
+        false,
+        manager.max_session_bytes(),
+    )
+    .unwrap();
+    let started = manager
+        .start_session_with_variant("a", "m", 0.0, None, None, Some(input), Some(native), |_| {
+            vec![
+                "-c".into(),
+                r#"IFS= read -r line && printf '%s' "$line" >seg_000.ts"#.into(),
+            ]
+        })
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while std::fs::read(started.session_dir.join("seg_000.ts"))
+            .as_deref()
+            .ok()
+            != Some(&b"bad ftyp, invalid input"[..])
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(manager.release_session_for_user("a", "m").await);
+    assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+}

@@ -78,10 +78,13 @@ const DEFAULT_ALLOWED_BACKENDS: &[&str] = &["usenet", "nzb", "sabnzbd", "nzbget"
 ///
 /// Defaults fail closed: both `auto_publish_enabled` and `auto_cross_seed_enabled`
 /// are `false`, and Step A guardrails remain active regardless of policy settings.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SwarmIngestPolicy {
     pub auto_publish_enabled: bool,
     pub auto_cross_seed_enabled: bool,
+    /// Existing installations only consented to new imports.
+    #[serde(default)]
+    pub auto_backfill_enabled: bool,
     pub allowed_source_backends: Vec<String>,
     pub allowed_media_kinds: Vec<MediaKind>,
     pub require_probe_ok: bool,
@@ -97,6 +100,7 @@ impl Default for SwarmIngestPolicy {
         Self {
             auto_publish_enabled: false,
             auto_cross_seed_enabled: false,
+            auto_backfill_enabled: false,
             allowed_source_backends: DEFAULT_ALLOWED_BACKENDS
                 .iter()
                 .map(|s| (*s).to_string())
@@ -150,6 +154,13 @@ impl IngestDisposition {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SeasonFile {
+    pub episode: u32,
+    pub path: PathBuf,
+    pub length: u64,
+}
+
 /// Candidate imported media item submitted to the Ingest-to-Swarm pipeline.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IngestCandidate {
@@ -167,6 +178,8 @@ pub struct IngestCandidate {
     #[serde(default)]
     pub tags: Vec<String>,
     pub library_path: PathBuf,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub season_files: Vec<SeasonFile>,
     #[serde(default)]
     pub length_bytes: u64,
     #[serde(default)]
@@ -395,6 +408,32 @@ fn check_step_a_guardrails(
     candidate: &IngestCandidate,
     inspect_fs: bool,
 ) -> Option<(IngestDisposition, String)> {
+    if candidate.source_backend.eq_ignore_ascii_case("qbittorrent")
+        && (candidate
+            .source_tracker_domain
+            .as_deref()
+            .is_none_or(|s| s.trim().is_empty())
+            || (inspect_fs
+                && !candidate
+                    .library_path
+                    .symlink_metadata()
+                    .is_ok_and(|m| m.is_file() && m.len() == candidate.length_bytes))
+            || !candidate
+                .library_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| {
+                    matches!(
+                        e.to_ascii_lowercase().as_str(),
+                        "mkv" | "mp4" | "m4v" | "mov" | "webm"
+                    )
+                }))
+    {
+        return Some((
+            IngestDisposition::BlockedExclusiveSource,
+            "qBittorrent requires a known tracker and one imported video".into(),
+        ));
+    }
     if let Some(tag) = has_no_swarm_tag(&candidate.tags) {
         return Some((
             IngestDisposition::BlockedNoSwarm,
@@ -527,6 +566,50 @@ fn scan_release_tree_safe(root: &Path) -> Result<Vec<PathBuf>> {
     }
     files.sort();
     Ok(files)
+}
+
+// Only project normalized codec names and dimensions, never container tags.
+fn probe_qbit(candidate: &IngestCandidate) -> IngestCandidate {
+    let mut enriched = candidate.clone();
+    enriched.probe_mediainfo = ManifestMediaInfo::default();
+    let header = verify_probe_integrity(&candidate.library_path, candidate.probe_passed, true)
+        .ok()
+        .flatten();
+    let video = header
+        .as_ref()
+        .and_then(|v| v["streams"].as_array())
+        .and_then(|streams| streams.iter().find(|s| s["codec_type"] == "video"));
+    enriched.probe_passed = Some(video.is_some() && candidate.probe_passed != Some(false));
+    enriched.verify_container_magic = true;
+    if let Some(v) = video {
+        enriched.probe_height_px = v["height"]
+            .as_u64()
+            .filter(|h| (1..=16384).contains(h))
+            .map(|h| h as u32);
+        if let Some(height) = enriched.probe_height_px {
+            enriched.probe_mediainfo.resolution = Some(format!("{height}p"));
+            enriched.title.push_str(&format!(" {height}p"));
+        }
+        if let Some(codec @ ("h264" | "hevc" | "vp9" | "vp8" | "av1" | "mpeg4" | "mpeg2video")) =
+            v["codec_name"].as_str()
+        {
+            enriched.probe_mediainfo.video_codec = Some(codec.to_owned());
+            enriched.title.push_str(&format!(" {codec}"));
+        }
+    }
+    enriched
+}
+
+/// Cheap, read-only eligibility check. Content matching happens in the worker.
+pub fn backfill_eligible(policy: &SwarmIngestPolicy, candidate: &IngestCandidate) -> bool {
+    // Do not wake every disk in a large library for a confirmation screen.
+    // Size, header, height and content verification run in the worker.
+    let mut metadata_policy = policy.clone();
+    metadata_policy.min_height_px = None;
+    candidate.source_backend == "qbittorrent"
+        && !candidate.exclusive
+        && check_step_a_guardrails(candidate, false).is_none()
+        && check_policy_filters(&metadata_policy, candidate).is_none()
 }
 
 fn check_policy_filters(
@@ -1020,7 +1103,9 @@ pub fn verify_probe_integrity(
             .and_then(|e| e.to_str())
             .unwrap_or_default()
             .to_ascii_lowercase();
-        if matches!(ext.as_str(), "mkv" | "mp4" | "m4v" | "mov") && header.partial.is_none() {
+        if matches!(ext.as_str(), "mkv" | "mp4" | "m4v" | "mov" | "webm")
+            && header.partial.is_none()
+        {
             return Err(MonarrError::Policy(format!(
                 "corrupt or unrecognized {ext} container header at '{}'",
                 path.display()
@@ -1178,9 +1263,13 @@ fn hardlink_or_copy_into_seeds(
             "invalid info_hash_v1 for seed folder".into(),
         ));
     }
+    let release_dir = ensure_subdir_no_symlink(seeds_dir, &hash_low)?;
+    link_or_copy(release_dir, src_path, rel_dest)
+}
+
+fn link_or_copy(release_dir: PathBuf, src_path: &Path, rel_dest: &Path) -> Result<PathBuf> {
     validate_safe_seed_rel_path(rel_dest)?;
     let _src_fd = open_file_nofollow_rw(src_path, false)?;
-    let release_dir = ensure_subdir_no_symlink(seeds_dir, &hash_low)?;
     let mut cur = release_dir;
     let comps: Vec<_> = rel_dest.components().collect();
     for (idx, comp) in comps.iter().enumerate() {
@@ -1244,7 +1333,7 @@ fn hardlink_or_copy_into_seeds(
     }
 }
 
-fn persist_swarm_torrent_0600(
+pub(crate) fn persist_swarm_torrent_0600(
     torrents_dir: &Path,
     info_hash: &str,
     bytes: &[u8],
@@ -1306,7 +1395,7 @@ async fn lookup_active_release_by_pieces_root(
                      JOIN catalog_releases r ON r.info_hash_v1 = f.info_hash_v1
                      WHERE f.pieces_root_hex = ?1
                        AND f.length_bytes = ?2
-                       AND r.quarantined_state = 'active'",
+                       AND r.quarantined_state = 'active' AND r.file_count=1 ORDER BY r.info_hash_v1",
                 )
                 .map_err(|e| {
                     MonarrError::Database(format!("active pieces_root lookup prepare failed: {e}"))
@@ -1325,7 +1414,7 @@ async fn lookup_active_release_by_pieces_root(
         .await
 }
 
-async fn query_circuit_breaker_reason(
+pub(crate) async fn query_circuit_breaker_reason(
     swarm_db: &SwarmDb,
     member_id: &str,
 ) -> Result<Option<String>> {
@@ -1635,7 +1724,7 @@ fn build_manifest_from_built(
         episode: cand.episode,
         year: cand.year,
         mediainfo: cand.probe_mediainfo.clone(),
-        tags: cand.tags.clone(),
+        tags: Vec::new(),
         total_bytes: files.iter().map(|entry| entry.length).sum(),
         piece_length: meta.piece_length,
         private: 1,
@@ -1652,6 +1741,7 @@ fn build_manifest_from_built(
     Ok(payload)
 }
 
+mod season;
 /// Persisted Ingest-to-Swarm execution service bound to isolated `swarm-data/` actors.
 #[derive(Clone)]
 pub struct SwarmIngestService {
@@ -1772,6 +1862,19 @@ impl SwarmIngestService {
             });
         }
 
+        let enriched;
+        let candidate = if candidate.source_backend == "qbittorrent"
+            && policy
+                .allowed_source_backends
+                .iter()
+                .any(|b| b == "qbittorrent")
+        {
+            enriched = probe_qbit(candidate);
+            &enriched
+        } else {
+            candidate
+        };
+
         if let Some((disp, reason)) = check_policy_filters(policy, candidate) {
             record_ingest_decision(
                 &self.swarm_db,
@@ -1797,6 +1900,13 @@ impl SwarmIngestService {
             });
         }
 
+        // Only our private temporary directory can become a multi-file qBittorrent release.
+        let prepared = if candidate.season_files.is_empty() {
+            None
+        } else {
+            Some(season::prepare(&self.paths, policy, candidate)?)
+        };
+        let candidate = prepared.as_ref().map_or(candidate, |(_, pack)| pack);
         let release_files = scan_release_tree_safe(&candidate.library_path)?;
         for file_path in &release_files {
             if let Err(err) = verify_probe_integrity(
@@ -1855,14 +1965,17 @@ impl SwarmIngestService {
                         manifest: None,
                     });
                 }
-                let fname = release_files[0]
-                    .file_name()
-                    .ok_or_else(|| MonarrError::Policy("seed file missing filename".into()))?;
+                // The remote release can use a different filename than the library.
+                let lookup = matched_hash.clone();
+                let fname:String=self.catalog_db.call_conn(move |c|c.query_row(
+                    "SELECT f.rel_path FROM catalog_release_files f JOIN catalog_releases r USING(info_hash_v1)
+                     WHERE f.info_hash_v1=?1 AND r.quarantined_state='active' AND r.file_count=1",
+                    [lookup], |r|r.get(0)).map_err(|e|MonarrError::Database(e.to_string()))).await?;
                 let seed_dest = hardlink_or_copy_into_seeds(
                     &self.paths.seeds_dir(),
                     &matched_hash,
                     &release_files[0],
-                    Path::new(fname),
+                    Path::new(&fname),
                 )?;
                 let reason = format!("zero-download CoW cross-seed matched {matched_hash}");
                 record_ingest_decision(
@@ -1887,6 +2000,12 @@ impl SwarmIngestService {
                     torrent_path: None,
                     manifest: None,
                 });
+            }
+        }
+
+        if prepared.is_some() {
+            if let Some(outcome) = season::match_pack(self, policy, candidate, now).await? {
+                return Ok(outcome);
             }
         }
 
@@ -1972,7 +2091,31 @@ impl SwarmIngestService {
             "Monarr-Swarm/1.0".to_string(),
         )?;
         make_opts.base.piece_length = candidate.piece_length;
-        let built = build_torrent_v2(&make_opts)?;
+        let is_single_file = candidate.library_path.is_file();
+        let single_ext = if is_single_file {
+            let ext = candidate
+                .library_path
+                .extension()
+                .and_then(|v| v.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            match ext.as_str() {
+                "mkv" | "mp4" | "webm" | "mov" | "m4v" | "avi" | "ts" | "m2ts" | "mp3" | "flac"
+                | "m4a" => ext,
+                _ => "bin".to_string(),
+            }
+        } else {
+            String::new()
+        };
+        let built = tokio::task::spawn_blocking(move || {
+            if is_single_file {
+                monarr_maker::build_mycelium_file(&make_opts, &format!("media.{single_ext}"))
+            } else {
+                build_torrent_v2(&make_opts)
+            }
+        })
+        .await
+        .map_err(|e| MonarrError::Internal(format!("torrent build task panicked: {e}")))??;
         let validated_meta = validate_swarm_metainfo(&built.bytes, &self.bt_cfg)?;
 
         let payload = build_manifest_from_built(
@@ -1992,34 +2135,42 @@ impl SwarmIngestService {
             .first()
             .map(|f| f.pieces_root.clone());
 
-        // Seed locally first (hardlink into swarm-data/seeds/ + persist 0600 .torrent).
-        let mut seed_paths = Vec::with_capacity(release_files.len());
-        if candidate.library_path.is_file() {
-            let fname = candidate
-                .library_path
-                .file_name()
-                .ok_or_else(|| MonarrError::Policy("library file missing filename".into()))?;
-            seed_paths.push(hardlink_or_copy_into_seeds(
-                &self.paths.seeds_dir(),
-                &info_hash_v1,
-                &candidate.library_path,
-                Path::new(fname),
-            )?);
+        // Seed locally first (hardlink into swarm-data/seeds/ + persist 0600 .torrent)
+        // on a blocking worker so multi-file copies and fsyncs never stall Tokio threads.
+        let seeds_dir = self.paths.seeds_dir();
+        let torrents_dir = self.paths.torrents_dir();
+        let lib_path = candidate.library_path.clone();
+        let ih_seed = info_hash_v1.clone();
+        let single_rel = if is_single_file {
+            Some(validated_meta.files[0].relative_path.clone())
         } else {
-            for f in &release_files {
-                let rel = f
-                    .strip_prefix(&candidate.library_path)
-                    .map_err(|e| MonarrError::Storage(e.to_string()))?;
+            None
+        };
+        let files_for_seed = release_files.clone();
+        let torrent_bytes_for_persist = built.bytes.clone();
+        let (seed_paths, torrent_path) = tokio::task::spawn_blocking(move || -> Result<_> {
+            let mut seed_paths = Vec::with_capacity(files_for_seed.len());
+            if let Some(fname) = single_rel {
                 seed_paths.push(hardlink_or_copy_into_seeds(
-                    &self.paths.seeds_dir(),
-                    &info_hash_v1,
-                    f,
-                    rel,
+                    &seeds_dir,
+                    &ih_seed,
+                    &lib_path,
+                    Path::new(&fname),
                 )?);
+            } else {
+                for f in &files_for_seed {
+                    let rel = f
+                        .strip_prefix(&lib_path)
+                        .map_err(|e| MonarrError::Storage(e.to_string()))?;
+                    seed_paths.push(hardlink_or_copy_into_seeds(&seeds_dir, &ih_seed, f, rel)?);
+                }
             }
-        }
-        let torrent_path =
-            persist_swarm_torrent_0600(&self.paths.torrents_dir(), &info_hash_v1, &built.bytes)?;
+            let torrent_path =
+                persist_swarm_torrent_0600(&torrents_dir, &ih_seed, &torrent_bytes_for_persist)?;
+            Ok((seed_paths, torrent_path))
+        })
+        .await
+        .map_err(|e| MonarrError::Internal(format!("seed staging task panicked: {e}")))??;
 
         // Persist signed ReleaseManifest into local catalog + record queue decision.
         let manifest_json = String::from_utf8(manifest.to_bounded_json()?)
@@ -2106,6 +2257,7 @@ mod tests {
         SwarmIngestPolicy {
             auto_publish_enabled: true,
             auto_cross_seed_enabled: true,
+            auto_backfill_enabled: false,
             allowed_source_backends: vec![
                 "usenet".into(),
                 "nzb".into(),
@@ -2132,6 +2284,7 @@ mod tests {
             source_announce_urls: Vec::new(),
             exclusive: false,
             tags: Vec::new(),
+            season_files: Vec::new(),
             library_path: path,
             length_bytes: len,
             piece_length: Some(16_384),

@@ -289,7 +289,7 @@ runWithBrowserSession(async ({ page, base, errors }) => {
           attempts: 1,
           max_attempts: 5,
           updated_at: agoIso(90),
-          last_error: 'audio exclusion requires current FFprobe languages',
+          last_error: 'audio exclusion requires current audio track languages',
           detail_json: { title: 'Night Ferry', season: 2, episode: 1 },
         },
         {

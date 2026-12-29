@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Offline P11-D native audiobook M4B acquisition verification driver.
 
-Stdlib-only local loopback verification (plus PATH ffmpeg/ffprobe for genuine
-chaptered M4B generation) for Monarr Audiobook single-occurrence selection
+FFmpeg generates a chaptered M4B file for the test. The loopback daemon runs with
+no media helpers on PATH. The test checks selection for Monarr Audiobook single occurrences
 through native POST /api/v1/library/{id}/interactive-search (chapter/node
 authority + policy_revision), POST /api/v1/library/{id}/grab, loopback
 Torznab + qBittorrent v2 fixture completion, M4B audio proof and import,
@@ -126,8 +126,6 @@ def write_audiobook_acquisition_config(
     port: int,
     auth_token: str,
     db_path: Path,
-    ffmpeg_bin: str,
-    ffprobe_bin: str,
     fixture_port: int,
     book_catalog: bool = True,
     acquisition_enabled: bool = True,
@@ -172,8 +170,6 @@ def write_audiobook_acquisition_config(
         movie_root=movie_root,
         music_root=music_root,
         staging_dir=staging_dir,
-        ffmpeg_bin=ffmpeg_bin,
-        ffprobe_bin=ffprobe_bin,
         port=port,
         auth_token=auth_token,
         media_tv=False,
@@ -465,7 +461,6 @@ def assert_sqlite_audiobook_acquisition_state(
 def audiobook_acquisition_fixture(
     binary: str,
     ffmpeg_bin: str,
-    ffprobe_bin: str,
     *,
     chapter_title: str = "Full Book",
 ) -> Any:
@@ -475,6 +470,9 @@ def audiobook_acquisition_fixture(
     fixture: vta.LoopbackQbitTorznabFixture | None = None
     try:
         root, env, cwd = vmc.make_profile_env("monarr-audiobook-acq-")
+        # The fixture generator runs in Python's environment. The daemon
+        # and all its children get no external media tools.
+        env["PATH"] = str(Path(env["HOME"]) / "no-helpers")
         db_path = root / "data" / "monarr.db"
         port = vb.free_loopback_port()
         auth_token = secrets.token_hex(32)
@@ -488,8 +486,6 @@ def audiobook_acquisition_fixture(
             port=port,
             auth_token=auth_token,
             db_path=db_path,
-            ffmpeg_bin=ffmpeg_bin,
-            ffprobe_bin=ffprobe_bin,
             fixture_port=0,
             book_catalog=True,
             acquisition_enabled=False,
@@ -701,10 +697,8 @@ def assert_imported_audiobook_state(
     return mf_id, dest_path
 
 
-def verify_audiobook_acquisition_e2e(
-    binary: str, ffmpeg_bin: str, ffprobe_bin: str
-) -> None:
-    with audiobook_acquisition_fixture(binary, ffmpeg_bin, ffprobe_bin) as ctx:
+def verify_audiobook_acquisition_e2e(binary: str, ffmpeg_bin: str) -> None:
+    with audiobook_acquisition_fixture(binary, ffmpeg_bin) as ctx:
         active_children = ctx["active_children"]
         root = ctx["root"]
         env = ctx["env"]
@@ -732,8 +726,6 @@ def verify_audiobook_acquisition_e2e(
             port=port,
             auth_token=auth_token,
             db_path=db_path,
-            ffmpeg_bin=ffmpeg_bin,
-            ffprobe_bin=ffprobe_bin,
             fixture_port=fixture.port,
             book_catalog=True,
             acquisition_enabled=True,
@@ -970,14 +962,11 @@ def verify_audiobook_acquisition_e2e(
         print("PASS audiobook_m4b_acquisition_post_restart_verified", flush=True)
 
 
-def verify_audiobook_scheduled_acquisition_e2e(
-    binary: str, ffmpeg_bin: str, ffprobe_bin: str
-) -> None:
+def verify_audiobook_scheduled_acquisition_e2e(binary: str, ffmpeg_bin: str) -> None:
     """Verify scheduled automatic monitored chapter search, unique-category grab, import, and reopen idempotence."""
     with audiobook_acquisition_fixture(
         binary,
         ffmpeg_bin,
-        ffprobe_bin,
         chapter_title=SCHEDULED_CHAPTER_TITLE,
     ) as ctx:
         active_children = ctx["active_children"]
@@ -1006,8 +995,6 @@ def verify_audiobook_scheduled_acquisition_e2e(
             port=port,
             auth_token=auth_token,
             db_path=db_path,
-            ffmpeg_bin=ffmpeg_bin,
-            ffprobe_bin=ffprobe_bin,
             fixture_port=fixture.port,
             book_catalog=True,
             acquisition_enabled=True,
@@ -1156,8 +1143,6 @@ def verify_audiobook_acquisition_helpers_regression() -> None:
             port=18080,
             auth_token="test-token",
             db_path=root / "data" / "monarr.db",
-            ffmpeg_bin="/usr/bin/ffmpeg",
-            ffprobe_bin="/usr/bin/ffprobe",
             fixture_port=19090,
             book_catalog=True,
             acquisition_enabled=True,
@@ -1180,8 +1165,6 @@ def verify_audiobook_acquisition_helpers_regression() -> None:
             port=18081,
             auth_token="test-token",
             db_path=root / "data" / "monarr.db",
-            ffmpeg_bin="/usr/bin/ffmpeg",
-            ffprobe_bin="/usr/bin/ffprobe",
             fixture_port=19090,
             book_catalog=True,
             acquisition_enabled=True,
@@ -1268,14 +1251,13 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(sys.argv[1:] if argv is None else argv)
     binary = vb.validate_environment(args.binary)
     ffmpeg_bin = os.path.abspath(vac.resolve_binary("ffmpeg", "ffmpeg"))
-    ffprobe_bin = os.path.abspath(vac.resolve_binary("ffprobe", "ffprobe"))
     os.umask(0o077)
     verify_audiobook_acquisition_helpers_regression()
     if args.scheduled:
-        verify_audiobook_scheduled_acquisition_e2e(binary, ffmpeg_bin, ffprobe_bin)
+        verify_audiobook_scheduled_acquisition_e2e(binary, ffmpeg_bin)
         print("PASS all_audiobook_scheduled_acquisition_e2e_checks", flush=True)
     else:
-        verify_audiobook_acquisition_e2e(binary, ffmpeg_bin, ffprobe_bin)
+        verify_audiobook_acquisition_e2e(binary, ffmpeg_bin)
         print("PASS all_audiobook_acquisition_e2e_checks", flush=True)
     return 0
 

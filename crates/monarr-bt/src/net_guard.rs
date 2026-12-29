@@ -246,7 +246,7 @@ impl Resolve for SecureTrackerResolver {
 }
 
 /// Validate a network interface name against `^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$`
-/// (rejecting leading `-` to prevent `ifconfig` flag injection and path traversal).
+/// (rejecting leading `-` and excluding path separators).
 pub fn validate_interface_name(iface: &str) -> Result<&str> {
     let trimmed = iface.trim();
     let bytes = trimmed.as_bytes();
@@ -283,7 +283,7 @@ type IfIndexCacheEntry = (std::time::Instant, std::result::Result<NonZeroU32, St
 type IfIndexCacheMap = std::collections::HashMap<String, IfIndexCacheEntry>;
 
 /// TTL cache for kernel network-interface index probes (`5s` positive, `1s` negative)
-/// preventing per-dial blocking `ifconfig` subprocess spawns on macOS/BSD.
+/// avoiding repeated kernel interface lookups on every dial.
 #[derive(Debug, Default)]
 pub struct IfIndexCache {
     entries: std::sync::RwLock<IfIndexCacheMap>,
@@ -436,32 +436,39 @@ fn resolve_interface_index_uncached(trimmed: &str) -> Result<NonZeroU32> {
         target_os = "openbsd"
     ))]
     {
-        let out = std::process::Command::new("ifconfig")
-            .args(["-v", trimmed])
-            .output()
-            .map_err(|e| {
-                MonarrError::Network(format!(
-                    "VPN kill-switch: failed to inspect interface '{trimmed}': {e}"
-                ))
-            })?;
-        if !out.status.success() {
-            return Err(MonarrError::Network(format!(
-                "VPN kill-switch: bind_interface '{trimmed}' does not exist"
-            )));
+        use std::net::ToSocketAddrs;
+        // A scoped link-local literal asks the OS for a named interface's index
+        // without opening a socket. Reject numeric zones, which can succeed for
+        // arbitrary indices even when no such device exists. Darwin also returns
+        // a zero scope for unknown names, so require a non-zero result.
+        if trimmed.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(MonarrError::Policy(
+                "VPN kill-switch: a numeric scope ID cannot identify a named interface".into(),
+            ));
         }
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        for tok in stdout.split_whitespace().collect::<Vec<_>>().windows(2) {
-            if tok[0] == "index" {
-                if let Ok(idx) = tok[1].parse::<u32>() {
-                    if let Some(nz) = NonZeroU32::new(idx) {
-                        return Ok(nz);
-                    }
-                }
+        let scoped = format!("fe80::1%{trimmed}");
+        let addresses = (scoped.as_str(), 0).to_socket_addrs().map_err(|e| {
+            MonarrError::Network(format!(
+                "VPN kill-switch: failed to inspect interface '{trimmed}': {e}"
+            ))
+        })?;
+        let expected = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1);
+        let mut index = None;
+        let invalid_scope = || {
+            MonarrError::Network(format!(
+                "VPN kill-switch: invalid scope for interface '{trimmed}'"
+            ))
+        };
+        for addr in addresses {
+            let SocketAddr::V6(addr) = addr else {
+                return Err(invalid_scope());
+            };
+            let scope = NonZeroU32::new(addr.scope_id()).ok_or_else(invalid_scope)?;
+            if *addr.ip() != expected || index.replace(scope).is_some_and(|old| old != scope) {
+                return Err(invalid_scope());
             }
         }
-        Err(MonarrError::Network(format!(
-            "VPN kill-switch: could not determine ifindex for '{trimmed}'"
-        )))
+        index.ok_or_else(invalid_scope)
     }
 
     #[cfg(not(any(
@@ -2841,6 +2848,32 @@ mod tests {
         assert!(matches!(redir_ssrf_err, MonarrError::Policy(_)));
     }
 
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd"
+    ))]
+    #[test]
+    fn scoped_interface_lookup_requires_a_named_device() {
+        assert!(resolve_interface_index_uncached("lo0").is_ok());
+        for numeric in ["1", "0001"] {
+            assert!(matches!(
+                resolve_interface_index_uncached(numeric),
+                Err(MonarrError::Policy(_))
+            ));
+        }
+        // A leading digit is legal. A missing device must fail lookup
+        // rather than getting treated as the leading numeric scope.
+        let mixed = validate_interface_name("1mon_missing0").unwrap();
+        assert!(matches!(
+            resolve_interface_index_uncached(mixed),
+            Err(MonarrError::Network(_))
+        ));
+        assert!(resolve_interface_index_uncached("monarr_missing0").is_err());
+    }
+
     #[tokio::test]
     async fn ifindex_cache_avoids_per_dial_ifconfig() {
         let cache = Arc::new(IfIndexCache::new());
@@ -2919,7 +2952,7 @@ mod tests {
             assert_eq!(
                 global_ifindex_cache().uncached_probe_count(),
                 probes_before,
-                "repeated connect_direct_tcp dials must hit IfIndexCache without re-invoking ifconfig/sysfs"
+                "repeated connect_direct_tcp dials must hit IfIndexCache without repeating OS interface lookups"
             );
         }
     }

@@ -14,7 +14,7 @@ use crate::subtitles::{
     discover_all_sidecars, file_mediainfo_fingerprint, normalize_lang_code, parse_sidecar_filename,
     probe_embedded_tracks_cached, probe_embedded_tracks_for_search, read_subtitle_bytes_bounded,
     retime_srt_fps, shift_srt_timestamps, strip_sdh_hi_tags, validate_sidecar_target_path,
-    validate_subtitle_content, write_sidecar_checked, SidecarSubtitleFormat, MAX_SUBTITLE_BYTES,
+    validate_subtitle_content, SidecarSubtitleFormat, MAX_SUBTITLE_BYTES,
 };
 use crate::sync_tracks::Selection;
 use crate::worker::{
@@ -33,14 +33,8 @@ use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::process::Command;
-
-pub(crate) fn sanitized_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
-    crate::subprocess::sanitized_command(program)
-}
 
 fn sync_temp_file(sidecar_path: &Path) -> Result<tempfile::NamedTempFile> {
     let parent = sidecar_path
@@ -1891,21 +1885,18 @@ pub enum SyncMode {
     Disabled,
     #[default]
     Auto,
-    AlassOnly,
     RustRefOnly,
     RustAudioOnly,
-    FfsubsyncOptIn,
 }
 
 impl SyncMode {
     pub fn parse(raw: &str) -> Self {
         match raw.trim().to_ascii_lowercase().as_str() {
             "disabled" | "none" | "off" => Self::Disabled,
-            "alass" | "alass_only" => Self::AlassOnly,
             "rust_ref" | "rust_ref_only" => Self::RustRefOnly,
             "rust_audio" | "rust_audio_only" => Self::RustAudioOnly,
-            "ffsubsync" | "ffsubsync_opt_in" => Self::FfsubsyncOptIn,
-            _ => Self::Auto,
+            "auto" | "alass" | "alass_only" => Self::Auto,
+            _ => Self::Disabled,
         }
     }
 }
@@ -1981,7 +1972,8 @@ struct SyncInput {
     claim: Option<JobContext>,
     install_target: Option<SidecarInstallTarget>,
     track_guard: Option<TrackInstallGuard>,
-    media_revision: Option<String>,
+    media_revision: String,
+    sidecar_revision: String,
     bytes: Vec<u8>,
     text: Arc<str>,
     encoding: &'static Encoding,
@@ -1989,11 +1981,10 @@ struct SyncInput {
 
 impl SyncInput {
     fn read(path: &Path, video: &Path) -> Result<Self> {
-        if !path.symlink_metadata()?.is_file() {
-            return Err(MonarrError::Policy(
-                "sync requires a regular sidecar".into(),
-            ));
-        }
+        let sidecar_revision = subtitle_file_revision(path)
+            .ok_or_else(|| MonarrError::Policy("sync requires a regular sidecar".into()))?;
+        let media_revision = subtitle_file_revision(video)
+            .ok_or_else(|| MonarrError::Policy("sync requires a regular media file".into()))?;
         let bytes = read_subtitle_bytes_bounded(path)?;
         // Display/import can guess a legacy encoding and normalize newlines.
         // Sync needs a reversible decode, including the BOM itself.
@@ -2020,7 +2011,8 @@ impl SyncInput {
             claim: None,
             install_target: None,
             track_guard: None,
-            media_revision: subtitle_file_revision(video),
+            media_revision,
+            sidecar_revision,
             bytes,
             text,
             encoding,
@@ -2052,21 +2044,20 @@ impl SyncInput {
             encoded = aligned.encode_utf16().flat_map(encode).collect::<Vec<_>>();
             &encoded
         };
-        if self.media_revision != subtitle_file_revision(video) {
+        if subtitle_file_revision(video).as_ref() != Some(&self.media_revision) {
             return Err(MonarrError::Policy(
                 "media changed during subtitle sync".into(),
             ));
         }
-        let Some(claim) = &self.claim else {
-            write_sidecar_checked(video, path, bytes, Some(&self.bytes))?;
-            return Ok(());
-        };
+        if subtitle_file_revision(path).as_ref() != Some(&self.sidecar_revision) {
+            return Err(MonarrError::Policy("subtitle changed during sync".into()));
+        }
         if bytes.len() > MAX_SUBTITLE_BYTES {
             return Err(MonarrError::Policy(
                 "aligned subtitle exceeds size limit".into(),
             ));
         }
-        if let Some(target) = &self.install_target {
+        if let (Some(claim), Some(target)) = (&self.claim, &self.install_target) {
             return install_sidecar_claimed_with_guard(
                 claim,
                 target,
@@ -2081,10 +2072,14 @@ impl SyncInput {
             .await;
         }
 
-        // Helper work can outlive a lease. Keep staging and byte comparisons
+        // Alignment can outlive a lease. Keep staging and byte comparisons
         // outside the actor, then check the lease and both revisions at rename.
         let dest = validate_sidecar_target_path(video, path)?;
-        let revision = subtitle_file_revision(&dest);
+        let revision = self.sidecar_revision.clone();
+        crate::subtitles::check_sidecar_snapshot(&dest, &self.bytes)?;
+        if bytes == self.bytes {
+            return Ok(());
+        }
         let mut scratch = sync_temp_file(&dest)?;
         scratch.write_all(bytes)?;
         #[cfg(unix)]
@@ -2096,53 +2091,49 @@ impl SyncInput {
                 .set_permissions(std::fs::Permissions::from_mode(mode))?;
         }
         scratch.as_file().sync_all()?;
-        crate::subtitles::check_sidecar_snapshot(&dest, &self.bytes)?;
-        if bytes == self.bytes {
-            return Ok(());
-        }
         let staged_revision = subtitle_file_revision(scratch.path());
         let video = video.to_owned();
         let media_revision = self.media_revision.clone();
         let expected_bytes = self.bytes.clone();
-        claim
-            .install_if_claimed(move || {
-                let _guard = crate::subtitles::sidecar_commit_lock();
-                if revision.is_none()
-                    || revision != subtitle_file_revision(&dest)
-                    || media_revision.is_none()
-                    || media_revision != subtitle_file_revision(&video)
-                    || staged_revision.is_none()
-                    || staged_revision != subtitle_file_revision(scratch.path())
-                {
-                    return Err(MonarrError::Policy(
-                        "media or subtitle changed during sync".into(),
-                    ));
-                }
-                crate::subtitles::check_sidecar_snapshot(&dest, &expected_bytes)?;
-                scratch
-                    .persist(&dest)
-                    .map_err(|e| MonarrError::Io(e.error))?;
-                Ok(())
-            })
-            .await
+        let install = move || {
+            let _guard = crate::subtitles::sidecar_commit_lock();
+            if subtitle_file_revision(&dest).as_ref() != Some(&revision)
+                || subtitle_file_revision(&video).as_ref() != Some(&media_revision)
+                || staged_revision.is_none()
+                || staged_revision != subtitle_file_revision(scratch.path())
+            {
+                return Err(MonarrError::Policy(
+                    "media or subtitle changed during sync".into(),
+                ));
+            }
+            crate::subtitles::check_sidecar_snapshot(&dest, &expected_bytes)?;
+            scratch
+                .persist(&dest)
+                .map_err(|e| MonarrError::Io(e.error))?;
+            if let Some(parent) = dest.parent() {
+                crate::subtitles::sync_sidecar_parent_dir(parent)?;
+            }
+            Ok(())
+        };
+        match &self.claim {
+            Some(claim) => claim.install_if_claimed(install).await,
+            None => install(),
+        }
     }
 }
 
-/// Bounded subtitle sync engine (`alass` -> `rust_ref` -> opt-in cgroup-guarded audio sync),
+/// Native reference alignment and opt-in audio sync,
 /// preserving honest `synced = false` whenever alignment cannot run or fails sanity checks.
 #[derive(Clone)]
 pub struct SubtitleSyncEngine {
     admission: SharedAdmissionController,
     budget: ContainerMemoryBudget,
     mode: SyncMode,
-    alass_bin: String,
-    ffsubsync_bin: String,
-    ffmpeg_bin: String,
-    ffprobe_bin: PathBuf,
     audio_stream_index: Option<u32>,
     extractor: Option<EmbeddedTrackExtractor>,
-    allow_ffsubsync: bool,
-    force_ffsubsync: bool,
+    allow_audio_sync: bool,
+    #[cfg(test)]
+    before_sync: Option<SyncHook>,
     timeout: Duration,
     max_offset_secs: i64,
 }
@@ -2152,24 +2143,16 @@ impl SubtitleSyncEngine {
         admission: SharedAdmissionController,
         budget: ContainerMemoryBudget,
         cfg: &SubtitlesModuleConfig,
-        ffmpeg_bin: impl Into<String>,
     ) -> Self {
         Self {
             admission,
             budget,
             mode: SyncMode::parse(&cfg.sync_mode),
-            alass_bin: cfg
-                .alass_bin
-                .clone()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| "alass".to_string()),
-            ffsubsync_bin: "ffsubsync".to_string(),
-            ffmpeg_bin: ffmpeg_bin.into(),
-            ffprobe_bin: "ffprobe".into(),
             audio_stream_index: None,
             extractor: None,
-            allow_ffsubsync: cfg.allow_ffsubsync,
-            force_ffsubsync: false,
+            allow_audio_sync: cfg.allow_audio_sync,
+            #[cfg(test)]
+            before_sync: None,
             timeout: Duration::from_secs(cfg.sync_timeout_secs.clamp(10, 600)),
             max_offset_secs: cfg.sync_max_offset_secs.clamp(5, 300),
         }
@@ -2180,12 +2163,7 @@ impl SubtitleSyncEngine {
         self
     }
 
-    pub fn with_ffprobe_bin(mut self, ffprobe_bin: impl Into<PathBuf>) -> Self {
-        self.ffprobe_bin = ffprobe_bin.into();
-        self
-    }
-
-    /// Absolute FFmpeg stream index, validated against this file at sync time.
+    /// Absolute stream index, validated against this file at sync time.
     pub fn with_audio_stream_index(mut self, index: u32) -> Self {
         self.audio_stream_index = Some(index);
         self
@@ -2196,32 +2174,16 @@ impl SubtitleSyncEngine {
         self
     }
 
-    pub fn with_bins(
-        mut self,
-        alass_bin: impl Into<String>,
-        ffsubsync_bin: impl Into<String>,
-    ) -> Self {
-        self.alass_bin = alass_bin.into();
-        self.ffsubsync_bin = ffsubsync_bin.into();
-        self
-    }
-
-    pub fn with_ffsubsync_policy(mut self, allow: bool, force: bool) -> Self {
-        self.allow_ffsubsync = allow;
-        self.force_ffsubsync = force;
-        self
-    }
-
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
         self
     }
 
-    pub fn is_ffsubsync_permitted(&self) -> bool {
-        self.allow_ffsubsync && (self.budget.allow_ffsubsync || self.force_ffsubsync)
+    fn auto_audio_allowed(&self) -> bool {
+        self.allow_audio_sync && self.budget.allow_audio_sync
     }
 
-    /// Synchronize SRT, or UTF-8 WebVTT in explicit Rust modes, against a video or reference.
+    /// Synchronize SRT or UTF-8 WebVTT against a video or reference.
     pub async fn sync_sidecar(
         &self,
         video_path: &Path,
@@ -2262,9 +2224,6 @@ impl SubtitleSyncEngine {
             .and_then(|e| e.to_str())
             .unwrap_or("srt");
         let vtt = ext.eq_ignore_ascii_case("vtt");
-        if vtt && !matches!(self.mode, SyncMode::RustRefOnly | SyncMode::RustAudioOnly) {
-            return SyncOutcome::none("WebVTT requires rust_ref or rust_audio mode");
-        }
         if !vtt && !ext.eq_ignore_ascii_case("srt") {
             return SyncOutcome::none("sync supports .srt and .vtt sidecars only");
         }
@@ -2289,60 +2248,15 @@ impl SubtitleSyncEngine {
                 "WebVTT requires UTF-8, a WEBVTT header and a .vtt extension",
             );
         }
+        #[cfg(test)]
+        if let Some(hook) = &self.before_sync {
+            hook().await;
+        }
         let max_offset_ms = self.max_offset_secs.saturating_mul(1000);
 
-        let selection = Selection::new(video_path, sidecar_path, &self.ffprobe_bin);
-        if self.mode == SyncMode::RustAudioOnly {
-            return self
-                .sync_audio(
-                    video_path,
-                    sidecar_path,
-                    &original,
-                    max_offset_ms,
-                    &selection,
-                )
-                .await;
-        }
-
-        // 1. Tier 1: external `alass` (preferred in Auto or AlassOnly).
-        let mut alass_error = None;
-        if matches!(self.mode, SyncMode::Auto | SyncMode::AlassOnly) {
-            match self
-                .run_external_sync_tool(
-                    &self.alass_bin,
-                    video_path,
-                    sidecar_path,
-                    &original,
-                    max_offset_ms,
-                    true,
-                )
-                .await
-            {
-                Ok(offset_ms) => {
-                    return SyncOutcome {
-                        synced: true,
-                        sync_engine: "alass".to_string(),
-                        sync_offset_ms: Some(offset_ms),
-                        confidence: None,
-                        error: None,
-                    };
-                }
-                Err(MonarrError::NotFound(_)) if self.mode == SyncMode::Auto => {
-                    // Fall through cleanly to Tier 2 (`rust_ref`) / Tier 3 (`ffsubsync`).
-                }
-                Err(e)
-                    if self.mode == SyncMode::Auto
-                        && (reference_srt.is_some() || self.extractor.is_some()) =>
-                {
-                    // After a failed tool, only the reference fallback is permitted.
-                    alass_error = Some(e);
-                }
-                Err(e) => return SyncOutcome::failed(e.to_string()),
-            }
-        }
-
-        // 2. Tier 2: pure-Rust reference alignment (`rust_ref`).
-        if matches!(self.mode, SyncMode::Auto | SyncMode::RustRefOnly) {
+        let selection = Selection::new(video_path, sidecar_path);
+        let deadline = tokio::time::Instant::now() + self.timeout;
+        if self.mode != SyncMode::RustAudioOnly {
             if reference_srt.is_some() || self.extractor.is_some() {
                 let attempt = async {
                     let permit = self.admission.acquire_subtitle_transcode().await?;
@@ -2374,11 +2288,8 @@ impl SubtitleSyncEngine {
                     .map(Some)
                 };
                 // The worker never writes. A timeout cannot result in a late commit.
-                match tokio::time::timeout(self.timeout, attempt).await {
+                match tokio::time::timeout_at(deadline, attempt).await {
                     Ok(Ok(None)) => {
-                        if let Some(e) = alass_error {
-                            return SyncOutcome::failed(e.to_string());
-                        }
                         if self.mode == SyncMode::RustRefOnly {
                             return SyncOutcome::none("no eligible embedded text reference");
                         }
@@ -2401,8 +2312,8 @@ impl SubtitleSyncEngine {
                     }
                     Ok(Err(e))
                         if self.mode == SyncMode::RustRefOnly
-                            || alass_error.is_some()
-                            || !self.is_ffsubsync_permitted() =>
+                            || reference_srt.is_some()
+                            || !self.auto_audio_allowed() =>
                     {
                         return SyncOutcome::failed(e.to_string());
                     }
@@ -2416,83 +2327,23 @@ impl SubtitleSyncEngine {
             }
         }
 
-        // 3. Tier 3: opt-in cgroup-guarded `ffsubsync` / VAD wrapper.
-        if matches!(self.mode, SyncMode::Auto | SyncMode::FfsubsyncOptIn)
-            && self.is_ffsubsync_permitted()
-        {
-            match self
-                .run_external_sync_tool(
-                    &self.ffsubsync_bin,
-                    video_path,
-                    sidecar_path,
-                    &original,
-                    max_offset_ms,
-                    false,
-                )
-                .await
-            {
-                Ok(offset_ms) => {
-                    return SyncOutcome {
-                        synced: true,
-                        sync_engine: "ffsubsync".to_string(),
-                        sync_offset_ms: Some(offset_ms),
-                        confidence: None,
-                        error: None,
-                    };
-                }
-                Err(MonarrError::NotFound(_)) if self.mode == SyncMode::Auto => {
-                    return self
-                        .sync_audio(
-                            video_path,
-                            sidecar_path,
-                            &original,
-                            max_offset_ms,
-                            &selection,
-                        )
-                        .await;
-                }
-                Err(MonarrError::NotFound(_)) => {
-                    return SyncOutcome::none("ffsubsync binary not installed");
-                }
-                Err(e) => {
-                    return SyncOutcome::failed(e.to_string());
-                }
-            }
-        } else if self.mode == SyncMode::FfsubsyncOptIn {
+        if self.mode == SyncMode::Auto && !self.allow_audio_sync {
             return SyncOutcome::none(
-                "ffsubsync disabled by 256 MiB container memory ceiling or config opt-in",
+                "no eligible text reference and automatic audio sync disabled",
             );
         }
-
-        SyncOutcome::none("no sync engine or reference track available")
-    }
-
-    async fn sync_audio(
-        &self,
-        video_path: &Path,
-        sidecar_path: &Path,
-        original: &SyncInput,
-        max_offset_ms: i64,
-        selection: &Selection<'_>,
-    ) -> SyncOutcome {
-        if !self.budget.allow_ffsubsync {
+        if !self.budget.allow_audio_sync {
             return SyncOutcome::none("audio sync disabled by container memory ceiling");
         }
         let attempt = async {
             let permit = self.admission.acquire_subtitle_transcode().await?;
             let index = selection.audio(self.audio_stream_index).await?;
-            let aligned = crate::audio_sync::align(
-                &self.ffmpeg_bin,
-                video_path,
-                &original.text,
-                max_offset_ms,
-                index,
-            )
-            .await?;
+            let aligned =
+                crate::audio_sync::align(video_path, &original.text, max_offset_ms, index).await?;
             Ok::<_, MonarrError>((permit, aligned))
         };
         let (_permit, (aligned, offset, confidence)) =
-            match tokio::time::timeout(self.timeout, attempt).await {
+            match tokio::time::timeout_at(deadline, attempt).await {
                 Ok(Ok(result)) => result,
                 Ok(Err(error)) => return SyncOutcome::failed(error.to_string()),
                 Err(_) => return SyncOutcome::failed("audio sync timed out"),
@@ -2514,112 +2365,6 @@ impl SubtitleSyncEngine {
             Err(e) => SyncOutcome::failed(e.to_string()),
         }
     }
-
-    async fn run_external_sync_tool(
-        &self,
-        bin: &str,
-        video_path: &Path,
-        sidecar_path: &Path,
-        original: &SyncInput,
-        max_offset_ms: i64,
-        is_alass: bool,
-    ) -> Result<i64> {
-        let _permit = self.admission.acquire_subtitle_transcode().await?;
-        let abs_video = std::path::absolute(video_path)?;
-        let canon_sidecar = validate_sidecar_target_path(&abs_video, sidecar_path)?;
-        // Do not expose a writable original to the helper. Both scratch
-        // paths are private and removed even if the future is cancelled.
-        let mut scratch = sync_temp_file(&canon_sidecar)?;
-        if is_alass {
-            scratch.write_all(crate::sync_timeline::alass_input(&original.text)?.as_bytes())?;
-        } else {
-            scratch.write_all(&original.bytes)?;
-        }
-        let input = scratch.into_temp_path();
-        let tmp_out = sync_temp_file(&canon_sidecar)?.into_temp_path();
-        let abs_input = std::path::absolute(&input)?;
-        let abs_output = std::path::absolute(&tmp_out)?;
-
-        crate::subprocess::ensure_regular_file_nofollow(&abs_video)?;
-        let mut cmd = sanitized_command(bin);
-        if is_alass {
-            // Keep positional ordering (`video`, `in`, `out`) for alass & mocks; all paths are absolute (`/...`).
-            cmd.arg(&abs_video)
-                .arg(&abs_input)
-                .arg(&abs_output)
-                .args(["--split-penalty", "7"]);
-        } else {
-            cmd.arg("-i")
-                .arg(&abs_input)
-                .arg("-o")
-                .arg(&abs_output)
-                .args(["--vad", "webrtc"])
-                .arg("--")
-                .arg(&abs_video);
-        }
-        // Only the bounded SRT output is a result. Neither unbounded helper
-        // logs nor excerpts of the user's dialogue belong in an API reply.
-        cmd.stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        let mut child = match cmd.spawn() {
-            Ok(c) => c,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Err(MonarrError::NotFound(format!(
-                    "sync binary '{bin}' not found"
-                )));
-            }
-            Err(e) => return Err(MonarrError::Io(e)),
-        };
-        let mut pg_guard = crate::subprocess::ProcessGroupGuard::new(&child);
-        match tokio::time::timeout(self.timeout, child.wait()).await {
-            Ok(Ok(status)) if status.success() => {
-                pg_guard.disarm();
-            }
-            Ok(Ok(status)) => {
-                crate::subprocess::kill_and_reap_process_group(&mut child, &mut pg_guard).await;
-                return Err(MonarrError::Internal(format!(
-                    "sync tool '{bin}' exited with {status}"
-                )));
-            }
-            Ok(Err(e)) => {
-                crate::subprocess::kill_and_reap_process_group(&mut child, &mut pg_guard).await;
-                return Err(MonarrError::Io(e));
-            }
-            Err(_) => {
-                crate::subprocess::kill_and_reap_process_group(&mut child, &mut pg_guard).await;
-                return Err(MonarrError::Io(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    format!(
-                        "sync tool '{bin}' timed out after {}s",
-                        self.timeout.as_secs()
-                    ),
-                )));
-            }
-        }
-        let candidate = SyncInput::read(&tmp_out, video_path)?;
-        let (aligned, median_offset) =
-            crate::sync_timeline::align_external(&original.text, &candidate.text, max_offset_ms)?;
-        let pending = SyncOutcome {
-            synced: true,
-            sync_engine: if is_alass {
-                "alass".to_string()
-            } else {
-                "ffsubsync".to_string()
-            },
-            sync_offset_ms: Some(median_offset),
-            confidence: None,
-            error: None,
-        };
-        original
-            .commit(video_path, sidecar_path, &aligned, Some(&pending))
-            .await?;
-        Ok(median_offset)
-    }
-
-    pub fn ffmpeg_bin(&self) -> &str {
-        &self.ffmpeg_bin
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2627,7 +2372,7 @@ impl SubtitleSyncEngine {
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
-type AfterSyncInstallHook =
+type SyncHook =
     Arc<dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync>;
 
 /// `PostProcessJobHandler` executing Bazarr subtitle fetch, sync, and upgrade-sweep jobs.
@@ -2638,7 +2383,7 @@ pub struct SubtitlePostProcessHandler {
     sync_engine: SubtitleSyncEngine,
     auto_live_check: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     #[cfg(test)]
-    after_sync_install_hook: Option<AfterSyncInstallHook>,
+    after_sync_install_hook: Option<SyncHook>,
 }
 
 struct LoadedMediaContext {
@@ -2773,9 +2518,8 @@ impl SubtitlePostProcessHandler {
         providers: Vec<Arc<dyn SubtitleProvider>>,
         sync_engine: SubtitleSyncEngine,
         admission: SharedAdmissionController,
-        ffmpeg_bin: impl Into<String>,
     ) -> Self {
-        let extractor = EmbeddedTrackExtractor::new(db.clone(), admission, ffmpeg_bin.into());
+        let extractor = EmbeddedTrackExtractor::new(db.clone(), admission);
         Self {
             db,
             providers,
@@ -2787,7 +2531,7 @@ impl SubtitlePostProcessHandler {
     }
 
     #[cfg(test)]
-    fn with_after_sync_install_hook(mut self, hook: AfterSyncInstallHook) -> Self {
+    fn with_after_sync_install_hook(mut self, hook: SyncHook) -> Self {
         self.after_sync_install_hook = Some(hook);
         self
     }
@@ -4761,7 +4505,7 @@ impl SubtitlePostProcessHandler {
                 .filter(|(fp, summary)| Some(fp) == current.as_ref() && unambiguous_audio(summary))
             else {
                 return JobOutcome::Blocked {
-                    reason: "audio exclusion requires current, unambiguous FFprobe languages"
+                    reason: "audio exclusion requires current, unambiguous audio track languages"
                         .into(),
                 };
             };
@@ -6740,8 +6484,9 @@ impl PostProcessJobHandler for MediaTaskPostProcessHandler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::audio_sync::tests::{write_sync_fixture, SRT};
     use crate::providers::upsert_subtitle_track;
-    use crate::subtitles::{parse_srt_cues, parse_srt_timestamp_ms, read_subtitle_bounded};
+    use crate::subtitles::{parse_srt_cues, parse_srt_timestamp_ms};
     use tempfile::tempdir;
 
     #[test]
@@ -6777,206 +6522,69 @@ Copy that, standing by.
     }
 
     #[tokio::test]
-    async fn sync_engine_reports_honest_none_without_binaries_and_blocks_ffsubsync_on_256m() {
+    async fn sync_engine_observes_memory_ceiling_and_preserves_input() {
         let dir = tempdir().unwrap();
-        let video = dir.path().join("Movie.mkv");
+        let audio = dir.path().join("Movie.wav");
         let sidecar = dir.path().join("Movie.en.srt");
-        std::fs::write(&video, b"video").unwrap();
-        std::fs::write(
-            &sidecar,
-            "1\n00:00:01,000 --> 00:00:03,000\nHello\n\n2\n00:00:04,000 --> 00:00:06,000\nWorld\n",
-        )
-        .unwrap();
-
-        let budget_256 = ContainerMemoryBudget::from_cgroup_limit(Some(256 * monarr_kernel::MIB));
-        let engine = SubtitleSyncEngine::new(
-            SharedAdmissionController::new(&budget_256),
-            budget_256,
-            &SubtitlesModuleConfig::default(),
-            "ffmpeg",
-        )
-        .with_bins("nonexistent-alass-bin-monarr", "nonexistent-ffsubsync-bin")
-        .with_ffsubsync_policy(true, false);
-
-        assert!(!engine.is_ffsubsync_permitted());
-        let outcome = engine.sync_sidecar(&video, &sidecar, None).await;
-        assert!(!outcome.synced);
-        assert_eq!(outcome.sync_engine, "none");
-        assert!(outcome.sync_offset_ms.is_none());
-
-        // Sanity guard rejects > 60s shift even with external tool simulation.
-        let shifted =
-            "1\n00:02:30,000 --> 00:02:32,000\nHello\n\n2\n00:02:35,000 --> 00:02:37,000\nWorld\n";
-        let orig = read_subtitle_bounded(&sidecar).unwrap();
-        assert!(crate::sync_timeline::align_external(&orig, shifted, 60_000).is_err());
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn sync_engine_external_stub_runs_under_admission_and_times_out_cleanly() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let dir = tempdir().unwrap();
-        let video = dir.path().join("Show.mkv");
-        let sidecar = dir.path().join("Show.en.srt");
-        std::fs::write(&video, b"video").unwrap();
-        std::fs::write(
-            &sidecar,
-            "1\n00:00:01,000 --> 00:00:03,000\nLine 1\n\n2\n00:00:05,000 --> 00:00:07,000\nLine 2\n",
-        )
-        .unwrap();
-
-        // Stub alass that shifts +1500ms into arg $3.
-        let stub = dir.path().join("stub_alass.sh");
-        std::fs::write(
-            &stub,
-            "#!/bin/sh\nout=\"$3\"\nprintf '1\\n00:00:02,500 --> 00:00:04,500\\nLine 1\\n\\n2\\n00:00:06,500 --> 00:00:08,500\\nLine 2\\n' > \"$out\"\n",
-        )
-        .unwrap();
-        let mut perms = std::fs::metadata(&stub).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&stub, perms).unwrap();
-
-        let budget = ContainerMemoryBudget::from_cgroup_limit(None);
+        write_sync_fixture(&audio);
+        std::fs::write(&sidecar, SRT).unwrap();
+        let budget = ContainerMemoryBudget::from_cgroup_limit(Some(256 * monarr_kernel::MIB));
         let engine = SubtitleSyncEngine::new(
             SharedAdmissionController::new(&budget),
             budget,
-            &SubtitlesModuleConfig::default(),
-            "ffmpeg",
-        )
-        .with_mode(SyncMode::AlassOnly)
-        .with_bins(stub.to_string_lossy().to_string(), "ffsubsync");
-
-        let ok_res = engine.sync_sidecar(&video, &sidecar, None).await;
-        assert!(ok_res.synced);
-        assert_eq!(ok_res.sync_engine, "alass");
-        assert_eq!(ok_res.sync_offset_ms, Some(1500));
-
-        // The helper emits plain UTF-8. Keep the sidecar's own text,
-        // encoding, cue identifiers, settings, tabs and line endings.
-        let text = "\u{feff}19\r\n00:00:01,000 --> 00:00:03,000 X1:35\r\nLine  1\r\n\r\n21\r\n00:00:05,000 --> 00:00:07,000\r\n\tLine 2";
-        let encode = |s: &str| {
-            s.encode_utf16()
-                .flat_map(u16::to_be_bytes)
-                .collect::<Vec<_>>()
-        };
-        std::fs::write(&sidecar, encode(text)).unwrap();
-        // Fail if ALASS sees the position suffix, and deliberately scribble
-        // on the supplied input. Only the original dialogue may be published.
-        let stub_body = std::fs::read_to_string(&stub).unwrap();
-        std::fs::write(
-            &stub,
-            stub_body.replacen(
-                "#!/bin/sh",
-                r#"#!/bin/sh
-grep -q 'X1:' "$2" && exit 1
-echo changed > "$2""#,
-                1,
-            ),
-        )
-        .unwrap();
-        let ok_res = engine.sync_sidecar(&video, &sidecar, None).await;
-        assert_eq!(ok_res.sync_offset_ms, Some(1500), "{ok_res:?}");
-        let expected = encode(
-            &text
-                .replace("01,000", "02,500")
-                .replace("03,000", "04,500")
-                .replace("05,000", "06,500")
-                .replace("07,000", "08,500"),
+            &SubtitlesModuleConfig {
+                allow_audio_sync: true,
+                ..Default::default()
+            },
         );
-        assert_eq!(std::fs::read(&sidecar).unwrap(), expected);
-        for candidate in [
-            text.replace("Line 2", "Replaced"),
-            text.split_once("\r\n\r\n").unwrap().0.to_owned(),
-            text.replace("07,000", "67,000"),
-            text.replace("00:00:07,000", "00:02:07,000"),
-        ] {
-            assert!(crate::sync_timeline::align_external(text, &candidate, 60_000).is_err());
-        }
-        std::fs::write(&stub, "#!/bin/sh\nprintf '\\377\\376\\000' > \"$3\"\n").unwrap();
-        let invalid = engine.sync_sidecar(&video, &sidecar, None).await;
-        assert!(!invalid.synced);
-        assert_eq!(std::fs::read(&sidecar).unwrap(), expected);
-
-        // Sleeping stub triggers timeout and keeps sidecar intact with synced=false, sync_engine="failed".
-        let slow_stub = dir.path().join("slow_alass.sh");
-        std::fs::write(&slow_stub, "#!/bin/sh\nsleep 5\n").unwrap();
-        let mut perms2 = std::fs::metadata(&slow_stub).unwrap().permissions();
-        perms2.set_mode(0o755);
-        std::fs::set_permissions(&slow_stub, perms2).unwrap();
-
-        let slow_engine = engine
-            .with_bins(slow_stub.to_string_lossy().to_string(), "ffsubsync")
-            .with_timeout(Duration::from_millis(100));
-        let fail_res = slow_engine.sync_sidecar(&video, &sidecar, None).await;
-        assert!(!fail_res.synced);
-        assert_eq!(fail_res.sync_engine, "failed");
-        assert!(fail_res.error.unwrap_or_default().contains("timed out"));
-        assert_eq!(std::fs::read(&sidecar).unwrap(), expected);
-    }
-
-    #[tokio::test]
-    #[ignore = "generated subtitle comparison requires ffsubsync 0.5.1 on PATH"]
-    async fn ffsubsync_reference_matches_native_without_rewriting_sidecar_encoding() {
-        compare_reference(SyncMode::FfsubsyncOptIn).await;
-    }
-
-    #[tokio::test]
-    #[ignore = "generated subtitle comparison requires alass 2.0.0 on PATH"]
-    async fn alass_reference_matches_native_without_losing_cue_settings() {
-        compare_reference(SyncMode::AlassOnly).await;
-    }
-
-    async fn compare_reference(helper: SyncMode) {
-        use crate::subtitles::format_srt_timestamp_ms as stamp;
-        use std::fmt::Write;
-        let tmp = tempdir().unwrap();
-        // Both helpers accept an SRT reference as well as a media file. Use
-        // known timings so this CLI regression is independent of VAD noise.
-        let reference = tmp.path().join("Film.srt");
-        let target = tmp.path().join("Film.en.srt");
-        let track = |offset: i64| {
-            let mut start = 4000_i64;
-            let mut text = String::new();
-            for i in 0_i64..15 {
-                let end = start + 950 + 50 * ((i * 19 + 3) % 17);
-                write!(
-                    text,
-                    "{}\r\n{} --> {} X1:77\r\n  <i>¿Qué? 你好 🐈</i>  \r\n\r\n",
-                    i + 11,
-                    stamp(start + offset),
-                    stamp(end + offset),
-                )
-                .unwrap();
-                start += 4200 + 50 * ((i * i * 37 + 21) % 107);
-            }
-            text
-        };
-        let expected = track(1250);
-        std::fs::write(&reference, expected.replace(" X1:77", "")).unwrap();
-        let encode = |s: &str| {
-            format!("\u{feff}{s}")
-                .encode_utf16()
-                .flat_map(u16::to_be_bytes)
-                .collect::<Vec<_>>()
-        };
-        let budget = ContainerMemoryBudget::from_cgroup_limit(None);
-        let engine = SubtitleSyncEngine::new(
-            SharedAdmissionController::new(&budget),
-            budget,
-            &SubtitlesModuleConfig::default(),
-            "ffmpeg",
-        )
-        .with_ffsubsync_policy(true, false);
-        for mode in [SyncMode::RustRefOnly, helper] {
-            std::fs::write(&target, encode(&track(0))).unwrap();
-            let result = engine
+        for mode in [SyncMode::Auto, SyncMode::RustAudioOnly] {
+            let outcome = engine
                 .clone()
                 .with_mode(mode)
-                .sync_sidecar(&reference, &target, Some(&expected))
+                .sync_sidecar(&audio, &sidecar, None)
                 .await;
-            assert_eq!(result.sync_offset_ms, Some(1250), "{result:?}");
-            assert_eq!(std::fs::read(&target).unwrap(), encode(&expected));
+            assert_eq!(outcome.sync_engine, "none");
+            assert!(outcome.error.unwrap().contains("memory"));
+            assert_eq!(std::fs::read_to_string(&sidecar).unwrap(), SRT);
+        }
+    }
+
+    #[tokio::test]
+    async fn subtitle_sync_migrates_helper_modes_without_running_configured_binaries() {
+        let dir = tempdir().unwrap();
+        let audio = dir.path().join("-Movie.wav");
+        let sidecar = dir.path().join("-Movie.en.srt");
+        write_sync_fixture(&audio);
+        for (legacy, allow, enabled) in [
+            ("alass", false, true),
+            ("auto", false, true),
+            ("ffsubsync", true, true),
+            ("ffsubsync_opt_in", false, false),
+            ("disabled", true, false),
+            ("unknown", true, false),
+        ] {
+            std::fs::write(&sidecar, SRT).unwrap();
+            let arr: monarr_core::config::ArrEcosystemConfig = serde_json::from_value(json!({
+                "subtitles":{"sync_mode":legacy,"alass_bin":"/missing/program","allow_ffsubsync":allow}
+            })).unwrap();
+            let budget = ContainerMemoryBudget::from_cgroup_limit(None);
+            let engine = SubtitleSyncEngine::new(
+                SharedAdmissionController::new(&budget),
+                budget,
+                &arr.subtitles,
+            );
+            let outcome = engine.sync_sidecar(&audio, &sidecar, None).await;
+            assert_eq!(outcome.synced, enabled, "{legacy}: {outcome:?}");
+            if enabled {
+                assert_eq!(outcome.sync_engine, "rust_audio");
+                assert_eq!(outcome.sync_offset_ms, Some(1500));
+                assert_eq!(
+                    std::fs::read_to_string(&sidecar).unwrap(),
+                    shift_srt_timestamps(SRT, 1500)
+                );
+            } else {
+                assert_eq!(std::fs::read_to_string(&sidecar).unwrap(), SRT);
+            }
         }
     }
 
@@ -7057,43 +6665,47 @@ echo changed > "$2""#,
         assert_eq!(j0.result_json["handled_kind"], "kometa_overlay_render");
     }
 
-    // Keep tool overrides in a private child process so parallel tests never see
-    // the fake executables. No network access, video decoder or model required.
-    #[cfg(unix)]
+    // A private child keeps the synthetic model directory and fallback decoder
+    // out of other tests. No network request or real model is needed.
+    #[cfg(all(unix, feature = "native-speech"))]
     #[test]
     fn caption_jobs_use_only_the_selected_source_and_protect_tracks() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempdir().unwrap();
-        let script = |name: &str, body: &str| {
-            let path = dir.path().join(name);
-            std::fs::write(&path, format!("#!/bin/sh\nset -eu\n{body}\n")).unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
-            path
-        };
-        let yt = script(
-            "youtube",
-            r#"case " $* " in *" --skip-download "*) ;; *) exit 2;; esac
-    case " $* " in
-      *" --dump-single-json "*) echo '{"id":"abcdefghijk","subtitles":{"es":[{"ext":"vtt"}]}}' ;;
-      *" --write-subs --sub-langs es "*) printf 'WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nHola\n\n' > captions.es.vtt ;;
-      *) exit 3 ;;
-    esac"#,
-        );
-        let audio = script(
-            "audio",
-            r#"case " $* " in *" 0:a:1 "*) echo decoded > speech.wav;; *) exit 1;; esac"#,
-        );
-        let speech = script(
-            "speech",
-            r#"test -s speech.wav
-    printf '1\n00:00:01,000 --> 00:00:02,000\nBonjour\n\n' > captions.srt"#,
-        );
-        std::fs::write(dir.path().join("ggml-base.bin"), b"test").unwrap();
+        let audio = dir.path().join("audio");
+        std::fs::write(
+            &audio,
+            r#"#!/bin/sh
+case " $* " in *" 0:a:1 "*) echo decoded > speech.wav;; *) exit 1;; esac
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&audio, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut header = [
+            0x67676d6c_u32,
+            51865,
+            1500,
+            512,
+            8,
+            6,
+            448,
+            512,
+            8,
+            6,
+            80,
+            1,
+        ]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect::<Vec<_>>();
+        header.resize(64, 0);
+        std::fs::write(dir.path().join("ggml-base.bin"), header).unwrap();
         let result=std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact","postprocess::tests::subtitle_handler_supports_manual_upload_sync_from_track_id_and_blacklist"])
-                .env("MONARR_TEST_CAPTIONS","1").env("MONARR_CAPTION_YTDLP",yt)
-                .env("MONARR_CAPTION_FFMPEG",audio).env("MONARR_WHISPER_CLI",speech)
-                .env("MONARR_WHISPER_MODELS",dir.path()).output().unwrap();
+            .args(["--exact","postprocess::tests::subtitle_handler_supports_manual_upload_sync_from_track_id_and_blacklist"])
+            .env("MONARR_TEST_CAPTIONS","1")
+            .env("MONARR_CAPTION_FFMPEG",audio)
+            .env_remove("MONARR_WHISPER_CLI")
+            .env("MONARR_WHISPER_MODELS",dir.path()).output().unwrap();
         let output = String::from_utf8_lossy(&result.stdout);
         assert!(
             result.status.success() && output.contains("1 passed"),
@@ -7119,7 +6731,8 @@ echo changed > "$2""#,
         let db = Database::open(&dir.path().join("subs.db")).unwrap();
         let now = Utc::now();
         let video_path = dir.path().join("Severance.S02E01.mkv");
-        std::fs::write(&video_path, b"video-bytes").unwrap();
+        write_sync_fixture(&video_path);
+        let original_video = std::fs::read(&video_path).unwrap();
 
         db.upsert_catalog_item(&CatalogItem {
             id: "tv-1".into(),
@@ -7187,16 +6800,9 @@ echo changed > "$2""#,
             admission.clone(),
             budget.clone(),
             &SubtitlesModuleConfig::default(),
-            "ffmpeg",
-        )
-        .with_bins("nonexistent-alass", "nonexistent-ffsubsync");
-        let handler = SubtitlePostProcessHandler::new(
-            db.clone(),
-            Vec::new(),
-            sync_engine,
-            admission.clone(),
-            "ffmpeg",
         );
+        let handler =
+            SubtitlePostProcessHandler::new(db.clone(), Vec::new(), sync_engine, admission.clone());
 
         let ctx_loaded = handler
             .load_media_context("mf-tv-1", false)
@@ -7266,7 +6872,7 @@ echo changed > "$2""#,
                     .await
                     .is_err());
             }
-            assert_eq!(std::fs::read(&video_path).unwrap(), b"video-bytes");
+            assert_eq!(std::fs::read(&video_path).unwrap(), original_video);
             // The child has real queue/worker semantics and isolated fake tools.
             // Add a second season, a special, and one unavailable file.
             for name in ["S02E02", "S03E01", "S00E01", "S03E02"] {
@@ -7363,7 +6969,7 @@ echo changed > "$2""#,
             "source": "manual_upload",
             "language": "en",
             "format": "srt",
-            "content": "1\n00:00:01,000 --> 00:00:03,000\nManual line\n\n2\n00:00:05,000 --> 00:00:07,000\nNext line\n"
+            "content": SRT.replace("Hello", "Manual line")
         });
         worker.enqueue(&up_job).await.unwrap();
 
@@ -7397,34 +7003,35 @@ echo changed > "$2""#,
             .unwrap();
         assert_eq!(done_sync.status, PostProcessJobStatus::Succeeded);
 
-        // A second worker loses the claim while the external tool is preparing
+        // A second worker loses the claim while the native engine is preparing
         // a valid new timeline. The result must not replace the user's file.
         #[cfg(unix)]
         {
             use crate::worker::retry_postprocess_job_manual;
             use std::os::unix::fs::PermissionsExt;
-            let tool = dir.path().join("gated-align");
-            let ready = dir.path().join("gated-align.ready");
-            let go = dir.path().join("gated-align.go");
-            std::fs::write(&tool, r#"#!/bin/sh
-: > "$0.ready"
-while [ ! -e "$0.go" ]; do sleep 0.02; done
-printf '1\n00:00:02,500 --> 00:00:04,500\nManual line\n\n2\n00:00:06,500 --> 00:00:08,500\nNext line\n' > "$3"
-"#).unwrap();
-            std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let ready = Arc::new(tokio::sync::Notify::new());
+            let go = Arc::new(tokio::sync::Notify::new());
             std::fs::set_permissions(&sidecar_path, std::fs::Permissions::from_mode(0o640))
                 .unwrap();
             let before = std::fs::read(&sidecar_path).unwrap();
             let sync_budget = ContainerMemoryBudget::from_cgroup_limit(None);
             let sync_admission = SharedAdmissionController::new(&sync_budget);
-            let engine = SubtitleSyncEngine::new(
+            let mut engine = SubtitleSyncEngine::new(
                 sync_admission.clone(),
                 sync_budget.clone(),
                 &SubtitlesModuleConfig::default(),
-                "ffmpeg",
             )
-            .with_mode(SyncMode::AlassOnly)
-            .with_bins(tool.to_string_lossy().to_string(), "unused");
+            .with_mode(SyncMode::RustAudioOnly);
+            let start = ready.clone();
+            let resume = go.clone();
+            engine.before_sync = Some(Arc::new(move || {
+                let ready = start.clone();
+                let go = resume.clone();
+                Box::pin(async move {
+                    ready.notify_one();
+                    go.notified().await;
+                })
+            }));
             let gated = PostProcessWorker::new(
                 db.clone(),
                 PostProcessWorkerConfig::default(),
@@ -7436,23 +7043,18 @@ printf '1\n00:00:02,500 --> 00:00:04,500\nManual line\n\n2\n00:00:06,500 --> 00:
                 Vec::new(),
                 engine,
                 sync_admission,
-                "ffmpeg",
             )));
             retry_postprocess_job_manual(&db, "job-sync-1")
                 .await
                 .unwrap();
             let revoke = async {
-                tokio::time::timeout(Duration::from_secs(5), async {
-                    while !ready.exists() {
-                        tokio::time::sleep(Duration::from_millis(10)).await;
-                    }
-                })
-                .await
-                .expect("sync tool should start");
+                tokio::time::timeout(Duration::from_secs(5), ready.notified())
+                    .await
+                    .expect("alignment should start");
                 retry_postprocess_job_manual(&db, "job-sync-1")
                     .await
                     .unwrap();
-                std::fs::write(&go, b"go").unwrap();
+                go.notify_one();
             };
             let (ran, ()) = tokio::join!(gated.process_once(&cancel), revoke);
             assert!(ran.unwrap());
@@ -7469,10 +7071,11 @@ printf '1\n00:00:02,500 --> 00:00:04,500\nManual line\n\n2\n00:00:06,500 --> 00:
                     .status,
                 PostProcessJobStatus::Queued
             );
+            go.notify_one();
             assert!(gated.process_once(&cancel).await.unwrap());
             let aligned = std::fs::read_to_string(&sidecar_path).unwrap();
             assert!(
-                aligned.contains("00:00:02,500"),
+                aligned.contains("00:00:04,500"),
                 "current claim must install the aligned output"
             );
             assert_eq!(
@@ -7481,8 +7084,7 @@ printf '1\n00:00:02,500 --> 00:00:04,500\nManual line\n\n2\n00:00:06,500 --> 00:
             );
 
             // Even the current claimant must preserve an edit made during alignment.
-            std::fs::remove_file(&ready).unwrap();
-            std::fs::remove_file(&go).unwrap();
+            ready.notified().await; // Drain the successful retry notification.
             let mut sync_job_2 = EnqueuePostprocessJob::new(
                 "job-sync-2",
                 "subtitles",
@@ -7493,15 +7095,11 @@ printf '1\n00:00:02,500 --> 00:00:04,500\nManual line\n\n2\n00:00:06,500 --> 00:
             gated.enqueue(&sync_job_2).await.unwrap();
             let edited = b"1\n00:00:01,000 --> 00:00:03,000\nOperator edit\n";
             let edit = async {
-                tokio::time::timeout(Duration::from_secs(5), async {
-                    while !ready.exists() {
-                        tokio::time::sleep(Duration::from_millis(10)).await;
-                    }
-                })
-                .await
-                .expect("manual edit must race the sync tool");
+                tokio::time::timeout(Duration::from_secs(5), ready.notified())
+                    .await
+                    .expect("manual edit must race alignment");
                 std::fs::write(&sidecar_path, edited).unwrap();
-                std::fs::write(&go, b"go").unwrap();
+                go.notify_one();
             };
             let (ran, ()) = tokio::join!(gated.process_once(&cancel), edit);
             assert!(ran.unwrap());
@@ -7660,16 +7258,9 @@ printf '1\n00:00:02,500 --> 00:00:04,500\nManual line\n\n2\n00:00:06,500 --> 00:
             admission.clone(),
             budget.clone(),
             &SubtitlesModuleConfig::default(),
-            "ffmpeg",
-        )
-        .with_bins("nonexistent-alass", "nonexistent-ffsubsync");
-        let handler = SubtitlePostProcessHandler::new(
-            db.clone(),
-            providers,
-            sync_engine,
-            admission.clone(),
-            "ffmpeg",
         );
+        let handler =
+            SubtitlePostProcessHandler::new(db.clone(), providers, sync_engine, admission.clone());
 
         let events = EventBus::default();
         let worker = PostProcessWorker::new(
@@ -7970,7 +7561,6 @@ printf '1\n00:00:02,500 --> 00:00:04,500\nManual line\n\n2\n00:00:06,500 --> 00:
                 admission.clone(),
                 budget.clone(),
                 &SubtitlesModuleConfig::default(),
-                "ffmpeg",
             )
             .with_mode(SyncMode::Disabled);
             let handler = SubtitlePostProcessHandler::new(
@@ -7978,7 +7568,6 @@ printf '1\n00:00:02,500 --> 00:00:04,500\nManual line\n\n2\n00:00:06,500 --> 00:
                 vec![Arc::clone(&provider)],
                 sync_engine,
                 admission.clone(),
-                "ffmpeg",
             );
             let worker = PostProcessWorker::new(
                 db.clone(),
@@ -8248,7 +7837,6 @@ printf '1\n00:00:02,500 --> 00:00:04,500\nManual line\n\n2\n00:00:06,500 --> 00:
             admission.clone(),
             budget.clone(),
             &SubtitlesModuleConfig::default(),
-            "ffmpeg",
         )
         .with_mode(SyncMode::Disabled);
         let replay_worker = PostProcessWorker::new(
@@ -8263,7 +7851,6 @@ printf '1\n00:00:02,500 --> 00:00:04,500\nManual line\n\n2\n00:00:06,500 --> 00:
             Vec::new(),
             sync_engine,
             admission,
-            "ffmpeg",
         )));
 
         let replay_cancel = CancellationToken::new();
@@ -8473,7 +8060,6 @@ printf '1\n00:00:02,500 --> 00:00:04,500\nManual line\n\n2\n00:00:06,500 --> 00:
             admission.clone(),
             budget.clone(),
             &SubtitlesModuleConfig::default(),
-            "ffmpeg",
         )
         .with_mode(SyncMode::Disabled);
         let replay_worker = PostProcessWorker::new(
@@ -8487,7 +8073,6 @@ printf '1\n00:00:02,500 --> 00:00:04,500\nManual line\n\n2\n00:00:06,500 --> 00:
             Vec::new(),
             sync_engine,
             admission,
-            "ffmpeg",
         )));
 
         for _ in 0..2 {
@@ -8641,16 +8226,10 @@ printf '1\n00:00:02,500 --> 00:00:04,500\nManual line\n\n2\n00:00:06,500 --> 00:
             admission.clone(),
             budget.clone(),
             &SubtitlesModuleConfig::default(),
-            "ffmpeg",
         )
         .with_mode(SyncMode::Disabled);
-        let real_handler = SubtitlePostProcessHandler::new(
-            db.clone(),
-            Vec::new(),
-            sync_engine,
-            admission.clone(),
-            "ffmpeg",
-        );
+        let real_handler =
+            SubtitlePostProcessHandler::new(db.clone(), Vec::new(), sync_engine, admission.clone());
 
         let stale_worker = PostProcessWorker::new(
             db.clone(),
@@ -9320,7 +8899,6 @@ printf '1\n00:00:02,500 --> 00:00:04,500\nManual line\n\n2\n00:00:06,500 --> 00:
             admission.clone(),
             budget.clone(),
             &SubtitlesModuleConfig::default(),
-            "ffmpeg",
         )
         .with_mode(SyncMode::Disabled);
         let replay_worker = PostProcessWorker::new(
@@ -9335,7 +8913,6 @@ printf '1\n00:00:02,500 --> 00:00:04,500\nManual line\n\n2\n00:00:06,500 --> 00:
             Vec::new(),
             sync_engine,
             admission,
-            "ffmpeg",
         )));
 
         retry_postprocess_job_manual(&db, "job-retry-nondest")
@@ -10024,15 +9601,10 @@ printf '1\n00:00:02,500 --> 00:00:04,500\nManual line\n\n2\n00:00:06,500 --> 00:
 
         let budget = ContainerMemoryBudget::from_cgroup_limit(None);
         let admission = SharedAdmissionController::new(&budget);
-        let sync_engine = SubtitleSyncEngine::new(
-            admission.clone(),
-            budget,
-            &SubtitlesModuleConfig::default(),
-            "ffmpeg",
-        )
-        .with_mode(SyncMode::Disabled);
-        let handler =
-            SubtitlePostProcessHandler::new(db, Vec::new(), sync_engine, admission, "ffmpeg");
+        let sync_engine =
+            SubtitleSyncEngine::new(admission.clone(), budget, &SubtitlesModuleConfig::default())
+                .with_mode(SyncMode::Disabled);
+        let handler = SubtitlePostProcessHandler::new(db, Vec::new(), sync_engine, admission);
 
         let ctx_a = handler
             .load_media_context("mf-a", false)
@@ -10209,15 +9781,10 @@ printf '1\n00:00:02,500 --> 00:00:04,500\nManual line\n\n2\n00:00:06,500 --> 00:
 
         let budget = ContainerMemoryBudget::from_cgroup_limit(None);
         let admission = SharedAdmissionController::new(&budget);
-        let sync_engine = SubtitleSyncEngine::new(
-            admission.clone(),
-            budget,
-            &SubtitlesModuleConfig::default(),
-            "ffmpeg",
-        )
-        .with_mode(SyncMode::Disabled);
-        let handler =
-            SubtitlePostProcessHandler::new(db, Vec::new(), sync_engine, admission, "ffmpeg");
+        let sync_engine =
+            SubtitleSyncEngine::new(admission.clone(), budget, &SubtitlesModuleConfig::default())
+                .with_mode(SyncMode::Disabled);
+        let handler = SubtitlePostProcessHandler::new(db, Vec::new(), sync_engine, admission);
 
         let pack = handler
             .load_media_context("mf-pack", false)
@@ -10451,7 +10018,6 @@ printf '1\n00:00:02,500 --> 00:00:04,500\nManual line\n\n2\n00:00:06,500 --> 00:
             admission.clone(),
             budget.clone(),
             &SubtitlesModuleConfig::default(),
-            "ffmpeg",
         )
         .with_mode(SyncMode::Disabled);
         let handler = SubtitlePostProcessHandler::new(
@@ -10459,7 +10025,6 @@ printf '1\n00:00:02,500 --> 00:00:04,500\nManual line\n\n2\n00:00:06,500 --> 00:
             vec![provider],
             sync_engine,
             admission.clone(),
-            "ffmpeg",
         )
         .with_auto_live_check(Arc::new(move || auto_live_flag.load(Ordering::SeqCst)));
 
@@ -11035,17 +10600,11 @@ printf '1\n00:00:02,500 --> 00:00:04,500\nManual line\n\n2\n00:00:06,500 --> 00:
             admission.clone(),
             budget.clone(),
             &SubtitlesModuleConfig::default(),
-            "ffmpeg",
         )
         .with_mode(SyncMode::Disabled);
-        let real_handler = SubtitlePostProcessHandler::new(
-            db.clone(),
-            Vec::new(),
-            sync_engine,
-            admission.clone(),
-            "ffmpeg",
-        )
-        .with_auto_live_check(Arc::new(move || live_for_handler.load(Ordering::SeqCst)));
+        let real_handler =
+            SubtitlePostProcessHandler::new(db.clone(), Vec::new(), sync_engine, admission.clone())
+                .with_auto_live_check(Arc::new(move || live_for_handler.load(Ordering::SeqCst)));
 
         let real_worker = PostProcessWorker::new(
             db.clone(),
@@ -11234,7 +10793,6 @@ printf '1\n00:00:02,500 --> 00:00:04,500\nManual line\n\n2\n00:00:06,500 --> 00:
                 admission.clone(),
                 budget.clone(),
                 &SubtitlesModuleConfig::default(),
-                "ffmpeg",
             )
             .with_mode(SyncMode::Disabled);
             let handler = SubtitlePostProcessHandler::new(
@@ -11242,7 +10800,6 @@ printf '1\n00:00:02,500 --> 00:00:04,500\nManual line\n\n2\n00:00:06,500 --> 00:
                 vec![Arc::clone(&provider)],
                 sync_engine,
                 admission.clone(),
-                "ffmpeg",
             );
             let worker = PostProcessWorker::new(
                 db.clone(),
@@ -11612,7 +11169,6 @@ printf '1\n00:00:02,500 --> 00:00:04,500\nManual line\n\n2\n00:00:06,500 --> 00:
             admission.clone(),
             budget.clone(),
             &SubtitlesModuleConfig::default(),
-            "ffmpeg",
         )
         .with_mode(SyncMode::Disabled);
         let handler = SubtitlePostProcessHandler::new(
@@ -11620,7 +11176,6 @@ printf '1\n00:00:02,500 --> 00:00:04,500\nManual line\n\n2\n00:00:06,500 --> 00:
             vec![provider],
             sync_engine,
             admission.clone(),
-            "ffmpeg",
         );
         let worker = PostProcessWorker::new(
             db.clone(),
@@ -11860,16 +11415,10 @@ printf '1\n00:00:02,500 --> 00:00:04,500\nManual line\n\n2\n00:00:06,500 --> 00:
             admission.clone(),
             budget.clone(),
             &SubtitlesModuleConfig::default(),
-            "ffmpeg",
         )
         .with_mode(SyncMode::Disabled);
-        let handler = SubtitlePostProcessHandler::new(
-            db.clone(),
-            Vec::new(),
-            sync_engine,
-            admission.clone(),
-            "ffmpeg",
-        );
+        let handler =
+            SubtitlePostProcessHandler::new(db.clone(), Vec::new(), sync_engine, admission.clone());
         let worker = PostProcessWorker::new(
             db.clone(),
             PostProcessWorkerConfig::default(),
@@ -11964,27 +11513,16 @@ printf '1\n00:00:02,500 --> 00:00:04,500\nManual line\n\n2\n00:00:06,500 --> 00:
         use monarr_core::config::PostProcessWorkerConfig;
         use monarr_core::CatalogItem;
         use monarr_db::MediaFileEntry;
-        use std::os::unix::fs::PermissionsExt;
         use tokio_util::sync::CancellationToken;
 
         let dir = tempdir().unwrap();
         let db = Database::open(&dir.path().join("sync_success.db")).unwrap();
-        let video_path = dir.path().join("SyncSuccess.2025.mkv");
-        std::fs::write(&video_path, b"synthetic-video-payload-for-sync-success").unwrap();
+        let video_path = dir.path().join("SyncSuccess.2025.wav");
+        write_sync_fixture(&video_path);
         let sidecar_path = dir.path().join("SyncSuccess.2025.en.srt");
-        let orig_srt = "1\n00:00:01,000 --> 00:00:03,000\nLine 1\n\n2\n00:00:05,000 --> 00:00:07,000\nLine 2\n";
+        let orig_srt = SRT;
         std::fs::write(&sidecar_path, orig_srt).unwrap();
         let now = Utc::now();
-
-        let stub = dir.path().join("stub_alass.sh");
-        std::fs::write(
-            &stub,
-            "#!/bin/sh\nout=\"$3\"\nprintf '1\\n00:00:02,500 --> 00:00:04,500\\nLine 1\\n\\n2\\n00:00:06,500 --> 00:00:08,500\\nLine 2\\n' > \"$out\"\n",
-        )
-        .unwrap();
-        let mut perms = std::fs::metadata(&stub).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&stub, perms).unwrap();
 
         let item = CatalogItem {
             id: "mov-sync-ok".into(),
@@ -12050,18 +11588,13 @@ printf '1\n00:00:02,500 --> 00:00:04,500\nManual line\n\n2\n00:00:06,500 --> 00:
         let sync_engine = SubtitleSyncEngine::new(
             admission.clone(),
             budget.clone(),
-            &SubtitlesModuleConfig::default(),
-            "ffmpeg",
-        )
-        .with_mode(SyncMode::AlassOnly)
-        .with_bins(stub.to_string_lossy().to_string(), "ffsubsync");
-        let handler = SubtitlePostProcessHandler::new(
-            db.clone(),
-            Vec::new(),
-            sync_engine,
-            admission.clone(),
-            "ffmpeg",
+            &SubtitlesModuleConfig {
+                allow_audio_sync: true,
+                ..Default::default()
+            },
         );
+        let handler =
+            SubtitlePostProcessHandler::new(db.clone(), Vec::new(), sync_engine, admission.clone());
         let worker = PostProcessWorker::new(
             db.clone(),
             PostProcessWorkerConfig::default(),
@@ -12095,12 +11628,12 @@ printf '1\n00:00:02,500 --> 00:00:04,500\nManual line\n\n2\n00:00:06,500 --> 00:
             .unwrap();
         assert_eq!(done.status, PostProcessJobStatus::Succeeded);
         assert_eq!(done.result_json["synced"], true);
-        assert_eq!(done.result_json["sync_engine"], "alass");
+        assert_eq!(done.result_json["sync_engine"], "rust_audio");
         assert_eq!(done.result_json["sync_offset_ms"], 1500);
 
         let updated_track = get_subtitle_track(&db, track_id).await.unwrap().unwrap();
         assert!(updated_track.synced);
-        assert_eq!(updated_track.sync_engine, "alass");
+        assert_eq!(updated_track.sync_engine, "rust_audio");
         assert_eq!(updated_track.sync_offset_ms, Some(1500));
 
         let history = list_subtitle_history(&db, Some("mov-sync-ok"), 10, 0)
@@ -12108,7 +11641,7 @@ printf '1\n00:00:02,500 --> 00:00:04,500\nManual line\n\n2\n00:00:06,500 --> 00:
             .unwrap();
         assert_eq!(history.len(), 1);
         assert_eq!(history[0].action, "synced");
-        assert_eq!(history[0].sync_engine.as_deref(), Some("alass"));
+        assert_eq!(history[0].sync_engine.as_deref(), Some("rust_audio"));
 
         // Passing a valid u32 audio_stream_index clones the engine with it set.
         let mut audio_spec = EnqueuePostprocessJob::new(
@@ -12151,39 +11684,16 @@ printf '1\n00:00:02,500 --> 00:00:04,500\nManual line\n\n2\n00:00:06,500 --> 00:
         use monarr_core::config::PostProcessWorkerConfig;
         use monarr_core::CatalogItem;
         use monarr_db::MediaFileEntry;
-        use std::os::unix::fs::PermissionsExt;
         use tokio_util::sync::CancellationToken;
 
         let dir = tempdir().unwrap();
         let db = Database::open(&dir.path().join("sync_wrong_audio.db")).unwrap();
-        let video_path = dir.path().join("WrongAudio.2025.mkv");
-        std::fs::write(&video_path, b"synthetic-video-payload-for-wrong-audio").unwrap();
+        let video_path = dir.path().join("WrongAudio.2025.wav");
+        write_sync_fixture(&video_path);
         let sidecar_path = dir.path().join("WrongAudio.2025.en.srt");
-        let orig_srt =
-            "1\n00:00:01,000 --> 00:00:03,000\nLine 1\n\n2\n00:00:05,000 --> 00:00:07,000\nLine 2\n";
+        let orig_srt = SRT;
         std::fs::write(&sidecar_path, orig_srt).unwrap();
         let now = Utc::now();
-
-        let stub_ffprobe = dir.path().join("stub_ffprobe.sh");
-        std::fs::write(
-            &stub_ffprobe,
-            "#!/bin/sh\nprintf '{\"streams\":[{\"index\":0,\"codec_type\":\"audio\",\"tags\":{\"language\":\"eng\"},\"disposition\":{\"default\":1}},{\"index\":1,\"codec_type\":\"subtitle\",\"codec_name\":\"subrip\",\"tags\":{\"language\":\"eng\"}}]}'\n",
-        )
-        .unwrap();
-        let mut perms = std::fs::metadata(&stub_ffprobe).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&stub_ffprobe, perms).unwrap();
-
-        let ffmpeg_called = dir.path().join("ffmpeg_called");
-        let stub_ffmpeg = dir.path().join("stub_ffmpeg.sh");
-        std::fs::write(
-            &stub_ffmpeg,
-            format!("#!/bin/sh\ntouch '{}'\nexit 1\n", ffmpeg_called.display()),
-        )
-        .unwrap();
-        let mut perms = std::fs::metadata(&stub_ffmpeg).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&stub_ffmpeg, perms).unwrap();
 
         let item = CatalogItem {
             id: "mov-wrong-audio".into(),
@@ -12245,22 +11755,14 @@ printf '1\n00:00:02,500 --> 00:00:04,500\nManual line\n\n2\n00:00:06,500 --> 00:
 
         let budget = ContainerMemoryBudget::from_cgroup_limit(None);
         let admission = SharedAdmissionController::new(&budget);
-        let ffmpeg_bin = stub_ffmpeg.to_string_lossy().to_string();
         let sync_engine = SubtitleSyncEngine::new(
             admission.clone(),
             budget.clone(),
             &SubtitlesModuleConfig::default(),
-            ffmpeg_bin.clone(),
         )
-        .with_mode(SyncMode::RustAudioOnly)
-        .with_ffprobe_bin(&stub_ffprobe);
-        let handler = SubtitlePostProcessHandler::new(
-            db.clone(),
-            Vec::new(),
-            sync_engine,
-            admission.clone(),
-            ffmpeg_bin,
-        );
+        .with_mode(SyncMode::RustAudioOnly);
+        let handler =
+            SubtitlePostProcessHandler::new(db.clone(), Vec::new(), sync_engine, admission.clone());
         let worker = PostProcessWorker::new(
             db.clone(),
             PostProcessWorkerConfig::default(),
@@ -12303,10 +11805,6 @@ printf '1\n00:00:02,500 --> 00:00:04,500\nManual line\n\n2\n00:00:06,500 --> 00:
             );
         }
 
-        assert!(
-            !ffmpeg_called.exists(),
-            "wrong explicit audio_stream_index must not fall back to another audio stream"
-        );
         assert_eq!(std::fs::read_to_string(&sidecar_path).unwrap(), orig_srt);
     }
 
@@ -12396,16 +11894,10 @@ printf '1\n00:00:02,500 --> 00:00:04,500\nManual line\n\n2\n00:00:06,500 --> 00:
             admission.clone(),
             budget.clone(),
             &SubtitlesModuleConfig::default(),
-            "ffmpeg",
         )
         .with_mode(SyncMode::Disabled);
-        let handler = SubtitlePostProcessHandler::new(
-            db.clone(),
-            Vec::new(),
-            sync_engine,
-            admission.clone(),
-            "ffmpeg",
-        );
+        let handler =
+            SubtitlePostProcessHandler::new(db.clone(), Vec::new(), sync_engine, admission.clone());
         let worker = PostProcessWorker::new(
             db.clone(),
             PostProcessWorkerConfig::default(),
@@ -12512,28 +12004,17 @@ printf '1\n00:00:02,500 --> 00:00:04,500\nManual line\n\n2\n00:00:06,500 --> 00:
         use monarr_core::config::PostProcessWorkerConfig;
         use monarr_core::CatalogItem;
         use monarr_db::MediaFileEntry;
-        use std::os::unix::fs::PermissionsExt;
         use tokio_util::sync::CancellationToken;
 
         let dir = tempdir().unwrap();
         let db = Database::open(&dir.path().join("sync_digest_update.db")).unwrap();
-        let video_path = dir.path().join("DigestUpdate.2025.mkv");
-        std::fs::write(&video_path, b"synthetic-video-payload-for-digest-update").unwrap();
+        let video_path = dir.path().join("DigestUpdate.2025.wav");
+        write_sync_fixture(&video_path);
         let sidecar_path = dir.path().join("DigestUpdate.2025.en.srt");
-        let orig_srt = "1\n00:00:01,000 --> 00:00:03,000\nLine 1\n\n2\n00:00:05,000 --> 00:00:07,000\nLine 2\n";
+        let orig_srt = SRT;
         std::fs::write(&sidecar_path, orig_srt).unwrap();
         let orig_sha = sha256_hex(orig_srt.as_bytes());
         let now = Utc::now();
-
-        let stub = dir.path().join("stub_alass.sh");
-        std::fs::write(
-            &stub,
-            "#!/bin/sh\nout=\"$3\"\nprintf '1\\n00:00:02,500 --> 00:00:04,500\\nLine 1\\n\\n2\\n00:00:06,500 --> 00:00:08,500\\nLine 2\\n' > \"$out\"\n",
-        )
-        .unwrap();
-        let mut perms = std::fs::metadata(&stub).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&stub, perms).unwrap();
 
         let item = CatalogItem {
             id: "mov-digest-upd".into(),
@@ -12599,18 +12080,13 @@ printf '1\n00:00:02,500 --> 00:00:04,500\nManual line\n\n2\n00:00:06,500 --> 00:
         let sync_engine = SubtitleSyncEngine::new(
             admission.clone(),
             budget.clone(),
-            &SubtitlesModuleConfig::default(),
-            "ffmpeg",
-        )
-        .with_mode(SyncMode::AlassOnly)
-        .with_bins(stub.to_string_lossy().to_string(), "ffsubsync");
-        let handler = SubtitlePostProcessHandler::new(
-            db.clone(),
-            Vec::new(),
-            sync_engine,
-            admission.clone(),
-            "ffmpeg",
+            &SubtitlesModuleConfig {
+                allow_audio_sync: true,
+                ..Default::default()
+            },
         );
+        let handler =
+            SubtitlePostProcessHandler::new(db.clone(), Vec::new(), sync_engine, admission.clone());
         let worker = PostProcessWorker::new(
             db.clone(),
             PostProcessWorkerConfig::default(),
@@ -12717,34 +12193,20 @@ printf '1\n00:00:02,500 --> 00:00:04,500\nManual line\n\n2\n00:00:06,500 --> 00:
         use monarr_core::config::PostProcessWorkerConfig;
         use monarr_core::CatalogItem;
         use monarr_db::MediaFileEntry;
-        use std::os::unix::fs::PermissionsExt;
         use std::sync::atomic::{AtomicBool, Ordering};
         use tokio_util::sync::CancellationToken;
 
         let dir = tempdir().unwrap();
         let db = Database::open(&dir.path().join("sync_crash_win.db")).unwrap();
-        let video_path = dir.path().join("CrashWin.2025.mkv");
-        std::fs::write(&video_path, b"synthetic-video-payload-for-crash-win").unwrap();
+        let video_path = dir.path().join("CrashWin.2025.wav");
+        write_sync_fixture(&video_path);
         let sidecar_path = dir.path().join("CrashWin.2025.en.srt");
-        let orig_srt =
-            "1\n00:00:01,000 --> 00:00:03,000\nLine 1\n\n2\n00:00:05,000 --> 00:00:07,000\nLine 2\n";
+        let orig_srt = SRT;
         std::fs::write(&sidecar_path, orig_srt).unwrap();
         let orig_sha = sha256_hex(orig_srt.as_bytes());
         let now = Utc::now();
 
-        let call_log = dir.path().join("alass_calls.log");
-        let stub = dir.path().join("stub_alass.sh");
-        std::fs::write(
-            &stub,
-            format!(
-                "#!/bin/sh\necho x >> '{}'\nout=\"$3\"\nprintf '1\\n00:00:02,500 --> 00:00:04,500\\nLine 1\\n\\n2\\n00:00:06,500 --> 00:00:08,500\\nLine 2\\n' > \"$out\"\n",
-                call_log.display()
-            ),
-        )
-        .unwrap();
-        let mut perms = std::fs::metadata(&stub).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&stub, perms).unwrap();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
         let item = CatalogItem {
             id: "mov-crash-win".into(),
@@ -12808,7 +12270,7 @@ printf '1\n00:00:02,500 --> 00:00:04,500\nManual line\n\n2\n00:00:06,500 --> 00:
         let revoke_once = Arc::new(AtomicBool::new(true));
         let db_hook = db.clone();
         let revoke_flag = Arc::clone(&revoke_once);
-        let hook: AfterSyncInstallHook = Arc::new(move || {
+        let hook: SyncHook = Arc::new(move || {
             let db = db_hook.clone();
             let flag = Arc::clone(&revoke_flag);
             Box::pin(async move {
@@ -12822,22 +12284,20 @@ printf '1\n00:00:02,500 --> 00:00:04,500\nManual line\n\n2\n00:00:06,500 --> 00:
 
         let budget = ContainerMemoryBudget::from_cgroup_limit(None);
         let admission = SharedAdmissionController::new(&budget);
-        let sync_engine = SubtitleSyncEngine::new(
+        let mut sync_engine = SubtitleSyncEngine::new(
             admission.clone(),
             budget.clone(),
             &SubtitlesModuleConfig::default(),
-            "ffmpeg",
         )
-        .with_mode(SyncMode::AlassOnly)
-        .with_bins(stub.to_string_lossy().to_string(), "ffsubsync");
-        let handler = SubtitlePostProcessHandler::new(
-            db.clone(),
-            Vec::new(),
-            sync_engine,
-            admission.clone(),
-            "ffmpeg",
-        )
-        .with_after_sync_install_hook(hook);
+        .with_mode(SyncMode::RustAudioOnly);
+        let counter = calls.clone();
+        sync_engine.before_sync = Some(Arc::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Box::pin(std::future::ready(()))
+        }));
+        let handler =
+            SubtitlePostProcessHandler::new(db.clone(), Vec::new(), sync_engine, admission.clone())
+                .with_after_sync_install_hook(hook);
         let worker = PostProcessWorker::new(
             db.clone(),
             PostProcessWorkerConfig::default(),
@@ -12866,10 +12326,7 @@ printf '1\n00:00:02,500 --> 00:00:04,500\nManual line\n\n2\n00:00:06,500 --> 00:
         let cancel = CancellationToken::new();
         // 1. First run installs synced file + committed receipt, then loses claim before SQL update.
         assert!(worker.process_once(&cancel).await.unwrap());
-        assert_eq!(
-            std::fs::read_to_string(&call_log).unwrap().lines().count(),
-            1
-        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
 
         let synced_bytes = std::fs::read(&sidecar_path).unwrap();
         let synced_sha = sha256_hex(&synced_bytes);
@@ -12898,10 +12355,7 @@ printf '1\n00:00:02,500 --> 00:00:04,500\nManual line\n\n2\n00:00:06,500 --> 00:
 
         // 2. Retry recovers committed install and records SQL track + history WITHOUT rerunning sync.
         assert!(worker.process_once(&cancel).await.unwrap());
-        assert_eq!(
-            std::fs::read_to_string(&call_log).unwrap().lines().count(),
-            1
-        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
 
         let done = get_postprocess_job(&db, "job-sync-crash-win")
             .await
@@ -12909,12 +12363,12 @@ printf '1\n00:00:02,500 --> 00:00:04,500\nManual line\n\n2\n00:00:06,500 --> 00:
             .unwrap();
         assert_eq!(done.status, PostProcessJobStatus::Succeeded);
         assert_eq!(done.result_json["synced"], true);
-        assert_eq!(done.result_json["sync_engine"], "alass");
+        assert_eq!(done.result_json["sync_engine"], "rust_audio");
         assert_eq!(done.result_json["sync_offset_ms"], 1500);
 
         let updated_track = get_subtitle_track(&db, track_id).await.unwrap().unwrap();
         assert!(updated_track.synced);
-        assert_eq!(updated_track.sync_engine, "alass");
+        assert_eq!(updated_track.sync_engine, "rust_audio");
         assert_eq!(updated_track.sync_offset_ms, Some(1500));
         assert_eq!(updated_track.sha256.as_deref(), Some(synced_sha.as_str()));
         assert_eq!(updated_track.size_bytes, synced_bytes.len() as i64);
@@ -12930,10 +12384,7 @@ printf '1\n00:00:02,500 --> 00:00:04,500\nManual line\n\n2\n00:00:06,500 --> 00:
             .await
             .unwrap();
         assert!(worker.process_once(&cancel).await.unwrap());
-        assert_eq!(
-            std::fs::read_to_string(&call_log).unwrap().lines().count(),
-            1
-        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
         let replayed = get_postprocess_job(&db, "job-sync-crash-win")
             .await
             .unwrap()
@@ -12960,34 +12411,20 @@ printf '1\n00:00:02,500 --> 00:00:04,500\nManual line\n\n2\n00:00:06,500 --> 00:
         use monarr_core::config::PostProcessWorkerConfig;
         use monarr_core::CatalogItem;
         use monarr_db::MediaFileEntry;
-        use std::os::unix::fs::PermissionsExt;
         use std::sync::atomic::{AtomicBool, Ordering};
         use tokio_util::sync::CancellationToken;
 
         let dir = tempdir().unwrap();
         let db = Database::open(&dir.path().join("sync_crash_edit.db")).unwrap();
-        let video_path = dir.path().join("CrashEdit.2025.mkv");
-        std::fs::write(&video_path, b"synthetic-video-payload-for-crash-edit").unwrap();
+        let video_path = dir.path().join("CrashEdit.2025.wav");
+        write_sync_fixture(&video_path);
         let sidecar_path = dir.path().join("CrashEdit.2025.en.srt");
-        let orig_srt =
-            "1\n00:00:01,000 --> 00:00:03,000\nLine 1\n\n2\n00:00:05,000 --> 00:00:07,000\nLine 2\n";
+        let orig_srt = SRT;
         std::fs::write(&sidecar_path, orig_srt).unwrap();
         let orig_sha = sha256_hex(orig_srt.as_bytes());
         let now = Utc::now();
 
-        let call_log = dir.path().join("alass_calls.log");
-        let stub = dir.path().join("stub_alass.sh");
-        std::fs::write(
-            &stub,
-            format!(
-                "#!/bin/sh\necho x >> '{}'\nout=\"$3\"\nprintf '1\\n00:00:02,500 --> 00:00:04,500\\nLine 1\\n\\n2\\n00:00:06,500 --> 00:00:08,500\\nLine 2\\n' > \"$out\"\n",
-                call_log.display()
-            ),
-        )
-        .unwrap();
-        let mut perms = std::fs::metadata(&stub).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&stub, perms).unwrap();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
         let item = CatalogItem {
             id: "mov-crash-edit".into(),
@@ -13051,7 +12488,7 @@ printf '1\n00:00:02,500 --> 00:00:04,500\nManual line\n\n2\n00:00:06,500 --> 00:
         let revoke_once = Arc::new(AtomicBool::new(true));
         let db_hook = db.clone();
         let revoke_flag = Arc::clone(&revoke_once);
-        let hook: AfterSyncInstallHook = Arc::new(move || {
+        let hook: SyncHook = Arc::new(move || {
             let db = db_hook.clone();
             let flag = Arc::clone(&revoke_flag);
             Box::pin(async move {
@@ -13065,22 +12502,20 @@ printf '1\n00:00:02,500 --> 00:00:04,500\nManual line\n\n2\n00:00:06,500 --> 00:
 
         let budget = ContainerMemoryBudget::from_cgroup_limit(None);
         let admission = SharedAdmissionController::new(&budget);
-        let sync_engine = SubtitleSyncEngine::new(
+        let mut sync_engine = SubtitleSyncEngine::new(
             admission.clone(),
             budget.clone(),
             &SubtitlesModuleConfig::default(),
-            "ffmpeg",
         )
-        .with_mode(SyncMode::AlassOnly)
-        .with_bins(stub.to_string_lossy().to_string(), "ffsubsync");
-        let handler = SubtitlePostProcessHandler::new(
-            db.clone(),
-            Vec::new(),
-            sync_engine,
-            admission.clone(),
-            "ffmpeg",
-        )
-        .with_after_sync_install_hook(hook);
+        .with_mode(SyncMode::RustAudioOnly);
+        let counter = calls.clone();
+        sync_engine.before_sync = Some(Arc::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Box::pin(std::future::ready(()))
+        }));
+        let handler =
+            SubtitlePostProcessHandler::new(db.clone(), Vec::new(), sync_engine, admission.clone())
+                .with_after_sync_install_hook(hook);
         let worker = PostProcessWorker::new(
             db.clone(),
             PostProcessWorkerConfig::default(),
@@ -13108,20 +12543,14 @@ printf '1\n00:00:02,500 --> 00:00:04,500\nManual line\n\n2\n00:00:06,500 --> 00:
 
         let cancel = CancellationToken::new();
         assert!(worker.process_once(&cancel).await.unwrap());
-        assert_eq!(
-            std::fs::read_to_string(&call_log).unwrap().lines().count(),
-            1
-        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
 
         // Operator edits the sidecar on disk before retry runs.
         let manual_edit = "1\n00:00:01,000 --> 00:00:03,000\nOperator manual edit\n";
         std::fs::write(&sidecar_path, manual_edit).unwrap();
 
         assert!(worker.process_once(&cancel).await.unwrap());
-        assert_eq!(
-            std::fs::read_to_string(&call_log).unwrap().lines().count(),
-            1
-        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
         let blocked = get_postprocess_job(&db, "job-sync-crash-edit")
             .await
             .unwrap()
@@ -13302,62 +12731,6 @@ printf '1\n00:00:02,500 --> 00:00:04,500\nManual line\n\n2\n00:00:06,500 --> 00:
         );
         let stored = db.get_kv(&pub_key).await.unwrap().unwrap();
         assert_eq!(stored["state"], "restored_original");
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn external_sync_tool_receives_absolute_paths_after_double_dash() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempdir().unwrap();
-        let dash_dir = dir.path().join("-dashdir");
-        let sub_dir = dir.path().join("sub");
-        std::fs::create_dir_all(&dash_dir).unwrap();
-        std::fs::create_dir_all(&sub_dir).unwrap();
-        let video_path = dir.path().join("sub/../-dashdir/movie.mkv");
-        let sidecar_path = dash_dir.join("movie.en.srt");
-        let srt = "1\n00:00:01,000 --> 00:00:02,000\nOne\n\n2\n00:00:03,000 --> 00:00:04,000\nTwo\n\n3\n00:00:05,000 --> 00:00:06,000\nThree\n";
-        std::fs::write(&video_path, b"video").unwrap();
-        std::fs::write(&sidecar_path, srt).unwrap();
-
-        let argv_log = dir.path().join("argv.log");
-        let escaped_log = argv_log.to_string_lossy().replace('\'', "'\\''");
-        let mock_alass = dir.path().join("mock-alass.sh");
-        std::fs::write(
-            &mock_alass,
-            format!(
-                "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done > '{escaped_log}'\ncp \"$2\" \"$3\"\n"
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&mock_alass, std::fs::Permissions::from_mode(0o700)).unwrap();
-
-        let budget = ContainerMemoryBudget::from_cgroup_limit(None);
-        let admission = SharedAdmissionController::new(&budget);
-        let engine = SubtitleSyncEngine::new(
-            admission,
-            budget,
-            &SubtitlesModuleConfig::default(),
-            "ffmpeg",
-        )
-        .with_mode(SyncMode::AlassOnly)
-        .with_bins(mock_alass.to_string_lossy().to_string(), "ffsubsync");
-
-        let outcome = engine.sync_sidecar(&video_path, &sidecar_path, None).await;
-        assert!(outcome.synced, "{outcome:?}");
-        let lines: Vec<String> = std::fs::read_to_string(&argv_log)
-            .unwrap()
-            .lines()
-            .map(ToOwned::to_owned)
-            .collect();
-        assert_eq!(lines.len(), 5, "{lines:?}");
-        for path_arg in &lines[0..3] {
-            assert!(
-                path_arg.starts_with('/'),
-                "expected absolute path, got {path_arg}"
-            );
-        }
-        assert_eq!(lines[3], "--split-penalty");
-        assert_eq!(lines[4], "7");
     }
 }
 

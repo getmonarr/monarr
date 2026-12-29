@@ -485,6 +485,8 @@ fn decode_yenc_inner(input: &[u8], unstuff_nntp: bool) -> Result<(YencSegment, u
     let mut part_hdr: Option<YPartHeader> = None;
     let mut end_footer: Option<YEndFooter> = None;
     let mut out = Vec::new();
+    let mut crc_hasher = crc32fast::Hasher::new();
+    let mut scratch = [0u8; 4096];
 
     for raw_line in input.split(|&b| b == b'\n') {
         let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
@@ -542,26 +544,51 @@ fn decode_yenc_inner(input: &[u8], unstuff_nntp: bool) -> Result<(YencSegment, u
             break;
         }
 
+        // Fast per-line budget check & chunked decode with incremental CRC32 (single pass).
+        let remaining_budget = MAX_YENC_DECODED_BYTES.saturating_sub(out.len());
         let mut escape = false;
+        let mut scratch_len = 0usize;
+        let mut line_decoded = 0usize;
         for &b in line {
-            if out.len() >= MAX_YENC_DECODED_BYTES {
-                return Err(MonarrError::Parse(format!(
-                    "decoded yEnc payload exceeds {MAX_YENC_DECODED_BYTES} byte limit"
-                )));
-            }
             if escape {
-                out.push(b.wrapping_sub(64).wrapping_sub(42));
+                if line_decoded >= remaining_budget {
+                    return Err(MonarrError::Parse(format!(
+                        "decoded yEnc payload exceeds {MAX_YENC_DECODED_BYTES} byte limit"
+                    )));
+                }
+                scratch[scratch_len] = b.wrapping_sub(64).wrapping_sub(42);
+                scratch_len += 1;
+                line_decoded += 1;
                 escape = false;
             } else if b == b'=' {
                 escape = true;
+                continue;
             } else {
-                out.push(b.wrapping_sub(42));
+                if line_decoded >= remaining_budget {
+                    return Err(MonarrError::Parse(format!(
+                        "decoded yEnc payload exceeds {MAX_YENC_DECODED_BYTES} byte limit"
+                    )));
+                }
+                scratch[scratch_len] = b.wrapping_sub(42);
+                scratch_len += 1;
+                line_decoded += 1;
+            }
+            if scratch_len == scratch.len() {
+                let chunk = &scratch[..scratch_len];
+                crc_hasher.update(chunk);
+                out.extend_from_slice(chunk);
+                scratch_len = 0;
             }
         }
         if escape {
             return Err(MonarrError::Parse(
                 "dangling yEnc escape '=' at end of line".into(),
             ));
+        }
+        if scratch_len > 0 {
+            let chunk = &scratch[..scratch_len];
+            crc_hasher.update(chunk);
+            out.extend_from_slice(chunk);
         }
     }
 
@@ -620,7 +647,7 @@ fn decode_yenc_inner(input: &[u8], unstuff_nntp: bool) -> Result<(YencSegment, u
         )));
     }
 
-    let computed_crc = crc32(&out);
+    let computed_crc = crc_hasher.finalize();
     if is_multipart {
         if let Some(expected_pcrc) = footer.pcrc32 {
             if computed_crc != expected_pcrc {
@@ -1000,5 +1027,35 @@ mod tests {
         let raw_hdr = b"=ybegin part=1 total=2 line=128 size=2 name=Show part=2.mkv\r\n=ypart begin=1 end=2\r\nr\x93\r\n=yend size=2 part=1\r\n";
         let seg = decode_yenc_segment(raw_hdr).unwrap();
         assert_eq!(seg.name, "Show part=2.mkv");
+    }
+
+    #[test]
+    fn single_pass_crc32_matches_full_payload_across_scratch_chunks_and_escapes() {
+        // Larger than the 4096-byte scratch buffer to exercise multiple flush boundaries.
+        let payload: Vec<u8> = (0..10_000usize).map(|i| (i * 31 % 256) as u8).collect();
+        let expected_crc = crc32(&payload);
+        let mut encoded =
+            format!("=ybegin line=128 size={} name=chunk.bin\r\n", payload.len()).into_bytes();
+        // Single long line (>4096) with yEnc escaping for NUL, LF, CR, '='.
+        for &b in &payload {
+            let enc = b.wrapping_add(42);
+            if matches!(enc, 0x00 | 0x0A | 0x0D | b'=') {
+                encoded.push(b'=');
+                encoded.push(enc.wrapping_add(64));
+            } else {
+                encoded.push(enc);
+            }
+        }
+        encoded.extend_from_slice(
+            format!(
+                "\r\n=yend size={} crc32={expected_crc:08x}\r\n",
+                payload.len()
+            )
+            .as_bytes(),
+        );
+
+        let (seg, computed) = decode_yenc_segment_with_crc(&encoded).unwrap();
+        assert_eq!(seg.data, payload);
+        assert_eq!(computed, expected_crc);
     }
 }

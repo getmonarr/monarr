@@ -28,14 +28,6 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Verify docs, CSP, toolchain, license & script permission parity
-        run: |
-          python3 scripts/ci/check_docs_parity.py --self-test
-          python3 scripts/ci/check_docs_parity.py
-          for script in scripts/build_ui_wasm.sh scripts/release/*.sh scripts/verify_native_archive_pair.sh scripts/monarr_nightly_chaos.sh; do
-            bash -n "$script"
-          done
-
       - name: Setup Rust toolchain (1.99.1)
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
@@ -47,6 +39,14 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: fmt-clippy-matrix
+
+      - name: Verify docs, CSP, toolchain, license & script permission parity
+        run: |
+          cargo test --locked -p xtask docs_parity::
+          cargo run --locked -p xtask -- docs-parity
+          for script in scripts/build_ui_wasm.sh scripts/release/*.sh scripts/verify_native_archive_pair.sh scripts/monarr_nightly_chaos.sh; do
+            bash -n "$script"
+          done
 
       - name: Check formatting (workspace, monarr-ui, tools/tear)
         run: |
@@ -141,11 +141,10 @@ jobs:
           export NO_PROXY="127.0.0.1,localhost" no_proxy="127.0.0.1,localhost"
           cargo run --locked -p xtask -- chaos --run
 
-      - name: Run Python assistant, docs parity & verifier unit tests
+      - name: Run Python assistant and verifier unit tests
         run: |
           python3 -m unittest docker/assistant/test_assistant_server.py scripts/test_monarr_pr_verifier.py
           python3 -m unittest scripts/release/test_module_gate.py scripts/release/test_restore_set.py
-          python3 scripts/ci/check_docs_parity.py --self-test
 
   supply-chain-deny:
     name: Supply-Chain Policy (cargo-deny across all lockfiles)
@@ -370,13 +369,13 @@ jobs:
           cache-from: type=gha,scope=docker-runtime
           cache-to: type=gha,scope=docker-runtime,mode=max
 
-      - name: Verify container smoke check (setpriv, zero gosu) & symlink-rejection guard
+      - name: Verify container smoke check (native startup) & symlink-rejection guard
         shell: bash
         run: |
           set -euo pipefail
           docker run --rm --network none --entrypoint /bin/sh monarr:ci-verify -ec '
             ! command -v gosu >/dev/null 2>&1
-            setpriv --version >/dev/null
+            ! command -v curl >/dev/null 2>&1
             /usr/local/bin/monarr --version
           '
           docker run --rm --network none monarr:ci-verify --version | grep -F "monarr "
@@ -384,6 +383,6 @@ jobs:
           trap 'sudo rm -rf "$bad_cfg" 2>/dev/null || rm -rf "$bad_cfg"' EXIT
           ln -s /etc/hostname "${bad_cfg}/monarr.db-wal"
           if docker run --rm --network none -v "${bad_cfg}:/config" monarr:ci-verify check; then
-            echo "ERROR: docker-entrypoint.sh failed to reject /config/monarr.db-wal symlink" >&2
+            echo "ERROR: container-init failed to reject /config/monarr.db-wal symlink" >&2
             exit 1
           fi

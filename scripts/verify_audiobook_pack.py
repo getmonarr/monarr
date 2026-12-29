@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Offline P11-C native 10-part MP3 audiobook pack acquisition verification driver.
 
-Stdlib-only local loopback verification (plus PATH ffmpeg/ffprobe for genuine
-tagged MP3 generation) for Monarr Audiobook 10-part MP3 edition selection
+FFmpeg generates tagged MP3 files for the test. The loopback daemon runs with
+no media helpers on PATH. The test checks selection for Monarr Audiobook 10-part MP3 edition
 through native POST /api/v1/library/{id}/interactive-search, wrong-narrator
 rejection, POST /api/v1/library/{id}/grab, loopback Torznab + qBittorrent v2
 completion, interruption at part 7 via destination conflict with watch_progress
@@ -306,6 +306,17 @@ def seed_watch_progress(
     expected: dict[str, tuple[str, float, float, int, str]] = {}
     conn = sqlite3.connect(str(db_path))
     try:
+        # macOS system SQLite can retain a zero-byte WAL and an SHM file
+        # after a clean write. Use an exclusive rollback journal just for
+        # this offline fixture edit, then restore the daemon's journal mode.
+        restore_wal = False
+        if sys.platform == "darwin":
+            lock_mode = conn.execute("PRAGMA locking_mode=EXCLUSIVE").fetchone()
+            assert lock_mode == ("exclusive",)
+            restore_wal = conn.execute("PRAGMA journal_mode").fetchone() == ("wal",)
+            if restore_wal:
+                journal = conn.execute("PRAGMA journal_mode=DELETE").fetchone()
+                assert journal == ("delete",)
         conn.execute("PRAGMA foreign_keys = ON")
         for idx, nid in enumerate(PARTIAL_PART_IDS, start=1):
             mf_id = node_to_mf[nid]
@@ -321,6 +332,9 @@ def seed_watch_progress(
             )
             expected[mf_id] = (PROGRESS_PROFILE, pos, dur, completed, updated_at)
         conn.commit()
+        if restore_wal:
+            journal = conn.execute("PRAGMA journal_mode=WAL").fetchone()
+            assert journal == ("wal",)
     finally:
         conn.close()
     vb.assert_no_sqlite_sidecars(db_path, context="after_seed_watch_progress")
@@ -518,15 +532,16 @@ def assert_complete_runtime_state(
     assert list(staging_dir.iterdir()) == [], f"{label}: unexpected files left in staging_dir"
 
 
-def verify_audiobook_pack_e2e(
-    binary: str, ffmpeg_bin: str, ffprobe_bin: str
-) -> None:
+def verify_audiobook_pack_e2e(binary: str, ffmpeg_bin: str) -> None:
     active_children: list[Any] = []
     root: Path | None = None
     fixture_valid: vta.LoopbackQbitTorznabFixture | None = None
     fixture_wrong: vta.LoopbackQbitTorznabFixture | None = None
     try:
         root, env, cwd = vmc.make_profile_env("monarr-audiobook-pack-")
+        # The fixture generator runs in Python's environment. The daemon
+        # and all its children get no external media tools.
+        env["PATH"] = str(Path(env["HOME"]) / "no-helpers")
         db_path = root / "data" / "monarr.db"
         port = vb.free_loopback_port()
         auth_token = secrets.token_hex(32)
@@ -540,8 +555,6 @@ def verify_audiobook_pack_e2e(
             port=port,
             auth_token=auth_token,
             db_path=db_path,
-            ffmpeg_bin=ffmpeg_bin,
-            ffprobe_bin=ffprobe_bin,
             fixture_port=0,
             book_catalog=True,
             acquisition_enabled=False,
@@ -625,8 +638,6 @@ def verify_audiobook_pack_e2e(
             port=port,
             auth_token=auth_token,
             db_path=db_path,
-            ffmpeg_bin=ffmpeg_bin,
-            ffprobe_bin=ffprobe_bin,
             fixture_port=fixture_valid.port,
             book_catalog=True,
             acquisition_enabled=True,
@@ -1330,10 +1341,9 @@ def main(argv: list[str] | None = None) -> int:
     args = vb.parse_args(sys.argv[1:] if argv is None else argv)
     binary = vb.validate_environment(args.binary)
     ffmpeg_bin = os.path.abspath(vac.resolve_binary("ffmpeg", "ffmpeg"))
-    ffprobe_bin = os.path.abspath(vac.resolve_binary("ffprobe", "ffprobe"))
     os.umask(0o077)
     verify_audiobook_pack_helpers_regression()
-    verify_audiobook_pack_e2e(binary, ffmpeg_bin, ffprobe_bin)
+    verify_audiobook_pack_e2e(binary, ffmpeg_bin)
     print("PASS all_audiobook_pack_e2e_checks", flush=True)
     return 0
 

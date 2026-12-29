@@ -17,6 +17,8 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 
+mod native;
+
 const MAX_CURATOR_OUTPUT_BYTES: usize = 64 * 1024;
 
 /// Strictly allowlisted CLI curator binary basenames (case-insensitive, optional `.exe`).
@@ -257,7 +259,38 @@ pub struct CurateRunReport {
 #[async_trait]
 pub trait CuratorBackend: Send + Sync {
     fn backend_label(&self) -> String;
-    async fn adjudicate(&self, prompt: &str) -> Result<String>;
+    async fn adjudicate(&self, _prompt: &str) -> Result<String> {
+        Err(MonarrError::Policy(
+            "this curator requires structured observations".into(),
+        ))
+    }
+
+    async fn review(
+        &self,
+        conflict: &HorizonConflictRow,
+        observations: &[HorizonObservationRow],
+        candidates: &[HorizonTitleRow],
+    ) -> Result<String> {
+        self.adjudicate(&build_conflict_prompt(conflict, observations, candidates))
+            .await
+    }
+
+    async fn apply(
+        &self,
+        db: &Database,
+        conflict: &HorizonConflictRow,
+        _observations: &[HorizonObservationRow],
+        decision: &CuratorDecision,
+    ) -> Result<()> {
+        apply_decision_to_db(
+            db,
+            conflict,
+            decision,
+            &self.backend_label(),
+            "resolved_llm",
+        )
+        .await
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -508,20 +541,7 @@ impl CliCuratorBackend {
 async fn kill_and_reap_curator_group(child: &mut tokio::process::Child) {
     #[cfg(unix)]
     if let Some(pid) = child.id().filter(|&p| p > 1) {
-        let pgid_arg = format!("-{pid}");
-        for kill_bin in ["/bin/kill", "/usr/bin/kill"] {
-            if std::path::Path::new(kill_bin).exists() {
-                let _ = Command::new(kill_bin)
-                    .env_clear()
-                    .args(["-KILL", "--", &pgid_arg])
-                    .stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .status()
-                    .await;
-                break;
-            }
-        }
+        monarr_core::process::kill_child_group(pid);
     }
     let _ = child.kill().await;
     let _ = tokio::time::timeout(Duration::from_secs(3), child.wait()).await;
@@ -660,6 +680,7 @@ impl CuratorBackend for OllamaHttpBackend {
 
 pub fn build_backend(cfg: &HorizonCuratorConfig) -> Result<Box<dyn CuratorBackend>> {
     match cfg.backend.trim().to_ascii_lowercase().as_str() {
+        "native" => Ok(Box::new(native::NativeCurator)),
         "agy" | "claude" | "codex" | "cli" => Ok(Box::new(CliCuratorBackend::for_preset(
             &cfg.backend.to_ascii_lowercase(),
             cfg,
@@ -672,7 +693,7 @@ pub fn build_backend(cfg: &HorizonCuratorConfig) -> Result<Box<dyn CuratorBacken
             "horizon curator backend is 'disabled'".into(),
         )),
         other => Err(MonarrError::Config(format!(
-            "unsupported horizon curator backend '{other}' (expected claude|codex|ollama|cli|http)"
+            "unsupported horizon curator backend '{other}' (expected native|agy|claude|codex|ollama|cli|http)"
         ))),
     }
 }
@@ -912,8 +933,7 @@ pub async fn run_curator_pass(
             });
             continue;
         }
-        let prompt = build_conflict_prompt(&conflict, &obs, &cands);
-        let raw_resp = match backend.adjudicate(&prompt).await {
+        let raw_resp = match backend.review(&conflict, &obs, &cands).await {
             Ok(s) => s,
             Err(e) => {
                 let err_msg = e.to_string();
@@ -998,15 +1018,7 @@ pub async fn run_curator_pass(
         }
 
         if !dry_run {
-            if let Err(e) = apply_decision_to_db(
-                db,
-                &conflict,
-                &decision,
-                &backend.backend_label(),
-                "resolved_llm",
-            )
-            .await
-            {
+            if let Err(e) = backend.apply(db, &conflict, &obs, &decision).await {
                 let err_msg = e.to_string();
                 let _ = db
                     .horizon_append_audit(

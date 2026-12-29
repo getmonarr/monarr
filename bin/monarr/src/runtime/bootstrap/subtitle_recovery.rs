@@ -211,9 +211,9 @@ async fn admit(
                 })
         })
     });
-    let (library_root, ffprobe_bin) = {
+    let library_root = {
         let full = rt.config.read().await;
-        let root = match item.kind {
+        match item.kind {
             MediaKind::Tv => Some(full.media.tv_root.clone()),
             MediaKind::Movie => Some(full.media.movie_root.clone()),
             _ => None,
@@ -227,19 +227,13 @@ async fn admit(
                 .cloned()
         })
         .or_else(|| full.storage.media_roots.first().cloned())
-        .unwrap_or_else(|| item.root_path.clone());
-        let ffprobe = if full.media.ffprobe_bin.trim().is_empty() {
-            std::path::PathBuf::from("ffprobe")
-        } else {
-            std::path::PathBuf::from(full.media.ffprobe_bin.trim())
-        };
-        (root, ffprobe)
+        .unwrap_or_else(|| item.root_path.clone())
     };
     let report = refresh_trusted_guarded(
         &rt.db,
         std::slice::from_ref(selected),
         &library_root,
-        &ffprobe_bin,
+        Path::new("native"),
         &policy,
         permitted,
     )

@@ -1,7 +1,7 @@
 use crate::{
     has_parent_dir_component, is_restricted_catalog_path, normalize_lexical_path,
-    normalize_path_key, read_dir_sorted, resolve_path_for_containment, should_skip_dir_name,
-    MediaManager,
+    normalize_path_key, read_dir_entries_sorted, resolve_path_for_containment,
+    should_skip_dir_name, MediaManager,
 };
 use chrono::Utc;
 #[cfg(feature = "movies")]
@@ -356,17 +356,36 @@ fn scan_dir_bounded(
     kind: MediaKind,
     out: &mut Vec<DiscoveredCandidate>,
 ) -> Result<()> {
-    let Some(entries) = read_dir_sorted(dir) else {
+    let Some(entries) = read_dir_entries_sorted(dir) else {
         return Err(MonarrError::Storage(
             "failed to read owned media directory".into(),
         ));
     };
-    for path in entries {
+    for (path, file_type) in entries {
         let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
         if should_skip_dir_name(fname) {
             continue;
+        }
+        // Avoid redundant lstat syscalls when DirEntry::file_type() already tells us
+        // this entry is a symlink, directory, or non-video regular file.
+        if let Some(ft) = file_type {
+            if ft.is_symlink() {
+                if is_video_candidate_name(&path) {
+                    out.push(DiscoveredCandidate::Held);
+                }
+                continue;
+            }
+            if ft.is_dir() {
+                if depth < max_depth && kind == MediaKind::Tv && !is_excluded_tv_subdir(fname) {
+                    scan_dir_bounded(&path, depth + 1, max_depth, kind, out)?;
+                }
+                continue;
+            }
+            if ft.is_file() && !is_video_candidate_name(&path) {
+                continue;
+            }
         }
         let meta = match std::fs::symlink_metadata(&path) {
             Ok(m) => m,

@@ -10,7 +10,7 @@ use crate::protocols::auth::{
     ct_eq_bytes, resolve_effective_stream_profile, unauthorized_response,
 };
 use crate::proxy::ingest_pipe::add_source_headers;
-use crate::proxy::{ClientConnectMeta, ClientStreamHandle, PassthroughGuard, SubscribeOutcome};
+use crate::proxy::{ClientConnectMeta, PassthroughGuard, SubscribeOutcome};
 use crate::LiveTvEngine;
 use axum::body::Body;
 use axum::extract::{Path as AxumPath, Query, State};
@@ -264,7 +264,7 @@ fn fmp4_head_response() -> Response {
     resp
 }
 
-fn set_fmp4_stream_headers(headers: &mut HeaderMap) {
+pub(crate) fn set_fmp4_stream_headers(headers: &mut HeaderMap) {
     headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("video/mp4"));
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     headers.insert("x-accel-buffering", HeaderValue::from_static("no"));
@@ -395,19 +395,123 @@ async fn open_live_fmp4_stream(
         Err(e) => return map_error_response(e),
     };
 
+    if mode == "remux" {
+        return web_transport_response(
+            &engine.config().ffmpeg_bin,
+            handle.into_byte_stream(),
+            remux_permit,
+            false,
+        )
+        .await;
+    }
     let args = build_live_fmp4_args("pipe:0", mode, hw_accel);
     spawn_ffmpeg_fmp4_response(
         &engine.config().ffmpeg_bin,
         &args,
         transcode_permit,
         remux_permit,
-        Fmp4PipeSource::LiveChannel(handle),
+        Fmp4PipeSource::LiveChannel(handle.into_byte_stream()),
     )
     .await
 }
 
+type TsSource = Pin<Box<dyn Stream<Item = std::io::Result<Bytes>> + Send>>;
+
+struct NativeWebStream {
+    source: TsSource,
+    mux: Option<crate::transport::live::Live>,
+    _permit: Option<OwnedSemaphorePermit>,
+}
+
+impl NativeWebStream {
+    async fn fragment(
+        &mut self,
+        mut replay: Option<&mut Vec<Bytes>>,
+    ) -> std::io::Result<Option<Bytes>> {
+        use std::io::Error;
+        let mut buffered = 0;
+        while let Some(mut mux) = self.mux.take() {
+            let chunk = self.source.next().await.transpose()?;
+            let end = chunk.is_none();
+            if let (Some(saved), Some(data)) = (&mut replay, &chunk) {
+                buffered += data.len();
+                saved.push(data.clone());
+                if buffered > 8 * 1024 * 1024 || saved.len() > 32768 {
+                    return Err(Error::other("no compatible TV program in startup buffer"));
+                }
+            }
+            let (mux, result) = tokio::task::spawn_blocking(move || {
+                let result = mux.push(chunk.as_deref());
+                (mux, result)
+            })
+            .await
+            .map_err(Error::other)?;
+            if !end {
+                self.mux = Some(mux);
+            }
+            if let Some(bytes) = result.map_err(Error::other)? {
+                return Ok(Some(Bytes::from(bytes)));
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// Startup is reversible. On incompatible media, replay every consumed byte
+/// into the compatibility muxer without opening a second provider connection.
+async fn web_transport_response(
+    bin: &str,
+    source: TsSource,
+    permit: Option<OwnedSemaphorePermit>,
+    virtual_channel: bool,
+) -> Response {
+    use std::io::Error;
+    let mut state = NativeWebStream {
+        source,
+        mux: Some(crate::transport::live::Live::new(virtual_channel)),
+        _permit: permit,
+    };
+    let mut replay = Vec::new();
+    let Ok(Ok(Some(first))) =
+        tokio::time::timeout(FFMPEG_STARTUP_TIMEOUT, state.fragment(Some(&mut replay))).await
+    else {
+        let source = futures::stream::iter(replay.into_iter().map(Ok)).chain(state.source);
+        let args = build_live_fmp4_args("pipe:0", "remux", monarr_core::config::HwAccelMode::None);
+        return spawn_ffmpeg_fmp4_response(
+            bin,
+            &args,
+            None,
+            state._permit,
+            Fmp4PipeSource::LiveChannel(Box::pin(source)),
+        )
+        .await;
+    };
+    let stream =
+        futures::stream::try_unfold((state, Some(first)), |(mut state, first)| async move {
+            let chunk = if first.is_some() {
+                first
+            } else {
+                tokio::time::timeout(FFMPEG_IDLE_CHUNK_TIMEOUT, state.fragment(None))
+                    .await
+                    .map_err(Error::other)??
+            };
+            Ok::<_, Error>(chunk.map(|bytes| (bytes, (state, None))))
+        });
+    let mut response = Response::new(Body::from_stream(stream));
+    set_fmp4_stream_headers(response.headers_mut());
+    response
+}
+
+#[cfg(unix)]
+pub(crate) async fn virtual_web_response(bin: &str, body: Body) -> Response {
+    let stream = body
+        .into_data_stream()
+        .map(|r| r.map_err(std::io::Error::other));
+    web_transport_response(bin, Box::pin(stream), None, true).await
+}
+
 enum Fmp4PipeSource {
-    LiveChannel(ClientStreamHandle),
+    LiveChannel(TsSource),
     VodResponse(reqwest::Response, PassthroughGuard),
     #[cfg(test)]
     Empty,
@@ -570,7 +674,7 @@ async fn spawn_ffmpeg_fmp4_response_with_timeouts(
     let feeder_handle = tokio::spawn(async move {
         match source {
             Fmp4PipeSource::LiveChannel(mut handle) => {
-                while let Some(chunk) = handle.next_chunk().await {
+                while let Some(Ok(chunk)) = handle.next().await {
                     if stdin.write_all(&chunk).await.is_err() {
                         break;
                     }
@@ -1026,6 +1130,16 @@ async fn open_vod_watch_stream(
             }
         }
         return out;
+    }
+
+    if mode == "remux" && matches!(resolved.container_ext.as_str(), "ts" | "mpegts") {
+        return web_transport_response(
+            &engine.config().ffmpeg_bin,
+            Box::pin(passthrough_byte_stream(resp, guard)),
+            remux_permit,
+            true,
+        )
+        .await;
     }
 
     let hw_accel = parse_hwaccel_override(None, engine.config().hw_accel);

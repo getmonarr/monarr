@@ -66,7 +66,7 @@ pub(super) fn archive(name: &str) -> bool {
     let ext = ext.to_ascii_lowercase();
     matches!(
         ext.as_str(),
-        "rar" | "7z" | "zip" | "tar" | "gz" | "tgz" | "xz" | "bz2" | "zst"
+        "rar" | "7z" | "zip" | "tar" | "gz" | "tgz" | "xz" | "bz2" | "zst" | "zstd" | "tzst"
     ) || stream::is_bzip_tar(name)
         || rar_continuation(&ext)
         || (ext.len() == 3 && ext.bytes().all(|b| b.is_ascii_digit()))
@@ -78,17 +78,12 @@ pub(super) fn parity(name: &str) -> bool {
 }
 
 pub(super) fn available(cfg: &UsenetConfig, tool: &str) -> bool {
+    if confined::native_subcommand(tool).is_none() {
+        return false;
+    }
     match cfg.processing.worker_dir.as_deref() {
         #[cfg(unix)]
-        Some(root) => {
-            use std::os::unix::fs::{FileTypeExt, PermissionsExt};
-            root.metadata()
-                .is_ok_and(|m| m.permissions().mode() & 0o077 == 0)
-                && root
-                    .join("worker.sock")
-                    .symlink_metadata()
-                    .is_ok_and(|m| m.file_type().is_socket())
-        }
+        Some(root) => super::worker::private_endpoint(root).is_ok(),
         #[cfg(not(unix))]
         Some(_) => false,
         None => confined::installed(tool),
@@ -105,16 +100,15 @@ pub(super) fn unavailable(cfg: &UsenetConfig, states: &[FileState]) -> Option<&'
         && !available(cfg, &cfg.processing.par2_bin)
     {
         Some("PAR2 verifier or its sandbox is unavailable, inputs retained")
-    } else if cfg.processing.archive_bin != "monarr-archive"
-        && names.clone().any(|n| zip_split(n).is_some())
-    {
-        Some("split ZIP requires the native archive worker, inputs retained")
-    } else if names
-        .into_iter()
-        .any(|n| archive(n) && !available(cfg, archive_tool(&cfg.processing.archive_bin, n)))
-    {
-        Some("archive helper or its sandbox is unavailable, inputs retained")
     } else {
+        for name in names.filter(|n| archive(n)) {
+            let Ok(tool) = archive_tool(&cfg.processing.archive_bin, name) else {
+                return Some("unsupported native archive format, inputs retained");
+            };
+            if !available(cfg, tool) {
+                return Some("archive helper or its sandbox is unavailable, inputs retained");
+            }
+        }
         None
     }
 }
@@ -256,29 +250,36 @@ pub(super) async fn input_hashes(
     path: &Path,
     cancel: &CancellationToken,
 ) -> Result<(String, u32, bool)> {
-    let mut file = File::open(path).await?;
-    let mut prefix = [0u8; 8];
-    let mut filled = 0;
-    let mut sha = Sha256::new();
-    let mut crc = 0;
-    let mut buf = vec![0u8; 256 * 1024];
-    loop {
-        let n = tokio::select! {
-            _ = cancel.cancelled() => return Err(policy("verification cancelled")),
-            res = file.read(&mut buf) => res?,
-        };
-        if n == 0 {
-            break;
+    let path = path.to_path_buf();
+    let cancel = cancel.clone();
+    tokio::task::spawn_blocking(move || -> Result<(String, u32, bool)> {
+        use std::io::Read;
+        let mut file = std::fs::File::open(&path)?;
+        let mut prefix = [0u8; 8];
+        let mut filled = 0;
+        let mut sha = Sha256::new();
+        let mut crc = 0;
+        let mut buf = vec![0u8; 256 * 1024];
+        loop {
+            if cancel.is_cancelled() {
+                return Err(policy("verification cancelled"));
+            }
+            let n = file.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            if filled < prefix.len() {
+                let take = n.min(prefix.len() - filled);
+                prefix[filled..filled + take].copy_from_slice(&buf[..take]);
+                filled += take;
+            }
+            sha.update(&buf[..n]);
+            crc = yenc::crc32_extend(crc, &buf[..n]);
         }
-        if filled < prefix.len() {
-            let take = n.min(prefix.len() - filled);
-            prefix[filled..filled + take].copy_from_slice(&buf[..take]);
-            filled += take;
-        }
-        sha.update(&buf[..n]);
-        crc = yenc::crc32_extend(crc, &buf[..n]);
-    }
-    Ok((hex::encode(sha.finalize()), crc, &prefix == b"PAR2\0PKT"))
+        Ok((hex::encode(sha.finalize()), crc, &prefix == b"PAR2\0PKT"))
+    })
+    .await
+    .map_err(|e| MonarrError::Internal(format!("input hash task failed: {e}")))?
 }
 
 /// Helper and stage-timing provenance persisted on a verified [`Promotion`]
@@ -420,7 +421,6 @@ async fn stage_inputs(
 ) -> Result<Inputs> {
     let mut inputs = Inputs::default();
     let mut payloads = Vec::new();
-    let mut hidden_parity = false;
     let mut total = 0u64;
     for (idx, state) in files.iter().enumerate() {
         let Some(name) = &state.sanitized_name else {
@@ -463,7 +463,6 @@ async fn stage_inputs(
             let staged = if named {
                 name.clone()
             } else {
-                hidden_parity = true;
                 format!("monarr-{:016x}.par2", rand::random::<u64>())
             };
             stage_file(&src, &work.join(&staged), bytes, digest, None, cancel).await?;
@@ -511,8 +510,7 @@ async fn stage_inputs(
         }
     }
     if let Some(plan) = plan {
-        let group_volumes = hidden_parity && cfg.processing.par2_bin != "monarr-par2";
-        plan.apply(work, &mut inputs, group_volumes, cancel).await?;
+        plan.apply(work, &mut inputs, cancel).await?;
     }
     Ok(inputs)
 }
@@ -558,48 +556,69 @@ async fn copy_input(
     if !meta.is_file() || meta.len() != size {
         return Err(policy("changed Usenet input"));
     }
-    let mut source = input.take(size.saturating_add(1));
-    tokio::select! {
-        biased;
-        _ = cancel.cancelled() => Err(policy("Usenet processing cancelled")),
-        copied = async {
-            if expected_digest.is_none() && fingerprint.is_none() {
-                return Ok(tokio::io::copy(&mut source, out).await?);
-            }
-            let mut sha = Sha256::new();
+    if expected_digest.is_none() && fingerprint.is_none() {
+        let mut source = input.take(size.saturating_add(1));
+        let copied = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(policy("Usenet processing cancelled")),
+            res = tokio::io::copy(&mut source, out) => res.map_err(MonarrError::from),
+        }?;
+        if copied != size {
+            return Err(policy("Usenet input changed during copy"));
+        }
+        return Ok(());
+    }
+    let src_std = input.into_std().await;
+    let out_std = out.try_clone().await?.into_std().await;
+    let want_digest = expected_digest.map(str::to_string);
+    let mut fp_owned = fingerprint.as_deref_mut().map(std::mem::take);
+    let cancel_tok = cancel.clone();
+    let (copied, updated_fp) =
+        tokio::task::spawn_blocking(move || -> Result<(u64, Option<Par2Hasher>)> {
+            use std::io::{Read, Write};
+            let mut source = src_std.take(size.saturating_add(1));
+            let mut dst = out_std;
+            let mut sha = want_digest.as_ref().map(|_| Sha256::new());
             let mut buf = vec![0u8; size.clamp(1, 256 * 1024) as usize];
             let mut copied = 0u64;
             loop {
-                let n = source.read(&mut buf).await?;
+                if cancel_tok.is_cancelled() {
+                    return Err(policy("Usenet processing cancelled"));
+                }
+                let n = source.read(&mut buf)?;
                 if n == 0 {
                     break;
                 }
-                if expected_digest.is_some() {
-                    sha.update(&buf[..n]);
+                if let Some(ref mut s) = sha {
+                    s.update(&buf[..n]);
                 }
-                if let Some(hash) = &mut fingerprint {
+                if let Some(ref mut hash) = fp_owned {
                     hash.update(&buf[..n]);
                 }
-                out.write_all(&buf[..n]).await?;
+                dst.write_all(&buf[..n])?;
                 copied += n as u64;
             }
-            if expected_digest.is_some_and(|expected| hex::encode(sha.finalize()) != expected) {
-                return Err(policy("finalized Usenet input digest changed"));
+            if let (Some(expected), Some(s)) = (want_digest.as_deref(), sha) {
+                if hex::encode(s.finalize()) != expected {
+                    return Err(policy("finalized Usenet input digest changed"));
+                }
             }
-            Ok(copied)
-        } => {
-            if copied? != size {
-                return Err(policy("Usenet input changed during copy"));
-            }
-            Ok(())
-        }
+            Ok((copied, fp_owned))
+        })
+        .await
+        .map_err(|e| MonarrError::Internal(format!("copy input task failed: {e}")))??;
+    if let (Some(dst_fp), Some(src_fp)) = (fingerprint, updated_fp) {
+        *dst_fp = src_fp;
     }
+    if copied != size {
+        return Err(policy("Usenet input changed during copy"));
+    }
+    Ok(())
 }
 
 #[derive(Default)]
 struct RecoverySet {
     seed: String,
-    volumes: Vec<String>,
     members: BTreeMap<[u8; 16], Par2Description>,
     protected: BTreeSet<[u8; 16]>,
     recovery_blocks: BTreeSet<u32>,
@@ -645,7 +664,6 @@ async fn recovery_sets(
             }
             let set = sets.entry(id).or_default();
             if pos == 0 {
-                set.volumes.push(file.clone());
                 if set.seed.is_empty() || file.len() < set.seed.len() {
                     set.seed.clone_from(file);
                 }
@@ -724,14 +742,6 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
-fn helper_label(tool: &str) -> String {
-    Path::new(tool)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or(tool)
-        .to_owned()
-}
-
 fn elapsed_ms(started: std::time::Instant) -> u64 {
     started.elapsed().as_millis().min(u64::MAX as u128) as u64
 }
@@ -786,11 +796,7 @@ async fn verify_sets(
             Some(0) => {}
             // The Rust verifier can also prove that misplaced source slices
             // are sufficient to restore a set with no recovery rows.
-            Some(1)
-                if cfg.processing.repair
-                    && (!set.recovery_blocks.is_empty()
-                        || cfg.processing.par2_bin == "monarr-par2") =>
-            {
+            Some(1) if cfg.processing.repair => {
                 check_space(dir, total)?;
                 let repair_start = std::time::Instant::now();
                 let repair_code = status("repair").await?;
@@ -916,166 +922,15 @@ impl Inventory {
     }
 }
 
-// Decide before decoding. A failed native integrity check must never
-// cause a second, more permissive decoder to retry the same input.
-fn archive_tool<'a>(configured: &'a str, name: &str) -> &'a str {
+// Revalidate after PAR2 repair, which may have restored an unseen volume.
+fn archive_tool(configured: &str, name: &str) -> Result<&'static str> {
     if configured != "monarr-archive" {
-        return configured;
+        return Err(policy("processing requires the native archive worker"));
     }
-    let lower = name.to_ascii_lowercase();
-    if [".zip", ".tar", ".tar.gz", ".tgz", ".tar.xz", ".rar", ".7z"]
-        .iter()
-        .any(|s| lower.ends_with(s))
-        || stream::is_bzip_tar(name)
-        || zip_split(name).is_some()
-        || lower.rsplit_once('.').is_some_and(|(stem, ext)| {
-            rar_continuation(ext)
-                || (stem.ends_with(".7z")
-                    && ext.len() == 3
-                    && ext.bytes().all(|b| b.is_ascii_digit()))
-        })
-    {
-        configured
-    } else {
-        "bsdtar"
+    if !monarr_archive::confinement::is_supported_native_archive(name) {
+        return Err(policy("unsupported native archive format, inputs retained"));
     }
-}
-
-async fn listing(
-    cfg: &UsenetConfig,
-    tool: &str,
-    dir: &Path,
-    args: &[&str],
-    cancel: &CancellationToken,
-) -> Result<String> {
-    let mut bytes = Vec::new();
-    let (status, _) = confined::run(
-        cfg.processing.worker_dir.as_deref(),
-        tool,
-        dir,
-        false,
-        args,
-        &mut bytes,
-        4 * 1024 * 1024,
-        cancel,
-    )
-    .await?;
-    if !status.success() {
-        return Err(policy(
-            "cannot list archive, unsupported, encrypted or incomplete set",
-        ));
-    }
-    String::from_utf8(bytes).map_err(|_| policy("archive contains non-UTF-8 names"))
-}
-
-fn parse_bsdtar_size(detail: &str, name: &str) -> Option<u64> {
-    let prefix = detail.strip_suffix(name)?.trim_end();
-    let tokens: Vec<&str> = prefix.split_ascii_whitespace().collect();
-    if tokens.len() < 4 {
-        return None;
-    }
-    let last = tokens[tokens.len() - 1];
-    let second = tokens[tokens.len() - 2];
-    let is_time_or_year = (last.contains(':')
-        && last.bytes().all(|b| b.is_ascii_digit() || b == b':'))
-        || (last.len() == 4 && last.bytes().all(|b| b.is_ascii_digit()));
-    if is_time_or_year
-        && second.contains('-')
-        && second.bytes().all(|b| b.is_ascii_digit() || b == b'-')
-    {
-        // ISO timestamp: "... <size> YYYY-MM-DD HH:MM <name>"
-        return tokens.get(tokens.len() - 3)?.parse::<u64>().ok();
-    }
-    if is_time_or_year && tokens.len() >= 5 {
-        // BSD/POSIX ls timestamp: "... <size> Mon DD HH:MM|YYYY <name>" or "... <size> DD Mon HH:MM|YYYY <name>"
-        let third = tokens[tokens.len() - 3];
-        let is_day_or_month = |s: &str| {
-            ((1..=2).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit()))
-                || (s.len() == 3 && s.bytes().all(|b| b.is_ascii_alphabetic()))
-        };
-        if is_day_or_month(second) && is_day_or_month(third) {
-            return tokens.get(tokens.len() - 4)?.parse::<u64>().ok();
-        }
-    }
-    tokens.get(4)?.parse::<u64>().ok()
-}
-
-async fn extract_external(
-    cfg: &UsenetConfig,
-    tool: &str,
-    dir: &Path,
-    archive_name: &str,
-    root: &Path,
-    inventory: &mut Inventory,
-    cancel: &CancellationToken,
-) -> Result<()> {
-    let names = listing(cfg, tool, dir, &["-tf", archive_name], cancel).await?;
-    let metadata = listing(cfg, tool, dir, &["-tvf", archive_name], cancel).await?;
-    if names.lines().count() != metadata.lines().count()
-        || names.lines().count() > cfg.processing.max_files
-    {
-        return Err(policy(
-            "inconsistent archive listing or file count exceeded",
-        ));
-    }
-    let mut count = 0;
-    let limit = cfg
-        .processing
-        .max_output_bytes
-        .min(regular(&dir.join(archive_name)).await?.saturating_mul(1000));
-    let before = inventory.used;
-    for (name, detail) in names.lines().zip(metadata.lines()) {
-        if detail.starts_with('d') {
-            check_relative(name.trim_end_matches('/'))?;
-            continue;
-        }
-        if !detail.starts_with('-') || !detail.ends_with(name) {
-            return Err(policy(
-                "archive contains a link, special file or ambiguous path",
-            ));
-        }
-        let path = inventory
-            .target(root, name, cfg.processing.max_files)
-            .await?;
-        let budget = limit.saturating_sub(inventory.used - before).min(
-            cfg.processing
-                .max_output_bytes
-                .saturating_sub(inventory.used),
-        );
-        let size =
-            parse_bsdtar_size(detail, name).ok_or_else(|| policy("missing archive length"))?;
-        if size > budget {
-            return Err(policy("archive expansion limit exceeded"));
-        }
-        check_space(root, size)?;
-        let mut output = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-            .await?;
-        let (status, written) = confined::run(
-            cfg.processing.worker_dir.as_deref(),
-            tool,
-            dir,
-            false,
-            &["-xOf", archive_name, "--", name],
-            &mut output,
-            size,
-            cancel,
-        )
-        .await?;
-        if !status.success() || written != size {
-            return Err(policy(
-                "archive extraction failed, encrypted, damaged or incomplete set",
-            ));
-        }
-        inventory.record(name, output, &path, None, cancel).await?;
-        count += 1;
-    }
-    if count == 0 {
-        return Err(policy("archive contains no files"));
-    }
-    Ok(())
+    Ok("monarr-archive")
 }
 
 /// Returns `true` for old-style RAR continuation volume extensions `.r00`..`.y99`
@@ -1176,20 +1031,15 @@ fn order_volumes(key: &str, parts: &mut BTreeMap<usize, String>) -> Result<()> {
 #[cfg(unix)]
 fn lock_worker(root: &Path, raw: &Path) -> Result<std::fs::File> {
     use rustix::fs::{flock, FlockOperation};
-    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+    use std::os::unix::fs::OpenOptionsExt;
     if raw.starts_with(root) || root.starts_with(raw) {
         return Err(policy("isolated worker must use a separate scratch root"));
     }
-    let file = std::fs::File::open(root)?;
-    if file.metadata()?.permissions().mode() & 0o077 != 0
-        || !root
-            .join("worker.sock")
-            .symlink_metadata()?
-            .file_type()
-            .is_socket()
-    {
-        return Err(policy("worker requires a private root and Unix socket"));
-    }
+    super::worker::private_endpoint(root)?;
+    let file = std::fs::File::options()
+        .read(true)
+        .custom_flags((rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::NOFOLLOW).bits() as i32)
+        .open(root)?;
     flock(&file, FlockOperation::NonBlockingLockExclusive)
         .map_err(|_| policy("Usenet worker directory is busy or cannot be locked"))?;
     for item in std::fs::read_dir(root)? {
@@ -1326,66 +1176,18 @@ pub(super) async fn prepare_with_passwords(
             return Err(policy("interrupted before archive extraction"));
         }
     }
-    let mut archive_helpers = BTreeSet::new();
     let extract_start = std::time::Instant::now();
     for (key, mut parts) in volumes {
         order_volumes(&key, &mut parts)?;
-        let tool = archive_tool(&cfg.processing.archive_bin, &parts[&1]);
-        archive_helpers.insert(helper_label(tool));
-        if tool == "monarr-archive" {
-            native::extract(
-                cfg,
-                dir,
-                &parts,
-                output.path(),
-                &mut inventory,
-                cancel,
-                &mut protection,
-            )
-            .await?;
-            continue;
-        }
-        // PAR2 can restore an initially absent part after unavailable().
-        // Disk-relative ZIP offsets cannot be decoded as a concatenation.
-        if zip_split(&parts[&1]).is_some() {
-            return Err(policy("split ZIP requires the native archive worker"));
-        }
-        if parts.len() > 1 && key.ends_with(".rar") {
-            return Err(policy("multipart RAR requires the native archive worker"));
-        }
-        let archive_name = if parts.len() == 1 {
-            parts[&1].clone()
-        } else {
-            let short_ext = key
-                .rsplit('.')
-                .next()
-                .filter(|e| {
-                    !e.is_empty() && e.len() <= 16 && e.bytes().all(|b| b.is_ascii_alphanumeric())
-                })
-                .unwrap_or("bin");
-            let joined = format!(".combined-{:016x}.{short_ext}", rand::random::<u64>());
-            let mut dest = fs::OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .open(dir.join(&joined))
-                .await?;
-            for part in parts.values() {
-                let path = dir.join(part);
-                let size = regular(&path).await?;
-                check_space(dir, size)?;
-                copy_input(&path, &mut dest, size, None, None, cancel).await?;
-            }
-            dest.flush().await?;
-            joined
-        };
-        extract_external(
+        archive_tool(&cfg.processing.archive_bin, &parts[&1])?;
+        native::extract(
             cfg,
-            tool,
             dir,
-            &archive_name,
+            &parts,
             output.path(),
             &mut inventory,
             cancel,
+            &mut protection,
         )
         .await?;
     }
@@ -1405,8 +1207,11 @@ pub(super) async fn prepare_with_passwords(
         .into_owned();
     let parity_checked = !inputs.sets.is_empty();
     let provenance = ProcessingProvenance {
-        par2_helper: parity_checked.then(|| helper_label(&cfg.processing.par2_bin)),
-        archive_helpers: archive_helpers.into_iter().collect(),
+        par2_helper: parity_checked.then(|| "monarr-par2".into()),
+        archive_helpers: unpacked
+            .then(|| "monarr-archive".to_owned())
+            .into_iter()
+            .collect(),
         repaired,
         verify_ms,
         repair_ms,
@@ -1433,6 +1238,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let raw = tempfile::tempdir().unwrap();
         let _listener = UnixListener::bind(dir.path().join("worker.sock")).unwrap();
+        std::fs::set_permissions(
+            dir.path().join("worker.sock"),
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
         assert!(lock_worker(dir.path(), raw.path()).is_err());
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -1476,6 +1286,9 @@ mod tests {
             "A.7z.001",
             "A.7z.002",
             "A.TAR.XZ",
+            "A.TAR.ZST",
+            "A.tar.zstd",
+            "A.TZST",
             "A.Tar.Bz2",
             "A.tbz",
             "A.tb2",
@@ -1484,9 +1297,26 @@ mod tests {
             "A.ZIP.002",
         ] {
             assert!(archive(name));
-            assert_eq!(archive_tool("monarr-archive", name), "monarr-archive");
-            assert_eq!(archive_tool("bsdtar", name), "bsdtar");
+            assert_eq!(
+                archive_tool("monarr-archive", name).unwrap(),
+                "monarr-archive"
+            );
+            assert!(archive_tool("bsdtar", name).is_err());
         }
+    }
+
+    #[test]
+    fn native_defaults_never_launch_external_decoders() {
+        let cfg = UsenetConfig::default();
+        assert_eq!(cfg.processing.par2_bin, "monarr-par2");
+        assert_eq!(
+            archive_tool(&cfg.processing.archive_bin, "a.zip").unwrap(),
+            "monarr-archive"
+        );
+        assert!(archive_tool(&cfg.processing.archive_bin, "a.zst").is_err());
+        assert!(archive_tool("bsdtar", "a.zst").is_err());
+        assert!(!available(&cfg, "par2"));
+        assert!(!available(&cfg, "/usr/bin/bsdtar"));
     }
 
     #[test]
@@ -1546,7 +1376,7 @@ mod tests {
                     ..Default::default()
                 });
             }
-            assert!(unavailable(&cfg, &states).unwrap().contains("split ZIP"));
+            assert!(unavailable(&cfg, &states).is_some());
             let err = prepare(&cfg, &root, "test", &states, &cancel)
                 .await
                 .unwrap_err();
@@ -1728,7 +1558,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    #[ignore = "requires bsdtar and platform process isolation"]
+    #[ignore = "requires bsdtar fixture generator, MONARR_TEST_WORKER_BIN and platform isolation"]
     async fn real_archive_rejects_links_quota_and_cancellation() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
@@ -1737,8 +1567,10 @@ mod tests {
             .unwrap();
         std::os::unix::fs::symlink("clip.mkv", root.join("link.mkv")).unwrap();
         let mut cfg = UsenetConfig::default();
-        for (file, limit, reason) in [("link.mkv", 1_000_000, "link"), ("clip.mkv", 1024, "limit")]
-        {
+        for (file, limit, reason) in [
+            ("link.mkv", 1_000_000, "archive"),
+            ("clip.mkv", 1024, "limit"),
+        ] {
             assert!(std::process::Command::new("bsdtar")
                 .args(["-cf", "release.zip", "--format", "zip", file])
                 .current_dir(&root)
@@ -1772,7 +1604,7 @@ mod tests {
     }
 
     #[test]
-    fn usn10_usn19_usn20_volumes_sample_filter_and_bsdtar_sizes() {
+    fn usn10_usn19_usn20_volumes_sample_filter() {
         assert_eq!(volume("Movie.s00").unwrap(), ("movie.rar".into(), 102));
         assert_eq!(volume("Movie.y99").unwrap(), ("movie.rar".into(), 801));
         assert_eq!(volume("Movie.z01").unwrap(), ("movie.zip".into(), 1));
@@ -1789,20 +1621,5 @@ mod tests {
         assert!(media("Unsampled.2021.mkv"));
         assert!(!media("Sample/movie-sample.mkv"));
         assert!(!media("movie.sample.mkv"));
-
-        assert_eq!(
-            parse_bsdtar_size(
-                "-rw-r--r-- 0 alice Domain Users 12345 Dec 20 01:08 movie.mkv",
-                "movie.mkv"
-            ),
-            Some(12345)
-        );
-        assert_eq!(
-            parse_bsdtar_size(
-                "-rw-r--r-- 0 0 0 9876 2026-12-20 01:08 my file.mkv",
-                "my file.mkv"
-            ),
-            Some(9876)
-        );
     }
 }

@@ -948,26 +948,12 @@ fn read_linux_proc_statm_rss() -> Option<u64> {
 
 pub fn read_process_rss_bytes() -> Option<u64> {
     #[cfg(target_os = "linux")]
-    if let Some(rss) = read_linux_proc_statm_rss() {
-        return Some(rss);
-    }
-    let pid = std::process::id().to_string();
-    let out = std::process::Command::new("ps")
-        .args(["-o", "rss=", "-p", &pid])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let kb = String::from_utf8_lossy(&out.stdout)
-        .trim()
-        .parse::<u64>()
-        .ok()?;
-    Some(kb.saturating_mul(1024))
+    return read_linux_proc_statm_rss();
+    #[cfg(not(target_os = "linux"))]
+    monarr_core::process::rss_bytes()
 }
 
-/// Async RSS lookup that preserves the Linux `/proc/self/statm` fast path and runs
-/// the blocking `ps` subprocess on `tokio::task::spawn_blocking` on non-Linux hosts.
+/// Keep native process enumeration off the async executor.
 pub async fn read_process_rss_bytes_async() -> Option<u64> {
     #[cfg(target_os = "linux")]
     if let Some(rss) = read_linux_proc_statm_rss() {

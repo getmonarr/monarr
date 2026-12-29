@@ -1,4 +1,4 @@
-use crate::torrent_attempts::unique_owner;
+use crate::torrent_attempts::{unique_owner, unique_owners_batch};
 use crate::{
     collect_rows, parse_rfc3339_opt_utc, parse_rfc3339_utc, BlocklistEntryRow, Database,
     GuardianAuditLogEntry, RacerFilterRow, TorrentAttempt, TrackerAccountStateRecord,
@@ -526,21 +526,80 @@ impl Database {
                                WHERE active=1 AND info_hash IS NOT NULL
                        )"
                 ).map_err(|e| MonarrError::Database(e.to_string()))?;
-                let mut accepted = Vec::new();
-                for binding in collect_rows(&mut stmt, [json], map_raw_transfer_binding)? {
-                    let hash = &binding.1;
-                    let owner = match unique_owner(conn, hash) {
-                        Ok(Some(owner)) if owner.job_id == binding.0 => owner,
-                        Ok(_) | Err(MonarrError::Policy(_)) => continue,
-                        Err(e) => return Err(e),
+                let candidates = collect_rows(&mut stmt, [json], map_raw_transfer_binding)?;
+                if candidates.is_empty() {
+                    return Ok(Vec::new());
+                }
+                let unique_hashes: Vec<&str> = {
+                    let mut seen = std::collections::HashSet::with_capacity(candidates.len());
+                    candidates
+                        .iter()
+                        .map(|b| b.1.as_str())
+                        .filter(|h| seen.insert(*h))
+                        .collect()
+                };
+                let hashes_json = serde_json::to_string(&unique_hashes)
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let mut owners = unique_owners_batch(conn, &hashes_json)?;
+                let mut accepted_pairs: Vec<(TorrentAttempt, RawTransferBindingTuple)> =
+                    Vec::with_capacity(candidates.len());
+                let mut slot_keys: Vec<(&str, &str)> = Vec::with_capacity(candidates.len());
+                for binding in candidates {
+                    let owner = match owners.get(&binding.1) {
+                        Some(Some(owner)) if owner.job_id == binding.0 => owner.clone(),
+                        _ => continue,
                     };
                     // Preserve the indexed, trimmed title check from the individual path.
-                    if is_release_blocked_in_tx(conn, None, None, None, &binding.5, None, None, None)? {
+                    if is_release_blocked_in_tx(
+                        conn,
+                        None,
+                        None,
+                        None,
+                        &binding.5,
+                        None,
+                        None,
+                        None,
+                    )? {
                         continue;
                     }
-                    let slots = query_target_slots(conn, hash, Some(&owner.job_id))?;
-                    accepted.push((owner, binding, slots));
+                    accepted_pairs.push((owner, binding));
                 }
+                if accepted_pairs.is_empty() {
+                    return Ok(Vec::new());
+                }
+                owners.clear();
+                for (owner, binding) in &accepted_pairs {
+                    slot_keys.push((binding.1.as_str(), owner.job_id.as_str()));
+                }
+                let slot_keys_json = serde_json::to_string(&slot_keys)
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let batch_slots = query_transfer_file_bindings(
+                    conn,
+                    "SELECT f.info_hash, f.file_index, f.relative_path, f.size_bytes, f.catalog_item_id,
+                            f.catalog_node_id, f.media_file_id, f.dev, f.ino, f.match_source, f.confidence,
+                            f.imported_at, f.updated_at
+                     FROM json_each(?1) q
+                     JOIN transfer_file_bindings f
+                       ON f.info_hash = json_extract(q.value, '$[0]')
+                      AND f.binding_id = json_extract(q.value, '$[1]')
+                     WHERE (f.binding_id = '' OR EXISTS (
+                         SELECT 1 FROM transfer_bindings b WHERE b.id = f.binding_id AND b.state != 'held'
+                     ))
+                     ORDER BY f.info_hash ASC, f.file_index ASC, f.binding_id ASC",
+                    params![slot_keys_json],
+                )?;
+                let mut slots_by_hash: HashMap<String, Vec<RawTransferFileBindingTuple>> =
+                    HashMap::new();
+                for slot in batch_slots {
+                    slots_by_hash.entry(slot.0.clone()).or_default().push(slot);
+                }
+                let accepted = accepted_pairs
+                    .into_iter()
+                    .map(|(owner, binding)| {
+                        let slots = slots_by_hash.remove(&binding.1).unwrap_or_default();
+                        (owner, binding, slots)
+                    })
+                    .collect();
                 Ok(accepted)
             }).await?;
             for (owner, binding, slots) in raw {
@@ -555,7 +614,7 @@ impl Database {
     /// Returns normalized lowercase transfer hashes that have any restricted,
     /// missing, or unrecognized catalog association across both binding tables.
     pub async fn restricted_transfer_hashes(&self) -> Result<std::collections::HashSet<String>> {
-        self.with_conn(|conn| {
+        self.with_conn_background(|conn| {
             let mut stmt = conn
                 .prepare_cached(
                     "SELECT DISTINCT LOWER(TRIM(b.info_hash)), c.kind

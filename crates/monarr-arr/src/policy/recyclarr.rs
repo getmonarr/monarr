@@ -655,17 +655,19 @@ impl PolicySyncEngine {
         }
 
         let mut desired_trash_ids: Vec<String> = Vec::new();
+        let mut desired_trash_set: HashSet<String> = HashSet::new();
         for blk in &requested_cf_blocks {
             for tid in &blk.trash_ids {
-                if !desired_trash_ids.contains(tid) {
+                if desired_trash_set.insert(tid.clone()) {
                     desired_trash_ids.push(tid.clone());
                 }
             }
         }
         let mut desired_profile_trash_ids: Vec<String> = Vec::new();
+        let mut desired_profile_trash_set: HashSet<String> = HashSet::new();
         for qp in &requested_profiles {
             if let Some(ref tid) = qp.trash_id {
-                if !desired_profile_trash_ids.contains(tid) {
+                if desired_profile_trash_set.insert(tid.clone()) {
                     desired_profile_trash_ids.push(tid.clone());
                 }
             }
@@ -858,7 +860,11 @@ impl PolicySyncEngine {
                     .fetch_metadata(&config.source_repo, tree_ref, github_token)
                     .await?;
                 let domain_paths = metadata.for_kind(is_movie);
-                if let Some(meta_entry) = tree.entries.iter().find(|e| e.path == "metadata.json") {
+                let tree_entry_by_path: HashMap<
+                    &str,
+                    &crate::policy::trash_client::TrashTreeEntry,
+                > = tree.entries.iter().map(|e| (e.path.as_str(), e)).collect();
+                if let Some(meta_entry) = tree_entry_by_path.get("metadata.json") {
                     next_file_shas.insert(meta_entry.path.clone(), meta_entry.sha.clone());
                 }
 
@@ -878,14 +884,14 @@ impl PolicySyncEngine {
                         .await?;
                     for (path, val) in qp_fetched {
                         if let Some(tid) = val.get("trash_id").and_then(Value::as_str) {
-                            if desired_profile_trash_ids.iter().any(|d| d == tid) {
+                            if desired_profile_trash_set.contains(tid) {
                                 for cf_tid in guide_format_ids(&val) {
-                                    if !desired_trash_ids.iter().any(|x| x == cf_tid) {
+                                    if desired_trash_set.insert(cf_tid.to_string()) {
                                         desired_trash_ids.push(cf_tid.to_string());
                                     }
                                 }
                                 fetched_trash_profiles.insert(tid.to_string(), val);
-                                if let Some(e) = tree.entries.iter().find(|te| te.path == path) {
+                                if let Some(e) = tree_entry_by_path.get(path.as_str()) {
                                     next_file_shas.insert(path, e.sha.clone());
                                 }
                             }
@@ -928,12 +934,12 @@ impl PolicySyncEngine {
                     for (path, val) in fetched {
                         match CustomFormat::from_canonical_or_arr_json(&val, config.kind) {
                             Ok(ccf) => {
-                                if let Some(e) = tree.entries.iter().find(|te| te.path == path) {
+                                if let Some(e) = tree_entry_by_path.get(path.as_str()) {
                                     next_file_shas.insert(path.clone(), e.sha.clone());
                                 }
                                 if let Some(ref tid) = ccf.trash_id {
                                     if desired_trash_ids.is_empty()
-                                        || desired_trash_ids.iter().any(|d| d == tid)
+                                        || desired_trash_set.contains(tid.as_str())
                                     {
                                         fetched_cfs.insert(tid.clone(), ccf);
                                     }
@@ -976,9 +982,7 @@ impl PolicySyncEngine {
                                 match parse_trash_quality_sizes_json(&val, config.kind, ratio) {
                                     Ok(defs) => {
                                         fetched_qdefs = Some(defs);
-                                        if let Some(e) =
-                                            tree.entries.iter().find(|te| te.path == *path)
-                                        {
+                                        if let Some(e) = tree_entry_by_path.get(path.as_str()) {
                                             next_file_shas.insert(path.clone(), e.sha.clone());
                                         }
                                     }
@@ -1004,7 +1008,7 @@ impl PolicySyncEngine {
                         {
                             Ok(val) => {
                                 fetched_naming_val = Some(val);
-                                if let Some(e) = tree.entries.iter().find(|te| te.path == *path) {
+                                if let Some(e) = tree_entry_by_path.get(path.as_str()) {
                                     next_file_shas.insert(path.clone(), e.sha.clone());
                                 }
                             }
@@ -1027,7 +1031,7 @@ impl PolicySyncEngine {
         // A pinned preview answers a 304 without the profile download above, so the
         // formats that guide profiles list have to be added here as well.
         for tid in fetched_trash_profiles.values().flat_map(guide_format_ids) {
-            if !desired_trash_ids.iter().any(|known| known == tid) {
+            if desired_trash_set.insert(tid.to_string()) {
                 desired_trash_ids.push(tid.to_string());
             }
         }

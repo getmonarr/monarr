@@ -994,7 +994,7 @@ def run_trial(binary: str, *, worker_dir_arg: str | None = None) -> None:
         cfg_path = root / "monarr.toml"
         web_port = vab.free_loopback_port()
         env = vab.private_env(tmp_dir, home_dir)
-        worker_dir, worker_daemon = vta.resolve_worker_dir(
+        worker_dir = vta.resolve_worker_dir(
             binary, worker_dir_arg, env=env, cwd=root
         )
 
@@ -1212,12 +1212,8 @@ def run_trial(binary: str, *, worker_dir_arg: str | None = None) -> None:
         except Exception as exc:
             raise SystemExit(format_sanitized_failure(step, exc)) from None
         finally:
-            try:
-                if daemon is not None:
-                    daemon.stop()
-            finally:
-                if worker_daemon is not None:
-                    worker_daemon.stop()
+            if daemon is not None:
+                daemon.stop()
 
 
 def main(argv: list[str] | None = None) -> int:

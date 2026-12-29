@@ -8,13 +8,13 @@ fn nzb_file(name: &str, parts: &[(u32, usize, &str)]) -> String {
 }
 
 #[tokio::test]
-#[ignore = "requires real local par2, bsdtar and platform process isolation"]
+#[ignore = "requires par2/bsdtar fixture generators, sandbox and MONARR_TEST_WORKER_BIN"]
 async fn real_par2_late_parity_recovers_zip_and_commits_exact_outputs() {
     late_parity_zip(false, false).await;
 }
 
 #[tokio::test]
-#[ignore = "requires real local par2, bsdtar and platform process isolation"]
+#[ignore = "requires par2/bsdtar fixture generators, sandbox and MONARR_TEST_WORKER_BIN"]
 async fn real_par2_late_parity_recovers_zip_from_hidden_recovery_volumes() {
     late_parity_zip(false, true).await;
 }
@@ -334,6 +334,17 @@ async fn native_par2_interrupt_after_repair_before_extract_resumes_with_saved_ar
     ));
 }
 
+// Legacy configs must use the same Rust workers even when independent
+// fixture generators are available on the test host.
+fn use_legacy_settings(cfg: &mut UsenetConfig) {
+    let mut settings = serde_json::to_value(&cfg.processing).unwrap();
+    settings["archive_bin"] = "bsdtar".into();
+    settings["par2_bin"] = "par2".into();
+    cfg.processing = serde_json::from_value(settings).unwrap();
+    assert_eq!(cfg.processing.archive_bin, "monarr-archive");
+    assert_eq!(cfg.processing.par2_bin, "monarr-par2");
+}
+
 fn use_native_helpers(cfg: &mut UsenetConfig) {
     assert!(
         confined::executable("monarr-par2").is_some(),
@@ -439,6 +450,8 @@ async fn late_parity_zip(native: bool, hidden: bool) {
     cfg.processing.repair = true;
     if native {
         use_native_helpers(&mut cfg);
+    } else {
+        use_legacy_settings(&mut cfg);
     }
     let db = Database::open(&dir.path().join("jobs.db")).unwrap();
     let bus = EventBus::default();
@@ -803,7 +816,7 @@ async fn native_zip_volumes_preserve_disk_order_and_raw_inputs() {
 }
 
 #[tokio::test]
-#[ignore = "requires real bsdtar with 7zip support and platform process isolation"]
+#[ignore = "requires bsdtar fixture generator, sandbox and MONARR_TEST_WORKER_BIN"]
 async fn pending_split_7z_resumes_after_enable_without_refetch() {
     pending_split_7z(false).await;
 }
@@ -890,6 +903,8 @@ async fn pending_split_7z(native: bool) {
     cfg.processing.enabled = true;
     if native {
         use_native_helpers(&mut cfg);
+    } else {
+        use_legacy_settings(&mut cfg);
     }
     cfg.servers.clear();
     #[cfg(unix)]
@@ -1034,7 +1049,7 @@ async fn native_stored_rar4_verifies_payload_before_promotion() {
 }
 
 #[tokio::test]
-#[ignore = "requires bsdtar with RAR support and platform process isolation"]
+#[ignore = "requires sandbox and MONARR_TEST_WORKER_BIN"]
 async fn real_stored_rar_requires_all_volumes_in_order() {
     stored_rar_volumes(false).await;
 }
@@ -1060,6 +1075,8 @@ async fn stored_rar_volumes(native: bool) {
     cfg.processing.enabled = true;
     if native {
         use_native_helpers(&mut cfg);
+    } else {
+        use_legacy_settings(&mut cfg);
     }
     let cancel = CancellationToken::new();
     for (names, valid) in [
@@ -2042,8 +2059,8 @@ fn w11_prepare_native_or_report_hold() -> Option<confined::IsolationCapabilityRe
     #[cfg(target_os = "linux")]
     if w11_native_isolation_required() {
         assert!(
-            report.linux_bwrap_supported,
-            "Linux direct /usr/bin/bwrap must be present when MONARR_TEST_HOOK_ISOLATION=1: {report:?}"
+            report.direct_sandbox_installed,
+            "Linux archive isolation must be available: {report:?}"
         );
     }
     #[cfg(target_os = "macos")]
@@ -2089,11 +2106,14 @@ async fn w11_held_with_inputs_and_platform_isolation_report() {
     }
     #[cfg(target_os = "linux")]
     {
-        assert_eq!(report.direct_sandbox, "bwrap");
+        assert!(matches!(
+            report.direct_sandbox,
+            "landlock+seccomp" | "bwrap"
+        ));
         if w11_native_isolation_required() {
             assert!(
-                report.linux_bwrap_supported,
-                "MONARR_TEST_HOOK_ISOLATION=1 requires /usr/bin/bwrap on Linux"
+                report.direct_sandbox_installed,
+                "Linux archive isolation unavailable"
             );
         }
     }

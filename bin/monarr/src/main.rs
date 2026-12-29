@@ -1,4 +1,6 @@
 mod auto_triage;
+#[cfg(unix)]
+mod container;
 #[cfg(feature = "edge")]
 mod edge;
 mod email;
@@ -6,6 +8,7 @@ mod email_template;
 #[cfg(feature = "mediaserver")]
 mod external_library;
 mod globe;
+mod healthcheck;
 mod helper_check;
 #[cfg(feature = "media-music")]
 mod lidarr_preview;
@@ -24,11 +27,17 @@ mod readarr_preview;
 mod reader_check;
 #[cfg(any(feature = "media-books", feature = "media-illustrated"))]
 mod reader_delivery;
+mod remux;
 mod runtime;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod snapshot;
+#[cfg(feature = "native-speech")]
+mod speech;
+#[cfg(target_os = "linux")]
+mod supervisor;
 #[cfg(feature = "swarm")]
 mod swarm_cli;
+mod terminal;
 #[cfg(feature = "bt-external")]
 mod transfer_check;
 mod transition;
@@ -37,6 +46,8 @@ mod transition;
     any(feature = "media-tv", feature = "media-movies")
 ))]
 mod tv_check;
+#[cfg(target_os = "linux")]
+mod worker_limits;
 
 #[cfg(target_env = "musl")]
 #[global_allocator]
@@ -72,6 +83,51 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Copy tracks to MP4 or MKV without decoding or replacing the source.
+    Remux { input: PathBuf, output: PathBuf },
+    /// Fully decode recorded audio and video in Rust and print a JSON summary.
+    MediaVerify { input: PathBuf },
+    /// Validate one bound audiobook or compute the compressed Matroska audio digest.
+    #[cfg(unix)]
+    #[command(hide = true)]
+    MediaEvidence {
+        #[arg(value_parser = ["mp3", "m4b", "mkv"])]
+        kind: String,
+    },
+    /// Encode the first video, copying the other selected tracks, to MP4 or MKV.
+    MediaTranscode {
+        input: PathBuf,
+        output: PathBuf,
+        #[arg(long, default_value = "h264", value_parser = ["h264", "hevc", "av1", "vp9", "copy"])]
+        codec: String,
+        #[arg(long)]
+        quality: Option<u8>,
+        #[arg(long)]
+        preset: Option<String>,
+        /// Convert tagged BT.2020 PQ or HLG video to SDR H.264.
+        #[arg(long)]
+        tone_map: bool,
+        /// Retain these zero-based input stream indices in source order.
+        #[arg(long, value_delimiter = ',')]
+        streams: Vec<usize>,
+        #[arg(long, hide = true)]
+        container: Option<String>,
+    },
+    /// Export mono speech (.wav), stereo AAC (.aac) or all-intra video (.h264).
+    MediaExport {
+        input: PathBuf,
+        output: PathBuf,
+        #[arg(long)]
+        audio_track: Option<usize>,
+    },
+    /// Inspect one local Calibre record through a read-only SQLite connection.
+    #[cfg(feature = "media-books")]
+    CalibreInspect { library: PathBuf, book_id: u64 },
+    #[cfg(feature = "native-speech")]
+    #[command(hide = true)]
+    SpeechWorker { model: PathBuf, language: String },
+    /// Check the local daemon's /readyz endpoint using the MONARR_BIND port.
+    Healthcheck,
     /// Run the pure-Rust Monarr edge reverse proxy (never opens SQLite).
     #[cfg(feature = "edge")]
     Edge {
@@ -96,7 +152,16 @@ enum Commands {
     },
     #[cfg(all(unix, feature = "usenet"))]
     #[command(hide = true)]
-    UsenetWorker,
+    UsenetWorker {
+        #[arg(long)]
+        healthcheck: bool,
+    },
+    #[cfg(all(target_os = "linux", feature = "archive"))]
+    #[command(hide = true)]
+    ArchiveSandboxProbe {
+        #[arg(long)]
+        repair: bool,
+    },
     #[cfg(all(unix, feature = "archive"))]
     #[command(hide = true)]
     UsenetArchive {
@@ -432,7 +497,7 @@ enum Commands {
     /// Optional read-only transfer qualification from one stdin JSON target (no config or writes)
     #[cfg(feature = "bt-external")]
     TransferCheck,
-    /// Resolve and invoke configured enabled ffmpeg, ffprobe, and par2 version checks (explicit, read-only)
+    /// Show built-in support, configured dependencies and the enabled FFmpeg probe (read-only)
     HelperCheck,
     /// Strictly offline, read-only preview of a bounded Lidarr JSON export (no network, DB, or writes)
     #[cfg(feature = "media-music")]
@@ -477,7 +542,7 @@ enum Commands {
         #[command(subcommand)]
         action: external_library::ExternalLibraryCommands,
     },
-    /// Inspect or deliver reading progress to an opt-in external Komga or Audiobookshelf reader
+    /// Inspect or deliver books and progress to opted-in Calibre, Komga or Audiobookshelf servers
     #[cfg(any(feature = "media-books", feature = "media-illustrated"))]
     ReaderDelivery(reader_delivery::ReaderDeliveryArgs),
     /// Internal isolated overlay renderer worker (reads JSON from stdin, writes JSON to stdout)
@@ -1097,12 +1162,12 @@ enum HorizonCommands {
         #[arg(long, default_value_t = 50)]
         limit: usize,
     },
-    /// Run bounded LLM curator over open Horizon conflicts (dry-run by default; pass --apply to write)
+    /// Review open Horizon conflicts. Defaults to preview. Use --apply to write.
     Curate {
         /// Apply validated high-confidence decisions to SQLite (omit for safe dry-run)
         #[arg(long)]
         apply: bool,
-        /// One-shot backend override (agy | claude | codex | ollama | cli | http)
+        /// One-shot backend override (native | agy | claude | codex | ollama | cli | http)
         #[arg(long)]
         backend: Option<String>,
         #[arg(long)]
@@ -1164,6 +1229,14 @@ fn configured_worker_threads(constrained_256m: bool) -> usize {
 }
 
 fn main() -> Result<()> {
+    #[cfg(target_os = "linux")]
+    if std::process::id() == 1 {
+        std::process::exit(supervisor::run()?);
+    }
+    #[cfg(unix)]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("container-init")) {
+        return container::run(std::env::args_os().skip(2).collect());
+    }
     // Reject raw Mycelium credentials before clap can echo an unexpected argument.
     #[cfg(feature = "swarm")]
     if std::env::args_os()
@@ -1173,6 +1246,109 @@ fn main() -> Result<()> {
         swarm_cli::reject_cli_arg_tokens(std::env::args_os().skip(1))?;
     }
     let cli = Cli::parse();
+    if let Commands::MediaTranscode {
+        input,
+        output,
+        codec,
+        quality,
+        preset,
+        tone_map,
+        streams,
+        container,
+    } = &cli.command
+    {
+        let format = container
+            .as_deref()
+            .or_else(|| output.extension().and_then(|e| e.to_str()))
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let mut opts = monarr_probe::transcode::Options::new(codec, &format)?;
+        opts.quality = *quality;
+        opts.preset = preset.clone();
+        opts.tone_map = *tone_map;
+        opts.streams = streams.clone();
+        #[cfg(unix)]
+        if input == std::path::Path::new("-") && output == std::path::Path::new("-") {
+            remux::limit_worker()?;
+            let source = std::fs::File::from(rustix::io::dup(std::io::stdin())?);
+            let mut dest = std::fs::File::from(rustix::io::dup(std::io::stdout())?);
+            anyhow::ensure!(
+                dest.metadata()?.is_file(),
+                "transcode worker requires a seekable output"
+            );
+            monarr_probe::transcode::convert(source, &mut dest, &opts, || false)?;
+            return Ok(());
+        }
+        anyhow::ensure!(
+            container.is_none(),
+            "output extension selects the container"
+        );
+        return remux::transcode(input, output, &opts);
+    }
+    #[cfg(unix)]
+    if let Commands::MediaEvidence { kind } = &cli.command {
+        remux::limit_worker()?;
+        let file = std::fs::File::from(rustix::io::dup(std::io::stdin())?);
+        match monarr_probe::evidence::inspect(file, kind, || false) {
+            Ok(proof) => println!("{proof}"),
+            Err(e) => {
+                // Only a fixed refusal code can cross the worker boundary. Decoder
+                // diagnostics may contain untrusted media tags or local paths.
+                if let Some(err) = e.downcast_ref::<std::io::Error>() {
+                    if matches!(
+                        err.to_string().as_str(),
+                        "chapter ends after audio stream" | "chapter ends after decoded audio"
+                    ) {
+                        println!("chapter_out_of_bounds");
+                    }
+                }
+                anyhow::bail!("native media verification declined");
+            }
+        }
+        return Ok(());
+    }
+    if let Commands::MediaVerify { input } = &cli.command {
+        #[cfg(unix)]
+        let file = if input == std::path::Path::new("-") {
+            remux::limit_worker()?;
+            std::fs::File::from(rustix::io::dup(std::io::stdin())?)
+        } else {
+            monarr_probe::regular_file_nofollow(input)?
+                .ok_or_else(|| anyhow::anyhow!("refusing symlink input"))?
+        };
+        #[cfg(not(unix))]
+        let file = monarr_probe::regular_file_nofollow(input)?
+            .ok_or_else(|| anyhow::anyhow!("refusing symlink input"))?;
+        let report = monarr_probe::verify::verify(file, || false)?;
+        println!("{report}");
+        return Ok(());
+    }
+    #[cfg(feature = "media-books")]
+    if let Commands::CalibreInspect { library, book_id } = &cli.command {
+        let record = monarr_arr::domains::reader_calibre::inspect_local_book(library, *book_id)?;
+        println!("{record}");
+        return Ok(());
+    }
+    if let Commands::MediaExport {
+        input,
+        output,
+        audio_track,
+    } = &cli.command
+    {
+        return remux::export(input, output, *audio_track);
+    }
+    if let Commands::Remux { input, output } = &cli.command {
+        return remux::run(input, output);
+    }
+    #[cfg(feature = "native-speech")]
+    if let Commands::SpeechWorker { model, language } = &cli.command {
+        #[cfg(target_os = "linux")]
+        worker_limits::speech(model)?;
+        return speech::run(model, language);
+    }
+    if matches!(&cli.command, Commands::Healthcheck) {
+        return healthcheck::run();
+    }
     // Run the edge gateway without touching SQLite or ControlPlane so it survives daemon drains/restarts.
     #[cfg(feature = "edge")]
     if let Commands::Edge {
@@ -1197,6 +1373,10 @@ fn main() -> Result<()> {
         );
     }
     // Keep confined codecs out of the Tokio runtime, settings, vault and DB.
+    #[cfg(all(target_os = "linux", feature = "archive"))]
+    if let Commands::ArchiveSandboxProbe { repair } = &cli.command {
+        return monarr_archive::confinement::linux_sandbox_probe(*repair);
+    }
     #[cfg(all(unix, feature = "archive"))]
     if let Commands::UsenetArchive { args } = &cli.command {
         return monarr_archive::archive_worker(args);
@@ -1208,7 +1388,10 @@ fn main() -> Result<()> {
             // never trigger the parent's write-enabled repair pass.
             std::process::exit(monarr_archive::parity_worker(args).unwrap_or(3).into())
         }
-        Commands::UsenetWorker => {
+        Commands::UsenetWorker { healthcheck } => {
+            if *healthcheck {
+                return Ok(monarr_usenet::worker_healthcheck()?);
+            }
             return Ok(tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?
@@ -1410,14 +1593,27 @@ fn sanitize_video_migration_reverse_summary(
 
 async fn async_main(cli: Cli) -> Result<()> {
     match cli.command {
+        #[cfg(unix)]
+        Commands::MediaEvidence { .. } => unreachable!(),
+        Commands::Remux { .. }
+        | Commands::MediaExport { .. }
+        | Commands::MediaVerify { .. }
+        | Commands::MediaTranscode { .. } => unreachable!(),
+        #[cfg(feature = "media-books")]
+        Commands::CalibreInspect { .. } => unreachable!(),
+        #[cfg(feature = "native-speech")]
+        Commands::SpeechWorker { .. } => unreachable!(),
+        Commands::Healthcheck => unreachable!("readiness is checked before bootstrap"),
         #[cfg(feature = "edge")]
         Commands::Edge { .. } => unreachable!("edge gateway runs before DB bootstrap"),
+        #[cfg(all(target_os = "linux", feature = "archive"))]
+        Commands::ArchiveSandboxProbe { .. } => unreachable!("sandbox probe runs before bootstrap"),
         #[cfg(all(unix, feature = "archive"))]
         Commands::UsenetArchive { .. } => {
             unreachable!("worker modes are dispatched before bootstrap")
         }
         #[cfg(all(unix, feature = "usenet"))]
-        Commands::UsenetWorker | Commands::UsenetPar2 { .. } => {
+        Commands::UsenetWorker { .. } | Commands::UsenetPar2 { .. } => {
             unreachable!("worker modes are dispatched before bootstrap")
         }
         #[cfg(all(unix, feature = "reader-check"))]
@@ -2226,7 +2422,9 @@ async fn async_main(cli: Cli) -> Result<()> {
                 );
             }
             if summary.core_tasks_aborted > 0 {
-                tracing::warn!("Monarr closed both databases after some background tasks stopped early");
+                tracing::warn!(
+                    "Monarr closed both databases after some background tasks stopped early"
+                );
             } else {
                 info!("Monarr stopped and closed both databases");
             }
@@ -3897,31 +4095,9 @@ fn read_secret_input(key: &str, from_stdin: bool) -> Result<monarr_core::Zeroizi
         );
     }
 
-    struct EchoGuard(bool);
-    impl Drop for EchoGuard {
-        fn drop(&mut self) {
-            if self.0 {
-                let _ = std::process::Command::new("stty")
-                    .arg("echo")
-                    .stdin(std::process::Stdio::inherit())
-                    .status();
-                eprintln!();
-            }
-        }
-    }
-
-    let stty_ok = std::process::Command::new("stty")
-        .arg("-echo")
-        .stdin(std::process::Stdio::inherit())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
-    if !stty_ok {
-        anyhow::bail!(
-            "hidden TTY echo is unavailable (`stty -echo` failed); pass `--from-stdin` instead"
-        );
-    }
-    let _guard = EchoGuard(true);
+    let _guard = crate::terminal::EchoGuard::hide().map_err(|_| {
+        anyhow::anyhow!("hidden TTY echo is unavailable; pass `--from-stdin` instead")
+    })?;
     eprint!("Enter secret value for '{key}' (input hidden): ");
     let _ = std::io::stderr().flush();
 
@@ -6565,9 +6741,9 @@ mod tests {
         assert_eq!(check_res["db_healthy"], true);
         #[cfg(feature = "media-library")]
         {
-            assert_eq!(check_res["media_probe"]["available"], false);
-            assert_eq!(check_res["media_probe"]["degraded"], true);
-            assert_eq!(check_res["media_probe"]["mode"], "header-only fallback");
+            assert_eq!(check_res["media_probe"]["available"], true);
+            assert_eq!(check_res["media_probe"]["degraded"], false);
+            assert_eq!(check_res["media_probe"]["mode"], "native");
         }
 
         let main_bak = dir.join("hot-main.db");

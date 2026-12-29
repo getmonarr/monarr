@@ -256,6 +256,9 @@ fn selector_quality(v: &Value, itag: u32) -> Option<u8> {
 }
 
 fn parse_format(v: &Value, is_progressive: bool) -> Option<NativeStreamFormat> {
+    if v.get("drmFamilies").is_some() || v.get("licenseInfos").is_some() {
+        return None;
+    }
     let url = v.get("url").and_then(Value::as_str)?.trim().to_string();
     if url.is_empty() {
         return None;
@@ -350,6 +353,15 @@ pub fn parse_innertube_player_response(
         .and_then(|m| m.get("playerMicroformatRenderer"))
         .unwrap_or(&Value::Null);
 
+    if vd
+        .get("videoId")
+        .and_then(Value::as_str)
+        .is_some_and(|id| id != video_id)
+    {
+        return Err(MonarrError::Policy(
+            "YouTube returned a different video.".into(),
+        ));
+    }
     let title = vd
         .get("title")
         .and_then(Value::as_str)
@@ -455,18 +467,201 @@ pub async fn fetch_player_info(
     http: &reqwest::Client,
     url_or_id: &str,
 ) -> Result<NativePlayerMetadata> {
+    fetch_player_language(http, url_or_id, None).await
+}
+
+fn matches_audio_track(format: &Value, language: &str) -> bool {
+    if format["mimeType"]
+        .as_str()
+        .is_some_and(|mime| mime.starts_with("video/"))
+    {
+        return true;
+    }
+    format["audioTrack"]["id"]
+        .as_str()
+        .and_then(|id| id.split(['.', '-']).next())
+        .is_some_and(|code| code.eq_ignore_ascii_case(language))
+}
+
+pub(super) async fn fetch_player_language(
+    http: &reqwest::Client,
+    url_or_id: &str,
+    language: Option<&str>,
+) -> Result<NativePlayerMetadata> {
+    fetch_for_job(http, url_or_id, language, None, None).await
+}
+
+pub(super) async fn fetch_for_job(
+    http: &reqwest::Client,
+    url_or_id: &str,
+    language: Option<&str>,
+    watch: Option<&Value>,
+    endpoint: Option<&str>,
+) -> Result<NativePlayerMetadata> {
     let video_id = extract_video_id(url_or_id).ok_or_else(|| {
         MonarrError::Parse(format!(
             "could not extract YouTube video ID from '{url_or_id}'"
         ))
     })?;
-    fetch_player_data(
-        http,
-        INNERTUBE_PLAYER_URL,
-        &video_id,
-        parse_innertube_player_response,
+    let parse = |id: &str, agent: &str, response: &Value| {
+        let Some(code) = language else {
+            return parse_innertube_player_response(id, agent, response);
+        };
+        // Progressive streams cannot prove an independent audio identity.
+        let mut filtered = response.clone();
+        if let Some(sd) = filtered
+            .get_mut("streamingData")
+            .and_then(Value::as_object_mut)
+        {
+            sd.remove("formats");
+            if let Some(formats) = sd.get_mut("adaptiveFormats").and_then(Value::as_array_mut) {
+                formats.retain(|format| matches_audio_track(format, code));
+                if !formats.iter().any(|f| {
+                    f["mimeType"]
+                        .as_str()
+                        .is_some_and(|mime| mime.starts_with("audio/"))
+                }) {
+                    return Err(MonarrError::Policy(format!(
+                        "No confirmed {code} audio track."
+                    )));
+                }
+            }
+        }
+        parse_innertube_player_response(id, agent, &filtered)
+    };
+    // A manifest may be the only source of direct URLs. Keep the original
+    // player identity, duration and policy checks when adding its tracks.
+    let resolve = |id: &str, agent: &str, response: &Value| match parse(id, agent, response) {
+        Ok(meta) => Ok(Ok(meta)),
+        Err(err)
+            if response["playabilityStatus"]["status"] == "OK"
+                && response["videoDetails"]["videoId"] == id
+                && response["streamingData"]["dashManifestUrl"].is_string()
+                && !matches!(err, MonarrError::Policy(_)) =>
+        {
+            Ok(Err((response.clone(), agent.to_owned())))
+        }
+        Err(err) => Err(err),
+    };
+    let candidate =
+        match watch.and_then(|response| resolve(&video_id, "Mozilla/5.0", response).ok()) {
+            Some(data) => data,
+            None => {
+                fetch_player_data(
+                    http,
+                    endpoint.unwrap_or(INNERTUBE_PLAYER_URL),
+                    &video_id,
+                    resolve,
+                )
+                .await?
+            }
+        };
+    let (mut player, agent) = match candidate {
+        Ok(meta) => return Ok(meta),
+        Err(data) => data,
+    };
+    let url = validate_youtube_cdn_url(
+        player["streamingData"]["dashManifestUrl"]
+            .as_str()
+            .unwrap_or_default(),
+    )?;
+    let response =
+        send_youtube_cdn_get_with_redirects(http, &url, &agent, None, Duration::from_secs(20))
+            .await?;
+    if !response.status().is_success() {
+        return Err(MonarrError::Network("DASH manifest unavailable".into()));
+    }
+    let base = response.url().clone();
+    let bytes = monarr_kernel::http::read_bounded_bytes(response, 2 * 1024 * 1024).await?;
+    let xml = std::str::from_utf8(&bytes)
+        .map_err(|_| MonarrError::Parse("Invalid DASH encoding".into()))?;
+    player["streamingData"]["adaptiveFormats"] = Value::Array(dash_files(xml, &base)?);
+    parse(&video_id, &agent, &player)
+}
+
+/// A single-file DASH representation is a complete MP4. Its indexRange
+/// describes the index only, not the media bytes to download.
+fn dash_files(xml: &str, base: &reqwest::Url) -> Result<Vec<Value>> {
+    let unsupported =
+        || MonarrError::Policy("Expected clear, static, single-file MP4 DASH tracks.".into());
+    if xml.contains("ContentProtection")
+        || xml.contains("SegmentTemplate")
+        || xml.contains("SegmentList")
+    {
+        return Err(unsupported());
+    }
+    let manifest = containr::dash::parse_mpd(xml).map_err(|_| unsupported())?;
+    let [period] = manifest.periods.as_slice() else {
+        return Err(unsupported());
+    };
+    if manifest.mpd_type != containr::dash::MpdType::Static {
+        return Err(unsupported());
+    }
+    let root = match manifest.base_url.as_deref() {
+        Some(url) => base.join(url).map_err(|_| unsupported())?,
+        None => base.clone(),
+    };
+    let mut formats = Vec::new();
+    let mut ids = HashSet::new();
+    for set in &period.adaptation_sets {
+        let Some(mime @ ("audio/mp4" | "video/mp4")) = set.mime_type.as_deref() else {
+            continue;
+        };
+        for rep in &set.representations {
+            if formats.len() >= 256
+                || rep
+                    .init_segment
+                    .as_ref()
+                    .is_some_and(|init| init.uri.is_some())
+            {
+                return Err(unsupported());
+            }
+            let url = root
+                .join(rep.base_url.as_deref().ok_or_else(unsupported)?)
+                .map_err(|_| unsupported())?;
+            validate_youtube_cdn_url(url.as_str())?;
+            let id = rep.id.parse::<u32>().map_err(|_| unsupported())?;
+            if !ids.insert(id) || id == 0 || rep.codecs.is_empty() {
+                return Err(unsupported());
+            }
+            let mut format = json!({"itag":id,"url":url.as_str(),"bitrate":rep.bandwidth,"mimeType":format!("{mime}; codecs=\"{}\"",rep.codecs.join(", "))});
+            if let Some(width) = rep.width {
+                format["width"] = json!(width);
+            }
+            if let Some(height) = rep.height {
+                format["height"] = json!(height);
+            }
+            if let Some((n, d)) = rep.frame_rate.filter(|(_, d)| *d != 0) {
+                format["fps"] = json!((n as f64 / d as f64).round() as u32);
+            }
+            if let Some(lang) = set.lang.as_ref().filter(|_| mime == "audio/mp4") {
+                format["audioTrack"] = json!({"id":lang});
+            }
+            formats.push(format);
+        }
+    }
+    if formats.is_empty() {
+        return Err(unsupported());
+    }
+    Ok(formats)
+}
+
+#[test]
+fn static_dash_files_obey_cdn_and_protection_policy() {
+    let url = reqwest::Url::parse("https://example.googlevideo.com/playlist.mpd").unwrap();
+    let xml = r#"<MPD type="static"><Period><AdaptationSet mimeType="audio/mp4" lang="en"><Representation id="140" bandwidth="128000" codecs="mp4a.40.2"><BaseURL>audio.mp4</BaseURL><SegmentBase indexRange="1-20"/></Representation></AdaptationSet></Period></MPD>"#;
+    let rows = dash_files(xml, &url).unwrap();
+    assert_eq!(rows[0]["url"], "https://example.googlevideo.com/audio.mp4");
+    assert!(dash_files(
+        &xml.replace("audio.mp4", "https://invalid.example/file"),
+        &url
     )
-    .await
+    .is_err());
+    assert!(dash_files(
+        &xml.replace("<Period>", "<Period><ContentProtection/>"),
+        &url
+    )
+    .is_err());
 }
 
 /// Resolve a selected search result without requiring a playable media stream.
@@ -622,6 +817,13 @@ async fn fetch_player_data<T>(
         }
     }
 
+    // Use the public watch page only for the production endpoint, never for
+    // a caller-specified player. The same identity and format checks apply.
+    if player_url == INNERTUBE_PLAYER_URL {
+        if let Some((_, player)) = monarr_kernel::youtube::watch_player(video_id).await {
+            return parse(video_id, "Mozilla/5.0", &player);
+        }
+    }
     Err(MonarrError::Network(format!(
         "youtube_innertube: all player clients failed for {video_id}: {}",
         errors.join("; ")
@@ -1022,6 +1224,9 @@ async fn send_youtube_cdn_get_with_redirects(
     ))
 }
 
+#[cfg(test)]
+tokio::task_local! { pub(super) static TEST_CDN: reqwest::Url; }
+
 /// Download a DASH/progressive media URL in bounded 8 MiB HTTP Range chunks with retries.
 pub async fn download_stream_chunked<F>(
     ctx: StreamDownloadCtx<'_>,
@@ -1040,6 +1245,10 @@ where
         cancel,
     } = ctx;
     let validated_url = validate_youtube_cdn_url(url)?;
+    #[cfg(test)]
+    let validated_url = TEST_CDN
+        .try_with(|base| base.join(validated_url.path()).unwrap())
+        .unwrap_or(validated_url);
     let mut file = tokio::fs::File::create(dest).await.map_err(|e| {
         MonarrError::Storage(format!(
             "failed creating stream temp file '{}': {e}",

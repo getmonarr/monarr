@@ -79,7 +79,7 @@ pub fn is_archive_name(name: &str) -> bool {
     let ext = ext.to_ascii_lowercase();
     matches!(
         ext.as_str(),
-        "rar" | "7z" | "zip" | "tar" | "gz" | "tgz" | "xz" | "bz2" | "zst"
+        "rar" | "7z" | "zip" | "tar" | "gz" | "tgz" | "xz" | "bz2" | "zst" | "zstd" | "tzst"
     ) || stream::is_bzip_tar(name)
         || rar_continuation(&ext)
         || (ext.len() == 3 && ext.bytes().all(|b| b.is_ascii_digit()))
@@ -98,6 +98,7 @@ pub fn is_supported_native_archive(name: &str) -> bool {
         .iter()
         .any(|s| lower.ends_with(s))
         || stream::is_bzip_tar(name)
+        || stream::is_zstd_tar(name)
         || zip_split(name).is_some()
     {
         return true;
@@ -289,6 +290,28 @@ pub fn rename_exclusive(from: &Path, to: &Path) -> Result<bool> {
     }
 }
 
+/// Require a private endpoint owned by this daemon before staging inputs.
+/// The connected client and server also verify peer credentials before I/O.
+#[cfg(unix)]
+pub fn private_worker_endpoint(root: &Path) -> io::Result<()> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let dir = root.symlink_metadata()?;
+    let socket = root.join("worker.sock").symlink_metadata()?;
+    let uid = rustix::process::geteuid().as_raw();
+    if !dir.is_dir()
+        || !socket.file_type().is_socket()
+        || dir.uid() != uid
+        || socket.uid() != uid
+        || (dir.mode() | socket.mode()) & 0o077 != 0
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "private archive worker required",
+        ));
+    }
+    Ok(())
+}
+
 /// Map reserved selector tool names to Monarr's isolated subcommands.
 pub fn native_subcommand(tool: &str) -> Option<&'static str> {
     match tool {
@@ -314,29 +337,84 @@ fn canonical_executable(path: PathBuf) -> Option<PathBuf> {
     Some(path)
 }
 
-fn executable_in_paths(tool: &Path, search_path: &std::ffi::OsStr) -> Option<PathBuf> {
-    std::env::split_paths(search_path)
-        .filter(|p| p.is_absolute())
-        .find_map(|dir| canonical_executable(dir.join(tool)))
+/// Only the two native operations can resolve a worker executable. The
+/// explicit override is supplied by integration-test harnesses only.
+pub fn executable_path(tool: &str, test_worker_bin: Option<&Path>) -> Option<PathBuf> {
+    native_subcommand(tool)?;
+    let candidate = match test_worker_bin {
+        Some(worker) if worker.is_absolute() => worker.to_owned(),
+        Some(_) => return None,
+        None => std::env::current_exe().ok()?,
+    };
+    canonical_executable(candidate)
 }
 
-/// Resolve an executable path for a helper selector (`monarr-archive` never searches `PATH`).
-pub fn executable_path(tool: &str, test_worker_bin: Option<&Path>) -> Option<PathBuf> {
-    let path = Path::new(tool);
-    if native_subcommand(tool).is_some() {
-        let candidate = if let Some(worker) = test_worker_bin.filter(|p| p.is_absolute()) {
-            worker.to_owned()
-        } else {
-            std::env::current_exe().ok()?
-        };
-        canonical_executable(candidate)
-    } else if path.is_absolute() {
-        canonical_executable(path.to_owned())
-    } else if path.components().count() == 1 {
-        executable_in_paths(path, &std::env::var_os("PATH")?)
-    } else {
-        None
+#[cfg(target_os = "linux")]
+pub(crate) const LINUX_SANDBOX_MARKER: &str = "monarr-landlock-v1";
+
+/// Subprocess-only capability check. No real job or credentials are opened.
+#[cfg(target_os = "linux")]
+pub fn linux_sandbox_probe(repair: bool) -> Result<()> {
+    crate::linux_sandbox::probe(&crate::scratch()?, repair)
+}
+
+#[cfg(target_os = "linux")]
+fn probe_child(cmd: &mut std::process::Command) -> bool {
+    use std::process::Stdio;
+    let Ok(mut child) = helper_environment(cmd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
     }
+}
+
+/// Both policies must pass in real, disposable Monarr children. The actual
+/// worker installs the policy again on every invocation, before parsing.
+#[cfg(target_os = "linux")]
+pub fn native_linux_available(program: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    static CACHED: std::sync::OnceLock<(PathBuf, bool)> = std::sync::OnceLock::new();
+    let (probed, supported) = CACHED.get_or_init(|| {
+        let passed = [false, true].into_iter().all(|repair| {
+            let Ok(dir) = tempfile::Builder::new()
+                .prefix(".processing-")
+                .permissions(std::fs::Permissions::from_mode(0o700))
+                .tempdir()
+            else {
+                return false;
+            };
+            let mut cmd = std::process::Command::new(program);
+            cmd.current_dir(dir.path()).arg("archive-sandbox-probe");
+            if repair {
+                cmd.arg("--repair");
+            }
+            probe_child(&mut cmd)
+        });
+        (program.to_owned(), passed)
+    });
+    *supported && program == probed
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn native_linux_available(_: &Path) -> bool {
+    false
 }
 
 /// Return a cached smoke-probe verdict for native host process sandboxing (`sandbox-exec` on macOS,
@@ -349,7 +427,7 @@ pub fn probe_native_sandbox_capability() -> std::result::Result<(), String> {
         .get_or_init(|| {
             #[cfg(target_os = "macos")]
             {
-                if executable_path("/usr/bin/sandbox-exec", None).is_some() {
+                if canonical_executable("/usr/bin/sandbox-exec".into()).is_some() {
                     Ok(())
                 } else {
                     Err("macOS /usr/bin/sandbox-exec is not available".to_string())
@@ -357,7 +435,7 @@ pub fn probe_native_sandbox_capability() -> std::result::Result<(), String> {
             }
             #[cfg(target_os = "linux")]
             {
-                let Some(bwrap) = executable_path("/usr/bin/bwrap", None) else {
+                let Some(bwrap) = canonical_executable("/usr/bin/bwrap".into()) else {
                     return Err(
                         "Linux /usr/bin/bwrap is not installed; install bubblewrap or configure `usenet-worker` (`docker-compose.usenet.yml`)"
                             .to_string(),
@@ -386,19 +464,10 @@ pub fn probe_native_sandbox_capability() -> std::result::Result<(), String> {
                     .arg(&bwrap)
                     .arg("/helper")
                     .args(["--dev", "/dev", "--", "/helper", "--version"]);
-                helper_environment(&mut cmd);
-                match cmd.output() {
-                    Ok(out) if out.status.success() => Ok(()),
-                    Ok(out) => {
-                        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                        Err(format!(
-                            "Linux `bwrap --unshare-all` sandbox probe failed ({status}: {stderr}); unprivileged Docker blocks CLONE_NEWUSER (EPERM) — run the `usenet-worker` sidecar (`docker-compose.usenet.yml` / `worker_dir`) or enable user namespaces",
-                            status = out.status
-                        ))
-                    }
-                    Err(err) => Err(format!(
-                        "failed spawning `/usr/bin/bwrap` sandbox smoke probe: {err}"
-                    )),
+                if probe_child(&mut cmd) {
+                    Ok(())
+                } else {
+                    Err("Linux bwrap sandbox probe failed or timed out; configure an isolated usenet-worker (worker_dir) or enable user namespaces".into())
                 }
             }
             #[cfg(not(any(target_os = "macos", target_os = "linux")))]
@@ -409,10 +478,62 @@ pub fn probe_native_sandbox_capability() -> std::result::Result<(), String> {
         .clone()
 }
 
-/// Return true if both the platform sandbox launcher (including a live `bwrap --unshare-all`
-/// userns capability check on Linux) and `tool` binary are usable.
+/// A usable native parser must also have a proven isolation boundary.
 pub fn sandbox_installed(tool: &str, test_worker_bin: Option<&Path>) -> bool {
-    probe_native_sandbox_capability().is_ok() && executable_path(tool, test_worker_bin).is_some()
+    executable_path(tool, test_worker_bin).is_some_and(|program| {
+        native_linux_available(&program) || probe_native_sandbox_capability().is_ok()
+    })
+}
+
+/// For the dedicated networkless worker container only. Keep its outer
+/// isolation on older kernels. Apply the same per-job protection inside
+/// the container when the kernel supports the required filesystem policy.
+#[cfg(unix)]
+pub fn dedicated_worker_command(
+    tool: &str,
+    test_worker_bin: Option<&Path>,
+) -> Result<std::process::Command> {
+    let subcommand = native_subcommand(tool).ok_or_else(|| anyhow::anyhow!("unknown worker"))?;
+    let program = executable_path(tool, test_worker_bin)
+        .ok_or_else(|| anyhow::anyhow!("native worker unavailable"))?;
+    let mut cmd = std::process::Command::new(program);
+    helper_environment(&mut cmd);
+    cmd.arg(subcommand);
+    #[cfg(target_os = "linux")]
+    if crate::linux_sandbox::sidecar_supported()? {
+        cmd.arg(LINUX_SANDBOX_MARKER);
+    }
+    Ok(cmd)
+}
+
+/// Launch only an internal archive or PAR2 operation. Other consumers of
+/// confined_std_command, such as user hooks, never use this in-child policy.
+pub fn confined_native_command(
+    tool: &str,
+    test_worker_bin: Option<&Path>,
+    dir: &Path,
+    writable: bool,
+) -> Result<std::process::Command> {
+    let subcommand = native_subcommand(tool).ok_or_else(|| anyhow::anyhow!("unknown worker"))?;
+    ensure!(
+        !writable || tool == "monarr-par2",
+        "read-only archive worker"
+    );
+    let program = executable_path(tool, test_worker_bin)
+        .ok_or_else(|| anyhow::anyhow!("native worker unavailable"))?;
+    let dir = dir.canonicalize()?;
+    #[cfg(target_os = "linux")]
+    if native_linux_available(&program) {
+        let mut cmd = std::process::Command::new(program);
+        helper_environment(&mut cmd);
+        cmd.current_dir(dir)
+            .arg(subcommand)
+            .arg(LINUX_SANDBOX_MARKER);
+        return Ok(cmd);
+    }
+    let mut cmd = confined_std_command(&program, &dir, writable)?;
+    cmd.current_dir(dir).arg(subcommand);
+    Ok(cmd)
 }
 
 /// Strip inherited environment and force single-threaded deterministic worker allocation.
@@ -833,25 +954,14 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn executable_path_skips_non_executable_files_in_path() -> Result<()> {
-        use std::os::unix::fs::PermissionsExt;
-        let tmp = tempfile::tempdir()?;
-        let first_dir = tmp.path().join("first");
-        let second_dir = tmp.path().join("second");
-        std::fs::create_dir(&first_dir)?;
-        std::fs::create_dir(&second_dir)?;
-        let non_exec = first_dir.join("tool");
-        std::fs::write(&non_exec, b"not executable")?;
-        std::fs::set_permissions(&non_exec, std::fs::Permissions::from_mode(0o644))?;
-        let exec = second_dir.join("tool");
-        std::fs::write(&exec, b"#!/bin/sh\n")?;
-        std::fs::set_permissions(&exec, std::fs::Permissions::from_mode(0o755))?;
-        let search = std::env::join_paths([&first_dir, &second_dir])?;
+    fn executable_path_rejects_external_tools_and_paths() {
+        for tool in ["bsdtar", "/usr/bin/bsdtar", "par2", "/bin/sh", "monarr"] {
+            assert!(executable_path(tool, None).is_none());
+        }
         assert_eq!(
-            executable_in_paths(Path::new("tool"), &search),
-            Some(exec.canonicalize()?)
+            executable_path("monarr-archive", None),
+            std::env::current_exe().and_then(std::fs::canonicalize).ok()
         );
-        Ok(())
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]

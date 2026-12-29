@@ -2,7 +2,7 @@
 """Opt-in disposable real-daemon P09 subtitle track sync verification driver.
 
 Exercises authenticated `POST /api/v1/subtitles/sync` with `track_id`,
-`PostProcessJobKind::SubtitleSync` execution with real `ffmpeg`/`ffprobe`,
+`PostProcessJobKind::SubtitleSync` execution with native audio decoding and no tools on PATH,
 `GET /api/v1/postprocess/jobs`, `GET /api/v1/subtitles/history`, and
 `GET /api/v1/subtitles/items/{id}/tracks` over ephemeral loopback.
 
@@ -19,7 +19,6 @@ import json
 import os
 import re
 import secrets
-import shutil
 import sqlite3
 import struct
 import subprocess as sp
@@ -303,22 +302,11 @@ class LoopbackSubtitleProviderServer:
         return None
 
 
-def require_ffmpeg_tools():
-    ffmpeg_bin = shutil.which("ffmpeg")
-    ffprobe_bin = shutil.which("ffprobe")
-    if not ffmpeg_bin or not ffprobe_bin:
-        raise SystemExit("real ffmpeg and ffprobe must be available on PATH")
-    return str(Path(ffmpeg_bin).resolve()), str(Path(ffprobe_bin).resolve())
-
-
-def build_private_env(tmp_dir, home_dir, ffmpeg_bin, ffprobe_bin, mock_provider_url=None):
+def build_private_env(tmp_dir, home_dir, mock_provider_url=None):
     env = vb.private_env(tmp_dir, home_dir)
-    extra_dirs = []
-    for tool_path in (ffmpeg_bin, ffprobe_bin):
-        parent = str(Path(tool_path).parent)
-        if parent not in extra_dirs:
-            extra_dirs.append(parent)
-    env["PATH"] = os.pathsep.join(extra_dirs + ["/usr/bin", "/bin"])
+    empty_bin = tmp_dir / "no-executables"
+    empty_bin.mkdir(mode=0o700, exist_ok=True)
+    env["PATH"] = str(empty_bin)
     if mock_provider_url:
         env["MONARR_TEST_OPENSUBTITLES_BASE"] = mock_provider_url
         env["MONARR_TEST_SUBDL_API_BASE"] = mock_provider_url
@@ -333,8 +321,6 @@ def write_subtitle_sync_config(
     port,
     auth_token,
     db_path,
-    ffmpeg_bin,
-    ffprobe_bin,
 ):
     data_dir = profile_root / "data"
     tv_root = profile_root / "tv"
@@ -403,13 +389,9 @@ staging_dir="{staging_dir}"
 [media]
 tv_root="{tv_root}"
 movie_root="{movie_root}"
-ffprobe_bin="{ffprobe_bin}"
 auto_import_on_complete=false
 tv_automation_enabled=false
 movie_automation_enabled=false
-
-[arr.feeds]
-ffmpeg_bin="{ffmpeg_bin}"
 
 [arr.subtitles]
 enabled=true
@@ -465,44 +447,6 @@ def write_pulse_wav(wav_path, shift_ms):
     wav_path.write_bytes(header + pcm_data)
 
 
-def create_synthetic_clip(ffmpeg_bin, work_dir, video_path):
-    wav_path = work_dir / "pulses.wav"
-    write_pulse_wav(wav_path, EXPECTED_OFFSET_MS)
-    sp.run(
-        [
-            ffmpeg_bin,
-            "-nostdin",
-            "-hide_banner",
-            "-v",
-            "error",
-            "-y",
-            "-f",
-            "lavfi",
-            "-i",
-            f"color=c=black:s=64x64:r=1:d={DURATION_SECS}",
-            "-i",
-            str(wav_path),
-            "-map",
-            "0:v:0",
-            "-map",
-            "1:a:0",
-            "-c:v",
-            "mpeg4",
-            "-c:a",
-            "flac",
-            "-metadata:s:a:0",
-            "language=eng",
-            str(video_path),
-        ],
-        stdin=sp.DEVNULL,
-        stdout=sp.DEVNULL,
-        stderr=sp.DEVNULL,
-        timeout=60,
-        check=True,
-    )
-    os.chmod(video_path, 0o600)
-
-
 def seed_subtitle_fixture(db_path, movie_root, video_path, sidecar_path, stale_sidecar_path):
     vb.assert_no_sqlite_sidecars(db_path, context="before subtitle sync seed")
     size_bytes, dev, ino, sha256_digest, stat_token = vfu.compute_media_revision(video_path)
@@ -511,6 +455,11 @@ def seed_subtitle_fixture(db_path, movie_root, video_path, sidecar_path, stale_s
 
     conn = sqlite3.connect(str(db_path))
     try:
+        # Open the disposable seed in exclusive mode before touching WAL.
+        # macOS SQLite can retain a shared-memory file after its last writer.
+        # The daemon selects its normal WAL mode on startup.
+        assert conn.execute("PRAGMA locking_mode=EXCLUSIVE").fetchone()[0] == "exclusive"
+        assert conn.execute("PRAGMA journal_mode=DELETE").fetchone()[0] == "delete"
         conn.execute("PRAGMA foreign_keys = ON")
         conn.execute(
             """
@@ -1034,27 +983,41 @@ def assert_unchanged_second_sweep_and_manual_edit_preservation(
     )
     print("PASS unchanged_second_sweep_zero_duplicates", flush=True)
 
-    # Manual-edit preservation / lock enforcement:
-    # Edit sidecar on disk after recorded sync; subsequent sync holds/blocks without overwriting.
-    sidecar_path.write_text(MANUAL_EDIT_SRT, encoding="utf-8")
+    # A recorded digest lets both sync endpoints reject a manual edit before
+    # enqueueing. Verify the specific conflict and preserve the operator's bytes.
+    edited = MANUAL_EDIT_SRT.encode("utf-8")
+    sidecar_path.write_bytes(edited)
     os.chmod(sidecar_path, 0o600)
+    track_url = urllib.parse.quote(TRACK_ID, safe="")
+    for path, payload, expected_status in [
+        ("/api/v1/subtitles/sync", {"track_id": TRACK_ID}, 403),
+        (f"/api/v1/subtitles/tracks/{track_url}/sync", {}, 409),
+    ]:
+        rejected, _ = vvr.bearer_json(
+            port,
+            "POST",
+            path,
+            auth_token,
+            strict_secrets,
+            payload=payload,
+            expected=(expected_status,),
+        )
+        assert "differs from the version Monarr saved" in rejected.get("error", ""), (
+            "sync request did not report the edited sidecar"
+        )
+        assert sidecar_path.read_bytes() == edited, "manual edit on disk was overwritten"
 
-    blocked_job, _ = vvr.bearer_json(
+    jobs_rejected, _ = vvr.bearer_json(
         port,
-        "POST",
-        "/api/v1/subtitles/sync",
+        "GET",
+        "/api/v1/postprocess/jobs?limit=500",
         auth_token,
         media_secrets,
-        payload={"track_id": TRACK_ID},
         expected=(200,),
     )
-    done_blocked = poll_postprocess_job(port, auth_token, blocked_job["id"], media_secrets)
-    assert done_blocked.get("status") == "blocked", (
-        f"expected blocked job on manual edit, got {done_blocked}"
-    )
-    assert sidecar_path.read_text(encoding="utf-8") == MANUAL_EDIT_SRT, (
-        "manual edit on disk was overwritten!"
-    )
+    assert {job["id"] for job in jobs_rejected["jobs"]} == {
+        job["id"] for job in jobs_after["jobs"]
+    }, "a rejected edit changed the queue"
 
     # Third scan also respects manual lock / preserves manual edit.
     scan3, _ = vvr.bearer_json(
@@ -1067,7 +1030,7 @@ def assert_unchanged_second_sweep_and_manual_edit_preservation(
         expected=(200,),
     )
     assert scan3.get("queued_count") == 0
-    assert sidecar_path.read_text(encoding="utf-8") == MANUAL_EDIT_SRT
+    assert sidecar_path.read_bytes() == edited
     print("PASS manual_edit_preservation_and_lock_enforcement", flush=True)
 
 
@@ -1090,7 +1053,6 @@ def poll_postprocess_job(port, auth_token, job_id, media_secrets, timeout=30.0):
 
 
 def verify_subtitle_sync(binary):
-    ffmpeg_bin, ffprobe_bin = require_ffmpeg_tools()
     active_children = []
     root = None
     mock_server = None
@@ -1104,11 +1066,10 @@ def verify_subtitle_sync(binary):
         home_dir = root / "home"
         tmp_dir = root / "tmp"
         cwd = root / "cwd"
-        work_dir = root / "work"
-        for d in (home_dir, tmp_dir, cwd, work_dir):
+        for d in (home_dir, tmp_dir, cwd):
             d.mkdir(mode=0o700)
         env = build_private_env(
-            tmp_dir, home_dir, ffmpeg_bin, ffprobe_bin, mock_provider_url=mock_server.base_url
+            tmp_dir, home_dir, mock_provider_url=mock_server.base_url
         )
 
         db_path = root / "data" / "monarr.db"
@@ -1135,15 +1096,24 @@ def verify_subtitle_sync(binary):
         ]
 
         cfg_path, movie_root = write_subtitle_sync_config(
-            root, port, auth_token, db_path, ffmpeg_bin, ffprobe_bin
+            root, port, auth_token, db_path
         )
 
-        # Initialize fresh schema using monarr db check/checkpoint before offline seeding.
-        vfu.run_db_migrate_check(binary, cfg_path, env, cwd)
+        # Migrate creates and quick-checks this disposable database in one pass.
+        sp.run(
+            [binary, "-c", str(cfg_path), "db", "migrate"],
+            env=env,
+            cwd=str(cwd),
+            stdin=sp.DEVNULL,
+            stdout=sp.PIPE,
+            stderr=sp.PIPE,
+            timeout=60,
+            check=True,
+        )
 
         movie_dir = movie_root / "Synth Clip (2026)"
         movie_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-        video_path = movie_dir / "Synth.Clip.2026.1080p.mkv"
+        video_path = movie_dir / "Synth.Clip.2026.1080p.wav"
         sidecar_path = movie_dir / "Synth.Clip.2026.1080p.en.srt"
         stale_sidecar_path = movie_dir / "Synth.Clip.2026.1080p.fr.srt"
 
@@ -1159,7 +1129,8 @@ def verify_subtitle_sync(binary):
         video3_path.write_bytes(b"synthetic-sweep-movie-payload")
         os.chmod(video3_path, 0o600)
 
-        create_synthetic_clip(ffmpeg_bin, work_dir, video_path)
+        write_pulse_wav(video_path, EXPECTED_OFFSET_MS)
+        os.chmod(video_path, 0o600)
         sidecar_path.write_text(SOURCE_SRT, encoding="utf-8")
         os.chmod(sidecar_path, 0o600)
 
@@ -1378,8 +1349,6 @@ def run_self_tests():
             18787,
             "tok-test",
             td_path / "monarr.db",
-            "/usr/bin/ffmpeg",
-            "/usr/bin/ffprobe",
         )
         cfg_txt = cfg_path.read_text(encoding="utf-8")
         assert 'sync_mode="rust_audio"' in cfg_txt

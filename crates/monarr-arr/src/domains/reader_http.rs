@@ -470,7 +470,7 @@ fn validate_config(config: &ReaderHttpConfig) -> Result<Url> {
     validate_base_url(&config.base_url, config.scope)
 }
 
-fn validate_base_url(raw: &str, scope: ReaderTransportScope) -> Result<Url> {
+pub(super) fn validate_base_url(raw: &str, scope: ReaderTransportScope) -> Result<Url> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(MonarrError::Config(
@@ -562,7 +562,7 @@ fn validate_path_segment(segment: &str) -> Result<&str> {
     Ok(segment)
 }
 
-fn build_endpoint_url(base_url: &Url, segments: &[&str]) -> Result<Url> {
+pub(super) fn build_endpoint_url(base_url: &Url, segments: &[&str]) -> Result<Url> {
     let mut url = base_url.clone();
     {
         let mut path_segments = url.path_segments_mut().map_err(|_| {

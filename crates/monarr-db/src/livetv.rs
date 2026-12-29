@@ -2659,28 +2659,41 @@ impl Database {
                 .map(|(id, _)| id)
                 .collect()
             };
-            let mut deleted = 0usize;
-            for id in unseen {
-                let n = tx
-                    .execute(
-                        "DELETE FROM livetv_epg_programmes
-                         WHERE id = ?1 AND NOT EXISTS (
-                             SELECT 1 FROM livetv_dvr_recordings r
-                             WHERE r.epg_programme_id = ?1 AND r.status != 'scheduled'
-                         )",
-                        params![id],
-                    )
+            let deleted = if unseen.is_empty() {
+                0usize
+            } else {
+                let ids_json = serde_json::to_string(&unseen)
                     .map_err(|e| MonarrError::Database(e.to_string()))?;
-                if n > 0 {
-                    tx.execute(
-                        "UPDATE livetv_dvr_recordings SET epg_programme_id = NULL
-                         WHERE epg_programme_id = ?1",
-                        params![id],
-                    )
-                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let deleted_ids: Vec<i64> = {
+                    let mut del_stmt = tx
+                        .prepare_cached(
+                            "DELETE FROM livetv_epg_programmes
+                             WHERE id IN (SELECT value FROM json_each(?1))
+                               AND NOT EXISTS (
+                                   SELECT 1 FROM livetv_dvr_recordings r
+                                   WHERE r.epg_programme_id = livetv_epg_programmes.id
+                                     AND r.status != 'scheduled'
+                               )
+                             RETURNING id",
+                        )
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    crate::collect_rows(&mut del_stmt, params![ids_json], |r| r.get::<_, i64>(0))?
+                };
+                if !deleted_ids.is_empty() {
+                    let deleted_json = serde_json::to_string(&deleted_ids)
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    let mut upd_stmt = tx
+                        .prepare_cached(
+                            "UPDATE livetv_dvr_recordings SET epg_programme_id = NULL
+                             WHERE epg_programme_id IN (SELECT value FROM json_each(?1))",
+                        )
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    upd_stmt
+                        .execute(params![deleted_json])
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
                 }
-                deleted += n;
-            }
+                deleted_ids.len()
+            };
             tx.commit()
                 .map_err(|e| MonarrError::Database(e.to_string()))?;
             Ok(deleted)
@@ -3314,25 +3327,29 @@ impl Database {
                     let tx = conn
                         .transaction()
                         .map_err(|e| MonarrError::Database(e.to_string()))?;
-                    for m in &chunk {
-                        tx.execute(
-                            "INSERT INTO livetv_vod_mappings (
-                                id, source_id, stream_id, vod_kind, external_id, title, year,
-                                tmdb_id, catalog_item_id, category_name, container_ext,
-                                metadata_json, enabled, created_at, updated_at
-                             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)
-                             ON CONFLICT(source_id, vod_kind, external_id) DO UPDATE SET
-                                stream_id = excluded.stream_id,
-                                title = excluded.title,
-                                year = excluded.year,
-                                tmdb_id = excluded.tmdb_id,
-                                catalog_item_id = COALESCE(excluded.catalog_item_id, livetv_vod_mappings.catalog_item_id),
-                                category_name = excluded.category_name,
-                                container_ext = excluded.container_ext,
-                                metadata_json = excluded.metadata_json,
-                                enabled = excluded.enabled,
-                                updated_at = excluded.updated_at",
-                            params![
+                    {
+                        let mut stmt = tx
+                            .prepare_cached(
+                                "INSERT INTO livetv_vod_mappings (
+                                    id, source_id, stream_id, vod_kind, external_id, title, year,
+                                    tmdb_id, catalog_item_id, category_name, container_ext,
+                                    metadata_json, enabled, created_at, updated_at
+                                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)
+                                 ON CONFLICT(source_id, vod_kind, external_id) DO UPDATE SET
+                                    stream_id = excluded.stream_id,
+                                    title = excluded.title,
+                                    year = excluded.year,
+                                    tmdb_id = excluded.tmdb_id,
+                                    catalog_item_id = COALESCE(excluded.catalog_item_id, livetv_vod_mappings.catalog_item_id),
+                                    category_name = excluded.category_name,
+                                    container_ext = excluded.container_ext,
+                                    metadata_json = excluded.metadata_json,
+                                    enabled = excluded.enabled,
+                                    updated_at = excluded.updated_at",
+                            )
+                            .map_err(|e| MonarrError::Database(e.to_string()))?;
+                        for m in &chunk {
+                            stmt.execute(params![
                                 m.id,
                                 m.source_id,
                                 m.stream_id,
@@ -3348,9 +3365,9 @@ impl Database {
                                 i64::from(m.enabled),
                                 m.created_at,
                                 m.updated_at,
-                            ],
-                        )
-                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                            ])
+                            .map_err(|e| MonarrError::Database(e.to_string()))?;
+                        }
                     }
                     tx.commit()
                         .map_err(|e| MonarrError::Database(e.to_string()))?;
@@ -4292,7 +4309,7 @@ mod tests {
     use tempfile::tempdir;
 
     #[tokio::test]
-    async fn migration_0031_applies_under_exclusive_full_with_zero_shm_and_seeded_profiles() {
+    async fn migration_0031_applies_under_exclusive_normal_with_zero_shm_and_seeded_profiles() {
         let dir = tempdir().unwrap();
         let db_path = dir.path().join("monarr.db");
         let db = Database::open(&db_path).unwrap();
@@ -4311,7 +4328,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(locking.to_ascii_lowercase(), "exclusive");
-        assert_eq!(sync_mode, 2); // FULL = 2
+        assert_eq!(sync_mode, 1); // NORMAL = 1
         assert!(
             !dir.path().join("monarr.db-shm").exists(),
             "EXCLUSIVE WAL mode must never create a -shm file"

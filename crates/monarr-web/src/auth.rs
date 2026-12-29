@@ -1740,73 +1740,78 @@ pub(crate) async fn session_rbac_middleware(
             }
         }
     } else if principal.is_none() && !has_configured_token {
-        match st.control.seerr_auth_check().await {
-            Ok(v) => {
-                let has_users = v
-                    .get("users_total")
-                    .and_then(Value::as_u64)
-                    .is_some_and(|n| n > 0)
-                    || v.get("setup_required").and_then(Value::as_bool) == Some(false);
-                if !has_users
-                    && crate::middleware::allows_zero_user_direct_loopback(
-                        eff_cfg,
-                        req.headers(),
-                        peer_ip,
-                    )
-                {
-                    principal = Some(AuthPrincipal::admin_token());
-                    if st.cfg.auth_token.as_ref().is_some_and(|t| !t.is_empty()) {
+        if is_public && path != "/api/v1/auth/me" {
+            // Public static/health/login routes do not need a DB auth-state check
+            // when no session cookie or bearer credential was supplied.
+        } else {
+            match st.control.seerr_auth_check().await {
+                Ok(v) => {
+                    let has_users = v
+                        .get("users_total")
+                        .and_then(Value::as_u64)
+                        .is_some_and(|n| n > 0)
+                        || v.get("setup_required").and_then(Value::as_bool) == Some(false);
+                    if !has_users
+                        && crate::middleware::allows_zero_user_direct_loopback(
+                            eff_cfg,
+                            req.headers(),
+                            peer_ip,
+                        )
+                    {
+                        principal = Some(AuthPrincipal::admin_token());
+                        if st.cfg.auth_token.as_ref().is_some_and(|t| !t.is_empty()) {
+                            if let Ok(hv) = HeaderValue::from_str(&SESSION_AUTH_NONCE) {
+                                req.headers_mut().insert(INTERNAL_SESSION_AUTH_HEADER, hv);
+                            }
+                        }
+                    } else if consume_valid_ws_ticket(&req, &method, &path) {
+                        principal = Some(AuthPrincipal::admin_token());
                         if let Ok(hv) = HeaderValue::from_str(&SESSION_AUTH_NONCE) {
                             req.headers_mut().insert(INTERNAL_SESSION_AUTH_HEADER, hv);
                         }
+                    } else if !(is_public
+                        || is_self_authed
+                        || is_compat_key
+                        || is_media_path
+                        || is_livetv_watch_ticket
+                        || (eff_cfg.enable_seerr_compat
+                            && is_public_seerr_compat_route(&method, &path, false)))
+                    {
+                        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
                     }
-                } else if consume_valid_ws_ticket(&req, &method, &path) {
-                    principal = Some(AuthPrincipal::admin_token());
-                    if let Ok(hv) = HeaderValue::from_str(&SESSION_AUTH_NONCE) {
-                        req.headers_mut().insert(INTERNAL_SESSION_AUTH_HEADER, hv);
+                }
+                Err(e) if e.is_module_unavailable() => {
+                    tracing::warn!(
+                        error = %e,
+                        path = %path,
+                        "seerr_auth_check module unavailable without web.auth_token; failing closed"
+                    );
+                    if !(is_public
+                        || is_self_authed
+                        || is_compat_key
+                        || is_media_path
+                        || is_livetv_watch_ticket
+                        || (eff_cfg.enable_seerr_compat
+                            && is_public_seerr_compat_route(&method, &path, false)))
+                    {
+                        return json_err(
+                            StatusCode::UNAUTHORIZED,
+                            "authentication required: configure web.auth_token or enable requests module",
+                        );
                     }
-                } else if !(is_public
-                    || is_self_authed
-                    || is_compat_key
-                    || is_media_path
-                    || is_livetv_watch_ticket
-                    || (eff_cfg.enable_seerr_compat
-                        && is_public_seerr_compat_route(&method, &path, false)))
-                {
-                    return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
                 }
-            }
-            Err(e) if e.is_module_unavailable() => {
-                tracing::warn!(
-                    error = %e,
-                    path = %path,
-                    "seerr_auth_check module unavailable without web.auth_token; failing closed"
-                );
-                if !(is_public
-                    || is_self_authed
-                    || is_compat_key
-                    || is_media_path
-                    || is_livetv_watch_ticket
-                    || (eff_cfg.enable_seerr_compat
-                        && is_public_seerr_compat_route(&method, &path, false)))
-                {
-                    return json_err(
-                        StatusCode::UNAUTHORIZED,
-                        "authentication required: configure web.auth_token or enable requests module",
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        path = %path,
+                        "seerr_auth_check failed; failing closed with 503"
                     );
-                }
-            }
-            Err(e) => {
-                tracing::warn!(
-                    error = %e,
-                    path = %path,
-                    "seerr_auth_check failed; failing closed with 503"
-                );
-                if !is_public && !is_self_authed && !is_livetv_watch_ticket {
-                    return json_err(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "authentication backend unavailable",
-                    );
+                    if !is_public && !is_self_authed && !is_livetv_watch_ticket {
+                        return json_err(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "authentication backend unavailable",
+                        );
+                    }
                 }
             }
         }

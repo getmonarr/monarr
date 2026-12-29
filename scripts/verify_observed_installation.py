@@ -37,7 +37,7 @@ from unittest import mock
 
 try:
     from scripts.installation_profile_startup import (
-        REQUIRED_PATH_HELPERS,
+        HELPER_REPORT_SLOTS,
         _allocate_loopback_port,
         _isolated_env,
         _loopback_get,
@@ -59,7 +59,7 @@ try:
     )
 except ImportError:
     from installation_profile_startup import (
-        REQUIRED_PATH_HELPERS,
+        HELPER_REPORT_SLOTS,
         _allocate_loopback_port,
         _isolated_env,
         _loopback_get,
@@ -103,6 +103,7 @@ _LOOPBACK_ADDR_RE = re.compile(
 _STRICT_NUMERIC_VERSION_RE = re.compile(r"^\d{1,6}(?:\.\d{1,6}){1,3}$")
 _HELPER_VERSION_SUFFIX_RE = re.compile(r"^(?:[-+~_][A-Za-z0-9.+~_-]+)?$")
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+# Parse historical evidence for compatibility. Live discovery skips retired tools.
 _HELPER_VERSION_PREFIXES: dict[str, tuple[str, ...]] = {
     "ffmpeg": ("ffmpeg version ",),
     "ffprobe": ("ffprobe version ",),
@@ -172,7 +173,7 @@ def evaluate_helper_check_report(
             "passed": False,
             "hold_retained": True,
             "matched_helpers": [],
-            "held_helpers": list(REQUIRED_PATH_HELPERS),
+            "held_helpers": list(HELPER_REPORT_SLOTS),
             "mismatched_helpers": [],
             "helpers": [],
             "error": _format_sanitized_diagnostic(
@@ -186,19 +187,19 @@ def evaluate_helper_check_report(
             by_name.clear()
             break
         name = item.get("name")
-        if not isinstance(name, str) or name not in REQUIRED_PATH_HELPERS or name in by_name:
+        if not isinstance(name, str) or name not in HELPER_REPORT_SLOTS or name in by_name:
             by_name.clear()
             break
         by_name[name] = item
 
-    if set(by_name) != set(REQUIRED_PATH_HELPERS):
+    if set(by_name) != set(HELPER_REPORT_SLOTS):
         return False, {
             "requested": True,
             "status": "malformed",
             "passed": False,
             "hold_retained": True,
             "matched_helpers": [],
-            "held_helpers": list(REQUIRED_PATH_HELPERS),
+            "held_helpers": list(HELPER_REPORT_SLOTS),
             "mismatched_helpers": [],
             "helpers": [],
             "error": _format_sanitized_diagnostic(
@@ -212,7 +213,7 @@ def evaluate_helper_check_report(
     mismatched_helpers: list[str] = []
     has_malformed = False
 
-    for name in REQUIRED_PATH_HELPERS:
+    for name in HELPER_REPORT_SLOTS:
         entry = by_name[name]
         enabled = entry.get("enabled")
         verified = entry.get("verified")
@@ -806,7 +807,7 @@ def build_observed_manifest(
         raise RuntimeError("no compiled features derived from observed modules")
 
     helpers_list: list[dict[str, object]] = []
-    for name in REQUIRED_PATH_HELPERS:
+    for name in HELPER_REPORT_SLOTS:
         info = helpers_info[name]
         found = bool(info.get("found_in_path"))
         entry = {
@@ -1013,7 +1014,7 @@ def run_observed_installation(
                     "passed": False,
                     "hold_retained": True,
                     "matched_helpers": [],
-                    "held_helpers": list(REQUIRED_PATH_HELPERS),
+                    "held_helpers": list(HELPER_REPORT_SLOTS),
                     "mismatched_helpers": [],
                     "helpers": [],
                     "error": str(exc),
@@ -1165,7 +1166,7 @@ def run_observed_installation(
                 "qbittorrent_fixture_mode": "disabled_read_only",
                 "helpers_found_in_path": {
                     name: bool(helpers_info[name]["found_in_path"])
-                    for name in REQUIRED_PATH_HELPERS
+                    for name in HELPER_REPORT_SLOTS
                 },
                 "helpers_enabled_in_service": False,
                 "helpers_verified": False,
@@ -1997,19 +1998,19 @@ class ObservedInstallationTests(unittest.TestCase):
             tmp = Path(raw_dir)
             path_bin = tmp / "path_bin"
             path_bin.mkdir()
-            ffprobe_bin = path_bin / "ffprobe"
-            ffprobe_bin.write_text(
-                "#!/bin/sh\necho 'ffprobe version 7.1.1-static Copyright (c) FFmpeg'\n",
+            ffmpeg_bin = path_bin / "ffmpeg"
+            ffmpeg_bin.write_text(
+                "#!/bin/sh\necho 'ffmpeg version 7.1.1-static Copyright (c) FFmpeg'\n",
                 encoding="utf-8",
             )
-            os.chmod(ffprobe_bin, 0o755)
-            ffprobe_sha = hashlib.sha256(ffprobe_bin.read_bytes()).hexdigest()
+            os.chmod(ffmpeg_bin, 0o755)
+            ffmpeg_sha = hashlib.sha256(ffmpeg_bin.read_bytes()).hexdigest()
 
             payload = json.dumps(
                 {
                     "helpers": [
                         {
-                            "name": "ffmpeg",
+                            "name": "ffprobe",
                             "enabled": False,
                             "verified": False,
                             "version": None,
@@ -2017,11 +2018,11 @@ class ObservedInstallationTests(unittest.TestCase):
                             "reason": "disabled",
                         },
                         {
-                            "name": "ffprobe",
+                            "name": "ffmpeg",
                             "enabled": True,
                             "verified": True,
                             "version": "7.1.1",
-                            "sha256": ffprobe_sha,
+                            "sha256": ffmpeg_sha,
                             "reason": None,
                         },
                         {
@@ -2053,8 +2054,8 @@ class ObservedInstallationTests(unittest.TestCase):
                 self.assertEqual(hc["status"], "matched")
                 self.assertTrue(hc["passed"])
                 self.assertTrue(hc["hold_retained"])
-                self.assertEqual(hc["matched_helpers"], ["ffprobe"])
-                self.assertEqual(hc["held_helpers"], ["ffmpeg", "par2"])
+                self.assertEqual(hc["matched_helpers"], ["ffmpeg"])
+                self.assertEqual(hc["held_helpers"], ["ffprobe", "par2"])
                 self.assertEqual(hc["mismatched_helpers"], [])
                 self.assertTrue(summary["xtask_check"]["safety_hold"])
                 self.assertEqual(summary["recommendation"], "hold_no_switch")
@@ -2095,7 +2096,7 @@ class ObservedInstallationTests(unittest.TestCase):
                             "sha256": None,
                             "reason": "disabled",
                         }
-                        for name in REQUIRED_PATH_HELPERS
+                        for name in HELPER_REPORT_SLOTS
                     ]
                 }
             )
@@ -2168,17 +2169,17 @@ class ObservedInstallationTests(unittest.TestCase):
             tmp = Path(raw_dir)
             path_bin = tmp / "path_bin"
             path_bin.mkdir()
-            ffprobe_bin = path_bin / "ffprobe"
-            ffprobe_bin.write_text(
-                "#!/bin/sh\necho 'ffprobe version 7.1.1'\n",
+            ffmpeg_bin = path_bin / "ffmpeg"
+            ffmpeg_bin.write_text(
+                "#!/bin/sh\necho 'ffmpeg version 7.1.1'\n",
                 encoding="utf-8",
             )
-            os.chmod(ffprobe_bin, 0o755)
+            os.chmod(ffmpeg_bin, 0o755)
             payload = json.dumps(
                 {
                     "helpers": [
-                        {"name": "ffmpeg", "enabled": False, "verified": False, "version": None, "sha256": None, "reason": "disabled"},
-                        {"name": "ffprobe", "enabled": True, "verified": True, "version": "7.1.1", "sha256": "0" * 64, "reason": None},
+                        {"name": "ffprobe", "enabled": False, "verified": False, "version": None, "sha256": None, "reason": "disabled"},
+                        {"name": "ffmpeg", "enabled": True, "verified": True, "version": "7.1.1", "sha256": "0" * 64, "reason": None},
                         {"name": "par2", "enabled": False, "verified": False, "version": None, "sha256": None, "reason": "disabled"},
                     ]
                 }
@@ -2200,8 +2201,8 @@ class ObservedInstallationTests(unittest.TestCase):
             self.assertEqual(hc["status"], "mismatch")
             self.assertFalse(hc["passed"])
             self.assertTrue(hc["hold_retained"])
-            self.assertEqual(hc["mismatched_helpers"], ["ffprobe"])
-            self.assertIn("ffprobe", hc["held_helpers"])
+            self.assertEqual(hc["mismatched_helpers"], ["ffmpeg"])
+            self.assertIn("ffmpeg", hc["held_helpers"])
             self.assertTrue(summary["xtask_check"]["safety_hold"])
 
     def test_normalize_helper_version_aligns_with_helper_check_banners(self) -> None:
@@ -2259,7 +2260,7 @@ class ObservedInstallationTests(unittest.TestCase):
             with self.subTest(name=name, raw=raw):
                 self.assertIsNone(_normalize_helper_version(name, raw))
 
-    def test_helper_check_match_accepts_ffprobe_n_prefixed_banner_and_blocks_mismatch(
+    def test_helper_check_match_accepts_ffmpeg_n_prefixed_banner_and_blocks_mismatch(
         self,
     ) -> None:
         import hashlib
@@ -2269,19 +2270,19 @@ class ObservedInstallationTests(unittest.TestCase):
             tmp = Path(raw_dir)
             path_bin = tmp / "path_bin"
             path_bin.mkdir()
-            ffprobe_bin = path_bin / "ffprobe"
-            ffprobe_bin.write_text(
-                "#!/bin/sh\necho 'ffprobe version n4.4.1 Copyright (c) 2007-2021 the FFmpeg developers'\n",
+            ffmpeg_bin = path_bin / "ffmpeg"
+            ffmpeg_bin.write_text(
+                "#!/bin/sh\necho 'ffmpeg version n4.4.1 Copyright (c) 2007-2021 the FFmpeg developers'\n",
                 encoding="utf-8",
             )
-            os.chmod(ffprobe_bin, 0o755)
-            ffprobe_sha = hashlib.sha256(ffprobe_bin.read_bytes()).hexdigest()
+            os.chmod(ffmpeg_bin, 0o755)
+            ffmpeg_sha = hashlib.sha256(ffmpeg_bin.read_bytes()).hexdigest()
 
             match_payload = json.dumps(
                 {
                     "helpers": [
                         {
-                            "name": "ffmpeg",
+                            "name": "ffprobe",
                             "enabled": False,
                             "verified": False,
                             "version": None,
@@ -2289,11 +2290,11 @@ class ObservedInstallationTests(unittest.TestCase):
                             "reason": "disabled",
                         },
                         {
-                            "name": "ffprobe",
+                            "name": "ffmpeg",
                             "enabled": True,
                             "verified": True,
                             "version": "4.4.1",
-                            "sha256": ffprobe_sha,
+                            "sha256": ffmpeg_sha,
                             "reason": None,
                         },
                         {
@@ -2324,14 +2325,14 @@ class ObservedInstallationTests(unittest.TestCase):
             self.assertEqual(hc["status"], "matched")
             self.assertTrue(hc["passed"])
             self.assertTrue(hc["hold_retained"])
-            self.assertEqual(hc["matched_helpers"], ["ffprobe"])
+            self.assertEqual(hc["matched_helpers"], ["ffmpeg"])
             self.assertEqual(hc["mismatched_helpers"], [])
 
             mismatch_payload = json.dumps(
                 {
                     "helpers": [
                         {
-                            "name": "ffmpeg",
+                            "name": "ffprobe",
                             "enabled": False,
                             "verified": False,
                             "version": None,
@@ -2339,11 +2340,11 @@ class ObservedInstallationTests(unittest.TestCase):
                             "reason": "disabled",
                         },
                         {
-                            "name": "ffprobe",
+                            "name": "ffmpeg",
                             "enabled": True,
                             "verified": True,
                             "version": "4.4.2",
-                            "sha256": ffprobe_sha,
+                            "sha256": ffmpeg_sha,
                             "reason": None,
                         },
                         {
@@ -2373,8 +2374,8 @@ class ObservedInstallationTests(unittest.TestCase):
             self.assertEqual(hc_mismatch["status"], "mismatch")
             self.assertFalse(hc_mismatch["passed"])
             self.assertTrue(hc_mismatch["hold_retained"])
-            self.assertEqual(hc_mismatch["mismatched_helpers"], ["ffprobe"])
-            self.assertIn("ffprobe", hc_mismatch["held_helpers"])
+            self.assertEqual(hc_mismatch["mismatched_helpers"], ["ffmpeg"])
+            self.assertIn("ffmpeg", hc_mismatch["held_helpers"])
 
     def test_helper_check_no_opt_in_skips_command_and_preserves_default(self) -> None:
         repo_root = Path(__file__).resolve().parent.parent

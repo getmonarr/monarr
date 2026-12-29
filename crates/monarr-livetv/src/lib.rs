@@ -1,6 +1,6 @@
 //! Dedicated Live IPTV, Streaming EPG, 1-to-N MPEG-TS Proxy, Failover & Tuner Emulation crate.
 //!
-//! Strictly Layer-2 (`monarr-core`, `monarr-db`, `monarr-kernel`, `monarr-storage`) with zero
+//! Uses `monarr-core`, `monarr-db`, `monarr-kernel`, `monarr-probe` and `monarr-storage` with zero
 //! dependencies on other Layer-2 sibling crates and `#![forbid(unsafe_code)]`.
 
 pub mod curation;
@@ -13,6 +13,7 @@ pub mod protocols;
 pub mod proxy;
 #[cfg(test)]
 mod source_tests;
+mod transport;
 pub mod vod;
 
 use crate::curation::{apply_curation_rules, is_adult_group_name, preview_curation_rules, slugify};

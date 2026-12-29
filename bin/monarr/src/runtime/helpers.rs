@@ -1267,6 +1267,17 @@ pub(crate) const PRIMARY_TRANSMISSION_PASSWORD_SLOT: &str = "clients.transmissio
 /// transaction as the slot, and user patches can never supply it.
 pub(crate) const PRIMARY_TRANSMISSION_BINDING_KEY: &str = "transmission_password_binding";
 
+pub(super) fn remove_assistant_backend_fields(web: &mut serde_json::Map<String, Value>) {
+    for key in [
+        "assistant_builtin_diagnosis",
+        "assistant_native_incidents",
+        "assistant_ollama",
+        "assistant_url",
+    ] {
+        web.remove(key);
+    }
+}
+
 pub(crate) fn sanitize_config_patch_for_overlay(val: &Value) -> Value {
     let normalized = monarr_core::normalize_config_patch_module_aliases(val);
     let mut sanitized = sanitize_config_patch_for_overlay_inner(&normalized);
@@ -1422,6 +1433,17 @@ pub(crate) fn prepare_overlay_for_apply(overlay: &Value, base: &MonarrConfig) ->
     // A stale live toggle must not override the startup network policy.
     if let Some(mods) = root.get_mut("modules").and_then(Value::as_object_mut) {
         mods.retain(|key, _| ModuleId::parse(key) != Some(ModuleId::Swarm));
+    }
+    if let Some(web) = root.get_mut("web").and_then(Value::as_object_mut) {
+        // The new built-in switch is file-only. Preserve older live provider
+        // settings unless the operator has explicitly opted into local rules.
+        if base.web.assistant_builtin_diagnosis {
+            remove_assistant_backend_fields(web);
+            web.remove("assistant_auto_repair");
+            web.remove("assistant_allow_ui_merge");
+        } else {
+            web.remove("assistant_builtin_diagnosis");
+        }
     }
     let binding = root.remove(PRIMARY_TRANSMISSION_BINDING_KEY);
     if let Some(arr_sync) = root.get_mut("arr_sync").and_then(Value::as_array_mut) {
@@ -2241,6 +2263,37 @@ pub(super) fn classify_torrent_stall(info: &TransferInfo, detail: Option<&Value>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn builtin_diagnosis_startup_overrides_stale_provider_settings() -> Result<()> {
+        let overlay = json!({"web": {
+            "assistant_builtin_diagnosis": false,
+            "assistant_native_incidents": false,
+            "assistant_ollama": {"address":"127.0.0.1:11434","model":"fixture"},
+            "assistant_url": "http://127.0.0.1:9876",
+            "assistant_auto_repair": true,
+            "assistant_allow_ui_merge": true,
+            "assistant_triage_max_per_hour": 7
+        }});
+        let mut cfg = MonarrConfig::default();
+        let legacy = prepare_overlay_for_apply(&overlay, &cfg);
+        assert_eq!(legacy["web"]["assistant_ollama"]["model"], "fixture");
+        assert_eq!(
+            legacy["web"]["assistant_url"],
+            overlay["web"]["assistant_url"]
+        );
+        assert!(legacy["web"].get("assistant_builtin_diagnosis").is_none());
+        cfg.web.assistant_native_incidents = true;
+        cfg.web.assistant_builtin_diagnosis = true;
+        let prepared = prepare_overlay_for_apply(&overlay, &cfg);
+        cfg.apply_json_patch(&prepared)?;
+        assert!(cfg.web.assistant_builtin_diagnosis);
+        assert!(cfg.web.assistant_native_incidents);
+        assert!(cfg.web.assistant_ollama.is_none());
+        assert!(cfg.web.assistant_url.is_none());
+        assert_eq!(cfg.web.assistant_triage_max_per_hour, 7);
+        Ok(())
+    }
 
     #[test]
     fn lidarr_compat_api_key_is_classified_as_secret_and_stripped_from_overlay() {

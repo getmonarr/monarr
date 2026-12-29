@@ -66,6 +66,7 @@ pub struct SwarmModule {
     cfg: SwarmConfig,
     paths: SwarmPaths,
     _events: EventBus,
+    ingest_lock: tokio::sync::Mutex<()>,
     state: Arc<RwLock<Option<SwarmOpenState>>>,
 }
 
@@ -76,6 +77,7 @@ impl SwarmModule {
             cfg,
             paths,
             _events: events,
+            ingest_lock: tokio::sync::Mutex::new(()),
             state: Arc::new(RwLock::new(None)),
         }
     }

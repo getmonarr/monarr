@@ -6,6 +6,7 @@ use monarr_db::Database;
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::{Reader, XmlVersion};
 use regex::Regex;
+use std::sync::OnceLock;
 
 const BLURAY_RSS_URL: &str = "https://www.blu-ray.com/rss/newreleasesfeed.xml";
 
@@ -119,10 +120,19 @@ pub fn parse_bluray_rss(xml: &str) -> Result<Vec<RawSighting>> {
     let mut pub_date = String::new();
     let mut item_poster: Option<String> = None;
 
-    let year_re = Regex::new(r"(?:\((19\d{2}|20\d{2})\)|\b(19\d{2}|20\d{2})\b)\s*$")
-        .expect("valid year regex");
-    let paren_year_re = Regex::new(r"\((19\d{2}|20\d{2})\)").expect("valid paren year regex");
-    let img_re = Regex::new(r#"(?i)<img\b[^>]*\bsrc=['"]([^'"]+)['"]"#).expect("valid img regex");
+    static YEAR_RE: OnceLock<Regex> = OnceLock::new();
+    static PAREN_YEAR_RE: OnceLock<Regex> = OnceLock::new();
+    static IMG_RE: OnceLock<Regex> = OnceLock::new();
+
+    let year_re = YEAR_RE.get_or_init(|| {
+        Regex::new(r"(?:\((19\d{2}|20\d{2})\)|\b(19\d{2}|20\d{2})\b)\s*$")
+            .expect("valid year regex")
+    });
+    let paren_year_re = PAREN_YEAR_RE
+        .get_or_init(|| Regex::new(r"\((19\d{2}|20\d{2})\)").expect("valid paren year regex"));
+    let img_re = IMG_RE.get_or_init(|| {
+        Regex::new(r#"(?i)<img\b[^>]*\bsrc=['"]([^'"]+)['"]"#).expect("valid img regex")
+    });
 
     let append_field = |tag: &str,
                         txt: &str,
@@ -359,9 +369,11 @@ fn parse_rfc2822_or_desc_date(pub_date: &str, desc: &str) -> Option<DateTime<Utc
         return Some(Utc.from_utc_datetime(&nd.and_hms_opt(0, 0, 0)?));
     }
     // Fallback: look for "Dec 01, 2026" inside desc
-    let re =
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
         Regex::new(r"\b(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+(\d{1,2}),\s+(\d{4})\b")
-            .ok()?;
+            .expect("valid desc date regex")
+    });
     let cap = re.captures(desc)?;
     let nd = NaiveDate::parse_from_str(&format!("{} {} {}", &cap[1], &cap[2], &cap[3]), "%b %d %Y")
         .ok()?;

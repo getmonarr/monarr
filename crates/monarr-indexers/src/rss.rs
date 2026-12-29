@@ -73,7 +73,7 @@ impl TorrentRssAdapter {
         indexer_name: &str,
         xml: &str,
     ) -> Result<Vec<ReleaseCandidate>> {
-        parse_feed_xml(indexer_id, indexer_name, xml, &[])
+        parse_feed_xml(indexer_id, indexer_name, xml, &[], None)
     }
 }
 
@@ -126,6 +126,7 @@ impl IndexerClient for TorrentRssAdapter {
                 message: format!("HTTP {} from {}", resp.status(), redact_url_secrets(url)),
             });
         }
+        let base = feed_base(&validated, resp.url());
         let body = crate::read_bounded_text(resp, crate::MAX_INDEXER_RESPONSE_BYTES)
             .await
             .map_err(|e| MonarrError::Indexer {
@@ -133,7 +134,7 @@ impl IndexerClient for TorrentRssAdapter {
                 message: e.to_string(),
             })?;
 
-        let mut items = Self::parse_rss_or_atom(&self.cfg.id, &self.cfg.name, &body)?;
+        let mut items = parse_feed_xml(&self.cfg.id, &self.cfg.name, &body, &[], base.as_ref())?;
         if let Some(filter_text) = query
             .text
             .as_deref()
@@ -153,47 +154,7 @@ impl IndexerClient for TorrentRssAdapter {
     }
 
     async fn test_connection(&self) -> Result<String> {
-        let url = self.cfg.url.trim();
-        if url.is_empty() {
-            return Err(MonarrError::Config(format!(
-                "TorrentRss indexer '{}' requires a non-empty url",
-                self.cfg.id
-            )));
-        }
-        let validated = crate::validate_indexer_url_for_kind(url, &self.cfg.id, self.cfg.kind)?;
-        let resp = crate::gate::send_req_gated(
-            self.http.get(validated.as_str()),
-            self.cfg.proxy_url.as_deref(),
-        )
-        .await
-        .map_err(|e| match e {
-            crate::gate::GateSendError::Rejected(_) => e.into_monarr_error(&self.cfg.id),
-            crate::gate::GateSendError::Transport(msg) => MonarrError::Indexer {
-                indexer: self.cfg.id.clone(),
-                message: format!("request failed ({}): {msg}", redact_url_secrets(url)),
-            },
-        })?;
-        if !resp.status().is_success() {
-            if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
-                return Err(crate::http_status_error(
-                    &self.cfg.id,
-                    resp.status(),
-                    resp.headers(),
-                    "",
-                ));
-            }
-            return Err(MonarrError::Indexer {
-                indexer: self.cfg.id.clone(),
-                message: format!("HTTP {} from {}", resp.status(), redact_url_secrets(url)),
-            });
-        }
-        let body = crate::read_bounded_text(resp, crate::MAX_INDEXER_RESPONSE_BYTES)
-            .await
-            .map_err(|e| MonarrError::Indexer {
-                indexer: self.cfg.id.clone(),
-                message: e.to_string(),
-            })?;
-        let items = Self::parse_rss_or_atom(&self.cfg.id, &self.cfg.name, &body)?;
+        let items = self.search(&SearchQuery::default()).await?;
         Ok(format!("torrent_rss ok ({} items)", items.len()))
     }
 }
@@ -269,7 +230,7 @@ impl NyaaAdapter {
         default_categories: &[u32],
         xml: &str,
     ) -> Result<Vec<ReleaseCandidate>> {
-        parse_feed_xml(indexer_id, indexer_name, xml, default_categories)
+        parse_feed_xml(indexer_id, indexer_name, xml, default_categories, None)
     }
 }
 
@@ -289,7 +250,7 @@ impl IndexerClient for NyaaAdapter {
 
     async fn search(&self, query: &SearchQuery) -> Result<Vec<ReleaseCandidate>> {
         let url = self.build_search_url(query)?;
-        let _ = crate::validate_indexer_url_for_kind(&url, &self.cfg.id, self.cfg.kind)?;
+        let validated = crate::validate_indexer_url_for_kind(&url, &self.cfg.id, self.cfg.kind)?;
         let resp = crate::gate::send_req_gated(self.http.get(&url), self.cfg.proxy_url.as_deref())
             .await
             .map_err(|e| match e {
@@ -313,6 +274,7 @@ impl IndexerClient for NyaaAdapter {
                 message: format!("HTTP {} from {}", resp.status(), redact_url_secrets(&url)),
             });
         }
+        let base = feed_base(&validated, resp.url());
         let body = crate::read_bounded_text(resp, crate::MAX_INDEXER_RESPONSE_BYTES)
             .await
             .map_err(|e| MonarrError::Indexer {
@@ -324,7 +286,13 @@ impl IndexerClient for NyaaAdapter {
         } else {
             self.cfg.categories.clone()
         };
-        Self::parse_nyaa_xml(&self.cfg.id, &self.cfg.name, &default_cats, &body)
+        parse_feed_xml(
+            &self.cfg.id,
+            &self.cfg.name,
+            &body,
+            &default_cats,
+            base.as_ref(),
+        )
     }
 
     async fn test_connection(&self) -> Result<String> {
@@ -346,7 +314,8 @@ struct FeedItemState {
     title: String,
     guid: String,
     enclosure_url: String,
-    atom_enclosure_url: String,
+    enclosure_priority: u8,
+    enclosure_length: Option<u64>,
     atom_link_url: String,
     link_text: String,
     size_bytes: u64,
@@ -371,7 +340,8 @@ impl FeedItemState {
         self.title.clear();
         self.guid.clear();
         self.enclosure_url.clear();
-        self.atom_enclosure_url.clear();
+        self.enclosure_priority = 0;
+        self.enclosure_length = None;
         self.atom_link_url.clear();
         self.link_text.clear();
         self.size_bytes = 0;
@@ -641,43 +611,68 @@ pub(crate) fn attr_value(attr: &quick_xml::events::attributes::Attribute<'_>) ->
 }
 
 fn handle_feed_element_attrs(e: &BytesStart<'_>, local: &str, state: &mut FeedItemState) {
-    if local == "enclosure" {
-        for attr in e.attributes().flatten() {
-            let k = String::from_utf8_lossy(attr.key.as_ref()).to_ascii_lowercase();
-            let v = attr_value(&attr);
-            if k == "url" && !v.is_empty() {
-                state.enclosure_url = v;
-            } else if k == "length" {
-                if let Ok(len) = v.parse::<u64>() {
-                    if len > 0 {
-                        state.size_bytes = len;
-                    }
-                }
-            }
-        }
-    } else if local == "link" {
+    if matches!(local, "enclosure" | "link") {
         let mut href = String::new();
         let mut rel = String::new();
+        let mut mime = String::new();
         let mut length: Option<u64> = None;
         for attr in e.attributes().flatten() {
             let k = String::from_utf8_lossy(attr.key.as_ref()).to_ascii_lowercase();
             let v = attr_value(&attr);
             match k.as_str() {
-                "href" => href = v,
-                "rel" => rel = v.to_ascii_lowercase(),
-                "length" => length = v.parse::<u64>().ok(),
+                "url" if local == "enclosure" => href = v,
+                "href" if local == "link" => href = v,
+                "rel" => rel = v.trim().to_ascii_lowercase(),
+                "type" => {
+                    mime = v
+                        .split(';')
+                        .next()
+                        .unwrap_or("")
+                        .trim()
+                        .to_ascii_lowercase()
+                }
+                "length" => length = v.parse::<u64>().ok().filter(|v| *v > 0),
                 _ => {}
             }
         }
-        if !href.is_empty() {
-            if rel == "enclosure" {
-                state.atom_enclosure_url = href;
-                if let Some(len) = length.filter(|&l| l > 0) {
-                    state.size_bytes = len;
-                }
-            } else if state.atom_link_url.is_empty() {
-                state.atom_link_url = href;
+        let link = href.trim();
+        if link.is_empty() {
+            return;
+        }
+        let torrent = matches!(
+            mime.as_str(),
+            "application/x-bittorrent" | "application/bittorrent"
+        );
+        if local == "enclosure"
+            || rel == "enclosure"
+            || (torrent && matches!(rel.as_str(), "" | "alternate"))
+        {
+            // Some feeds enclose both the release and cover art. Keep the
+            // chosen URL and its length together regardless of element order.
+            let priority = if torrent {
+                3
+            } else if link
+                .split(['?', '#'])
+                .next()
+                .is_some_and(|p| p.to_ascii_lowercase().ends_with(".torrent"))
+                || crate::download::is_magnet_uri(link)
+            {
+                2
+            } else if mime.starts_with("image/")
+                || mime.starts_with("audio/")
+                || mime.starts_with("video/")
+            {
+                return;
+            } else {
+                1
+            };
+            if priority > state.enclosure_priority {
+                state.enclosure_priority = priority;
+                state.enclosure_url = href;
+                state.enclosure_length = length;
             }
+        } else if state.atom_link_url.is_empty() {
+            state.atom_link_url = href;
         }
     } else if local == "attr" {
         let mut k_name = String::new();
@@ -833,11 +828,50 @@ fn commit_tag_text(state: &mut FeedItemState) {
     }
 }
 
+// Bind relative links only to the same origin that supplied this feed.
+// Never copy feed query credentials, userinfo, fragments or an xml:base.
+// Explicit absolute links still pass through the normal download policy.
+fn feed_base(configured: &url::Url, response: &url::Url) -> Option<url::Url> {
+    if !matches!(response.scheme(), "http" | "https")
+        || response.origin() != configured.origin()
+        || !response.username().is_empty()
+        || response.password().is_some()
+    {
+        return None;
+    }
+    let mut base = response.clone();
+    base.set_query(None);
+    base.set_fragment(None);
+    Some(base)
+}
+
+fn feed_link(value: &str, base: Option<&url::Url>) -> Option<String> {
+    let value = value.trim();
+    if value.is_empty()
+        || value.starts_with("//")
+        || value.starts_with('#')
+        || value.contains('\\')
+        || value.chars().any(char::is_control)
+    {
+        return None;
+    }
+    if let Ok(url) = url::Url::parse(value) {
+        return (url.username().is_empty() && url.password().is_none()).then(|| value.to_owned());
+    }
+    let base = base?;
+    let joined = base.join(value).ok()?;
+    (joined.origin() == base.origin()
+        && joined.username().is_empty()
+        && joined.password().is_none())
+    .then(|| joined.to_string())
+}
+
 fn parse_feed_xml(
     indexer_id: &str,
     indexer_name: &str,
     xml: &str,
     default_categories: &[u32],
+    base: Option<&url::Url>,
 ) -> Result<Vec<ReleaseCandidate>> {
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(false);
@@ -896,17 +930,22 @@ fn parse_feed_xml(
                 let (_, local) = split_tag_name(e.name().as_ref());
                 if (local == "item" || local == "entry") && state.in_item {
                     state.in_item = false;
-                    let final_link = if !state.enclosure_url.is_empty() {
-                        state.enclosure_url.clone()
-                    } else if !state.atom_enclosure_url.is_empty() {
-                        state.atom_enclosure_url.clone()
+                    let link = if !state.enclosure_url.is_empty() {
+                        &state.enclosure_url
                     } else if !state.link_text.trim().is_empty() {
-                        state.link_text.trim().to_string()
+                        &state.link_text
                     } else {
-                        state.atom_link_url.clone()
+                        &state.atom_link_url
                     };
-
-                    if !state.title.trim().is_empty() && !final_link.is_empty() {
+                    // A plain relative page link is not evidence of a download.
+                    let direct = state.enclosure_priority > 0
+                        || link
+                            .split(['?', '#'])
+                            .next()
+                            .is_some_and(|p| p.trim().to_ascii_lowercase().ends_with(".torrent"));
+                    if let Some(final_link) = feed_link(link, base.filter(|_| direct))
+                        .filter(|_| !state.title.trim().is_empty())
+                    {
                         let leechers =
                             state
                                 .leechers
@@ -937,7 +976,11 @@ fn parse_feed_xml(
                             title: state.title.trim().to_string(),
                             download_url: final_link,
                             info_hash: state.info_hash.clone(),
-                            size_bytes: state.size_bytes,
+                            size_bytes: if state.size_bytes > 0 {
+                                state.size_bytes
+                            } else {
+                                state.enclosure_length.unwrap_or_default()
+                            },
                             seeders: state.seeders,
                             leechers,
                             is_freeleech: state.dl_factor == 0.0,
@@ -1029,6 +1072,7 @@ struct IndexerRssRing {
     client: Option<std::sync::Weak<dyn monarr_core::IndexerClient>>,
     generic: bool,
     items: std::collections::VecDeque<CachedRssEntry>,
+    dedup_keys: std::collections::HashSet<String>,
     last_polled_at: DateTime<Utc>,
     authkey_fingerprint: Option<[u8; 32]>,
 }
@@ -1100,6 +1144,7 @@ impl RssRingCache {
                 client,
                 generic,
                 items: std::collections::VecDeque::with_capacity(MAX_RSS_ITEMS_PER_INDEXER),
+                dedup_keys: std::collections::HashSet::with_capacity(MAX_RSS_ITEMS_PER_INDEXER),
                 last_polled_at: now,
                 authkey_fingerprint: None,
             });
@@ -1109,7 +1154,9 @@ impl RssRingCache {
 
         while let Some(front) = ring.items.front() {
             if front.cached_at < cutoff {
-                ring.items.pop_front();
+                if let Some(evicted) = ring.items.pop_front() {
+                    ring.dedup_keys.remove(&evicted.dedup_key);
+                }
             } else {
                 break;
             }
@@ -1121,6 +1168,7 @@ impl RssRingCache {
         };
         if authkey_rotated {
             ring.items.clear();
+            ring.dedup_keys.clear();
         }
         ring.generic = generic;
         if let Some(cur_fp) = new_fp {
@@ -1134,12 +1182,15 @@ impl RssRingCache {
                 .as_deref()
                 .map(|h| format!("{}:{}", cand.indexer_id, h.to_ascii_lowercase()))
                 .unwrap_or_else(|| format!("{}:{}", cand.indexer_id, cand.id));
-            if ring.items.iter().any(|e| e.dedup_key == dedup_key) {
+            if ring.dedup_keys.contains(&dedup_key) {
                 continue;
             }
             if ring.items.len() >= MAX_RSS_ITEMS_PER_INDEXER {
-                ring.items.pop_front();
+                if let Some(evicted) = ring.items.pop_front() {
+                    ring.dedup_keys.remove(&evicted.dedup_key);
+                }
             }
+            ring.dedup_keys.insert(dedup_key.clone());
             ring.items.push_back(CachedRssEntry {
                 dedup_key,
                 candidate: cand.clone(),
@@ -1323,6 +1374,91 @@ mod tests {
 
     fn test_http() -> Client {
         Client::builder().no_proxy().build().unwrap()
+    }
+
+    #[tokio::test]
+    async fn torrent_rss_downloads_authorized_relative_enclosure_without_feed_credentials() {
+        use axum::http::{HeaderMap, Uri};
+        const TORRENT: &[u8] = b"d8:announce15:https://a.test/e";
+        let app = Router::new()
+            .route("/feeds/recent", get(|| async { r#"<rss><channel>
+                <item><title>Open sample</title>
+                  <link>/page/1</link>
+                  <enclosure url="../releases/open.torrent?edition=2" length="4096" type="application/x-bittorrent"/>
+                  <enclosure url="/cover.jpg" length="75" type="image/jpeg"/>
+                </item>
+                <item><title>Unsafe alias</title><enclosure url="//other.test/1.torrent"/></item>
+                <item><title>Unsafe userinfo</title><enclosure url="https://a:b@other.test/2.torrent"/></item>
+                <item><title>Page only</title><link>/html/2</link></item>
+            </channel></rss>"# }))
+            .route("/releases/open.torrent", get(|uri: Uri, headers: HeaderMap| async move {
+                assert_eq!(uri.query(), Some("edition=2"));
+                assert!(!headers.contains_key("authorization"));
+                assert!(!headers.contains_key("cookie"));
+                assert!(!headers.contains_key("referer"));
+                ([("content-type", "application/x-bittorrent")], TORRENT)
+            }));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let cfg = IndexerConfig {
+            id: "open-feed".into(),
+            name: "Open feed".into(),
+            kind: IndexerKind::TorrentRss,
+            url: format!("http://{addr}/feeds/recent?apikey=feed-only"),
+            enabled: true,
+            ..Default::default()
+        };
+        let adapter = TorrentRssAdapter::new(cfg.clone(), test_http());
+        let items = adapter.search(&SearchQuery::default()).await.unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(
+            items[0].download_url,
+            format!("http://{addr}/releases/open.torrent?edition=2")
+        );
+        assert_eq!(items[0].size_bytes, 4096);
+        let hub = crate::IndexerHub::from_configs(
+            &[cfg],
+            monarr_db::Database::open_in_memory().unwrap(),
+            monarr_core::EventBus::default(),
+        )
+        .unwrap();
+        let bytes = hub
+            .download_torrent_bytes(Some("open-feed"), &items[0].download_url, 4096)
+            .await
+            .unwrap();
+        assert_eq!(bytes, TORRENT);
+        server.abort();
+    }
+
+    #[test]
+    fn torrent_rss_atom_prioritizes_direct_links_and_keeps_absolute_routes() {
+        let origin = url::Url::parse("https://feeds.test/atom/today?token=feed-only").unwrap();
+        let foreign = url::Url::parse("https://redirect.test/atom/today").unwrap();
+        assert!(feed_base(&origin, &foreign).is_none());
+        let base = feed_base(&origin, &origin);
+        let xml = r#"<feed>
+            <entry><title>Open sample</title>
+                <link href="https://feeds.test/page"/>
+                <link rel="alternate" href="open.torrent" type="application/x-bittorrent; charset=binary" length="200"/>
+                <link rel="enclosure" href="cover.jpg" type="image/jpeg" length="30"/>
+            </entry>
+            <entry><title>CDN</title><link rel="enclosure" href="https://cdn.test/open.torrent"/></entry>
+            <entry><title>Magnet</title><link rel="enclosure" href="magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567"/></entry>
+        </feed>"#;
+        let items = parse_feed_xml("feed", "Feed", xml, &[], base.as_ref()).unwrap();
+        assert_eq!(items.len(), 3);
+        assert_eq!(
+            items[0].download_url,
+            "https://feeds.test/atom/open.torrent"
+        );
+        assert_eq!(items[0].size_bytes, 200);
+        assert_eq!(items[1].download_url, "https://cdn.test/open.torrent");
+        assert!(crate::download::is_magnet_uri(&items[2].download_url));
+        assert!(feed_link(r"\\other.test\release", base.as_ref()).is_none());
+        assert!(feed_link("#fragment", base.as_ref()).is_none());
     }
 
     #[tokio::test]
@@ -1907,5 +2043,44 @@ mod tests {
             clean_book.extra.get("language").map(String::as_str),
             Some("en-us")
         );
+    }
+
+    #[test]
+    fn rss_ring_cache_dedup_index_tracks_eviction_and_reinsertion() {
+        let cache = RssRingCache::new();
+        let make_cand = |id: &str| ReleaseCandidate {
+            id: id.to_string(),
+            indexer_id: "idx-1".to_string(),
+            indexer_name: "Idx".to_string(),
+            title: format!("Release {id}"),
+            download_url: "https://example.test/t.torrent".to_string(),
+            info_hash: None,
+            size_bytes: 100,
+            seeders: Some(1),
+            leechers: Some(0),
+            is_freeleech: false,
+            download_volume_factor: 1.0,
+            upload_volume_factor: 1.0,
+            published_at: None,
+            categories: vec![],
+            imdb_id: None,
+            tmdb_id: None,
+            tvdb_id: None,
+            protocol: "torrent".to_string(),
+            extra: BTreeMap::new(),
+        };
+        let batch: Vec<_> = (0..MAX_RSS_ITEMS_PER_INDEXER)
+            .map(|i| make_cand(&format!("item-{i}")))
+            .collect();
+        let (added, _) = cache.record_poll("idx-1", &batch);
+        assert_eq!(added, MAX_RSS_ITEMS_PER_INDEXER);
+        let (dup, _) = cache.record_poll("idx-1", &batch);
+        assert_eq!(dup, 0);
+
+        // Evict item-0 and verify it can be re-inserted cleanly once evicted from dedup_keys.
+        let (evict_added, _) = cache.record_poll("idx-1", &[make_cand("item-overflow")]);
+        assert_eq!(evict_added, 1);
+        let (reinserted, _) = cache.record_poll("idx-1", &[make_cand("item-0")]);
+        assert_eq!(reinserted, 1);
     }
 }

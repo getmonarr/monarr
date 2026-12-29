@@ -25,7 +25,9 @@ pub mod transfer_ops;
 mod usenet_compat;
 mod ws;
 
-pub use assistant_proxy::diagnostics::{local_assessment, scrub as scrub_diagnostic};
+pub use assistant_proxy::diagnostics::{
+    builtin_assessment, local_assessment, scrub as scrub_diagnostic, BUILTIN_DIAGNOSIS_VERSION,
+};
 pub use auth::{internal_plex_pin_sentinel, internal_session_auth_header};
 pub use middleware::{
     internal_lan_bypass_header, validate_web_bind_security, validate_web_bind_security_with_users,
@@ -335,7 +337,7 @@ fn build_router_with_telemetry_live_config_and_livetv_and_swarm(
     reaper_cancel: Option<CancellationToken>,
     swarm_torznab: Option<Arc<dyn prowlarr_routes::parity_ext::SwarmTorznabProvider>>,
 ) -> Router {
-    if state.cfg.assistant_native_incidents {
+    if state.cfg.assistant_native_incidents || state.cfg.assistant_builtin_diagnosis {
         let _ = web_tel.native_incidents.set(Arc::downgrade(&state.control));
     }
     let mut app = Router::new()
@@ -1207,22 +1209,32 @@ fn build_router_with_telemetry_live_config_and_livetv_and_swarm(
         .layer(axum::middleware::from_fn(security_headers_middleware))
 }
 
-fn should_invalidate_read_cache_on_event(event: &MonarrEvent) -> bool {
-    matches!(
-        event,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReadCacheInvalidation {
+    None,
+    Transfers,
+    GuardianAndTransfers,
+    CatalogAndWanted,
+}
+
+fn classify_read_cache_invalidation(event: &MonarrEvent) -> ReadCacheInvalidation {
+    match event {
         MonarrEvent::TransferBound { .. }
-            | MonarrEvent::FileImported { .. }
-            | MonarrEvent::MediaFileDeleted { .. }
-            | MonarrEvent::FileRenamed { .. }
-            | MonarrEvent::CatalogItemAdded { .. }
-            | MonarrEvent::CatalogItemDeleted { .. }
-            | MonarrEvent::PlexLibrarySynced { .. }
-            | MonarrEvent::TransferAdded { .. }
-            | MonarrEvent::TransferCompleted { .. }
-            | MonarrEvent::TransferFailed { .. }
-            | MonarrEvent::ReleaseBlocklisted { .. }
-            | MonarrEvent::GuardianAutomationCompleted { .. }
-    )
+        | MonarrEvent::FileImported { .. }
+        | MonarrEvent::MediaFileDeleted { .. }
+        | MonarrEvent::FileRenamed { .. }
+        | MonarrEvent::CatalogItemAdded { .. }
+        | MonarrEvent::CatalogItemDeleted { .. }
+        | MonarrEvent::PlexLibrarySynced { .. }
+        | MonarrEvent::ReleaseBlocklisted { .. } => ReadCacheInvalidation::CatalogAndWanted,
+        MonarrEvent::GuardianAutomationCompleted { .. } => {
+            ReadCacheInvalidation::GuardianAndTransfers
+        }
+        MonarrEvent::TransferAdded { .. }
+        | MonarrEvent::TransferCompleted { .. }
+        | MonarrEvent::TransferFailed { .. } => ReadCacheInvalidation::Transfers,
+        _ => ReadCacheInvalidation::None,
+    }
 }
 
 fn spawn_read_cache_lifecycle_task(
@@ -1257,11 +1269,26 @@ fn spawn_read_cache_lifecycle_task(
                 res = events_rx.recv(), if events_open => {
                     match res {
                         Ok(ev) => {
-                            if should_invalidate_read_cache_on_event(&ev) {
-                                let Some(cache) = cache_weak.upgrade() else {
-                                    break;
-                                };
-                                cache.invalidate_library_and_wanted().await;
+                            match classify_read_cache_invalidation(&ev) {
+                                ReadCacheInvalidation::None => {}
+                                ReadCacheInvalidation::Transfers => {
+                                    let Some(cache) = cache_weak.upgrade() else {
+                                        break;
+                                    };
+                                    cache.invalidate_transfers().await;
+                                }
+                                ReadCacheInvalidation::GuardianAndTransfers => {
+                                    let Some(cache) = cache_weak.upgrade() else {
+                                        break;
+                                    };
+                                    cache.invalidate_guardian_and_transfers().await;
+                                }
+                                ReadCacheInvalidation::CatalogAndWanted => {
+                                    let Some(cache) = cache_weak.upgrade() else {
+                                        break;
+                                    };
+                                    cache.invalidate_library_and_wanted().await;
+                                }
                             }
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
@@ -1848,6 +1875,75 @@ mod read_cache_listener_tests {
         drop(slot);
         drop(cache);
         assert_eq!(weak.strong_count(), 0);
+        cancel.cancel();
+    }
+
+    #[tokio::test]
+    async fn transfer_only_events_do_not_wipe_catalog_and_wanted_caches() {
+        let events = EventBus::new(64);
+        let cache = Arc::new(WebReadCache::new());
+        let cancel = CancellationToken::new();
+        let handle = tokio::runtime::Handle::current();
+
+        spawn_read_cache_lifecycle_task(&handle, &cache, &events, Some(cancel.clone()));
+
+        let slot =
+            WebReadCache::slot_for_key(&cache.wanted_missing, "all", Duration::from_secs(60));
+        seed_wanted_slot(&slot).await;
+
+        let transfer_events = [
+            MonarrEvent::TransferAdded {
+                info_hash: "h1".to_string(),
+                name: "t1".to_string(),
+                backend: monarr_core::TransferBackendKind::Qbittorrent,
+                at: Utc::now(),
+            },
+            MonarrEvent::TransferCompleted {
+                info_hash: "h1".to_string(),
+                name: "t1".to_string(),
+                backend: monarr_core::TransferBackendKind::Qbittorrent,
+                save_path: PathBuf::from("/dl/t1"),
+                at: Utc::now(),
+            },
+            MonarrEvent::TransferFailed {
+                info_hash: "h2".to_string(),
+                catalog_item_id: None,
+                node_ids: Vec::new(),
+                kind: None,
+                release_title: "t2".to_string(),
+                category: None,
+                verdict: "failed".to_string(),
+                reason: "err".to_string(),
+                should_blocklist: false,
+                already_blocklisted: false,
+                auto_retry: false,
+                at: Utc::now(),
+            },
+            MonarrEvent::GuardianAutomationCompleted {
+                tags_added: 1,
+                tags_removed: 0,
+                categories_updated: 0,
+                share_limits_updated: 0,
+                dry_run: false,
+                at: Utc::now(),
+            },
+        ];
+
+        for ev in transfer_events {
+            assert_ne!(
+                classify_read_cache_invalidation(&ev),
+                ReadCacheInvalidation::CatalogAndWanted
+            );
+            events.publish(ev);
+        }
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        let still_cached = slot
+            .get_or_fetch(|| async { panic!("transfer-only event wiped wanted_missing cache") })
+            .await
+            .unwrap();
+        assert_eq!(still_cached["v"], 1);
         cancel.cancel();
     }
 }

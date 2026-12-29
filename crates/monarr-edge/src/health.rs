@@ -50,10 +50,7 @@ impl HealthRegistry {
 
     pub async fn get(&self, name: &str) -> UpstreamHealth {
         let guard = self.states.read().await;
-        guard
-            .get(name)
-            .cloned()
-            .unwrap_or(UpstreamHealth::Unknown)
+        guard.get(name).cloned().unwrap_or(UpstreamHealth::Unknown)
     }
 
     pub async fn snapshot(&self) -> HashMap<String, UpstreamHealth> {

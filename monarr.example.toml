@@ -1,4 +1,15 @@
-# Monarr Example Configuration (safe defaults, all operational policies configurable)
+# Monarr configuration reference
+#
+# For a native installation, run "monarr init-config --output monarr.toml"
+# in a new directory. Run "monarr check" there before "monarr serve".
+# Relative paths below use the process working directory.
+#
+# Compose writes /config/monarr.toml on first start and uses /data for media.
+# Update that file in place to keep the generated paths and sign-in settings.
+# Never publish your active configuration, bootstrap token or vault key.
+#
+# Start with [general], [modules], [storage] and [media]. Configure [clients]
+# and indexers when you want downloads. See docs/README.md for task guides.
 
 [general]
 instance_name = "monarr"
@@ -11,12 +22,14 @@ lock_runtime_mutations = false
 allow_tv_mutations_in_shadow = false
 allow_movie_mutations_in_shadow = false
 
-# Choose which compiled modules to start. Some changes require a restart.
+# Only modules included at build time can start. For Cargo feature names,
+# corresponding settings and restart behavior, see docs/BUILD_PROFILES.md.
 [modules]
 indexers = true
 bt_external = true
 # Mycelium private transfers. Monarr reads this switch only at startup.
 # Leave it off in production. After editing this file, restart Monarr.
+# Enables local Mycelium search. Sharing also needs opt-in via /api/v1/swarm/ingest/policy.
 swarm = false
 usenet = false
 media_tv = true
@@ -25,17 +38,19 @@ media_movies = true
 # or use Generate for entire show → Preview videos to review all seasons.
 # Confirm to queue eligible files. Whisper processes one video at a time
 # and skips existing full subtitles in the selected language.
-# Optional tools run in the server process environment. In containers, mount
-# trusted executables, their libraries and model files inside the container.
-# The defaults look for yt-dlp, ffmpeg and whisper-cli in /usr/local/bin,
-# /usr/bin and /bin. Override with absolute paths in MONARR_CAPTION_YTDLP,
-# MONARR_CAPTION_FFMPEG and MONARR_WHISPER_CLI. For local speech recognition
-# set MONARR_WHISPER_MODELS to a read-only directory containing one or more
-# multilingual whisper.cpp models named ggml-base.bin, ggml-small.bin,
-# ggml-large-v3-turbo-q5_0.bin, ggml-large-v3-q5_0.bin or ggml-large-v3.bin.
+# Speech runs in Rust in full, nas-mediacenter and native-speech builds.
+# Set MONARR_WHISPER_MODELS to a read-only model directory. Use base.apr,
+# small.apr or multilingual GGML weights such as ggml-base-q5_1.bin and
+# ggml-large-v3-turbo-q5_0.bin. See docs/NATIVE_SPEECH.md for memory limits.
 # No model is downloaded automatically. Start with Base on a short video.
-# Transcription uses one audio track, up to four CPU threads and a temporary
-# WAV under 512 MiB. Choose the spoken language. This does not translate audio.
+# Leave MONARR_WHISPER_CLI unset. Optional FFmpeg can handle unsupported
+# source audio. Override its path with MONARR_CAPTION_FFMPEG.
+# Choose one audio track and the spoken language. Transcription uses two
+# Rayon threads and a temporary WAV under 511 MiB. It does not translate audio.
+# Use a release build. See docs/SPEECH_BENCHMARK.md for speed and word errors.
+# MONARR_SPEECH_BACKEND defaults to auto. Apple Silicon tries Metal with CPU
+# fallback. Set cpu to save memory or metal to require GPU acceleration.
+# Linux uses Rust matrix kernels. macOS CPU inference uses Accelerate.
 # Keep the library and the server's temporary directory writable. The task
 # creates a new language-specific file beside the video and keeps existing files.
 media_subtitles = false
@@ -101,8 +116,10 @@ trusted_proxy_hops = 0
 # Assistant diagnostics and local repair are separate options. Repair also needs sidecar opt-in.
 # Optional direct, read-only diagnostics through an installed local Ollama model.
 # assistant_ollama = { address = "127.0.0.1:11434", model = "your-local-model" }
-# Restart for assistant URL, model, address or incident mode changes.
-# Local incidents require assistant_ollama and assistant_auto_repair = false.
+# For built-in advice without an external service, uncomment both options
+# below. Leave assistant_ollama unset and keep repair and UI merge off.
+# See docs/NATIVE_ASSISTANT.md. Restart to change the assistant backend.
+# assistant_builtin_diagnosis = true
 # assistant_native_incidents = true
 assistant_auto_triage = false
 assistant_auto_repair = false
@@ -148,6 +165,9 @@ toolsets = []
 # token_sha256 = "<64-char-lowercase-sha256-hex>"
 # allowed_tools = ["monarr_status", "monarr_transfers_list"]
 
+# The downloader and Monarr must see the same files for a hard-link import.
+# Map remote path prefixes under [clients] if the names differ. A mapping
+# cannot make two separate filesystems support hard links.
 [storage]
 download_roots = ["./monarr-data/downloads"]
 media_roots = ["./monarr-data/media"]
@@ -156,7 +176,9 @@ staging_dir = "./monarr-data/staging"
 import_mode = "hardlink_or_copy"
 
 [clients]
-# qbittorrent | transmission | usenet
+# Supported choices are qbittorrent, transmission and usenet. Keep private
+# trackers on qBittorrent. Transmission is a permanent independent backend.
+# Mycelium always uses embedded MonarrBT, independent of this choice.
 default_backend = "qbittorrent"
 # Poll external clients using incremental delta sync (/api/v2/sync/maindata) when supported:
 enable_delta_sync = true
@@ -169,11 +191,13 @@ reannounce_grace_secs = 300
 [clients.tracker_routes]
 # "passthepopcorn.me" = "qbittorrent"
 # "broadcasthe.net" = "qbittorrent"
+# "public.example.org" = "transmission"
 
 # Primary qBittorrent 4.x / 5.x (target v5.3.1 / WebAPI 2.16.2) instance.
-# Store secrets in the AES-256-GCM Vault:
-#   - Password lookup order: clients.qbittorrent.<id>.password -> clients.qbittorrent.password -> qbit.password
-#   - API key lookup order:  clients.qbittorrent.<id>.api_key  -> clients.qbittorrent.api_key  -> qbit.api_key
+# Store client secrets in Vault. Named instances (including "primary" below)
+# use only clients.qbittorrent.<id>.password and clients.qbittorrent.<id>.api_key.
+# Only the default ID "qbittorrent" checks clients.qbittorrent.password and
+# clients.qbittorrent.api_key, then the older qbit.password and qbit.api_key.
 # On v5.2+/v5.3.1, pairing `api_key` (stateless `Authorization: Bearer qbt_<28>` RPCs) with `username`/`password`
 # (dedicated cookie session for stateful `sync/maindata` & `sync/torrentPeers`) avoids shared `rid` clobber.
 # See docs/QBITTORRENT_INTEGRATION.md for Modes A/B/C and MigrationVersion=12 `[WebUI]` provisioning.
@@ -203,8 +227,9 @@ reannounce_grace_secs = 300
 # # unless `add_transfer` matches `allowed_write_categories`.
 # read_only = false
 # allowed_write_categories = ["tv-sonarr", "radarr"]
-# # Fail-closed VPN egress policy: when require_vpn_bound = true (or require_vpn_interface is set),
-# # Monarr blocks torrent adds and resumes unless qBittorrent is bound to an active VPN interface.
+# # For an existing host VPN, bind qBittorrent to its tunnel first. Then
+# # enable the checks below with the exact interface name on that host.
+# # Use a host firewall for continuous isolation. See docs/QBITTORRENT_INTEGRATION.md.
 # require_vpn_bound = false
 # # require_vpn_interface = "wg0"
 # # Bounded concurrency for per-torrent file/tracker hydration during exhaustive audits.
@@ -234,7 +259,11 @@ reannounce_grace_secs = 300
 # [clients.transmission]
 # url = "http://127.0.0.1:9091/transmission/rpc"
 # username = "transmission"
-# password = "change-me"
+# Set the password with `monarr -c monarr.toml secrets set clients.transmission.password`.
+# read_only = false
+# [[clients.transmission.path_mappings]]
+# remote_prefix = "/downloads"
+# local_prefix = "/data/downloads"
 
 # Optional native Usenet delivery for standalone Monarr TV/movie searches,
 # automation, and Prowlarr compatibility. Enable modules.usenet and restart after editing.
@@ -280,14 +309,15 @@ max_files = 1024
 timeout_secs = 1800
 # For docker-compose.usenet.yml use the private socket worker.
 # worker_dir = "/jobs"
-# Local processing requires sandbox-exec or Linux bubblewrap.
-# Defaults use bsdtar and par2. To opt into the bounded Rust helpers for
-# supported sets, uncomment either selector. Failed jobs keep their inputs.
-# archive_bin = "monarr-archive"
+# Local processing uses Landlock and seccomp on supported Linux systems,
+# or sandbox-exec on macOS. MONARR_USENET_SANDBOX=true adds optional
+# Bubblewrap for Linux hosts that need it. Unsupported work stays on hold.
+# Both selectors run Monarr itself. Old executable names migrate to these values.
+archive_bin = "monarr-archive"
 # Optional WinZip AES requires the native selector and a vault entry named
 # usenet.archive.<native info_hash> for each encrypted job.
 encrypted_zip = false
-# par2_bin = "monarr-par2"
+par2_bin = "monarr-par2"
 
 # Safe copyable NNTP provider placeholder with TLS and Vault secret lookup:
 # [[usenet.servers]]
@@ -319,6 +349,7 @@ flaresolverr_timeout_secs = 45
 # priority = 10
 
 [media]
+# Media inspection is built in. Legacy ffprobe_bin values are ignored.
 tv_root = "./monarr-data/media/tv"
 movie_root = "./monarr-data/media/movies"
 music_root = "./monarr-data/media/music"
@@ -452,6 +483,7 @@ server_name = "Monarr Media"
 enable_web_player = true
 enable_jellyfin_compat = true
 enable_dlna = false
+# Compatible HLS and MP4 streams use Rust. Keep FFmpeg for hardware or unsupported media.
 ffmpeg_bin = "ffmpeg"
 # none | vaapi | qsv | nvenc | video_toolbox
 hw_accel = "none"
@@ -497,9 +529,10 @@ enabled = true
 live_enabled = false
 scan_interval_minutes = 360
 upgrade_interval_hours = 24
+# Auto checks a text reference first. Enable allow_audio_sync to also try
+# the soundtrack, or choose rust_audio or rust_ref for a single method.
 sync_mode = "auto"
-# alass_bin = "/usr/local/bin/alass"
-allow_ffsubsync = false
+allow_audio_sync = false
 sync_timeout_secs = 120
 sync_max_offset_secs = 60
 
@@ -536,7 +569,7 @@ auto_apply_drift = false
 # scan_interval_minutes = 360
 # upgrade_interval_hours = 24
 # sync_mode = "auto"
-# allow_ffsubsync = false
+# allow_audio_sync = false
 # sync_timeout_secs = 120
 # sync_max_offset_secs = 60
 
@@ -582,6 +615,7 @@ drain_grace_secs = 5
 logo_cache_max_mb = 32
 default_retention_future_hours = 168
 default_retention_past_hours = 4
+# Compatibility path for unsupported live sources, devices and recording formats.
 ffmpeg_bin = "ffmpeg"
 hw_accel = "none"
 # Automatically trigger Plex DVR guide reload when an EPG sync finishes:
@@ -590,6 +624,7 @@ plex_dvr_reload_on_epg_sync = false
 # allowed_local_roots = []
 # Native DVR & On-Demand IPTV VOD download settings:
 # dvr_output_dir = "./monarr-data/media/LiveTV-DVR"
+# Rust remuxes supported recordings to mkv or mp4. Use "ts" to retain the transport stream.
 dvr_remux_format = "mkv"
 dvr_preempt_live_viewers = true
 dvr_default_pre_pad_mins = 2
@@ -602,23 +637,25 @@ root_path = "./monarr-data/media/feeds"
 poll_interval_secs = 3600
 subscription_sync_interval_secs = 21600
 retention_days = 90
-yt_dlp_bin = "yt-dlp"
+# Rust can publish compatible MP4 video as MP4 or MKV. For creator captions,
+# choose either embedding or sidecars in a feed preset. See docs/NATIVE_MEDIA.md.
 ffmpeg_bin = "ffmpeg"
 max_concurrent_downloads = 1
 default_quality = "1080p"
-container_format = "mkv"
-embed_subtitles = true
+container_format = "mp4"
+embed_subtitles = false
 subtitle_languages = ["en"]
-embed_thumbnail = true
-embed_chapters = true
+embed_thumbnail = false
+embed_chapters = false
 # mark | remove | off
-sponsorblock_mode = "mark"
+sponsorblock_mode = "off"
 sponsorblock_categories = ["sponsor"]
 write_nfo = true
 skip_shorts_default = true
 min_duration_secs_default = 65
 sleep_between_downloads_secs = 5
 # Optional cookies.txt path for age-gated or bot-checked videos:
+# Keep this Netscape file private. Downloads scope cookies to the YouTube watch page.
 # cookies_file = "./monarr-data/youtube-cookies.txt"
 
 [arr.feeds.oauth]
@@ -670,7 +707,9 @@ tvdb = true
 
 [horizon.curator]
 enabled = false
-# Backends: "disabled" | "agy" | "claude" | "codex" | "ollama" | "cli" | "http"
+# Set backend = "native" to review schedule dates from at least three
+# independent sources in Rust. Ambiguous conflicts stay open for review.
+# Other options include agy, claude, codex, ollama, cli and http.
 backend = "disabled"
 auto_curate_interval_secs = 0
 min_confidence_to_apply = 0.80

@@ -9,6 +9,7 @@ license.workspace = true
 workspace = true
 
 [features]
+native-speech = []
 default = ["all"]
 all = [
     "sonarr",
@@ -28,9 +29,9 @@ all = [
 ]
 sonarr = []
 radarr = []
-feeds = ["dep:monarr-probe"]
+feeds = ["dep:monarr-probe", "dep:containr"]
 media-music = []
-media-books = []
+media-books = ["dep:rmp"]
 media-illustrated = []
 tdarr = ["dep:monarr-probe"]
 checkrr = ["dep:monarr-probe"]
@@ -42,6 +43,8 @@ notifiarr = []
 dispatcharr = []
 
 [dependencies]
+rmp = { version = "0.8.15", optional = true }
+containr = { version = "0.2", features = ["dash"], optional = true }
 ab_glyph.workspace = true
 argon2.workspace = true
 async-trait.workspace = true

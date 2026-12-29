@@ -38,8 +38,27 @@ fn md5(bytes: &[u8]) -> Id {
     Md5::digest(bytes).into()
 }
 
+// Under Linux Landlock, metadata must come from an access-checked
+// descriptor. The sandbox blocks path-based stat and O_PATH handles. Keep
+// the second independent open and identity comparison in regular().
+#[cfg(target_os = "linux")]
+fn checked_metadata(path: &Path) -> std::io::Result<fs::Metadata> {
+    use rustix::fs::OFlags;
+    use std::os::unix::fs::OpenOptionsExt;
+    File::options()
+        .read(true)
+        .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32)
+        .open(path)?
+        .metadata()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn checked_metadata(path: &Path) -> std::io::Result<fs::Metadata> {
+    path.symlink_metadata()
+}
+
 fn regular(path: &Path) -> Result<Option<File>> {
-    let before = match path.symlink_metadata() {
+    let before = match checked_metadata(path) {
         Ok(info) => info,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.into()),
@@ -435,7 +454,7 @@ fn is_parity(name: &str) -> bool {
 
 fn load(dir: &Path, seed: &str) -> Result<Set> {
     ensure!(
-        dir.symlink_metadata()?.is_dir() && safe_leaf(seed) && is_parity(seed),
+        checked_metadata(dir)?.is_dir() && safe_leaf(seed) && is_parity(seed),
         "unsafe PAR2 seed"
     );
     let mut index = Index::default();

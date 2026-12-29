@@ -1,4 +1,6 @@
 use anyhow::{anyhow, bail, ensure, Result};
+#[cfg(feature = "media-books")]
+use monarr_arr::domains::reader_calibre::ReaderCalibreContentServer;
 use monarr_arr::domains::reader_delivery::{
     ReaderDelivery, ReaderDeliveryOutcome, ReaderDeliveryRequest, ReaderHoldReason, ReaderProduct,
     ReaderTarget,
@@ -45,6 +47,22 @@ pub(crate) struct ReaderDeliveryArgs {
 
 #[derive(Clone, Debug, clap::Subcommand)]
 pub(crate) enum ReaderDeliveryProduct {
+    /// Add a missing EPUB to an existing Calibre Content Server book.
+    #[cfg(feature = "media-books")]
+    Calibre {
+        /// Server library ID, not a local filesystem path.
+        #[arg(long)]
+        library: String,
+        #[arg(long)]
+        book_id: u64,
+        #[arg(long)]
+        identifier_key: String,
+        #[arg(long)]
+        identifier_value: String,
+        /// Opt in to one upload. A pending claim is only read back.
+        #[arg(long)]
+        allow_add_format: bool,
+    },
     Komga {
         #[arg(long)]
         library: String,
@@ -70,6 +88,7 @@ pub(crate) enum ReaderDeliveryProduct {
 }
 
 pub(crate) async fn run(config_path: &Path, args: ReaderDeliveryArgs) -> Result<serde_json::Value> {
+    let is_deliver = validate_mode_flags(&args)?;
     let cfg = crate::offline_input::load_existing_config(config_path)?;
     let token = if args.origin.is_some() {
         ensure!(args.token_stdin, "--origin requires --token-stdin");
@@ -81,7 +100,6 @@ pub(crate) async fn run(config_path: &Path, args: ReaderDeliveryArgs) -> Result<
     let db_path = cfg.resolved_db_path();
     crate::offline_input::ensure_existing_db_file(&db_path)?;
 
-    let is_deliver = args.origin.is_some();
     let db = if is_deliver {
         Database::open(&db_path).map_err(|_| anyhow!("failed opening database"))?
     } else {
@@ -118,9 +136,16 @@ async fn execute_with_db(
         ensure!(is_canonical_ident(edition), "invalid --edition");
     }
 
+    let instance = match &args.product {
+        #[cfg(feature = "media-books")]
+        ReaderDeliveryProduct::Calibre { library, .. } => {
+            ReaderCalibreContentServer::scoped_instance(&args.instance, library)?
+        }
+        _ => args.instance.clone(),
+    };
     let target = ReaderTarget::from_expectation(
         &args.principal,
-        &args.instance,
+        &instance,
         args.edition.clone(),
         &args.identity,
         &expectation,
@@ -189,20 +214,6 @@ async fn execute_with_db(
     let token = token.ok_or_else(|| anyhow!("--token-stdin is required for delivery"))?;
     let scope = transport_scope(args.allow_private_lan, args.loopback_fixture);
 
-    let http_cfg = match product {
-        ReaderProduct::Komga => {
-            ReaderHttpConfig::komga(&args.principal, &args.instance, origin, token, scope)
-        }
-        ReaderProduct::Audiobookshelf => {
-            ReaderHttpConfig::audiobookshelf(&args.principal, &args.instance, origin, token, scope)
-        }
-        ReaderProduct::Calibre => bail!("unsupported reader product"),
-    }
-    .with_library_scan_opt_in(args.allow_library_scan)
-    .with_pinned_identity(&args.identity);
-
-    let transport = ReaderHttpTransport::new(http_cfg)
-        .map_err(|_| anyhow!("reader delivery transport configuration rejected"))?;
     let request = ReaderDeliveryRequest {
         media_file_id: file.id,
         revision: Some(revision),
@@ -210,10 +221,35 @@ async fn execute_with_db(
         expectation,
     };
 
-    let outcome = ReaderDelivery::new(db.clone(), transport)
-        .deliver(&request)
-        .await
-        .map_err(sanitize_delivery_error)?;
+    let outcome = match args.product {
+        #[cfg(feature = "media-books")]
+        ReaderDeliveryProduct::Calibre {
+            allow_add_format, ..
+        } => {
+            let server =
+                ReaderCalibreContentServer::new(db.clone(), &request, &origin, token, scope)
+                    .map_err(sanitize_delivery_error)?
+                    .with_add_format_opt_in(allow_add_format);
+            ReaderDelivery::new(db.clone(), server)
+                .deliver(&request)
+                .await
+        }
+        ReaderDeliveryProduct::Komga { .. } | ReaderDeliveryProduct::Audiobookshelf { .. } => {
+            let http_cfg = if product == ReaderProduct::Komga {
+                ReaderHttpConfig::komga(&args.principal, &instance, origin, token, scope)
+            } else {
+                ReaderHttpConfig::audiobookshelf(&args.principal, &instance, origin, token, scope)
+            }
+            .with_library_scan_opt_in(args.allow_library_scan)
+            .with_pinned_identity(&args.identity);
+            let transport = ReaderHttpTransport::new(http_cfg)
+                .map_err(|_| anyhow!("reader delivery transport configuration rejected"))?;
+            ReaderDelivery::new(db.clone(), transport)
+                .deliver(&request)
+                .await
+        }
+    }
+    .map_err(sanitize_delivery_error)?;
 
     let state = match outcome {
         ReaderDeliveryOutcome::Confirmed => "confirmed",
@@ -233,6 +269,20 @@ async fn execute_with_db(
 }
 
 fn validate_mode_flags(args: &ReaderDeliveryArgs) -> Result<bool> {
+    #[cfg(feature = "media-books")]
+    if let ReaderDeliveryProduct::Calibre {
+        allow_add_format, ..
+    } = &args.product
+    {
+        ensure!(
+            !args.allow_library_scan,
+            "Calibre does not use library scans"
+        );
+        ensure!(
+            !*allow_add_format || args.origin.is_some(),
+            "--allow-add-format requires --origin"
+        );
+    }
     ensure!(
         !(args.allow_private_lan && args.loopback_fixture),
         "--allow-private-lan and --loopback-fixture are mutually exclusive"
@@ -291,6 +341,27 @@ fn parse_sha256(raw: &str) -> Result<[u8; 32]> {
 
 fn build_expectation(product: &ReaderDeliveryProduct) -> Result<ReaderExpectation> {
     match product {
+        #[cfg(feature = "media-books")]
+        ReaderDeliveryProduct::Calibre {
+            book_id,
+            identifier_key,
+            identifier_value,
+            ..
+        } => {
+            let expectation = ReaderExpectation::Calibre {
+                book_id: *book_id,
+                identifier_key: identifier_key.clone(),
+                identifier_value: identifier_value.clone(),
+                format: "EPUB".to_owned(),
+            };
+            ensure!(
+                *book_id > 0
+                    && is_canonical_ident(identifier_key)
+                    && is_canonical_ident(identifier_value),
+                "invalid Calibre book or identifier"
+            );
+            Ok(expectation)
+        }
         ReaderDeliveryProduct::Komga {
             library,
             series,
@@ -352,17 +423,16 @@ fn ensure_product_enabled(cfg: &MonarrConfig, product: ReaderProduct) -> Result<
                 "media-illustrated module is disabled in configuration"
             );
         }
-        ReaderProduct::Audiobookshelf => {
+        ReaderProduct::Audiobookshelf | ReaderProduct::Calibre => {
             ensure!(
                 cfg!(feature = "media-books"),
-                "audiobookshelf reader delivery requires 'media-books' feature"
+                "book reader delivery requires 'media-books' feature"
             );
             ensure!(
                 cfg.modules.is_enabled(ModuleId::MediaBooks),
                 "media-books module is disabled in configuration"
             );
         }
-        ReaderProduct::Calibre => bail!("unsupported reader product"),
     }
     Ok(())
 }
@@ -371,7 +441,7 @@ fn product_accepts_kind(product: ReaderProduct, kind: MediaKind) -> bool {
     match product {
         ReaderProduct::Komga => matches!(kind, MediaKind::Comic | MediaKind::Manga),
         ReaderProduct::Audiobookshelf => matches!(kind, MediaKind::Audiobook),
-        ReaderProduct::Calibre => false,
+        ReaderProduct::Calibre => matches!(kind, MediaKind::Book),
     }
 }
 
@@ -528,6 +598,51 @@ mod tests {
                 progress_ms: 45_000,
             } if library == "lib-abs" && item == "abs-item-1"
         ));
+    }
+
+    #[test]
+    #[cfg(feature = "media-books")]
+    fn native_calibre_delivery_requires_explicit_scope_and_approval() -> Result<()> {
+        let parsed = TestCli::try_parse_from([
+            "monarr",
+            "reader-delivery",
+            "--file-id",
+            "file-1",
+            "--sha256",
+            &"c".repeat(64),
+            "--principal",
+            "user-1",
+            "--instance",
+            "books",
+            "--identity",
+            "item-1",
+            "--origin",
+            "https://books.example.org",
+            "--token-stdin",
+            "calibre",
+            "--library",
+            "Books",
+            "--book-id",
+            "42",
+            "--identifier-key",
+            "isbn",
+            "--identifier-value",
+            "123",
+            "--allow-add-format",
+        ])?;
+        let TestCmd::ReaderDelivery(mut args) = parsed.cmd;
+        assert!(validate_mode_flags(&args)?);
+        assert!(matches!(
+            build_expectation(&args.product)?,
+            ReaderExpectation::Calibre { book_id: 42, format, .. } if format == "EPUB"
+        ));
+        args.allow_library_scan = true;
+        assert!(validate_mode_flags(&args).is_err());
+        args.allow_library_scan = false;
+        args.origin = None;
+        args.token_stdin = false;
+        assert!(validate_mode_flags(&args).is_err());
+        Ok(())
     }
 
     #[test]

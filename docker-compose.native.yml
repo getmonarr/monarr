@@ -1,0 +1,10 @@
+# Optional single-executable image. Keep distinct tags for builds with and
+# without compatibility programs. Compose retains the same storage and ports.
+services:
+  monarr:
+    image: ${MONARR_NATIVE_IMAGE:-monarr:native-local}
+    build:
+      target: runtime-native
+      args:
+        MONARR_FFMPEG: "false"
+        MONARR_USENET_SANDBOX: "false"

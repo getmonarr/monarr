@@ -4,10 +4,9 @@
 use async_trait::async_trait;
 use monarr_archive::confinement::{
     aes, check_media_prefix_bytes, check_space, checked_leaf, checked_relative_output,
-    classify_volume, confined_std_command, executable_path, helper_environment, is_archive_name,
-    is_supported_native_archive, native_subcommand, order_volumes, rename_exclusive,
-    sandbox_installed, sync_directory, validate_aes_request, zip_split, ZipSplit, JOB_TIMEOUT,
-    STREAM_OVERHEAD,
+    classify_volume, confined_native_command, is_archive_name, is_supported_native_archive,
+    order_volumes, private_worker_endpoint, rename_exclusive, sandbox_installed, sync_directory,
+    validate_aes_request, zip_split, ZipSplit, JOB_TIMEOUT, STREAM_OVERHEAD,
 };
 use monarr_archive::stream as wire;
 use monarr_core::config::UsenetConfig;
@@ -15,7 +14,7 @@ use monarr_core::{MonarrError, Result, SecretString, Zeroizing};
 use ring::digest::{Context, SHA256};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::io;
+use std::io::{self, BufWriter, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Component, Path, PathBuf};
@@ -168,29 +167,20 @@ impl ExtractedInventory {
         Ok(dest)
     }
 
-    async fn record(
+    fn record_verified(
         &mut self,
         name: &str,
-        file: fs::File,
-        path: &Path,
-        expected_size: u64,
+        path: PathBuf,
+        size: u64,
         digest: String,
     ) -> Result<()> {
-        file.sync_all().await?;
-        let size = regular_file_size(path).await?;
-        if size == 0 {
-            return Err(policy("empty media file"));
-        }
-        if size != expected_size {
-            return Err(policy("changed streamed archive output size"));
-        }
         self.used = self
             .used
             .checked_add(size)
             .ok_or_else(|| policy("archive size overflow"))?;
         self.files.push(OwnedArchiveOutputFile {
             relative_path: name.to_owned(),
-            path: path.to_path_buf(),
+            path,
             size_bytes: size,
             sha256: digest,
         });
@@ -249,14 +239,7 @@ fn test_worker_bin_override() -> Option<PathBuf> {
 
 fn worker_available(cfg: &UsenetConfig, tool: &str) -> bool {
     match cfg.processing.worker_dir.as_deref() {
-        Some(root) => {
-            root.metadata()
-                .is_ok_and(|m| m.permissions().mode() & 0o077 == 0)
-                && root
-                    .join("worker.sock")
-                    .symlink_metadata()
-                    .is_ok_and(|m| m.file_type().is_socket())
-        }
+        Some(root) => private_worker_endpoint(root).is_ok(),
         None => sandbox_installed(tool, test_worker_bin_override().as_deref()),
     }
 }
@@ -316,8 +299,8 @@ async fn validate_canonical_dir(path: &Path, label: &str) -> Result<PathBuf> {
     Ok(canon)
 }
 
-async fn regular_file_size(path: &Path) -> Result<u64> {
-    let meta = fs::symlink_metadata(path).await?;
+fn regular_file_size_sync(path: &Path) -> Result<u64> {
+    let meta = std::fs::symlink_metadata(path)?;
     if !meta.is_file() || path != path.canonicalize()? {
         return Err(policy("non-regular or redirected archive file"));
     }
@@ -327,13 +310,20 @@ async fn regular_file_size(path: &Path) -> Result<u64> {
             .and_then(|n| n.to_str())
             .is_some_and(is_sidecar_name)
     {
-        let mut f = fs::File::open(path).await?;
+        let mut f = std::fs::File::open(path)?;
         let n = meta.len().min(262) as usize;
         let mut prefix = vec![0u8; n];
-        f.read_exact(&mut prefix).await?;
+        f.read_exact(&mut prefix)?;
         check_media_prefix_bytes(&prefix).map_err(map_confinement_err)?;
     }
     Ok(meta.len())
+}
+
+async fn regular_file_size(path: &Path) -> Result<u64> {
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || regular_file_size_sync(&path))
+        .await
+        .map_err(|_| policy("archive file inspection task failed"))?
 }
 
 async fn validate_request<'a>(
@@ -552,16 +542,11 @@ fn lock_worker_dir(root: &Path, scratch_root: &Path) -> Result<std::fs::File> {
     if scratch_root.starts_with(root) || root.starts_with(scratch_root) {
         return Err(policy("isolated worker must use a separate scratch root"));
     }
-    let file = std::fs::File::open(root)?;
-    if file.metadata()?.permissions().mode() & 0o077 != 0
-        || !root
-            .join("worker.sock")
-            .symlink_metadata()?
-            .file_type()
-            .is_socket()
-    {
-        return Err(policy("worker requires a private root and Unix socket"));
-    }
+    private_worker_endpoint(root)?;
+    let file = std::fs::File::options()
+        .read(true)
+        .custom_flags((rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::NOFOLLOW).bits() as i32)
+        .open(root)?;
     flock(&file, FlockOperation::NonBlockingLockExclusive)
         .map_err(|_| policy("archive worker directory is busy or cannot be locked"))?;
     for item in std::fs::read_dir(root)? {
@@ -594,16 +579,8 @@ fn move_volume_exclusive(from: &Path, to: &Path) -> Result<()> {
 }
 
 fn private_channel(root: &Path, stream: &UnixStream) -> io::Result<()> {
-    let dir = root.symlink_metadata()?;
-    let socket = root.join("worker.sock").symlink_metadata()?;
-    let uid = rustix::process::geteuid().as_raw();
-    if !dir.is_dir()
-        || !socket.file_type().is_socket()
-        || dir.uid() != uid
-        || socket.uid() != uid
-        || (dir.mode() | socket.mode()) & 0o077 != 0
-        || stream.peer_cred()?.uid() != uid
-    {
+    private_worker_endpoint(root)?;
+    if stream.peer_cred()?.uid() != rustix::process::geteuid().as_raw() {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "private archive worker required",
@@ -621,7 +598,7 @@ async fn run_worker_socket<W: AsyncWrite + Unpin>(
     limit: u64,
     cancel: &CancellationToken,
 ) -> Result<(ExitStatus, u64)> {
-    let aes = validate_aes_request("monarr-archive", false, args, keys.map(<[u8]>::len), limit)?;
+    validate_aes_request("monarr-archive", false, args, keys.map(<[u8]>::len), limit)?;
     let invalid = || policy("invalid archive worker directory or response");
     let root = root.canonicalize()?;
     let dir = dir.canonicalize()?;
@@ -658,9 +635,7 @@ async fn run_worker_socket<W: AsyncWrite + Unpin>(
         _ = tokio::time::sleep(JOB_TIMEOUT) => Err(policy("archive worker timed out")),
         result = async {
             let mut stream = UnixStream::connect(socket).await?;
-            if aes.is_some() {
-                private_channel(&root, &stream)?;
-            }
+            private_channel(&root, &stream)?;
             stream.write_all(&req).await?;
             stream.write_all(b"\n").await?;
             if let Some(keys) = keys {
@@ -703,18 +678,10 @@ async fn run_confined_helper<W: AsyncWrite + Unpin>(
     if !sandbox_installed("monarr-archive", test_bin.as_deref()) {
         return Err(policy("archive helper or its sandbox is unavailable"));
     }
-    let program = executable_path("monarr-archive", test_bin.as_deref())
-        .ok_or_else(|| policy("archive helper is unavailable"))?;
-    let canon_dir = dir.canonicalize()?;
-    let mut std_cmd =
-        confined_std_command(&program, &canon_dir, false).map_err(map_confinement_err)?;
-    if let Some(sub) = native_subcommand("monarr-archive") {
-        std_cmd.arg(sub);
-    }
-    helper_environment(&mut std_cmd);
+    let mut std_cmd = confined_native_command("monarr-archive", test_bin.as_deref(), dir, false)
+        .map_err(map_confinement_err)?;
     std_cmd
         .args(args)
-        .current_dir(canon_dir)
         .stdin(if keys.is_some() {
             Stdio::piped()
         } else {
@@ -857,7 +824,7 @@ async fn consume_stream(
     inventory: &mut ExtractedInventory,
     mut remaining: u64,
     max_files: usize,
-    _cancel: &CancellationToken,
+    cancel: &CancellationToken,
 ) -> Result<()> {
     let invalid = || policy("invalid or incomplete native archive stream");
     let mut magic = [0u8; wire::MAGIC.len()];
@@ -912,48 +879,106 @@ async fn consume_stream(
                 .ok_or_else(|| policy("archive size overflow"))?;
             continue;
         }
-        let path = inventory.target(output_root, name, max_files).await?;
-        check_space(output_root, size).map_err(map_confinement_err)?;
-        let mut output = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-            .await?;
-        let mut sha = Context::new(&SHA256);
-        let mut prefix = Vec::with_capacity(262);
-        let mut checked_prefix = false;
-        let mut left = size;
-        while left > 0 {
-            let n = left.min(buffer.len() as u64) as usize;
-            reader
-                .read_exact(&mut buffer[..n])
-                .await
-                .map_err(|_| invalid())?;
-            if prefix.len() < 262 {
-                let take = (262 - prefix.len()).min(n);
-                prefix.extend_from_slice(&buffer[..take]);
-                if prefix.len() == 262 {
-                    check_media_prefix_bytes(&prefix).map_err(map_confinement_err)?;
-                    checked_prefix = true;
+        inventory.claim(name, max_files)?;
+        let root_for_task = output_root.to_path_buf();
+        let name_for_task = name.to_owned();
+        let cancel_for_task = cancel.clone();
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(4);
+        let (recycle_tx, mut recycle_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(4);
+        let writer_handle =
+            tokio::task::spawn_blocking(move || -> Result<(PathBuf, u64, String)> {
+                let dest = root_for_task.join(&name_for_task);
+                if let Some(parent) = dest.parent() {
+                    std::fs::create_dir_all(parent)?;
+                    if parent.canonicalize()? != parent {
+                        return Err(policy("redirected archive parent"));
+                    }
                 }
+                check_space(&root_for_task, size).map_err(map_confinement_err)?;
+                let file = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&dest)?;
+                let mut output = BufWriter::with_capacity(BUFFER, file);
+                let mut sha = Context::new(&SHA256);
+                let mut prefix = Vec::with_capacity(262);
+                let mut checked_prefix = false;
+                let mut written = 0u64;
+                while let Some(mut chunk) = rx.blocking_recv() {
+                    if cancel_for_task.is_cancelled() {
+                        return Err(policy("archive processing cancelled"));
+                    }
+                    if prefix.len() < 262 {
+                        let take = (262 - prefix.len()).min(chunk.len());
+                        prefix.extend_from_slice(&chunk[..take]);
+                        if prefix.len() == 262 {
+                            check_media_prefix_bytes(&prefix).map_err(map_confinement_err)?;
+                            checked_prefix = true;
+                        }
+                    }
+                    sha.update(&chunk);
+                    output.write_all(&chunk)?;
+                    written = written
+                        .checked_add(chunk.len() as u64)
+                        .ok_or_else(|| policy("archive size overflow"))?;
+                    chunk.clear();
+                    let _ = recycle_tx.try_send(chunk);
+                }
+                if cancel_for_task.is_cancelled() {
+                    return Err(policy("archive processing cancelled"));
+                }
+                if !checked_prefix {
+                    check_media_prefix_bytes(&prefix).map_err(map_confinement_err)?;
+                }
+                output.flush()?;
+                let file = output
+                    .into_inner()
+                    .map_err(|e| MonarrError::Io(e.into_error()))?;
+                file.sync_all()?;
+                let actual = regular_file_size_sync(&dest)?;
+                if actual == 0 {
+                    return Err(policy("empty media file"));
+                }
+                if actual != size || written != size {
+                    return Err(policy("changed streamed archive output size"));
+                }
+                Ok((dest, actual, hex::encode(sha.finish().as_ref())))
+            });
+
+        let mut left = size;
+        let mut read_err: Option<MonarrError> = None;
+        while left > 0 {
+            let n = left.min(BUFFER as u64) as usize;
+            let mut chunk = recycle_rx
+                .try_recv()
+                .unwrap_or_else(|_| Vec::with_capacity(BUFFER));
+            chunk.resize(n, 0);
+            let read_res = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    read_err = Some(policy("archive processing cancelled"));
+                    break;
+                }
+                res = reader.read_exact(&mut chunk) => res,
+            };
+            if read_res.is_err() {
+                read_err = Some(invalid());
+                break;
             }
-            sha.update(&buffer[..n]);
-            output.write_all(&buffer[..n]).await?;
+            if tx.send(chunk).await.is_err() {
+                break;
+            }
             left -= n as u64;
         }
-        if !checked_prefix {
-            check_media_prefix_bytes(&prefix).map_err(map_confinement_err)?;
+        drop(tx);
+        let write_res = writer_handle
+            .await
+            .map_err(|_| policy("archive writer task failed"))?;
+        if let Some(err) = read_err {
+            return Err(err);
         }
-        output.flush().await?;
-        inventory
-            .record(
-                name,
-                output,
-                &path,
-                size,
-                hex::encode(sha.finish().as_ref()),
-            )
-            .await?;
+        let (path, actual_size, digest) = write_res?;
+        inventory.record_verified(name, path, actual_size, digest)?;
     }
 }
 
@@ -1182,6 +1207,17 @@ pub(super) async fn extract_owned_archive_with_passwords(
     })
 }
 
+fn lock_backoff_delay(attempt: u32, jitter_seed: u64) -> std::time::Duration {
+    let shift = attempt.min(5);
+    let base_ms = 25u64.saturating_mul(1u64 << shift).min(500);
+    let jitter_max = (base_ms / 4).max(1);
+    let jitter_ms = jitter_seed
+        .wrapping_mul(6_364_136_223_846_793_005)
+        .wrapping_add(u64::from(attempt))
+        % (jitter_max + 1);
+    std::time::Duration::from_millis(base_ms + jitter_ms)
+}
+
 async fn acquire_advisory_lock(
     scratch_root: &Path,
     binding_hash: &str,
@@ -1198,6 +1234,10 @@ async fn acquire_advisory_lock(
     if !file.metadata()?.is_file() {
         return Err(policy("owned archive lock path is not a regular file"));
     }
+    let jitter_seed = binding_hash.bytes().fold(0u64, |acc, b| {
+        acc.wrapping_mul(131).wrapping_add(u64::from(b))
+    });
+    let mut attempt = 0u32;
     loop {
         if cancel.is_cancelled() {
             return Err(policy("owned archive processing cancelled"));
@@ -1205,10 +1245,12 @@ async fn acquire_advisory_lock(
         match flock(&file, FlockOperation::NonBlockingLockExclusive) {
             Ok(()) => break,
             Err(Errno::WOULDBLOCK | Errno::INTR) => {
+                let delay = lock_backoff_delay(attempt, jitter_seed);
+                attempt = attempt.saturating_add(1);
                 tokio::select! {
                     biased;
                     _ = cancel.cancelled() => return Err(policy("owned archive processing cancelled")),
-                    _ = tokio::time::sleep(std::time::Duration::from_millis(10)) => {}
+                    _ = tokio::time::sleep(delay) => {}
                 }
             }
             Err(err) => return Err(io::Error::from(err).into()),
@@ -1294,39 +1336,47 @@ async fn open_regular_nofollow(path: &Path) -> Result<(fs::File, std::fs::Metada
 }
 
 async fn hash_verified_file(
-    mut file: fs::File,
+    file: fs::File,
     expected_size: u64,
     expected_sha256: &str,
     cancel: &CancellationToken,
     label: &str,
 ) -> Result<()> {
-    let mut sha = Context::new(&SHA256);
-    let mut buf = vec![0u8; expected_size.clamp(1, 256 * 1024) as usize];
-    let mut total = 0u64;
-    loop {
-        let n = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return Err(policy("owned archive processing cancelled")),
-            res = file.read(&mut buf) => res?,
-        };
-        if n == 0 {
-            break;
+    let std_file = file.into_std().await;
+    let expected_sha256 = expected_sha256.to_owned();
+    let cancel = cancel.clone();
+    let label = label.to_owned();
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        let mut reader = std_file;
+        let mut sha = Context::new(&SHA256);
+        let mut buf = vec![0u8; expected_size.clamp(1, 256 * 1024) as usize];
+        let mut total = 0u64;
+        loop {
+            if cancel.is_cancelled() {
+                return Err(policy("owned archive processing cancelled"));
+            }
+            let n = reader.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            sha.update(&buf[..n]);
+            total = total
+                .checked_add(n as u64)
+                .ok_or_else(|| policy("owned archive file size overflow"))?;
+            if total > expected_size {
+                return Err(policy(&format!("owned archive {label} size mismatch")));
+            }
         }
-        sha.update(&buf[..n]);
-        total = total
-            .checked_add(n as u64)
-            .ok_or_else(|| policy("owned archive file size overflow"))?;
-        if total > expected_size {
+        if total != expected_size {
             return Err(policy(&format!("owned archive {label} size mismatch")));
         }
-    }
-    if total != expected_size {
-        return Err(policy(&format!("owned archive {label} size mismatch")));
-    }
-    if hex::encode(sha.finish().as_ref()) != expected_sha256 {
-        return Err(policy(&format!("owned archive {label} SHA-256 mismatch")));
-    }
-    Ok(())
+        if hex::encode(sha.finish().as_ref()) != expected_sha256 {
+            return Err(policy(&format!("owned archive {label} SHA-256 mismatch")));
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|_| policy("owned archive verification task failed"))?
 }
 
 async fn verify_sources_on_disk(
@@ -1658,4 +1708,61 @@ pub(super) async fn open_or_extract_owned_archive_with_passwords(
             sha256: f.sha256,
         })
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lock_backoff_delay_caps_with_jitter() {
+        let d0 = lock_backoff_delay(0, 7);
+        let d2 = lock_backoff_delay(2, 7);
+        let d5 = lock_backoff_delay(5, 7);
+        let d20 = lock_backoff_delay(20, 999);
+        assert!(d0.as_millis() >= 25 && d0.as_millis() <= 32);
+        assert!(d2.as_millis() >= 100 && d2.as_millis() <= 126);
+        assert!(d5.as_millis() >= 500 && d5.as_millis() <= 626);
+        assert!(d20.as_millis() >= 500 && d20.as_millis() <= 626);
+    }
+
+    #[tokio::test]
+    async fn hash_verified_file_matches_digest_and_rejects_mismatch_or_cancel() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("sample.bin");
+        let payload = b"monarr-archive-verify-payload";
+        std::fs::write(&path, payload).unwrap();
+        let expected = hex::encode(ring::digest::digest(&SHA256, payload).as_ref());
+
+        let (file, _) = open_regular_nofollow(&path).await.unwrap();
+        assert!(hash_verified_file(
+            file,
+            payload.len() as u64,
+            &expected,
+            &CancellationToken::new(),
+            "test",
+        )
+        .await
+        .is_ok());
+
+        let (file, _) = open_regular_nofollow(&path).await.unwrap();
+        assert!(hash_verified_file(
+            file,
+            payload.len() as u64,
+            &"0".repeat(64),
+            &CancellationToken::new(),
+            "test",
+        )
+        .await
+        .is_err());
+
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        let (file, _) = open_regular_nofollow(&path).await.unwrap();
+        assert!(
+            hash_verified_file(file, payload.len() as u64, &expected, &cancelled, "test",)
+                .await
+                .is_err()
+        );
+    }
 }

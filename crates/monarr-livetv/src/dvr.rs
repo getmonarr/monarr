@@ -1,4 +1,4 @@
-//! Native Monarr Live TV DVR scheduler, MPEG-TS capture, FFmpeg remux, and crash recovery.
+//! Native Monarr Live TV DVR scheduler, MPEG-TS capture, packet-copy remux, and crash recovery.
 
 pub mod sports;
 
@@ -106,6 +106,9 @@ impl DvrCancelTokens {
 struct DvrTaskLifecycleInner {
     cancel: CancellationToken,
     tasks: Vec<tokio::task::JoinHandle<()>>,
+    /// Cached compiled title regexes keyed by `(rule_id, title_regex)` so the 15s
+    /// scheduler tick avoids recompiling unchanged rules.
+    regex_cache: HashMap<(String, String), regex::Regex>,
 }
 
 /// Owned lifecycle registry for spawned DVR recording tasks.
@@ -123,8 +126,52 @@ impl DvrTaskLifecycle {
             inner: Mutex::new(DvrTaskLifecycleInner {
                 cancel: CancellationToken::new(),
                 tasks: Vec::new(),
+                regex_cache: HashMap::new(),
             }),
             capture_ended: Notify::new(),
+        }
+    }
+
+    pub(crate) fn get_or_compile_rule_regex(
+        &self,
+        rule_id: &str,
+        title_regex: &str,
+    ) -> Option<regex::Regex> {
+        if let Ok(g) = self.inner.lock() {
+            if let Some(re) = g
+                .regex_cache
+                .get(&(rule_id.to_string(), title_regex.to_string()))
+            {
+                return Some(re.clone());
+            }
+        }
+        let re = RegexBuilder::new(title_regex)
+            .case_insensitive(true)
+            .size_limit(256 * 1024)
+            .build()
+            .ok()?;
+        if let Ok(mut g) = self.inner.lock() {
+            const MAX_CACHED_DVR_REGEXES: usize = 512;
+            if g.regex_cache.len() >= MAX_CACHED_DVR_REGEXES {
+                g.regex_cache.clear();
+            }
+            g.regex_cache
+                .insert((rule_id.to_string(), title_regex.to_string()), re.clone());
+        }
+        Some(re)
+    }
+
+    pub(crate) fn prune_rule_regex_cache(&self, active_rules: &[LiveTvDvrRuleRow]) {
+        if let Ok(mut g) = self.inner.lock() {
+            if g.regex_cache.is_empty() {
+                return;
+            }
+            let keep: HashSet<(&str, &str)> = active_rules
+                .iter()
+                .map(|r| (r.id.as_str(), r.title_regex.as_str()))
+                .collect();
+            g.regex_cache
+                .retain(|(id, pat), _| keep.contains(&(id.as_str(), pat.as_str())));
         }
     }
 
@@ -1197,12 +1244,47 @@ impl LiveTvEngine {
             .map(|c| (c.id.as_str(), c))
             .collect();
 
+        // Prune stale regex cache entries and build O(1) dedupe index once per tick.
+        // Placeholder blocks all have epg_programme_id == Some(0); include start_utc only for them.
+        self.dvr_tasks.prune_rule_regex_cache(&active_rules);
+        let dedupe_key = |channel_id: &str, prog_id: Option<i64>, start_utc: i64| {
+            prog_id.map(|pid| {
+                (
+                    channel_id.to_string(),
+                    pid,
+                    if pid > 0 { 0 } else { start_utc },
+                )
+            })
+        };
+        let mut existing_by_prog: HashMap<(String, i64, i64), usize> =
+            HashMap::with_capacity(existing.len());
+        let mut existing_by_channel: HashMap<String, Vec<usize>> = HashMap::new();
+        for (i, r) in existing.iter().enumerate() {
+            if let Some(k) = dedupe_key(&r.channel_id, r.epg_programme_id, r.start_utc) {
+                existing_by_prog.entry(k).or_insert(i);
+            }
+            existing_by_channel
+                .entry(r.channel_id.clone())
+                .or_default()
+                .push(i);
+        }
+        // Pre-lowercase programme categories once per programme rather than per (rule, programme).
+        let progs_cat_lower: HashMap<&str, Vec<Option<String>>> = progs
+            .iter()
+            .map(|(cid, list)| {
+                let cats = list
+                    .iter()
+                    .map(|p| p.category.as_deref().map(|c| c.to_ascii_lowercase()))
+                    .collect();
+                (cid.as_str(), cats)
+            })
+            .collect();
+
         let mut created = 0usize;
         for rule in &active_rules {
-            let Ok(re) = RegexBuilder::new(&rule.title_regex)
-                .case_insensitive(true)
-                .size_limit(256 * 1024)
-                .build()
+            let Some(re) = self
+                .dvr_tasks
+                .get_or_compile_rule_regex(&rule.id, &rule.title_regex)
             else {
                 continue;
             };
@@ -1219,45 +1301,65 @@ impl LiveTvEngine {
                 let Some(ch) = ch_map.get(cid.as_str()) else {
                     continue;
                 };
-                for p in list {
+                let cat_list = progs_cat_lower.get(cid.as_str());
+                for (p_idx, p) in list.iter().enumerate() {
                     if p.stop_utc <= now || superseded.contains(&p.id) || !re.is_match(&p.title) {
                         continue;
                     }
                     if let Some(ref cf) = cat_filter {
-                        let matches_cat = p
-                            .category
-                            .as_deref()
-                            .is_some_and(|c| c.to_ascii_lowercase().contains(cf));
+                        let matches_cat = cat_list
+                            .and_then(|v| v.get(p_idx))
+                            .and_then(|c| c.as_deref())
+                            .is_some_and(|c| c.contains(cf));
                         if !matches_cat {
                             continue;
                         }
                     }
-                    if let Some(r) = existing.iter_mut().find(|r| {
-                        r.channel_id == *cid
-                                && r.epg_programme_id == Some(p.id)
-                                // Placeholder blocks all have id 0; only the start tells them apart.
-                                && (p.id > 0 || r.start_utc == p.start_utc)
-                    }) {
+                    let p_key = (cid.clone(), p.id, if p.id > 0 { 0 } else { p.start_utc });
+                    if let Some(&idx) = existing_by_prog.get(&p_key) {
+                        let r = &mut existing[idx];
                         if follows_guide(r) {
+                            let old_key =
+                                dedupe_key(&r.channel_id, r.epg_programme_id, r.start_utc);
                             self.follow_programme(r, p).await;
+                            let new_key =
+                                dedupe_key(&r.channel_id, r.epg_programme_id, r.start_utc);
+                            if old_key != new_key {
+                                if let Some(ok) = old_key {
+                                    if existing_by_prog.get(&ok) == Some(&idx) {
+                                        existing_by_prog.remove(&ok);
+                                    }
+                                }
+                                if let Some(nk) = new_key {
+                                    existing_by_prog.entry(nk).or_insert(idx);
+                                }
+                            }
                         }
                         continue;
                     }
                     // Deduplicate on unpadded core programme interval so padded back-to-back episodes both schedule.
-                    let overlapping: Vec<usize> = existing
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, r)| {
-                            r.channel_id == *cid
-                                && (is_active_or_scheduled_status(&r.status)
-                                    || r.epg_programme_id
-                                        .is_some_and(|id| superseded.contains(&id)))
-                                && windows_overlap(r.start_utc, r.stop_utc, p.start_utc, p.stop_utc)
-                                && (r.rule_id.as_deref() == Some(rule.id.as_str())
-                                    || r.title == p.title)
+                    let ch_indices = existing_by_channel.get(cid.as_str());
+                    let overlapping: Vec<usize> = ch_indices
+                        .map(|idxs| {
+                            idxs.iter()
+                                .copied()
+                                .filter(|&i| {
+                                    let r = &existing[i];
+                                    (is_active_or_scheduled_status(&r.status)
+                                        || r.epg_programme_id
+                                            .is_some_and(|id| superseded.contains(&id)))
+                                        && windows_overlap(
+                                            r.start_utc,
+                                            r.stop_utc,
+                                            p.start_utc,
+                                            p.stop_utc,
+                                        )
+                                        && (r.rule_id.as_deref() == Some(rule.id.as_str())
+                                            || r.title == p.title)
+                                })
+                                .collect()
                         })
-                        .map(|(i, _)| i)
-                        .collect();
+                        .unwrap_or_default();
                     if !overlapping.is_empty() {
                         // Covered already. Only a recording that lost its own programme moves here.
                         if let Some(i) = overlapping
@@ -1265,7 +1367,27 @@ impl LiveTvEngine {
                             .filter(|&i| lost_its_programme(&existing[i], &superseded))
                             .min_by_key(|&i| existing[i].start_utc)
                         {
+                            let old_key = dedupe_key(
+                                &existing[i].channel_id,
+                                existing[i].epg_programme_id,
+                                existing[i].start_utc,
+                            );
                             self.follow_programme(&mut existing[i], p).await;
+                            let new_key = dedupe_key(
+                                &existing[i].channel_id,
+                                existing[i].epg_programme_id,
+                                existing[i].start_utc,
+                            );
+                            if old_key != new_key {
+                                if let Some(ok) = old_key {
+                                    if existing_by_prog.get(&ok) == Some(&i) {
+                                        existing_by_prog.remove(&ok);
+                                    }
+                                }
+                                if let Some(nk) = new_key {
+                                    existing_by_prog.entry(nk).or_insert(i);
+                                }
+                            }
                         }
                         continue;
                     }
@@ -1273,10 +1395,11 @@ impl LiveTvEngine {
                     // one that is scheduled already. The next tick after the import decides.
                     if guide_changing
                         && p.id > 0
-                        && existing.iter().any(|r| {
-                            r.channel_id == *cid
-                                && r.status == "scheduled"
-                                && is_same_show_moved(r, p)
+                        && ch_indices.is_some_and(|idxs| {
+                            idxs.iter().any(|&i| {
+                                let r = &existing[i];
+                                r.status == "scheduled" && is_same_show_moved(r, p)
+                            })
                         })
                     {
                         continue;
@@ -1306,6 +1429,16 @@ impl LiveTvEngine {
                         updated_at: now_str,
                     };
                     if self.db.upsert_livetv_dvr_recording(&row).await.is_ok() {
+                        let new_idx = existing.len();
+                        if let Some(k) =
+                            dedupe_key(&row.channel_id, row.epg_programme_id, row.start_utc)
+                        {
+                            existing_by_prog.entry(k).or_insert(new_idx);
+                        }
+                        existing_by_channel
+                            .entry(row.channel_id.clone())
+                            .or_default()
+                            .push(new_idx);
                         existing.push(row);
                         created += 1;
                     }
@@ -2107,6 +2240,104 @@ async fn run_dvr_capture_and_remux(
     Ok((path, bytes, ended_early_eof && !user_stopped))
 }
 
+// Keep all program packets and timing intact when the requested output is TS.
+async fn write_dvr_ts(input: &Path, output: tokio::fs::File) -> Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader, BufWriter};
+    let path = input.to_owned();
+    let file = tokio::task::spawn_blocking(move || monarr_probe::regular_file_nofollow(&path))
+        .await
+        .map_err(|e| MonarrError::Internal(e.to_string()))??
+        .ok_or_else(|| MonarrError::Storage("invalid DVR capture".into()))?;
+    let mut reader = BufReader::with_capacity(188 * 1024, tokio::fs::File::from_std(file));
+    let mut writer = BufWriter::with_capacity(188 * 1024, output);
+    let mut packet = [0u8; 188];
+    let (mut pat, mut pes) = (false, false);
+    while reader.read(&mut packet[..1]).await? != 0 {
+        reader.read_exact(&mut packet[1..]).await?;
+        let pid = u16::from_be_bytes([packet[1] & 31, packet[2]]);
+        let mode = (packet[3] >> 4) & 3;
+        let start = if mode & 2 != 0 {
+            5 + usize::from(packet[4])
+        } else {
+            4
+        };
+        if packet[0] != 0x47
+            || mode == 0
+            || start > 188
+            || (mode == 3 && start == 188)
+            || (mode == 2 && start != 188)
+        {
+            return Err(MonarrError::Parse("Invalid DVR transport packet".into()));
+        }
+        if pid == 8191 {
+            continue;
+        }
+        if packet[1] & 0xc0 == 0x40 && mode & 1 != 0 {
+            let data = &packet[start..];
+            if pid == 0 {
+                pat |= data.get(1 + usize::from(data[0])) == Some(&0);
+            } else {
+                pes |= data.starts_with(&[0, 0, 1]);
+            }
+        }
+        writer.write_all(&packet).await?;
+    }
+    if !pat || !pes {
+        return Err(MonarrError::Parse(
+            "DVR recording lacks a program table or media packets".into(),
+        ));
+    }
+    writer.flush().await?;
+    writer.get_ref().sync_all().await?;
+    Ok(())
+}
+
+/// The blocking worker owns its scratch name for the full attempt. Dropping
+/// the awaiting future cancels the scan and cleans its files even on shutdown.
+async fn native_dvr_stage(
+    input: &Path,
+    target: &Path,
+    mkv: bool,
+    app_cancel: &DvrCancelTokens,
+) -> Result<Option<StagedFileCleanupGuard>> {
+    let input = input.to_owned();
+    let output = target.to_owned();
+    let cancel = app_cancel.app.child_token();
+    let _guard = cancel.clone().drop_guard();
+    let lifecycle = app_cancel.lifecycle.clone();
+    let task = tokio::task::spawn_blocking(move || -> Result<Option<StagedFileCleanupGuard>> {
+        let stopped = || cancel.is_cancelled() || lifecycle.is_cancelled();
+        let source = monarr_probe::regular_file_nofollow(&input)?
+            .ok_or_else(|| MonarrError::Storage("invalid DVR capture".into()))?;
+        let file = std::fs::OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(&output)?;
+        let scratch = StagedFileCleanupGuard(Some(output));
+        if let Err(e) = crate::transport::remux(source, file, mkv, stopped) {
+            if e.is::<std::io::Error>()
+                && !e
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|e| e.kind() == std::io::ErrorKind::UnexpectedEof)
+            {
+                return Err(MonarrError::Storage("DVR packet-copy I/O failure".into()));
+            }
+            debug!(reason=%e,"DVR transport requires compatibility muxer");
+            return Ok(None);
+        }
+        Ok(Some(scratch))
+    });
+    let result = tokio::time::timeout(Duration::from_secs(1800), task)
+        .await
+        .map_err(|_| MonarrError::Internal("DVR packet copy timed out".into()))?
+        .map_err(|e| MonarrError::Internal(format!("DVR packet copy failed: {e}")))??;
+    if app_cancel.app.is_cancelled() || app_cancel.lifecycle.is_cancelled() {
+        return Err(MonarrError::Internal("DVR interrupted by shutdown".into()));
+    }
+    Ok(result)
+}
+
 async fn remux_and_publish_dvr(
     engine: &LiveTvEngine,
     rec: &LiveTvDvrRecordingRow,
@@ -2116,7 +2347,9 @@ async fn remux_and_publish_dvr(
     app_cancel: &DvrCancelTokens,
 ) -> Result<(PathBuf, i64)> {
     // Remux `.ts` -> `.mkv` or `.mp4` in staging, then place cleanly in library folder.
-    let remux_ext = if engine.config().dvr_remux_format.eq_ignore_ascii_case("mp4") {
+    let remux_ext = if engine.config().dvr_remux_format.eq_ignore_ascii_case("ts") {
+        "ts"
+    } else if engine.config().dvr_remux_format.eq_ignore_ascii_case("mp4") {
         "mp4"
     } else {
         "mkv"
@@ -2131,112 +2364,128 @@ async fn remux_and_publish_dvr(
         .update_livetv_dvr_recording_progress(&rec.id, "remuxing", None, None, bytes_written, None)
         .await;
 
-    let mut args = build_dvr_remux_args(temp_ts, &staged_out);
-    // Each attempt owns a new name, including after an interrupted remux.
-    args.retain(|arg| arg != "-y");
-    args.insert(0, "-n".into());
-    debug!(
-        bin = %engine.config().ffmpeg_bin,
-        argv = ?redact_ffmpeg_argv(&args),
-        "remuxing DVR TS recording"
-    );
-    let mut staged_guard = StagedFileCleanupGuard(Some(staged_out.clone()));
-    let _permit = tokio::select! {
-        biased;
-        _ = app_cancel.cancelled() => {
-            return Err(MonarrError::Internal("remux interrupted by shutdown".into()));
+    let mut staged_guard = StagedFileCleanupGuard(None);
+    if remux_ext == "ts" {
+        let out = tokio::fs::File::create_new(&staged_out).await?;
+        staged_guard.0 = Some(staged_out.clone());
+        tokio::select! {
+            _=app_cancel.cancelled()=>return Err(MonarrError::Internal("DVR interrupted by shutdown".into())),
+            result=write_dvr_ts(temp_ts,out)=>result?,
         }
-        res = engine.admission().acquire_ffmpeg() => res?,
-    };
-    let mut cmd = sanitized_ffmpeg_command(&engine.config().ffmpeg_bin);
-    cmd.args(&args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-
-    let mut child = cmd.spawn().map_err(|e| {
-        if e.kind() == std::io::ErrorKind::NotFound {
-            MonarrError::Config(format!(
-                "ffmpeg binary '{}' not found for DVR remux",
-                engine.config().ffmpeg_bin
-            ))
-        } else {
-            MonarrError::Internal(format!("DVR remux spawn error: {e}"))
-        }
-    })?;
-    let mut stderr_pipe = child.stderr.take();
-    let stderr_tail = std::sync::Arc::new(Mutex::new(Vec::<u8>::with_capacity(4096)));
-    let tail_clone = std::sync::Arc::clone(&stderr_tail);
-    let err_task = tokio::spawn(async move {
-        use tokio::io::AsyncReadExt;
-        if let Some(ref mut err) = stderr_pipe {
-            let mut buf = [0u8; 1024];
-            while let Ok(n) = err.read(&mut buf).await {
-                if n == 0 {
-                    break;
-                }
-                if let Ok(mut g) = tail_clone.lock() {
-                    if g.len() + n > 4096 {
-                        let drop_n = (g.len() + n - 4096).min(g.len());
-                        g.drain(0..drop_n);
-                    }
-                    g.extend_from_slice(&buf[..n]);
-                }
+    } else {
+        let _permit = tokio::select! {
+            biased;
+            _ = app_cancel.cancelled() => {
+                return Err(MonarrError::Internal("remux interrupted by shutdown".into()));
             }
-        }
-    });
+            res = engine.admission().acquire_ffmpeg() => res?,
+        };
+        if let Some(guard) =
+            native_dvr_stage(temp_ts, &staged_out, remux_ext == "mkv", app_cancel).await?
+        {
+            staged_guard = guard;
+            debug!(format = remux_ext, "DVR recording remuxed with Rust");
+        } else {
+            let mut args = build_dvr_remux_args(temp_ts, &staged_out);
+            // Each attempt owns a new name, including after an interrupted remux.
+            args.retain(|arg| arg != "-y");
+            args.insert(0, "-n".into());
+            debug!(
+                bin = %engine.config().ffmpeg_bin,
+                argv = ?redact_ffmpeg_argv(&args),
+                "remuxing DVR TS recording"
+            );
+            staged_guard.0 = Some(staged_out.clone());
+            let mut cmd = sanitized_ffmpeg_command(&engine.config().ffmpeg_bin);
+            cmd.args(&args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true);
 
-    let status = tokio::select! {
-        biased;
-        _ = app_cancel.cancelled() => {
-            let _ = child.kill().await;
-            let _ = tokio::time::timeout(Duration::from_secs(3), child.wait()).await;
-            err_task.abort();
-            let _ = tokio::fs::remove_file(&staged_out).await;
-            return Err(MonarrError::Internal("remux interrupted by shutdown".into()));
-        }
-        res = tokio::time::timeout(Duration::from_secs(1800), child.wait()) => {
-            match res {
-                Ok(Ok(st)) => st,
-                Ok(Err(e)) => {
-                    err_task.abort();
-                    let _ = tokio::fs::remove_file(&staged_out).await;
-                    return Err(MonarrError::Internal(format!("DVR remux wait error: {e}")));
+            let mut child = cmd.spawn().map_err(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    MonarrError::Config(format!(
+                        "ffmpeg binary '{}' not found for DVR remux",
+                        engine.config().ffmpeg_bin
+                    ))
+                } else {
+                    MonarrError::Internal(format!("DVR remux spawn error: {e}"))
                 }
-                Err(_) => {
+            })?;
+            let mut stderr_pipe = child.stderr.take();
+            let stderr_tail = std::sync::Arc::new(Mutex::new(Vec::<u8>::with_capacity(4096)));
+            let tail_clone = std::sync::Arc::clone(&stderr_tail);
+            let err_task = tokio::spawn(async move {
+                use tokio::io::AsyncReadExt;
+                if let Some(ref mut err) = stderr_pipe {
+                    let mut buf = [0u8; 1024];
+                    while let Ok(n) = err.read(&mut buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                        if let Ok(mut g) = tail_clone.lock() {
+                            if g.len() + n > 4096 {
+                                let drop_n = (g.len() + n - 4096).min(g.len());
+                                g.drain(0..drop_n);
+                            }
+                            g.extend_from_slice(&buf[..n]);
+                        }
+                    }
+                }
+            });
+
+            let status = tokio::select! {
+                biased;
+                _ = app_cancel.cancelled() => {
                     let _ = child.kill().await;
                     let _ = tokio::time::timeout(Duration::from_secs(3), child.wait()).await;
                     err_task.abort();
                     let _ = tokio::fs::remove_file(&staged_out).await;
-                    return Err(MonarrError::Internal("ffmpeg DVR remux timed out".into()));
+                    return Err(MonarrError::Internal("remux interrupted by shutdown".into()));
                 }
+                res = tokio::time::timeout(Duration::from_secs(1800), child.wait()) => {
+                    match res {
+                        Ok(Ok(st)) => st,
+                        Ok(Err(e)) => {
+                            err_task.abort();
+                            let _ = tokio::fs::remove_file(&staged_out).await;
+                            return Err(MonarrError::Internal(format!("DVR remux wait error: {e}")));
+                        }
+                        Err(_) => {
+                            let _ = child.kill().await;
+                            let _ = tokio::time::timeout(Duration::from_secs(3), child.wait()).await;
+                            err_task.abort();
+                            let _ = tokio::fs::remove_file(&staged_out).await;
+                            return Err(MonarrError::Internal("ffmpeg DVR remux timed out".into()));
+                        }
+                    }
+                }
+            };
+            let _ = tokio::time::timeout(Duration::from_millis(200), err_task).await;
+
+            if !status.success() {
+                let _ = tokio::fs::remove_file(&staged_out).await;
+                let raw_err = stderr_tail
+                    .lock()
+                    .map(|g| String::from_utf8_lossy(&g).into_owned())
+                    .unwrap_or_default();
+                let snippet: String = monarr_core::redact_url_secrets(&raw_err)
+                    .chars()
+                    .take(240)
+                    .collect();
+                return Err(MonarrError::Internal(format!(
+                    "ffmpeg DVR remux failed ({status}): {snippet}"
+                )));
             }
         }
-    };
-    let _ = tokio::time::timeout(Duration::from_millis(200), err_task).await;
-
-    if !status.success() {
-        let _ = tokio::fs::remove_file(&staged_out).await;
-        let raw_err = stderr_tail
-            .lock()
-            .map(|g| String::from_utf8_lossy(&g).into_owned())
-            .unwrap_or_default();
-        let snippet: String = monarr_core::redact_url_secrets(&raw_err)
-            .chars()
-            .take(240)
-            .collect();
-        return Err(MonarrError::Internal(format!(
-            "ffmpeg DVR remux failed ({status}): {snippet}"
-        )));
     }
-
     let meta = tokio::fs::symlink_metadata(&staged_out)
         .await
         .map_err(|e| MonarrError::Storage(format!("inspect remux output: {e}")))?;
     if !meta.is_file() || meta.len() == 0 {
         let _ = tokio::fs::remove_file(&staged_out).await;
-        return Err(MonarrError::Storage("ffmpeg produced no DVR media".into()));
+        return Err(MonarrError::Storage("No DVR media produced".into()));
     }
     let final_bytes = i64::try_from(meta.len()).unwrap_or(i64::MAX);
 
@@ -2258,6 +2507,11 @@ async fn remux_and_publish_dvr(
     let final_path = ensure_unique_dest_path(&dest_dir, &stem, remux_ext, &rec.id);
 
     let roots = allowed_livetv_media_roots(engine);
+    if app_cancel.app.is_cancelled() || app_cancel.lifecycle.is_cancelled() {
+        return Err(MonarrError::Internal(
+            "DVR interrupted before publication".into(),
+        ));
+    }
     move_file_into_place_under_roots(&staged_out, &final_path, &roots)
         .await
         .map_err(|e| {
@@ -2341,6 +2595,201 @@ pub(crate) mod tests {
             memory,
             events,
         )
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn native_transport_playout_to_recovered_recording() {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../monarr-probe/tests/fixtures/gray-silence.mp4");
+        for format in ["mp4", "mkv"] {
+            let dir = tempdir().unwrap();
+            let staging = dir.path().join("staging");
+            let engine = test_engine(
+                LiveTvModuleConfig {
+                    ffmpeg_bin: dir
+                        .path()
+                        .join("no-external-muxer")
+                        .to_string_lossy()
+                        .into_owned(),
+                    dvr_remux_format: format.to_owned(),
+                    allowed_local_roots: vec![dir.path().to_owned()],
+                    ..Default::default()
+                },
+                dir.path(),
+            )
+            .with_media_roots(
+                dir.path().join("movies"),
+                dir.path().join("tv"),
+                staging.clone(),
+            );
+            let now = Utc::now().to_rfc3339();
+            engine
+                .db()
+                .upsert_livetv_channel(&LiveTvChannelRow {
+                    id: "native-tv".into(),
+                    xc_stream_id: None,
+                    channel_number: Some(10.0),
+                    name: "Recovery TV".into(),
+                    slug: "native-tv".into(),
+                    group_id: None,
+                    logo_url_hint: None,
+                    logo_cache_key: None,
+                    epg_channel_id: None,
+                    epg_match_mode: "none".into(),
+                    dummy_epg_block_mins: 60,
+                    timeshift_mins: 0,
+                    stream_profile_id: Some("direct".into()),
+                    is_hd: true,
+                    is_favorite: false,
+                    catchup_mode: None,
+                    catchup_days: 0,
+                    catchup_source_template: None,
+                    enabled: true,
+                    created_at: now.clone(),
+                    updated_at: now.clone(),
+                })
+                .await
+                .unwrap();
+
+            use crate::playout::*;
+            let path = dir.path().join("fixture.mp4");
+            std::fs::copy(&fixture, &path).unwrap();
+            let source = decode_tests::register_fixture(
+                engine.db(),
+                dir.path(),
+                "fixture",
+                "Local video",
+                path,
+            )
+            .await;
+            let anchor = Utc::now().timestamp();
+            engine
+                .publish_playout_revision(PlayoutPublishRequest {
+                    channel_id: "native-tv".into(),
+                    source_id: "virtual".into(),
+                    expected_revision: Some(0),
+                    anchor_utc: anchor,
+                    published_at_utc: anchor,
+                    timezone: PlayoutTimezone::utc(),
+                    order: PlayoutSlotOrder::Ordered,
+                    items: vec![PlayoutSourceItem {
+                        media_file_id: source.id,
+                        duration_secs: 1,
+                        is_filler: false,
+                    }],
+                    approved_filler_ids: Vec::new(),
+                    loop_schedule: true,
+                })
+                .await
+                .unwrap();
+            let channel = engine
+                .db()
+                .get_livetv_channel("native-tv")
+                .await
+                .unwrap()
+                .unwrap();
+            let response = try_open_playout_stream_response(
+                &engine,
+                &channel,
+                PlayoutStreamOutput::MpegTs,
+                false,
+            )
+            .await
+            .unwrap();
+            assert_eq!(response.status(), axum::http::StatusCode::OK);
+            let body = response.into_body();
+            let body = axum::body::to_bytes(body, 2 * 1024 * 1024).await.unwrap();
+            assert!(!body.is_empty());
+            assert_eq!(body.len() % 188, 0);
+            assert!(body.chunks_exact(188).all(|packet| packet[0] == 0x47));
+            if format == "mp4" {
+                for mode_transcode in [false, true] {
+                    let response = try_open_playout_stream_response(
+                        &engine,
+                        &channel,
+                        PlayoutStreamOutput::WebFmp4 {
+                            mode_transcode,
+                            hw_accel: monarr_core::config::HwAccelMode::None,
+                        },
+                        false,
+                    )
+                    .await
+                    .unwrap();
+                    assert_eq!(response.status(), axum::http::StatusCode::OK);
+                    assert_eq!(
+                        response.headers()[axum::http::header::CONTENT_TYPE],
+                        "video/mp4"
+                    );
+                    let movie = axum::body::to_bytes(response.into_body(), 2 * 1024 * 1024)
+                        .await
+                        .unwrap();
+                    assert_eq!(&movie[4..8], b"ftyp");
+                    for tag in [b"moov", b"avcC", b"esds", b"moof", b"mdat"] {
+                        assert!(movie.windows(4).any(|w| w == tag));
+                    }
+                }
+            }
+            let ts_dir = staging.join("dvr");
+            std::fs::create_dir_all(&ts_dir).unwrap();
+            let ts_path = ts_dir.join("native-dvr-e2e.ts");
+            std::fs::write(&ts_path, &body).unwrap();
+            let rec = LiveTvDvrRecordingRow {
+                id: "native-dvr-e2e".into(),
+                channel_id: "native-tv".into(),
+                channel_name: "Recovery TV".into(),
+                epg_programme_id: None,
+                rule_id: None,
+                title: "Morning Show".into(),
+                subtitle: None,
+                category: None,
+                kind: "manual".into(),
+                target_kind: "tv".into(),
+                start_utc: 1_700_000_000,
+                stop_utc: 1_700_003_600,
+                pre_pad_mins: 0,
+                post_pad_mins: 0,
+                status: "remuxing".into(),
+                temp_ts_path: Some(ts_path.to_string_lossy().into_owned()),
+                output_path: None,
+                bytes_written: body.len() as i64,
+                error_msg: None,
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            };
+            engine.db().upsert_livetv_dvr_recording(&rec).await.unwrap();
+            recover_interrupted_dvr_and_vod(&engine).await;
+
+            let after_crash = engine
+                .db()
+                .get_livetv_dvr_recording("native-dvr-e2e")
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(after_crash.status, "failed");
+            assert!(ts_path.exists());
+
+            let recovered = engine
+                .livetv_dvr_recover_recording("native-dvr-e2e")
+                .await
+                .unwrap();
+            assert_eq!(recovered["status"], "completed");
+            let out_path = PathBuf::from(recovered["output_path"].as_str().unwrap());
+            assert_eq!(out_path.extension().unwrap(), format);
+            let inspection = monarr_probe::ffprobe(
+                Path::new("no-external-probe"),
+                &out_path,
+                monarr_probe::Profile::Integrity,
+            )
+            .await
+            .unwrap();
+            let report: serde_json::Value = serde_json::from_slice(&inspection.stdout).unwrap();
+            let streams = report["streams"].as_array().unwrap();
+            assert!(streams.iter().any(|s| s["codec_name"] == "h264"));
+            assert!(streams.iter().any(|s| s["codec_name"] == "aac"));
+            assert!(!ts_path.exists());
+            assert_eq!(engine.db().list_media_files(None).await.unwrap().len(), 2);
+        }
     }
 
     #[cfg(unix)]
@@ -3431,6 +3880,48 @@ pub(crate) mod tests {
         assert!(crate::validate_livetv_entity_id("../escape").is_err());
         assert!(crate::validate_livetv_entity_id("a/b").is_err());
         assert!(crate::validate_livetv_entity_id("src-ok_1.2").is_ok());
+    }
+
+    #[test]
+    fn dvr_rule_regex_cache_reuses_and_prunes_entries() {
+        let lifecycle = DvrTaskLifecycle::new();
+        let re1 = lifecycle
+            .get_or_compile_rule_regex("rule-1", "^news.*$")
+            .expect("valid regex");
+        assert!(re1.is_match("News Hour"));
+        assert!(lifecycle
+            .inner
+            .lock()
+            .unwrap()
+            .regex_cache
+            .contains_key(&("rule-1".into(), "^news.*$".into())));
+
+        let re1_cached = lifecycle
+            .get_or_compile_rule_regex("rule-1", "^news.*$")
+            .expect("cached regex");
+        assert_eq!(re1_cached.as_str(), re1.as_str());
+
+        let keep = vec![LiveTvDvrRuleRow {
+            id: "rule-2".into(),
+            name: "Other".into(),
+            enabled: true,
+            channel_id: None,
+            title_regex: "sports".into(),
+            category_filter: None,
+            target_kind: "tv".into(),
+            pre_pad_mins: 0,
+            post_pad_mins: 0,
+            keep_latest_n: 0,
+            created_at: String::new(),
+            updated_at: String::new(),
+        }];
+        lifecycle.prune_rule_regex_cache(&keep);
+        assert!(!lifecycle
+            .inner
+            .lock()
+            .unwrap()
+            .regex_cache
+            .contains_key(&("rule-1".into(), "^news.*$".into())));
     }
 }
 

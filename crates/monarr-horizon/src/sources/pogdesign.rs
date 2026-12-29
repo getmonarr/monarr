@@ -4,6 +4,7 @@ use chrono::{DateTime, Datelike, Duration, NaiveDate, NaiveTime, TimeZone, Utc};
 use monarr_core::Result;
 use monarr_db::Database;
 use regex::Regex;
+use std::sync::OnceLock;
 
 const POGDESIGN_NEXT_URL: &str = "https://www.pogdesign.co.uk/cat/next-airing";
 const POGDESIGN_RECENT_URL: &str = "https://www.pogdesign.co.uk/cat/recent-additions";
@@ -92,16 +93,24 @@ pub async fn collect(http: &PoliteHttpClient, db: &Database) -> Result<SourceBat
 }
 
 pub fn parse_pogdesign_next_airing(html: &str, now: DateTime<Utc>) -> Result<Vec<RawSighting>> {
-    let block_re = Regex::new(
-        r#"(?s)<div class="theshowname"><strong><a href="([^"]+)">([^<]+)</a></strong></div>\s*<div><em>s(\d+)e(\d+)</em>\s*<a href="([^"]+)"[^>]*>([^<]*)</a></div>\s*</div>\s*<div class="datdeets[^"]*">\s*<div>(.*?)</div>\s*<div class="unt">(.*?)</div>"#,
-    )
-    .expect("valid pogdesign regex");
+    static BLOCK_RE: OnceLock<Regex> = OnceLock::new();
+    static TAG_RE: OnceLock<Regex> = OnceLock::new();
+    static YEAR_RE: OnceLock<Regex> = OnceLock::new();
+    static DAY_RE: OnceLock<Regex> = OnceLock::new();
+    static HOUR_RE: OnceLock<Regex> = OnceLock::new();
+    static MIN_RE: OnceLock<Regex> = OnceLock::new();
 
-    let tag_re = Regex::new(r"<[^>]+>").expect("valid tag regex");
-    let year_re = Regex::new(r"\((\d{4})\)\s*$").expect("valid year regex");
-    let day_re = Regex::new(r"(\d+)\s+day").expect("valid day regex");
-    let hour_re = Regex::new(r"(\d+)\s+hour").expect("valid hour regex");
-    let min_re = Regex::new(r"(\d+)\s+minute").expect("valid min regex");
+    let block_re = BLOCK_RE.get_or_init(|| {
+        Regex::new(
+            r#"(?s)<div class="theshowname"><strong><a href="([^"]+)">([^<]+)</a></strong></div>\s*<div><em>s(\d+)e(\d+)</em>\s*<a href="([^"]+)"[^>]*>([^<]*)</a></div>\s*</div>\s*<div class="datdeets[^"]*">\s*<div>(.*?)</div>\s*<div class="unt">(.*?)</div>"#,
+        )
+        .expect("valid pogdesign regex")
+    });
+    let tag_re = TAG_RE.get_or_init(|| Regex::new(r"<[^>]+>").expect("valid tag regex"));
+    let year_re = YEAR_RE.get_or_init(|| Regex::new(r"\((\d{4})\)\s*$").expect("valid year regex"));
+    let day_re = DAY_RE.get_or_init(|| Regex::new(r"(\d+)\s+day").expect("valid day regex"));
+    let hour_re = HOUR_RE.get_or_init(|| Regex::new(r"(\d+)\s+hour").expect("valid hour regex"));
+    let min_re = MIN_RE.get_or_init(|| Regex::new(r"(\d+)\s+minute").expect("valid min regex"));
 
     let mut out = Vec::new();
     for caps in block_re.captures_iter(html) {
@@ -210,20 +219,38 @@ pub fn parse_pogdesign_next_airing(html: &str, now: DateTime<Utc>) -> Result<Vec
 }
 
 pub fn parse_pogdesign_recent_additions(html: &str, now: DateTime<Utc>) -> Vec<RawSighting> {
-    let link_re = Regex::new(r#"(?s)<a\s+href="(/cat/([^"]+)-summary)"[^>]*>(.*?)</a>"#)
-        .expect("valid recent link regex");
-    let bg_re = Regex::new(r#"(?:background-image:\s*url\(([^)]+)\)|data-original="([^"]+)")"#)
-        .expect("valid bg regex");
-    let h2_re = Regex::new(r"(?s)<h2>(.*?)</h2>").expect("valid h2 regex");
-    let net_genre_re =
-        Regex::new(r"(?s)<span[^>]*>([^<]+//[^<]+)</span>").expect("valid net//genre regex");
-    let syn_re =
-        Regex::new(r#"(?s)<span class="shwtxt">(.*?)</span>"#).expect("valid shwtxt regex");
-    let sched_re =
-        Regex::new(r#"(?s)<span class="hil selby">(.*?)</span>"#).expect("valid selby regex");
-    let comment_re = Regex::new(r"<!--.*?-->").expect("valid comment regex");
-    let tag_re = Regex::new(r"<[^>]+>").expect("valid tag regex");
-    let year_re = Regex::new(r"\((\d{4})\)\s*$").expect("valid year regex");
+    static LINK_RE: OnceLock<Regex> = OnceLock::new();
+    static BG_RE: OnceLock<Regex> = OnceLock::new();
+    static H2_RE: OnceLock<Regex> = OnceLock::new();
+    static NET_GENRE_RE: OnceLock<Regex> = OnceLock::new();
+    static SYN_RE: OnceLock<Regex> = OnceLock::new();
+    static SCHED_RE: OnceLock<Regex> = OnceLock::new();
+    static COMMENT_RE: OnceLock<Regex> = OnceLock::new();
+    static TAG_RE: OnceLock<Regex> = OnceLock::new();
+    static YEAR_RE: OnceLock<Regex> = OnceLock::new();
+
+    let link_re = LINK_RE.get_or_init(|| {
+        Regex::new(r#"(?s)<a\s+href="(/cat/([^"]+)-summary)"[^>]*>(.*?)</a>"#)
+            .expect("valid recent link regex")
+    });
+    let bg_re = BG_RE.get_or_init(|| {
+        Regex::new(r#"(?:background-image:\s*url\(([^)]+)\)|data-original="([^"]+)")"#)
+            .expect("valid bg regex")
+    });
+    let h2_re = H2_RE.get_or_init(|| Regex::new(r"(?s)<h2>(.*?)</h2>").expect("valid h2 regex"));
+    let net_genre_re = NET_GENRE_RE.get_or_init(|| {
+        Regex::new(r"(?s)<span[^>]*>([^<]+//[^<]+)</span>").expect("valid net//genre regex")
+    });
+    let syn_re = SYN_RE.get_or_init(|| {
+        Regex::new(r#"(?s)<span class="shwtxt">(.*?)</span>"#).expect("valid shwtxt regex")
+    });
+    let sched_re = SCHED_RE.get_or_init(|| {
+        Regex::new(r#"(?s)<span class="hil selby">(.*?)</span>"#).expect("valid selby regex")
+    });
+    let comment_re =
+        COMMENT_RE.get_or_init(|| Regex::new(r"<!--.*?-->").expect("valid comment regex"));
+    let tag_re = TAG_RE.get_or_init(|| Regex::new(r"<[^>]+>").expect("valid tag regex"));
+    let year_re = YEAR_RE.get_or_init(|| Regex::new(r"\((\d{4})\)\s*$").expect("valid year regex"));
 
     let mut out = Vec::new();
     for (idx, chunk) in html.split("class=\"contbox prembox").skip(1).enumerate() {
@@ -349,23 +376,43 @@ fn parse_starting_section(
     default_month: u32,
     is_new: bool,
 ) -> Vec<RawSighting> {
-    let link_re = Regex::new(r#"(?s)<a\s+href="(/cat/([^"]+)-summary)"[^>]*>(.*?)</a>"#)
-        .expect("valid starting link regex");
-    let bg_re = Regex::new(r#"(?:data-original="([^"]+)"|background-image:\s*url\(([^)]+)\))"#)
-        .expect("valid bg regex");
-    let h2_re = Regex::new(r"(?s)<h2>(.*?)</h2>").expect("valid h2 regex");
-    let startz_re = Regex::new(
-        r#"(?s)<span class="startz">(?:Starts|Returns)\s+(\d+)(?:st|nd|rd|th)?\s+([A-Za-z]+)\s+<span>([^<]+)</span>"#,
-    )
-    .expect("valid startz regex");
-    let time_net_re =
-        Regex::new(r"(?i)^(\d{1,2}:\d{2}\s*(?:am|pm))\s+on\s+(.+)$").expect("valid time_net regex");
-    let syn_re =
-        Regex::new(r#"(?s)<span class="shwtxt">(.*?)</span>"#).expect("valid shwtxt regex");
-    let pop_re = Regex::new(r"Selected by\s*<strong>(\d+)\s*Users?</strong>")
-        .expect("valid popularity regex");
-    let tag_re = Regex::new(r"<[^>]+>").expect("valid tag regex");
-    let year_re = Regex::new(r"\((\d{4})\)\s*$").expect("valid year regex");
+    static LINK_RE: OnceLock<Regex> = OnceLock::new();
+    static BG_RE: OnceLock<Regex> = OnceLock::new();
+    static H2_RE: OnceLock<Regex> = OnceLock::new();
+    static STARTZ_RE: OnceLock<Regex> = OnceLock::new();
+    static TIME_NET_RE: OnceLock<Regex> = OnceLock::new();
+    static SYN_RE: OnceLock<Regex> = OnceLock::new();
+    static POP_RE: OnceLock<Regex> = OnceLock::new();
+    static TAG_RE: OnceLock<Regex> = OnceLock::new();
+    static YEAR_RE: OnceLock<Regex> = OnceLock::new();
+
+    let link_re = LINK_RE.get_or_init(|| {
+        Regex::new(r#"(?s)<a\s+href="(/cat/([^"]+)-summary)"[^>]*>(.*?)</a>"#)
+            .expect("valid starting link regex")
+    });
+    let bg_re = BG_RE.get_or_init(|| {
+        Regex::new(r#"(?:data-original="([^"]+)"|background-image:\s*url\(([^)]+)\))"#)
+            .expect("valid bg regex")
+    });
+    let h2_re = H2_RE.get_or_init(|| Regex::new(r"(?s)<h2>(.*?)</h2>").expect("valid h2 regex"));
+    let startz_re = STARTZ_RE.get_or_init(|| {
+        Regex::new(
+            r#"(?s)<span class="startz">(?:Starts|Returns)\s+(\d+)(?:st|nd|rd|th)?\s+([A-Za-z]+)\s+<span>([^<]+)</span>"#,
+        )
+        .expect("valid startz regex")
+    });
+    let time_net_re = TIME_NET_RE.get_or_init(|| {
+        Regex::new(r"(?i)^(\d{1,2}:\d{2}\s*(?:am|pm))\s+on\s+(.+)$").expect("valid time_net regex")
+    });
+    let syn_re = SYN_RE.get_or_init(|| {
+        Regex::new(r#"(?s)<span class="shwtxt">(.*?)</span>"#).expect("valid shwtxt regex")
+    });
+    let pop_re = POP_RE.get_or_init(|| {
+        Regex::new(r"Selected by\s*<strong>(\d+)\s*Users?</strong>")
+            .expect("valid popularity regex")
+    });
+    let tag_re = TAG_RE.get_or_init(|| Regex::new(r"<[^>]+>").expect("valid tag regex"));
+    let year_re = YEAR_RE.get_or_init(|| Regex::new(r"\((\d{4})\)\s*$").expect("valid year regex"));
 
     let mut out = Vec::new();
     for chunk in section_html.split("class=\"contbox prembox").skip(1) {

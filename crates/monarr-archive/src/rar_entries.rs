@@ -3,7 +3,7 @@
 use super::{open_input, stream, Listing, MAX_BYTES, MAX_ENTRIES};
 use anyhow::{bail, ensure, Context, Result};
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
 pub(super) fn process(
@@ -100,8 +100,9 @@ enum Block {
 
 impl Chain {
     fn check(&mut self, file: &mut File, len: u64, index: usize, count: usize) -> Result<()> {
+        let mut reader = BufReader::with_capacity(8192, &mut *file);
         let mut sig = [0; 8];
-        file.read_exact(&mut sig)?;
+        reader.read_exact(&mut sig)?;
         let rar5 = match &sig {
             b"Rar!\x1a\x07\x01\x00" => true,
             _ if &sig[..7] == b"Rar!\x1a\x07\x00" => false,
@@ -116,13 +117,13 @@ impl Chain {
         let mut seen = false;
         let mut tail = false;
         loop {
-            file.seek(SeekFrom::Start(offset))?;
+            reader.seek(SeekFrom::Start(offset))?;
             let (kind, packed) = if rar5 {
-                block5(file, index == count)?
+                block5(&mut reader, index == count)?
             } else {
-                block4(file, index, count)?
+                block4(&mut reader, index, count)?
             };
-            let end = file.stream_position()?;
+            let end = reader.stream_position()?;
             self.metadata += end - offset;
             ensure!(
                 self.metadata <= 16 << 20 && end <= len && packed <= len - end,
@@ -158,14 +159,15 @@ impl Chain {
         // RAR5 permits zero fill at the end of a volume.
         ensure!(len - offset <= 4096, "excessive RAR padding");
         let mut padding = [0; 4096];
-        file.read_exact(&mut padding[..(len - offset) as usize])?;
+        reader.read_exact(&mut padding[..(len - offset) as usize])?;
         ensure!(padding.iter().all(|b| *b == 0), "trailing RAR data");
+        drop(reader);
         file.rewind()?;
         Ok(())
     }
 }
 
-fn block4(file: &mut File, index: usize, count: usize) -> Result<(Block, u64)> {
+fn block4(file: &mut (impl Read + Seek), index: usize, count: usize) -> Result<(Block, u64)> {
     let mut head = [0; 7];
     file.read_exact(&mut head)?;
     let flags = u16::from_le_bytes([head[3], head[4]]);
@@ -257,7 +259,7 @@ fn vint(mut r: impl Read) -> Result<u64> {
     bail!("invalid RAR5 integer")
 }
 
-fn block5(file: &mut File, last: bool) -> Result<(Block, u64)> {
+fn block5(file: &mut (impl Read + Seek), last: bool) -> Result<(Block, u64)> {
     file.seek(SeekFrom::Current(4))?;
     let size = vint(&mut *file)?;
     ensure!((2..=2 << 20).contains(&size), "invalid RAR5 header size");

@@ -358,7 +358,8 @@ impl EdgeProxy {
         };
         ctx.path = canonical_path.clone();
 
-        let canonical_uri = build_canonical_uri(&canonical_path, query.as_deref()).unwrap_or(raw_uri);
+        let canonical_uri =
+            build_canonical_uri(&canonical_path, query.as_deref()).unwrap_or(raw_uri);
 
         // 2. Host validation & allowlist check (DNS-rebinding defense) BEFORE /_edge/healthz.
         let Some(normalized_host) = validate_and_normalize_host(&raw_host) else {
@@ -591,7 +592,8 @@ impl EdgeProxy {
             };
 
         let (parts, incoming_body) = req.into_parts();
-        let boxed_body: BoxBody = IdleTimeoutBody::new(incoming_body, self.body_idle_timeout).boxed();
+        let boxed_body: BoxBody =
+            IdleTimeoutBody::new(incoming_body, self.body_idle_timeout).boxed();
         let mut up_req = Request::builder()
             .method(parts.method)
             .uri(upstream_uri)
@@ -614,40 +616,38 @@ impl EdgeProxy {
         }
 
         // 13. Dispatch upstream request with header timeout (body streams with zero buffering).
-        let up_resp = match tokio::time::timeout(
-            self.response_header_timeout,
-            self.client.request(up_req),
-        )
-        .await
-        {
-            Ok(Ok(r)) => r,
-            Ok(Err(e)) => {
-                warn!(
-                    request_id = %ctx.request_id,
-                    route = %ctx.route_name,
-                    error = %redact_edge_log(&e.to_string()),
-                    "upstream request failed"
-                );
-                let mut resp = json_error_response(
-                    StatusCode::BAD_GATEWAY,
-                    "upstream_error",
-                    "failed to reach upstream service",
-                );
-                self.apply_security_headers(&mut resp, &ctx);
-                self.finish(&ctx, resp.status()).await;
-                return resp;
-            }
-            Err(_) => {
-                let mut resp = json_error_response(
-                    StatusCode::GATEWAY_TIMEOUT,
-                    "upstream_timeout",
-                    "upstream response headers timed out",
-                );
-                self.apply_security_headers(&mut resp, &ctx);
-                self.finish(&ctx, resp.status()).await;
-                return resp;
-            }
-        };
+        let up_resp =
+            match tokio::time::timeout(self.response_header_timeout, self.client.request(up_req))
+                .await
+            {
+                Ok(Ok(r)) => r,
+                Ok(Err(e)) => {
+                    warn!(
+                        request_id = %ctx.request_id,
+                        route = %ctx.route_name,
+                        error = %redact_edge_log(&e.to_string()),
+                        "upstream request failed"
+                    );
+                    let mut resp = json_error_response(
+                        StatusCode::BAD_GATEWAY,
+                        "upstream_error",
+                        "failed to reach upstream service",
+                    );
+                    self.apply_security_headers(&mut resp, &ctx);
+                    self.finish(&ctx, resp.status()).await;
+                    return resp;
+                }
+                Err(_) => {
+                    let mut resp = json_error_response(
+                        StatusCode::GATEWAY_TIMEOUT,
+                        "upstream_timeout",
+                        "upstream response headers timed out",
+                    );
+                    self.apply_security_headers(&mut resp, &ctx);
+                    self.finish(&ctx, resp.status()).await;
+                    return resp;
+                }
+            };
 
         let status = up_resp.status();
         let up_headers = up_resp.headers().clone();
@@ -670,9 +670,10 @@ impl EdgeProxy {
                 && EdgeCache::response_encoding_compatible(&up_headers, accept_encoding.as_deref())
         });
 
-        let ttl_opt = cache_keys_for_store
-            .as_ref()
-            .and_then(|_| self.cache.response_ttl(&canonical_path, status, &up_headers));
+        let ttl_opt = cache_keys_for_store.as_ref().and_then(|_| {
+            self.cache
+                .response_ttl(&canonical_path, status, &up_headers)
+        });
 
         let mut resp = if let (Some(ttl), Some((_, cache_key_varied, cache_key_plain))) =
             (ttl_opt, cache_keys_for_store)
@@ -710,7 +711,8 @@ impl EdgeProxy {
             drop(inflight_guard);
             // True zero-copy unbuffered streaming directly from upstream to downstream
             // with per-frame idle read timeout.
-            let body: BoxBody = IdleTimeoutBody::new(up_resp.into_body(), self.body_idle_timeout).boxed();
+            let body: BoxBody =
+                IdleTimeoutBody::new(up_resp.into_body(), self.body_idle_timeout).boxed();
             build_downstream_response(status, &up_headers, body)
         };
 
@@ -774,33 +776,31 @@ impl EdgeProxy {
             filter.upstream_request_filter(&mut up_req, ctx).await;
         }
 
-        let mut up_resp = match tokio::time::timeout(
-            self.response_header_timeout,
-            self.client.request(up_req),
-        )
-        .await
-        {
-            Ok(Ok(r)) => r,
-            Ok(Err(e)) => {
-                warn!(
-                    request_id = %ctx.request_id,
-                    error = %redact_edge_log(&e.to_string()),
-                    "upgrade upstream request failed"
-                );
-                return json_error_response(
-                    StatusCode::BAD_GATEWAY,
-                    "upgrade_failed",
-                    "failed to establish upstream upgrade connection",
-                );
-            }
-            Err(_) => {
-                return json_error_response(
-                    StatusCode::GATEWAY_TIMEOUT,
-                    "upgrade_timeout",
-                    "upstream upgrade handshake timed out",
-                );
-            }
-        };
+        let mut up_resp =
+            match tokio::time::timeout(self.response_header_timeout, self.client.request(up_req))
+                .await
+            {
+                Ok(Ok(r)) => r,
+                Ok(Err(e)) => {
+                    warn!(
+                        request_id = %ctx.request_id,
+                        error = %redact_edge_log(&e.to_string()),
+                        "upgrade upstream request failed"
+                    );
+                    return json_error_response(
+                        StatusCode::BAD_GATEWAY,
+                        "upgrade_failed",
+                        "failed to establish upstream upgrade connection",
+                    );
+                }
+                Err(_) => {
+                    return json_error_response(
+                        StatusCode::GATEWAY_TIMEOUT,
+                        "upgrade_timeout",
+                        "upstream upgrade handshake timed out",
+                    );
+                }
+            };
 
         if up_resp.status() != StatusCode::SWITCHING_PROTOCOLS {
             let status = up_resp.status();
@@ -820,8 +820,8 @@ impl EdgeProxy {
 
         // Transfer connection semaphore permit into the upgrade tunnel so WebSockets count
         // against MAX_CONCURRENT_CONNECTIONS and close cleanly on shutdown.
-        let upgrade_permit = permit_slot
-            .and_then(|slot| slot.lock().unwrap_or_else(|e| e.into_inner()).take());
+        let upgrade_permit =
+            permit_slot.and_then(|slot| slot.lock().unwrap_or_else(|e| e.into_inner()).take());
 
         let tunnel_fut = async move {
             let _permit = upgrade_permit;
@@ -883,8 +883,7 @@ impl EdgeProxy {
             && self.hsts_max_age_secs > 0
             && !headers.contains_key(header::STRICT_TRANSPORT_SECURITY)
         {
-            if let Ok(hsts) =
-                HeaderValue::from_str(&format!("max-age={}", self.hsts_max_age_secs))
+            if let Ok(hsts) = HeaderValue::from_str(&format!("max-age={}", self.hsts_max_age_secs))
             {
                 headers.insert(header::STRICT_TRANSPORT_SECURITY, hsts);
             }
@@ -924,7 +923,8 @@ fn resolve_effective_client_context(
     trusted_proxy_cidrs: &[IpCidr],
 ) -> (IpAddr, bool) {
     let canonical_peer = canonicalize_ip(peer_ip);
-    if trusted_downstream_proxies == 0 || !is_trusted_proxy_peer(canonical_peer, trusted_proxy_cidrs)
+    if trusted_downstream_proxies == 0
+        || !is_trusted_proxy_peer(canonical_peer, trusted_proxy_cidrs)
     {
         return (canonical_peer, is_tls);
     }
@@ -966,12 +966,18 @@ fn is_upgrade_request(method: &Method, headers: &HeaderMap) -> bool {
         .get_all(header::CONNECTION)
         .iter()
         .filter_map(|v| v.to_str().ok())
-        .any(|v| v.split(',').any(|p| p.trim().eq_ignore_ascii_case("upgrade")));
+        .any(|v| {
+            v.split(',')
+                .any(|p| p.trim().eq_ignore_ascii_case("upgrade"))
+        });
     let has_websocket_upgrade = headers
         .get_all(header::UPGRADE)
         .iter()
         .filter_map(|v| v.to_str().ok())
-        .any(|v| v.split(',').any(|p| p.trim().eq_ignore_ascii_case("websocket")));
+        .any(|v| {
+            v.split(',')
+                .any(|p| p.trim().eq_ignore_ascii_case("websocket"))
+        });
     has_upgrade_conn && has_websocket_upgrade
 }
 
@@ -1027,8 +1033,8 @@ fn copy_request_headers(src: &HeaderMap, dst: &mut HeaderMap, preserve_upgrade: 
         {
             continue;
         }
-        let is_hop = HOP_BY_HOP_HEADERS.contains(&lower.as_str())
-            || nominated.iter().any(|n| n == &lower);
+        let is_hop =
+            HOP_BY_HOP_HEADERS.contains(&lower.as_str()) || nominated.iter().any(|n| n == &lower);
         if is_hop {
             if preserve_upgrade && lower == "upgrade" {
                 dst.append(name.clone(), value.clone());
@@ -1046,8 +1052,8 @@ fn copy_response_headers(src: &HeaderMap, dst: &mut HeaderMap, preserve_upgrade:
     let nominated = connection_nominated_headers(src);
     for (name, value) in src.iter() {
         let lower = name.as_str().to_ascii_lowercase();
-        let is_hop = HOP_BY_HOP_HEADERS.contains(&lower.as_str())
-            || nominated.iter().any(|n| n == &lower);
+        let is_hop =
+            HOP_BY_HOP_HEADERS.contains(&lower.as_str()) || nominated.iter().any(|n| n == &lower);
         if is_hop {
             if preserve_upgrade && lower == "upgrade" {
                 dst.append(name.clone(), value.clone());
@@ -1250,24 +1256,14 @@ mod tests {
         h.insert("x-forwarded-proto", HeaderValue::from_static("https"));
 
         // Untrusted public peer cannot spoof XFF or XFP.
-        let (ip, tls) = resolve_effective_client_context(
-            "203.0.113.5".parse().unwrap(),
-            false,
-            &h,
-            1,
-            &cidrs,
-        );
+        let (ip, tls) =
+            resolve_effective_client_context("203.0.113.5".parse().unwrap(), false, &h, 1, &cidrs);
         assert_eq!(ip, "203.0.113.5".parse::<IpAddr>().unwrap());
         assert!(!tls);
 
         // Trusted CIDR peer honors XFF and valid XFP.
-        let (ip2, tls2) = resolve_effective_client_context(
-            "10.1.2.3".parse().unwrap(),
-            false,
-            &h,
-            1,
-            &cidrs,
-        );
+        let (ip2, tls2) =
+            resolve_effective_client_context("10.1.2.3".parse().unwrap(), false, &h, 1, &cidrs);
         assert_eq!(ip2, "198.51.100.7".parse::<IpAddr>().unwrap());
         assert!(tls2);
 

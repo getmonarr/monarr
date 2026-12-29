@@ -1,5 +1,9 @@
-//! Read-only Ollama diagnosis. No CLI, repository access, repair operation,
+//! Read-only built-in or explicit Ollama diagnosis. No CLI, repository access, repair operation,
 //! credential forwarding, retry or implicit fallback to another provider.
+mod builtin;
+pub(super) use builtin::diagnose as diagnose_builtin;
+pub use builtin::{builtin_assessment, BUILTIN_DIAGNOSIS_VERSION};
+
 use crate::middleware::json_err;
 use axum::{
     http::StatusCode,
@@ -24,9 +28,9 @@ pub fn scrub(text: &str) -> String {
         Regex::new(concat!(
             r#"(?i)\b(?:(?:ghp_|github_pat_|sk-)[a-z0-9_-]{12,}|"#,
             r#"(?:bearer|basic)\s+[^\s"',;]+|"#,
-            r#"(?:authorization|cookie|x-api-key)["']?\s*:\s*[^\r\n]+|"#,
-            r#"(?:api[_-]?key|passkey|authkey|torrent_pass|password|"#,
-            r#"(?:[a-z0-9]+[_-])*(?:token|secret))["']?\s*[:=]\s*"#,
+            r#"(?:authorization|cookie|x-api-key)["']?\s*[:=]\s*[^\r\n]+|"#,
+            r#"(?:(?:bearer|basic)\s+|(?:api[_-]?key|passkey|authkey|torrent_pass|password|"#,
+            r#"(?:[a-z0-9]+[_-])*(?:token|secret))["']?\s*[:=]\s*)"#,
             // Log fragments may end in the middle of a quoted secret.
             r#"(?:"(?:\\(?s:.)|[^"\\])*(?:"|\\?$)|'(?:\\(?s:.)|[^'\\])*(?:'|\\?$)|[^\s&"',;<>]+))"#,
         ))
@@ -37,7 +41,7 @@ pub fn scrub(text: &str) -> String {
         .into_owned()
 }
 
-fn prompt(input: &Value) -> Option<String> {
+fn context_fields(input: &Value) -> Option<Value> {
     let fields = input.as_object()?;
     let mut context = json!({});
     for key in [
@@ -57,6 +61,11 @@ fn prompt(input: &Value) -> Option<String> {
             context[key] = json!(scrub(value).chars().take(3000).collect::<String>());
         }
     }
+    Some(context)
+}
+
+fn prompt(input: &Value) -> Option<String> {
+    let mut context = context_fields(input)?;
     // Callers replace this array with the local event history after auth.
     let mut events = Vec::new();
     let mut left = 3000;
@@ -207,6 +216,9 @@ mod tests {
             r#"'refresh_token': 'hidden value'"#,
             r#""password": "escaped \"hidden\" text""#,
             r#""Authorization": "hidden""#,
+            r#"Bearer 'hidden with spaces'"#,
+            r#"Basic "hidden incomplete"#,
+            r#"Cookie=session=hidden; csrf=hidden"#,
         ] {
             assert!(!scrub(fragment).contains("hidden"));
         }

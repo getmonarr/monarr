@@ -13,22 +13,16 @@ use tokio_util::sync::CancellationToken;
 mod server;
 #[cfg(test)]
 pub(crate) use server::serve_worker_in;
-pub use server::{serve_worker, serve_worker_with_cancel};
+pub use server::{serve_worker, serve_worker_with_cancel, worker_healthcheck};
 
 const MAX_REQUEST: usize = 8192;
 const CHUNK: usize = 16 * 1024;
 
+pub(super) use monarr_archive::confinement::private_worker_endpoint as private_endpoint;
+
 fn private_channel(root: &Path, stream: &UnixStream) -> io::Result<()> {
-    let dir = root.symlink_metadata()?;
-    let socket = root.join("worker.sock").symlink_metadata()?;
-    let uid = geteuid().as_raw();
-    if !dir.is_dir()
-        || !socket.file_type().is_socket()
-        || dir.uid() != uid
-        || socket.uid() != uid
-        || (dir.mode() | socket.mode()) & 0o077 != 0
-        || stream.peer_cred()?.uid() != uid
-    {
+    private_endpoint(root)?;
+    if stream.peer_cred()?.uid() != geteuid().as_raw() {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "private Usenet worker required",
@@ -66,7 +60,7 @@ pub(super) async fn run_with_input<W: AsyncWrite + Unpin>(
 ) -> Result<(ExitStatus, u64)> {
     use std::os::unix::process::ExitStatusExt;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let aes = super::confined::validate_aes(tool, writable, args, keys.map(<[u8]>::len), limit)?;
+    super::confined::validate_aes(tool, writable, args, keys.map(<[u8]>::len), limit)?;
     let invalid = || MonarrError::Policy("invalid Usenet worker directory or response".into());
     let root = root.canonicalize()?;
     let dir = dir.canonicalize()?;
@@ -83,12 +77,9 @@ pub(super) async fn run_with_input<W: AsyncWrite + Unpin>(
         .file_name()
         .and_then(|p| p.to_str())
         .ok_or_else(invalid)?;
-    let program = Path::new(tool)
-        .file_name()
-        .and_then(|p| p.to_str())
-        .ok_or_else(invalid)?;
+    super::confined::native_subcommand(tool).ok_or_else(invalid)?;
     let mut header = serde_json::json!({
-        "dir":name, "tool":program, "args":args, "write":writable, "limit":limit
+        "dir":name, "tool":tool, "args":args, "write":writable, "limit":limit
     });
     if let Some(keys) = keys {
         header["key_len"] = keys.len().into();
@@ -105,9 +96,7 @@ pub(super) async fn run_with_input<W: AsyncWrite + Unpin>(
         },
         result = async {
             let mut stream = UnixStream::connect(socket).await?;
-            if aes.is_some() {
-                private_channel(&root, &stream)?;
-            }
+            private_channel(&root, &stream)?;
             stream.write_all(&req).await?;
             stream.write_all(b"\n").await?;
             if let Some(keys) = keys {

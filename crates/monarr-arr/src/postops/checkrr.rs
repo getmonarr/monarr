@@ -291,6 +291,54 @@ struct ConfirmedCorruptEvidence {
     sha256: String,
 }
 
+const EBML_TRUNCATED: &str = "declared EBML header or Matroska Segment extends beyond EOF";
+const EBML_MISMATCH: &str = "Matroska container missing its mandatory EBML signature";
+const WAV_MISMATCH: &str = "WAVE container missing its RIFF signature";
+const WAV_TRUNCATED: &str = "declared RIFF and WAVE data sizes extend beyond EOF";
+const MP4_TRUNCATED: &str = "declared MP4 movie or data box extends beyond EOF";
+
+/// A declined decoder tells us nothing about corruption. Only return independent
+/// evidence from the file itself, with no guesses about stream or codec support.
+fn native_header_damage(path: &Path) -> Option<&'static str> {
+    let extension = path.extension()?.to_str()?.to_ascii_lowercase();
+    if matches!(extension.as_str(), "mp4" | "m4v" | "mov" | "m4a" | "m4b") {
+        let mut file = open_regular_file_nofollow(path).ok()?;
+        return monarr_probe::mp4_declared_truncation(&mut file).then_some(MP4_TRUNCATED);
+    }
+    if !matches!(extension.as_str(), "mkv" | "webm" | "mka" | "wav") {
+        return None;
+    }
+    let mut file = open_regular_file_nofollow(path).ok()?;
+    let size = file.metadata().ok()?.len();
+    let mut prefix = [0; 4096];
+    let head = &mut prefix[..size.min(4096) as usize];
+    file.read_exact(head).ok()?;
+    if extension == "wav" {
+        // Only canonical WAVE with two independent, agreeing finite sizes.
+        if head.starts_with(b"RIFF")
+            && head.get(8..20)? == b"WAVEfmt \x10\0\0\0"
+            && head.get(36..40)? == b"data"
+        {
+            let riff = u32::from_le_bytes(head[4..8].try_into().ok()?);
+            let data = u32::from_le_bytes(head.get(40..44)?.try_into().ok()?);
+            return (riff != u32::MAX
+                && data.checked_add(36 + (data & 1)) == Some(riff)
+                && u64::from(data) + 44 > size)
+                .then_some(WAV_TRUNCATED);
+        }
+        // Include RF64, broadcast WAV, big-endian RIFX and Sony Wave64.
+        return (!matches!(
+            head.get(..4)?,
+            b"RIFF" | b"RF64" | b"BW64" | b"RIFX" | b"riff"
+        ) && !head.starts_with(b"ID3"))
+        .then_some(WAV_MISMATCH);
+    }
+    if !head.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]) {
+        return Some(EBML_MISMATCH);
+    }
+    monarr_probe::matroska_declared_truncation(head, size).then_some(EBML_TRUNCATED)
+}
+
 fn is_reliable_detailed_probe_fields(
     probe_method: Option<&str>,
     detail: &str,
@@ -307,6 +355,11 @@ fn is_reliable_detailed_probe_fields(
     }
 
     match method {
+        "native_header" => matches!(
+            detail,
+            EBML_TRUNCATED | EBML_MISMATCH | WAV_MISMATCH | WAV_TRUNCATED | MP4_TRUNCATED
+        ),
+        "native_decode" | "native" => detail.starts_with("file truncated on disk ("),
         "magic_tail_fallback" => {
             !detail.contains("(ffprobe error:")
                 && (detail.starts_with("file truncated (")
@@ -1219,8 +1272,7 @@ impl IntegrityEngine {
         stream_sha256_file(path)
     }
 
-    /// Probe a container via `ffprobe` when installed, gracefully falling back to
-    /// magic-byte + tail-read validation when `ffprobe` is missing.
+    /// Inspect the container in Rust. Incomplete inventories are inconclusive.
     pub async fn probe_container(
         &self,
         path: &Path,
@@ -1230,8 +1282,7 @@ impl IntegrityEngine {
         probe_container_with_tools(path, ffprobe_bin, None, include_sha256, None).await
     }
 
-    /// Probe a container via `ffprobe` and independent `ffmpeg` decode verification
-    /// when both executables are available.
+    /// Inspect and decode in Rust. Unsupported tracks may use the configured decoder.
     pub async fn probe_container_with_tools(
         &self,
         path: &Path,
@@ -1421,9 +1472,8 @@ impl IntegrityEngine {
         })
     }
 
-    /// Extended bounded library integrity scan combining `ffprobe` + independent
-    /// `ffmpeg` decode verification (with graceful magic-byte + tail-read fallback
-    /// when `ffprobe` is missing) and optional bounded 64 KiB streaming SHA-256.
+    /// Combine native stream inspection with independent FFmpeg decode verification
+    /// and optional SHA-256 computed in 64 KiB chunks.
     pub async fn scan_detailed(
         &self,
         limit: Option<usize>,
@@ -2100,7 +2150,9 @@ fn resolve_ffmpeg_bin(ffprobe_bin: Option<&Path>, ffmpeg_bin: Option<&Path>) -> 
     }
     match ffprobe_bin {
         None => Some(PathBuf::from("ffmpeg")),
-        Some(p) if p == Path::new("ffprobe") => Some(PathBuf::from("ffmpeg")),
+        Some(p) if p == Path::new("ffprobe") || p == Path::new("native") => {
+            Some(PathBuf::from("ffmpeg"))
+        }
         Some(p) => {
             let sibling_name = if cfg!(windows) {
                 "ffmpeg.exe"
@@ -2248,9 +2300,9 @@ async fn verify_ffmpeg_decode_with_timeout(
         .arg(&abs_path)
         .args([
             "-map",
-            "0:v:0?",
+            "0:v?",
             "-map",
-            "0:a:0?",
+            "0:a?",
             "-progress",
             "pipe:1",
             "-f",
@@ -2264,7 +2316,11 @@ async fn verify_ffmpeg_decode_with_timeout(
         .spawn()
     {
         Ok(c) => c,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(DecodeOutcome::Ok),
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            return Ok(DecodeOutcome::Inconclusive(
+                "native decoder could not verify the file and FFmpeg is unavailable".into(),
+            ));
+        }
         Err(e) => {
             return Ok(DecodeOutcome::Inconclusive(format!(
                 "ffmpeg decode launch error: {e}"
@@ -2400,6 +2456,43 @@ async fn probe_container_with_tools(
                 let healthy = stream_count.unwrap_or(0) > 0
                     || format_name.as_deref().is_some_and(|s| !s.is_empty());
                 if healthy && has_av_stream {
+                    match super::native::verify(
+                        path,
+                        expected_duration,
+                        scaled_ffmpeg_decode_timeout(expected_duration),
+                        cancel,
+                    )
+                    .await
+                    {
+                        Ok(true) => {
+                            return Ok(ContainerProbeResult {
+                                healthy: true,
+                                probe_method: "native_decode".into(),
+                                detail: "Rust decoded every audio and video track".into(),
+                                sha256,
+                                format_name,
+                                stream_count,
+                                ffprobe_available: true,
+                                inconclusive: false,
+                            })
+                        }
+                        Ok(false) => {}
+                        Err(err) if cancel.is_some_and(CancellationToken::is_cancelled) => {
+                            return Err(err)
+                        }
+                        Err(err) => {
+                            return Ok(ContainerProbeResult {
+                                healthy: false,
+                                probe_method: "native_decode".into(),
+                                detail: err.to_string(),
+                                sha256,
+                                format_name,
+                                stream_count,
+                                ffprobe_available: true,
+                                inconclusive: true,
+                            })
+                        }
+                    }
                     if let Some(ffmpeg_path) = resolve_ffmpeg_bin(ffprobe_bin, ffmpeg_bin) {
                         match verify_ffmpeg_decode(&ffmpeg_path, path, expected_duration, cancel)
                             .await?
@@ -2430,20 +2523,31 @@ async fn probe_container_with_tools(
                                 });
                             }
                         }
+                    } else {
+                        return Ok(ContainerProbeResult {
+                            healthy: false,
+                            probe_method: "native_decode".into(),
+                            detail: "no decoder could fully verify the file".into(),
+                            sha256,
+                            format_name,
+                            stream_count,
+                            ffprobe_available: true,
+                            inconclusive: true,
+                        });
                     }
                 }
                 let detail = if healthy {
                     format!(
-                        "ffprobe ok (format={}, streams={})",
+                        "native inspection ok (format={}, streams={})",
                         format_name.as_deref().unwrap_or("unknown"),
                         stream_count.unwrap_or(0)
                     )
                 } else {
-                    "ffprobe returned no streams or container format".to_string()
+                    "native inspection returned no streams or container format".to_string()
                 };
                 Ok(ContainerProbeResult {
                     healthy,
-                    probe_method: "ffprobe".to_string(),
+                    probe_method: "native".to_string(),
                     detail,
                     sha256,
                     format_name,
@@ -2458,7 +2562,7 @@ async fn probe_container_with_tools(
                     .collect();
                 Ok(ContainerProbeResult {
                     healthy: false,
-                    probe_method: "ffprobe".to_string(),
+                    probe_method: "native".to_string(),
                     detail: format!(
                         "ffprobe failed (exit {:?}): {}",
                         out.status.code(),
@@ -2472,37 +2576,39 @@ async fn probe_container_with_tools(
                 })
             }
         }
-        Err(monarr_probe::ProbeError::Launch(e)) => {
+        Err(monarr_probe::ProbeError::Io(e))
+            if matches!(
+                e.kind(),
+                ErrorKind::Unsupported | ErrorKind::InvalidData | ErrorKind::UnexpectedEof
+            ) =>
+        {
             let p = path.to_path_buf();
-            let (healthy, detail) = tokio::task::spawn_blocking(move || {
-                IntegrityEngine::verify_file_magic_and_tail(&p)
-            })
-            .await
-            .map_err(|err| MonarrError::Internal(format!("fallback probe failed: {err}")))?;
+            let damage = tokio::task::spawn_blocking(move || native_header_damage(&p))
+                .await
+                .map_err(|err| MonarrError::Internal(format!("header probe failed: {err}")))?;
             Ok(ContainerProbeResult {
-                healthy,
-                probe_method: "magic_tail_fallback".to_string(),
-                detail: if e.kind() == ErrorKind::NotFound {
-                    detail
-                } else {
-                    format!("{detail} (ffprobe error: {e})")
-                },
+                healthy: false,
+                probe_method: "native_header".into(),
+                detail: damage.map_or_else(
+                    || format!("native inspection inconclusive: {e}"),
+                    String::from,
+                ),
                 sha256,
                 format_name: None,
                 stream_count: None,
-                ffprobe_available: false,
-                inconclusive: false,
+                ffprobe_available: true,
+                inconclusive: damage.is_none(),
             })
         }
         Err(e) => Ok(ContainerProbeResult {
             healthy: false,
-            probe_method: "ffprobe".to_string(),
+            probe_method: "native".to_string(),
             detail: e.to_string(),
             sha256,
             format_name: None,
             stream_count: None,
             ffprobe_available: true,
-            inconclusive: false,
+            inconclusive: true,
         }),
     }
 }
@@ -2589,6 +2695,35 @@ mod tests {
     use monarr_core::{CatalogNode, CatalogNodeKind, MediaKind, NodeStatus};
     use monarr_db::MediaFileEntry;
     use tempfile::tempdir;
+
+    #[tokio::test]
+    async fn native_conversion_integrity_decodes_without_helpers() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("clip.mp4");
+        std::fs::write(
+            &path,
+            include_bytes!("../../../monarr-probe/tests/fixtures/gray-silence.mp4"),
+        )
+        .unwrap();
+        let absent = dir.path().join("absent");
+        let result = probe_container_with_tools(&path, Some(&absent), Some(&absent), true, None)
+            .await
+            .unwrap();
+        assert!(result.healthy && !result.inconclusive, "{}", result.detail);
+        assert_eq!(result.probe_method, "native_decode");
+        assert_eq!(result.stream_count, Some(2));
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        assert!(probe_container_with_tools(
+            &path,
+            Some(&absent),
+            Some(&absent),
+            false,
+            Some(&cancel)
+        )
+        .await
+        .is_err());
+    }
 
     fn sample_tv_item(id: &str, root_path: PathBuf) -> CatalogItem {
         let now = Utc::now();
@@ -3310,213 +3445,85 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
+    const MATROSKA: &[u8] = include_bytes!("../../../monarr-probe/tests/fixtures/audio-blocks.mka");
+
     #[tokio::test]
-    async fn claim_replacement_search_returns_none_for_cli_errors_and_transient_probe_failures() {
-        use std::os::unix::fs::PermissionsExt;
-
-        fn write_probe_script(dir: &Path, name: &str, body: &str) -> PathBuf {
-            let p = dir.join(name);
-            std::fs::write(&p, body).unwrap();
-            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
-            p
-        }
-
+    async fn native_conversion_integrity_only_trusts_conclusive_damage() {
         let dir = tempdir().unwrap();
-        let root = dir.path().join("library");
-        std::fs::create_dir_all(&root).unwrap();
-        let scripts_dir = dir.path().join("bin");
-        std::fs::create_dir_all(&scripts_dir).unwrap();
+        let absent = dir.path().join("no-helper");
+        let wave = valid_pcm_wav_bytes(256, 200);
+        let mp4 = include_bytes!("../../../monarr-probe/tests/fixtures/gray-silence.mp4");
+        let mut open_ended = mp4[..512].to_vec();
+        assert_eq!(&open_ended[32..36], b"mdat");
+        open_ended[28..32].fill(0);
+        let mut live = MATROSKA.to_vec();
+        // Keep a valid EBML document and change the finite Segment size to unknown.
+        // Streaming Matroska may legally use an unknown size.
+        assert_eq!(&live[40..45], &[0x18, 0x53, 0x80, 0x67, 1]);
+        live[45..52].fill(0xff);
+        for (ext, bytes, expected) in [
+            ("mkv", b"not an EBML file".as_slice(), Some(EBML_MISMATCH)),
+            ("mkv", &MATROSKA[..MATROSKA.len() / 2], Some(EBML_TRUNCATED)),
+            ("mkv", live.as_slice(), None),
+            ("wav", &wave[..128], Some(WAV_TRUNCATED)),
+            ("mp4", &mp4[..512], Some(MP4_TRUNCATED)),
+            ("mp4", open_ended.as_slice(), None),
+        ] {
+            let target = dir.path().join("recording").with_extension(ext);
+            std::fs::write(&target, bytes).unwrap();
+            let result =
+                probe_container_with_tools(&target, Some(&absent), Some(&absent), true, None)
+                    .await
+                    .unwrap();
+            assert!(!result.healthy);
+            assert_eq!(result.inconclusive, expected.is_none(), "{}", result.detail);
+            if let Some(reason) = expected {
+                assert_eq!(result.detail, reason);
+            }
+            assert_eq!(
+                is_reliable_detailed_probe_fields(
+                    Some(&result.probe_method),
+                    &result.detail,
+                    result.sha256.as_deref()
+                ),
+                expected.is_some()
+            );
+            assert!(!is_reliable_detailed_probe_fields(
+                Some(&result.probe_method),
+                &result.detail,
+                None
+            ));
+        }
+        let size = MATROSKA.len() as u64;
+        assert!(!monarr_probe::matroska_declared_truncation(
+            &MATROSKA[..12],
+            size
+        ));
+        assert!(!monarr_probe::matroska_declared_truncation(MATROSKA, size));
+        assert!(!monarr_probe::matroska_declared_truncation(
+            &live[..128],
+            128
+        ));
+    }
 
-        let cli_err_bin = write_probe_script(
-            &scripts_dir,
-            "ffprobe_cli_err",
-            "#!/bin/sh\necho \"Unrecognized option '-protocol_whitelist'\" >&2\nexit 1\n",
-        );
-        let usage_err_bin = write_probe_script(
-            &scripts_dir,
-            "ffprobe_exit2",
-            "#!/bin/sh\necho \"usage: ffprobe [OPTIONS] INPUT_FILE\" >&2\nexit 2\n",
-        );
-        let transient_sig_bin =
-            write_probe_script(&scripts_dir, "ffprobe_signal", "#!/bin/sh\nkill -9 $$\n");
-        let unknown_msg_bin = write_probe_script(
-            &scripts_dir,
-            "ffprobe_unknown",
-            "#!/bin/sh\necho \"unexpected wrapper failure\" >&2\nexit 1\n",
-        );
-        let silent_invalid_bin = write_probe_script(
-            &scripts_dir,
-            "ffprobe_silent_invalid",
-            "#!/bin/sh\nexit 0\n",
-        );
-        let empty_err_bin =
-            write_probe_script(&scripts_dir, "ffprobe_empty_err", "#!/bin/sh\nexit 1\n");
-        let corrupt_bin = write_probe_script(
-            &scripts_dir,
-            "ffprobe_corrupt",
-            "#!/bin/sh\necho \"Invalid data found when processing input\" >&2\nexit 1\n",
-        );
-
-        let db = Database::open_in_memory().unwrap();
-        let events = EventBus::default();
-        let engine = IntegrityEngine::new(
-            IntegrityModuleConfig {
-                scan_interval_secs: 86400,
-                trigger_reacquire_on_corrupt: true,
-            },
-            db.clone(),
-            events,
-        );
-
-        let _target = setup_corrupt_media_file(
-            &db,
-            &root,
-            "tv-probe-err",
-            "mf-probe-err",
-            "Probe.Errors.mkv",
-            &[0x1A, 0x45, 0xDF, 0xA3, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46],
-        )
-        .await;
-
-        // CLI option error (exit 1 with unrecognized option).
-        let _ = engine
-            .scan_detailed(None, None, Some(&cli_err_bin), true)
-            .await
-            .unwrap();
-        let _ = engine
-            .scan_detailed(None, None, Some(&cli_err_bin), true)
-            .await
-            .unwrap();
-        assert_eq!(
-            engine
-                .claim_replacement_search("mf-probe-err")
-                .await
-                .unwrap(),
-            None
-        );
-
-        // CLI usage error (exit 2).
-        let _ = engine
-            .scan_detailed(None, None, Some(&usage_err_bin), true)
-            .await
-            .unwrap();
-        let _ = engine
-            .scan_detailed(None, None, Some(&usage_err_bin), true)
-            .await
-            .unwrap();
-        assert_eq!(
-            engine
-                .claim_replacement_search("mf-probe-err")
-                .await
-                .unwrap(),
-            None
-        );
-
-        // Transient probe failure (killed by signal -> exit None).
-        let _ = engine
-            .scan_detailed(None, None, Some(&transient_sig_bin), true)
-            .await
-            .unwrap();
-        let _ = engine
-            .scan_detailed(None, None, Some(&transient_sig_bin), true)
-            .await
-            .unwrap();
-        assert_eq!(
-            engine
-                .claim_replacement_search("mf-probe-err")
-                .await
-                .unwrap(),
-            None
-        );
-
-        // Unknown stderr message on exit 1 -> not reliable.
-        let _ = engine
-            .scan_detailed(None, None, Some(&unknown_msg_bin), true)
-            .await
-            .unwrap();
-        let _ = engine
-            .scan_detailed(None, None, Some(&unknown_msg_bin), true)
-            .await
-            .unwrap();
-        assert!(!engine
-            .is_replacement_search_eligible("mf-probe-err")
-            .await
-            .unwrap());
-        assert_eq!(
-            engine
-                .claim_replacement_search("mf-probe-err")
-                .await
-                .unwrap(),
-            None
-        );
-
-        // Silent invalid diagnostic (exit 0 with empty stdout -> no streams/format).
-        let _ = engine
-            .scan_detailed(None, None, Some(&silent_invalid_bin), true)
-            .await
-            .unwrap();
-        let _ = engine
-            .scan_detailed(None, None, Some(&silent_invalid_bin), true)
-            .await
-            .unwrap();
-        assert!(!engine
-            .is_replacement_search_eligible("mf-probe-err")
-            .await
-            .unwrap());
-        assert_eq!(
-            engine
-                .claim_replacement_search("mf-probe-err")
-                .await
-                .unwrap(),
-            None
-        );
-
-        // Exit 1 with empty stderr -> not reliable.
-        let _ = engine
-            .scan_detailed(None, None, Some(&empty_err_bin), true)
-            .await
-            .unwrap();
-        let _ = engine
-            .scan_detailed(None, None, Some(&empty_err_bin), true)
-            .await
-            .unwrap();
-        assert!(!engine
-            .is_replacement_search_eligible("mf-probe-err")
-            .await
-            .unwrap());
-        assert_eq!(
-            engine
-                .claim_replacement_search("mf-probe-err")
-                .await
-                .unwrap(),
-            None
-        );
-
-        // Reliable ffprobe container corruption (repeated with same SHA-256) succeeds.
-        let _ = engine
-            .scan_detailed(None, None, Some(&corrupt_bin), true)
-            .await
-            .unwrap();
-        let _ = engine
-            .scan_detailed(None, None, Some(&corrupt_bin), true)
-            .await
-            .unwrap();
-        assert!(engine
-            .is_replacement_search_eligible("mf-probe-err")
-            .await
-            .unwrap());
-        assert_eq!(
-            engine
-                .claim_replacement_search("mf-probe-err")
-                .await
-                .unwrap(),
-            Some("tv-probe-err".to_string())
-        );
-        assert!(!engine
-            .is_replacement_search_eligible("mf-probe-err")
-            .await
-            .unwrap());
+    #[test]
+    fn legacy_cli_errors_and_transient_failures_are_untrusted() {
+        let hash = "a".repeat(64);
+        let reliable =
+            |detail: &str| is_reliable_detailed_probe_fields(Some("ffprobe"), detail, Some(&hash));
+        for failure in [
+            "ffprobe failed (exit Some(1)): Unrecognized option '-protocol_whitelist'",
+            "ffprobe failed (exit Some(2)): usage: ffprobe [OPTIONS] INPUT_FILE",
+            "ffprobe failed (exit None):",
+            "ffprobe failed (exit Some(1)): unexpected wrapper failure",
+            "ffprobe failed (exit Some(1)):",
+            "ffprobe failed (exit Some(0)): Invalid data found when processing input",
+        ] {
+            assert!(!reliable(failure));
+        }
+        assert!(reliable(
+            "ffprobe failed (exit Some(1)): Invalid data found when processing input"
+        ));
     }
 
     #[tokio::test]
@@ -3739,40 +3746,12 @@ mod tests {
         assert_eq!(mf_superseded, 0);
     }
 
-    #[cfg(unix)]
     #[tokio::test]
-    async fn ffmpeg_decode_detects_truncated_valid_header_and_claimed_job_preserves_status() {
-        use std::os::unix::fs::PermissionsExt;
-
+    async fn native_conversion_integrity_claimed_truncated_segment_preserves_status() {
         let dir = tempdir().unwrap();
         let root = dir.path().join("library");
         std::fs::create_dir_all(&root).unwrap();
-        let bin_dir = dir.path().join("bin");
-        std::fs::create_dir_all(&bin_dir).unwrap();
-
-        // Mock ffprobe reports valid EBML/MKV header and 10s duration.
-        let mock_ffprobe = bin_dir.join("ffprobe");
-        std::fs::write(
-            &mock_ffprobe,
-            r#"#!/bin/sh
-printf '%s\n' '{"streams":[{"codec_type":"video","codec_name":"h264","width":320,"height":180}],"format":{"format_name":"matroska,webm","duration":"10.0"}}'
-"#,
-        )
-        .unwrap();
-        std::fs::set_permissions(&mock_ffprobe, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-        // Mock ffmpeg detects truncated payload despite valid container headers.
-        let mock_ffmpeg = bin_dir.join("ffmpeg");
-        std::fs::write(
-            &mock_ffmpeg,
-            r#"#!/bin/sh
-echo "Invalid data found when processing input" >&2
-printf 'out_time_us=2500000\nprogress=end\n'
-exit 1
-"#,
-        )
-        .unwrap();
-        std::fs::set_permissions(&mock_ffmpeg, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let absent = dir.path().join("absent");
 
         let db_path = dir.path().join("claimed-checkrr.db");
         let db = Database::open(&db_path).unwrap();
@@ -3783,10 +3762,10 @@ exit 1
             "tv-trunc-hdr",
             "mf-trunc-hdr",
             "ValidHeader.TruncatedPayload.mkv",
-            &[0x1A, 0x45, 0xDF, 0xA3, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06],
+            &MATROSKA[..MATROSKA.len() / 2],
         )
         .await;
-        // Align DB size_bytes with disk size so only ffmpeg decode catches truncation.
+        // Align DB size_bytes with disk size so the declared Segment size is the sole truncation evidence.
         let disk_len = std::fs::metadata(&target).unwrap().len() as i64;
         db.with_conn(move |conn| {
             conn.execute(
@@ -3834,12 +3813,12 @@ exit 1
             events.clone(),
         );
 
-        // First probe: detects ffmpeg decode failure, confirmation_count=1, NOT yet eligible.
+        // First probe: detects the bounded Segment overrun, confirmation_count=1, NOT yet eligible.
         let out1 = engine
             .execute_claimed_postprocess_job_with_tools(
                 &claimed_job,
-                Some(&mock_ffprobe),
-                Some(&mock_ffmpeg),
+                Some(&absent),
+                Some(&absent),
                 &CancellationToken::new(),
             )
             .await
@@ -3848,7 +3827,8 @@ exit 1
         assert_eq!(out1["healthy"], false);
         assert_eq!(out1["confirmation_count"], 1);
         assert_eq!(out1["replacement_search_eligible"], false);
-        assert_eq!(out1["probe"]["probe_method"], "ffmpeg_decode");
+        assert_eq!(out1["probe"]["probe_method"], "native_header");
+        assert_eq!(out1["probe"]["detail"], EBML_TRUNCATED);
         assert_eq!(
             engine
                 .claim_replacement_search("mf-trunc-hdr")
@@ -3874,8 +3854,8 @@ exit 1
         let out2 = engine
             .execute_claimed_postprocess_job_with_tools(
                 &claimed_job,
-                Some(&mock_ffprobe),
-                Some(&mock_ffmpeg),
+                Some(&absent),
+                Some(&absent),
                 &CancellationToken::new(),
             )
             .await
@@ -3919,8 +3899,8 @@ exit 1
         let out_missing = reopened_engine
             .execute_claimed_postprocess_job_with_tools(
                 &claimed_job,
-                Some(&mock_ffprobe),
-                Some(&mock_ffmpeg),
+                Some(&absent),
+                Some(&absent),
                 &CancellationToken::new(),
             )
             .await
@@ -4063,12 +4043,12 @@ exit 1
         let _ = engine.scan_detailed(None, None, None, true).await.unwrap();
         let mid = read_ev_json(&db, "mf-as87").await.unwrap();
         assert_eq!(mid["sha256_confirmation_count"], 1);
-        assert_eq!(mid["probe_method"], "magic_tail_fallback");
+        assert_eq!(mid["probe_method"], "native_header");
 
         let _ = engine.scan_all().await.unwrap();
         let after_header = read_ev_json(&db, "mf-as87").await.unwrap();
         assert_eq!(after_header["sha256_confirmation_count"], 1);
-        assert_eq!(after_header["probe_method"], "magic_tail_fallback");
+        assert_eq!(after_header["probe_method"], "native_header");
 
         let _ = engine.scan_detailed(None, None, None, true).await.unwrap();
         let after_second = read_ev_json(&db, "mf-as87").await.unwrap();
@@ -4235,8 +4215,6 @@ exit 1
     #[cfg(unix)]
     #[tokio::test]
     async fn as120_in_place_bitrot_and_symlink_open_rejected() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempdir().unwrap();
         let root = dir.path().join("library");
         std::fs::create_dir_all(&root).unwrap();
@@ -4248,25 +4226,7 @@ exit 1
 
         // Healthy WAV whose bytes are corrupted in-place (same inode/size, different SHA-256)
         // must be classified Corrupt rather than masked as IdentityChanged.
-        let bin_dir = dir.path().join("bin");
-        std::fs::create_dir_all(&bin_dir).unwrap();
-        let mock_ffprobe = bin_dir.join("ffprobe");
-        std::fs::write(
-            &mock_ffprobe,
-            r#"#!/bin/sh
-last=""
-for arg in "$@"; do last="$arg"; done
-if head -c 4 "$last" | grep -q "RIFF"; then
-  printf '%s\n' '{"streams":[{"codec_type":"audio","codec_name":"pcm_s16le"}],"format":{"format_name":"wav","duration":"0.1"}}'
-  exit 0
-fi
-echo "Invalid data found when processing input" >&2
-exit 1
-"#,
-        )
-        .unwrap();
-        std::fs::set_permissions(&mock_ffprobe, std::fs::Permissions::from_mode(0o755)).unwrap();
-
+        let absent = dir.path().join("absent");
         let target = root.join("Bitrot.wav");
         let good = valid_pcm_wav_bytes(64, 1000);
         let len = good.len();
@@ -4297,7 +4257,7 @@ exit 1
             EventBus::default(),
         );
         let s1 = engine
-            .scan_detailed(None, None, Some(&mock_ffprobe), true)
+            .scan_detailed(None, None, Some(&absent), true)
             .await
             .unwrap();
         assert_eq!(s1.report.healthy, 1);
@@ -4307,7 +4267,7 @@ exit 1
         corrupt[0..4].copy_from_slice(b"BAD!");
         std::fs::write(&target, &corrupt).unwrap();
         let s2 = engine
-            .scan_detailed(None, None, Some(&mock_ffprobe), true)
+            .scan_detailed(None, None, Some(&absent), true)
             .await
             .unwrap();
         assert_eq!(s2.report.corrupt, 1);

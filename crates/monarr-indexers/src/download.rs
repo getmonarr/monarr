@@ -560,6 +560,42 @@ impl IndexerHub {
         if req.max_bytes == 0 {
             return Err(MonarrError::Policy("max_bytes must be > 0".into()));
         }
+        if let Some(digest) = req
+            .url
+            .strip_prefix("monarr-swarm+https://swarm.local/manifests/")
+        {
+            let id = req
+                .indexer_id
+                .ok_or_else(|| MonarrError::Policy("missing Mycelium indexer".into()))?;
+            if scope.is_some()
+                || !req.extra_headers.is_empty()
+                || digest.len() != 64
+                || !digest.bytes().all(|b| b.is_ascii_hexdigit())
+                || !self.indexers.read().await.iter().any(|m| {
+                    m.cfg.id == id
+                        && m.cfg.enabled
+                        && m.searchable
+                        && m.cfg.kind == monarr_core::config::IndexerKind::MonarrSwarm
+                })
+            {
+                return Err(MonarrError::Policy(
+                    "invalid Mycelium download binding".into(),
+                ));
+            }
+            let provider = self
+                .current_swarm_provider()
+                .ok_or_else(|| MonarrError::ModuleUnavailable("Mycelium disabled".into()))?;
+            let bytes = provider.fetch_torrent(digest).await?;
+            if bytes.is_empty() || bytes.len() > req.max_bytes.min(DEFAULT_MAX_TORRENT_BYTES) {
+                return Err(MonarrError::Policy("invalid Mycelium payload size".into()));
+            }
+            return Ok(DownloadedReleasePayload {
+                bytes,
+                content_type: Some("application/x-bittorrent".into()),
+                filename: None,
+                resolved_indexer_id: Some(id.into()),
+            });
+        }
         if is_magnet_uri(req.url) {
             return Err(MonarrError::Indexer {
                 indexer: req.indexer_id.unwrap_or("unknown").to_string(),

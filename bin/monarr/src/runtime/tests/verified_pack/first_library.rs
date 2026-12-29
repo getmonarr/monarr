@@ -708,7 +708,7 @@ async fn native_first_library_playback_after_restarts() -> Trial {
 }
 
 #[tokio::test]
-#[ignore = "requires FFmpeg, FFprobe, Info-ZIP, bsdtar and platform process isolation"]
+#[ignore = "requires FFmpeg, FFprobe, Info-ZIP, MONARR_TEST_WORKER_BIN and platform process isolation"]
 async fn native_first_library_zip_with_damaged_second_member() -> Trial {
     run_library(true).await
 }
@@ -812,7 +812,13 @@ async fn run_library(archived: bool) -> Trial {
     let uhd_doc = nzb(&[("uhd", &uhd)]);
     let mut cfg = native_queue_config_at(&root);
     cfg.usenet.processing.enabled = archived;
-    cfg.usenet.processing.archive_bin = "bsdtar".into();
+    cfg.usenet.processing.archive_bin = "monarr-archive".into();
+    #[cfg(unix)]
+    let _archive_worker = if archived {
+        Some(super::super::archive_worker::attach(&mut cfg.usenet).await?)
+    } else {
+        None
+    };
     let primary = queue_test_provider(&mut cfg).await;
     let spare = queue_test_provider(&mut cfg).await;
     cfg.usenet.servers[1].priority = 1;

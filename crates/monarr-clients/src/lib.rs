@@ -1398,9 +1398,8 @@ impl QbittorrentBackend {
     }
 
     pub fn set_vpn_policy(&self, require_vpn_bound: bool, expected_interface: Option<String>) {
-        let clean_iface = expected_interface
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("any"));
+        // An explicitly configured wildcard cannot disable a binding check.
+        let clean_iface = expected_interface.map(|s| s.trim().to_string());
         let require = require_vpn_bound || clean_iface.is_some();
         *self.vpn_policy.write().unwrap_or_else(|e| e.into_inner()) = (require, clean_iface);
         if let Ok(mut vc) = self.vpn_cache.try_write() {
@@ -3859,6 +3858,9 @@ impl TransferBackend for QbittorrentBackend {
 
     async fn reannounce_transfer(&self, info_hash: &str) -> Result<()> {
         self.ensure_hash_mutation_allowed(info_hash).await?;
+        if self.vpn_policy().0 {
+            self.ensure_vpn_preflight("transfer reannounce").await?;
+        }
         self.post_form_with_retry_checked("/api/v2/torrents/reannounce", &[("hashes", info_hash)])
             .await
             .map(|_| ())
@@ -15183,11 +15185,15 @@ mod tests {
             .route(
                 "/api/v2/app/networkInterfaceList",
                 get(move || {
-                    let wg0_present = st_ifaces.lock().unwrap().2;
+                    let (iface, conn, wg0_present) = st_ifaces.lock().unwrap().clone();
                     async move {
                         let mut list = vec![serde_json::json!({"id": "eth0", "name": "eth0"})];
                         if wg0_present {
                             list.push(serde_json::json!({"id": "wg0", "name": "wg0"}));
+                        }
+                        if iface == "wg0" && !wg0_present && conn == "connected" {
+                            // A missing list gives no evidence that wg0 still exists.
+                            list.clear();
                         }
                         Json(list)
                     }
@@ -15309,6 +15315,43 @@ mod tests {
         qb.control_transfer(hash, TransferAction::Resume, DeletePolicy::TorrentOnly)
             .await
             .unwrap();
+        assert_eq!(resume_hits.load(AtomicOrdering::SeqCst), 1);
+
+        // Even after a healthy transfer, a missing interface list or a
+        // failed live status must not authorize work using an old sync.
+        qb.sync_state
+            .write()
+            .await
+            .full_server_state
+            .connection_status = "connected".into();
+        for (iface, connection, present) in [
+            ("wg0", "connected", false),
+            ("wg0", "", true),
+            ("WG0", "connected", true),
+        ] {
+            *state.lock().unwrap() = (iface.into(), connection.into(), present);
+            assert!(matches!(
+                qb.control_transfer(hash, TransferAction::Resume, DeletePolicy::TorrentOnly)
+                    .await,
+                Err(MonarrError::Policy(_))
+            ));
+            assert!(matches!(
+                qb.reannounce_transfer(hash).await,
+                Err(MonarrError::Policy(_))
+            ));
+            assert!(matches!(
+                qb.resume_session().await,
+                Err(MonarrError::Policy(_))
+            ));
+            let patch = TransferTuningPatch {
+                force_start: Some(true),
+                ..Default::default()
+            };
+            assert!(matches!(
+                qb.tune_transfer_impl(hash, &patch).await,
+                Err(MonarrError::Policy(_))
+            ));
+        }
         assert_eq!(resume_hits.load(AtomicOrdering::SeqCst), 1);
 
         srv.abort();

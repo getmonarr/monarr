@@ -716,6 +716,26 @@ impl Database {
         }
     }
 
+    /// Background-priority variant of [`Self::with_conn_map`] for bulk read/scan helpers.
+    #[track_caller]
+    pub(crate) fn with_conn_background_map<F, R, G, T>(
+        &self,
+        db_op: F,
+        post_op: G,
+    ) -> impl std::future::Future<Output = Result<T>> + Send + 'static
+    where
+        F: FnOnce(&mut Connection) -> Result<R> + Send + 'static,
+        R: Send + 'static,
+        G: FnOnce(R) -> Result<T> + Send + 'static,
+        T: Send + 'static,
+    {
+        let fut = self.dispatch_lane(false, move |managed| db_op(&mut managed.conn));
+        async move {
+            let raw = fut.await?;
+            post_op(raw)
+        }
+    }
+
     // A receipt can reserve a whole tree before a crossseed_records row exists.
     // Apply the same exclusion to orphan discovery and Guardian's single snapshot.
     fn append_crossseed_receipts(conn: &Connection, raw: &mut ProtectedInodeRaw) -> Result<()> {

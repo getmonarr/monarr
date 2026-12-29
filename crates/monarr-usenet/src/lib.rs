@@ -32,7 +32,7 @@ pub use watch::WatchStatus;
 #[cfg(unix)]
 mod worker;
 #[cfg(unix)]
-pub use worker::{serve_worker, serve_worker_with_cancel};
+pub use worker::{serve_worker, serve_worker_with_cancel, worker_healthcheck};
 pub mod yenc;
 
 use async_trait::async_trait;

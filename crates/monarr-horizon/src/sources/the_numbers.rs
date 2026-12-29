@@ -4,6 +4,7 @@ use chrono::{Datelike, NaiveDate, TimeZone, Utc};
 use monarr_core::Result;
 use monarr_db::Database;
 use regex::Regex;
+use std::sync::OnceLock;
 
 const THE_NUMBERS_URL: &str = "https://www.the-numbers.com/movies/release-schedule";
 
@@ -36,12 +37,21 @@ pub async fn collect(http: &PoliteHttpClient, db: &Database) -> Result<SourceBat
 }
 
 pub fn parse_the_numbers_schedule(html: &str) -> Vec<RawSighting> {
-    let tr_re = Regex::new(r#"(?s)<tr([^>]*)>(.*?)</tr>"#).expect("valid tr regex");
-    let id_date_re = Regex::new(r#"id=["'](\d{4}-\d{2}-\d{2})["']"#).expect("valid date id regex");
-    let movie_re = Regex::new(
-        r#"(?s)<b><a href="(/movie/[^"]+)">([^<]+)</a></b>\s*([^<]*)</td>\s*<td>(.*?)</td>"#,
-    )
-    .expect("valid movie row regex");
+    static TR_RE: OnceLock<Regex> = OnceLock::new();
+    static ID_DATE_RE: OnceLock<Regex> = OnceLock::new();
+    static MOVIE_RE: OnceLock<Regex> = OnceLock::new();
+
+    let tr_re =
+        TR_RE.get_or_init(|| Regex::new(r#"(?s)<tr([^>]*)>(.*?)</tr>"#).expect("valid tr regex"));
+    let id_date_re = ID_DATE_RE.get_or_init(|| {
+        Regex::new(r#"id=["'](\d{4}-\d{2}-\d{2})["']"#).expect("valid date id regex")
+    });
+    let movie_re = MOVIE_RE.get_or_init(|| {
+        Regex::new(
+            r#"(?s)<b><a href="(/movie/[^"]+)">([^<]+)</a></b>\s*([^<]*)</td>\s*<td>(.*?)</td>"#,
+        )
+        .expect("valid movie row regex")
+    });
 
     let mut out = Vec::new();
     let mut current_date: Option<NaiveDate> = None;

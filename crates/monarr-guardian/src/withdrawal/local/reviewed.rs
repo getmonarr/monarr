@@ -435,7 +435,7 @@ impl LocalPair {
             return Err("More than one other file shares its data.".into());
         }
         Ok(Verified {
-            subtitle_files: subtitles.inspect(&self, None)?,
+            subtitle_files: subtitles.inspect(&self, &files[1], None)?,
             subtitles,
             released: released.filter(|_| files[0].nlink == 2),
             pair: self,
@@ -1057,7 +1057,7 @@ impl GuardianEngine {
             )
             .await?;
 
-        let (pair_sub, subs_clone) = (p.clone(), subtitles.clone());
+        let (pair_sub, subs_clone, kept) = (p.clone(), subtitles.clone(), files[1].clone());
         let streams_fut = async {
             if verified_same_res {
                 same_resolution_streams_match(
@@ -1079,7 +1079,7 @@ impl GuardianEngine {
             streams_fut,
             tokio::task::spawn_blocking(move || {
                 let mut checks = Vec::new();
-                let read = subs_clone.inspect(&pair_sub, Some(&mut checks));
+                let read = subs_clone.inspect(&pair_sub, &kept, Some(&mut checks));
                 (read, checks)
             }),
         );
@@ -1215,7 +1215,7 @@ impl GuardianEngine {
                     }
                     if playing()
                         || p.inspect_videos(&a.path).as_ref() != Some(&files)
-                        || subtitles.inspect(&p, None).as_ref() != Ok(&subtitle_files)
+                        || subtitles.inspect(&p, &files[1], None).as_ref() != Ok(&subtitle_files)
                     {
                         return Err(held());
                     }

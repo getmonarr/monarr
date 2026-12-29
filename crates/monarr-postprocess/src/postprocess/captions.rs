@@ -1,19 +1,17 @@
 //! Explicit caption jobs. Each video has its own revision, claim and output.
 use super::*;
 use monarr_kernel::admission::OperationResources;
+use monarr_probe::decode::{
+    installed_speech_models, speech_checkpoint, speech_directory, speech_memory_mib,
+};
+use std::process::Stdio;
+use tokio::process::Command;
 
 pub(super) mod series;
 pub(crate) use series::pending;
 pub use series::transcribe_show;
 
 const MIB: u64 = 1024 * 1024;
-const MODELS: &[(&str, u64)] = &[
-    ("base", 640),
-    ("small", 1280),
-    ("large-v3-turbo-q5_0", 2048),
-    ("large-v3-q5_0", 3072),
-    ("large-v3", 5120),
-];
 pub(super) static ONE_TRANSCRIPT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn binary(key: &str, name: &str) -> Result<PathBuf> {
@@ -40,35 +38,35 @@ fn binary(key: &str, name: &str) -> Result<PathBuf> {
 }
 
 fn model_file(model: &str) -> Result<(PathBuf, u64)> {
-    let (_, mb) = MODELS
-        .iter()
-        .find(|(key, _)| *key == model)
+    let memory = speech_memory_mib(model)
         .ok_or_else(|| MonarrError::Parse("Choose a supported Whisper model.".into()))?;
-    let file = std::env::var_os("MONARR_WHISPER_MODELS")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .map(|p| p.join(format!("ggml-{model}.bin")))
-        .filter(|p| p.is_file())
-        .ok_or_else(|| {
-            MonarrError::Policy(format!(
-                "Set MONARR_WHISPER_MODELS to the folder containing ggml-{model}.bin."
-            ))
-        })?;
-    Ok((file, *mb))
+    let dir = speech_directory(cfg!(feature = "native-speech"))
+        .map_err(|why| MonarrError::Config(why.into()))?;
+    let path = speech_checkpoint(&dir, model)
+        .map_err(|why| MonarrError::Policy(format!("{model}: {why}")))?;
+    Ok((path, memory))
 }
 
 pub fn capabilities() -> Value {
-    let models: Vec<_> = MODELS
-        .iter()
-        .filter(|(k, _)| model_file(k).is_ok())
-        .map(|(k, _)| k)
-        .collect();
-    json!({"youtube":binary("MONARR_CAPTION_YTDLP","yt-dlp").is_ok(),
-      "whisper":binary("MONARR_WHISPER_CLI","whisper-cli").is_ok() && binary("MONARR_CAPTION_FFMPEG","ffmpeg").is_ok() && !models.is_empty(),
-      "models":models})
+    let directory = speech_directory(cfg!(feature = "native-speech"));
+    let models = directory
+        .as_ref()
+        .map(|dir| installed_speech_models(dir))
+        .unwrap_or_default();
+    let issue = if models.is_empty() {
+        Some(directory.err().unwrap_or(
+            "No supported multilingual APR v2 or GGML weights found. Check model names, permissions and headers in MONARR_WHISPER_MODELS.",
+        ))
+    } else {
+        None
+    };
+    json!({"youtube":true,
+      "whisper":!models.is_empty(),
+      "models":models,
+      "whisper_issue":issue})
 }
 
-fn check_language(s: &str) -> Result<()> {
+fn check_language(s: &str) -> Result<String> {
     if s.len() != 2
         || !s.bytes().all(|c| c.is_ascii_lowercase())
         || crate::subtitle_language_name(s).is_none()
@@ -77,13 +75,50 @@ fn check_language(s: &str) -> Result<()> {
             "Choose a two-letter language code, such as en or es.".into(),
         ));
     }
-    Ok(())
+    Ok(normalize_lang_code(s))
 }
 
-fn check_whisper(name: &str, track: u64) -> Result<()> {
+// Whisper uses a legacy Javanese code and one token for Norwegian and
+// Bokmål. Only the worker gets these spellings. Keep the canonical language
+// for sidecar names, track records and existing-subtitle checks.
+#[cfg(feature = "native-speech")]
+fn whisper_language(lang: &str) -> Result<String> {
+    let canonical = normalize_lang_code(lang);
+    let code = match canonical.as_str() {
+        "jv" => "jw",
+        "nb" => "no",
+        other => other,
+    };
+    if whisper_apr::tokenizer::special_tokens::language_token(code).is_none() {
+        return Err(MonarrError::Parse(format!(
+            "Local transcription does not support {lang}. Choose another spoken language."
+        )));
+    }
+    Ok(code.to_owned())
+}
+
+#[cfg(not(feature = "native-speech"))]
+fn whisper_language(_: &str) -> Result<String> {
+    Err(MonarrError::Config(
+        monarr_probe::decode::SPEECH_BUILD_REQUIRED.into(),
+    ))
+}
+
+fn transcription_options(req: &Value) -> Result<(&str, u64)> {
+    let name = req
+        .get("model")
+        .map_or(Some("base"), Value::as_str)
+        .ok_or_else(|| MonarrError::Parse("Choose a supported Whisper model.".into()))?;
+    let track = req
+        .get("audio_track")
+        .map_or(Some(1), Value::as_u64)
+        .ok_or_else(|| MonarrError::Parse("Choose an audio track from 1 to 64.".into()))?;
+    Ok((name, track))
+}
+
+fn check_whisper(name: &str, track: u64, lang: &str) -> Result<()> {
+    whisper_language(lang)?;
     model_file(name)?;
-    binary("MONARR_WHISPER_CLI", "whisper-cli")?;
-    binary("MONARR_CAPTION_FFMPEG", "ffmpeg")?;
     if !(1..=64).contains(&track) {
         return Err(MonarrError::Parse(
             "Choose an audio track from 1 to 64.".into(),
@@ -130,6 +165,7 @@ pub async fn links(
     }).await
 }
 
+#[cfg(test)]
 fn available_tracks(metadata: &Value, id: &str) -> Result<Value> {
     if metadata["id"].as_str() != Some(id) {
         return Err(MonarrError::Policy(
@@ -155,6 +191,11 @@ fn available_tracks(metadata: &Value, id: &str) -> Result<Value> {
     )
 }
 
+#[cfg(not(test))]
+use monarr_kernel::youtube::{native_caption, native_tracks};
+#[cfg(test)]
+use tests::{native_caption, native_tracks};
+
 /// Only return language codes. The raw extractor response contains temporary signed URLs.
 pub async fn languages(
     db: &Database,
@@ -163,58 +204,28 @@ pub async fn languages(
     fid: &str,
     req: &Value,
 ) -> Result<Value> {
-    use tokio::io::AsyncReadExt;
     db.verified_media_file(fid)
         .await?
         .filter(|file| file.catalog_item_id == item)
         .ok_or_else(|| MonarrError::NotFound("No verified video for this title.".into()))?;
     let ids = links(db, item).await?.remove(fid).unwrap_or_default();
     let id = video_id(&ids, req["video_id"].as_str().unwrap_or("").trim())?;
-    let bin = binary("MONARR_CAPTION_YTDLP", "yt-dlp")?;
     let _lease = admission
-        .acquire_operation(
-            OperationResources::new(AdmissionKind::Ytdlp)
-                .with_default_memory()
-                .with_child_process("caption languages"),
-        )
+        .acquire_operation(OperationResources::new(AdmissionKind::Ytdlp).with_default_memory())
         .await?;
-    let dir = tempfile::tempdir()?;
-    let mut cmd = Command::new(bin);
-    cmd.args([
-        "--ignore-config",
-        "--skip-download",
-        "--no-playlist",
-        "--no-cache-dir",
-        "--extractor-args",
-        "youtube:skip=translated_subs",
-        "--dump-single-json",
-        "--",
-    ])
-    .arg(format!("https://www.youtube.com/watch?v={id}"))
-    .stdout(Stdio::piped());
-    configure(&mut cmd, dir.path());
-    let mut child = cmd.spawn()?;
-    let mut pipe = child
-        .stdout
-        .take()
-        .ok_or_else(|| MonarrError::Internal("No caption response.".into()))?
-        .take(8 * 1024 * 1024);
-    let mut bytes = vec![];
-    let limited = async {
-        pipe.read_to_end(&mut bytes).await?;
-        if pipe.limit() == 0 || !child.wait().await?.success() {
-            return Err(MonarrError::Policy(
-                "Could not read YouTube captions. Check this video or try later.".into(),
-            ));
-        }
-        let info: Value = serde_json::from_slice(&bytes).map_err(|_| {
-            MonarrError::Parse("Could not read YouTube language information.".into())
-        })?;
-        available_tracks(&info, id)
-    };
-    tokio::time::timeout(Duration::from_secs(30), limited)
-        .await
-        .map_err(|_| MonarrError::Network("YouTube did not respond in time.".into()))?
+    if let Some((_, tracks)) = native_tracks(id).await {
+        let codes = |auto: bool| {
+            tracks
+                .iter()
+                .filter(|(lang, a, _)| *a == auto && check_language(lang).is_ok())
+                .map(|(l, _, _)| l)
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        return Ok(json!({"video_id":id,"creator":codes(false),"automatic":codes(true)}));
+    }
+    Err(MonarrError::Network(
+        "No readable public captions for this video.".into(),
+    ))
 }
 
 pub fn is_caption_job(req: &Value) -> bool {
@@ -235,12 +246,12 @@ pub async fn prepare(db: &Database, item: &str, fid: &str, req: &Value) -> Resul
     let rev = subtitle_file_revision(&file.path)
         .ok_or_else(|| MonarrError::Policy("Video file is unavailable.".into()))?;
     let lang = req["language"].as_str().unwrap_or("");
-    check_language(lang)?;
+    let canonical = check_language(lang)?;
     if discover_all_sidecars(&file.path).iter().any(|s| {
         !s.forced
             && s.language
                 .as_deref()
-                .is_some_and(|l| normalize_lang_code(l) == lang)
+                .is_some_and(|l| normalize_lang_code(l) == canonical)
     }) {
         return Err(MonarrError::Policy(format!(
             "A {lang} subtitle already exists. The existing file was kept."
@@ -251,14 +262,13 @@ pub async fn prepare(db: &Database, item: &str, fid: &str, req: &Value) -> Resul
         Some("youtube_captions") => {
             let ids = links(db, item).await?.remove(fid).unwrap_or_default();
             let video = video_id(&ids, req["video_id"].as_str().unwrap_or("").trim())?;
-            binary("MONARR_CAPTION_YTDLP", "yt-dlp")?;
             out["video_id"] = json!(video);
             out["automatic"] = json!(req["automatic"].as_bool().unwrap_or(false));
         }
         Some("transcribe_audio") => {
-            let name = req["model"].as_str().unwrap_or("base");
-            let track = req["audio_track"].as_u64().unwrap_or(1);
-            check_whisper(name, track)?;
+            let (name, track) = transcription_options(req)?;
+            check_whisper(name, track, &canonical)?;
+            out["language"] = json!(canonical);
             out["audio_track"] = json!(track);
             out["model"] = json!(name);
         }
@@ -267,34 +277,7 @@ pub async fn prepare(db: &Database, item: &str, fid: &str, req: &Value) -> Resul
     Ok(out)
 }
 
-fn check_headroom(required_mib: u64) -> Result<()> {
-    // Keep room for other services. The host and this process's cgroup can have different limits.
-    let cg = monarr_kernel::memory::cgroup_diagnostics();
-    let container = cg["limit_bytes"]
-        .as_u64()
-        .zip(cg["usage_bytes"].as_u64())
-        .map(|(max, used)| max.saturating_sub(used) / MIB);
-    let host = std::fs::read_to_string("/proc/meminfo")
-        .ok()
-        .and_then(|s| {
-            s.lines().find_map(|l| {
-                l.strip_prefix("MemAvailable:")?
-                    .split_whitespace()
-                    .next()?
-                    .parse::<u64>()
-                    .ok()
-            })
-        })
-        .map(|kb| kb / 1024);
-    if let Some(free) = host.into_iter().chain(container).min() {
-        if free < required_mib + 512 {
-            return Err(MonarrError::Policy(format!("Only {free} MiB available. This model needs about {required_mib} MiB plus 512 MiB free. Choose a smaller model or try later.")));
-        }
-    }
-    Ok(())
-}
-
-fn configure(cmd: &mut Command, dir: &Path) {
+fn configure(cmd: &mut Command, dir: &Path) -> Result<()> {
     #[cfg(target_os = "macos")]
     const SAFE_PATH: &str = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin";
     #[cfg(not(target_os = "macos"))]
@@ -307,6 +290,16 @@ fn configure(cmd: &mut Command, dir: &Path) {
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .kill_on_drop(true);
+    if cmd.as_std().get_args().next() == Some(std::ffi::OsStr::new("speech-worker")) {
+        // Rayon partitions each matrix. Keep macOS from spawning another
+        // pool per partition, so the two-worker CPU budget is respected.
+        cmd.env("RAYON_NUM_THREADS", "2")
+            .env("VECLIB_MAXIMUM_THREADS", "1");
+        let backend = monarr_probe::decode::speech_backend()
+            .map_err(|why| MonarrError::Config(why.into()))?;
+        cmd.env("MONARR_SPEECH_BACKEND", backend);
+    }
+    Ok(())
 }
 
 async fn run(
@@ -320,49 +313,23 @@ async fn run(
         return Err(MonarrError::Policy("Caption job cancelled.".into()));
     }
     ctx.update_progress(json!({"stage":phase})).await?;
-    configure(&mut cmd, dir);
+    configure(&mut cmd, dir)?;
     cmd.stdout(Stdio::null());
     let status = tokio::select! {
         _=ctx.cancel.cancelled()=>return Err(MonarrError::Policy("Caption job cancelled.".into())),
         status=tokio::time::timeout(Duration::from_secs(seconds),cmd.status())=>status.map_err(|_|MonarrError::Policy(format!("{phase} timed out.")))??,
     };
     if !status.success() {
+        if phase == "Transcribing speech" {
+            return Err(MonarrError::Policy(
+                "Local transcription failed. Check the multilingual model, audio, language and available memory. No subtitle was published.".into(),
+            ));
+        }
         return Err(MonarrError::Policy(format!(
             "{phase} failed. Check the selected source, language and server tools."
         )));
     }
     Ok(())
-}
-
-fn youtube_command(bin: &Path, id: &str, lang: &str, automatic: bool) -> Command {
-    let mut cmd = Command::new(bin);
-    cmd.args([
-        "--ignore-config",
-        "--no-playlist",
-        "--skip-download",
-        "--extractor-args",
-        "youtube:skip=translated_subs",
-        "--no-cache-dir",
-        "--no-progress",
-        "--retries",
-        "1",
-        "--extractor-retries",
-        "1",
-        if automatic {
-            "--write-auto-subs"
-        } else {
-            "--write-subs"
-        },
-        "--sub-langs",
-        lang,
-        "--sub-format",
-        "vtt",
-        "-o",
-        "captions.%(ext)s",
-        "--",
-    ])
-    .arg(format!("https://www.youtube.com/watch?v={id}"));
-    cmd
 }
 
 pub(super) async fn generate(
@@ -395,73 +362,108 @@ pub(super) async fn generate(
             .admission
             .acquire_operation_with_cancel(resources, &ctx.cancel)
             .await?;
-        check_headroom(mb)?;
-        let mut audio = Command::new(binary("MONARR_CAPTION_FFMPEG", "ffmpeg")?);
-        audio
-            .args([
-                "-nostdin",
-                "-loglevel",
-                "error",
-                "-protocol_whitelist",
-                "file,pipe",
-                "-i",
-            ])
-            .arg(&file.video_path)
-            .arg("-map")
-            .arg(format!(
-                "0:a:{}",
-                req["audio_track"].as_u64().unwrap_or(1) - 1
-            ))
-            .args([
-                "-ac",
-                "1",
-                "-ar",
-                "16000",
-                "-c:a",
-                "pcm_s16le",
-                "-fs",
-                "536870912",
-                "speech.wav",
-            ]);
-        run(ctx, temp, audio, "Extracting audio", 900).await?;
+        let _worker = tokio::select! {
+            _ = ctx.cancel.cancelled() => return Err(MonarrError::Policy("Caption job cancelled.".into())),
+            guard = monarr_probe::decode::SPEECH_WORKER.lock() => guard,
+        };
+        monarr_kernel::memory::check_model_headroom(mb)?;
+        if !ctx.is_claim_active().await {
+            return Err(MonarrError::Policy("Caption job cancelled.".into()));
+        }
+        ctx.update_progress(json!({"stage":"Extracting audio"}))
+            .await?;
+        let input = file.video_path.clone();
+        let track = req["audio_track"].as_u64().unwrap_or(1) as usize - 1;
+        let mut staged = tempfile::NamedTempFile::new_in(temp)?;
+        let cancel = ctx.cancel.child_token();
+        let _guard = cancel.clone().drop_guard();
+        let task = tokio::task::spawn_blocking(move || {
+            monarr_probe::decode::speech_wav(input.as_ref(), track, staged.as_file_mut(), || {
+                cancel.is_cancelled()
+            })
+            .map(|_| staged)
+        });
+        let native = tokio::time::timeout(Duration::from_secs(900), task)
+            .await
+            .map_err(|_| MonarrError::Policy("Audio extraction timed out.".into()))?
+            .map_err(|e| MonarrError::Internal(e.to_string()))?;
+        if ctx.cancel.is_cancelled() {
+            return Err(MonarrError::Policy("Caption job cancelled.".into()));
+        }
+        if let Ok(staged) = native {
+            staged
+                .persist_noclobber(temp.join("speech.wav"))
+                .map_err(|e| e.error)?;
+        } else {
+            let mut audio = Command::new(binary("MONARR_CAPTION_FFMPEG", "ffmpeg")?);
+            audio
+                .args([
+                    "-nostdin",
+                    "-loglevel",
+                    "error",
+                    "-protocol_whitelist",
+                    "file,pipe",
+                    "-i",
+                ])
+                .arg(&file.video_path)
+                .arg("-map")
+                .arg(format!(
+                    "0:a:{}",
+                    req["audio_track"].as_u64().unwrap_or(1) - 1
+                ))
+                .args([
+                    "-ac",
+                    "1",
+                    "-ar",
+                    "16000",
+                    "-c:a",
+                    "pcm_s16le",
+                    "-fs",
+                    "536870912",
+                    "speech.wav",
+                ]);
+            run(ctx, temp, audio, "Extracting audio", 900).await?;
+        }
         if std::fs::metadata(temp.join("speech.wav"))?.len() >= 511 * MIB {
             return Err(MonarrError::Policy(
                 "Audio is too long for a single transcription.".into(),
             ));
         }
-        check_headroom(mb)?;
-        let mut whisper = Command::new(binary("MONARR_WHISPER_CLI", "whisper-cli")?);
-        whisper.arg("-m").arg(model).args([
-            "-f",
-            "speech.wav",
-            "-l",
-            lang,
-            "-t",
-            "4",
-            "-osrt",
-            "-of",
-            "captions",
-        ]);
+        monarr_kernel::memory::check_model_headroom(mb)?;
+        let mut whisper = Command::new(std::env::current_exe()?);
+        whisper
+            .arg("speech-worker")
+            .arg(&model)
+            .arg(whisper_language(lang)?);
+        #[cfg(test)]
+        tests::fixture_worker(&mut whisper);
         run(ctx, temp, whisper, "Transcribing speech", 14400).await?;
         (temp.join("captions.srt"), "whisper")
     } else {
         let _lease = ctx
             .admission
             .acquire_operation_with_cancel(
-                OperationResources::new(AdmissionKind::Ytdlp)
-                    .with_default_memory()
-                    .with_child_process("YouTube captions"),
+                OperationResources::new(AdmissionKind::Ytdlp).with_default_memory(),
                 &ctx.cancel,
             )
             .await?;
         let auto = req["automatic"] == true;
-        let cmd = youtube_command(
-            &binary("MONARR_CAPTION_YTDLP", "yt-dlp")?,
-            req["video_id"].as_str().unwrap_or_default(),
-            lang,
-            auto,
-        );
-        run(ctx, temp, cmd, "Fetching YouTube captions", 150).await?;
+        let id = req["video_id"].as_str().unwrap_or_default();
+        let bytes = tokio::select! {
+            _=ctx.cancel.cancelled()=>return Err(MonarrError::Internal("Caption request cancelled".into())),
+            body=native_caption(id,lang,auto)=>body,
+        };
+        if let Some(body) = bytes {
+            use tokio::io::AsyncWriteExt;
+            let mut output =
+                tokio::fs::File::create_new(temp.join(format!("captions.{lang}.vtt"))).await?;
+            output.write_all(&body).await?;
+            output.flush().await?;
+        } else {
+            return Err(MonarrError::Network(format!(
+                "Could not fetch {lang} captions."
+            )));
+        }
         (
             temp.join(format!("captions.{lang}.vtt")),
             if auto {
@@ -487,6 +489,110 @@ pub(super) async fn generate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Child tests exercise real job dispatch, revision and publication checks
+    // with an offline player response and a private test worker.
+    fn offline() -> bool {
+        std::env::var_os("MONARR_TEST_CAPTIONS").is_some()
+    }
+
+    pub(super) async fn native_tracks(
+        id: &str,
+    ) -> Option<(reqwest::Client, Vec<(String, bool, reqwest::Url)>)> {
+        if !offline() {
+            return monarr_kernel::youtube::native_tracks(id).await;
+        }
+        let player = json!({
+            "videoDetails":{"videoId":"abcdefghijk"},
+            "playabilityStatus":{"status":"OK"},
+            "captions":{"playerCaptionsTracklistRenderer":{"captionTracks":[{
+                "languageCode":"es","baseUrl":"https://www.youtube.com/api/timedtext?v=abcdefghijk"
+            }]}}
+        });
+        Some((
+            reqwest::Client::new(),
+            monarr_kernel::youtube::tracks_from_player(id, &player)?,
+        ))
+    }
+
+    pub(super) async fn native_caption(id: &str, lang: &str, auto: bool) -> Option<Vec<u8>> {
+        if !offline() {
+            return monarr_kernel::youtube::native_caption(id, lang, auto).await;
+        }
+        (id == "abcdefghijk" && lang == "es" && !auto)
+            .then(|| b"WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nHola\n\n".to_vec())
+    }
+
+    pub(super) fn fixture_worker(worker: &mut Command) {
+        if offline() {
+            let args = worker.as_std().get_args().collect::<Vec<_>>();
+            assert_eq!(args[0], "speech-worker");
+            assert!(Path::new(args[1]).ends_with("ggml-base.bin"));
+            assert_eq!(args[2], "fr");
+            *worker = Command::new(std::env::current_exe().unwrap());
+            worker.args([
+                "--exact",
+                "postprocess::captions::tests::private_caption_worker",
+                "--ignored",
+            ]);
+        }
+    }
+
+    #[test]
+    #[ignore = "invoked by the isolated caption job fixture"]
+    fn private_caption_worker() {
+        assert_eq!(std::fs::read("speech.wav").unwrap(), b"decoded\n");
+        std::fs::write(
+            "captions.srt",
+            b"1\n00:00:01,000 --> 00:00:02,000\nBonjour\n\n",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn transcription_defaults_apply_only_to_omitted_options() {
+        assert_eq!(transcription_options(&json!({})).unwrap(), ("base", 1));
+        assert_eq!(
+            transcription_options(&json!({"model":"tiny","audio_track":2})).unwrap(),
+            ("tiny", 2)
+        );
+        for value in [json!(-1), json!(1.5), json!("2"), Value::Null] {
+            assert!(transcription_options(&json!({"audio_track": value})).is_err());
+        }
+        for value in [json!(42), json!(false), Value::Null] {
+            assert!(transcription_options(&json!({"model": value})).is_err());
+        }
+    }
+
+    #[test]
+    fn queued_caption_aliases_share_one_sidecar() {
+        let db = monarr_db::rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            r#"CREATE TABLE postprocess_jobs
+               (media_file_id,catalog_item_id,module_id,dry_run,status,detail_json);
+               INSERT INTO postprocess_jobs VALUES
+               ('a','show','subtitles',0,'queued','{"action":"transcribe_audio","language":"jw"}'),
+               ('b','show','subtitles',0,'running','{"action":"youtube_captions","language":"jv"}');"#,
+        )
+        .unwrap();
+        assert_eq!(check_language("jw").unwrap(), "jv");
+        for code in ["jw", "jv"] {
+            assert_eq!(pending(&db, "show", code).unwrap().len(), 2);
+        }
+        assert!(pending(&db, "show", "en").unwrap().is_empty());
+    }
+
+    #[cfg(feature = "native-speech")]
+    #[test]
+    fn transcription_languages_match_worker_tokens_only_for_local_speech() {
+        assert_eq!(whisper_language("en").unwrap(), "en");
+        assert_eq!(whisper_language("jv").unwrap(), "jw");
+        assert_eq!(whisper_language("nb").unwrap(), "no");
+        assert_eq!(whisper_language("nn").unwrap(), "nn");
+        assert!(check_language("ga").is_ok());
+        assert!(whisper_language("ga").is_err());
+    }
+
     #[test]
     fn caption_languages_are_scoped_to_the_exact_video_and_format() {
         let row = json!({"id":"12345678901","subtitles":{"fr":[{"ext":"vtt","url":"secret"}],"en":[{"ext":"srt"}]},
@@ -509,12 +615,5 @@ mod tests {
         assert!(check_language("en").is_ok());
         assert!(check_language("en,all").is_err());
         assert!(model_file("../../foo").is_err());
-        for auto in [true, false] {
-            let cmd = youtube_command(Path::new("yt-dlp"), &link[0], "en", auto);
-            let has = |flag: &str| cmd.as_std().get_args().any(|a| a == flag);
-            assert!(has("--skip-download") && has("--ignore-config"));
-            assert_eq!(has("--write-auto-subs"), auto);
-            assert_eq!(has("--write-subs"), !auto);
-        }
     }
 }

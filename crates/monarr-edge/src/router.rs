@@ -163,10 +163,7 @@ fn compile_upstream(route: &EdgeUpstreamRoute) -> Result<CompiledUpstream> {
     let host = match &route.host {
         Some(raw) if !raw.trim().is_empty() => {
             let norm = validate_and_normalize_host(raw).ok_or_else(|| {
-                EdgeError::Config(format!(
-                    "invalid upstream '{}' host '{}'",
-                    route.name, raw
-                ))
+                EdgeError::Config(format!("invalid upstream '{}' host '{}'", route.name, raw))
             })?;
             Some(norm)
         }
@@ -298,8 +295,7 @@ pub fn validate_and_normalize_host(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
         || trimmed.bytes().any(|b| {
-            b.is_ascii_whitespace()
-                || matches!(b, b'/' | b'?' | b'\\' | b'@' | b'#' | b'%' | b'*')
+            b.is_ascii_whitespace() || matches!(b, b'/' | b'?' | b'\\' | b'@' | b'#' | b'%' | b'*')
         })
     {
         return None;
@@ -739,9 +735,19 @@ mod tests {
         assert!(!qbit.preserve_host);
         assert_eq!(qbit.upstream_path_and_query, "/api/v2/app/version?a=1");
         assert_eq!(qbit.auth_mode, EdgeAuthMode::RequireCap1);
-        assert_eq!(qbit.required_cap1_scope.as_deref(), Some("edge:upstream:qbit"));
+        assert_eq!(
+            qbit.required_cap1_scope.as_deref(),
+            Some("edge:upstream:qbit")
+        );
 
-        for bypass in ["/mcp", "//mcp", "/./mcp", "/public/../mcp", "/%6dcp", "/MCP"] {
+        for bypass in [
+            "/mcp",
+            "//mcp",
+            "/./mcp",
+            "/public/../mcp",
+            "/%6dcp",
+            "/MCP",
+        ] {
             let mcp = router.resolve("localhost", bypass, None);
             assert_eq!(mcp.name, "primary");
             assert!(mcp.preserve_host);

@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/aprender-common",
     "crates/monarr-archive",
     "crates/monarr-probe",
     "bin/xtask",
@@ -37,6 +38,11 @@ members = [
     "bin/monarr-swarm-root",
 ]
 exclude = ["crates/monarr-ui"]
+
+# The pinned speech graph only needs three formatting and math functions.
+# Keep the unused native compression stack out of both production profiles.
+[patch.crates-io]
+aprender-common = { path = "crates/aprender-common" }
 
 [workspace.package]
 version = "0.1.3"
@@ -179,6 +185,12 @@ opt-level = 3
 opt-level = 3
 
 # Keep the UI build script and bundle checker fast in both profiles.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
 [profile.dev.package.zopfli]
 opt-level = 3
 

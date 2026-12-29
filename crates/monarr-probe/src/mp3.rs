@@ -49,16 +49,72 @@ fn text(frame: &[u8], version: u8) -> Option<String> {
     (!value.is_empty() && !value.contains(['\u{feff}', '\u{fffd}'])).then(|| value.to_owned())
 }
 
-fn tags(mut data: &[u8], version: u8) -> Option<Map<String, Value>> {
+fn tags(
+    mut data: &[u8],
+    version: u8,
+    pictures: &mut Vec<Value>,
+    chapters: &mut Vec<Value>,
+) -> Option<Map<String, Value>> {
     let mut result = Map::new();
     while !data.is_empty() && data[0] != 0 {
         let (header, rest) = data.split_at_checked(10)?;
         let len = number(&header[4..8], version == 4)?;
-        if header[8..] != [0, 0] || !(2..=16_384).contains(&len) {
+        if header[8..] != [0, 0] || len < 2 || (len > 16384 && &header[..4] != b"APIC") {
             return None;
         }
         let (frame, tail) = rest.split_at_checked(len)?;
         data = tail;
+        match &header[..4] {
+            b"APIC" => {
+                if pictures.len() >= 8 || frame[0] > 3 {
+                    return None;
+                }
+                let end = frame[1..].iter().position(|b| *b == 0)? + 1;
+                let mime = &frame[1..end];
+                let desc = frame.get(end + 2..)?;
+                let bytes = if matches!(frame[0], 1 | 2) {
+                    let at = desc
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .position(|&pair| pair == [0, 0])?;
+                    desc.get(at * 2 + 2..)?
+                } else {
+                    desc.get(desc.iter().position(|b| *b == 0)? + 1..)?
+                };
+                let codec = match mime {
+                    b"image/jpeg"
+                        if bytes.starts_with(&[0xff, 0xd8, 0xff])
+                            && bytes.ends_with(&[0xff, 0xd9]) =>
+                    {
+                        "mjpeg"
+                    }
+                    b"image/png"
+                        if bytes.starts_with(b"\x89PNG\r\n\x1a\n") && bytes.len() >= 33 =>
+                    {
+                        "png"
+                    }
+                    _ => return None,
+                };
+                pictures.push(json!({"index":1+pictures.len(),"codec_type":"video","codec_name":codec,"disposition":{"attached_pic":1}}));
+                continue;
+            }
+            b"CHAP" => {
+                if chapters.len() >= 1024 {
+                    return None;
+                }
+                let fields = frame.get(frame.iter().position(|b| *b == 0)? + 1..)?;
+                let start = number(fields, false)?;
+                let end = number(fields.get(4..)?, false)?;
+                if fields.len() < 16 || start >= end || end == u32::MAX as usize {
+                    return None;
+                }
+                chapters
+                    .push(json!({"start_time":start as f64/1000.0,"end_time":end as f64/1000.0}));
+                continue;
+            }
+            _ => {}
+        }
         let body = text(frame, version)?;
         let mut value = body.as_str();
         let key = match &header[..4] {
@@ -76,11 +132,15 @@ fn tags(mut data: &[u8], version: u8) -> Option<Map<String, Value>> {
             b"TSSE" => "encoder",
             b"TCON" if value.as_bytes().first()?.is_ascii_alphabetic() => "genre",
             b"TXXX" => {
-                value = value.strip_prefix("comment\0")?;
-                "comment"
+                let (key, content) = value.split_once('\0')?;
+                value = content;
+                match key.to_ascii_lowercase().as_str() {
+                    "comment" => "comment",
+                    "narrator" => "narrator",
+                    _ => return None,
+                }
             }
-            // Pictures, chapters, unknown keys and alternate tag conventions
-            // require the reference parser to avoid dropping streams or tags.
+            // Do not silently drop unknown tag conventions.
             _ => return None,
         };
         if value.is_empty() || value.contains('\0') || result.contains_key(key) {
@@ -99,6 +159,13 @@ struct Frame {
     bitrate: u64,
     length: usize,
     side: usize,
+}
+
+/// Matroska laces carry one complete Layer III frame per packet.
+pub(crate) fn packet_samples(data: &[u8], rate: u32, channels: u16) -> Option<usize> {
+    let f = frame(data)?;
+    (f.rate == u64::from(rate) && channels == u16::from(f.channels) && f.length == data.len())
+        .then_some(f.samples as usize)
 }
 
 fn frame(header: &[u8]) -> Option<Frame> {
@@ -238,6 +305,8 @@ pub(super) fn metadata(file: &mut File, len: u64, head: &[u8]) -> io::Result<Opt
     }
     let mut start = 0;
     let mut metadata = Map::new();
+    let mut pictures = Vec::new();
+    let mut chapters = Vec::new();
     if head.starts_with(b"ID3") {
         if !matches!(head[3], 3 | 4) || head[4..6] != [0, 0] {
             return Ok(None);
@@ -252,7 +321,7 @@ pub(super) fn metadata(file: &mut File, len: u64, head: &[u8]) -> io::Result<Opt
         file.seek(SeekFrom::Start(10))?;
         let mut data = vec![0; size];
         file.read_exact(&mut data)?;
-        let Some(parsed) = tags(&data, head[3]) else {
+        let Some(parsed) = tags(&data, head[3], &mut pictures, &mut chapters) else {
             return Ok(None);
         };
         metadata = parsed;
@@ -316,7 +385,30 @@ pub(super) fn metadata(file: &mut File, len: u64, head: &[u8]) -> io::Result<Opt
     if count < 3 || (legacy && info.is_none()) {
         return Ok(None);
     }
-    Ok(project(metadata, first, info, count, size, len))
+    let Some(mut report) = project(metadata, first, info, count, size, len) else {
+        return Ok(None);
+    };
+    if let Some(streams) = report["streams"].as_array_mut() {
+        streams.extend(pictures);
+    }
+    if !chapters.is_empty() {
+        let mut last = 0.;
+        let duration = report["format"]["duration"]
+            .as_str()
+            .and_then(|d| d.parse::<f64>().ok())
+            .unwrap_or_default();
+        for chapter in &chapters {
+            if chapter["start_time"].as_f64().unwrap_or_default() < last {
+                return Ok(None);
+            }
+            last = chapter["end_time"].as_f64().unwrap_or_default();
+            if last > duration + 0.15 {
+                return Ok(None);
+            }
+        }
+        report["chapters"] = Value::Array(chapters);
+    }
+    Ok(Some(report))
 }
 
 #[cfg(test)]

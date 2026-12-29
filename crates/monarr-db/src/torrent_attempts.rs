@@ -380,6 +380,9 @@ impl TorrentAttempt {
         let driver = match self.driver.as_str() {
             "qbittorrent" => TransferBackendKind::Qbittorrent,
             "transmission" => TransferBackendKind::Transmission,
+            "monarr_swarm" if self.instance_id == "monarr_swarm" => {
+                TransferBackendKind::MonarrSwarm
+            }
             _ => return Err(MonarrError::Policy("unrecognized torrent driver".into())),
         };
         Ok(TransferAttemptRef {
@@ -418,12 +421,20 @@ impl TorrentAttempt {
 
 const ATTEMPT_COLUMNS: &str =
     "job_id,driver,instance_id,info_hash,remote_id,generation,explicit_owner,v2_hash";
+const UNIQUE_OWNER_SQL: &str =
+    "SELECT job_id,driver,instance_id,info_hash,remote_id,generation,explicit_owner,v2_hash \
+     FROM torrent_attempts WHERE info_hash=?1 AND ended_at IS NULL LIMIT 2";
+const UNIQUE_OWNERS_BATCH_SQL: &str =
+    "SELECT a.job_id,a.driver,a.instance_id,a.info_hash,a.remote_id,a.generation,a.explicit_owner,a.v2_hash \
+     FROM json_each(?1) q \
+     JOIN torrent_attempts a ON a.info_hash = q.value \
+     WHERE a.ended_at IS NULL";
 
 pub(crate) fn unique_owner(
     conn: &rusqlite::Connection,
     hash: &str,
 ) -> Result<Option<TorrentAttempt>> {
-    let mut stmt = conn.prepare(&format!("SELECT {ATTEMPT_COLUMNS} FROM torrent_attempts WHERE info_hash=?1 AND ended_at IS NULL LIMIT 2")).map_err(db_err)?;
+    let mut stmt = conn.prepare_cached(UNIQUE_OWNER_SQL).map_err(db_err)?;
     let mut rows = stmt
         .query_map([hash], TorrentAttempt::read)
         .map_err(db_err)?;
@@ -434,6 +445,34 @@ pub(crate) fn unique_owner(
         ));
     }
     Ok(first)
+}
+
+/// Resolve unique live owners for a JSON array of info_hashes in one query.
+/// Hashes with zero live attempts are absent; ambiguous hashes (>1 live attempt) map to `None`.
+pub(crate) fn unique_owners_batch(
+    conn: &rusqlite::Connection,
+    hashes_json: &str,
+) -> Result<std::collections::HashMap<String, Option<TorrentAttempt>>> {
+    let mut stmt = conn
+        .prepare_cached(UNIQUE_OWNERS_BATCH_SQL)
+        .map_err(db_err)?;
+    let rows = stmt
+        .query_map([hashes_json], TorrentAttempt::read)
+        .map_err(db_err)?;
+    let mut out = std::collections::HashMap::new();
+    for row in rows {
+        let attempt = row.map_err(db_err)?;
+        let key = attempt.info_hash.clone();
+        match out.get_mut(&key) {
+            None => {
+                out.insert(key, Some(attempt));
+            }
+            Some(slot) => {
+                *slot = None;
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// SQLite can check JSON syntax but cannot check all typed target fields.

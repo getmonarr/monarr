@@ -2165,7 +2165,8 @@ impl ControlPlane for MonarrRuntime {
     async fn retention_item_exempt(&self, id: &str, exempt: bool) -> Result<Value> {
         let _mutation_guard = self.try_acquire_transition_read_gate("retention_item_exempt")?;
         self.gate(ModuleId::Retention)?;
-        self.ensure_mutations_allowed("retention_item_exempt").await?;
+        self.ensure_mutations_allowed("retention_item_exempt")
+            .await?;
         self.maintainerr.set_queue_exemption(id, exempt).await
     }
 
@@ -7900,25 +7901,38 @@ impl ControlPlane for MonarrRuntime {
     // Deep qBittorrent Control, Fleet Observability & Transfer Operations
     // -------------------------------------------------------------------------
 
-    #[cfg(feature = "bt-external")]
+    #[cfg(any(feature = "bt-external", feature = "swarm"))]
     async fn bt_piece_states(&self, info_hash: &str) -> Result<Value> {
-        self.gate(ModuleId::BtExternal)?;
-        if self.transfer_hash_is_restricted(info_hash).await? {
-            return Err(MonarrError::NotFound(format!(
-                "transfer '{info_hash}' not found on any active qBittorrent instance"
-            )));
+        self.gate_any(&[ModuleId::BtExternal, ModuleId::Swarm])?;
+        if self.db.transfer_hash_is_restricted(info_hash).await? {
+            return Err(MonarrError::NotFound("transfer not found".into()));
         }
-        let qb = self
-            .transfers
-            .find_qbit_backend_for_transfer(info_hash)
-            .await?;
-        let states = qb.piece_states_impl(info_hash).await?;
-        Ok(json!({
-            "info_hash": info_hash,
-            "instance_id": qb.instance_id(),
-            "states": states,
-            "pieces": states,
-        }))
+        #[cfg(feature = "swarm")]
+        if let Some(backend) = self.transfers.backend_for_instance("monarr_swarm").await {
+            if backend.kind() == monarr_core::TransferBackendKind::MonarrSwarm
+                && backend.get_transfer(info_hash).await?.is_some()
+            {
+                self.gate(ModuleId::Swarm)?;
+                let states = backend.piece_states(info_hash).await?;
+                return Ok(
+                    json!({"info_hash":info_hash,"instance_id":backend.instance_id(),"states":states,"pieces":states}),
+                );
+            }
+        }
+        #[cfg(feature = "bt-external")]
+        {
+            self.gate(ModuleId::BtExternal)?;
+            let qb = self
+                .transfers
+                .find_qbit_backend_for_transfer(info_hash)
+                .await?;
+            let states = qb.piece_states_impl(info_hash).await?;
+            Ok(
+                json!({"info_hash": info_hash,"instance_id":qb.instance_id(),"states":states,"pieces":states}),
+            )
+        }
+        #[cfg(not(feature = "bt-external"))]
+        Err(MonarrError::NotFound("transfer not found".into()))
     }
 
     #[cfg(feature = "bt-external")]
@@ -8216,11 +8230,19 @@ impl ControlPlane for MonarrRuntime {
     #[cfg(any(feature = "bt-external", feature = "swarm"))]
     async fn transfer_batch_control(&self, req: Value) -> Result<Value> {
         #[cfg(feature = "swarm")]
-        if let Some(report) = self.try_handle_swarm_only_batch_remove(&req).await? {
+        if let Some(report) = self.try_swarm_batch(&req).await? {
             return Ok(report);
         }
         #[cfg(feature = "bt-external")]
         {
+            if [req.get("instance_id"), req.pointer("/attempt/instance_id")]
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .any(|id| id.trim().eq_ignore_ascii_case("monarr_swarm"))
+            {
+                self.check_legacy_swarm_batch_owner(&req).await?;
+            }
             self.preflight_batch_remove_visibility(&req).await?;
             return self.cp_transfer_batch_control(req).await;
         }
@@ -8783,6 +8805,17 @@ impl MonarrRuntime {
         if _guard.is_some() {
             self.ensure_mutations_allowed("mycelium").await?;
         }
+        if action == "ingest_backfill" {
+            return self
+                .backfill
+                .request(&self.swarm, &self.db, &self.vault, &payload)
+                .await;
+        }
+        if action == "ingest_policy" {
+            let mut policy = self.swarm.dispatch(action, payload, None, None).await?;
+            policy["backfill"] = self.backfill.status().await;
+            return Ok(policy);
+        }
         if action == "ingest_preview" {
             let file_id = payload["media_file_id"].as_str().map(str::to_owned);
             let mut inputs = self.db.ingest_preview_candidates(file_id).await?;
@@ -8818,9 +8851,16 @@ impl MonarrRuntime {
         } else {
             None
         };
-        self.swarm
+        let wake =
+            matches!(action, "ingest_policy_set" | "cryo_freeze") && payload["dry_run"] == false;
+        let response = self
+            .swarm
             .dispatch(action, payload, secret, credential.as_ref())
-            .await
+            .await?;
+        if wake {
+            self.backfill.settings_changed();
+        }
+        Ok(response)
     }
 }
 

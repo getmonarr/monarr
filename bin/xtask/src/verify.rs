@@ -49,7 +49,7 @@ fn plan(files: &[String]) -> Result<Vec<Vec<&str>>> {
             // forward a path, package pattern or arbitrary option to Cargo.
             let member = format!("crates/{pkg}");
             ensure!(
-                pkg.starts_with("monarr-")
+                (pkg.starts_with("monarr-") || pkg == "aprender-common")
                     && pkg.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
                     && members.iter().any(|v| v.as_str() == Some(&member)),
                 "unknown workspace crate"
@@ -312,9 +312,13 @@ fn execute_check(root: &Path, argv: &[&str], stdout: Stdio) -> Result<()> {
             // The child is still unreaped, so its private process group
             // cannot have been reused by an unrelated command.
             #[cfg(unix)]
-            let _ = Command::new("/bin/kill")
-                .args(["-KILL", "--", &format!("-{}", child.id())])
-                .status();
+            if let Some(group) = i32::try_from(child.id())
+                .ok()
+                .filter(|id| *id > 1)
+                .and_then(rustix::process::Pid::from_raw)
+            {
+                let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
+            }
             let _ = child.kill();
             child.wait()?;
             bail!("local check exceeded 600 seconds");
@@ -616,6 +620,15 @@ mod tests {
     }
 
     #[test]
+    fn patched_speech_dependency_uses_workspace_checks() -> Result<()> {
+        let changes = ["crates/aprender-common/src/lib.rs".into()];
+        let checks = plan(&changes)?;
+        assert!(checks.contains(&cargo("test", &["-p", "aprender-common", "--lib"])));
+        assert!(checks.last().unwrap().contains(&"nas-mediacenter"));
+        Ok(())
+    }
+
+    #[test]
     fn unknown_packages_and_ambiguous_paths_cannot_supply_arguments() -> Result<()> {
         for bad in [
             "../Cargo.toml",
@@ -623,6 +636,7 @@ mod tests {
             "crates/--workspace/file",
             "crates/monarr-*/file",
             "crates/monarr-unknown/x",
+            "crates/aprender-unknown/x",
             "crates//src",
             "bin/../Cargo.toml",
         ] {

@@ -25,6 +25,7 @@ pub mod dials;
 pub mod disk_recovery;
 pub use monarr_metainfo::{bencode, merkle, metainfo};
 pub mod mse;
+pub mod mycelium;
 pub mod net_guard;
 pub mod partfile;
 pub mod piece_picker;

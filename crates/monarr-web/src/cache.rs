@@ -322,6 +322,9 @@ pub(crate) struct WebReadCache {
     // must never install a previous revision after a new one.
     catalog_stamp: tokio::sync::Mutex<Option<String>>,
     library_all: SingleFlightCache<Vec<CatalogItem>>,
+    library_artwork_enrichment: SingleFlightCache<Value>,
+    catalog_item_buckets: SingleFlightCache<HashMap<String, String>>,
+    library_tags: SingleFlightCache<LibraryTags>,
     catalog_window: SingleFlightCache<CatalogWindow>,
     library_full_json: SingleFlightCache<Bytes>,
     sonarr_series_all: SingleFlightCache<Bytes>,
@@ -350,6 +353,9 @@ impl WebReadCache {
             library_badges: SingleFlightCache::new(Duration::from_secs(4)),
             catalog_stamp: tokio::sync::Mutex::new(None),
             library_all: SingleFlightCache::new(Duration::from_secs(5)),
+            library_artwork_enrichment: SingleFlightCache::new(Duration::from_secs(8)),
+            catalog_item_buckets: SingleFlightCache::new(Duration::from_secs(8)),
+            library_tags: SingleFlightCache::new(Duration::from_secs(8)),
             catalog_window: SingleFlightCache::new(Duration::from_secs(30)),
             library_full_json: SingleFlightCache::new(Duration::from_secs(5)),
             sonarr_series_all: SingleFlightCache::new(Duration::from_secs(8)),
@@ -570,25 +576,54 @@ impl WebReadCache {
             .await
     }
 
+    pub(crate) async fn get_library_artwork_enrichment(&self, st: &WebAppState) -> Arc<Value> {
+        self.library_artwork_enrichment
+            .get_or_fetch(|| async { st.control.library_artwork_enrichment().await })
+            .await
+            .unwrap_or_else(|_| Arc::new(json!({ "artwork_mode": "off", "items": {} })))
+    }
+
+    pub(crate) async fn get_catalog_item_buckets(
+        &self,
+        st: &WebAppState,
+    ) -> Arc<HashMap<String, String>> {
+        self.catalog_item_buckets
+            .get_or_fetch(|| async { st.control.catalog_item_buckets().await })
+            .await
+            .unwrap_or_default()
+    }
+
+    pub(crate) async fn get_library_tags(&self, st: &WebAppState) -> Arc<LibraryTags> {
+        self.library_tags
+            .get_or_fetch(|| async { Ok(LibraryTags::load(st, None).await) })
+            .await
+            .unwrap_or_else(|_| {
+                Arc::new(LibraryTags {
+                    tv_tags: Value::Null,
+                    movie_tags: Value::Null,
+                    tv: None,
+                    movies: None,
+                })
+            })
+    }
+
     pub(crate) async fn get_library_full_json(&self, st: &WebAppState) -> Result<Arc<Bytes>> {
         self.sync_catalog(st).await?;
         #[derive(Serialize)]
         struct LibraryPayload<'a> {
             items: &'a [Value],
             total: usize,
-            tv_tags: Value,
-            movie_tags: Value,
+            tv_tags: &'a Value,
+            movie_tags: &'a Value,
         }
         self.library_full_json
             .get_or_fetch(|| async {
                 let items = self.load_library_all(st).await?;
-                let art_enrich = st
-                    .control
-                    .library_artwork_enrichment()
-                    .await
-                    .unwrap_or_else(|_| json!({ "artwork_mode": "off", "items": {} }));
-                let item_buckets = st.control.catalog_item_buckets().await.unwrap_or_default();
-                let tags = LibraryTags::load(st, None).await;
+                let (art_enrich, item_buckets, tags) = tokio::join!(
+                    self.get_library_artwork_enrichment(st),
+                    self.get_catalog_item_buckets(st),
+                    self.get_library_tags(st)
+                );
                 let now = chrono::Utc::now();
                 let mut enriched = Vec::with_capacity(items.len());
                 for item in items.iter() {
@@ -611,8 +646,8 @@ impl WebReadCache {
                 let raw = serde_json::to_vec(&LibraryPayload {
                     items: enriched.as_slice(),
                     total: enriched.len(),
-                    tv_tags: tags.tv_tags,
-                    movie_tags: tags.movie_tags,
+                    tv_tags: &tags.tv_tags,
+                    movie_tags: &tags.movie_tags,
                 })
                 .map_err(|e| MonarrError::Internal(e.to_string()))?;
                 Ok(Bytes::from(raw))
@@ -927,6 +962,11 @@ impl WebReadCache {
         self.onboarding_status_json.prune_if_expired(short).await;
         self.transfers_unified.prune_if_expired(short).await;
         self.library_all.prune_if_expired(short).await;
+        self.library_artwork_enrichment
+            .prune_if_expired(compat)
+            .await;
+        self.catalog_item_buckets.prune_if_expired(compat).await;
+        self.library_tags.prune_if_expired(compat).await;
         self.catalog_window.prune_if_expired(short).await;
         self.library_full_json.prune_if_expired(short).await;
         self.sonarr_series_all.prune_if_expired(compat).await;
@@ -1000,6 +1040,9 @@ impl WebReadCache {
 
     async fn invalidate_catalog_entries(&self) {
         self.library_all.invalidate().await;
+        self.library_artwork_enrichment.invalidate().await;
+        self.catalog_item_buckets.invalidate().await;
+        self.library_tags.invalidate().await;
         self.catalog_window.invalidate().await;
         self.library_full_json.invalidate().await;
         self.plex_drift_json.invalidate().await;

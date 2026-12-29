@@ -15,7 +15,8 @@ clap.workspace = true
 csv = "1.4"
 flate2.workspace = true
 hex.workspace = true
-monarr-probe.workspace = true
+monarr-probe = { workspace = true, features = ["reference-tools"] }
+quick-xml = "0.41"
 regex.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -24,3 +25,6 @@ tempfile.workspace = true
 tokio.workspace = true
 toml.workspace = true
 zopfli.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["process"] }

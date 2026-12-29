@@ -571,12 +571,7 @@ fn ensure_same_watch_context(
     Ok(())
 }
 
-fn prune_disappeared_children(
-    state: &mut WatchState,
-    raw_children: &[(String, PathBuf)],
-    watch_dev: u64,
-    watch_ino: u64,
-) {
+fn collect_live_child_keys(raw_children: &[(String, PathBuf)]) -> BTreeSet<(u64, u64)> {
     let mut live_keys = BTreeSet::new();
     for (_, path) in raw_children {
         if let Ok(meta) = std::fs::symlink_metadata(path) {
@@ -585,6 +580,15 @@ fn prune_disappeared_children(
             }
         }
     }
+    live_keys
+}
+
+fn prune_disappeared_children_with_live_keys(
+    state: &mut WatchState,
+    live_keys: &BTreeSet<(u64, u64)>,
+    watch_dev: u64,
+    watch_ino: u64,
+) {
     state.pending_first_scan.retain(|key, snap| {
         snap.watch_dev == watch_dev && snap.watch_ino == watch_ino && live_keys.contains(key)
     });
@@ -594,6 +598,17 @@ fn prune_disappeared_children(
     state.held_children.retain(|key, snap| {
         snap.watch_dev == watch_dev && snap.watch_ino == watch_ino && live_keys.contains(key)
     });
+}
+
+#[cfg(test)]
+fn prune_disappeared_children(
+    state: &mut WatchState,
+    raw_children: &[(String, PathBuf)],
+    watch_dev: u64,
+    watch_ino: u64,
+) {
+    let live_keys = collect_live_child_keys(raw_children);
+    prune_disappeared_children_with_live_keys(state, &live_keys, watch_dev, watch_ino);
 }
 
 fn watch_hold_reason_from_error(err: &MonarrError) -> &'static str {
@@ -723,19 +738,58 @@ async fn verify_replayed_receipt(
     Ok((post_ctx, receipt))
 }
 
+fn validate_cached_completion_metadata(
+    cached: &CompletedChildSnapshot,
+    watch_dev: u64,
+    watch_ino: u64,
+    child_dev: u64,
+    child_ino: u64,
+    scratch_root: &Path,
+    receipt_val: serde_json::Value,
+) -> Result<()> {
+    let receipt = validate_receipt_for_replay(
+        receipt_val,
+        &cached.binding_id,
+        watch_dev,
+        watch_ino,
+        child_dev,
+        child_ino,
+        scratch_root,
+    )?;
+    if receipt.outputs_digest != cached.outputs_digest
+        || receipt.output_count != cached.output_count
+    {
+        return Err(policy("archive watch cached receipt digest mismatch"));
+    }
+    Ok(())
+}
+
 async fn poll_once(rt: &MonarrRuntime, state: &mut WatchState) -> Result<()> {
     rt.enforce_production_writer_fence("archive_watch_inbox", None)
         .await?;
-    let ctx = validate_live_context(rt).await?;
-    let raw_children = list_watch_children(&ctx.watch_dir)?;
-    prune_disappeared_children(state, &raw_children, ctx.watch_dev, ctx.watch_ino);
+    let ctx = Arc::new(validate_live_context(rt).await?);
+    let watch_dir_for_list = ctx.watch_dir.clone();
+    let (raw_children, live_keys) = tokio::task::spawn_blocking(move || -> Result<_> {
+        let children = list_watch_children(&watch_dir_for_list)?;
+        let live_keys = collect_live_child_keys(&children);
+        Ok((children, live_keys))
+    })
+    .await
+    .map_err(|_| policy("archive watch directory listing task failed"))??;
+    prune_disappeared_children_with_live_keys(state, &live_keys, ctx.watch_dev, ctx.watch_ino);
     let children = rotate_children_by_cursor(raw_children, state.cursor.as_deref());
 
     for (child_name, child_path) in children {
         if rt.core_cancel.is_cancelled() {
             break;
         }
-        let scan = match scan_watch_child(&ctx, &child_path) {
+        let ctx_for_scan = Arc::clone(&ctx);
+        let child_for_scan = child_path.clone();
+        let scan_res =
+            tokio::task::spawn_blocking(move || scan_watch_child(&ctx_for_scan, &child_for_scan))
+                .await
+                .map_err(|_| policy("archive watch child scan task failed"))?;
+        let scan = match scan_res {
             Ok(s) => s,
             Err(err) => {
                 let reason = watch_hold_reason_from_error(&err);
@@ -816,21 +870,24 @@ async fn poll_once(rt: &MonarrRuntime, state: &mut WatchState) -> Result<()> {
                 && cached.files == scan.fingerprints
             {
                 if let Some(receipt_val) = rt.db.get_kv(&cached.receipt_key).await? {
-                    let (_post_ctx, receipt) = verify_replayed_receipt(
-                        rt,
-                        &ctx,
-                        &scan.dir,
-                        (scan.dir_dev, scan.dir_ino),
-                        &cached.binding_id,
-                        &cached.entries,
-                        receipt_val,
-                    )
-                    .await?;
-                    if receipt.outputs_digest != cached.outputs_digest
-                        || receipt.output_count != cached.output_count
-                    {
-                        return Err(policy("archive watch cached receipt digest mismatch"));
-                    }
+                    let scratch_root = ctx.scratch_root.clone();
+                    let watch_dev = ctx.watch_dev;
+                    let watch_ino = ctx.watch_ino;
+                    let child_dev = scan.dir_dev;
+                    let child_ino = scan.dir_ino;
+                    tokio::task::spawn_blocking(move || {
+                        validate_cached_completion_metadata(
+                            &cached,
+                            watch_dev,
+                            watch_ino,
+                            child_dev,
+                            child_ino,
+                            &scratch_root,
+                            receipt_val,
+                        )
+                    })
+                    .await
+                    .map_err(|_| policy("archive watch receipt validation task failed"))??;
                     continue;
                 }
                 state.completed_cache.remove(&key);
@@ -1578,5 +1635,75 @@ mod tests {
         assert!(archive_file.exists());
 
         rt.shutdown(Duration::from_secs(2)).await;
+    }
+
+    #[test]
+    fn completed_cache_fast_path_validates_without_hashing_and_detects_drift() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let (_, _, scratch_dir) = make_valid_cfg(&root);
+        let binding_id = format!("watch:{}", sha256_hex(b"fast-path"));
+        let verified_dir = verified_output_dir(&scratch_dir, &binding_id);
+        std::fs::create_dir(&verified_dir).unwrap();
+
+        let cached = CompletedChildSnapshot {
+            watch_dev: 1,
+            watch_ino: 2,
+            child_dev: 3,
+            child_ino: 4,
+            files: Vec::new(),
+            receipt_key: "k".into(),
+            binding_id: binding_id.clone(),
+            entries: Vec::new(),
+            outputs_digest: "digest-ok".into(),
+            output_count: 1,
+        };
+        let receipt_ok = serde_json::to_value(WatchReceipt {
+            binding_id: binding_id.clone(),
+            watch_dev: 1,
+            watch_ino: 2,
+            child_dev: 3,
+            child_ino: 4,
+            output_count: 1,
+            outputs_digest: "digest-ok".into(),
+        })
+        .unwrap();
+        assert!(validate_cached_completion_metadata(
+            &cached,
+            1,
+            2,
+            3,
+            4,
+            &scratch_dir,
+            receipt_ok.clone()
+        )
+        .is_ok());
+
+        let receipt_bad_digest = serde_json::to_value(WatchReceipt {
+            binding_id: binding_id.clone(),
+            watch_dev: 1,
+            watch_ino: 2,
+            child_dev: 3,
+            child_ino: 4,
+            output_count: 1,
+            outputs_digest: "digest-drift".into(),
+        })
+        .unwrap();
+        assert!(validate_cached_completion_metadata(
+            &cached,
+            1,
+            2,
+            3,
+            4,
+            &scratch_dir,
+            receipt_bad_digest,
+        )
+        .is_err());
+
+        std::fs::remove_dir(&verified_dir).unwrap();
+        assert!(
+            validate_cached_completion_metadata(&cached, 1, 2, 3, 4, &scratch_dir, receipt_ok)
+                .is_err()
+        );
     }
 }

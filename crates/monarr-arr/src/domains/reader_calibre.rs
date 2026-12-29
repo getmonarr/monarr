@@ -1,24 +1,22 @@
-//! Explicit, opt-in local Calibre transport using `calibredb`.
+//! Rust Calibre Content Server delivery and read-only local SQLite snapshots.
 //!
 //! Satisfies [`ReaderDeliveryTransport`] for a single explicitly pinned
-//! principal, instance, identity, trusted `calibredb` binary, canonical local
-//! library directory (`metadata.db`), and isolated private Calibre config
-//! directory. Performs no network I/O, no shell invocation, no background
-//! activity, and no format mutations unless explicitly opted in.
+//! principal, instance, identity and library. Writes require explicit opt-in
+//! and stay under the control of Calibre. All requests are foreground only.
 
+mod native;
+mod server;
 use async_trait::async_trait;
 use monarr_core::{MediaKind, MonarrError, Result};
 use monarr_db::{Database, ReaderDeliveryAction};
+pub use native::inspect as inspect_local_book;
 use serde_json::Value;
+pub use server::ReaderCalibreContentServer;
 use sha2::{Digest, Sha256};
-use std::ffi::OsString;
-use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::fs::{self, File};
+use std::io::{Read, Seek};
 use std::path::{Component, Path, PathBuf};
-use std::process::Stdio;
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncReadExt};
-use tokio::process::Command;
 
 use super::reader_delivery::{
     ReaderDeliveryTransport, ReaderProduct, ReaderReadback, ReaderTarget,
@@ -27,21 +25,22 @@ use super::reader_observation::{is_canonical_identifier, ReaderExpectation};
 
 pub const DEFAULT_CALIBRE_TIMEOUT: Duration = Duration::from_secs(15);
 pub const MAX_CALIBRE_TIMEOUT: Duration = Duration::from_secs(30);
-pub const MAX_CALIBRE_STDOUT_BYTES: usize = 1024 * 1024;
-pub const MAX_CALIBRE_STDERR_BYTES: usize = 16 * 1024;
+pub const MAX_CALIBRE_RESPONSE_BYTES: usize = 1024 * 1024;
 pub const MAX_EPUB_STAGE_BYTES: u64 = 128 * 1024 * 1024;
 
 /// Explicit configuration for a single pinned local Calibre library.
 ///
-/// Intentionally has no `Default`: callers must pin principal, instance,
-/// `calibredb` binary path, canonical local library path, and isolated private
-/// Calibre config directory explicitly.
+/// Local access only reads existing records. A receipt issued by the former
+/// local adapter can be recovered against the same pinned library and instance.
+/// New deliveries require [`ReaderCalibreContentServer`].
 #[derive(Clone)]
 pub struct ReaderCalibreConfig {
     pub principal: String,
     pub instance: String,
+    /// Legacy selector. Only `native` is accepted. No executable is opened.
     pub calibredb_bin: PathBuf,
     pub library_dir: PathBuf,
+    /// Retained for source compatibility. No CLI configuration is read.
     pub config_dir: PathBuf,
     pub allow_add_format: bool,
     pub pinned_identity: Option<String>,
@@ -49,6 +48,16 @@ pub struct ReaderCalibreConfig {
 }
 
 impl ReaderCalibreConfig {
+    pub fn native(
+        principal: impl Into<String>,
+        instance: impl Into<String>,
+        library_dir: impl Into<PathBuf>,
+    ) -> Self {
+        Self::new(principal, instance, "native", library_dir, PathBuf::new())
+    }
+
+    /// Compatibility constructor. Existing native configurations still work.
+    /// Executable-based configurations fail before any receipt or file is touched.
     pub fn new(
         principal: impl Into<String>,
         instance: impl Into<String>,
@@ -68,6 +77,7 @@ impl ReaderCalibreConfig {
         }
     }
 
+    /// Legacy opt-in is rejected. Configure upload on the Content Server instead.
     pub fn with_add_format_opt_in(mut self, allow: bool) -> Self {
         self.allow_add_format = allow;
         self
@@ -96,8 +106,7 @@ impl std::fmt::Debug for ReaderCalibreConfig {
     }
 }
 
-/// Explicitly invoked local Calibre transport implementing
-/// [`ReaderDeliveryTransport`] bound to a DB-verified active book media file.
+/// Read-only local adapter, including recovery of pending local receipts.
 #[derive(Clone)]
 pub struct ReaderCalibreTransport {
     config: ReaderCalibreConfig,
@@ -138,7 +147,7 @@ impl ReaderCalibreTransport {
         })
     }
 
-    /// Pin an exact expected SHA-256 media digest for `add_format` delivery.
+    /// Require the pending local receipt to match this exact media revision.
     pub fn with_expected_digest(mut self, digest: [u8; 32]) -> Self {
         self.expected_digest = Some(digest);
         self
@@ -211,146 +220,22 @@ impl ReaderCalibreTransport {
 
         Ok(*book_id)
     }
+}
 
-    fn verify_write_delivery(
-        &self,
-        target: &ReaderTarget,
-        expectation: &ReaderExpectation,
-    ) -> Result<(u64, String, String, String)> {
-        let book_id = self.verify_read_delivery(target, expectation)?;
-        if !self.config.allow_add_format {
-            return Err(MonarrError::Policy(
-                "calibre add_format refresh requires explicit opt-in".into(),
-            ));
-        }
-        let ReaderExpectation::Calibre {
-            identifier_key,
-            identifier_value,
-            format,
-            ..
-        } = expectation
-        else {
-            return Err(MonarrError::Policy(
-                "reader_calibre transport only supports Calibre expectations".into(),
-            ));
-        };
-        if !format.eq_ignore_ascii_case("epub") {
-            return Err(MonarrError::Policy(
-                "calibre refresh only permits approved EPUB format".into(),
-            ));
-        }
-        Ok((
-            book_id,
-            identifier_key.clone(),
-            identifier_value.clone(),
-            format.clone(),
-        ))
-    }
-
-    async fn fetch_book_list(&self, book_id: u64) -> Result<Value> {
-        let args = vec![
-            OsString::from("list"),
-            OsString::from("--with-library"),
-            self.config.library_dir.as_os_str().to_os_string(),
-            OsString::from("--for-machine"),
-            OsString::from("--fields"),
-            OsString::from("id,identifiers,formats"),
-            OsString::from("--search"),
-            OsString::from(format!("id:{book_id}")),
-        ];
-        let stdout = self.run_calibredb(&args).await?;
-        let parsed: Value = serde_json::from_slice(&stdout)
-            .map_err(|_| MonarrError::Parse("calibredb list returned invalid JSON".into()))?;
-        if !parsed.is_array() {
-            return Err(MonarrError::Parse(
-                "calibredb list returned non-array JSON payload".into(),
-            ));
-        }
-        Ok(parsed)
-    }
-
-    async fn run_calibredb(&self, args: &[OsString]) -> Result<Vec<u8>> {
-        let mut cmd = Command::new(&self.config.calibredb_bin);
-        cmd.args(args)
-            .env("CALIBRE_CONFIG_DIRECTORY", &self.config.config_dir)
-            .env("HOME", &self.config.config_dir)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-
-        let mut child = cmd
-            .spawn()
-            .map_err(|_| MonarrError::Internal("failed to spawn calibredb".into()))?;
-
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| MonarrError::Internal("calibredb stdout pipe unavailable".into()))?;
-        let stderr = child
-            .stderr
-            .take()
-            .ok_or_else(|| MonarrError::Internal("calibredb stderr pipe unavailable".into()))?;
-
-        let mut stdout_task = tokio::spawn(read_bounded_pipe(stdout, MAX_CALIBRE_STDOUT_BYTES));
-        let mut stderr_task = tokio::spawn(read_bounded_pipe(stderr, MAX_CALIBRE_STDERR_BYTES));
-        let mut stdout_done = false;
-        let mut stderr_done = false;
-
-        let wait_res = tokio::time::timeout(self.config.timeout, async {
-            let status = child.wait().await;
-            let out = (&mut stdout_task).await;
-            stdout_done = true;
-            let err = (&mut stderr_task).await;
-            stderr_done = true;
-            (status, out, err)
-        })
-        .await;
-
-        let (status, out_res, err_res) = match wait_res {
-            Ok(tuple) => tuple,
-            Err(_) => {
-                let _ = child.start_kill();
-                let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
-                if !stdout_done {
-                    stdout_task.abort();
-                    let _ = stdout_task.await;
-                }
-                if !stderr_done {
-                    stderr_task.abort();
-                    let _ = stderr_task.await;
-                }
-                return Err(MonarrError::Internal("calibredb command timed out".into()));
-            }
-        };
-
-        let status = status.map_err(|_| MonarrError::Internal("calibredb wait failed".into()))?;
-        let stdout_bytes = out_res
-            .map_err(|_| MonarrError::Internal("calibredb stdout task failed".into()))?
-            .map_err(|_| MonarrError::Internal("calibredb stdout exceeded output limit".into()))?;
-        let _stderr_bytes = err_res
-            .map_err(|_| MonarrError::Internal("calibredb stderr task failed".into()))?
-            .map_err(|_| MonarrError::Internal("calibredb stderr exceeded output limit".into()))?;
-
-        if !status.success() {
-            return Err(MonarrError::Internal(match status.code() {
-                Some(code) => format!("calibredb exited with status {code}"),
-                None => "calibredb terminated by signal".to_string(),
-            }));
-        }
-
-        Ok(stdout_bytes)
-    }
+fn local_write_error() -> MonarrError {
+    MonarrError::Policy(
+        "Local Calibre access is read-only. Use reader-delivery calibre with a Content Server library and explicit --allow-add-format for new uploads.".into(),
+    )
 }
 
 #[async_trait]
 impl ReaderDeliveryTransport for ReaderCalibreTransport {
     fn authorize_delivery(
         &self,
-        target: &ReaderTarget,
-        expectation: &ReaderExpectation,
+        _target: &ReaderTarget,
+        _expectation: &ReaderExpectation,
     ) -> Result<()> {
-        self.verify_write_delivery(target, expectation).map(|_| ())
+        Err(local_write_error())
     }
 
     fn authorize_readback(
@@ -361,125 +246,12 @@ impl ReaderDeliveryTransport for ReaderCalibreTransport {
         self.verify_read_delivery(target, expectation).map(|_| ())
     }
 
-    async fn refresh(&self, target: &ReaderTarget, expectation: &ReaderExpectation) -> Result<()> {
-        let (book_id, identifier_key, identifier_value, format) =
-            self.verify_write_delivery(target, expectation)?;
-
-        // Bind to DB-verified active media revision at use; drop if not a book.
-        let Some((media_file, verified_handle)) = self
-            .db
-            .open_verified_media_file(&self.media_file_id)
-            .await?
-        else {
-            return Err(MonarrError::Policy(
-                "active verified media file revision unavailable".into(),
-            ));
-        };
-        if media_file.id != self.media_file_id {
-            return Err(MonarrError::Policy(
-                "verified media file id does not match requested calibre target".into(),
-            ));
-        }
-        let Some(item) = self
-            .db
-            .get_catalog_item(&media_file.catalog_item_id)
-            .await?
-        else {
-            return Err(MonarrError::Policy(
-                "catalog item for media file unavailable".into(),
-            ));
-        };
-        if item.kind != MediaKind::Book {
-            return Err(MonarrError::Policy(
-                "calibre transport only permits book catalog items".into(),
-            ));
-        }
-        if item.status.eq_ignore_ascii_case("retired") {
-            return Err(MonarrError::Policy(
-                "retired catalog item cannot be delivered to calibre".into(),
-            ));
-        }
-        let is_epub_ext = media_file
-            .path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("epub"));
-        if !is_epub_ext {
-            return Err(MonarrError::Policy(
-                "calibre refresh requires an approved .epub media file".into(),
-            ));
-        }
-        if let Some(expected_digest) = self.expected_digest {
-            if expected_digest == [0u8; 32] {
-                return Err(MonarrError::Policy(
-                    "calibre refresh requires a non-zero expected media digest".into(),
-                ));
-            }
-            if !matches!(
-                self.db
-                    .reader_delivery_status(&self.media_file_id, target.digest(), expected_digest)
-                    .await?,
-                Some(ReaderDeliveryAction::ReadBack)
-            ) {
-                return Err(MonarrError::Policy(
-                    "calibre add_format requires an active claimed delivery receipt for the exact media file and digest".into(),
-                ));
-            }
-        }
-
-        // Before any external mutation, require exact confirmed book + identifier
-        // and missing target format.
-        let pre_list = self.fetch_book_list(book_id).await?;
-        verify_pre_add_state(
-            &pre_list,
-            book_id,
-            &identifier_key,
-            &identifier_value,
-            &format,
-        )?;
-
-        let config_dir = self.config.config_dir.clone();
-        let staged =
-            tokio::task::spawn_blocking(move || stage_immutable_epub(&config_dir, verified_handle))
-                .await
-                .map_err(|_| MonarrError::Internal("epub staging task failed".into()))??;
-
-        if let Some(expected_digest) = self.expected_digest {
-            if staged.digest != expected_digest {
-                return Err(MonarrError::Policy(
-                    "staged epub digest does not match requested media digest".into(),
-                ));
-            }
-        }
-        if !matches!(
-            self.db
-                .reader_delivery_status(&self.media_file_id, target.digest(), staged.digest)
-                .await?,
-            Some(ReaderDeliveryAction::ReadBack)
-        ) {
-            return Err(MonarrError::Policy(
-                "calibre add_format requires an active claimed delivery receipt for the exact media file and digest".into(),
-            ));
-        }
-
-        let args = vec![
-            OsString::from("add_format"),
-            OsString::from("--dont-replace"),
-            OsString::from("--with-library"),
-            self.config.library_dir.as_os_str().to_os_string(),
-            OsString::from(book_id.to_string()),
-            staged.file.as_os_str().to_os_string(),
-        ];
-        self.run_calibredb(&args).await?;
-        drop(staged);
-
-        let post = self.readback(target, expectation).await?;
-        if !expectation.matches_readback(&post.primary, post.progress.as_ref()) {
-            return Err(MonarrError::Parse(
-                "calibre readback did not confirm added format".into(),
-            ));
-        }
-        Ok(())
+    async fn refresh(
+        &self,
+        _target: &ReaderTarget,
+        _expectation: &ReaderExpectation,
+    ) -> Result<()> {
+        Err(local_write_error())
     }
 
     async fn readback(
@@ -488,7 +260,17 @@ impl ReaderDeliveryTransport for ReaderCalibreTransport {
         expectation: &ReaderExpectation,
     ) -> Result<ReaderReadback> {
         let book_id = self.verify_read_delivery(target, expectation)?;
-        let primary = self.fetch_book_list(book_id).await?;
+        if let Some(revision) = self.expected_digest {
+            approved_source(&self.db, &self.media_file_id, target, revision).await?;
+        }
+        let root = self.config.library_dir.clone();
+        let primary = tokio::time::timeout(
+            self.config.timeout,
+            tokio::task::spawn_blocking(move || native::inspect(&root, book_id)),
+        )
+        .await
+        .map_err(|_| MonarrError::Policy("Calibre snapshot timed out".into()))?
+        .map_err(|e| MonarrError::Internal(e.to_string()))??;
         Ok(ReaderReadback {
             primary,
             progress: None,
@@ -496,93 +278,66 @@ impl ReaderDeliveryTransport for ReaderCalibreTransport {
     }
 }
 
-struct StagedEpubGuard {
-    dir: PathBuf,
-    file: PathBuf,
-    digest: [u8; 32],
-}
-
-impl Drop for StagedEpubGuard {
-    fn drop(&mut self) {
-        if let Ok(meta) = fs::symlink_metadata(&self.file) {
-            let mut perms = meta.permissions();
-            if perms.readonly() {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    perms.set_mode(0o600);
-                }
-                #[cfg(not(unix))]
-                {
-                    perms.set_readonly(false);
-                }
-                let _ = fs::set_permissions(&self.file, perms);
-            }
-            let _ = fs::remove_file(&self.file);
-        }
-        let _ = fs::remove_dir(&self.dir);
-    }
-}
-
-fn stage_immutable_epub(config_dir: &Path, mut source: File) -> Result<StagedEpubGuard> {
-    validate_canonical_dir(config_dir, "calibre config directory")?;
-
-    let meta = source
-        .metadata()
-        .map_err(|_| MonarrError::Io(std::io::Error::other("staged epub metadata failed")))?;
-    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_EPUB_STAGE_BYTES {
+// Only read the verified media handle for an already claimed delivery.
+async fn approved_source(
+    db: &Database,
+    media_file_id: &str,
+    target: &ReaderTarget,
+    expected_digest: [u8; 32],
+) -> Result<(String, File)> {
+    // Bind to DB-verified active media revision at use; drop if not a book.
+    let Some((media_file, verified_handle)) = db.open_verified_media_file(media_file_id).await?
+    else {
         return Err(MonarrError::Policy(
-            "verified epub file size is invalid for staging".into(),
+            "active verified media file revision unavailable".into(),
+        ));
+    };
+    if media_file.id != media_file_id {
+        return Err(MonarrError::Policy(
+            "verified media file id does not match requested calibre target".into(),
         ));
     }
-
-    let stage_dir = config_dir.join(format!(".monarr-stage-{}", uuid::Uuid::new_v4()));
-    let mut dir_builder = fs::DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        dir_builder.mode(0o700);
-    }
-    dir_builder.create(&stage_dir)?;
-
-    let staged_path = stage_dir.join("staged.epub");
-    let mut guard = StagedEpubGuard {
-        dir: stage_dir,
-        file: staged_path.clone(),
-        digest: [0u8; 32],
+    let Some(item) = db.get_catalog_item(&media_file.catalog_item_id).await? else {
+        return Err(MonarrError::Policy(
+            "catalog item for media file unavailable".into(),
+        ));
     };
-
-    let mut open_opts = OpenOptions::new();
-    open_opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        open_opts.mode(0o600);
+    if item.kind != MediaKind::Book {
+        return Err(MonarrError::Policy(
+            "calibre transport only permits book catalog items".into(),
+        ));
     }
-    let mut dest = open_opts.open(&staged_path)?;
-
-    source.seek(SeekFrom::Start(0))?;
-    let mut hasher = Sha256::new();
-    let mut remaining = meta.len();
-    let mut buf = [0u8; 64 * 1024];
-    while remaining > 0 {
-        let to_read = remaining.min(buf.len() as u64) as usize;
-        source.read_exact(&mut buf[..to_read])?;
-        hasher.update(&buf[..to_read]);
-        dest.write_all(&buf[..to_read])?;
-        remaining -= to_read as u64;
+    if item.status.eq_ignore_ascii_case("retired") {
+        return Err(MonarrError::Policy(
+            "retired catalog item cannot be delivered to calibre".into(),
+        ));
     }
-    dest.sync_all()?;
+    let is_epub_ext = media_file
+        .path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("epub"));
+    if !is_epub_ext {
+        return Err(MonarrError::Policy(
+            "calibre refresh requires an approved .epub media file".into(),
+        ));
+    }
+    if expected_digest == [0u8; 32] {
+        return Err(MonarrError::Policy(
+            "calibre refresh requires a non-zero expected media digest".into(),
+        ));
+    }
+    if !matches!(
+        db.reader_delivery_status(media_file_id, target.digest(), expected_digest)
+            .await?,
+        Some(ReaderDeliveryAction::ReadBack)
+    ) {
+        return Err(MonarrError::Policy(
+                    "calibre add_format requires an active claimed delivery receipt for the exact media file and digest".into(),
+                ));
+    }
 
-    let mut perms = dest.metadata()?.permissions();
-    perms.set_readonly(true);
-    dest.set_permissions(perms)?;
-    drop(dest);
-
-    let canonical_file = fs::canonicalize(&staged_path)?;
-    guard.file = canonical_file;
-    guard.digest = hasher.finalize().into();
-    Ok(guard)
+    Ok((item.id, verified_handle))
 }
 
 fn verify_pre_add_state(
@@ -594,14 +349,14 @@ fn verify_pre_add_state(
 ) -> Result<()> {
     let Some(records) = primary.as_array() else {
         return Err(MonarrError::Parse(
-            "calibredb list returned non-array payload".into(),
+            "Calibre list returned non-array payload".into(),
         ));
     };
     let mut matched = None;
     for record in records {
         let Some(obj) = record.as_object() else {
             return Err(MonarrError::Parse(
-                "calibredb list record is not an object".into(),
+                "Calibre list record is not an object".into(),
             ));
         };
         if obj.get("id").and_then(Value::as_u64) == Some(book_id) {
@@ -663,27 +418,6 @@ fn format_matches(entry: &str, expected_format: &str) -> bool {
     }
 }
 
-async fn read_bounded_pipe<R: AsyncRead + Unpin>(mut reader: R, limit: usize) -> Result<Vec<u8>> {
-    let mut buf = Vec::new();
-    let mut chunk = [0u8; 8192];
-    loop {
-        let n = reader
-            .read(&mut chunk)
-            .await
-            .map_err(|_| MonarrError::Internal("calibredb pipe read failed".into()))?;
-        if n == 0 {
-            break;
-        }
-        if buf.len().saturating_add(n) > limit {
-            return Err(MonarrError::Policy(
-                "calibredb output exceeded limit".into(),
-            ));
-        }
-        buf.extend_from_slice(&chunk[..n]);
-    }
-    Ok(buf)
-}
-
 fn validate_config(config: &ReaderCalibreConfig) -> Result<()> {
     if !is_canonical_identifier(&config.principal) || !is_canonical_identifier(&config.instance) {
         return Err(MonarrError::Config(
@@ -704,11 +438,17 @@ fn validate_config(config: &ReaderCalibreConfig) -> Result<()> {
         }
     }
 
-    validate_trusted_binary(&config.calibredb_bin)?;
+    if config.calibredb_bin != Path::new("native") {
+        return Err(MonarrError::Config(
+            "The calibredb executable is retired. Use ReaderCalibreConfig::native for local readback or ReaderCalibreContentServer for approved EPUB uploads.".into(),
+        ));
+    }
+    if config.allow_add_format {
+        return Err(local_write_error());
+    }
     validate_canonical_dir(&config.library_dir, "calibre library directory")?;
     let metadata_db = config.library_dir.join("metadata.db");
     validate_regular_non_symlink_file(&metadata_db, "calibre metadata.db")?;
-    validate_canonical_dir(&config.config_dir, "calibre config directory")?;
 
     Ok(())
 }
@@ -726,31 +466,6 @@ fn validate_local_path_shape(path: &Path, label: &str) -> Result<()> {
         return Err(MonarrError::Policy(format!(
             "{label} must be an absolute local path without URLs or traversal"
         )));
-    }
-    Ok(())
-}
-
-fn validate_trusted_binary(path: &Path) -> Result<()> {
-    validate_local_path_shape(path, "calibredb binary path")?;
-    validate_regular_non_symlink_file(path, "calibredb binary path")?;
-    let canon = fs::canonicalize(path).map_err(|_| {
-        MonarrError::Policy("calibredb binary path could not be canonicalized".into())
-    })?;
-    if canon != path {
-        return Err(MonarrError::Policy(
-            "calibredb binary path must be canonical without symlink components".into(),
-        ));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let meta = fs::metadata(&canon)
-            .map_err(|_| MonarrError::Policy("calibredb binary metadata unavailable".into()))?;
-        if meta.permissions().mode() & 0o022 != 0 {
-            return Err(MonarrError::Policy(
-                "calibredb binary must not be group- or world-writable".into(),
-            ));
-        }
     }
     Ok(())
 }
@@ -982,205 +697,134 @@ mod tests {
 
     struct LocalFixtureDirs {
         _temp: tempfile::TempDir,
-        bin_path: PathBuf,
         library_dir: PathBuf,
-        config_dir: PathBuf,
         work_dir: PathBuf,
     }
 
     fn setup_local_fixture() -> Result<LocalFixtureDirs> {
         let temp = tempfile::tempdir()?;
         let root = fs::canonicalize(temp.path())?;
-        let bin_path = root.join("calibredb");
-        fs::write(&bin_path, b"not-executed-in-unit-tests")?;
-
         let library_dir = root.join("calibre-lib");
         fs::create_dir_all(&library_dir)?;
-        fs::write(library_dir.join("metadata.db"), b"sqlite-placeholder")?;
-
-        let config_dir = root.join("calibre-cfg");
-        fs::create_dir_all(&config_dir)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&config_dir, fs::Permissions::from_mode(0o700))?;
             fs::set_permissions(&library_dir, fs::Permissions::from_mode(0o700))?;
         }
-
+        let catalog = monarr_db::rusqlite::Connection::open(library_dir.join("metadata.db"))
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+        catalog
+            .execute_batch(
+                "CREATE TABLE books(id INTEGER PRIMARY KEY);
+             CREATE TABLE identifiers(book INTEGER,type TEXT,val TEXT);
+             CREATE TABLE data(book INTEGER,format TEXT);
+             INSERT INTO books VALUES(42);
+             INSERT INTO identifiers VALUES(42,'isbn','123');
+             INSERT INTO data VALUES(42,'EPUB');",
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
         let work_dir = root.join("work");
         fs::create_dir_all(&work_dir)?;
-
         Ok(LocalFixtureDirs {
             _temp: temp,
-            bin_path,
             library_dir,
-            config_dir,
             work_dir,
         })
     }
 
     #[test]
-    fn rejects_url_libraries_relative_paths_and_symlinks() -> Result<()> {
+    fn native_calibre_refuses_legacy_executables_writes_and_unsafe_paths() -> Result<()> {
         let fx = setup_local_fixture()?;
         let db = Database::open_in_memory()?;
-
-        for bad_lib in [
+        let legacy = ReaderCalibreConfig::new(
+            "user",
+            "main",
+            "/secret/former-helper",
+            &fx.library_dir,
+            "unused",
+        );
+        let err = ReaderCalibreTransport::new(legacy, db.clone(), "mf-1")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("ReaderCalibreConfig::native") && !err.contains("secret"));
+        let local = ReaderCalibreConfig::native("user", "main", &fx.library_dir);
+        assert!(ReaderCalibreTransport::new(
+            local.with_add_format_opt_in(true),
+            db.clone(),
+            "mf-1"
+        )
+        .is_err());
+        for lib in [
             "http://127.0.0.1:8080/#library",
             "https://calibre.example.com/lib",
             "calibre://local/lib",
             "file:///tmp/calibre",
             "relative/calibre-lib",
         ] {
-            let cfg = ReaderCalibreConfig::new(
-                "user-a",
-                "calibre-main",
-                &fx.bin_path,
-                bad_lib,
-                &fx.config_dir,
-            )
-            .with_pinned_identity("isbn:9780143127550");
-            assert!(
-                ReaderCalibreTransport::new(cfg, db.clone(), "mf-1").is_err(),
-                "expected rejection for library '{bad_lib}'"
-            );
+            let config = ReaderCalibreConfig::native("user", "main", lib);
+            assert!(ReaderCalibreTransport::new(config, db.clone(), "mf-1").is_err());
         }
-
         #[cfg(unix)]
         {
-            use std::os::unix::fs as unix_fs;
-
-            let sym_lib = fx.work_dir.join("sym-lib");
-            unix_fs::symlink(&fx.library_dir, &sym_lib)?;
-            let cfg_sym_lib = ReaderCalibreConfig::new(
-                "user-a",
-                "calibre-main",
-                &fx.bin_path,
-                &sym_lib,
-                &fx.config_dir,
-            );
-            assert!(ReaderCalibreTransport::new(cfg_sym_lib, db.clone(), "mf-1").is_err());
-
-            let sym_bin = fx.work_dir.join("sym-calibredb");
-            unix_fs::symlink(&fx.bin_path, &sym_bin)?;
-            let cfg_sym_bin = ReaderCalibreConfig::new(
-                "user-a",
-                "calibre-main",
-                &sym_bin,
-                &fx.library_dir,
-                &fx.config_dir,
-            );
-            assert!(ReaderCalibreTransport::new(cfg_sym_bin, db.clone(), "mf-1").is_err());
-
-            let sym_cfg = fx.work_dir.join("sym-cfg");
-            unix_fs::symlink(&fx.config_dir, &sym_cfg)?;
-            let cfg_sym_dir = ReaderCalibreConfig::new(
-                "user-a",
-                "calibre-main",
-                &fx.bin_path,
-                &fx.library_dir,
-                &sym_cfg,
-            );
-            assert!(ReaderCalibreTransport::new(cfg_sym_dir, db, "mf-1").is_err());
+            let link = fx.work_dir.join("linked-lib");
+            std::os::unix::fs::symlink(&fx.library_dir, &link)?;
+            let config = ReaderCalibreConfig::native("user", "main", &link);
+            assert!(ReaderCalibreTransport::new(config, db, "mf-1").is_err());
         }
-
         Ok(())
     }
 
     #[tokio::test]
-    async fn rejects_non_book_kind_tampered_file_and_unopted_refresh() -> Result<()> {
+    async fn native_calibre_reconciles_old_claim_without_writing_the_library() -> Result<()> {
         let fx = setup_local_fixture()?;
-        let db = Database::open(&fx.work_dir.join("calibre.db"))?;
-
-        let (audio_id, audio_rev, _) = publish_committed_media(
-            &db,
-            &fx.work_dir,
-            "audio-1",
-            MediaKind::Audiobook,
-            "audio.epub",
-            &build_synthetic_epub_bytes("Audio"),
-        )
-        .await?;
-
-        let exp = ReaderExpectation::Calibre {
-            book_id: 42,
-            identifier_key: "isbn".into(),
-            identifier_value: "9780143127550".into(),
-            format: "epub".into(),
-        };
-        let target = ReaderTarget::from_expectation(
-            "user-a",
-            "calibre-main",
-            Some("epub".into()),
-            "isbn:9780143127550",
-            &exp,
-        );
-
-        let ro_cfg = ReaderCalibreConfig::new(
-            "user-a",
-            "calibre-main",
-            &fx.bin_path,
-            &fx.library_dir,
-            &fx.config_dir,
-        )
-        .with_pinned_identity("isbn:9780143127550");
-        let ro_transport = ReaderCalibreTransport::new(ro_cfg, db.clone(), &audio_id)?;
-        assert!(matches!(
-            ro_transport.authorize_delivery(&target, &exp),
-            Err(MonarrError::Policy(_))
-        ));
-        assert!(ro_transport.authorize_readback(&target, &exp).is_ok());
-
-        let opt_in_cfg = ReaderCalibreConfig::new(
-            "user-a",
-            "calibre-main",
-            &fx.bin_path,
-            &fx.library_dir,
-            &fx.config_dir,
-        )
-        .with_pinned_identity("isbn:9780143127550")
-        .with_add_format_opt_in(true);
-        let audio_delivery = ReaderDelivery::new(
-            db.clone(),
-            ReaderCalibreTransport::new(opt_in_cfg.clone(), db.clone(), &audio_id)?,
-        );
-        let audio_req = ReaderDeliveryRequest {
-            media_file_id: audio_id,
-            revision: Some(audio_rev),
-            target: target.clone(),
-            expectation: exp.clone(),
-        };
-        assert!(matches!(
-            audio_delivery.deliver(&audio_req).await,
-            Err(MonarrError::Policy(_))
-        ));
-
-        let (book_id, book_rev, book_path) = publish_committed_media(
+        let db_path = fx.work_dir.join("receipts.db");
+        let db = Database::open(&db_path)?;
+        let (file_id, revision, _) = publish_committed_media(
             &db,
             &fx.work_dir,
             "book-1",
             MediaKind::Book,
             "book.epub",
-            &build_synthetic_epub_bytes("Tampered"),
+            &build_synthetic_epub_bytes("Local"),
         )
         .await?;
-        // Tamper with the committed book bytes on disk; DB revision verification must reject.
-        fs::write(&book_path, b"tampered-bytes")?;
-
-        let book_delivery = ReaderDelivery::new(
-            db.clone(),
-            ReaderCalibreTransport::new(opt_in_cfg, db, &book_id)?,
-        );
-        let book_req = ReaderDeliveryRequest {
-            media_file_id: book_id,
-            revision: Some(book_rev),
-            target,
-            expectation: exp,
+        let expectation = ReaderExpectation::Calibre {
+            book_id: 42,
+            identifier_key: "isbn".into(),
+            identifier_value: "123".into(),
+            format: "epub".into(),
         };
-        assert!(matches!(
-            book_delivery.deliver(&book_req).await,
-            Err(MonarrError::Policy(_))
-        ));
-
+        let target = ReaderTarget::from_expectation("user", "main", None, "isbn:123", &expectation);
+        let request = ReaderDeliveryRequest {
+            media_file_id: file_id,
+            revision: Some(revision),
+            target,
+            expectation,
+        };
+        let local = |db: &Database| -> Result<_> {
+            let config = ReaderCalibreConfig::native("user", "main", &fx.library_dir)
+                .with_pinned_identity("isbn:123");
+            let transport =
+                ReaderCalibreTransport::new(config, db.clone(), &request.media_file_id)?
+                    .with_expected_digest(revision);
+            Ok(ReaderDelivery::new(db.clone(), transport))
+        };
+        let metadata = fx.library_dir.join("metadata.db");
+        let before = fs::read(&metadata)?;
+        assert!(local(&db)?.deliver(&request).await.is_err());
+        assert_eq!(
+            db.claim_reader_delivery(&request.media_file_id, request.target.digest(), revision)
+                .await?,
+            ReaderDeliveryAction::SendOnce
+        );
+        drop(db);
+        let db = Database::open(&db_path)?;
+        assert_eq!(
+            local(&db)?.deliver(&request).await?,
+            ReaderDeliveryOutcome::Confirmed
+        );
+        assert_eq!(fs::read(&metadata)?, before);
+        assert_eq!(fs::read_dir(&fx.library_dir)?.count(), 1);
         Ok(())
     }
 
@@ -1225,442 +869,173 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rejects_unclaimed_mismatched_media_file_and_mismatched_digest() -> Result<()> {
-        let fx = setup_local_fixture()?;
-        let db = Database::open(&fx.work_dir.join("calibre_claim.db"))?;
-
-        let (mf1_id, rev1, _) = publish_committed_media(
+    async fn native_calibre_requires_claimed_untampered_epub_and_matching_revision() -> Result<()> {
+        let fixture = setup_local_fixture()?;
+        let db = Database::open(&fixture.work_dir.join("claim.db"))?;
+        let (file, revision, path) = publish_committed_media(
             &db,
-            &fx.work_dir,
-            "book-claim-1",
+            &fixture.work_dir,
+            "book-1",
             MediaKind::Book,
-            "book1.epub",
-            &build_synthetic_epub_bytes("Book One"),
+            "payload.epub",
+            &build_synthetic_epub_bytes("Claim"),
         )
         .await?;
-        let (mf2_id, rev2, _) = publish_committed_media(
-            &db,
-            &fx.work_dir,
-            "book-claim-2",
-            MediaKind::Book,
-            "book2.epub",
-            &build_synthetic_epub_bytes("Book Two"),
-        )
-        .await?;
-
-        let exp = ReaderExpectation::Calibre {
-            book_id: 42,
-            identifier_key: "isbn".into(),
-            identifier_value: "9780143127550".into(),
-            format: "epub".into(),
-        };
         let target = ReaderTarget::from_expectation(
-            "user-a",
-            "calibre-main",
-            Some("epub".into()),
-            "isbn:9780143127550",
-            &exp,
+            "user",
+            "main",
+            None,
+            "book-1",
+            &ReaderExpectation::Calibre {
+                book_id: 42,
+                identifier_key: "isbn".into(),
+                identifier_value: "123".into(),
+                format: "EPUB".into(),
+            },
         );
-        let opt_in_cfg = ReaderCalibreConfig::new(
-            "user-a",
-            "calibre-main",
-            &fx.bin_path,
-            &fx.library_dir,
-            &fx.config_dir,
+        assert!(approved_source(&db, &file, &target, revision)
+            .await
+            .is_err());
+        db.claim_reader_delivery(&file, target.digest(), revision)
+            .await?;
+        assert!(approved_source(&db, &file, &target, [1; 32]).await.is_err());
+        assert!(approved_source(&db, &file, &target, revision).await.is_ok());
+        fs::write(path, b"tampered")?;
+        assert!(approved_source(&db, &file, &target, revision)
+            .await
+            .is_err());
+        let (wrong_kind, wrong_revision, _) = publish_committed_media(
+            &db,
+            &fixture.work_dir,
+            "audio-1",
+            MediaKind::Audiobook,
+            "audio.epub",
+            &build_synthetic_epub_bytes("Audio"),
         )
-        .with_pinned_identity("isbn:9780143127550")
-        .with_add_format_opt_in(true);
-
-        // Unclaimed direct refresh must be rejected before invoking calibredb.
-        let unclaimed = ReaderCalibreTransport::new(opt_in_cfg.clone(), db.clone(), &mf1_id)?
-            .with_expected_digest(rev1);
-        assert!(matches!(
-            unclaimed.refresh(&target, &exp).await,
-            Err(MonarrError::Policy(_))
-        ));
-
-        // Request claiming mf2 must not allow a transport bound to mf1 to refresh.
-        let mf1_delivery = ReaderDelivery::new(
-            db.clone(),
-            ReaderCalibreTransport::new(opt_in_cfg.clone(), db.clone(), &mf1_id)?
-                .with_expected_digest(rev1),
-        );
-        let req_mf2 = ReaderDeliveryRequest {
-            media_file_id: mf2_id,
-            revision: Some(rev2),
-            target: target.clone(),
-            expectation: exp.clone(),
-        };
-        assert!(matches!(
-            mf1_delivery.deliver(&req_mf2).await,
-            Err(MonarrError::Policy(_))
-        ));
-
-        // Transport pinned to a different digest than the requested/verified file must be rejected.
-        let wrong_digest_delivery = ReaderDelivery::new(
-            db.clone(),
-            ReaderCalibreTransport::new(opt_in_cfg, db, &mf1_id)?.with_expected_digest(rev2),
-        );
-        let req_mf1 = ReaderDeliveryRequest {
-            media_file_id: mf1_id,
-            revision: Some(rev1),
-            target,
-            expectation: exp,
-        };
-        assert!(matches!(
-            wrong_digest_delivery.deliver(&req_mf1).await,
-            Err(MonarrError::Policy(_))
-        ));
-
+        .await?;
+        db.claim_reader_delivery(&wrong_kind, target.digest(), wrong_revision)
+            .await?;
+        assert!(approved_source(&db, &wrong_kind, &target, wrong_revision)
+            .await
+            .is_err());
         Ok(())
     }
 
-    struct LostReplyCalibreTransport {
-        inner: ReaderCalibreTransport,
-        refresh_attempts: Arc<AtomicUsize>,
-    }
-
-    #[async_trait]
-    impl ReaderDeliveryTransport for LostReplyCalibreTransport {
-        fn authorize_delivery(
-            &self,
-            target: &ReaderTarget,
-            expectation: &ReaderExpectation,
-        ) -> Result<()> {
-            self.inner.authorize_delivery(target, expectation)
-        }
-
-        fn authorize_readback(
-            &self,
-            target: &ReaderTarget,
-            expectation: &ReaderExpectation,
-        ) -> Result<()> {
-            self.inner.authorize_readback(target, expectation)
-        }
-
-        async fn refresh(
-            &self,
-            target: &ReaderTarget,
-            expectation: &ReaderExpectation,
-        ) -> Result<()> {
-            self.refresh_attempts.fetch_add(1, Ordering::SeqCst);
-            self.inner.refresh(target, expectation).await?;
-            Err(MonarrError::Internal(
-                "simulated lost reply after calibre add_format".into(),
-            ))
-        }
-
-        async fn readback(
-            &self,
-            target: &ReaderTarget,
-            expectation: &ReaderExpectation,
-        ) -> Result<ReaderReadback> {
-            self.inner.readback(target, expectation).await
-        }
-    }
-
-    #[ignore = "requires real calibredb binary via MONARR_TEST_CALIBREDB_BIN"]
     #[tokio::test]
-    async fn real_calibre_lost_reply_reconciles_by_book_and_format() -> Result<()> {
-        let bin_raw = std::env::var("MONARR_TEST_CALIBREDB_BIN")
-            .expect("MONARR_TEST_CALIBREDB_BIN must be set to an absolute calibredb path");
-        let calibredb_bin = PathBuf::from(&bin_raw);
-        validate_trusted_binary(&calibredb_bin)?;
+    async fn native_calibre_upload_and_acknowledgement_recovery() -> Result<()> {
+        use crate::domains::reader_http::ReaderTransportScope;
+        use axum::{
+            body::Bytes,
+            extract::Query,
+            http::{HeaderMap, StatusCode},
+            routing::post,
+            Json, Router,
+        };
+        use serde_json::json;
+        use std::collections::HashMap;
 
-        let temp = tempfile::tempdir()?;
-        let root = fs::canonicalize(temp.path())?;
-        let library_dir = root.join("calibre-library");
-        let config_dir = root.join("calibre-config");
-        let work_dir = root.join("monarr-work");
-        fs::create_dir_all(&library_dir)?;
-        fs::create_dir_all(&config_dir)?;
-        fs::create_dir_all(&work_dir)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&library_dir, fs::Permissions::from_mode(0o700))?;
-            fs::set_permissions(&config_dir, fs::Permissions::from_mode(0o700))?;
-        }
-
-        let book_title = "Monarr Disposable Calibre Test Book";
-        let isbn_value = "9780143127550";
-
-        let add_out = std::process::Command::new(&calibredb_bin)
-            .args([
-                OsString::from("add"),
-                OsString::from("--empty"),
-                OsString::from("--with-library"),
-                library_dir.as_os_str().to_os_string(),
-                OsString::from("--title"),
-                OsString::from(book_title),
-                OsString::from("--identifier"),
-                OsString::from(format!("isbn:{isbn_value}")),
-            ])
-            .env("CALIBRE_CONFIG_DIRECTORY", &config_dir)
-            .env("HOME", &config_dir)
-            .output()?;
-        assert!(
-            add_out.status.success(),
-            "calibredb add --empty failed: {}",
-            String::from_utf8_lossy(&add_out.stderr)
-        );
-
-        let list_out = std::process::Command::new(&calibredb_bin)
-            .args([
-                OsString::from("list"),
-                OsString::from("--with-library"),
-                library_dir.as_os_str().to_os_string(),
-                OsString::from("--for-machine"),
-                OsString::from("--fields"),
-                OsString::from("id,title,identifiers,formats"),
-            ])
-            .env("CALIBRE_CONFIG_DIRECTORY", &config_dir)
-            .env("HOME", &config_dir)
-            .output()?;
-        assert!(list_out.status.success());
-        let initial_records: Vec<Value> = serde_json::from_slice(&list_out.stdout)
-            .map_err(|_| MonarrError::Parse("calibredb list returned invalid JSON".into()))?;
-        assert_eq!(initial_records.len(), 1);
-        let calibre_book_id = initial_records[0]["id"]
-            .as_u64()
-            .expect("calibredb book id should be u64");
-        assert!(calibre_book_id > 0);
-
-        let db_path = work_dir.join("reader_calibre.db");
+        let fixture = setup_local_fixture()?;
+        let db_path = fixture.work_dir.join("native-server.db");
         let db = Database::open(&db_path)?;
-        let epub_bytes = build_synthetic_epub_bytes(book_title);
-        let (media_file_id, revision, _) = publish_committed_media(
+        let payload = build_synthetic_epub_bytes("Owner Test");
+        let (file_id, revision, _) = publish_committed_media(
             &db,
-            &work_dir,
-            "book-calibre-real-1",
+            &fixture.work_dir,
+            "book-native",
             MediaKind::Book,
-            "disposable.epub",
-            &epub_bytes,
+            "payload.epub",
+            &payload,
         )
         .await?;
-
-        let expectation = ReaderExpectation::Calibre {
-            book_id: calibre_book_id,
-            identifier_key: "isbn".into(),
-            identifier_value: isbn_value.into(),
-            format: "epub".into(),
-        };
-        let target = ReaderTarget::from_expectation(
-            "user-a",
-            "calibre-local",
-            Some("epub".into()),
-            format!("isbn:{isbn_value}"),
-            &expectation,
-        );
-        let req = ReaderDeliveryRequest {
-            media_file_id: media_file_id.clone(),
-            revision: Some(revision),
-            target: target.clone(),
-            expectation: expectation.clone(),
-        };
-
-        let opt_in_cfg = ReaderCalibreConfig::new(
-            "user-a",
-            "calibre-local",
-            &calibredb_bin,
-            &library_dir,
-            &config_dir,
-        )
-        .with_pinned_identity(format!("isbn:{isbn_value}"))
-        .with_add_format_opt_in(true);
-        let refresh_attempts = Arc::new(AtomicUsize::new(0));
-        let first_transport = LostReplyCalibreTransport {
-            inner: ReaderCalibreTransport::new(opt_in_cfg, db.clone(), &media_file_id)?,
-            refresh_attempts: refresh_attempts.clone(),
-        };
-        let first_delivery = ReaderDelivery::new(db, first_transport);
-        assert!(first_delivery.deliver(&req).await.is_err());
-        assert_eq!(refresh_attempts.load(Ordering::SeqCst), 1);
-        drop(first_delivery);
-
-        // Reopen DB with read-only Calibre transport (opt-in disabled) and reconcile.
-        let reopened_db = Database::open(&db_path)?;
-        let ro_cfg = ReaderCalibreConfig::new(
-            "user-a",
-            "calibre-local",
-            &calibredb_bin,
-            &library_dir,
-            &config_dir,
-        )
-        .with_pinned_identity(format!("isbn:{isbn_value}"));
-        let ro_transport =
-            ReaderCalibreTransport::new(ro_cfg, reopened_db.clone(), &media_file_id)?;
-        let ro_delivery = ReaderDelivery::new(reopened_db, ro_transport);
-        assert_eq!(
-            ro_delivery.deliver(&req).await?,
-            ReaderDeliveryOutcome::Confirmed
-        );
-
-        let verify_out = std::process::Command::new(&calibredb_bin)
-            .args([
-                OsString::from("list"),
-                OsString::from("--with-library"),
-                library_dir.as_os_str().to_os_string(),
-                OsString::from("--for-machine"),
-                OsString::from("--fields"),
-                OsString::from("id,title,identifiers,formats"),
-            ])
-            .env("CALIBRE_CONFIG_DIRECTORY", &config_dir)
-            .env("HOME", &config_dir)
-            .output()?;
-        assert!(verify_out.status.success());
-        let final_records: Vec<Value> = serde_json::from_slice(&verify_out.stdout)
-            .map_err(|_| MonarrError::Parse("calibredb list returned invalid JSON".into()))?;
-        assert_eq!(final_records.len(), 1, "must not create duplicate book");
-        assert_eq!(final_records[0]["id"].as_u64(), Some(calibre_book_id));
-        assert_eq!(final_records[0]["title"].as_str(), Some(book_title));
-        assert!(expectation.matches_readback(&final_records[0], None));
-
-        Ok(())
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn local_calibre_lost_reply_restart_readback_confirms_without_mutating_external_library_files(
-    ) -> Result<()> {
-        use std::os::unix::fs::PermissionsExt;
-
-        let temp = tempfile::tempdir()?;
-        let root = fs::canonicalize(temp.path())?;
-        let library_dir = root.join("calibre-library");
-        let config_dir = root.join("calibre-config");
-        let work_dir = root.join("monarr-work");
-        fs::create_dir_all(&library_dir)?;
-        fs::create_dir_all(&config_dir)?;
-        fs::create_dir_all(&work_dir)?;
-        fs::set_permissions(&library_dir, fs::Permissions::from_mode(0o700))?;
-        fs::set_permissions(&config_dir, fs::Permissions::from_mode(0o700))?;
-
-        // Externally managed Calibre library files (including metadata.db) that Monarr MUST NEVER edit.
-        let metadata_db_file = library_dir.join("metadata.db");
-        let external_bytes = b"externally-managed-calibre-metadata-immutable";
-        fs::write(&metadata_db_file, external_bytes)?;
-        let external_before_hash: [u8; 32] = Sha256::digest(external_bytes).into();
-
-        let state_file = root.join("mock-calibre-added.flag");
-        let add_count_file = root.join("mock-calibre-add-count.log");
-        let mock_bin = root.join("mock-calibredb.sh");
-        let script = format!(
-            r#"#!/bin/sh
-set -eu
-cmd="$1"
-shift
-if [ "$cmd" = "list" ]; then
-  if [ -f "{state}" ]; then
-    printf '[{{"id":42,"title":"Local Restart Book","identifiers":{{"isbn":"9780143127550"}},"formats":["/external/book.epub"]}}]\n'
-  else
-    printf '[{{"id":42,"title":"Local Restart Book","identifiers":{{"isbn":"9780143127550"}},"formats":[]}}]\n'
-  fi
-  exit 0
-fi
-if [ "$cmd" = "add_format" ]; then
-  echo "add_format" >> "{add_log}"
-  touch "{state}"
-  exit 0
-fi
-echo "unsupported mock calibredb command: $cmd" >&2
-exit 2
-"#,
-            state = state_file.display(),
-            add_log = add_count_file.display(),
-        );
-        fs::write(&mock_bin, script)?;
-        fs::set_permissions(&mock_bin, fs::Permissions::from_mode(0o700))?;
-
-        let db_path = work_dir.join("local_calibre_restart.db");
-        let db = Database::open(&db_path)?;
-        let epub_bytes = build_synthetic_epub_bytes("Local Restart Book");
-        let (media_file_id, revision, _) = publish_committed_media(
-            &db,
-            &work_dir,
-            "book-calibre-local-1",
-            MediaKind::Book,
-            "local-restart.epub",
-            &epub_bytes,
-        )
-        .await?;
-
         let expectation = ReaderExpectation::Calibre {
             book_id: 42,
             identifier_key: "isbn".into(),
-            identifier_value: "9780143127550".into(),
-            format: "epub".into(),
+            identifier_value: "123".into(),
+            format: "EPUB".into(),
         };
         let target = ReaderTarget::from_expectation(
-            "user-a",
-            "calibre-local",
-            Some("epub".into()),
-            "isbn:9780143127550",
+            "user",
+            ReaderCalibreContentServer::scoped_instance("server", "Books")?,
+            None,
+            "book-native",
             &expectation,
         );
-        let req = ReaderDeliveryRequest {
-            media_file_id: media_file_id.clone(),
+        let request = ReaderDeliveryRequest {
+            media_file_id: file_id,
             revision: Some(revision),
             target,
             expectation,
         };
-
-        // Phase 1: write succeeds in calibredb, reply is lost before confirmation.
-        let opt_in_cfg = ReaderCalibreConfig::new(
-            "user-a",
-            "calibre-local",
-            &mock_bin,
-            &library_dir,
-            &config_dir,
-        )
-        .with_pinned_identity("isbn:9780143127550")
-        .with_add_format_opt_in(true);
-        let refresh_attempts = Arc::new(AtomicUsize::new(0));
-        let first_transport = LostReplyCalibreTransport {
-            inner: ReaderCalibreTransport::new(opt_in_cfg, db.clone(), &media_file_id)?,
-            refresh_attempts: refresh_attempts.clone(),
+        let uploads = Arc::new(AtomicUsize::new(0));
+        let uploaded = uploads.clone();
+        let list_count = Arc::new(AtomicUsize::new(0));
+        let lists = list_count.clone();
+        let upload_count = uploads.clone();
+        let app = Router::new()
+            .route("/service/cdb/cmd/list/0", post(move |headers:HeaderMap,Query(query):Query<HashMap<String,String>>, Json(args): Json<Value>| {
+                let uploaded=uploaded.clone();
+                let lists=lists.clone();
+                async move {
+                    assert_eq!(headers["authorization"],"Basic dXNlcjpwYXNz");
+                    assert_eq!(query["library_id"],"Books");
+                    assert_eq!(args,json!([["id","identifiers","formats"],null,true,"id:42",2]));
+                    lists.fetch_add(1,Ordering::SeqCst);
+                    let formats=if uploaded.load(Ordering::SeqCst)==0 {vec!["PDF"]} else {vec!["PDF","EPUB"]};
+                    Json(json!({"result":{"book_ids":[42],"data":{"identifiers":{"42":{"isbn":"123"}},"formats":{"42":formats}}}}))
+                }
+            }))
+            .route("/service/cdb/cmd/add_format/0", post(move |headers:HeaderMap,Query(query):Query<HashMap<String,String>>, body:Bytes| {
+                let payload=payload.clone();
+                let upload_count=upload_count.clone();
+                async move {
+                    assert_eq!(headers["authorization"],"Basic dXNlcjpwYXNz");
+                    assert_eq!(headers["content-type"],"application/x-msgpack");
+                    assert_eq!(query["library_id"],"Books");
+                    let mut data = body.as_ref();
+                    assert_eq!(rmp::decode::read_array_len(&mut data).unwrap(),4);
+                    assert_eq!(rmp::decode::read_int::<u64,_>(&mut data).unwrap(),42);
+                    assert_eq!(rmp::decode::read_array_len(&mut data).unwrap(),2);
+                    assert_eq!(rmp::decode::read_str(&mut data,&mut [0;16]).unwrap(),"book.epub");
+                    assert_eq!(rmp::decode::read_bin_len(&mut data).unwrap() as usize,payload.len());
+                    assert_eq!(data.split_at(payload.len()),(payload.as_slice(),&b"\xa4EPUB\xc2"[..]));
+                    upload_count.fetch_add(1,Ordering::SeqCst);
+                    // The server accepted the upload but the reply was lost.
+                    StatusCode::BAD_GATEWAY
+                }
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let origin = format!("http://{}/service", listener.local_addr()?);
+        let worker = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let server = |db: Database| {
+            ReaderCalibreContentServer::new(
+                db,
+                &request,
+                &origin,
+                "pass".into(),
+                ReaderTransportScope::LoopbackFixture,
+            )
         };
-        let first_delivery = ReaderDelivery::new(db, first_transport);
-        assert!(first_delivery.deliver(&req).await.is_err());
-        assert_eq!(refresh_attempts.load(Ordering::SeqCst), 1);
-        drop(first_delivery);
-
-        // Phase 2: simulate restart (reopen DB) in read-only mode (add_format disabled).
-        // Readback confirms the existing claim without reissuing add_format or touching external files.
-        let reopened_db = Database::open(&db_path)?;
-        let ro_cfg = ReaderCalibreConfig::new(
-            "user-a",
-            "calibre-local",
-            &mock_bin,
-            &library_dir,
-            &config_dir,
-        )
-        .with_pinned_identity("isbn:9780143127550");
-        let ro_transport =
-            ReaderCalibreTransport::new(ro_cfg, reopened_db.clone(), &media_file_id)?;
-        let ro_delivery = ReaderDelivery::new(reopened_db, ro_transport);
+        let initial = ReaderDelivery::new(db.clone(), server(db.clone())?);
+        assert!(initial.deliver(&request).await.is_err());
+        assert_eq!(list_count.load(Ordering::SeqCst), 0);
+        drop(initial);
+        let first = ReaderDelivery::new(db.clone(), server(db)?.with_add_format_opt_in(true));
+        assert!(first.deliver(&request).await.is_err());
+        assert_eq!(uploads.load(Ordering::SeqCst), 1);
+        drop(first);
+        let db = Database::open(&db_path)?;
+        let recovery = ReaderDelivery::new(db.clone(), server(db)?);
         assert_eq!(
-            ro_delivery.deliver(&req).await?,
+            recovery.deliver(&request).await?,
             ReaderDeliveryOutcome::Confirmed
         );
-        // Repeated readback after confirmation is a zero-write no-op.
         assert_eq!(
-            ro_delivery.deliver(&req).await?,
+            recovery.deliver(&request).await?,
             ReaderDeliveryOutcome::Confirmed
         );
-
-        let add_lines = fs::read_to_string(&add_count_file)?;
-        assert_eq!(
-            add_lines.lines().count(),
-            1,
-            "add_format must never be reissued after lost reply and restart"
-        );
-        let external_after_bytes = fs::read(&metadata_db_file)?;
-        let external_after_hash: [u8; 32] = Sha256::digest(&external_after_bytes).into();
-        assert_eq!(
-            external_after_hash, external_before_hash,
-            "externally managed Calibre metadata.db file must remain untouched"
-        );
+        assert_eq!(list_count.load(Ordering::SeqCst), 2);
+        assert_eq!(uploads.load(Ordering::SeqCst), 1);
+        worker.abort();
         Ok(())
     }
 }
