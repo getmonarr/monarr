@@ -1168,8 +1168,9 @@ fn main() -> Result<()> {
                 .block_on(async {
                     let cancel = tokio_util::sync::CancellationToken::new();
                     let signal_cancel = cancel.clone();
+                    let shutdown = shutdown_signal()?;
                     let signal_task = tokio::spawn(async move {
-                        shutdown_signal().await;
+                        shutdown.await;
                         signal_cancel.cancel();
                     });
                     let res = monarr_usenet::serve_worker_with_cancel(cancel).await;
@@ -2091,6 +2092,7 @@ async fn async_main(cli: Cli) -> Result<()> {
             init_logging(&cfg.general.log_level, cfg.general.log_json, false);
             crate::auto_triage::install_panic_capture_hook();
 
+            let shutdown = shutdown_signal()?;
             let rt = MonarrRuntime::build_for_serve_with_bind(cfg, bind_override).await?;
             rt.registry.start_enabled().await;
             #[cfg(all(feature = "guardian", feature = "media-tv"))]
@@ -2151,12 +2153,12 @@ async fn async_main(cli: Cli) -> Result<()> {
                 "monarr daemon started; press Ctrl-C to stop gracefully"
             );
 
-            shutdown_signal().await;
+            shutdown.await;
             info!(
                 budget_secs = shutdown_timeout.as_secs(),
-                "shutdown signal received; stopping modules, draining core tasks, and truncating WAL"
+                "stopping modules and saving pending changes"
             );
-            let summary = rt.shutdown(shutdown_timeout).await;
+            let summary = rt.shutdown_for_exit(shutdown_timeout).await;
             info!(
                 elapsed_ms = summary.elapsed.as_millis() as u64,
                 core_tasks_drained = summary.core_tasks_drained,
@@ -2165,8 +2167,20 @@ async fn async_main(cli: Cli) -> Result<()> {
                 wal_busy = summary.wal_checkpoint.map(|(b, _, _)| b),
                 wal_log = summary.wal_checkpoint.map(|(_, l, _)| l),
                 wal_checkpointed = summary.wal_checkpoint.map(|(_, _, c)| c),
-                "monarr exited cleanly"
+                "Monarr shutdown summary"
             );
+            // On the daemon path the writers acknowledge only after a checked
+            // checkpoint and close. A timeout does not prove that either finished.
+            if !summary.telemetry_flushed || summary.wal_checkpoint.is_none() {
+                anyhow::bail!(
+                    "Monarr could not confirm database shutdown. Keep all database files together and check them before upgrading or restoring."
+                );
+            }
+            if summary.core_tasks_aborted > 0 {
+                tracing::warn!("Monarr closed both databases after some background tasks stopped early");
+            } else {
+                info!("Monarr stopped and closed both databases");
+            }
             Ok(())
         }
         Commands::Horizon { action } => {
@@ -4167,31 +4181,26 @@ fn write_cli_monarr_toml(path: &std::path::Path, content: &str) -> Result<String
     Ok(clean_path.display().to_string())
 }
 
-async fn shutdown_signal() {
-    let ctrl_c = async {
-        let _ = tokio::signal::ctrl_c().await;
-    };
-
+// Register Unix signals synchronously so a stop during startup is queued
+// even while the caller is still opening databases and starting listeners.
+fn shutdown_signal() -> std::io::Result<impl std::future::Future<Output = ()>> {
     #[cfg(unix)]
-    let terminate = async {
-        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-            Ok(mut sig) => {
-                sig.recv().await;
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut terminate = signal(SignalKind::terminate())?;
+        let mut interrupt = signal(SignalKind::interrupt())?;
+        Ok(async move {
+            tokio::select! {
+                _ = terminate.recv() => {},
+                _ = interrupt.recv() => {},
             }
-            Err(err) => {
-                tracing::warn!(error = %err, "failed installing SIGTERM handler; awaiting Ctrl-C only");
-                std::future::pending::<()>().await;
-            }
-        }
-    };
+        })
+    }
 
     #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
-
-    tokio::select! {
-        _ = ctrl_c => {},
-        _ = terminate => {},
-    }
+    Ok(async {
+        let _ = tokio::signal::ctrl_c().await;
+    })
 }
 
 #[cfg(feature = "bt-external")]

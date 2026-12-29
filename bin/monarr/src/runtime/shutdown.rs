@@ -53,12 +53,22 @@ impl MonarrRuntime {
         guard.push((name, handle));
     }
 
-    /// Bounded graceful shutdown guaranteed to complete within `budget` (clamped `<= 16s` so
-    /// container `docker stop -t 20` never escalates to SIGKILL):
-    /// 1. Stop all registered modules (~11/16 of budget, <= 11s).
-    /// 2. Cancel `core_cancel` and drain all non-module `core_tasks` (~3/16 of budget, <= 3s).
-    /// 3. Flush `telemetry_db` and truncate `monarr.db` WAL (~2/16 of budget, >= 2s reserved).
+    /// Stop the runtime but leave storage available to callers such as CLI commands.
     pub async fn shutdown(&self, budget: std::time::Duration) -> ShutdownSummary {
+        self.shutdown_inner(budget, false).await
+    }
+
+    /// Final daemon stop. Both database writers must finish and close, even if
+    /// another task still holds a clone of the runtime.
+    pub async fn shutdown_for_exit(&self, budget: std::time::Duration) -> ShutdownSummary {
+        self.shutdown_inner(budget, true).await
+    }
+
+    async fn shutdown_inner(
+        &self,
+        budget: std::time::Duration,
+        close_databases: bool,
+    ) -> ShutdownSummary {
         let started = std::time::Instant::now();
         let total_budget = budget
             .min(std::time::Duration::from_secs(16))
@@ -67,6 +77,9 @@ impl MonarrRuntime {
 
         let modules_budget = total_budget.mul_f64(11.0 / 16.0);
         let core_budget = total_budget.mul_f64(3.0 / 16.0);
+        // The last eighth belongs to the two SQLite writers, even if a
+        // defensive Swarm checkpoint or a core task runs out of time.
+        let drain_deadline = overall_deadline - total_budget.mul_f64(2.0 / 16.0);
 
         // LOW-SYS-1: Stop postprocess job intake at the start of Phase 1 so active
         // jobs drain concurrently with module shutdown (~13.1s total window at 15s)
@@ -87,12 +100,20 @@ impl MonarrRuntime {
         // Defensive bounded 8s drain + WAL truncate for Swarm (idempotent if already closed by Module::run).
         #[cfg(feature = "swarm")]
         {
-            let swarm_rem = overall_deadline
+            // Keep the core task budget too. Swarm imposes a 200 ms minimum
+            // internally, so enforce the actual cutoff around its future.
+            let swarm_deadline = drain_deadline - core_budget;
+            let swarm_rem = swarm_deadline
                 .saturating_duration_since(tokio::time::Instant::now())
                 .min(std::time::Duration::from_secs(
                     monarr_swarm::DEFAULT_SWARM_SHUTDOWN_DRAIN_SECS,
                 ));
-            self.swarm.shutdown_graceful(swarm_rem).await;
+            if tokio::time::timeout_at(swarm_deadline, self.swarm.shutdown_graceful(swarm_rem))
+                .await
+                .is_err()
+            {
+                warn!("Swarm checkpoint exceeded the module shutdown deadline");
+            }
         }
 
         // Phase 2: Cancel and drain all non-module core background tasks before WAL truncation.
@@ -101,87 +122,78 @@ impl MonarrRuntime {
             let mut guard = self.core_tasks.lock().await;
             std::mem::take(&mut *guard)
         };
-        let core_deadline = (tokio::time::Instant::now() + core_budget).min(overall_deadline);
+        let core_deadline = (tokio::time::Instant::now() + core_budget).min(drain_deadline);
         let mut core_tasks_drained = 0usize;
         let mut core_tasks_aborted = 0usize;
         for (name, mut handle) in tasks {
-            if handle.is_finished() {
-                let _ =
-                    tokio::time::timeout(std::time::Duration::from_millis(500), &mut handle).await;
-                core_tasks_drained += 1;
-                continue;
-            }
-            if tokio::time::timeout_at(core_deadline, &mut handle)
-                .await
-                .is_err()
-            {
-                if !handle.is_finished() {
+            match tokio::time::timeout_at(core_deadline, &mut handle).await {
+                Ok(Ok(())) => core_tasks_drained += 1,
+                Ok(Err(error)) => {
+                    warn!(task = name, %error, "core background task ended unexpectedly");
+                    core_tasks_aborted += 1;
+                }
+                Err(_) => {
                     warn!(
                         task = name,
-                        "core background task did not finish within shutdown budget; aborting"
+                        "core background task exceeded the shutdown deadline"
                     );
                     handle.abort();
                     core_tasks_aborted += 1;
-                } else {
-                    core_tasks_drained += 1;
                 }
-                let _ =
-                    tokio::time::timeout(std::time::Duration::from_millis(500), &mut handle).await;
-            } else {
-                core_tasks_drained += 1;
             }
         }
 
-        // Phase 3: Flush TelemetryDb coalescer and truncate monarr.db WAL under EXCLUSIVE locking.
-        let remaining = overall_deadline.saturating_duration_since(tokio::time::Instant::now());
-        let flush_budget = remaining
-            .mul_f64(0.5)
-            .max(std::time::Duration::from_millis(250));
-        let telemetry_flushed =
-            match tokio::time::timeout(flush_budget, self.telemetry_db.flush()).await {
-                Ok(Ok(())) => true,
-                Ok(Err(e)) => {
-                    warn!(error = %e, "telemetry_db coalescer flush on shutdown failed");
-                    false
-                }
-                Err(_) => {
-                    warn!("telemetry_db coalescer flush timed out during shutdown");
-                    false
-                }
-            };
-
-        let ckpt_budget = overall_deadline
-            .saturating_duration_since(tokio::time::Instant::now())
-            .max(std::time::Duration::from_millis(250));
-        let wal_checkpoint =
-            match tokio::time::timeout(ckpt_budget, self.db.checkpoint_truncate()).await {
-                Ok(Ok((busy, log, checkpointed))) => {
-                    if busy == 0 && checkpointed >= log {
-                        tracing::info!(
-                            busy,
-                            log,
-                            checkpointed,
-                            "SQLite WAL truncated on graceful shutdown"
-                        );
-                    } else {
-                        warn!(
+        // These writers use separate files and queues. Give both the remaining
+        // time, including when one of them stalls. Never extend the deadline for
+        // each late task or wait for the last runtime handle to be dropped.
+        let telemetry = async {
+            if close_databases {
+                self.telemetry_db.close_for_shutdown().await
+            } else {
+                self.telemetry_db.flush().await
+            }
+        };
+        let primary = async {
+            if close_databases {
+                self.db.close_for_shutdown().await
+            } else {
+                self.db.checkpoint_truncate().await
+            }
+        };
+        let (telemetry, primary) = tokio::join!(
+            tokio::time::timeout_at(overall_deadline, telemetry),
+            tokio::time::timeout_at(overall_deadline, primary),
+        );
+        let telemetry_flushed = match telemetry {
+            Ok(Ok(())) => true,
+            Ok(Err(error)) => {
+                warn!(%error, "telemetry database did not finish saving on shutdown");
+                false
+            }
+            Err(_) => {
+                warn!("telemetry database shutdown timed out");
+                false
+            }
+        };
+        let wal_checkpoint = match primary {
+            Ok(Ok(result @ (busy, log, checkpointed))) => {
+                if busy != 0 || checkpointed < log {
+                    warn!(
                         busy,
-                        log,
-                        checkpointed,
-                        "SQLite WAL checkpoint incomplete on shutdown (active reader/writer busy)"
+                        log, checkpointed, "SQLite checkpoint incomplete on shutdown"
                     );
-                    }
-                    Some((busy, log, checkpointed))
                 }
-                Ok(Err(e)) => {
-                    warn!(error = %e, "SQLite WAL checkpoint on shutdown failed");
-                    None
-                }
-                Err(_) => {
-                    warn!("SQLite WAL checkpoint timed out during shutdown");
-                    None
-                }
-            };
+                Some(result)
+            }
+            Ok(Err(error)) => {
+                warn!(%error, "main database did not finish saving on shutdown");
+                None
+            }
+            Err(_) => {
+                warn!("main database shutdown timed out");
+                None
+            }
+        };
 
         ShutdownSummary {
             core_tasks_drained,

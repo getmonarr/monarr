@@ -1,8 +1,10 @@
+use crate::actor::{close_writer, truncate_wal, ActorShutdown};
 use crate::GlobeFlowDeltaRow;
 use chrono::{DateTime, Utc};
 use monarr_core::{MonarrError, Result};
 use rusqlite::{params, Connection};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
 
@@ -58,20 +60,11 @@ struct TelemetryManagedConn {
     skip_drop_checkpoint: bool,
 }
 
-impl Drop for TelemetryManagedConn {
-    fn drop(&mut self) {
-        if self.is_file_backed && !self.skip_drop_checkpoint {
-            let _ = self
-                .conn
-                .execute_batch("PRAGMA optimize; PRAGMA wal_checkpoint(TRUNCATE);");
-        }
-    }
-}
-
 struct TelemetryActor {
     write_tx: Option<mpsc::Sender<TelemetryWriteOp>>,
     ctrl_tx: Option<mpsc::Sender<TelemetryCtrlMsg>>,
     join: Option<std::thread::JoinHandle<()>>,
+    shutdown: Arc<ActorShutdown>,
 }
 
 impl Drop for TelemetryActor {
@@ -79,7 +72,8 @@ impl Drop for TelemetryActor {
         self.ctrl_tx.take();
         self.write_tx.take();
         if let Some(handle) = self.join.take() {
-            if std::thread::current().id() != handle.thread().id() {
+            // A timed-out shutdown must not block again on a stalled writer.
+            if !self.shutdown.requested() && std::thread::current().id() != handle.thread().id() {
                 let _ = handle.join();
             }
         }
@@ -92,7 +86,7 @@ impl Drop for TelemetryActor {
 /// or Tokio's blocking pool.
 #[derive(Clone)]
 pub struct TelemetryDb {
-    actor: std::sync::Arc<TelemetryActor>,
+    actor: Arc<TelemetryActor>,
 }
 
 impl TelemetryDb {
@@ -200,7 +194,7 @@ impl TelemetryDb {
             skip_drop_checkpoint: true,
         })?;
         Ok(Self {
-            actor: std::sync::Arc::new(actor),
+            actor: Arc::new(actor),
         })
     }
 
@@ -515,7 +509,7 @@ impl TelemetryDb {
             skip_drop_checkpoint: false,
         })?;
         Ok(Self {
-            actor: std::sync::Arc::new(actor),
+            actor: Arc::new(actor),
         })
     }
 
@@ -555,17 +549,7 @@ impl TelemetryDb {
 
     pub async fn checkpoint_truncate(&self) -> Result<(i64, i64, i64)> {
         self.flush().await?;
-        self.with_conn(|conn| {
-            conn.query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, i64>(2)?,
-                ))
-            })
-            .map_err(|e| MonarrError::Database(e.to_string()))
-        })
-        .await
+        self.with_conn(|conn| truncate_wal(conn)).await
     }
 
     pub async fn backup_into(&self, dest: &Path) -> Result<()> {
@@ -692,6 +676,9 @@ impl TelemetryDb {
         let Some(sender) = self.actor.write_tx.as_ref() else {
             return;
         };
+        if self.actor.shutdown.requested() {
+            return;
+        }
         match sender.try_send(op) {
             Ok(()) => {}
             Err(mpsc::error::TrySendError::Full(_)) => {
@@ -709,15 +696,29 @@ impl TelemetryDb {
         }
     }
 
+    /// Stop intake on all clones, drain accepted work and release the exclusive
+    /// SQLite lock. A timeout only cancels the caller's wait, not the shutdown.
+    pub async fn close_for_shutdown(&self) -> Result<()> {
+        self.actor.shutdown.close().await.map(|_| ())
+    }
+
+    async fn send_ctrl(&self, msg: TelemetryCtrlMsg) -> Result<()> {
+        let closed = || MonarrError::Database("telemetry db actor closed".into());
+        if self.actor.shutdown.requested() {
+            return Err(closed());
+        }
+        let sender = self.actor.ctrl_tx.as_ref().ok_or_else(closed)?;
+        let permit = sender.reserve().await.map_err(|_| closed())?;
+        if self.actor.shutdown.requested() {
+            return Err(closed());
+        }
+        permit.send(msg);
+        Ok(())
+    }
+
     pub async fn flush(&self) -> Result<()> {
-        let Some(sender) = self.actor.ctrl_tx.as_ref() else {
-            return Err(MonarrError::Database("telemetry db actor closed".into()));
-        };
         let (ack_tx, ack_rx) = oneshot::channel();
-        sender
-            .send(TelemetryCtrlMsg::Flush(ack_tx))
-            .await
-            .map_err(|_| MonarrError::Database("telemetry coalescer channel closed".into()))?;
+        self.send_ctrl(TelemetryCtrlMsg::Flush(ack_tx)).await?;
         ack_rx
             .await
             .unwrap_or_else(|_| Err(MonarrError::Database("telemetry coalescer dropped".into())))
@@ -728,9 +729,6 @@ impl TelemetryDb {
         F: FnOnce(&mut Connection) -> Result<T> + Send + 'static,
         T: Send + 'static,
     {
-        let Some(sender) = self.actor.ctrl_tx.as_ref() else {
-            return Err(MonarrError::Database("telemetry db actor closed".into()));
-        };
         let (reply_tx, reply_rx) = oneshot::channel();
         let job = TelemetryJob {
             queued_at: Instant::now(),
@@ -739,10 +737,7 @@ impl TelemetryDb {
                 let _ = reply_tx.send(res);
             }),
         };
-        sender
-            .send(TelemetryCtrlMsg::Exec(job))
-            .await
-            .map_err(|_| MonarrError::Database("telemetry db actor channel closed".into()))?;
+        self.send_ctrl(TelemetryCtrlMsg::Exec(job)).await?;
         reply_rx
             .await
             .map_err(|_| MonarrError::Database("telemetry db actor dropped reply".into()))?
@@ -803,6 +798,8 @@ impl TelemetryActor {
         let (write_tx, mut write_rx) = mpsc::channel::<TelemetryWriteOp>(COALESCER_CAPACITY);
         let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<TelemetryCtrlMsg>(COALESCER_CTRL_CAPACITY);
 
+        let (shutdown, done) = ActorShutdown::new();
+        let stop = Arc::clone(&shutdown);
         let join = std::thread::Builder::new()
             .name("monarr-telemetry-actor".to_string())
             .stack_size(TELEMETRY_ACTOR_STACK_BYTES)
@@ -817,46 +814,44 @@ impl TelemetryActor {
                 let mut ctrl_open = true;
                 let mut write_open = true;
 
+                let mut draining = false;
+                let mut failed = false;
                 loop {
-                    if ctrl_open {
-                        loop {
-                            match ctrl_rx.try_recv() {
-                                Ok(msg) => handle_ctrl_msg(
-                                    &mut managed,
-                                    &mut write_rx,
-                                    &mut write_open,
-                                    &mut batch,
-                                    msg,
-                                ),
-                                Err(mpsc::error::TryRecvError::Empty) => break,
-                                Err(mpsc::error::TryRecvError::Disconnected) => {
-                                    ctrl_open = false;
-                                    break;
-                                }
-                            }
-                        }
+                    if !draining && stop.requested() {
+                        // Closing both receivers prevents new work while still allowing
+                        // accepted jobs and outstanding sender permits to drain.
+                        ctrl_rx.close();
+                        write_rx.close();
+                        draining = true;
                     }
-
                     if !ctrl_open && !write_open {
                         break;
                     }
 
                     enum Wake {
+                        Shutdown,
                         Ctrl(Option<TelemetryCtrlMsg>),
                         Write(Option<TelemetryWriteOp>),
                         Tick,
                     }
 
-                    let wake = rt.block_on(async {
-                        tokio::select! {
-                            biased;
-                            msg = ctrl_rx.recv(), if ctrl_open => Wake::Ctrl(msg),
-                            op = write_rx.recv(), if write_open => Wake::Write(op),
-                            _ = ticker.tick(), if !batch.is_empty() => Wake::Tick,
-                        }
-                    });
+                    let pending = ctrl_open.then(|| ctrl_rx.try_recv().ok()).flatten();
+                    let wake = if let Some(msg) = pending {
+                        Wake::Ctrl(Some(msg))
+                    } else {
+                        rt.block_on(async {
+                            tokio::select! {
+                                biased;
+                                _ = stop.wake.notified() => Wake::Shutdown,
+                                msg = ctrl_rx.recv(), if ctrl_open => Wake::Ctrl(msg),
+                                op = write_rx.recv(), if write_open => Wake::Write(op),
+                                _ = ticker.tick(), if !batch.is_empty() => Wake::Tick,
+                            }
+                        })
+                    };
 
-                    match wake {
+                    let ok = match wake {
+                        Wake::Shutdown => continue,
                         Wake::Ctrl(Some(msg)) => handle_ctrl_msg(
                             &mut managed,
                             &mut write_rx,
@@ -866,6 +861,7 @@ impl TelemetryActor {
                         ),
                         Wake::Ctrl(None) => {
                             ctrl_open = false;
+                            continue;
                         }
                         Wake::Write(Some(op)) => {
                             batch.push(op);
@@ -879,31 +875,44 @@ impl TelemetryActor {
                                     }
                                 }
                             }
-                            if batch.len() >= COALESCER_BATCH_MAX {
-                                apply_batch_logged(&mut managed.conn, &mut batch, "batch_full");
+                            if batch.len() < COALESCER_BATCH_MAX {
+                                continue;
                             }
+                            apply_batch_logged(&mut managed.conn, &mut batch, "batch_full")
                         }
                         Wake::Write(None) => {
                             write_open = false;
+                            continue;
                         }
-                        Wake::Tick => {
-                            if !batch.is_empty() {
-                                apply_batch_logged(&mut managed.conn, &mut batch, "tick");
-                            }
-                        }
-                    }
+                        Wake::Tick => apply_batch_logged(&mut managed.conn, &mut batch, "tick"),
+                    };
+                    // Earlier telemetry remains best effort. Never acknowledge a failed
+                    // batch from the terminal drain as a successful shutdown flush.
+                    failed |= !ok && stop.requested();
                 }
 
-                while let Ok(op) = write_rx.try_recv() {
-                    batch.push(op);
-                    if batch.len() >= COALESCER_BATCH_MAX {
-                        apply_batch_logged(&mut managed.conn, &mut batch, "shutdown_drain");
-                    }
-                }
                 if !batch.is_empty() {
-                    apply_batch_logged(&mut managed.conn, &mut batch, "shutdown_final");
+                    failed |= !apply_batch_logged(&mut managed.conn, &mut batch, "shutdown_final");
                 }
-                drop(managed);
+                if draining {
+                    let result = if managed.skip_drop_checkpoint {
+                        Err(MonarrError::Database(
+                            "not a telemetry service writer".into(),
+                        ))
+                    } else {
+                        close_writer(managed.conn, managed.is_file_backed)
+                    };
+                    let _ = done.send(match result {
+                        Ok(_) if failed => Err(MonarrError::Database(
+                            "telemetry shutdown flush failed".into(),
+                        )),
+                        result => result,
+                    });
+                } else if managed.is_file_backed && !managed.skip_drop_checkpoint {
+                    let _ = managed
+                        .conn
+                        .execute_batch("PRAGMA optimize; PRAGMA wal_checkpoint(TRUNCATE);");
+                }
             })
             .map_err(|e| {
                 MonarrError::Database(format!("failed spawning monarr-telemetry-actor: {e}"))
@@ -913,6 +922,7 @@ impl TelemetryActor {
             write_tx: Some(write_tx),
             ctrl_tx: Some(ctrl_tx),
             join: Some(join),
+            shutdown,
         })
     }
 }
@@ -923,7 +933,7 @@ fn handle_ctrl_msg(
     write_open: &mut bool,
     batch: &mut Vec<TelemetryWriteOp>,
     msg: TelemetryCtrlMsg,
-) {
+) -> bool {
     match msg {
         TelemetryCtrlMsg::Flush(ack) => {
             let mut flush_res = Ok(());
@@ -950,7 +960,9 @@ fn handle_ctrl_msg(
             if flush_res.is_ok() && !batch.is_empty() {
                 flush_res = apply_batch(&mut managed.conn, batch);
             }
+            let ok = flush_res.is_ok();
             let _ = ack.send(flush_res);
+            ok
         }
         TelemetryCtrlMsg::Exec(job) => {
             let wait_ms = job.queued_at.elapsed().as_millis();
@@ -958,11 +970,16 @@ fn handle_ctrl_msg(
                 tracing::warn!(wait_ms, "telemetry_db actor wait exceeded threshold");
             }
             (job.op)(&mut managed.conn);
+            true
         }
     }
 }
 
-fn apply_batch_logged(conn: &mut Connection, ops: &mut Vec<TelemetryWriteOp>, trigger: &str) {
+fn apply_batch_logged(
+    conn: &mut Connection,
+    ops: &mut Vec<TelemetryWriteOp>,
+    trigger: &str,
+) -> bool {
     let batch_len = ops.len();
     if let Err(err) = apply_batch(conn, ops) {
         ops.clear();
@@ -972,7 +989,9 @@ fn apply_batch_logged(conn: &mut Connection, ops: &mut Vec<TelemetryWriteOp>, tr
             error = %err,
             "telemetry_db batch write failed; samples dropped"
         );
+        return false;
     }
+    true
 }
 
 fn apply_batch(conn: &mut Connection, ops: &mut Vec<TelemetryWriteOp>) -> Result<()> {
@@ -1107,6 +1126,68 @@ mod tests {
     use super::*;
     use chrono::Duration as ChronoDuration;
     use tempfile::tempdir;
+
+    #[tokio::test]
+    async fn telemetry_shutdown_drains_and_releases_the_exclusive_connection() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("telemetry.db");
+        let db = TelemetryDb::open(&path).unwrap();
+        let retained = db.clone();
+        let (entered, waiting) = oneshot::channel();
+        let (resume, blocked) = std::sync::mpsc::channel();
+        let worker = db.clone();
+        let barrier = tokio::spawn(async move {
+            worker
+                .with_conn(move |_| {
+                    let _ = entered.send(());
+                    blocked.recv_timeout(Duration::from_secs(10)).unwrap();
+                    Ok(())
+                })
+                .await
+        });
+        waiting.await.unwrap();
+        let sample = TelemetryWriteOp::IndexerSample {
+            indexer_id: "shutdown".into(),
+            ok: true,
+            latency_ms: 10,
+            result_count: 1,
+            observed_at: Utc::now(),
+        };
+        // One full batch plus a partial batch waiting behind a blocked query.
+        for _ in 0..=COALESCER_BATCH_MAX {
+            db.enqueue(sample.clone());
+        }
+        let mut close = Box::pin(db.close_for_shutdown());
+        tokio::select! {
+            biased;
+            _ = &mut close => panic!("confirmed before the pending writes ran"),
+            _ = std::future::ready(()) => {}
+        }
+        retained.enqueue(sample);
+        assert!(retained.flush().await.is_err());
+        assert!(retained.with_conn(|_| Ok(())).await.is_err());
+        resume.send(()).unwrap();
+        barrier.await.unwrap().unwrap();
+        close.await.unwrap();
+
+        for suffix in ["-wal", "-shm", "-journal"] {
+            assert!(!dir
+                .path()
+                .join(format!("telemetry.db{suffix}"))
+                .try_exists()
+                .unwrap());
+        }
+        let reopened =
+            Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let count: i64 = reopened
+            .query_row(
+                "SELECT COUNT(*) FROM indexer_telemetry_samples",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, (COALESCER_BATCH_MAX + 1) as i64);
+    }
 
     #[tokio::test]
     async fn telemetry_db_uses_exclusive_wal_without_shm_batches_and_prunes() {

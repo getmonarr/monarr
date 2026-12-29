@@ -4,7 +4,7 @@ use rusqlite::{params, Connection};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, RwLock, Weak};
 use std::time::Duration;
 use uuid::Uuid;
@@ -151,14 +151,37 @@ pub(crate) struct ManagedConn {
     pub(crate) cached_inode_stats: Option<CachedInodeStats>,
 }
 
-impl Drop for ManagedConn {
-    fn drop(&mut self) {
-        if self.is_file_backed && !self.read_only && !self.skip_drop_optimize {
-            let _ = self
-                .conn
-                .execute_batch("PRAGMA optimize; PRAGMA wal_checkpoint(TRUNCATE);");
+type Checkpoint = (i64, i64, i64);
+
+pub(super) fn truncate_wal(conn: &Connection) -> Result<Checkpoint> {
+    conn.query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |row| {
+        Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+    })
+    .map_err(|e| MonarrError::Database(e.to_string()))
+}
+
+/// Only after all accepted jobs in both queues have run. Optimization can
+/// itself write pages, so it must run before the last checkpoint.
+pub(super) fn close_writer(conn: Connection, file_backed: bool) -> Result<Checkpoint> {
+    let checkpoint = if !conn.is_autocommit() {
+        // Closing would roll this transaction back. Never claim it was saved.
+        Err(MonarrError::Database("open transaction at shutdown".into()))
+    } else {
+        if file_backed {
+            let _ = conn.execute_batch("PRAGMA optimize;");
         }
+        truncate_wal(&conn)
+    };
+    conn.close().map_err(|(_, e)| {
+        MonarrError::Database(format!("closing SQLite connection failed: {e}"))
+    })?;
+    let result = checkpoint?;
+    if result != (0, 0, 0) && (file_backed || result != (0, -1, -1)) {
+        return Err(MonarrError::Database(format!(
+            "shutdown WAL checkpoint incomplete (busy, log, checkpointed): {result:?}"
+        )));
     }
+    Ok(result)
 }
 
 pub(crate) struct DbJob {
@@ -167,10 +190,50 @@ pub(crate) struct DbJob {
     op: Box<dyn FnOnce(&mut ManagedConn) + Send>,
 }
 
+/// Shared by the primary and telemetry writers. A separate wake cannot be
+/// blocked by a full queue or outstanding reservations. Only the first caller
+/// can request closure, and dropping that future cannot reopen either queue.
+pub(super) struct ActorShutdown {
+    requested: AtomicBool,
+    pub(super) wake: tokio::sync::Notify,
+    closed: std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<Result<Checkpoint>>>>,
+}
+
+impl ActorShutdown {
+    pub(super) fn new() -> (Arc<Self>, tokio::sync::oneshot::Sender<Result<Checkpoint>>) {
+        let (done, closed) = tokio::sync::oneshot::channel();
+        let shutdown = Arc::new(Self {
+            requested: AtomicBool::new(false),
+            wake: tokio::sync::Notify::new(),
+            closed: std::sync::Mutex::new(Some(closed)),
+        });
+        (shutdown, done)
+    }
+
+    pub(super) fn requested(&self) -> bool {
+        self.requested.load(Ordering::Acquire)
+    }
+
+    pub(super) async fn close(&self) -> Result<Checkpoint> {
+        let closed = self
+            .closed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .ok_or_else(|| MonarrError::Database("db actor already closing".into()))?;
+        self.requested.store(true, Ordering::Release);
+        self.wake.notify_one();
+        closed.await.map_err(|_| {
+            MonarrError::Database("db actor exited before confirming shutdown".into())
+        })?
+    }
+}
+
 pub(crate) struct DbActor {
     pub(crate) high_tx: Option<tokio::sync::mpsc::Sender<DbJob>>,
     pub(crate) normal_tx: Option<tokio::sync::mpsc::Sender<DbJob>>,
     join: Option<std::thread::JoinHandle<()>>,
+    shutdown: Arc<ActorShutdown>,
     pub(crate) recent_revisions: Arc<crate::catalog::Recent>,
     pub(crate) byte_verify_admission: RwLock<Arc<dyn ByteVerificationAdmission>>,
 }
@@ -180,7 +243,9 @@ impl Drop for DbActor {
         self.high_tx.take();
         self.normal_tx.take();
         if let Some(handle) = self.join.take() {
-            if std::thread::current().id() != handle.thread().id() {
+            // The terminal caller may have timed out waiting for a stalled writer.
+            // Never turn that bounded wait into a second, blocking join.
+            if !self.shutdown.requested() && std::thread::current().id() != handle.thread().id() {
                 let _ = handle.join();
             }
         }
@@ -197,6 +262,8 @@ impl DbActor {
         let (high_tx, mut high_rx) = mpsc::channel::<DbJob>(DB_ACTOR_HIGH_CAPACITY);
         let (normal_tx, mut normal_rx) = mpsc::channel::<DbJob>(DB_ACTOR_NORMAL_CAPACITY);
 
+        let (shutdown, done) = ActorShutdown::new();
+        let stop = Arc::clone(&shutdown);
         const MAX_CONSECUTIVE_HIGH_JOBS: u32 = 8;
 
         let join = std::thread::Builder::new()
@@ -206,8 +273,16 @@ impl DbActor {
                 let mut high_open = true;
                 let mut normal_open = true;
                 let mut high_streak: u32 = 0;
+                let mut draining = false;
 
                 loop {
+                    if !draining && stop.requested() {
+                        // Closing a receiver still permits reads of buffered jobs.
+                        // Drain both lanes even if a job's waiter was cancelled.
+                        high_rx.close();
+                        normal_rx.close();
+                        draining = true;
+                    }
                     let prefer_normal = high_streak >= MAX_CONSECUTIVE_HIGH_JOBS && normal_open;
                     let mut from_high = false;
 
@@ -286,6 +361,7 @@ impl DbActor {
                             },
                             (true, true) => {
                                 enum Wake {
+                                    Shutdown,
                                     High(Option<DbJob>),
                                     Normal(Option<DbJob>),
                                 }
@@ -293,6 +369,7 @@ impl DbActor {
                                     rt.block_on(async {
                                         tokio::select! {
                                             biased;
+                                            _ = stop.wake.notified() => Wake::Shutdown,
                                             msg = normal_rx.recv() => Wake::Normal(msg),
                                             msg = high_rx.recv() => Wake::High(msg),
                                         }
@@ -301,12 +378,14 @@ impl DbActor {
                                     rt.block_on(async {
                                         tokio::select! {
                                             biased;
+                                            _ = stop.wake.notified() => Wake::Shutdown,
                                             msg = high_rx.recv() => Wake::High(msg),
                                             msg = normal_rx.recv() => Wake::Normal(msg),
                                         }
                                     })
                                 };
                                 match wake {
+                                    Wake::Shutdown => continue,
                                     Wake::High(Some(job)) => {
                                         high_streak = high_streak.saturating_add(1);
                                         job
@@ -358,7 +437,16 @@ impl DbActor {
                     managed.last_hold_ms = hold_ms;
                     managed.last_caller = Some(job.caller);
                 }
-                drop(managed);
+                if draining {
+                    if managed.read_only || managed.skip_drop_optimize {
+                        let _ = done.send(Err(MonarrError::Database("not a service writer".into())));
+                    } else {
+                        let _ = done.send(close_writer(managed.conn, managed.is_file_backed));
+                    }
+                } else if managed.is_file_backed && !managed.read_only && !managed.skip_drop_optimize {
+                    // Ordinary last-handle drop remains best-effort.
+                    let _ = managed.conn.execute_batch("PRAGMA optimize; PRAGMA wal_checkpoint(TRUNCATE);");
+                }
             })
             .map_err(|e| MonarrError::Database(format!("failed spawning monarr-db-actor: {e}")))?;
 
@@ -366,6 +454,7 @@ impl DbActor {
             high_tx: Some(high_tx),
             normal_tx: Some(normal_tx),
             join: Some(join),
+            shutdown,
             recent_revisions: Arc::default(),
             byte_verify_admission: RwLock::new(Arc::new(StandaloneByteVerifyGate::default())),
         })
@@ -531,6 +620,9 @@ impl Database {
         let actor = Arc::clone(&self.actor);
         let claim = self.recovery_claim.clone();
         async move {
+            if actor.shutdown.requested() {
+                return Err(MonarrError::Database("db actor closed".into()));
+            }
             let tx = if high_priority {
                 actor.high_tx.as_ref().cloned()
             } else {
@@ -551,9 +643,14 @@ impl Database {
                     let _ = reply_tx.send(res);
                 }),
             };
-            tx.send(job)
+            let permit = tx
+                .reserve()
                 .await
                 .map_err(|_| MonarrError::Database("db actor channel closed".into()))?;
+            if actor.shutdown.requested() {
+                return Err(MonarrError::Database("db actor closed".into()));
+            }
+            permit.send(job);
             reply_rx
                 .await
                 .map_err(|_| MonarrError::Database("db actor dropped reply".into()))?
@@ -747,17 +844,15 @@ impl Database {
     }
 
     pub async fn checkpoint_truncate(&self) -> Result<(i64, i64, i64)> {
-        self.with_conn(|conn| {
-            conn.query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, i64>(2)?,
-                ))
-            })
-            .map_err(|e| MonarrError::Database(e.to_string()))
-        })
-        .await
+        self.with_conn(|conn| truncate_wal(conn)).await
+    }
+
+    /// Terminal service shutdown only. Stop intake on every clone, finish both
+    /// queues, then checkpoint and close SQLite before acknowledging success.
+    /// Call once under the service deadline. Cancelling the wait does not reopen
+    /// admissions. A memory database without a WAL can report (0, -1, -1).
+    pub async fn close_for_shutdown(&self) -> Result<(i64, i64, i64)> {
+        self.actor.shutdown.close().await
     }
 
     pub async fn backup_into(&self, dest: &Path) -> Result<()> {
@@ -928,6 +1023,90 @@ mod tests {
 
     fn db_err(err: rusqlite::Error) -> MonarrError {
         MonarrError::Database(err.to_string())
+    }
+
+    #[tokio::test]
+    async fn terminal_close_rejects_an_uncommitted_transaction() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("monarr.db");
+        let db = Database::open(&path)?;
+        db.with_conn(|conn| {
+            conn.execute_batch("BEGIN IMMEDIATE; CREATE TABLE unfinished(n INTEGER);")
+                .map_err(db_err)
+        })
+        .await?;
+        let err = db.close_for_shutdown().await.unwrap_err();
+        assert!(err.to_string().contains("open transaction"), "{err}");
+        let reopened =
+            Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .map_err(db_err)?;
+        let tables: i64 = reopened
+            .query_row(
+                "SELECT count(*) FROM sqlite_schema WHERE name='unfinished'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(db_err)?;
+        assert_eq!(tables, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn terminal_close_drains_queued_background_writes_with_a_retained_clone() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("monarr.db");
+        let db = Database::open(&path)?;
+        let retained = db.clone();
+        let (started, waiting) = tokio::sync::oneshot::channel();
+        let (release, barrier) = std::sync::mpsc::channel();
+        let blocker = tokio::spawn(db.with_conn(move |_| {
+            let _ = started.send(());
+            barrier.recv_timeout(Duration::from_secs(10)).unwrap();
+            Ok(())
+        }));
+        waiting.await.unwrap();
+
+        // Poll once with the actor blocked. The high-priority checkpoint will
+        // run before the background write, even though the write arrived first.
+        let mut write = Box::pin(db.with_conn_background(|conn| {
+            conn.execute_batch(
+                "CREATE TABLE shutdown_probe(n INTEGER);
+                 INSERT INTO shutdown_probe VALUES(42);",
+            )
+            .map_err(db_err)
+        }));
+        let mut checkpoint = Box::pin(db.checkpoint_truncate());
+        let mut close = Box::pin(db.close_for_shutdown());
+        tokio::select! {
+            biased;
+            _ = &mut write => panic!("write ran before release"),
+            _ = &mut checkpoint => panic!("checkpoint ran before release"),
+            _ = &mut close => panic!("closed before release"),
+            _ = std::future::ready(()) => {}
+        }
+        assert_eq!(
+            db.actor.normal_tx.as_ref().unwrap().capacity(),
+            DB_ACTOR_NORMAL_CAPACITY - 1
+        );
+        drop(write); // The accepted write survives cancellation of its waiter.
+        assert!(retained.with_conn(|_| Ok(())).await.is_err());
+        assert!(retained.with_conn_background(|_| Ok(())).await.is_err());
+        release.send(()).unwrap();
+        blocker.await.unwrap()?;
+        assert_eq!(checkpoint.await?, (0, 0, 0));
+        assert_eq!(close.await?, (0, 0, 0));
+        assert!(retained.with_conn(|_| Ok(())).await.is_err());
+        for suffix in ["-wal", "-shm", "-journal"] {
+            assert!(!tmp.path().join(format!("monarr.db{suffix}")).try_exists()?);
+        }
+        let reopened =
+            Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .map_err(db_err)?;
+        let value: i64 = reopened
+            .query_row("SELECT n FROM shutdown_probe", [], |r| r.get(0))
+            .map_err(db_err)?;
+        assert_eq!(value, 42);
+        Ok(())
     }
 
     fn cache_state(conn: &Connection) -> Result<(i64, i64)> {
