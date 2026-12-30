@@ -1248,12 +1248,15 @@ impl RetentionEngine {
             if active_queued_ids.contains(&cand.catalog_item_id) {
                 continue;
             }
-            let Some(media) = media_by_item.remove(&item.id) else {
+            let Some(mut media) = media_by_item.remove(&item.id) else {
                 continue;
             };
             if media.is_empty() {
                 continue;
             }
+            // Match `list_media_files(Some(id))` ordering (`ORDER BY path ASC`);
+            // `list_media_files(None)` returns `imported_at DESC, id DESC`.
+            media.sort_by(|a, b| a.path.cmp(&b.path));
             let cfg = self.current_cfg();
             let operation = Uuid::new_v4();
             let files = match tokio::task::spawn_blocking(move || -> Result<Vec<RecycleFile>> {

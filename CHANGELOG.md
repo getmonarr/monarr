@@ -6,6 +6,30 @@ Monarr follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ## [Unreleased]
 
+### Changed
+
+- **SQLite, storage & kernel performance (`monarr-db`, `monarr-kernel`, `monarr-storage`):**
+  - Switched the main database writer (`monarr.db`) to WAL `PRAGMA synchronous = NORMAL` (preserving `PRAGMA locking_mode = EXCLUSIVE` and zero `-shm` sidecars; `swarm.db` and `swarm_catalog.db` remain `synchronous = FULL`), set `PRAGMA analysis_limit = 400` before boot `PRAGMA optimize(0x10002)`, raised the prepared-statement cache capacity from 128 to 512, and routed heavy bulk reads through `with_conn_background` / `with_conn_background_map`.
+  - Added migration `0081` (`0081_transfer_hash_lookup_indexes.sql`) expression indexes for `LOWER(TRIM(info_hash))` on `transfer_bindings`, `transfer_file_bindings`, and `LOWER(info_hash)` on `blocklist_entries`; replaced dynamic `IN (?1..?N)` queries with static `json_each(?1)` batches (`ITEM_CHUNK = 64`), batched owner/slot lookups in `transfer_badge_inputs`, hoisted `prepare_cached` outside the VOD mapping upsert loop, and converted EPG pruning to set-based `json_each` `DELETE`/`UPDATE`.
+  - Added a 200 ms TTL cache to `MemoryPressureMonitor::pressure_level()` (bypassed for simulated overrides), removed duplicate host lowercasing in `HostRateLimiter`, and guarded `ArtworkStore::prune_if_over_quota` with an `AtomicBool` try-lock.
+- **Web, Edge, MCP & WASM UI performance (`monarr-web`, `monarr-edge`, `monarr-mcp`, `monarr-ui`):**
+  - Snapshotted `Arc<WebConfig>` once in `web_telemetry_middleware` and reused it via request extensions; short-circuited public routes before `seerr_auth_check()`.
+  - Scoped read-cache event invalidation so `TransferAdded`, `TransferCompleted`, and `TransferFailed` no longer wipe catalog, wanted, calendar, or globe caches; added `SingleFlightCache` slots for `library_artwork_enrichment`, `catalog_item_buckets`, and `library_tags` reused by filtered/paginated `GET /api/v1/library`.
+  - Cached MCP base tool JSON schemas in `OnceLock`; stored `Arc<CachedResponse>` in `EdgeCache` (eliminating `HeaderMap` clones under mutex) and skipped cache-key allocations on bypassed `/api/*`, `/mcp/*`, and `/ws/*` routes.
+  - Switched `monarr-ui` transfer rows and memos to `Arc<TransferRow>` (eliminating per-tick deep clones), precomputed lowercase search haystacks once on parse, eliminated `cb.forget()` JS `Closure` leaks on search debounce and toast expiry, and refreshed embedded `crates/monarr-web/src/ui/dist/` bundles.
+- **Runtime, automation & media I/O performance (`bin/monarr`, `monarr-arr`, `monarr-clients`, `monarr-guardian`, `monarr-horizon`, `monarr-indexers`, `monarr-livetv`, `monarr-maker`, `monarr-media`, `monarr-postprocess`, `monarr-scoring`, `monarr-swarm`, `monarr-transition`, `monarr-usenet`, `monarr-archive`):**
+  - Replaced repeated 3 s full SHA-256 re-hashing of unchanged completed archive directories in `archive_watch_inbox` with fingerprint/receipt metadata checks; offloaded directory scanning, `hash_verified_file`, `consume_stream` write+hash, Usenet hashing/copy, and swarm ingest torrent building/linking to `spawn_blocking`; added capped exponential backoff with jitter to archive lock contention and idle `fallback_imports` polling.
+  - Collapsed separate SHA-1 v1 and BEP-52 SHA-256 v2 reads in `monarr-maker::build_named_v2` into a single streaming pass; built the BEP-52 Merkle tree once per PoS challenge for `O(K log N)` proofs; pre-allocated NNTP article buffers and switched yEnc decode + CRC32 to single-pass chunked decoding; buffered RAR5 `vint` reads with `BufReader`; retained `DirEntry::file_type()` in `read_dir_entries_sorted` to avoid redundant `lstat` calls.
+  - Cached compiled regexes across `monarr-scoring` (`EXACT_REGEX_CACHE`), Radarr, YouTube, Horizon scrapers, LiveTV DVR rules, and `monarr-transition` JS harvesters; replaced nested linear scans with `HashMap`/`HashSet` lookups across Recyclarr, `IndexerRssRing`, `maintainerr`, Guardian orphan merging, DVR dedupe, and Reddit buzz matching; reused a pooled `reqwest::Client` in `monarr-clients::transfer_check`; parallelized Docker container inspection bounded by `MAX_PARALLEL_PROBES`; and batched `discover_all_sidecars` off-Tokio in `subtitle_module`.
+- **Developer build speed (`Cargo.toml`, `scripts/build_ui_wasm.sh`):**
+  - Configured `[profile.dev]` with `debug = "line-tables-only"` and `[profile.dev.package."*"]` with `debug = false` (inherited by `[profile.test]`), reducing `target/debug` footprint by ~84% on a full workspace build.
+  - Cached compiled `scripts/monarr_js.rs` and `scripts/monarr_css.rs` helper binaries under `$WASM_TARGET_DIR/helper-bin/` keyed by SHA-256 of `rustc --version` and source contents while keeping `wasm-opt`/`wasm-split` flags lossless.
+
+### Fixed
+
+- Preserved ascending `path` sort order in `RetentionEngine::queue_candidates` (`monarr-arr`) after switching from per-item `list_media_files(Some(id))` to bulk `list_media_files(None)`.
+- Removed unused `ExtractedInventory::target` and unread `CompletedChildSnapshot::entries` dead code in the torrent archive worker/watcher (`bin/monarr`), and gated test-only `all_tool_definitions` with `#[cfg(test)]` in `monarr-mcp`.
+
 ## [0.1.4] - 2026-12-29
 
 **Before upgrading**, use the new binary to run `monarr --config /path/to/monarr.toml helper-check` against your configuration. Its [dependency inventory](docs/OPERATIONS.md#check-your-dependencies) lists compiled features, configured clients and retired executables without printing connection details. Review the [runtime migration checklist](docs/OPERATIONS.md#upgrading-the-runtime) for changes to models, subtitles, Calibre and worker isolation.

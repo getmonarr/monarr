@@ -82,7 +82,7 @@ The settings below are keys inside `[modules]`. Client credentials, storage perm
 - Use `monarr explain-release "Example.Film.2026.1080p.BluRay" --profile default` to inspect parsing and scoring. With `maker`, `monarr make-torrent --help` covers source tags, piece sizes and protocol versions.
 - Run `monarr mcp` for stdio. HTTP requires both `[web].enable_mcp_http` and `[mcp].enable_http`, with `[mcp].http_path` defaulting to `/mcp`. Keep `[mcp].read_only` on while testing. Review the [agent guide](MCP_AND_API_AGENT_GUIDE.md) before allowing changes.
 - For a separate reverse proxy, validate its own configuration with `monarr --config /etc/monarr-edge/edge.toml edge --check`. The [service unit](../deploy/monarr-edge.service) describes process isolation, certificate paths and the upstream listener.
-- The browser bundle is built [separately](../scripts/build_ui_wasm.sh) and embedded in the web server. [Bundle checks](../bin/xtask/src/bundle.rs) cap compressed startup assets at 2 MiB and the on-demand globe and loader at 64 KiB.
+- The browser bundle is built [separately](../scripts/build_ui_wasm.sh) and embedded in the web server. The build script caches its compiled `monarr_js` and `monarr_css` helper binaries under `$WASM_TARGET_DIR/helper-bin/` keyed by `rustc --version` and source SHA-256. [Bundle checks](../bin/xtask/src/bundle.rs) cap compressed startup assets at 2 MiB and the on-demand globe and loader at 64 KiB.
 
 ## Workspace map
 

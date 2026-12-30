@@ -155,18 +155,6 @@ impl ExtractedInventory {
         Ok(())
     }
 
-    async fn target(&mut self, root: &Path, name: &str, max_files: usize) -> Result<PathBuf> {
-        self.claim(name, max_files)?;
-        let dest = root.join(name);
-        if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent).await?;
-            if parent.canonicalize()? != parent {
-                return Err(policy("redirected archive parent"));
-            }
-        }
-        Ok(dest)
-    }
-
     fn record_verified(
         &mut self,
         name: &str,

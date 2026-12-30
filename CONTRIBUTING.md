@@ -28,7 +28,7 @@ cargo fetch --locked
 cargo check --locked -p monarr --bin monarr
 ```
 
-For multiple worktrees, you can share an absolute `CARGO_TARGET_DIR` and optionally use `RUSTC_WRAPPER=sccache`. The UI build respects `CARGO_TARGET_DIR` and otherwise uses `target-wasm/`. Keep build caches out of Git.
+For multiple worktrees, you can share an absolute `CARGO_TARGET_DIR` and optionally use `RUSTC_WRAPPER=sccache`. The [workspace manifest](Cargo.toml) sets `[profile.dev]` to `debug = "line-tables-only"` and `[profile.dev.package."*"]` to `debug = false` (inherited by `[profile.test]`) to keep debug artifacts small and linking fast. The UI build respects `CARGO_TARGET_DIR` (otherwise `target-wasm/`) and caches its compiled `monarr_js`/`monarr_css` helper binaries under `$WASM_TARGET_DIR/helper-bin/`. Keep build caches out of Git.
 
 ## Run checks for your change
 
@@ -73,7 +73,7 @@ cargo clippy --locked --manifest-path tools/tear/Cargo.toml --all-targets -- -D 
 
 ### Workspace tests
 
-Run the daemon tests serially to limit contention for exclusive SQLite locks. Setting the debug profiles to zero reduces memory use during compilation.
+Run the daemon tests serially to limit contention for exclusive SQLite locks. `[profile.dev]` already limits debug info to line tables for workspace crates and disables it for dependencies; setting both debug profiles to `0` reduces memory use further in CI.
 
 ```bash
 export CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0

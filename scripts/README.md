@@ -20,7 +20,7 @@ Run these commands from the **repository root**. Start with the local checks. Th
 
 ## Build the UI and map assets
 
-- [build_ui_wasm.sh](build_ui_wasm.sh) builds Monarr, Globe and Swarm with `wasm-bindgen` and Binaryen. It splits Operations and Settings into on-demand modules, checks JavaScript and WebAssembly when Node is available, then validates the staged bundle. Docker’s UI stage uses `--skip-xtask-bundle` because the builder checks the result separately.
+- [build_ui_wasm.sh](build_ui_wasm.sh) builds Monarr, Globe and Swarm with `wasm-bindgen` and Binaryen. It caches its compiled `monarr_js` and `monarr_css` helper binaries under `$WASM_TARGET_DIR/helper-bin/` keyed by `rustc --version` and source SHA-256, splits Operations and Settings into on-demand modules, checks JavaScript and WebAssembly when Node is available, then validates the staged bundle. Docker’s UI stage uses `--skip-xtask-bundle` because the builder checks the result separately.
 - [monarr_css.rs](monarr_css.rs), [monarr_js.rs](monarr_js.rs) and [monarr_wasm.rs](monarr_wasm.rs) handle minification, split dependencies and packaging. See [UI setup and gzip limits](../CONTRIBUTING.md#ui-and-site-checks) and the [Chromium smoke test](../tests/browser/csp-smoke.mjs).
 - [build_fiber_atlas.py](build_fiber_atlas.py) reads the committed `world_land.bin` mask, writes `world_fiber.bin` and verifies the resulting routes offline. Compare the [three map file digests](../THIRD_PARTY_NOTICES.md#verify-the-committed-files) after an intentional update.
 
