@@ -1017,9 +1017,17 @@ pub(crate) fn is_public_seerr_compat_route(method: &Method, path: &str, nested: 
     }
 }
 
-fn is_media_public_info_route(method: &Method, path: &str) -> bool {
+pub(crate) fn is_media_public_info_route(method: &Method, path: &str) -> bool {
     matches!(*method, Method::GET | Method::HEAD)
         && path.eq_ignore_ascii_case("/media/System/Info/Public")
+}
+
+pub(crate) fn is_jellyfin_prelogin_route(method: &Method, path: &str) -> bool {
+    (*method == Method::POST && path.eq_ignore_ascii_case("/media/Users/AuthenticateByName"))
+        || (matches!(*method, Method::GET | Method::HEAD | Method::POST)
+            && path.eq_ignore_ascii_case("/media/System/Ping"))
+        || (matches!(*method, Method::GET | Method::HEAD)
+            && path.eq_ignore_ascii_case("/media/Users/Public"))
 }
 
 fn has_jellyfin_auth_credential(headers: &HeaderMap, query: Option<&str>) -> bool {
@@ -2032,7 +2040,8 @@ pub(crate) async fn session_rbac_middleware(
         } else if is_media_public_info_route(&method, &path)
             || (cookie_tok.is_none()
                 && principal.is_none()
-                && has_jellyfin_auth_credential(req.headers(), req.uri().query()))
+                && (is_jellyfin_prelogin_route(&method, &path)
+                    || has_jellyfin_auth_credential(req.headers(), req.uri().query())))
         {
             // Let MediaServerEngine / jellyfin_livetv_router perform their own fail-closed
             // Jellyfin/Emby/LiveTV credential verification without internal session bypass.
@@ -9987,5 +9996,286 @@ mod tests {
                 "admin route {method} {admin_uri} must stay 403 for playback requester"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn jellyfin_prelogin_passthrough_token_auth_and_rate_limiting_end_to_end() {
+        use crate::auth::INTERNAL_SESSION_AUTH_HEADER;
+        use axum::body::{to_bytes, Body};
+        use axum::extract::ConnectInfo;
+        use axum::http::{header, HeaderMap, Request, StatusCode};
+        use axum::response::IntoResponse;
+        use std::net::SocketAddr;
+        use tower::ServiceExt;
+
+        #[derive(Default)]
+        struct JellyfinGateControl;
+
+        #[async_trait::async_trait]
+        impl monarr_kernel::ControlPlane for JellyfinGateControl {
+            async fn status_json(&self) -> Result<Value> {
+                Ok(json!({ "ok": true }))
+            }
+            async fn list_modules(&self) -> Vec<monarr_core::ModuleDescriptor> {
+                Vec::new()
+            }
+            async fn toggle_module(
+                &self,
+                id: monarr_core::ModuleId,
+                _enabled: bool,
+            ) -> Result<monarr_core::ModuleDescriptor> {
+                Err(MonarrError::ModuleNotCompiled(id))
+            }
+            async fn get_redacted_config(&self) -> Result<Value> {
+                Ok(json!({}))
+            }
+            async fn patch_config(&self, _patch: Value) -> Result<Value> {
+                Ok(json!({}))
+            }
+            async fn seerr_auth_check(&self) -> Result<Value> {
+                Ok(json!({
+                    "enabled": true,
+                    "setup_required": false,
+                    "users_total": 1,
+                }))
+            }
+            async fn require_module_enabled(&self, _id: monarr_core::ModuleId) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        fn has_valid_jf_token(headers: &HeaderMap, query: Option<&str>) -> bool {
+            for h in ["x-emby-token", "x-mediabrowser-token"] {
+                if headers
+                    .get(h)
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|s| s.trim() == "jf-tok-123")
+                {
+                    return true;
+                }
+            }
+            for h in ["authorization", "x-emby-authorization"] {
+                if headers
+                    .get(h)
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|s| s.contains("Token=\"jf-tok-123\""))
+                {
+                    return true;
+                }
+            }
+            query.is_some_and(|q| {
+                url::form_urlencoded::parse(q.as_bytes())
+                    .any(|(k, v)| k.eq_ignore_ascii_case("api_key") && v == "jf-tok-123")
+            })
+        }
+
+        let ctrl: Arc<dyn monarr_kernel::ControlPlane> = Arc::new(JellyfinGateControl);
+        let media_stub = axum::Router::new()
+            .route(
+                "/System/Ping",
+                axum::routing::get(|headers: HeaderMap| async move {
+                    assert!(
+                        !headers.contains_key(INTERNAL_SESSION_AUTH_HEADER),
+                        "pre-login Ping must not receive INTERNAL_SESSION_AUTH_HEADER"
+                    );
+                    "\"Monarr\""
+                })
+                .post(|headers: HeaderMap| async move {
+                    assert!(!headers.contains_key(INTERNAL_SESSION_AUTH_HEADER));
+                    "\"Monarr\""
+                }),
+            )
+            .route(
+                "/Users/Public",
+                axum::routing::get(|headers: HeaderMap| async move {
+                    assert!(!headers.contains_key(INTERNAL_SESSION_AUTH_HEADER));
+                    axum::Json(json!([]))
+                }),
+            )
+            .route(
+                "/Users/AuthenticateByName",
+                axum::routing::post(
+                    |headers: HeaderMap, axum::Json(body): axum::Json<Value>| async move {
+                        assert!(
+                            !headers.contains_key(INTERNAL_SESSION_AUTH_HEADER),
+                            "AuthenticateByName must be authenticated by MediaServerEngine itself"
+                        );
+                        if body["Username"] == json!("maya") && body["Pw"] == json!("correct-horse")
+                        {
+                            axum::Json(json!({
+                                "AccessToken": "jf-tok-123",
+                                "User": { "Id": "u-fam", "Name": "maya" }
+                            }))
+                            .into_response()
+                        } else {
+                            (StatusCode::UNAUTHORIZED, "invalid credentials").into_response()
+                        }
+                    },
+                ),
+            )
+            .route(
+                "/Users/Me",
+                axum::routing::get(|headers: HeaderMap, uri: axum::http::Uri| async move {
+                    assert!(!headers.contains_key(INTERNAL_SESSION_AUTH_HEADER));
+                    if has_valid_jf_token(&headers, uri.query()) {
+                        axum::Json(json!({ "Id": "u-fam", "Name": "maya" })).into_response()
+                    } else {
+                        (StatusCode::UNAUTHORIZED, "invalid token").into_response()
+                    }
+                }),
+            );
+
+        let app = crate::build_router(
+            WebAppState {
+                cfg: crate::WebConfig {
+                    auth_token: Some(SecretString::new("admin-boot-secret")),
+                    auth_bypass_local_lan: false,
+                    auth_max_failures: 3,
+                    auth_ban_secs: 120,
+                    ..Default::default()
+                },
+                control: ctrl,
+                mcp: None,
+                events: crate::EventBus::default(),
+            },
+            Some(media_stub),
+        );
+
+        let client_ok = SocketAddr::from(([192, 168, 1, 70], 54000));
+        let client_brute = SocketAddr::from(([198, 51, 100, 88], 54001));
+        let jf_prelogin_hdr =
+            "MediaBrowser Client=\"Swiftfin\", Device=\"AppleTV\", DeviceId=\"tv-1\", Version=\"1.2\"";
+
+        // 1. Pre-login GET/POST /media/System/Ping & GET /media/Users/Public pass through when web.auth_token is configured.
+        for (method, uri) in [
+            ("GET", "/media/System/Ping"),
+            ("POST", "/media/System/Ping"),
+            ("GET", "/media/Users/Public"),
+        ] {
+            let mut req = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header(header::AUTHORIZATION, jf_prelogin_hdr)
+                .body(Body::empty())
+                .unwrap();
+            req.extensions_mut().insert(ConnectInfo(client_ok));
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::OK,
+                "{method} {uri} must return 200"
+            );
+        }
+
+        // Protected Jellyfin routes without Token= remain blocked at 401 by session_rbac_middleware.
+        let mut unauth_me = Request::builder()
+            .uri("/media/Users/Me")
+            .header(header::AUTHORIZATION, jf_prelogin_hdr)
+            .body(Body::empty())
+            .unwrap();
+        unauth_me.extensions_mut().insert(ConnectInfo(client_ok));
+        assert_eq!(
+            app.clone().oneshot(unauth_me).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        // 2. POST /media/Users/AuthenticateByName succeeds (200) and subsequent X-Emby-Token, MediaBrowser Token=, and ?api_key= calls pass.
+        let mut login_ok = Request::builder()
+            .method("POST")
+            .uri("/media/Users/AuthenticateByName")
+            .header(header::AUTHORIZATION, jf_prelogin_hdr)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({ "Username": "maya", "Pw": "correct-horse" }).to_string(),
+            ))
+            .unwrap();
+        login_ok.extensions_mut().insert(ConnectInfo(client_ok));
+        let login_resp = app.clone().oneshot(login_ok).await.unwrap();
+        assert_eq!(login_resp.status(), StatusCode::OK);
+        let login_json: Value =
+            serde_json::from_slice(&to_bytes(login_resp.into_body(), 8192).await.unwrap()).unwrap();
+        assert_eq!(login_json["AccessToken"], json!("jf-tok-123"));
+
+        for (hdr_name, hdr_val, uri) in [
+            (Some("x-emby-token"), Some("jf-tok-123"), "/media/Users/Me"),
+            (
+                Some("x-mediabrowser-token"),
+                Some("jf-tok-123"),
+                "/media/Users/Me",
+            ),
+            (
+                Some("authorization"),
+                Some("MediaBrowser Client=\"Swiftfin\", Device=\"AppleTV\", DeviceId=\"tv-1\", Version=\"1.2\", Token=\"jf-tok-123\""),
+                "/media/Users/Me",
+            ),
+            (
+                Some("x-emby-authorization"),
+                Some("MediaBrowser Client=\"Swiftfin\", Device=\"AppleTV\", DeviceId=\"tv-1\", Version=\"1.2\", Token=\"jf-tok-123\""),
+                "/media/Users/Me",
+            ),
+            (None, None, "/media/Users/Me?api_key=jf-tok-123"),
+        ] {
+            let mut b = Request::builder().uri(uri);
+            if let (Some(k), Some(v)) = (hdr_name, hdr_val) {
+                b = b.header(k, v);
+            }
+            let mut req = b.body(Body::empty()).unwrap();
+            req.extensions_mut().insert(ConnectInfo(client_ok));
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "expected 200 for {uri} ({hdr_name:?})");
+        }
+
+        // 3. Brute-force 401 rate-limiting covers AuthenticateByName (even without Authorization header)
+        // and X-Emby-Token failures, and pre-login Ping 200 does NOT reset the failure counter.
+        for attempt in 0..2 {
+            let mut bad_login = Request::builder()
+                .method("POST")
+                .uri("/media/Users/AuthenticateByName")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "Username": "maya", "Pw": format!("wrong-{attempt}") }).to_string(),
+                ))
+                .unwrap();
+            bad_login.extensions_mut().insert(ConnectInfo(client_brute));
+            assert_eq!(
+                app.clone().oneshot(bad_login).await.unwrap().status(),
+                StatusCode::UNAUTHORIZED
+            );
+        }
+        let mut mid_ping = Request::builder()
+            .uri("/media/System/Ping")
+            .header("x-emby-authorization", jf_prelogin_hdr)
+            .body(Body::empty())
+            .unwrap();
+        mid_ping.extensions_mut().insert(ConnectInfo(client_brute));
+        assert_eq!(
+            app.clone().oneshot(mid_ping).await.unwrap().status(),
+            StatusCode::OK
+        );
+
+        let mut bad_tok = Request::builder()
+            .uri("/media/Users/Me")
+            .header("x-emby-token", "forged-token")
+            .body(Body::empty())
+            .unwrap();
+        bad_tok.extensions_mut().insert(ConnectInfo(client_brute));
+        assert_eq!(
+            app.clone().oneshot(bad_tok).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        // 4th attempt from client_brute is now locked out with 429 Too Many Requests + Retry-After.
+        let mut locked = Request::builder()
+            .method("POST")
+            .uri("/media/Users/AuthenticateByName")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({ "Username": "maya", "Pw": "correct-horse" }).to_string(),
+            ))
+            .unwrap();
+        locked.extensions_mut().insert(ConnectInfo(client_brute));
+        let locked_resp = app.clone().oneshot(locked).await.unwrap();
+        assert_eq!(locked_resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(locked_resp.headers().contains_key(header::RETRY_AFTER));
     }
 }

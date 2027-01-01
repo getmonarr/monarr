@@ -412,7 +412,8 @@ fn is_body_login_route(method: &axum::http::Method, path: &str) -> bool {
                 | "/seerr/api/v1/auth/jellyfin"
                 | "/seerr/api/v1/auth/reset-password"
                 | "/sabnzbd/api"
-        ) || path.starts_with("/seerr/api/v1/auth/reset-password/"))
+        ) || path.starts_with("/seerr/api/v1/auth/reset-password/")
+            || path.eq_ignore_ascii_case("/media/Users/AuthenticateByName"))
 }
 
 fn request_presented_auth_credential(headers: &HeaderMap, query: Option<&str>) -> bool {
@@ -421,10 +422,19 @@ fn request_presented_auth_credential(headers: &HeaderMap, query: Option<&str>) -
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| !v.trim().is_empty())
         || auth::extract_session_cookie(headers).is_some()
-        || headers
-            .get("x-api-key")
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| !v.trim().is_empty())
+        || [
+            "x-api-key",
+            "x-emby-token",
+            "x-mediabrowser-token",
+            "x-emby-authorization",
+        ]
+        .iter()
+        .any(|name| {
+            headers
+                .get(*name)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| !v.trim().is_empty())
+        })
     {
         return true;
     }
@@ -655,7 +665,9 @@ pub(crate) async fn local_lan_auth_middleware(
 
     let req_method = req.method().clone();
     let req_path = req.uri().path().to_string();
-    let is_public_route = auth::is_public_unauth_route(&req_method, &req_path);
+    let is_public_route = auth::is_public_unauth_route(&req_method, &req_path)
+        || auth::is_media_public_info_route(&req_method, &req_path)
+        || auth::is_jellyfin_prelogin_route(&req_method, &req_path);
     let presented_cred = request_presented_auth_credential(req.headers(), req.uri().query());
 
     let mut resp = next.run(req).await;
@@ -666,10 +678,12 @@ pub(crate) async fn local_lan_auth_middleware(
         .remove(INTERNAL_AUTH_FAILED_HEADER)
         .and_then(|v| v.to_str().ok().map(|s| s.trim() == "1"))
         .unwrap_or(false);
-    let login_succeeded = req_method == axum::http::Method::POST
-        && req_path == "/api/v1/auth/login"
-        && resp.status().is_success()
-        && resp.headers().contains_key(header::SET_COOKIE);
+    let login_succeeded = resp.status().is_success()
+        && ((req_method == axum::http::Method::POST
+            && req_path == "/api/v1/auth/login"
+            && resp.headers().contains_key(header::SET_COOKIE))
+            || (req_method == axum::http::Method::POST
+                && req_path.eq_ignore_ascii_case("/media/Users/AuthenticateByName")));
     let authenticated_success = resp.status().is_success()
         && !handler_flagged_auth_failed
         && (login_succeeded || (!is_public_route && presented_cred));
