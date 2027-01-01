@@ -82,11 +82,10 @@ RUNTIME_BASE="${MONARR_RUNTIME_BASE:-monarr:runtime-20261228}"
 
 | Option when building the base | Effect |
 |---|---|
-| `--runtime-bundle DIR` | Installs optional multilingual GGML weights or `base.apr` and `small.apr`. Include regular model files and `SHA256SUMS` only. Omit the option if no models are needed. |
 | `MONARR_FFMPEG=false` | Omits FFmpeg. The default is `true` for compatibility with additional media and hardware. [Check supported workflows](../../docs/NATIVE_MEDIA.md) first. |
 | `MONARR_USENET_SANDBOX=true` | Includes Bubblewrap for hosts that allow user namespaces. Native workers use Landlock and seccomp on supported Linux hosts. Remove the obsolete `MONARR_USENET_TOOLS` flag. |
 
-Both `full` and `nas-mediacenter` include [native speech](../../docs/NATIVE_SPEECH.md). Linux uses Rust matrix kernels. Keep BLAS, Metal and whisper-cli out of the image. Native Apple Silicon builds can use Metal. See the [benchmark and caption checks](../../docs/SPEECH_BENCHMARK.md). The [networkless Usenet worker](../../docker-compose.usenet.yml) uses the same Monarr executable.
+The [networkless Usenet worker](../../docker-compose.usenet.yml) uses the same Monarr executable.
 
 The script flattens the base with `docker create`, `docker export` and `docker import` to avoid accumulating binary layers and the observed ZFS file-zeroing issue with multi-stage copies. Confirm `RUNTIME_BASE_READY` reports one layer.
 
@@ -101,7 +100,7 @@ If reusing a verified base, set `RUNTIME_BASE` to its tag. Use the same host and
 
 [Staging](stage-image.sh) checks free Docker space before and after the build (1,024 MiB minimum by default) and refuses an existing deployment lock in the remote deployment directory. The candidate must have two layers and the expected base digest.
 
-A read-only container with networking disabled, all capabilities dropped and `no-new-privileges` checks the `/monarr` digest, FFmpeg policy, model checksums and absence of retired programs. Confirm `STAGED_IMAGE_OK` and keep the bundle with its recorded `image-id`.
+A read-only container with networking disabled, all capabilities dropped and `no-new-privileges` checks the `/monarr` digest, FFmpeg policy and absence of retired programs. Confirm `STAGED_IMAGE_OK` and keep the bundle with its recorded `image-id`.
 
 ## Check for active work
 

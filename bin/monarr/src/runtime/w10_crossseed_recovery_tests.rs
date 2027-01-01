@@ -443,7 +443,6 @@ fn make_runtime_cfg(
     cfg.general.data_dir = root.to_path_buf();
     cfg.general.db_path = Some(root.join("monarr.db"));
     cfg.general.lock_runtime_mutations = false;
-    cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
     cfg.modules.bt_external = true;
     cfg.modules.crossseed = true;
     cfg.modules.guardian = true;

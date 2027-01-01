@@ -13,19 +13,17 @@ Use a Monarr build with the `web` feature. To use Help, keep `web = true` under 
 assistant_native_incidents = true
 assistant_builtin_diagnosis = true
 assistant_auto_triage = false
-assistant_auto_repair = false
-assistant_allow_ui_merge = false
 ```
 
-Omit `assistant_ollama` when using built-in rules. Startup rejects conflicting providers, a disabled local incident queue, automatic repair or repository merge permissions. A configured `assistant_url` stays unused in this mode. Choosing another backend requires an explicit configuration change and restart.
+Omit `assistant_ollama` when using built-in rules. Startup rejects conflicting providers or a disabled local incident queue. Choosing another backend requires an explicit configuration change and restart.
 
-The file controls the built-in switch. When it is on, older saved provider, repair and merge settings cannot override it. Monarr preserves those settings for installations still using their existing assistant.
+The file controls the built-in switch. When it is on, older saved provider settings cannot override it.
 
 Keep `assistant_auto_triage = false` for manual diagnosis. To also diagnose eligible warnings from Monarr automatically, set it to `true`. Existing incident cooldown and hourly limits still apply. The selected mode does not turn on automatic reporting.
 
 ## Check a problem
 
-Open **Help → Assistant and TV alerts**. Describe the symptom in **Your question** and choose **Check symptoms**. Try a short error code first. A response should suggest what to inspect without applying a change.
+Open **Help → Local diagnosis and TV alerts**. Describe the symptom in **Your question** and choose **Check symptoms**. Try a short error code first. A response should suggest what to inspect without applying a change.
 
 | Example symptom | Check before retrying |
 | --- | --- |
@@ -45,8 +43,8 @@ The authenticated `GET /api/v1/assistant/status` endpoint reports `builtin_diagn
 
 For a manual investigation, send `{"force":true,"title":"Storage alert","summary":"ENOSPC"}` to `POST /api/v1/assistant/auto-remediate`. A queued request returns HTTP 202. If supplied, `approved_revision` must be a positive integer and `approval_expires_at_epoch` must be an integer Unix timestamp in seconds. Omit optional fields to use the defaults. An expired request requires a new review and retry.
 
-Sidecar installation, authentication, model downloads, configuration writes and repair requests are unavailable. The optional IRC bridge skips assistant-generated summaries. Separate TV gateway endpoints are independent.
+Local diagnosis is read-only. Separate TV gateway endpoints are independent.
 
-## Keep an existing assistant
+## Optional local Ollama diagnosis
 
-Leave `assistant_builtin_diagnosis` false for existing deployments. An explicitly configured `assistant_ollama` still uses its selected endpoint and model. A sidecar can still provide its existing services when configured. Failure of an explicit provider never selects built-in rules automatically.
+Leave `assistant_builtin_diagnosis` false to use an explicitly configured `assistant_ollama` endpoint and model on your local host. Failure of an explicit provider never selects built-in rules automatically.

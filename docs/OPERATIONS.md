@@ -66,7 +66,7 @@ Custom Usenet completion hooks run an operator-supplied program. They use Bubble
 ### Upgrading the runtime
 
 1. Rebuild the daemon and any Usenet worker from the same revision. Remove `MONARR_USENET_TOOLS`. Old archive and PAR2 executable selectors migrate to the built-in workers. Verify the actual isolation mode before releasing held jobs.
-2. Remove `MONARR_WHISPER_CLI` and old helper executables from the model bundle. A stale executable override holds speech jobs. Keep compatible weights. Review [subtitle sync settings](NATIVE_SUBTITLE_SYNC.md), particularly the opt-in for audio matching.
+2. Review [subtitle sync settings](NATIVE_SUBTITLE_SYNC.md), particularly the opt-in for audio matching.
 3. Reconcile any pending [Calibre deliveries](NATIVE_CALIBRE.md) before switching to server uploads. Local catalog access remains read-only. Check [FFmpeg coverage](NATIVE_MEDIA.md#before-removing-ffmpeg) before omitting the package.
 4. Keep existing qBittorrent and [Transmission routes](TRANSMISSION_INTEGRATION.md). A configured host VPN can use [live interface checks](QBITTORRENT_INTEGRATION.md#using-an-existing-host-vpn). Gluetun remains available for the isolated container topology.
 5. For optional services, review [direct feeds](NATIVE_INDEXERS.md), [built-in diagnosis](NATIVE_ASSISTANT.md) and [local schedule review](RUST_CONSOLIDATION.md#local-schedule-review). Changing diagnosis backend requires a restart. External providers remain explicitly selectable.
@@ -85,9 +85,7 @@ monarr --config /path/to/monarr.toml helper-check
 
 - `runtime.compiled` shows the features built into this executable. `runtime.file_config` shows what the settings file requests, including counts for qBittorrent and Transmission and any optional worker, browser, diagnosis or schedule integrations. To check connected clients and saved routes, use the running daemon’s authenticated `GET /api/v1/transfers/routing` or run `monarr --config /path/to/monarr.toml bt-route` with the daemon stopped. The routing report can contain private tracker names.
 - `runtime.retired_executables` lists programs Monarr no longer launches. The older `helpers` array remains available. Its FFprobe and PAR2 entries stay disabled. The FFmpeg slot reflects the first enabled group in the order below. A missing executable does not disable native operations.
-- `runtime.ffmpeg` checks each enabled group separately. Playback, transcode and integrity use `mediaserver.ffmpeg_bin`, Live TV uses `arr.live_tv.ffmpeg_bin` and speech checks for feeds use `arr.feeds.ffmpeg_bin`. The command can run `-version` and hash each distinct setting once. Use a trusted configuration file.
-- `runtime.compiled.speech_metal` shows whether the executable contains the Apple Silicon speech backend. `runtime.environment.speech_backend` reports `auto`, `cpu`, `metal` or `invalid` for an unsupported value. This check does not initialize the GPU. Use the [caption workflow](SPEECH_BENCHMARK.md#check-the-caption-workflow) with `--backend metal` to verify a device.
-- `runtime.environment` reports whether the current process has `MONARR_CAPTION_FFMPEG`, `MONARR_WHISPER_MODELS` or `MONARR_WHISPER_CLI` set, even to an empty value. Run the check in the same environment as the daemon. It never opens the model directory or probes a caption override. If `retired_whisper_cli_override_set` is true, unset the variable and restart before using native transcription.
+- `runtime.ffmpeg` checks each enabled group separately. Playback, transcode and integrity use `mediaserver.ffmpeg_bin`, Live TV uses `arr.live_tv.ffmpeg_bin` and feeds use `arr.feeds.ffmpeg_bin`. The command can run `-version` and hash each distinct setting once. Use a trusted configuration file.
 
 The inventory does not expose paths, URLs, credentials or tracker names. It does not start a client, download model weights or contact an external service.
 
@@ -100,7 +98,7 @@ docker compose -f docker-compose.yml -f docker-compose.native.yml build monarr
 docker compose -f docker-compose.yml -f docker-compose.native.yml up -d monarr
 ```
 
-The equivalent Docker build target is `runtime-native`. Its default tag in Compose is `monarr:native-local`. The image uses the same mounts, numeric PUID/PGID, startup command and Rust health check. Set `MONARR_NATIVE_IMAGE` to use a different tag. Mount any transcription weights read-only at `/opt/monarr-models`. On a fresh image volume, the default entrypoint assigns the root-owned `/data` directory to PUID and PGID. It leaves existing non-root ownership in place. If you supply a bind mount or override the container user, ensure that user can write the mounted directories.
+The equivalent Docker build target is `runtime-native`. Its default tag in Compose is `monarr:native-local`. The image uses the same mounts, numeric PUID/PGID, startup command and Rust health check. Set `MONARR_NATIVE_IMAGE` to use a different tag. On a fresh image volume, the default entrypoint assigns the root-owned `/data` directory to PUID and PGID. It leaves existing non-root ownership in place. If you supply a bind mount or override the container user, ensure that user can write the mounted directories.
 
 This target has no shell, package manager, FFmpeg or Bubblewrap. Use external qBittorrent and Transmission instances as usual. Local archive processing needs supported kernel isolation. You can append `-f docker-compose.usenet.yml` to the Compose commands for a networkless worker after [preparing the private work directory](USENET_AND_RUNTIME_PLAN.md). Use the standard image for external hooks, compatibility tools or hardware acceleration. Switching image targets keeps existing data and settings. Avoid running two daemons against the same database.
 
@@ -110,8 +108,6 @@ The default images include FFmpeg for hardware encoding and workflows the Rust e
 
 - [Native media processing](NATIVE_MEDIA.md) covers stream inventories, supported YouTube downloads, caption embedding, audio and video conversion, and full decoding. Test a representative sample from your own library before omitting the fallback. Unsupported playback or conversion can fail without it. A missing decoder leaves an integrity check inconclusive.
 - Use [native browser playback](NATIVE_PLAYBACK.md) for supported HLS and MP4 clients. Keep the hardware-specific driver and FFmpeg setup when a device encoder is selected. The [benchmark](MEDIA_BENCHMARK.md) measures CPU work and output quality on generated media.
-- Mount a read-only model directory at `MONARR_WHISPER_MODELS` for [native speech](NATIVE_SPEECH.md). Full and NAS media-center builds support APR and multilingual GGML models. Choose a checkpoint that fits the worker's memory allowance.
-- Use a release build for transcription. The daemon budgets two CPU threads for one speech job. On Apple Silicon the default also uses Metal when available. Choose [`MONARR_SPEECH_BACKEND=cpu`](NATIVE_SPEECH.md#choose-the-processor) to reserve the GPU for other jobs. Memory needs depend on the checkpoint and backend. The [speech benchmark](SPEECH_BENCHMARK.md) covers model loading, decoding and caption output. Its reference executables are only used by developers.
 - [Calibre inspection](NATIVE_CALIBRE.md) opens a local catalog read-only. Adding an approved EPUB requires an existing book and the configured Content Server.
 
 ### Configure a reverse proxy
@@ -486,6 +482,5 @@ allowance stays reserved until reconciliation.
 * [Native DVR](NATIVE_DVR.md) can retain a validated transport stream or remux supported broadcasts to MP4 and MKV. Choose `dvr_remux_format = "ts"` for additional tracks or changing programs.
 * Feed downloads can use the cookie vault or a private Netscape cookie file for the YouTube watch page. Keep this file outside shared media folders. Choose either embedded creator captions or WebVTT sidecars.
 * Public YouTube caption jobs fetch creator or automatic WebVTT tracks directly. An unavailable track returns an error.
-* Build with `--features native-speech` and supply a [supported speech model](NATIVE_SPEECH.md) under `MONARR_WHISPER_MODELS`. The worker tries Rust audio extraction first.
 
 For website maintainers, `cargo run --locked -p xtask -- website` checks and stages the static site locally. Deployment is separate.

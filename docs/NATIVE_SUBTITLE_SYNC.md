@@ -1,6 +1,6 @@
 # Adjust subtitle timing
 
-[Documentation](README.md) · [Generate captions from audio](NATIVE_SPEECH.md) · [Playback captions](NATIVE_PLAYBACK.md#captions)
+[Documentation](README.md) · [Playback captions](NATIVE_PLAYBACK.md#captions)
 
 Open **Subtitles** on a title, choose a video or episode and expand **Manage** on the separate subtitle file. Keep a backup before choosing **Adjust timing**. Monarr compares when lines appear with a text track in the same file or with activity in the soundtrack. Strong matches change timestamp tokens only. If the evidence is weak, the file stays as it was. No ALASS, ffsubsync, FFmpeg or ffprobe process runs for subtitle sync.
 

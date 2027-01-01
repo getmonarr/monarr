@@ -460,20 +460,6 @@ impl MonarrRuntime {
                                     {
                                         if !recipients.is_empty() {
                                             let db_clone = email_db.clone();
-                                            let summarize = bcfg.summarize_with_assistant
-                                                && !cfg_snapshot.web.assistant_builtin_diagnosis;
-                                            let assistant_url = cfg_snapshot
-                                                .web
-                                                .assistant_url
-                                                .clone()
-                                                .unwrap_or_else(|| "http://127.0.0.1:8788".into());
-                                            let own_nick = cfg_snapshot
-                                                .racer
-                                                .irc_networks
-                                                .iter()
-                                                .find(|n| n.name.eq_ignore_ascii_case(&network))
-                                                .map(|n| n.nick.clone())
-                                                .unwrap_or_else(|| "testusr".into());
                                             in_flight_emails.spawn(async move {
                                                 let thread_id: String =
                                                     uuid::Uuid::new_v4().simple().to_string()[..8]
@@ -500,24 +486,6 @@ impl MonarrRuntime {
                                                 let slice_start =
                                                     context_lines.len().saturating_sub(keep_n);
                                                 let tail_ctx = &context_lines[slice_start..];
-                                                let ai_summary = if summarize {
-                                                    crate::email::summarize_irc_context_via_assistant(
-                                                        &assistant_url,
-                                                        &json!({
-                                                            "network": network,
-                                                            "channel": channel,
-                                                            "nick": own_nick,
-                                                            "sender": sender,
-                                                            "is_direct_message": is_direct_message,
-                                                            "trigger_message": message,
-                                                            "context_lines": tail_ctx,
-                                                        }),
-                                                    )
-                                                    .await
-                                                    .ok()
-                                                } else {
-                                                    None
-                                                };
 
                                                 let rendered =
                                                     crate::email_template::render_irc_bridge_email(
@@ -527,7 +495,7 @@ impl MonarrRuntime {
                                                         is_direct_message,
                                                         &message,
                                                         tail_ctx,
-                                                        ai_summary.as_deref(),
+                                                        None,
                                                         &thread_id,
                                                     );
                                                 let domain = from_addr

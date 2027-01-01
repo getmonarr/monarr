@@ -50,13 +50,10 @@ pub(crate) use ws::{
 };
 
 use crate::assistant_proxy::{
-    api_assistant_auth_start, api_assistant_auth_status, api_assistant_auth_submit,
-    api_assistant_auto_remediate, api_assistant_config_get, api_assistant_config_set,
-    api_assistant_diagnose, api_assistant_incidents, api_assistant_incidents_dismiss,
-    api_assistant_incidents_merge, api_assistant_incidents_retry,
-    api_assistant_incidents_verification, api_assistant_install, api_assistant_install_status,
-    api_assistant_ollama_pull, api_assistant_repair, api_assistant_status, api_tv_alerts_clear,
-    api_tv_alerts_clear_all, api_tv_alerts_create, api_tv_alerts_list, resolved_assistant_url,
+    api_assistant_auto_remediate, api_assistant_config_get, api_assistant_diagnose,
+    api_assistant_incidents, api_assistant_incidents_dismiss, api_assistant_incidents_retry,
+    api_assistant_status, api_tv_alerts_clear, api_tv_alerts_clear_all, api_tv_alerts_create,
+    api_tv_alerts_list,
 };
 use crate::handlers_core::{
     api_config_get, api_config_patch, api_cutover_readiness, api_invites_create, api_invites_list,
@@ -75,18 +72,17 @@ use crate::handlers_ecosystem::{
     api_horizon_resolve_conflict, api_horizon_set_title_state, api_horizon_status,
     api_horizon_sync, api_horizon_track_title, api_livetv_channel_upsert, api_livetv_channels,
     api_livetv_import_m3u, api_livetv_m3u, api_livetv_xmltv, api_onboarding_irc_bridge,
-    api_onboarding_provision_irc_bridge, api_onboarding_status, api_onboarding_test_summary,
-    api_transition_artifacts, api_transition_cutover, api_transition_discover,
-    api_transition_parity, api_transition_rollback, api_transition_secrets, api_transition_shadow,
-    api_transition_status, api_youtube_channel_add, api_youtube_channel_delete,
-    api_youtube_channel_grab_all, api_youtube_channel_poll_one, api_youtube_channel_update,
-    api_youtube_channels_bulk_select, api_youtube_channels_list, api_youtube_grab,
-    api_youtube_grab_wanted, api_youtube_oauth_config, api_youtube_oauth_device_poll,
-    api_youtube_oauth_device_start, api_youtube_oauth_disconnect, api_youtube_oauth_web_callback,
-    api_youtube_oauth_web_start, api_youtube_poll_all, api_youtube_queue_run,
-    api_youtube_search_wanted, api_youtube_status, api_youtube_sync_subscriptions,
-    api_youtube_video_action, api_youtube_video_channel, api_youtube_videos_list,
-    asset_oauth_callback_js,
+    api_onboarding_provision_irc_bridge, api_onboarding_status, api_transition_artifacts,
+    api_transition_cutover, api_transition_discover, api_transition_parity,
+    api_transition_rollback, api_transition_secrets, api_transition_shadow, api_transition_status,
+    api_youtube_channel_add, api_youtube_channel_delete, api_youtube_channel_grab_all,
+    api_youtube_channel_poll_one, api_youtube_channel_update, api_youtube_channels_bulk_select,
+    api_youtube_channels_list, api_youtube_grab, api_youtube_grab_wanted, api_youtube_oauth_config,
+    api_youtube_oauth_device_poll, api_youtube_oauth_device_start, api_youtube_oauth_disconnect,
+    api_youtube_oauth_web_callback, api_youtube_oauth_web_start, api_youtube_poll_all,
+    api_youtube_queue_run, api_youtube_search_wanted, api_youtube_status,
+    api_youtube_sync_subscriptions, api_youtube_video_action, api_youtube_video_channel,
+    api_youtube_videos_list, asset_oauth_callback_js,
 };
 use crate::handlers_media::{
     api_activity_blocklist, api_activity_blocklist_delete, api_activity_history,
@@ -193,10 +189,7 @@ pub fn build_router_with_swarm_torznab(
     extra_media_router: Option<Router>,
     swarm_torznab: Option<Arc<dyn prowlarr_routes::parity_ext::SwarmTorznabProvider>>,
 ) -> Router {
-    let web_tel = Arc::new(WebTelemetryState::with_runtime(
-        state.events.clone(),
-        resolved_assistant_url(&state.cfg),
-    ));
+    let web_tel = Arc::new(WebTelemetryState::with_runtime(state.events.clone()));
     build_router_with_telemetry_live_config_and_livetv_and_swarm(
         state,
         extra_media_router,
@@ -213,10 +206,7 @@ pub fn build_router_with_livetv(
     extra_media_router: Option<Router>,
     extra_livetv_router: Option<Router>,
 ) -> Router {
-    let web_tel = Arc::new(WebTelemetryState::with_runtime(
-        state.events.clone(),
-        resolved_assistant_url(&state.cfg),
-    ));
+    let web_tel = Arc::new(WebTelemetryState::with_runtime(state.events.clone()));
     build_router_with_telemetry_live_config_and_livetv(
         state,
         extra_media_router,
@@ -232,10 +222,7 @@ pub fn build_router_with_live_config(
     extra_media_router: Option<Router>,
     live_web_cfg: Arc<tokio::sync::RwLock<WebConfig>>,
 ) -> Router {
-    let web_tel = Arc::new(WebTelemetryState::with_runtime(
-        state.events.clone(),
-        resolved_assistant_url(&state.cfg),
-    ));
+    let web_tel = Arc::new(WebTelemetryState::with_runtime(state.events.clone()));
     build_router_with_telemetry_live_config_and_livetv(
         state,
         extra_media_router,
@@ -825,33 +812,8 @@ fn build_router_with_telemetry_live_config_and_livetv_and_swarm(
         )
         .route("/api/v1/events/recent", get(api_events_recent))
         .route("/api/v1/assistant/status", get(api_assistant_status))
-        .route(
-            "/api/v1/assistant/config",
-            get(api_assistant_config_get).post(api_assistant_config_set),
-        )
-        .route("/api/v1/assistant/install", post(api_assistant_install))
-        .route(
-            "/api/v1/assistant/install/status",
-            get(api_assistant_install_status),
-        )
-        .route(
-            "/api/v1/assistant/auth/start",
-            post(api_assistant_auth_start),
-        )
-        .route(
-            "/api/v1/assistant/auth/submit",
-            post(api_assistant_auth_submit),
-        )
-        .route(
-            "/api/v1/assistant/auth/status",
-            get(api_assistant_auth_status),
-        )
-        .route(
-            "/api/v1/assistant/ollama/pull",
-            post(api_assistant_ollama_pull),
-        )
+        .route("/api/v1/assistant/config", get(api_assistant_config_get))
         .route("/api/v1/assistant/diagnose", post(api_assistant_diagnose))
-        .route("/api/v1/assistant/repair", post(api_assistant_repair))
         .route("/api/v1/assistant/incidents", get(api_assistant_incidents))
         .route(
             "/api/v1/assistant/auto-remediate",
@@ -864,14 +826,6 @@ fn build_router_with_telemetry_live_config_and_livetv_and_swarm(
         .route(
             "/api/v1/assistant/incidents/retry",
             post(api_assistant_incidents_retry),
-        )
-        .route(
-            "/api/v1/assistant/incidents/{id}/verification",
-            post(api_assistant_incidents_verification),
-        )
-        .route(
-            "/api/v1/assistant/incidents/{id}/merge",
-            post(api_assistant_incidents_merge),
         )
         .route(
             "/api/v1/tv-alerts",
@@ -904,10 +858,6 @@ fn build_router_with_telemetry_live_config_and_livetv_and_swarm(
         .route(
             "/api/v1/onboarding/irc-bridge/provision",
             post(api_onboarding_provision_irc_bridge),
-        )
-        .route(
-            "/api/v1/onboarding/test-summary",
-            post(api_onboarding_test_summary),
         )
         .route("/api/v1/youtube/status", get(api_youtube_status))
         .route(
@@ -1394,10 +1344,7 @@ impl Module for WebServerModule {
             None => tokio::net::TcpListener::bind(&self.state.cfg.bind_addr).await?,
         };
         let addr = listener.local_addr()?;
-        let web_tel = Arc::new(WebTelemetryState::with_runtime(
-            self.state.events.clone(),
-            resolved_assistant_url(&self.state.cfg),
-        ));
+        let web_tel = Arc::new(WebTelemetryState::with_runtime(self.state.events.clone()));
         let tel_listener = Arc::clone(&web_tel);
         let mut rx = self.state.events.subscribe();
         let cancel_ev = cancel.clone();

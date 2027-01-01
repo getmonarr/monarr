@@ -108,8 +108,6 @@ fn runtime_dependencies(cfg: &MonarrConfig) -> serde_json::Value {
             "archive": cfg!(feature = "archive"),
             "usenet": cfg!(feature = "usenet"),
             "subtitle_sync": cfg!(feature = "media-subtitles"),
-            "speech": cfg!(feature = "native-speech"),
-            "speech_metal": cfg!(all(feature = "native-speech", target_os = "macos", target_arch = "aarch64")),
             "calibre": cfg!(feature = "media-books"),
             "playback": cfg!(feature = "mediaserver"),
             "live_tv": cfg!(feature = "live-tv"),
@@ -136,12 +134,7 @@ fn runtime_dependencies(cfg: &MonarrConfig) -> serde_json::Value {
         },
         // Expose only fixed choices and override flags. Checking a path or
         // running a program supplied by the environment is outside this probe.
-        "environment": {
-            "caption_ffmpeg_override_set": std::env::var_os("MONARR_CAPTION_FFMPEG").is_some(),
-            "speech_backend": monarr_probe::decode::speech_backend().unwrap_or("invalid"),
-            "speech_models_override_set": std::env::var_os("MONARR_WHISPER_MODELS").is_some(),
-            "retired_whisper_cli_override_set": std::env::var_os("MONARR_WHISPER_CLI").is_some()
-        },
+        "environment": {},
         "retired_executables": [
             "ffprobe", "yt-dlp", "deno", "whisper-cli", "alass", "ffsubsync",
             "calibredb", "bsdtar", "par2", "setsid"
@@ -570,7 +563,10 @@ mod tests {
         assert_eq!(file["qbittorrent_instances"], 1);
         assert_eq!(file["qbittorrent_vpn_guard_instances"], 1);
         assert_eq!(file["schedule_review"], "built_in");
-        assert_eq!(info["compiled"]["speech"], cfg!(feature = "native-speech"));
+        assert_eq!(
+            info["compiled"]["subtitle_sync"],
+            cfg!(feature = "media-subtitles")
+        );
         assert!(!info.to_string().contains("private-"));
     }
 

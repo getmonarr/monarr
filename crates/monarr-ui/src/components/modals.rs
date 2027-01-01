@@ -2485,13 +2485,7 @@ fn detail_drawer(app: AppState) -> AnyView {
                                 })],
                             );
                         }
-                        render_subtitles_drawer_tab(
-                            app,
-                            id_for_art.get_value(),
-                            kind_sv.with_value(|kind| {
-                                matches!(kind.as_str(), "tv" | "series" | "show" | "shows")
-                            }),
-                        )
+                        render_subtitles_drawer_tab(app, id_for_art.get_value())
                     }),
                 );
 
@@ -2811,7 +2805,7 @@ pub(crate) mod ui_kit {
     }
 }
 
-fn render_subtitles_drawer_tab(app: AppState, item_id: String, series: bool) -> AnyView {
+fn render_subtitles_drawer_tab(app: AppState, item_id: String) -> AnyView {
     let id_sv = StoredValue::new(item_id);
     let data = dom::sig_null();
     let track_epoch = RwSignal::new(0u64);
@@ -3083,11 +3077,6 @@ fn render_subtitles_drawer_tab(app: AppState, item_id: String, series: bool) -> 
     k::div(
         "stack",
         vec![
-            if series {
-                captions::whole_show(app, id_sv, data, languages, local_tick)
-            } else {
-                sk::empty()
-            },
             prof_card,
             k::dyn_v(Box::new(move || {
                 if searching.get() {
@@ -4389,52 +4378,6 @@ fn find_add_modal(app: AppState) -> AnyView {
             )
         }),
     )
-}
-
-pub(crate) fn incident_str<'a>(inc: &'a Value, key: &str) -> &'a str {
-    let top = s_field(inc, &[key]);
-    if !top.is_empty() {
-        return top;
-    }
-    inc.get("repair").map(|r| s_field(r, &[key])).unwrap_or("")
-}
-
-pub(crate) fn incident_pr_number(inc: &Value, pr_url: &str) -> i64 {
-    let top = i_field(inc, &["pr_number"]);
-    if top > 0 {
-        return top;
-    }
-    let rep = inc
-        .get("repair")
-        .map(|r| i_field(r, &["pr_number"]))
-        .unwrap_or(0);
-    if rep > 0 {
-        return rep;
-    }
-    if let Some((_, tail)) = pr_url.rsplit_once("/pull/") {
-        let digits: String = tail.chars().take_while(|c| c.is_ascii_digit()).collect();
-        if let Ok(n) = digits.parse::<i64>() {
-            if n > 0 {
-                return n;
-            }
-        }
-    }
-    0
-}
-
-pub(crate) fn incident_has_pr(inc: &Value) -> (String, i64, bool) {
-    let pr_url = incident_str(inc, "pr_url").to_string();
-    let pr_number = incident_pr_number(inc, &pr_url);
-    let has_pr = !pr_url.is_empty() || pr_number > 0;
-    (pr_url, pr_number, has_pr)
-}
-
-pub(crate) fn is_reviewable_pr(status: &str, has_pr: bool) -> bool {
-    has_pr
-        && matches!(
-            status,
-            "pr_open" | "verifying" | "verified_pass" | "verified_fail" | "remediated"
-        )
 }
 
 fn mentions_seeding_policy(text: &str) -> bool {

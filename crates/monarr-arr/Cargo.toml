@@ -9,7 +9,6 @@ license.workspace = true
 workspace = true
 
 [features]
-native-speech = []
 default = ["all"]
 all = [
     "sonarr",

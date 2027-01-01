@@ -249,7 +249,6 @@ pub fn run(mut args: Vec<OsString>) -> Result<()> {
                 | "archive-sandbox-probe"
                 | "media-transcode"
                 | "calibre-inspect"
-                | "speech-worker"
         )
     {
         let explicit = args

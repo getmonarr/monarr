@@ -1,7 +1,6 @@
 //! Request/WebSocket telemetry, route normalization, host RSS lookup, and active error triage.
 
 use crate::arr_compat;
-use crate::assistant_proxy::{assistant_json_post, resolved_assistant_url};
 use crate::middleware::{
     check_auth, check_ws_query_token, has_proxy_forwarding_header, is_local_lan_ip, json_err,
     EffectiveWebConfig,
@@ -112,24 +111,37 @@ impl ClientErrorBody {
             }
         };
         self.kind = Some(
-            match self.kind.as_deref() {
-                Some(
-                    kind @ ("wasm_ui_error" | "api_error" | "error" | "unhandledrejection"
-                    | "client_error"),
-                ) => kind,
-                _ => "client_error",
-            }
-            .to_owned(),
+            self.kind
+                .as_deref()
+                .filter(|k| {
+                    matches!(
+                        *k,
+                        "wasm_ui_error"
+                            | "api_error"
+                            | "error"
+                            | "unhandledrejection"
+                            | "client_error"
+                    )
+                })
+                .unwrap_or("client_error")
+                .to_owned(),
         );
         self.source = Some(
-            match self.source.as_deref() {
-                Some(
-                    src @ ("app.js" | "monarr-ui" | "monarr-ui.js" | "monarr-player.js"
-                    | "monarr-reader.js" | "monarr-boot.js"),
-                ) => src,
-                _ => "browser",
-            }
-            .to_owned(),
+            self.source
+                .as_deref()
+                .filter(|s| {
+                    matches!(
+                        *s,
+                        "app.js"
+                            | "monarr-ui"
+                            | "monarr-ui.js"
+                            | "monarr-player.js"
+                            | "monarr-reader.js"
+                            | "monarr-boot.js"
+                    )
+                })
+                .unwrap_or("browser")
+                .to_owned(),
         );
         let tab = self.tab.as_deref().unwrap_or_default().trim();
         let tab = tab
@@ -207,26 +219,24 @@ pub(crate) struct WebTelemetryState {
     pub(crate) ws_errors: AtomicU64,
     ws_conn_sem: Arc<Semaphore>,
     pub(crate) auto_remediate_enabled: AtomicBool,
-    auto_repair_allowed: AtomicBool,
     auto_triage_allowed: AtomicBool,
     remediate_semaphore: Arc<Semaphore>,
     events: Option<EventBus>,
-    assistant_url: String,
     pub(crate) native_incidents:
         std::sync::OnceLock<std::sync::Weak<dyn monarr_kernel::ControlPlane>>,
     pub(crate) buffers: Mutex<TelemetryBuffers>,
 }
 
 impl WebTelemetryState {
-    pub(crate) fn with_runtime(events: EventBus, assistant_url: String) -> Self {
-        Self::new_inner(Some(events), assistant_url)
+    pub(crate) fn with_runtime(events: EventBus) -> Self {
+        Self::new_inner(Some(events))
     }
 
     pub(crate) fn try_acquire_ws_permit(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
         Arc::clone(&self.ws_conn_sem).try_acquire_owned().ok()
     }
 
-    fn new_inner(events: Option<EventBus>, assistant_url: String) -> Self {
+    fn new_inner(events: Option<EventBus>) -> Self {
         Self {
             started_at: Instant::now(),
             started_utc: chrono::Utc::now().to_rfc3339(),
@@ -246,11 +256,9 @@ impl WebTelemetryState {
             ws_errors: AtomicU64::new(0),
             ws_conn_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_WS_CONNECTIONS)),
             auto_remediate_enabled: AtomicBool::new(true),
-            auto_repair_allowed: AtomicBool::new(false),
             auto_triage_allowed: AtomicBool::new(true),
             remediate_semaphore: Arc::new(Semaphore::new(1)),
             events,
-            assistant_url,
             native_incidents: Default::default(),
             buffers: Mutex::new(TelemetryBuffers::default()),
         }
@@ -558,8 +566,7 @@ fn capture_site_error(
             && cooldown_ok
             && hour_budget_ok
             && entry.remediation_stage != "researching_and_planning";
-        let dispatch = (force_remediate || auto_ok)
-            && (tel.native_incidents.get().is_some() || !tel.assistant_url.is_empty());
+        let dispatch = (force_remediate || auto_ok) && tel.native_incidents.get().is_some();
         let snap = entry.clone();
         (snap.count, dispatch, snap)
     };
@@ -617,6 +624,12 @@ fn spawn_auto_remediate(tel: Arc<WebTelemetryState>, entry: ActiveErrorEntry, fo
 
     tokio::spawn(async move {
         let _permit = permit;
+        let Some(weak) = tel.native_incidents.get() else {
+            return;
+        };
+        let Some(control) = weak.upgrade() else {
+            return;
+        };
         let mut body = json!({
             "fingerprint": entry.fingerprint,
             "severity": entry.severity,
@@ -632,39 +645,17 @@ fn spawn_auto_remediate(tel: Arc<WebTelemetryState>, entry: ActiveErrorEntry, fo
             "route_or_tab": entry.route_or_tab,
             "message": entry.message,
             "count": entry.count,
-            "apply": tel.auto_repair_allowed.load(Ordering::Relaxed),
-            "auto_repair": tel.auto_repair_allowed.load(Ordering::Relaxed),
+            "apply": false,
+            "auto_repair": false,
             "force": force,
             "async_mode": true,
         });
-        if tel.native_incidents.get().is_none() {
-            body["raw_event"] = json!({
-                "kind": entry.kind, "source": entry.source, "route_or_tab": entry.route_or_tab,
-                "message": entry.message, "count": entry.count,
-            });
-            body["recent_events"] = json!(tel
-                .events
-                .as_ref()
-                .map(|b| b.recent(15))
-                .unwrap_or_default());
-        }
         monarr_core::secret::redact_json_secrets(&mut body);
-        let (status, resp) = if let Some(weak) = tel.native_incidents.get() {
-            let Some(control) = weak.upgrade() else {
-                return;
-            };
-            crate::assistant_proxy::local_command(
-                control.as_ref(),
-                monarr_kernel::control::IncidentCommand::Submit(body),
-            )
-            .await
-        } else {
-            let url = format!(
-                "{}/v1/auto-remediate",
-                tel.assistant_url.trim_end_matches('/')
-            );
-            assistant_json_post(url, body, 15).await
-        };
+        let (status, resp) = crate::assistant_proxy::local_command(
+            control.as_ref(),
+            monarr_kernel::control::IncidentCommand::Submit(body),
+        )
+        .await;
         let inc = resp.get("incident").and_then(Value::as_object);
         let skipped_reason = resp.get("skipped").and_then(Value::as_str);
         let stage = if skipped_reason.is_some() {
@@ -910,14 +901,6 @@ fn normalize_api_v1_route(segs: &[&str]) -> Option<String> {
             }
             _ => None,
         },
-        "assistant"
-            if segs.len() == 6
-                && segs[3] == "incidents"
-                && !matches!(segs[4], "dismiss" | "retry")
-                && matches!(segs[5], "verification" | "merge") =>
-        {
-            Some(format!("/api/v1/assistant/incidents/:id/{}", segs[5]))
-        }
         "livetv" => match (segs[3], segs.len()) {
             ("sources", 5) => Some("/api/v1/livetv/sources/:id".to_string()),
             ("sources", 6) if segs[5] == "sync" => {
@@ -1297,12 +1280,6 @@ pub(crate) fn should_capture_http_site_error(norm_path: &str, status: u16) -> bo
     if matches!(status, 401 | 403 | 404) {
         return false;
     }
-    if norm_path == "/api/v1/assistant/auth/submit"
-        || norm_path == "/api/v1/assistant/auth/start"
-        || norm_path == "/api/v1/onboarding/test-summary"
-    {
-        return false;
-    }
     if status < 500 && norm_path.starts_with("/api/v1/assistant/") {
         return false;
     }
@@ -1512,8 +1489,6 @@ pub(crate) async fn web_telemetry_middleware(
         .insert(crate::middleware::EffectiveWebConfig(Arc::clone(&eff_cfg)));
     tel.auto_triage_allowed
         .store(eff_cfg.assistant_auto_triage, Ordering::Relaxed);
-    tel.auto_repair_allowed
-        .store(eff_cfg.assistant_auto_repair, Ordering::Relaxed);
     let is_authenticated = is_request_authenticated_for_telemetry(&eff_cfg, &req);
     let started = Instant::now();
     let _in_flight = InFlightGuard::enter(Arc::clone(&tel));
@@ -1633,14 +1608,6 @@ pub(crate) async fn api_web_errors_config(
     }
     tel.auto_remediate_enabled
         .store(body.auto_remediate_enabled, Ordering::Relaxed);
-    if eff_cfg.assistant_native_incidents || eff_cfg.assistant_builtin_diagnosis {
-        return Json(tel.errors_snapshot()).into_response();
-    }
-    let url = format!("{}/v1/config", resolved_assistant_url(eff_cfg));
-    let enabled = body.auto_remediate_enabled;
-    tokio::spawn(async move {
-        let _ = assistant_json_post(url, json!({ "auto_triage_enabled": enabled }), 5).await;
-    });
     Json(tel.errors_snapshot()).into_response()
 }
 

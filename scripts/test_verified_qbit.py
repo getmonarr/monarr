@@ -258,7 +258,7 @@ class ProjectionTests(unittest.TestCase):
         self.live.update(instance_id="qbittorrent", files=[])
         self.raw = dict(hash=self.h, infohash_v1=self.h, infohash_v2="", state="stalledUP",
                         category="movies", name="name", tags="my-tag",
-                        added_on=int(q.datetime.fromisoformat(self.live["added_at"]).timestamp()),
+                        added_on=int(q.datetime.fromisoformat(self.live["added_at"].replace("Z", "+00:00")).timestamp()),
                         size=8, total_size=8, progress=1, amount_left=0,
                         content_path=str(self.link), save_path=str(self.download))
         self.files = [dict(index=0, name="release.mkv", size=8, priority=1, progress=1)]

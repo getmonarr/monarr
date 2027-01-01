@@ -287,7 +287,6 @@ struct StoredIrcBridgeConfig {
     password: Option<String>,
     poll_interval_secs: u64,
     context_lines: usize,
-    summarize_with_assistant: bool,
     blocked_outbound_channels: Vec<String>,
     max_reply_lines: usize,
     trusted_authserv_id: Option<String>,
@@ -318,7 +317,6 @@ impl StoredIrcBridgeConfig {
             password: cfg.password.as_ref().map(|s| s.expose_secret().to_string()),
             poll_interval_secs: cfg.poll_interval_secs,
             context_lines: cfg.context_lines,
-            summarize_with_assistant: cfg.summarize_with_assistant,
             blocked_outbound_channels: cfg.blocked_outbound_channels.clone(),
             max_reply_lines: cfg.max_reply_lines,
             trusted_authserv_id: cfg.trusted_authserv_id.clone(),
@@ -352,7 +350,6 @@ impl StoredIrcBridgeConfig {
                 .map(SecretString::new),
             poll_interval_secs: self.poll_interval_secs,
             context_lines: self.context_lines,
-            summarize_with_assistant: self.summarize_with_assistant,
             blocked_outbound_channels: self.blocked_outbound_channels,
             max_reply_lines: self.max_reply_lines,
             trusted_authserv_id: self.trusted_authserv_id,
@@ -489,9 +486,6 @@ pub fn merge_irc_bridge_config(
     }
     if let Some(v) = obj.get("require_dkim_or_spf_pass").and_then(Value::as_bool) {
         next.require_dkim_or_spf_pass = v;
-    }
-    if let Some(v) = obj.get("summarize_with_assistant").and_then(Value::as_bool) {
-        next.summarize_with_assistant = v;
     }
     if let Some(v) = obj.get("imap_tls").and_then(Value::as_bool) {
         next.imap_tls = v;
@@ -3763,55 +3757,6 @@ pub fn extract_clean_email_reply(raw_text: &str, max_lines: usize) -> Vec<String
         push_wrapped_irc_paragraph(&mut out, &para, cap);
     }
     out
-}
-
-pub async fn summarize_irc_context_via_assistant(
-    assistant_url: &str,
-    req: &Value,
-) -> Result<String> {
-    let url = format!("{}/v1/summarize-irc", assistant_url.trim_end_matches('/'));
-    let validated = monarr_kernel::validate_http_url_with_policy(
-        &url,
-        monarr_kernel::IpScopePolicy::AllowPrivateButBlockMetadata,
-    )?;
-    let client = monarr_kernel::HttpClientPool::try_shared()?.no_redirect_lan_safe();
-    let resp = crate::auto_triage::apply_assistant_auth(
-        client
-            .post(validated)
-            .timeout(Duration::from_secs(38))
-            .json(req),
-    )
-    .send()
-    .await
-    .map_err(|e| MonarrError::Network(format!("assistant summarize-irc failed: {e}")))?;
-    let status = resp.status();
-    let payload: Value = resp
-        .json()
-        .await
-        .map_err(|e| MonarrError::Parse(format!("invalid assistant summarize-irc JSON: {e}")))?;
-    if !status.is_success() || payload.get("ok").and_then(Value::as_bool) != Some(true) {
-        let auth_req = payload
-            .get("auth_required")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let err = payload
-            .get("error")
-            .and_then(Value::as_str)
-            .unwrap_or("summary unavailable");
-        if auth_req {
-            return Err(MonarrError::Policy(
-                "AGY assistant requires one-time sign-in".into(),
-            ));
-        }
-        return Err(MonarrError::Network(err.to_string()));
-    }
-    payload
-        .get("summary")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
-        .ok_or_else(|| MonarrError::Parse("assistant returned empty IRC summary".into()))
 }
 
 #[cfg(test)]

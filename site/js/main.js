@@ -41,7 +41,6 @@
     'nas-mediacenter': [
       'indexers',
       'bt-external',
-      'swarm',
       'media-tv',
       'media-movies',
       'media-subtitles',

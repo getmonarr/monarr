@@ -38,18 +38,17 @@ Monarr follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 - Optional pure-Rust `monarr edge` reverse proxy (`crates/monarr-edge`, `edge` Cargo feature) with HTTP/2 and HTTP/1.1 ALPN, hot-reloading PEM TLS and opt-in Let's Encrypt ACME HTTP-01 auto-HTTPS, drain-aware `/readyz` maintenance pages, zero-copy streaming and WebSocket upgrade tunneling, bounded singleflight LRU caching, slow-body idle timeouts, per-IP rate limiting, multi-upstream routing, offline Ed25519 CAPMail `cap1.*` edge authentication, and [`deploy/monarr-edge.service`](deploy/monarr-edge.service).
 
-- [Native video conversion](docs/NATIVE_MEDIA.md) and full-stream verification for supported formats. Local tools include `media-transcode`, `media-verify`, stereo AAC and raw AVC export, speech WAV export and plain-text subtitle extraction. Library conversions retain the existing claim, backup and reversal checks.
+- [Native video conversion](docs/NATIVE_MEDIA.md) and full-stream verification for supported formats. Local tools include `media-transcode`, `media-verify`, stereo AAC and raw AVC export, mono WAV export and plain-text subtitle extraction. Library conversions retain the existing claim, backup and reversal checks.
 - [Browser playback](docs/NATIVE_PLAYBACK.md), [live TV and DVR processing](docs/NATIVE_DVR.md), clear fragmented MP4 byte ranges for live TV, and opt-in [HDR to SDR conversion](docs/NATIVE_MEDIA.md#hdr-to-sdr) for tagged PQ and HLG sources. New timestamps use absolute boundaries with microsecond precision where supported. See the [comparison with FFmpeg](docs/MEDIA_BENCHMARK.md).
 - Rust inspection for PCM AIFF, ADTS AAC, MP3 chapters and cover art, color metadata, additional Matroska audio formats and attachment details. Monarr can verify MP3 and AAC M4B audiobook samples and compare compressed audio hashes when replacing Matroska episodes with a single audio track.
-- [GGML speech model import](docs/NATIVE_SPEECH.md), [read-only Calibre inspection and Content Server delivery](docs/NATIVE_CALIBRE.md), and bounded Zstandard extraction for supported ZIP and TAR archives.
+- [Read-only Calibre inspection and Content Server delivery](docs/NATIVE_CALIBRE.md), and bounded Zstandard extraction for supported ZIP and TAR archives.
 - [YouTube feed support](docs/NATIVE_MEDIA.md) for scoped watch cookies, whole-file DASH, MKV output and embedded captions.
 - Opt-in [incident diagnosis](docs/NATIVE_ASSISTANT.md) and local schedule review.
 
 ### Changed
 
-- [Native speech recognition](docs/NATIVE_SPEECH.md) loads checkpoints directly, tiles attention and caches audio projections. Apple Silicon builds can retain compressed weights on Metal and recover on the CPU. Both `full` and `nas-mediacenter` include APR speech support and omit the unused C Zstandard dependency. See the [whisper-cli comparison](docs/SPEECH_BENCHMARK.md) for timing, memory and word errors.
-- The caption worker carries unfinished speech across windows. Monarr checks language, model and audio track before queuing a video or series and recognizes legacy language aliases in queued subtitles.
 - [Transmission](docs/TRANSMISSION_INTEGRATION.md) remains a permanent RPC backend alongside qBittorrent. Embedded MonarrBT handles Mycelium. Monarr also strengthens the opt-in qBittorrent interface guard and direct indexer feed handling.
+- Dropped `swarm` from the `nas-mediacenter` Cargo profile while keeping `swarm` compiled in `default` / `full`.
 - The static Monarr binary replaces the Python Usenet worker and handles PID 1 supervision for both the worker and daemon. Supported Linux hosts can confine native workers with Landlock and seccomp. A separate build option enables the fallback sandbox. macOS and BSD use native interface lookup.
 
 ### Fixed
@@ -58,6 +57,7 @@ Monarr follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ### Removed
 
+- Removed local AI speech transcription, speech model loading, and the external repository-patching assistant container in favor of lightweight subtitle alignment and built-in read-only health diagnosis.
 - Retired the whisper-cli, ALASS, ffsubsync, calibredb, bsdtar and par2 executable paths.
 - Removed FFprobe, yt-dlp and Deno from runtime images. [Check existing feeds and media formats](docs/NATIVE_MEDIA.md#upgrading) before upgrading. FFmpeg remains available for compatibility. Set `MONARR_FFMPEG=false` at build time to omit it.
 
@@ -102,7 +102,7 @@ Production durability, fleet VPN/egress governance, AppSec/MCP isolation, Day-0/
 
 ### Security
 
-- Hardened `docker-entrypoint.sh` in [`Dockerfile`](./Dockerfile) to reject symlinks across `/config`, `/data`, `bootstrap.token`, `monarr.toml`, and `monarr.db*`/`telemetry.db*` (for both root and non-root containers), enforce `chown -h` and `set -C` (`noclobber`), and use unpredictable `mktemp -d` fallback directories on read-only `/config`; hardened [`docker/assistant/Dockerfile`](./docker/assistant/Dockerfile) to require SHA-256 verification (`AGY_INSTALL_SHA256`) or pre-staged binaries instead of unverified `curl | bash`.
+- Hardened `docker-entrypoint.sh` in [`Dockerfile`](./Dockerfile) to reject symlinks across `/config`, `/data`, `bootstrap.token`, `monarr.toml`, and `monarr.db*`/`telemetry.db*` (for both root and non-root containers), enforce `chown -h` and `set -C` (`noclobber`), and use unpredictable `mktemp -d` fallback directories on read-only `/config`.
 - Defaulted `[mcp].read_only = true` and `[mcp].enable_http = false` fail-closed, validated IP-literal SSRF targets in `HttpClientPool::{request,request_streaming}`, confined `[storage].download_roots` path overrides, and hardened `monarr-racer` TLS/SASL/SSRF and subprocess PGID/environment sandboxing.
 
 ---

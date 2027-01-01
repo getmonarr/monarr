@@ -33,8 +33,6 @@ mod remux;
 mod runtime;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod snapshot;
-#[cfg(feature = "native-speech")]
-mod speech;
 #[cfg(target_os = "linux")]
 mod supervisor;
 #[cfg(feature = "swarm")]
@@ -121,7 +119,7 @@ enum Commands {
         #[arg(long, hide = true)]
         container: Option<String>,
     },
-    /// Export mono speech (.wav), stereo AAC (.aac) or all-intra video (.h264).
+    /// Export mono PCM (.wav), stereo AAC (.aac) or all-intra video (.h264).
     MediaExport {
         input: PathBuf,
         output: PathBuf,
@@ -131,9 +129,6 @@ enum Commands {
     /// Inspect one local Calibre record through a read-only SQLite connection.
     #[cfg(feature = "media-books")]
     CalibreInspect { library: PathBuf, book_id: u64 },
-    #[cfg(feature = "native-speech")]
-    #[command(hide = true)]
-    SpeechWorker { model: PathBuf, language: String },
     /// Check the local daemon's /readyz endpoint using the MONARR_BIND port.
     Healthcheck,
     /// Run the pure-Rust Monarr edge reverse proxy (never opens SQLite).
@@ -1348,12 +1343,6 @@ fn main() -> Result<()> {
     if let Commands::Remux { input, output } = &cli.command {
         return remux::run(input, output);
     }
-    #[cfg(feature = "native-speech")]
-    if let Commands::SpeechWorker { model, language } = &cli.command {
-        #[cfg(target_os = "linux")]
-        worker_limits::speech(model)?;
-        return speech::run(model, language);
-    }
     if matches!(&cli.command, Commands::Healthcheck) {
         return healthcheck::run();
     }
@@ -1620,8 +1609,6 @@ async fn async_main(cli: Cli) -> Result<()> {
         | Commands::MediaTranscode { .. } => unreachable!(),
         #[cfg(feature = "media-books")]
         Commands::CalibreInspect { .. } => unreachable!(),
-        #[cfg(feature = "native-speech")]
-        Commands::SpeechWorker { .. } => unreachable!(),
         Commands::Healthcheck => unreachable!("readiness is checked before bootstrap"),
         #[cfg(feature = "edge")]
         Commands::Edge { .. } => unreachable!("edge gateway runs before DB bootstrap"),

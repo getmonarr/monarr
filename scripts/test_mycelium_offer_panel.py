@@ -10,7 +10,7 @@ import tempfile
 import time
 import unittest
 
-PROGRAM = Path(__file__).resolve().parents[1] / "target/debug/myceliumd"
+PROGRAM = Path(os.environ.get("CARGO_TARGET_DIR") or (Path(__file__).resolve().parents[1] / "target")) / "debug/myceliumd"
 SLOT = "12" * 16
 OTHER = "34" * 16
 

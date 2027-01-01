@@ -37,9 +37,9 @@ fn native_aac_seek_and_stream_selection() {
     assert_eq!(report["audio_tracks"], 0);
 }
 #[test]
-fn native_speech_and_sync() {
+fn native_wav_export_and_sync() {
     let mut wav = tempfile::tempfile().unwrap();
-    let n = speech_wav(clip(), 0, &mut wav, || false).unwrap();
+    let n = mono_wav(clip(), 0, &mut wav, || false).unwrap();
     assert_eq!(n, 32_000);
     std::io::Seek::rewind(&mut wav).unwrap();
     let reader = hound::WavReader::new(wav).unwrap();

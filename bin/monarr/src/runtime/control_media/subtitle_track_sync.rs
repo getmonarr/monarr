@@ -1187,7 +1187,6 @@ mod tests {
         cfg.general.lock_runtime_mutations = false;
         cfg.modules.media_subtitles = true;
         cfg.modules.media_movies = true;
-        cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
         let rt = MonarrRuntime::build(cfg).await.expect("build runtime");
 
         let item = sample_item(root, MediaKind::Movie);
@@ -1284,7 +1283,6 @@ mod tests {
         cfg.general.lock_runtime_mutations = false;
         cfg.modules.media_subtitles = true;
         cfg.modules.media_movies = true;
-        cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
         let rt = MonarrRuntime::build(cfg).await.expect("build runtime");
 
         let item = sample_item(root, MediaKind::Movie);
@@ -1363,7 +1361,6 @@ mod tests {
         cfg.modules.media_movies = true;
         cfg.modules.web = false;
         cfg.arr.subtitles.sync_mode = "disabled".to_string();
-        cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
         let rt = MonarrRuntime::build_for_serve(cfg)
             .await
             .expect("build runtime");

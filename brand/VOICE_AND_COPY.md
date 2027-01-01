@@ -60,7 +60,7 @@ Link readers to [installation](../README.md#start-here), [build profiles](../doc
 | A capability is available | Compare the [build profile](../docs/BUILD_PROFILES.md), [runtime settings](../monarr.example.toml) and the user's permissions. Mark previews and experimental paths explicitly. |
 | A service can be replaced | Check the specific workflow, client and remaining limits in the [phase results](../docs/arr-rebuild/README.md). An integration alone establishes no replacement claim. |
 | A format plays locally | Check the [playback guide](../docs/NATIVE_PLAYBACK.md) for codec and device requirements. Mention when FFmpeg is still needed. |
-| A process is faster or uses less memory | Give the build, machine, input and unit. Link to the [media](../docs/MEDIA_BENCHMARK.md) or [speech](../docs/SPEECH_BENCHMARK.md) measurements. |
+| A process is faster or uses less memory | Give the build, machine, input and unit. Link to the [media](../docs/MEDIA_BENCHMARK.md) measurements. |
 | A safeguard prevents a change | Name the condition and the action it blocks. Link to the [operator guide](../docs/OPERATIONS.md) or the [security policy](../SECURITY.md). |
 
 Keep changing counts and version numbers in the relevant reference guide. Use fictional titles and sanitized paths in examples. Review screenshots for tokens, usernames, server names and private tracker details before sharing them.

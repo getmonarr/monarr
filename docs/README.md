@@ -23,7 +23,7 @@
 | Connect clients and sources | [qBittorrent](QBITTORRENT_INTEGRATION.md) · [Transmission](TRANSMISSION_INTEGRATION.md) · [RSS and Atom](NATIVE_INDEXERS.md) · [Experimental Usenet](USENET_AND_RUNTIME_PLAN.md) |
 | Inspect, export or convert media | [Native media tools and FFmpeg coverage](NATIVE_MEDIA.md) · [Media benchmark](MEDIA_BENCHMARK.md) |
 | Stream or record | [Playback and seeking](NATIVE_PLAYBACK.md) · [Live TV and DVR](NATIVE_DVR.md) |
-| Work with captions | [Sync existing subtitles](NATIVE_SUBTITLE_SYNC.md) · [Transcribe speech](NATIVE_SPEECH.md) · [Compare models](SPEECH_BENCHMARK.md) |
+| Work with captions | [Sync existing subtitles](NATIVE_SUBTITLE_SYNC.md) |
 | Work with books | [Calibre access and delivery](NATIVE_CALIBRE.md) |
 | Review changes to files | [Before you confirm](MONARR_FIRST_USE_REVIEW.md#before-you-confirm) · [Duplicates and recovery](DUPLICATE_REVIEW.md) · [Space for replacements](REPLACEMENT_SPACE.md) |
 

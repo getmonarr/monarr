@@ -2340,7 +2340,6 @@ mod tests {
         let mut cfg = MonarrConfig::default();
         cfg.general.data_dir = dir.clone();
         cfg.general.db_path = Some(dir.join("monarr.db"));
-        cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
         let rt = MonarrRuntime::build(cfg).await.expect("build runtime");
         rt.secrets_set(
             "btn.passkey",

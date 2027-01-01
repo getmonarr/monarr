@@ -34,35 +34,6 @@ fn error_capture_slot() -> &'static StdRwLock<Option<mpsc::Sender<CapturedLogErr
 
 const MAX_LIMITER_LAST_SEEN: usize = 512;
 
-pub(crate) fn parse_assistant_auth_token(raw: Option<&str>) -> Option<monarr_core::SecretString> {
-    raw.map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| monarr_core::SecretString::new(s.to_string()))
-}
-
-pub(crate) fn assistant_auth_token() -> Option<monarr_core::SecretString> {
-    let env_val = std::env::var("ASSISTANT_AUTH_TOKEN").ok();
-    parse_assistant_auth_token(env_val.as_deref())
-}
-
-pub(crate) fn apply_assistant_auth_with(
-    req: reqwest::RequestBuilder,
-    token: Option<&monarr_core::SecretString>,
-) -> reqwest::RequestBuilder {
-    if let Some(tok) = token {
-        let trimmed = tok.expose_secret().trim();
-        if !trimmed.is_empty() {
-            return req.bearer_auth(trimmed);
-        }
-    }
-    req
-}
-
-pub(crate) fn apply_assistant_auth(req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-    let tok = assistant_auth_token();
-    apply_assistant_auth_with(req, tok.as_ref())
-}
-
 /// Redact common secret query parameters, tracker URL passkeys, and bearer/API/cookie headers
 /// embedded in prose log messages without collapsing the surrounding diagnostic message.
 pub fn scrub_log_secrets(input: &str) -> String {
@@ -627,16 +598,11 @@ pub fn spawn_auto_triage_watcher(
             Duration::from_secs(initial_web.assistant_triage_cooldown_secs.max(10)),
             initial_web.assistant_triage_max_per_hour,
         );
-        let http = monarr_kernel::HttpClientPool::shared()
-            .no_redirect_lan_safe()
-            .clone();
 
         let mut log_closed = false;
-        let mut in_flight = tokio::task::JoinSet::new();
         loop {
             tokio::select! {
                 _ = cancel.cancelled() => break,
-                Some(_) = in_flight.join_next(), if !in_flight.is_empty() => {},
                 maybe_log = log_rx.recv(), if !log_closed => {
                     let Some(captured) = maybe_log else {
                         log_closed = true;
@@ -668,46 +634,18 @@ pub fn spawn_auto_triage_watcher(
                             continue;
                         }
                         let web_cfg = config.read().await.web.clone();
-                        if !web_cfg.assistant_auto_triage {
-                            continue;
-                        }
-                        if web_cfg.assistant_native_incidents {
-                            let _ = control.assistant_incident(monarr_kernel::control::IncidentCommand::Resolve {
-                                fingerprint: res.fingerprint, reason: res.reason,
-                            }).await;
-                            continue;
-                        }
-                        if let Some(base_url) = web_cfg
-                            .assistant_url
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(ToOwned::to_owned)
+                        if web_cfg.assistant_auto_triage
+                            && (web_cfg.assistant_native_incidents
+                                || web_cfg.assistant_builtin_diagnosis)
                         {
-                            let client = http.clone();
-                            let safe_reason = sanitize_untrusted_triage_text(&res.reason, 400);
-                            in_flight.spawn(async move {
-                                let url = format!(
-                                    "{}/v1/incidents/resolve",
-                                    base_url.trim_end_matches('/')
-                                );
-                                let Ok(validated_url) = monarr_kernel::validate_http_url_with_policy(
-                                    &url,
-                                    monarr_kernel::IpScopePolicy::AllowPrivateButBlockMetadata,
-                                ) else {
-                                    return;
-                                };
-                                let mut payload = json!({
-                                    "fingerprint": res.fingerprint,
-                                    "resolution_reason": safe_reason,
-                                });
-                                monarr_core::secret::redact_json_secrets(&mut payload);
-                                let _ = apply_assistant_auth(
-                                    client.post(validated_url).json(&payload),
+                            let _ = control
+                                .assistant_incident(
+                                    monarr_kernel::control::IncidentCommand::Resolve {
+                                        fingerprint: res.fingerprint,
+                                        reason: res.reason,
+                                    },
                                 )
-                                .send()
                                 .await;
-                            });
                         }
                         continue;
                     }
@@ -718,16 +656,12 @@ pub fn spawn_auto_triage_watcher(
                     limiter.note_degraded(&incident.fingerprint);
 
                     let web_cfg = config.read().await.web.clone();
-                    if !web_cfg.assistant_auto_triage {
+                    if !web_cfg.assistant_auto_triage
+                        || !(web_cfg.assistant_native_incidents
+                            || web_cfg.assistant_builtin_diagnosis)
+                    {
                         continue;
                     }
-                    let base_url = web_cfg
-                        .assistant_url
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(ToOwned::to_owned);
-                    if base_url.is_none() && !web_cfg.assistant_native_incidents { continue; }
 
                     limiter.update_limits(
                         Duration::from_secs(web_cfg.assistant_triage_cooldown_secs.max(10)),
@@ -737,74 +671,20 @@ pub fn spawn_auto_triage_watcher(
                         continue;
                     }
 
-                    if web_cfg.assistant_native_incidents {
-                        let _ = control.assistant_incident(monarr_kernel::control::IncidentCommand::Submit(json!({
-                            "fingerprint":incident.fingerprint,"severity":incident.severity,
-                            "event_type":incident.event_type,"title":incident.title,"summary":incident.summary,
-                            "untrusted_external_data":incident.untrusted_external_data
-                        }))).await;
-                        continue;
-                    }
-                    let Some(base_url) = base_url else {continue;};
-                    let events_clone = events.clone();
-                    let control_clone = Arc::clone(&control);
-                    let client = http.clone();
-                    let auto_repair = web_cfg.assistant_auto_repair;
-                    let cooldown_secs = web_cfg.assistant_triage_cooldown_secs;
-                    in_flight.spawn(async move {
-                        let modules = control_clone.list_modules().await;
-                        let mut recent_events = serde_json::to_value(events_clone.recent(15))
-                            .unwrap_or_else(|_| json!([]));
-                        sanitize_json_strings_for_triage(&mut recent_events);
-                        let mut payload = json!({
-                            "fingerprint": incident.fingerprint,
-                            "severity": incident.severity,
-                            "event_type": incident.event_type,
-                            "title": incident.title,
-                            "summary": incident.summary,
-                            "untrusted_external_data": incident.untrusted_external_data,
-                            "raw_event": incident.raw_event,
-                            "recent_events": recent_events,
-                            "diagnostics_snapshot": {
-                                "modules": modules,
-                            },
-                            "auto_repair": auto_repair,
-                            "cooldown_secs": cooldown_secs,
-                            "async_mode": true,
-                        });
-                        monarr_core::secret::redact_json_secrets(&mut payload);
-                        let url = format!("{}/v1/auto-remediate", base_url.trim_end_matches('/'));
-                        match monarr_kernel::validate_http_url_with_policy(
-                            &url,
-                            monarr_kernel::IpScopePolicy::AllowPrivateButBlockMetadata,
-                        ) {
-                            Ok(validated_url) => {
-                                if let Err(err) = apply_assistant_auth(
-                                    client.post(validated_url).json(&payload),
-                                )
-                                .send()
-                                .await
-                                {
-                                    let clean_err = scrub_log_secrets(&err.to_string());
-                                    warn!(error = %clean_err, "failed dispatching auto-triage incident to assistant sidecar");
-                                }
-                            }
-                            Err(err) => {
-                                warn!(error = %err, "refused unsafe assistant_url for auto-triage dispatch");
-                            }
-                        }
-                    });
+                    let _ = &incident.raw_event;
+                    let _ = control
+                        .assistant_incident(monarr_kernel::control::IncidentCommand::Submit(
+                            json!({
+                                "fingerprint": incident.fingerprint,
+                                "severity": incident.severity,
+                                "event_type": incident.event_type,
+                                "title": incident.title,
+                                "summary": incident.summary,
+                                "untrusted_external_data": incident.untrusted_external_data,
+                            }),
+                        ))
+                        .await;
                 }
-            }
-        }
-        let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        while !in_flight.is_empty() {
-            if tokio::time::timeout_at(drain_deadline, in_flight.join_next())
-                .await
-                .is_err()
-            {
-                in_flight.abort_all();
-                break;
             }
         }
     })
@@ -1266,25 +1146,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn boot_running_events_and_disabled_triage_emit_zero_outbound_http_requests() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
+    async fn boot_running_events_and_disabled_triage_emit_zero_local_incidents() {
         let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let hits_srv = Arc::clone(&hits);
-        let srv = tokio::spawn(async move {
-            while let Ok((mut stream, _)) = listener.accept().await {
-                hits_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                let _ = tokio::io::AsyncWriteExt::write_all(
-                    &mut stream,
-                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}",
-                )
-                .await;
-            }
-        });
 
-        struct NoopControl;
+        struct CountingControl {
+            hits: Arc<std::sync::atomic::AtomicUsize>,
+        }
         #[async_trait::async_trait]
-        impl ControlPlane for NoopControl {
+        impl ControlPlane for CountingControl {
             async fn status_json(&self) -> monarr_core::Result<Value> {
                 Ok(json!({}))
             }
@@ -1304,23 +1173,33 @@ mod tests {
             async fn patch_config(&self, _patch: Value) -> monarr_core::Result<Value> {
                 Ok(json!({}))
             }
+            async fn assistant_incident(
+                &self,
+                _command: monarr_kernel::control::IncidentCommand,
+            ) -> monarr_core::Result<Value> {
+                self.hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(json!({ "ok": true }))
+            }
         }
 
         let events = EventBus::new(64);
         let mut cfg = MonarrConfig::default();
-        cfg.web.assistant_url = Some(format!("http://{addr}"));
+        cfg.web.assistant_native_incidents = true;
+        cfg.web.assistant_builtin_diagnosis = true;
         cfg.web.assistant_auto_triage = true;
         let cfg_lock = Arc::new(RwLock::new(cfg));
         let cancel = CancellationToken::new();
         let watcher = spawn_auto_triage_watcher(
             events.clone(),
             Arc::clone(&cfg_lock),
-            Arc::new(NoopControl),
+            Arc::new(CountingControl {
+                hits: Arc::clone(&hits),
+            }),
             cancel.clone(),
         );
         tokio::time::sleep(Duration::from_millis(30)).await;
 
-        // 1. Cold-boot `ModuleState::Running` transitions with no prior failure MUST send 0 POSTs.
+        // 1. Cold-boot `ModuleState::Running` transitions with no prior failure MUST emit 0 dispatches.
         for module in ModuleId::ALL.iter().take(11) {
             events.publish(MonarrEvent::ModuleStateChanged {
                 module: *module,
@@ -1332,7 +1211,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(120)).await;
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
 
-        // 2. When `assistant_auto_triage = false`, neither failure nor recovery may send POSTs.
+        // 2. When `assistant_auto_triage = false`, neither failure nor recovery may dispatch.
         cfg_lock.write().await.web.assistant_auto_triage = false;
         events.publish(MonarrEvent::ModuleStateChanged {
             module: ModuleId::Racer,
@@ -1351,7 +1230,6 @@ mod tests {
 
         cancel.cancel();
         let _ = watcher.await;
-        srv.abort();
     }
 
     #[test]
@@ -1383,39 +1261,5 @@ mod tests {
         let fds = count_open_fds();
         assert!(rss > 0, "expected positive process RSS bytes, got {rss}");
         assert!(fds > 0, "expected positive open FD count, got {fds}");
-    }
-
-    #[test]
-    fn assistant_auth_helper_attaches_bearer_token_only_when_non_empty() {
-        let client = monarr_kernel::HttpClientPool::shared().no_redirect_lan_safe();
-
-        assert!(parse_assistant_auth_token(None).is_none());
-        assert!(parse_assistant_auth_token(Some("   ")).is_none());
-        let tok = parse_assistant_auth_token(Some("  tok-secret-42 \n"))
-            .expect("trimmed token should parse");
-        assert_eq!(tok.expose_secret(), "tok-secret-42");
-
-        let with_auth = apply_assistant_auth_with(
-            client.post("http://127.0.0.1:8788/v1/auto-remediate"),
-            Some(&tok),
-        )
-        .build()
-        .expect("build authorized request");
-        assert_eq!(
-            with_auth
-                .headers()
-                .get(reqwest::header::AUTHORIZATION)
-                .and_then(|v| v.to_str().ok()),
-            Some("Bearer tok-secret-42")
-        );
-
-        let without_auth =
-            apply_assistant_auth_with(client.post("http://127.0.0.1:8788/v1/auto-remediate"), None)
-                .build()
-                .expect("build unauthorized request");
-        assert!(without_auth
-            .headers()
-            .get(reqwest::header::AUTHORIZATION)
-            .is_none());
     }
 }

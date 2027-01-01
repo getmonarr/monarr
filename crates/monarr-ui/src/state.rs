@@ -605,7 +605,6 @@ pub struct ISearchTarget {
 #[derive(Clone, Debug)]
 pub struct IncidentReview {
     pub report: Value,
-    pub allow_ui_merge: bool,
 }
 
 const PRIVATE_REVIEW_HELP: &str = "Choose Show info, then try again to review what will change.";
@@ -814,7 +813,7 @@ pub struct AppState {
     pub last_transfer_delta: RwSignal<Value>,
     pub escape_tick: RwSignal<u64>,
     pub help_ctx: RwSignal<Option<Route>>,
-    pub pr_merge_target: RwSignal<Option<IncidentReview>>,
+    pub incident_target: RwSignal<Option<IncidentReview>>,
     pub globe_hash_filter: RwSignal<Option<String>>,
     pub globe_backend_filter: RwSignal<Option<String>>,
     pub dl_rate_bps: RwSignal<u64>,
@@ -911,7 +910,7 @@ impl AppState {
             last_transfer_delta: RwSignal::new(Value::Null),
             escape_tick: RwSignal::new(0),
             help_ctx: RwSignal::new(None),
-            pr_merge_target: RwSignal::new(None),
+            incident_target: RwSignal::new(None),
             globe_hash_filter: RwSignal::new(None),
             globe_backend_filter: RwSignal::new(None),
             dl_rate_bps: RwSignal::new(0),
@@ -995,7 +994,7 @@ impl AppState {
     }
 
     pub fn end_session_notifications(&self) {
-        self.pr_merge_target.set(None);
+        self.incident_target.set(None);
         self.danger_confirm.set(None);
         self.delete_target.set(None);
         self.transfer_remove_target.set(None);
@@ -1140,7 +1139,7 @@ impl AppState {
 
     pub fn set_incognito(&self, on: bool) {
         if on {
-            self.pr_merge_target.set(None);
+            self.incident_target.set(None);
             self.danger_confirm.set(None);
         }
         self.toasts.set(Vec::new());

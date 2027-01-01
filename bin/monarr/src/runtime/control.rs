@@ -4416,10 +4416,6 @@ impl ControlPlane for MonarrRuntime {
         self.cp_onboarding_provision_irc_bridge(body).await
     }
 
-    async fn onboarding_test_summary(&self) -> Result<Value> {
-        self.cp_onboarding_test_summary().await
-    }
-
     #[cfg(feature = "media-feeds")]
     async fn youtube_status(&self) -> Result<Value> {
         self.gate(ModuleId::MediaFeeds)?;
@@ -8892,7 +8888,6 @@ mod tests {
         cfg.general.db_path = Some(root.join("monarr.db"));
         cfg.modules.media_tv = true;
         cfg.modules.media_feeds = true;
-        cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
         let rt = MonarrRuntime::build(cfg).await.unwrap();
         let now = Utc::now();
         let base = CatalogItem {
@@ -8987,7 +8982,6 @@ mod tests {
         cfg.modules.indexers = true;
         cfg.modules.music_catalog = true;
         cfg.modules.media_feeds = true;
-        cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
         let rt = MonarrRuntime::build(cfg).await.expect("build runtime");
 
         let now = chrono::Utc::now();
@@ -9123,7 +9117,6 @@ mod tests {
         cfg.modules.indexers = true;
         cfg.modules.media_tv = true;
         cfg.modules.media_feeds = false;
-        cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
         let rt = MonarrRuntime::build(cfg).await.expect("build runtime");
 
         let now = chrono::Utc::now();
@@ -9589,7 +9582,6 @@ mod tests {
         cfg.general.data_dir = tmp.0.clone();
         cfg.general.db_path = Some(tmp.0.join("monarr.db"));
         cfg.modules.requests = false;
-        cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
         let rt_disabled = MonarrRuntime::build(cfg).await.expect("build runtime");
         let err = rt_disabled
             .seerr_compat_user_request_snapshot("user-1")
@@ -9608,7 +9600,6 @@ mod tests {
         cfg2.general.data_dir = tmp2.0.clone();
         cfg2.general.db_path = Some(tmp2.0.join("monarr.db"));
         cfg2.modules.requests = true;
-        cfg2.web.assistant_url = Some("http://127.0.0.1:9".to_string());
         let rt = MonarrRuntime::build(cfg2).await.expect("build runtime");
 
         let user_a = rt
@@ -9760,7 +9751,6 @@ mod tests {
         cfg.general.data_dir = tmp.0.clone();
         cfg.general.db_path = Some(tmp.0.join("monarr.db"));
         cfg.modules.requests = false;
-        cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
         let rt_disabled = MonarrRuntime::build(cfg).await.expect("build runtime");
         let err = rt_disabled.seerr_compat_request_ids().await.unwrap_err();
         assert!(
@@ -9776,7 +9766,6 @@ mod tests {
         cfg2.general.data_dir = tmp2.0.clone();
         cfg2.general.db_path = Some(tmp2.0.join("monarr.db"));
         cfg2.modules.requests = true;
-        cfg2.web.assistant_url = Some("http://127.0.0.1:9".to_string());
         let rt = MonarrRuntime::build(cfg2).await.expect("build runtime");
         let map = rt
             .seerr_compat_request_ids()
@@ -9886,7 +9875,6 @@ mod kometa_overlay_status_tests {
         cfg_ord.general.data_dir = tmp_ord.0.clone();
         cfg_ord.general.db_path = Some(tmp_ord.0.join("monarr.db"));
         cfg_ord.modules.collections = true;
-        cfg_ord.web.assistant_url = Some("http://127.0.0.1:9".to_string());
         let rt_ord = MonarrRuntime::build(cfg_ord)
             .await
             .expect("build ordinary runtime");
@@ -9897,7 +9885,6 @@ mod kometa_overlay_status_tests {
         cfg_mix.general.data_dir = tmp_mix.0.clone();
         cfg_mix.general.db_path = Some(tmp_mix.0.join("monarr.db"));
         cfg_mix.modules.collections = true;
-        cfg_mix.web.assistant_url = Some("http://127.0.0.1:9".to_string());
         let rt_mix = MonarrRuntime::build(cfg_mix)
             .await
             .expect("build mixed runtime");
@@ -10110,7 +10097,6 @@ mod requester_suggestions_tests {
         cfg.general.db_path = Some(tmp.0.join("monarr.db"));
         cfg.modules.requests = false;
         cfg.modules.horizon = false;
-        cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
         let rt_disabled = MonarrRuntime::build(cfg).await.expect("build runtime");
 
         for action in [None, Some(json!({ "op": "consent", "enabled": false }))] {
@@ -10134,7 +10120,6 @@ mod requester_suggestions_tests {
         cfg_locked.general.lock_runtime_mutations = true;
         cfg_locked.modules.requests = true;
         cfg_locked.modules.horizon = false;
-        cfg_locked.web.assistant_url = Some("http://127.0.0.1:9".to_string());
         let rt_locked = MonarrRuntime::build(cfg_locked)
             .await
             .expect("build locked runtime");
@@ -10155,7 +10140,6 @@ mod requester_suggestions_tests {
         cfg2.general.lock_runtime_mutations = false;
         cfg2.modules.requests = true;
         cfg2.modules.horizon = false;
-        cfg2.web.assistant_url = Some("http://127.0.0.1:9".to_string());
         let rt = MonarrRuntime::build(cfg2).await.expect("build runtime");
 
         for gated_action in [
@@ -10260,7 +10244,6 @@ mod requester_suggestions_tests {
         cfg_disabled.general.data_dir = tmp_disabled.0.clone();
         cfg_disabled.general.db_path = Some(tmp_disabled.0.join("monarr.db"));
         cfg_disabled.modules.requests = false;
-        cfg_disabled.web.assistant_url = Some("http://127.0.0.1:9".to_string());
         let rt_disabled = MonarrRuntime::build(cfg_disabled)
             .await
             .expect("build disabled runtime");
@@ -10285,7 +10268,6 @@ mod requester_suggestions_tests {
         cfg_locked.general.db_path = Some(tmp_locked.0.join("monarr.db"));
         cfg_locked.general.lock_runtime_mutations = true;
         cfg_locked.modules.requests = true;
-        cfg_locked.web.assistant_url = Some("http://127.0.0.1:9".to_string());
         let rt_locked = MonarrRuntime::build(cfg_locked)
             .await
             .expect("build locked runtime");
@@ -10305,7 +10287,6 @@ mod requester_suggestions_tests {
         cfg.general.db_path = Some(tmp.0.join("monarr.db"));
         cfg.general.lock_runtime_mutations = false;
         cfg.modules.requests = true;
-        cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
         let rt = MonarrRuntime::build(cfg).await.expect("build runtime");
 
         for bad_uid in ["", "  ", " user-1", "user-1 "] {
@@ -10463,7 +10444,6 @@ mod requester_suggestions_tests {
         cfg_off.general.data_dir = tmp_off.0.clone();
         cfg_off.general.db_path = Some(tmp_off.0.join("monarr.db"));
         cfg_off.modules.requests = false;
-        cfg_off.web.assistant_url = Some("http://127.0.0.1:9".to_string());
         let rt_off = MonarrRuntime::build(cfg_off).await.expect("build runtime");
         let off_err = rt_off.seerr_compat_user_id("user-1").await.unwrap_err();
         assert!(
@@ -10477,7 +10457,6 @@ mod requester_suggestions_tests {
         cfg.general.data_dir = tmp.0.clone();
         cfg.general.db_path = Some(tmp.0.join("monarr.db"));
         cfg.modules.requests = true;
-        cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
         let rt = MonarrRuntime::build(cfg).await.expect("build runtime");
 
         for bad_uid in ["", "  ", " user-1", "user-1 ", "user\n1", "user\u{0}1"] {
@@ -10565,7 +10544,6 @@ mod plex_combined_history_control_tests {
         let mut cfg = MonarrConfig::default();
         cfg.general.data_dir = tmp.0.clone();
         cfg.general.db_path = Some(tmp.0.join("monarr.db"));
-        cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
         cfg.modules.mediaserver = false;
         cfg.modules.plex = true;
         let rt = MonarrRuntime::build(cfg).await.expect("build runtime");
@@ -10592,7 +10570,6 @@ mod plex_combined_history_control_tests {
             let mut cfg_plex_off = MonarrConfig::default();
             cfg_plex_off.general.data_dir = tmp_plex_off.0.clone();
             cfg_plex_off.general.db_path = Some(tmp_plex_off.0.join("monarr.db"));
-            cfg_plex_off.web.assistant_url = Some("http://127.0.0.1:9".to_string());
             cfg_plex_off.modules.mediaserver = true;
             cfg_plex_off.modules.plex = false;
             let rt_plex_off = MonarrRuntime::build(cfg_plex_off)
@@ -10614,7 +10591,6 @@ mod plex_combined_history_control_tests {
             let mut cfg_opt_off = MonarrConfig::default();
             cfg_opt_off.general.data_dir = tmp_opt_off.0.clone();
             cfg_opt_off.general.db_path = Some(tmp_opt_off.0.join("monarr.db"));
-            cfg_opt_off.web.assistant_url = Some("http://127.0.0.1:9".to_string());
             cfg_opt_off.modules.mediaserver = true;
             cfg_opt_off.modules.plex = true;
             cfg_opt_off.mediaserver.record_playback_history = false;
@@ -10755,7 +10731,6 @@ mod video_history_control_tests {
         let mut cfg_off = MonarrConfig::default();
         cfg_off.general.data_dir = tmp_off.0.clone();
         cfg_off.general.db_path = Some(tmp_off.0.join("monarr.db"));
-        cfg_off.web.assistant_url = Some("http://127.0.0.1:9".to_string());
         cfg_off.modules.media_tv = false;
         cfg_off.modules.media_movies = false;
         let rt_off = MonarrRuntime::build(cfg_off).await.expect("build runtime");
@@ -10818,7 +10793,6 @@ mod video_history_control_tests {
             let mut cfg_on = MonarrConfig::default();
             cfg_on.general.data_dir = tmp_on.0.clone();
             cfg_on.general.db_path = Some(tmp_on.0.join("monarr.db"));
-            cfg_on.web.assistant_url = Some("http://127.0.0.1:9".to_string());
             cfg_on.modules.media_tv = true;
             cfg_on.modules.media_movies = true;
             let rt_on = MonarrRuntime::build(cfg_on).await.expect("build runtime");
@@ -10849,7 +10823,6 @@ mod video_history_control_tests {
         let mut cfg_off = MonarrConfig::default();
         cfg_off.general.data_dir = tmp_off.0.clone();
         cfg_off.general.db_path = Some(tmp_off.0.join("monarr.db"));
-        cfg_off.web.assistant_url = Some("http://127.0.0.1:9".to_string());
         cfg_off.modules.media_tv = false;
         cfg_off.modules.media_movies = false;
         let rt_off = MonarrRuntime::build(cfg_off).await.expect("build runtime");
@@ -10891,7 +10864,6 @@ mod video_history_control_tests {
             let mut cfg_on = MonarrConfig::default();
             cfg_on.general.data_dir = tmp_on.0.clone();
             cfg_on.general.db_path = Some(tmp_on.0.join("monarr.db"));
-            cfg_on.web.assistant_url = Some("http://127.0.0.1:9".to_string());
             cfg_on.modules.media_tv = true;
             cfg_on.modules.media_movies = true;
             cfg_on.general.lock_runtime_mutations = true;
@@ -11467,7 +11439,6 @@ mod lidarr_history_control_tests {
         let mut cfg_off = MonarrConfig::default();
         cfg_off.general.data_dir = tmp_off.0.clone();
         cfg_off.general.db_path = Some(tmp_off.0.join("monarr.db"));
-        cfg_off.web.assistant_url = Some("http://127.0.0.1:9".to_string());
         cfg_off.modules.music_catalog = false;
         let rt_off = MonarrRuntime::build(cfg_off).await.expect("build runtime");
 
@@ -11514,7 +11485,6 @@ mod wanted_search_control_tests {
         let mut cfg_off = MonarrConfig::default();
         cfg_off.general.data_dir = tmp_off.0.clone();
         cfg_off.general.db_path = Some(tmp_off.0.join("monarr.db"));
-        cfg_off.web.assistant_url = Some("http://127.0.0.1:9".to_string());
         cfg_off.modules.media_tv = false;
         cfg_off.modules.media_movies = false;
         let rt_off = MonarrRuntime::build(cfg_off).await.expect("build runtime");
@@ -11577,7 +11547,6 @@ mod wanted_search_control_tests {
             let mut cfg_on = MonarrConfig::default();
             cfg_on.general.data_dir = tmp_on.0.clone();
             cfg_on.general.db_path = Some(tmp_on.0.join("monarr.db"));
-            cfg_on.web.assistant_url = Some("http://127.0.0.1:9".to_string());
             cfg_on.modules.media_tv = true;
             cfg_on.modules.media_movies = true;
             cfg_on.general.lock_runtime_mutations = true;
@@ -11665,7 +11634,6 @@ mod wanted_search_control_tests {
         let mut cfg_off = MonarrConfig::default();
         cfg_off.general.data_dir = tmp_off.0.clone();
         cfg_off.general.db_path = Some(tmp_off.0.join("monarr.db"));
-        cfg_off.web.assistant_url = Some("http://127.0.0.1:9".to_string());
         cfg_off.modules.media_tv = false;
         cfg_off.modules.media_movies = false;
         let rt_off = MonarrRuntime::build(cfg_off).await.expect("build runtime");
@@ -11707,7 +11675,6 @@ mod wanted_search_control_tests {
             let mut cfg_on = MonarrConfig::default();
             cfg_on.general.data_dir = tmp_on.0.clone();
             cfg_on.general.db_path = Some(tmp_on.0.join("monarr.db"));
-            cfg_on.web.assistant_url = Some("http://127.0.0.1:9".to_string());
             cfg_on.modules.media_tv = true;
             cfg_on.modules.media_movies = true;
             cfg_on.general.lock_runtime_mutations = true;
@@ -11890,7 +11857,6 @@ mod wanted_search_control_tests {
             cfg.web.enable_seerr_compat = false;
             cfg.web.enable_torznab_proxy = false;
             cfg.web.usenet_compat.api_key = None;
-            cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
             cfg
         };
 

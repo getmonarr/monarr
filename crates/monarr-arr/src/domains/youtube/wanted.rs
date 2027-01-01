@@ -167,14 +167,11 @@ pub(super) fn required_audio<'a>(
 /// custom expression could bind the language filter to the wrong track.
 #[cfg(test)]
 pub(super) fn require_audio(args: &mut Vec<String>, code: &str) -> Result<()> {
-    select_audio(args, code, false)
+    select_audio(args, code)
 }
 
-/// Some legacy uploads expose exactly the wrong language tag. The normal
-/// selector always wins. Staging another rendition is only useful if speech
-/// will be verified independently before the file can enter the library.
 #[cfg(test)]
-pub(super) fn select_audio(args: &mut Vec<String>, code: &str, verify_speech: bool) -> Result<()> {
+pub(super) fn select_audio(args: &mut Vec<String>, code: &str) -> Result<()> {
     let unsupported = || {
         MonarrError::Policy(
             "Language selection requires a supported video and audio format selector.".into(),
@@ -202,9 +199,6 @@ pub(super) fn select_audio(args: &mut Vec<String>, code: &str, verify_speech: bo
             choices.push(format!("{branch}[language={lang}]"));
         }
         choices.push(format!("{branch}[language={code}-orig]"));
-    }
-    if verify_speech && code == "ru" {
-        choices.push(selector.clone());
     }
     args[index] = choices.join("/");
     // Have yt-dlp carry the selected format metadata into the output.

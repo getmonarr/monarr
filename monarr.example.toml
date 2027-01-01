@@ -34,25 +34,8 @@ swarm = false
 usenet = false
 media_tv = true
 media_movies = true
-# Enable Subtitles and open a title in Library → Subtitles. Choose one video
-# or use Generate for entire show → Preview videos to review all seasons.
-# Confirm to queue eligible files. Whisper processes one video at a time
-# and skips existing full subtitles in the selected language.
-# Speech runs in Rust in full, nas-mediacenter and native-speech builds.
-# Set MONARR_WHISPER_MODELS to a read-only model directory. Use base.apr,
-# small.apr or multilingual GGML weights such as ggml-base-q5_1.bin and
-# ggml-large-v3-turbo-q5_0.bin. See docs/NATIVE_SPEECH.md for memory limits.
-# No model is downloaded automatically. Start with Base on a short video.
-# Leave MONARR_WHISPER_CLI unset. Optional FFmpeg can handle unsupported
-# source audio. Override its path with MONARR_CAPTION_FFMPEG.
-# Choose one audio track and the spoken language. Transcription uses two
-# Rayon threads and a temporary WAV under 511 MiB. It does not translate audio.
-# Use a release build. See docs/SPEECH_BENCHMARK.md for speed and word errors.
-# MONARR_SPEECH_BACKEND defaults to auto. Apple Silicon tries Metal with CPU
-# fallback. Set cpu to save memory or metal to require GPU acceleration.
-# Linux uses Rust matrix kernels. macOS CPU inference uses Accelerate.
-# Keep the library and the server's temporary directory writable. The task
-# creates a new language-specific file beside the video and keeps existing files.
+# Enable Subtitles to search external subtitle providers, download public YouTube
+# captions, extract embedded subtitle tracks, and align subtitle timing locally.
 media_subtitles = false
 media_feeds = false
 # Preview / read-only secondary catalog modules (Music, Books, Comics/Manga):
@@ -110,22 +93,18 @@ trusted_proxy_hops = 0
 # auth_token = "${secret:web.auth_token}"
 # Optional SHA-256 hex digest of a read-only `monarr_dash_<64hex>` Bearer token for /api/v1/metrics & /api/v1/dashboard/health:
 # dashboard_token_sha256 = "<64-char-lowercase-sha256-hex>"
-# Optional sidecar / TV alert endpoints (opt-in; disabled by default):
-# assistant_url = "http://127.0.0.1:8788"
+# Optional living-room TV alert endpoint (opt-in; disabled by default):
 # tv_gateway_url = "http://127.0.0.1:8765"
-# Assistant diagnostics and local repair are separate options. Repair also needs sidecar opt-in.
-# Optional direct, read-only diagnostics through an installed local Ollama model.
+# Optional direct, read-only diagnostics through an installed local Ollama model:
 # assistant_ollama = { address = "127.0.0.1:11434", model = "your-local-model" }
 # For built-in advice without an external service, uncomment both options
-# below. Leave assistant_ollama unset and keep repair and UI merge off.
-# See docs/NATIVE_ASSISTANT.md. Restart to change the assistant backend.
+# below and leave assistant_ollama unset.
+# See docs/NATIVE_ASSISTANT.md. Restart to change the diagnosis backend.
 # assistant_builtin_diagnosis = true
 # assistant_native_incidents = true
 assistant_auto_triage = false
-assistant_auto_repair = false
 assistant_triage_cooldown_secs = 1800
 assistant_triage_max_per_hour = 6
-assistant_allow_ui_merge = false
 
 # Optional inbound SABnzbd/NZBGet HTTP compatibility targeting the native Usenet
 # engine. Use a dedicated credential. Empty categories grant no visibility.

@@ -194,14 +194,12 @@ async fn guardian_audit_filters_restricted_entries_and_recomputes_counts_hidden_
     let mut cfg_hidden = test_monarr_config(&tmp_hidden.0);
     cfg_hidden.modules.guardian = true;
     cfg_hidden.modules.bt_external = true;
-    cfg_hidden.web.assistant_url = Some("http://127.0.0.1:9".to_string());
     let rt_hidden = MonarrRuntime::build(cfg_hidden).await.unwrap();
 
     let tmp_absent = TempDirGuard::new("monarr-guardian-scope-absent");
     let mut cfg_absent = test_monarr_config(&tmp_absent.0);
     cfg_absent.modules.guardian = true;
     cfg_absent.modules.bt_external = true;
-    cfg_absent.web.assistant_url = Some("http://127.0.0.1:9".to_string());
     let rt_absent = MonarrRuntime::build(cfg_absent).await.unwrap();
 
     let vis_eligible = "1111111111111111111111111111111111111111";
@@ -440,7 +438,6 @@ async fn guardian_history_excludes_restricted_hashes_and_fails_closed_on_binding
     let mut cfg = test_monarr_config(&tmp.0);
     cfg.modules.guardian = true;
     cfg.modules.bt_external = true;
-    cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
     let rt = MonarrRuntime::build(cfg).await.unwrap();
 
     let vis_hash = "3333333333333333333333333333333333333333";
@@ -527,7 +524,6 @@ async fn guardian_engine_filters_restricted_eligible_when_only_visible_is_hnr_pr
     let mut cfg = test_monarr_config(&tmp.0);
     cfg.modules.guardian = true;
     cfg.modules.bt_external = true;
-    cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
     let rt = MonarrRuntime::build(cfg).await.unwrap();
 
     let vis_hnr = "4444444444444444444444444444444444444444";
@@ -603,7 +599,6 @@ async fn new_adult_catalog_item_upsert_is_denied_by_policy() {
     let mut cfg = test_monarr_config(&tmp.0);
     cfg.modules.guardian = true;
     cfg.modules.bt_external = true;
-    cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
     let rt = MonarrRuntime::build(cfg).await.unwrap();
 
     let now = Utc::now();

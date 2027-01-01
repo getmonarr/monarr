@@ -6922,7 +6922,6 @@ mod tests {
         cfg.general.data_dir = tmp.0.clone();
         cfg.general.db_path = Some(tmp.0.join("monarr.db"));
         cfg.modules.bt_external = true;
-        cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
         let rt = MonarrRuntime::build(cfg).await.expect("build runtime");
         let transmission = client(TransferBackendKind::Transmission, "tr");
         let qbit = client(TransferBackendKind::Qbittorrent, "qb");
@@ -7007,7 +7006,6 @@ mod tests {
         cfg.general.db_path = Some(tmp.0.join("monarr.db"));
         cfg.general.lock_runtime_mutations = false;
         cfg.modules.bt_external = true;
-        cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
         let rt = MonarrRuntime::build(cfg).await.expect("build runtime");
 
         let restricted_item_id = "restricted-item-1";
@@ -7178,7 +7176,6 @@ mod tests {
         cfg.general.db_path = Some(tmp.0.join("monarr.db"));
         cfg.general.lock_runtime_mutations = false;
         cfg.modules.bt_external = true;
-        cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
         let rt = MonarrRuntime::build(cfg).await.expect("build runtime");
 
         let item_id = "legacy-item-1";

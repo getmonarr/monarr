@@ -1,5 +1,5 @@
 //! A reviewed schedule is data, separate from the publisher allow-list.
-//! Recheck the uploader and actual speech for each missing premiere.
+//! Recheck the uploader and title metadata for each missing premiere.
 use super::*;
 use monarr_arr::domains::youtube::is_valid_channel_id;
 use serde::{Deserialize, Serialize};
@@ -34,7 +34,7 @@ fn invalid() -> MonarrError {
     )
 }
 
-const SPEECH_REVISION: u64 = 4;
+const SCHEDULE_REVISION: u64 = 5;
 
 fn schedule_key(id: &str) -> String {
     format!("tv.youtube.edition_schedule.{id}")
@@ -174,34 +174,6 @@ fn accepts_localized(nodes: &[CatalogNode], review: &ReviewedUpload, title: &str
     valid_index(&review.channel_id, &pins) && localized_label(review, title, &pins)
 }
 
-// The previous detector used the seven-day delay only for speech failures.
-// Only re-evaluate recent speech holds for the reviewed publisher. Search,
-// transfer, unavailable-video and provider delays are all at most one day.
-// This migration neither changes the source nor touches global cooldowns.
-pub(super) fn recheck_speech_holds(
-    nodes: &[CatalogNode],
-    channel: &str,
-    now: i64,
-    retries: &mut Retries,
-) {
-    for n in nodes {
-        if n.node_kind != CatalogNodeKind::Episode
-            || !n.monitored
-            || !matches!(n.status, NodeStatus::Missing | NodeStatus::Wanted)
-            || n.domain_meta["edition_upload"]["channel_id"] != channel
-        {
-            continue;
-        }
-        let slot = airing(n);
-        if retries.get(&slot).is_some_and(|until| {
-            let remaining = until.saturating_sub(now);
-            remaining > 6 * 86400 && remaining <= 7 * 86400
-        }) {
-            retries.remove(&slot);
-        }
-    }
-}
-
 impl MonarrRuntime {
     pub(in crate::runtime) async fn setup_edition_schedule(
         &self,
@@ -253,7 +225,7 @@ impl MonarrRuntime {
                     &json!({
                         "source": req.youtube_edition_source, "channel": req.channel_id,
                         "root": item.root_path, "created":item.created_at,
-                        "speech_revision":SPEECH_REVISION, "next":Utc::now().timestamp()+3600
+                        "schedule_revision":SCHEDULE_REVISION, "next":Utc::now().timestamp()+3600
                     }),
                 )
                 .await?;
@@ -302,10 +274,8 @@ impl MonarrRuntime {
             return Ok(false);
         }
         let due = binding["next"].as_i64().is_none_or(|t| t <= now);
-        let prior_titles =
-            binding["speech_revision"].is_null() || binding["speech_revision"].as_u64() == Some(2);
-        let upgrade = prior_titles || binding["speech_revision"].as_u64() == Some(3);
-        if !due && !upgrade {
+        let prior_titles = binding["schedule_revision"].is_null();
+        if !due && !prior_titles {
             return Ok(false);
         }
         let _guard = self.media.lock_item_dispatch(&item.id).await;
@@ -316,17 +286,16 @@ impl MonarrRuntime {
         if self.db.get_kv(&key).await?.as_ref() != Some(&binding) {
             return Ok(false);
         }
-        if upgrade {
+        if prior_titles {
             let retry_key = format!("{RETRY}{}", item.id);
             let mut retries = self.youtube_retries(&item.id, Utc::now()).await?;
             let old_len = retries.len();
             let nodes = self.db.list_catalog_nodes(&item.id).await?;
-            recheck_speech_holds(&nodes, &channels[0], now, &mut retries);
             // The previous exact-title matcher treated translated cards as
             // unmatched for a day. Recheck only a fresh title miss whose
             // official player now independently proves the missing title.
             // No change to playback, availability or provider backoff.
-            if prior_titles && self.youtube_provider_hold(Utc::now()).await?.is_none() {
+            if self.youtube_provider_hold(Utc::now()).await?.is_none() {
                 let mut budget = 8;
                 for node in nodes.iter().filter(|n| {
                     n.node_kind == CatalogNodeKind::Episode
@@ -378,7 +347,7 @@ impl MonarrRuntime {
             if retries.len() != old_len {
                 self.db.set_kv(&retry_key, &json!(retries)).await?;
             }
-            binding["speech_revision"] = json!(SPEECH_REVISION);
+            binding["schedule_revision"] = json!(SCHEDULE_REVISION);
             self.db.set_kv(&key, &binding).await?;
         }
         if !due {

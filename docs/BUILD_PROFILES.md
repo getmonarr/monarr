@@ -8,8 +8,8 @@ Use **full** if you want Monarr to serve files to a browser. Choose **nas-mediac
 
 | Cargo profile or feature group | Runtime modules | Direct feature entries | What it includes |
 | --- | ---: | ---: | --- |
-| `full` (default) | 27 | 31 | All modules plus `edge`, `maker`, `native-speech` and `reader-check` |
-| `nas-mediacenter` | 22 | 26 | The NAS selection plus `archive`, `maker`, `native-speech` and `reader-check` |
+| `full` (default) | 27 | 30 | All modules plus `edge`, `maker` and `reader-check` |
+| `nas-mediacenter` | 21 | 24 | The NAS selection plus `archive`, `maker` and `reader-check` |
 | `arr-ecosystem` | 9 | 9 | Feeds, transcode, integrity, collections, policy sync, requests, retention, notifications and live TV |
 
 These counts describe the explicit lists in the manifest. Cargo also resolves dependencies. For example, `bt-external` brings in `archive`, and `media-tv` pulls in shared catalog code through `media-library`. The latter does not turn on the `indexers` or `bt-external` modules. The `edge` feature builds a separate command that runs independently of `monarr serve`.
@@ -63,7 +63,7 @@ The settings below are keys inside `[modules]`. Client credentials, storage perm
 | `swarm` | `swarm` | Mycelium private transfers. Read at startup. Keep off in production pending [release checks](design/monarr-swarm-handoff.md). |
 | `crossseed` | `crossseed` | Search for matching payloads and verify reuse. Requires external client support at runtime. |
 | `guardian` | `guardian` | Check seeding obligations and cleanup eligibility. Requires external client support at runtime. |
-| `media-subtitles` | `media_subtitles` | [Subtitle timing](NATIVE_SUBTITLE_SYNC.md), sidecars and [local captions](NATIVE_SPEECH.md) with speech support and model weights |
+| `media-subtitles` | `media_subtitles` | [Subtitle timing](NATIVE_SUBTITLE_SYNC.md), embedded tracks, sidecars and public YouTube captions |
 | `transcode` | `transcode` | Plan conversions and protect linked source files |
 | `integrity` | `integrity` | Check media files and containers |
 | `collections` | `collections` | Smart collections, poster overlays and Plex synchronization |
@@ -86,7 +86,7 @@ The settings below are keys inside `[modules]`. Client credentials, storage perm
 
 ## Workspace map
 
-The [workspace](../Cargo.toml) contains 32 library members and three binaries. The Leptos [browser app](../crates/monarr-ui/) builds separately for WebAssembly. Library names below omit the `monarr-` prefix except for `aprender-common`.
+The [workspace](../Cargo.toml) contains 31 library members and three binaries. The Leptos [browser app](../crates/monarr-ui/) builds separately for WebAssembly. Library names below omit the `monarr-` prefix.
 
 | Area | Where to look |
 | --- | --- |
@@ -95,7 +95,7 @@ The [workspace](../Cargo.toml) contains 32 library members and three binaries. T
 | Sources, policy and catalogs | `indexers`, `scoring`, `horizon`, `media`, `arr` |
 | Transfers and archives | `clients`, `metainfo`, `usenet`, `archive`, `crossseed`, `guardian`, `racer`, `maker` |
 | Private transfers | `bt`, `swarm`, `capmail`, `swarm-crypto`, `swarm-econ` |
-| Processing and playback | `probe`, `postprocess`, `aprender-common`, `mediaserver`, `livetv`, `plex` |
+| Processing and playback | `probe`, `postprocess`, `mediaserver`, `livetv`, `plex` |
 | Integration and migration | `web`, `mcp`, `edge`, `transition` |
 
 The [public discovery benchmark](../crates/monarr-bt/src/public_discovery/README.md) uses a separate build switch. Neither server profile enables it.

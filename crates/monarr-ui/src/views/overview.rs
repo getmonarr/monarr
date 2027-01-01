@@ -11,8 +11,8 @@ use crate::api::{
 };
 use crate::components::dom::*;
 use crate::components::icons::IconKind;
+use crate::components::modals::incident_status;
 use crate::components::modals::ui_kit::effect;
-use crate::components::modals::{incident_has_pr, incident_status, is_reviewable_pr};
 #[cfg(test)]
 use crate::json_lite::json;
 use crate::json_lite::Value;
@@ -105,7 +105,7 @@ fn open_incident(inc: &Value) -> bool {
         && !b_field(inc, &["dismissed"])
         && !matches!(
             s_field(inc, &["status"]),
-            "deployed" | "resolved" | "dismissed_benign" | "pr_closed"
+            "deployed" | "resolved" | "dismissed_benign"
         )
 }
 
@@ -198,13 +198,11 @@ pub fn overview_view() -> AnyView {
                     return;
                 }
                 let _ = incidents.try_set(Some(res.map(|v| {
-                    let allow_ui_merge = v["allow_ui_merge"].as_bool() == Some(true);
                     arr_field(&v, &["incidents", "items"])
                         .iter()
                         .filter(|i| open_incident(i))
                         .map(|report| IncidentReview {
                             report: report.clone(),
-                            allow_ui_merge,
                         })
                         .collect()
                 })));
@@ -581,11 +579,8 @@ pub fn overview_view() -> AnyView {
                 let inc = &review.report;
                 let title = s_field(inc, &["title", "summary", "error"]).to_string();
                 let status = s_field(inc, &["status"]).to_string();
-                let (_, _, has_pr) = incident_has_pr(inc);
                 let banner_cls = match status.as_str() {
-                    "pr_merged" | "queued" | "researching" | "remediating" | "verifying" => {
-                        "banner info"
-                    }
+                    "queued" | "researching" => "banner info",
                     _ => "banner warn",
                 };
                 let detail_raw = inc
@@ -604,7 +599,7 @@ pub fn overview_view() -> AnyView {
                 };
                 let status_txt = incident_status(inc).to_string();
                 let title = if title.trim().is_empty() {
-                    "Assistant report".into()
+                    "Diagnosis report".into()
                 } else {
                     title
                 };
@@ -613,17 +608,12 @@ pub fn overview_view() -> AnyView {
                     info_kids.push(div_t("field-hint trunc", detail));
                 }
                 info_kids.push(div_t("field-hint", status_txt));
-                let (btn_cls, btn_lbl) = if is_reviewable_pr(&status, has_pr) {
-                    ("btn sm primary", "Review pull request")
-                } else {
-                    ("btn sm", "View incident")
-                };
                 el2(
                     banner_cls,
                     el("mw-0 f-1 brk-word sensitive-text", info_kids),
-                    btn(btn_cls, btn_lbl, move || {
+                    btn("btn sm", "View incident", move || {
                         if !app.incognito.get_untracked() {
-                            app.pr_merge_target.set(Some(review.clone()));
+                            app.incident_target.set(Some(review.clone()));
                         }
                     }),
                 )

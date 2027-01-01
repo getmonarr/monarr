@@ -647,7 +647,7 @@ fn parse_js_string_array<'a>(src: &'a str, marker: &str) -> Result<Vec<&'a str>>
 pub(super) fn is_runtime_module(flag: &str) -> bool {
     !matches!(
         flag,
-        "archive" | "edge" | "maker" | "media-library" | "native-speech" | "reader-check"
+        "archive" | "edge" | "maker" | "media-library" | "reader-check"
     )
 }
 
@@ -672,8 +672,8 @@ fn verify_site_and_brand_parity(root: &Path) -> Result<()> {
         .filter_map(|v| v.as_str())
         .collect();
     ensure!(
-        full_flags.len() == 31 && nas_flags.len() == 26,
-        "unexpected Cargo feature counts: full={}, nas-mediacenter={} (expected 31 and 26)",
+        full_flags.len() == 30 && nas_flags.len() == 24,
+        "unexpected Cargo feature counts: full={}, nas-mediacenter={} (expected 30 and 24)",
         full_flags.len(),
         nas_flags.len()
     );
@@ -688,8 +688,8 @@ fn verify_site_and_brand_parity(root: &Path) -> Result<()> {
         site_all.len()
     );
     ensure!(
-        site_nas.len() == 22,
-        "site/js/main.js nas-mediacenter preset has {} modules, expected 22 runtime modules",
+        site_nas.len() == 21,
+        "site/js/main.js nas-mediacenter preset has {} modules, expected 21 runtime modules",
         site_nas.len()
     );
     let expected_all: BTreeSet<&str> = full_flags

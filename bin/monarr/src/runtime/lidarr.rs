@@ -315,7 +315,6 @@ mod tests {
         disabled_cfg.general.data_dir = disabled_tmp.0.clone();
         disabled_cfg.general.db_path = Some(disabled_tmp.0.join("disabled.db"));
         disabled_cfg.modules.music_catalog = false;
-        disabled_cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
         let rt_disabled = MonarrRuntime::build(disabled_cfg).await.unwrap();
         assert!(matches!(
             rt_disabled.lidarr_command_list().await.unwrap_err(),
@@ -349,7 +348,6 @@ mod tests {
         cfg.modules.music_catalog = true;
         cfg.web.enable_lidarr_compat = true;
         cfg.web.enable_lidarr_rescan = true;
-        cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
         let rt = MonarrRuntime::build(cfg).await.unwrap();
 
         let now = chrono::Utc::now();

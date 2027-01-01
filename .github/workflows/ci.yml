@@ -141,10 +141,10 @@ jobs:
           export NO_PROXY="127.0.0.1,localhost" no_proxy="127.0.0.1,localhost"
           cargo run --locked -p xtask -- chaos --run
 
-      - name: Run Python assistant and verifier unit tests
+      - name: Run all Python script and release unit tests
         run: |
-          python3 -m unittest docker/assistant/test_assistant_server.py scripts/test_monarr_pr_verifier.py
-          python3 -m unittest scripts/release/test_module_gate.py scripts/release/test_restore_set.py
+          python3 -B -m unittest discover -s scripts -p 'test_*.py' -v
+          python3 -B -m unittest $(for f in scripts/release/test_*.py; do printf '%s ' "${f%.py}" | tr / .; done) -v
 
   supply-chain-deny:
     name: Supply-Chain Policy (cargo-deny across all lockfiles)

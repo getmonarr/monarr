@@ -149,7 +149,7 @@ pub async fn read_caption(
     auto: bool,
 ) -> Option<Vec<u8>> {
     let (_, _, url) = tracks
-        .into_iter()
+        .iter()
         .find(|(l, a, _)| l.eq_ignore_ascii_case(lang) && *a == auto)?;
     if url.scheme() != "https"
         || url.host_str() != Some("www.youtube.com")

@@ -156,7 +156,6 @@ fn change_method(path: &str, field: &Value) -> &'static str {
             && !matches!(
                 path,
                 "racer.irc_bridge.enabled"
-                    | "racer.irc_bridge.summarize_with_assistant"
                     | "racer.irc_bridge.require_dkim_or_spf_pass"
                     | "racer.irc_bridge.poll_interval_secs"
                     | "racer.irc_bridge.context_lines"
@@ -168,10 +167,7 @@ fn change_method(path: &str, field: &Value) -> &'static str {
         || inside(path, "web.assistant_ollama")
         || matches!(
             path,
-            "mcp.http_path"
-                | "web.assistant_url"
-                | "web.assistant_native_incidents"
-                | "web.assistant_builtin_diagnosis"
+            "mcp.http_path" | "web.assistant_native_incidents" | "web.assistant_builtin_diagnosis"
         )
     {
         "edit_file_and_restart"

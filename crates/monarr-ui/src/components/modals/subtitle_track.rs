@@ -84,7 +84,6 @@ pub(super) fn row(
         "manual_upload" => "Uploaded",
         "youtube_creator" => "YouTube creator",
         "youtube_auto" => "YouTube automatic",
-        "whisper" => "Whisper",
         "opensubtitles" => "OpenSubtitles",
         "subdl" => "SubDL",
         "podnapisi" => "Podnapisi",
@@ -237,13 +236,7 @@ mod tests {
             assert!(automatic_result(source, "123"));
             assert!(!automatic_result(source, "  "));
         }
-        for source in [
-            "manual_upload",
-            "youtube_creator",
-            "youtube_auto",
-            "whisper",
-            "",
-        ] {
+        for source in ["manual_upload", "youtube_creator", "youtube_auto", ""] {
             assert!(!automatic_result(source, "job-123"));
         }
     }

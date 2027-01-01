@@ -500,7 +500,6 @@ fn runtime_feed_test_cfg(root: &std::path::Path, feeds_root: &std::path::Path) -
     cfg.general.data_dir = root.to_path_buf();
     cfg.general.db_path = Some(root.join("monarr.db"));
     cfg.general.lock_runtime_mutations = false;
-    cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
     cfg.modules.web = false;
     cfg.modules.media_feeds = true;
     cfg.arr.feeds.root_path = feeds_root.to_path_buf();

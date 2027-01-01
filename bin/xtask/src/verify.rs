@@ -49,7 +49,7 @@ fn plan(files: &[String]) -> Result<Vec<Vec<&str>>> {
             // forward a path, package pattern or arbitrary option to Cargo.
             let member = format!("crates/{pkg}");
             ensure!(
-                (pkg.starts_with("monarr-") || pkg == "aprender-common")
+                pkg.starts_with("monarr-")
                     && pkg.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
                     && members.iter().any(|v| v.as_str() == Some(&member)),
                 "unknown workspace crate"
@@ -96,19 +96,6 @@ fn plan(files: &[String]) -> Result<Vec<Vec<&str>>> {
         || paths.contains("crates/monarr-ui/Cargo.lock");
     let mut checks = Vec::new();
 
-    if under("docker/assistant/") {
-        checks.push(vec![
-            "python3",
-            "-m",
-            "unittest",
-            "discover",
-            "-s",
-            "docker/assistant",
-            "-p",
-            "test_*.py",
-            "-v",
-        ]);
-    }
     if paths.contains(VERIFIER) || paths.contains(VERIFIER_TEST) {
         checks.push(vec!["python3", "-m", "py_compile", VERIFIER]);
         checks.push(vec!["python3", "-m", "unittest", VERIFIER_TEST, "-v"]);
@@ -620,15 +607,6 @@ mod tests {
     }
 
     #[test]
-    fn patched_speech_dependency_uses_workspace_checks() -> Result<()> {
-        let changes = ["crates/aprender-common/src/lib.rs".into()];
-        let checks = plan(&changes)?;
-        assert!(checks.contains(&cargo("test", &["-p", "aprender-common", "--lib"])));
-        assert!(checks.last().unwrap().contains(&"nas-mediacenter"));
-        Ok(())
-    }
-
-    #[test]
     fn unknown_packages_and_ambiguous_paths_cannot_supply_arguments() -> Result<()> {
         for bad in [
             "../Cargo.toml",
@@ -636,7 +614,6 @@ mod tests {
             "crates/--workspace/file",
             "crates/monarr-*/file",
             "crates/monarr-unknown/x",
-            "crates/aprender-unknown/x",
             "crates//src",
             "bin/../Cargo.toml",
         ] {

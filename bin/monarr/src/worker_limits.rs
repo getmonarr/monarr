@@ -19,17 +19,3 @@ pub fn apply(address_space_bytes: u64) -> Result<()> {
     }
     Ok(())
 }
-
-#[cfg(feature = "native-speech")]
-pub fn speech(model: &std::path::Path) -> Result<()> {
-    let stem = model
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or_default();
-    let name = stem.strip_prefix("ggml-").unwrap_or(stem);
-    let mib = monarr_probe::decode::speech_memory_mib(name)
-        .ok_or_else(|| anyhow::anyhow!("unsupported speech model"))?;
-    // Virtual address space also covers the executable, allocator arenas,
-    // mapped libraries and worker thread stacks.
-    apply((mib + 1024) * 1024 * 1024)
-}

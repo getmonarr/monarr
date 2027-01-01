@@ -85,7 +85,7 @@ If the preview is empty, check the mount and the service user's read permissions
 | Add a title | In **Find & Add**, leave automatic downloads off for **Add to library**. Choose **Add and monitor** for ongoing searches. To choose a release yourself, use **Interactive Search → Download now** on a saved title. |
 | Connect a download client | [Test one series in qBittorrent](docs/TV_WITH_QBITTORRENT.md). Check its category, path mapping and providers. [Transmission](docs/TRANSMISSION_INTEGRATION.md) has its own routing settings. |
 | Watch a video or record a show | Check [browser playback](docs/NATIVE_PLAYBACK.md), [live TV recording](docs/NATIVE_DVR.md) and [which formats need FFmpeg](docs/NATIVE_MEDIA.md). |
-| Fix or create captions | [Adjust an existing track](docs/NATIVE_SUBTITLE_SYNC.md) or [generate captions locally](docs/NATIVE_SPEECH.md) with a model you supply. |
+| Align or download captions | [Adjust an existing track](docs/NATIVE_SUBTITLE_SYNC.md), extract embedded subtitle streams, or search configured subtitle providers. |
 | Free disk space | [Review duplicates](docs/DUPLICATE_REVIEW.md) and move extra copies to recovery. Permanent deletion is a separate action. See [why free space may stay the same](docs/REPLACEMENT_SPACE.md). |
 | Connect an agent | Start with [local, read-only MCP](docs/MCP_AND_API_AGENT_GUIDE.md). Remote HTTP access is off by default. |
 

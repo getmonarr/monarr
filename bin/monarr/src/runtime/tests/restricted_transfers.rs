@@ -173,7 +173,6 @@ async fn the_wall_recognizes_unlinked_transfers_by_name_but_never_a_hidden_one()
     let mut cfg = MonarrConfig::default();
     cfg.general.data_dir = tmp.0.clone();
     cfg.general.db_path = Some(tmp.0.join("monarr.db"));
-    cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
     for module in [
         ModuleId::BtExternal,
         ModuleId::MediaTv,
@@ -244,7 +243,6 @@ async fn inspect_and_list_transfers_hide_restricted_bindings_indistinguishable_f
     let mut cfg = MonarrConfig::default();
     cfg.general.data_dir = tmp.0.clone();
     cfg.general.db_path = Some(tmp.0.join("monarr.db"));
-    cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
     cfg.modules.set_enabled(ModuleId::BtExternal, true);
 
     let rt = MonarrRuntime::build(cfg).await.expect("build runtime");
@@ -402,7 +400,6 @@ async fn inspect_and_list_transfers_fail_closed_on_db_uncertainty() {
     let mut cfg = MonarrConfig::default();
     cfg.general.data_dir = tmp.0.clone();
     cfg.general.db_path = Some(tmp.0.join("monarr.db"));
-    cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
     cfg.modules.set_enabled(ModuleId::BtExternal, true);
 
     let rt = MonarrRuntime::build(cfg).await.expect("build runtime");
@@ -476,7 +473,6 @@ async fn mutations_hide_restricted_bindings_indistinguishable_from_absent() {
     cfg.general.db_path = Some(tmp.0.join("monarr.db"));
     cfg.general.lock_runtime_mutations = false;
     cfg.storage.download_roots = vec![tmp.0.clone()];
-    cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
     cfg.modules.set_enabled(ModuleId::BtExternal, true);
 
     let rt = MonarrRuntime::build(cfg).await.expect("build runtime");
@@ -997,7 +993,6 @@ async fn mutations_fail_closed_on_db_uncertainty() {
     cfg.general.data_dir = tmp.0.clone();
     cfg.general.db_path = Some(tmp.0.join("monarr.db"));
     cfg.general.lock_runtime_mutations = false;
-    cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
     cfg.modules.set_enabled(ModuleId::BtExternal, true);
 
     let rt = MonarrRuntime::build(cfg).await.expect("build runtime");
@@ -1066,7 +1061,6 @@ async fn reserve_manual_torrent_rejects_claimed_restricted_binding() {
     let mut cfg = MonarrConfig::default();
     cfg.general.data_dir = tmp.0.clone();
     cfg.general.db_path = Some(tmp.0.join("monarr.db"));
-    cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
     cfg.modules.set_enabled(ModuleId::BtExternal, true);
 
     let rt = MonarrRuntime::build(cfg).await.expect("build runtime");
@@ -1121,7 +1115,6 @@ async fn mutations_recheck_visibility_under_held_publication_lock() {
     cfg.general.data_dir = tmp.0.clone();
     cfg.general.db_path = Some(tmp.0.join("monarr.db"));
     cfg.general.lock_runtime_mutations = false;
-    cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
     cfg.modules.set_enabled(ModuleId::BtExternal, true);
 
     let rt = MonarrRuntime::build(cfg).await.expect("build runtime");
@@ -1347,7 +1340,6 @@ async fn batch_remove_preserves_hnr_while_hiding_restricted_from_absent() {
     cfg.general.data_dir = tmp.0.clone();
     cfg.general.db_path = Some(tmp.0.join("monarr.db"));
     cfg.general.lock_runtime_mutations = false;
-    cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
     cfg.modules.set_enabled(ModuleId::BtExternal, true);
 
     let rt = MonarrRuntime::build(cfg).await.expect("build runtime");
@@ -1606,7 +1598,6 @@ async fn qbit_instance_logs_suppress_when_restricted_and_preserve_authorized() {
     let mut cfg = MonarrConfig::default();
     cfg.general.data_dir = tmp.0.clone();
     cfg.general.db_path = Some(tmp.0.join("monarr.db"));
-    cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
     cfg.modules.set_enabled(ModuleId::BtExternal, true);
     cfg.clients.qbittorrent = Some(monarr_core::config::QbittorrentConfig {
         id: Some("mock-qbit".to_string()),
@@ -1727,7 +1718,6 @@ async fn qbit_instance_logs_fail_closed_on_db_uncertainty_and_inflight_restricti
     let mut cfg = MonarrConfig::default();
     cfg.general.data_dir = tmp.0.clone();
     cfg.general.db_path = Some(tmp.0.join("monarr.db"));
-    cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
     cfg.modules.set_enabled(ModuleId::BtExternal, true);
     cfg.clients.qbittorrent = Some(monarr_core::config::QbittorrentConfig {
         id: Some("mock-qbit".to_string()),
@@ -1824,7 +1814,6 @@ async fn qbit_instance_peers_logs_fail_closed_on_inflight_restriction() {
     let mut cfg = MonarrConfig::default();
     cfg.general.data_dir = tmp.0.clone();
     cfg.general.db_path = Some(tmp.0.join("monarr.db"));
-    cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
     cfg.modules.set_enabled(ModuleId::BtExternal, true);
     cfg.clients.qbittorrent = Some(monarr_core::config::QbittorrentConfig {
         id: Some("mock-qbit".to_string()),
